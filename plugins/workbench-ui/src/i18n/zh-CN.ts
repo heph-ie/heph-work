@@ -360,7 +360,7 @@ export const zhCN = {
   accessReadonlyDesc:
     "仅读代码与检索，自动拒绝写文件与破坏性命令；委派时不建 Worktree。",
   accessAskDesc:
-    "改文件与执行命令前弹 Needs you 确认；并发委派自动隔离 Worktree。",
+    "改文件与执行命令前弹出「需要你」确认；并发委派自动隔离 Worktree。",
   accessAcceptEditsDesc:
     "工作区内改代码自动放行，执行终端命令仍需确认；并发委派隔离 Worktree。",
   accessFullAccessDesc:
@@ -396,8 +396,6 @@ export const zhCN = {
   widthFull: "铺满",
   readingWidthDragHint: "拖动调节阅读宽度 · 双击恢复默认",
   // Settings navigation groups & pages (v2 full Settings)
-  settingsSearchPlaceholder: "搜索设置项…",
-  settingsNoSearchMatches: "没有匹配的设置项",
   settingsGroupPreferences: "偏好设置",
   settingsGroupAgents: "Agent 与护栏",
   settingsGroupWorkspace: "工作区与扩展",
@@ -443,7 +441,7 @@ export const zhCN = {
   notificationPermissionDenied: "已在浏览器中屏蔽",
   notificationPermissionDefault: "未授权",
   requestNotificationPermission: "授权通知",
-  notifyNeedsYou: "Needs you 审批等待",
+  notifyNeedsYou: "需要你审批",
   notifyNeedsYouDesc: "当 Agent 等待人工确认权限或回答问题时提醒。",
   notifyTurnDone: "回合完成提醒",
   notifyTurnDoneDesc: "切走标签页时，Agent 完成回复后通知你。",
@@ -485,6 +483,9 @@ export const zhCN = {
   envVarsHint: "每行一个 KEY=VALUE，仅保存于本机（权限 0600）。",
   showSecrets: "显示明文",
   hideSecrets: "隐藏明文",
+  nativeConfigMasked: "敏感凭据已脱敏隐藏",
+  nativeConfigReveal: "显示并编辑原文",
+  nativeConfigHide: "收起原文",
   nativeConfigFile: "CLI 原生配置文件",
   nativeConfigMissing: "文件尚未创建",
   nativeConfigExists: "磁盘已存在",

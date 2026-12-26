@@ -403,8 +403,6 @@ export const en: Dictionary = {
   widthFull: "Full",
   readingWidthDragHint: "Drag to resize reading width · Double-click to reset",
   // Settings navigation groups & pages (v2 full Settings)
-  settingsSearchPlaceholder: "Search settings…",
-  settingsNoSearchMatches: "No matching settings",
   settingsGroupPreferences: "Preferences",
   settingsGroupAgents: "Agents & Guardrails",
   settingsGroupWorkspace: "Workspace & Extensions",
@@ -502,6 +500,9 @@ export const en: Dictionary = {
   envVarsHint: "One KEY=VALUE per line. Saved locally with 0600 permissions.",
   showSecrets: "Show values",
   hideSecrets: "Hide values",
+  nativeConfigMasked: "Sensitive values masked",
+  nativeConfigReveal: "Reveal & edit",
+  nativeConfigHide: "Hide",
   nativeConfigFile: "Native CLI config file",
   nativeConfigMissing: "Not created yet",
   nativeConfigExists: "Exists on disk",

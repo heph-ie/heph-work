@@ -1,12 +1,21 @@
-import { type KeyboardEvent, useCallback, useEffect, useState } from "react"
+import {
+  Button,
+  Dialog,
+  Field,
+  Input,
+  SegmentedControl,
+  StatusBadge,
+  SurfaceCard,
+  Switch,
+  Textarea,
+} from "@heph/ui"
+import { useCallback, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
-import { SheetHeader } from "../components/SheetHeader.js"
 import { resolveDefaultPresetId } from "../lib/project-helpers.js"
+import { maskSensitiveConfig, secretMask } from "../lib/secret-mask.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import { Button } from "../primitives/Button.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
-import { Switch } from "../primitives/Switch.js"
+import { SettingsPage } from "./SettingsPreferencesView.js"
+import { showSettingsSaved } from "./settings-saved.js"
 
 type HostToolsPolicy = "auto" | "cli_only" | "host_tools"
 
@@ -44,18 +53,11 @@ interface Diagnosis {
 }
 const card =
   "rounded-xl border border-hairline bg-surface p-4 space-y-3 shadow-hairline"
-const field =
+const previewStyle =
   "block w-full mt-1 rounded-md border border-hairline bg-canvas px-3 py-2 font-mono text-[12.5px] focus:outline-accent"
 const row = "flex flex-wrap items-center gap-2"
 const muted = "text-xs text-ink-secondary"
-function guard(event: KeyboardEvent) {
-  if (
-    event.nativeEvent.isComposing ||
-    event.keyCode === 229 ||
-    event.key === "Process"
-  )
-    event.stopPropagation()
-}
+
 function argsOf(value: string) {
   return value.trim().split(/\s+/).filter(Boolean)
 }
@@ -154,44 +156,38 @@ export function SettingsAcpAgentsView() {
   )
   const current = agents.find((a) => a.id === selected)
   return (
-    <div
-      data-testid="settings-acp-agents-view"
-      className="flex min-h-0 min-w-0 flex-1 flex-col text-[13px] text-ink-primary"
+    <SettingsPage
+      layout="split"
+      id="settings-acp-agents-view"
+      title={t.settingsAcpAgents}
+      subtitle={t.settingsAcpAgentsSubtitle}
+      actions={
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={loading}
+            onClick={() => refresh()}
+          >
+            {t.reprobe}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            data-testid="add-custom-acp-agent-button"
+            onClick={() => setAdding(true)}
+          >
+            + {t.addCustomAgent}
+          </Button>
+        </>
+      }
     >
-      <SheetHeader
-        left={
-          <div>
-            <h2 className="font-semibold">{t.settingsAcpAgents}</h2>
-            <p className={muted}>{t.settingsAcpAgentsSubtitle}</p>
-          </div>
-        }
-        actions={
-          <>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={loading}
-              onClick={() => refresh()}
-            >
-              {t.reprobe}
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              data-testid="add-custom-acp-agent-button"
-              onClick={() => setAdding(true)}
-            >
-              + {t.addCustomAgent}
-            </Button>
-          </>
-        }
-      />
       {error && (
         <p role="alert" className="p-3 text-status-fail-fg">
           {error}
         </p>
       )}
-      <div className="flex min-h-0 flex-1">
+      <SurfaceCard className="flex min-w-0">
         <aside className="w-[230px] max-w-[34%] overflow-y-auto border-r border-hairline p-2">
           {agents.map((a) => (
             <button
@@ -239,14 +235,14 @@ export function SettingsAcpAgentsView() {
             {loading ? t.loading : t.noPresets}
           </p>
         )}
-      </div>
+      </SurfaceCard>
       {adding && <AddAgent close={() => setAdding(false)} refresh={refresh} />}
-    </div>
+    </SettingsPage>
   )
 }
 type Refresh = (id?: string) => Promise<void>
 function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
-  const { client, t } = useApp()
+  const { client, t, toast } = useApp()
   const [label, setLabel] = useState("")
   const [command, setCommand] = useState("")
   const [args, setArgs] = useState("")
@@ -263,57 +259,56 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
         hostToolsPolicy: policy,
       })
       await refresh(added.id)
+      showSettingsSaved(toast, t.saved)
       close()
     })
   }
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/25 p-4">
-      <dialog
-        open
-        aria-label={t.addCustomAgent}
-        className={`${card} static max-h-full w-[460px] max-w-full overflow-auto text-ink-primary`}
-      >
-        <h3 className="font-semibold">{t.addCustomAgent}</h3>
-        <fieldset disabled={!!busy} className="space-y-3">
-          {(
-            [
-              [t.customAgentLabel, label, setLabel],
-              [t.customAgentCommand, command, setCommand],
-              [t.customAgentArgs, args, setArgs],
-              [t.customAgentNativeConfig, path, setPath],
-            ] as const
-          ).map(([name, value, set]) => (
-            <label key={name} className="block">
-              {name}
-              <input
-                className={field}
-                value={value}
-                onKeyDown={guard}
-                onChange={(e) => set(e.target.value)}
-              />
-            </label>
-          ))}
-          <Policy value={policy} onChange={setPolicy} />
-          {error && (
-            <p role="alert" className="text-status-fail-fg">
-              {error}
-            </p>
-          )}
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={close}>
-              {t.cancel}
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!label.trim() || !command.trim()}
-              onClick={create}
-            >
-              {t.create}
-            </Button>
-          </div>
-        </fieldset>
-      </dialog>
-    </div>
+    <Dialog
+      open
+      title={t.addCustomAgent}
+      onClose={() => {
+        if (!busy) close()
+      }}
+      closeLabel={t.cancel}
+    >
+      <fieldset disabled={!!busy} className="space-y-3">
+        {(
+          [
+            [t.customAgentLabel, label, setLabel],
+            [t.customAgentCommand, command, setCommand],
+            [t.customAgentArgs, args, setArgs],
+            [t.customAgentNativeConfig, path, setPath],
+          ] as const
+        ).map(([name, value, set]) => (
+          <Field key={name} label={name}>
+            <Input
+              className="font-mono"
+              value={value}
+              onChange={(e) => set(e.target.value)}
+            />
+          </Field>
+        ))}
+        <Policy value={policy} onChange={setPolicy} />
+        {error && (
+          <p role="alert" className="text-status-fail-fg">
+            {error}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={close}>
+            {t.cancel}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={!label.trim() || !command.trim()}
+            onClick={create}
+          >
+            {t.create}
+          </Button>
+        </div>
+      </fieldset>
+    </Dialog>
   )
 }
 function Detail({
@@ -362,7 +357,7 @@ function Detail({
       await refresh(id)
       setDraft(undefined)
       setShow(false)
-      toast.show({ title: t.saved, tone: "done" })
+      showSettingsSaved(toast, t.saved)
     })
   }
   return (
@@ -376,7 +371,10 @@ function Detail({
             size="sm"
             variant="secondary"
             data-testid={`set-default-agent-${id}`}
-            onClick={() => updatePreferences({ defaultAgentPresetId: id })}
+            onClick={() => {
+              updatePreferences({ defaultAgentPresetId: id })
+              showSettingsSaved(toast, t.saved)
+            }}
           >
             {t.setAsDefaultAgent}
           </Button>
@@ -394,6 +392,7 @@ function Detail({
           onChange={(enabled) =>
             run("toggle", async () => {
               await client.call("acp.updateAgentConfig", { id, enabled })
+              showSettingsSaved(toast, t.saved)
               await refresh(id)
             })
           }
@@ -467,7 +466,7 @@ function Detail({
         </details>
       )}
       {report && (
-        <div className={card}>
+        <SurfaceCard className="space-y-3 p-4">
           {report.checks.map((c) => (
             <div key={c.id} className={row}>
               <Dot tone={c.status === "pass" ? "done" : c.status} />
@@ -479,88 +478,90 @@ function Detail({
           <p>
             {t.model} · {report.modelsCount}　{t.mode} · {report.modesCount}
           </p>
-        </div>
+        </SurfaceCard>
       )}
-      <fieldset className={card} disabled={!!busy}>
-        <h3 className="font-semibold">{t.launchAndEnv}</h3>
-        <label className="block">
-          {t.commandOverride}
-          <input
-            className={field}
-            placeholder={t.commandOverridePlaceholder}
-            value={form.command}
-            onKeyDown={guard}
-            onChange={(e) => setDraft({ ...form, command: e.target.value })}
+      <SurfaceCard className="p-4">
+        <fieldset className="min-w-0 space-y-3" disabled={!!busy}>
+          <h3 className="font-semibold">{t.launchAndEnv}</h3>
+          <Field label={t.commandOverride}>
+            <Input
+              className="font-mono"
+              placeholder={t.commandOverridePlaceholder}
+              value={form.command}
+              onChange={(e) => setDraft({ ...form, command: e.target.value })}
+            />
+          </Field>
+          <Field label={t.argsOverride}>
+            <Input
+              className="font-mono"
+              value={form.args}
+              onChange={(e) => setDraft({ ...form, args: e.target.value })}
+            />
+          </Field>
+          <Policy
+            value={form.policy}
+            onChange={(policy) => setDraft({ ...form, policy })}
           />
-        </label>
-        <label className="block">
-          {t.argsOverride}
-          <input
-            className={field}
-            value={form.args}
-            onKeyDown={guard}
-            onChange={(e) => setDraft({ ...form, args: e.target.value })}
-          />
-        </label>
-        <Policy
-          value={form.policy}
-          onChange={(policy) => setDraft({ ...form, policy })}
-        />
-        <div>
-          <div className="flex items-center justify-between">
-            {t.envVars}
-            <Button size="sm" variant="ghost" onClick={() => setShow(!show)}>
-              {show ? t.hideSecrets : t.showSecrets}
+          <div>
+            <div className="flex items-center justify-between">
+              {t.envVars}
+              <Button size="sm" variant="ghost" onClick={() => setShow(!show)}>
+                {show ? t.hideSecrets : t.showSecrets}
+              </Button>
+            </div>
+            <Textarea
+              mono
+              aria-label={t.envVars}
+              spellCheck={false}
+              readOnly={!show}
+              value={
+                show
+                  ? form.env
+                  : form.env.replace(/^([^=\n]+=).*$/gm, "$1••••••")
+              }
+              onChange={(e) => setDraft({ ...form, env: e.target.value })}
+            />
+            <p className={muted}>{t.envVarsHint}</p>
+          </div>
+          {error && (
+            <p role="alert" className="text-status-fail-fg">
+              {error}
+            </p>
+          )}
+          <div className="flex justify-end gap-2 border-t border-hairline pt-3">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={!dirty}
+              onClick={() => {
+                setDraft(undefined)
+                setShow(false)
+              }}
+            >
+              {t.resetDefault}
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!dirty || (!!a.isCustom && !form.command.trim())}
+              onClick={save}
+            >
+              {t.save}
             </Button>
           </div>
-          <textarea
-            className={field}
-            aria-label={t.envVars}
-            spellCheck={false}
-            readOnly={!show}
-            value={
-              show ? form.env : form.env.replace(/^([^=\n]+=).*$/gm, "$1••••••")
-            }
-            onKeyDown={guard}
-            onChange={(e) => setDraft({ ...form, env: e.target.value })}
-          />
-          <p className={muted}>{t.envVarsHint}</p>
-        </div>
-        {error && (
-          <p role="alert" className="text-status-fail-fg">
-            {error}
-          </p>
-        )}
-        <div className="flex justify-end gap-2 border-t border-hairline pt-3">
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={!dirty}
-            onClick={() => {
-              setDraft(undefined)
-              setShow(false)
-            }}
-          >
-            {t.resetDefault}
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!dirty || (!!a.isCustom && !form.command.trim())}
-            onClick={save}
-          >
-            {t.save}
-          </Button>
-        </div>
-      </fieldset>
+        </fieldset>
+      </SurfaceCard>
       <NativeEditor id={id} path={a.nativeConfigPath} />
     </div>
   )
 }
 function NativeEditor({ id, path }: { id: string; path?: string }) {
-  const { client, t, toast, locale } = useApp()
+  const { client, t, toast } = useApp()
   const [file, setFile] = useState<NativeFile>()
-  const [content, setContent] = useState("")
+  const [rawDraft, setRawDraft] = useState<string>()
+  const editingRaw = rawDraft !== undefined
+  const preview =
+    file && !editingRaw ? maskSensitiveConfig(file.content) : undefined
   const [request, reload] = useState({ id })
   const [loading, setLoading] = useState(true)
   const [readError, setReadError] = useState("")
@@ -569,6 +570,7 @@ function NativeEditor({ id, path }: { id: string; path?: string }) {
     let active = true
     setLoading(true)
     setReadError("")
+    setRawDraft(undefined)
     async function read() {
       try {
         const data = await client.call<NativeFile>(
@@ -577,7 +579,7 @@ function NativeEditor({ id, path }: { id: string; path?: string }) {
         )
         if (active && data) {
           setFile(data)
-          setContent(data.content)
+          setRawDraft(undefined)
         }
       } catch (e) {
         if (active) setReadError(String(e))
@@ -592,7 +594,7 @@ function NativeEditor({ id, path }: { id: string; path?: string }) {
   }, [client, request])
   const location = file?.path ?? path
   return (
-    <section className={card}>
+    <SurfaceCard className="space-y-3 p-4">
       <h3 className="font-semibold">{t.nativeConfigFile}</h3>
       <div className={row}>
         <code className="break-all text-xs">{location}</code>
@@ -625,50 +627,95 @@ function NativeEditor({ id, path }: { id: string; path?: string }) {
           {t.reloadNativeConfig}
         </Button>
       </div>
-      {file && (
+      {file && preview && (
         <>
-          <textarea
+          <pre
+            data-testid="acp-native-config-preview"
+            className={`${previewStyle} min-h-[200px] max-h-96 overflow-auto whitespace-pre-wrap break-all`}
+          >
+            {preview.masked}
+          </pre>
+          <div className={row}>
+            {preview.redactedCount > 0 && (
+              <span className={muted}>{t.nativeConfigMasked}</span>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={!!busy || loading}
+              onClick={() =>
+                run("copy", async () => {
+                  await navigator.clipboard.writeText(preview.masked)
+                  toast.show({ title: t.copied, tone: "done" })
+                })
+              }
+            >
+              {t.copy}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="acp-native-config-reveal"
+              disabled={!!busy || loading}
+              onClick={() => setRawDraft(file.content)}
+            >
+              {t.nativeConfigReveal}
+            </Button>
+          </div>
+        </>
+      )}
+      {file && editingRaw && (
+        <>
+          <Textarea
             aria-label={t.nativeConfigFile}
-            className={`${field} min-h-[200px]`}
+            mono
+            className="min-h-[200px]"
             spellCheck={false}
             disabled={loading || !!busy}
-            value={content}
-            onKeyDown={guard}
-            onChange={(e) => setContent(e.target.value)}
+            value={rawDraft}
+            onChange={(e) => setRawDraft(e.target.value)}
           />
           <p className={muted}>{t.nativeConfigBackupNotice}</p>
-          <Button
-            variant="primary"
-            size="sm"
-            data-testid="save-native-config-button"
-            disabled={loading || !!busy || content === file.content}
-            onClick={() =>
-              run("write", async () => {
-                const result = await client.call<{ backedUp: boolean }>(
-                  "acp.writeNativeConfig",
-                  { id, content },
-                )
-                setFile({ ...file, content, exists: true })
-                toast.show({
-                  title: result.backedUp
-                    ? locale === "en"
-                      ? "Saved (backup created at .bak)"
-                      : "已保存（已备份至 .bak）"
-                    : t.saved,
-                  tone: "done",
+          <div className={row}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setRawDraft(undefined)}
+            >
+              {t.nativeConfigHide}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="save-native-config-button"
+              disabled={
+                loading ||
+                !!busy ||
+                rawDraft === file.content ||
+                rawDraft.includes(secretMask)
+              }
+              onClick={() =>
+                run("write", async () => {
+                  await client.call("acp.writeNativeConfig", {
+                    id,
+                    content: rawDraft,
+                  })
+                  setFile({ ...file, content: rawDraft, exists: true })
+                  setRawDraft(undefined)
+                  showSettingsSaved(toast, t.saved)
                 })
-              })
-            }
-          >
-            {t.saveNativeConfig}
-          </Button>
+              }
+            >
+              {t.saveNativeConfig}
+            </Button>
+          </div>
         </>
       )}
       {(readError || error) && (
         <p role="alert" className="text-status-fail-fg">
-          {readError || error}
+          {editingRaw ? readError || error : t.failed}
         </p>
       )}
-    </section>
+    </SurfaceCard>
   )
 }
