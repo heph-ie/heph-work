@@ -5,6 +5,16 @@ import type {
   PermissionPolicy,
 } from "@heph/protocol"
 import {
+  Button,
+  Input,
+  Select,
+  type SelectOption,
+  SettingsCard,
+  SettingsRow,
+  StatusBadge,
+  type StatusKind,
+} from "@heph/ui"
+import {
   Check,
   Eye,
   Pencil,
@@ -17,7 +27,7 @@ import { type ReactNode, useEffect, useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { formatRelativeTime } from "../lib/format.js"
-import { isImeCompositionKey } from "../lib/ime.js"
+
 import {
   type AccessLevel,
   accessLevelFromAgent,
@@ -27,9 +37,8 @@ import {
 } from "../lib/permissions.js"
 import { isActiveAgent, upsertEntity } from "../lib/project-helpers.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
-import { Select, type SelectOption } from "../primitives/Select.js"
-import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
+import { SettingsPage } from "./SettingsPreferencesView.js"
+import { showSettingsSaved } from "./settings-saved.js"
 
 function readResolution(gate: DecisionGate): {
   outcome: string | undefined
@@ -272,7 +281,7 @@ export function SettingsPermissionsView() {
     if (projectAgents.length === 0) {
       setError(null)
       setFeedback(t.saved)
-      toast.show({ title: t.saved, tone: "done" })
+      showSettingsSaved(toast, t.saved)
       return
     }
     setApplyingPreset(policy)
@@ -316,7 +325,7 @@ export function SettingsPermissionsView() {
         setError(failures.join("; "))
       } else {
         setFeedback(t.saved)
-        toast.show({ title: t.saved, tone: "done" })
+        showSettingsSaved(toast, t.saved)
       }
     } finally {
       setApplyingPreset(null)
@@ -348,7 +357,7 @@ export function SettingsPermissionsView() {
         stores.agent.set((prev) => upsertEntity(prev, updated))
       }
       setFeedback(t.saved)
-      toast.show({ title: t.saved, tone: "done" })
+      showSettingsSaved(toast, t.saved)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -379,385 +388,361 @@ export function SettingsPermissionsView() {
   const totalAgents = projectAgents.length
 
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col bg-surface"
-      data-testid="settings-permissions-view"
+    <SettingsPage
+      layout="form"
+      id="settings-permissions-view"
+      contentTestId="settings-permissions"
+      title={t.permissions}
+      subtitle={t.permissionsSubtitle}
+      actions={
+        workspaces.length > 0 ? (
+          <Select
+            align="right"
+            ariaLabel={t.projectLabel}
+            onChange={(next) => {
+              setSelectedWsId(next)
+              setFeedback(null)
+              setError(null)
+            }}
+            options={workspaceOptions}
+            size="sm"
+            testId="permissions-project-select"
+            value={effectiveWorkspaceId}
+            variant="field"
+          />
+        ) : null
+      }
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-8 py-8">
+      <Guardrails />
+
+      {error ? (
         <div
-          className="mx-auto flex w-full max-w-[820px] flex-col gap-6"
-          data-testid="settings-permissions"
+          className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+          data-testid="permissions-error"
+          role="alert"
         >
-          {/* Borderless page header */}
-          <header className="flex items-start justify-between gap-4">
-            <div className="min-w-0">
-              <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-ink-primary">
-                {t.permissions}
-              </h1>
-              <p className="mt-1 text-[13px] text-ink-secondary">
-                {t.permissionsSubtitle}
-              </p>
-            </div>
-            {workspaces.length > 0 ? (
-              <Select
-                align="right"
-                ariaLabel={t.projectLabel}
-                onChange={(next) => {
-                  setSelectedWsId(next)
-                  setFeedback(null)
-                  setError(null)
-                }}
-                options={workspaceOptions}
-                size="sm"
-                testId="permissions-project-select"
-                value={effectiveWorkspaceId}
-                variant="field"
-              />
-            ) : null}
-          </header>
-          <Guardrails />
-
-          {error ? (
-            <div
-              className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
-              data-testid="permissions-error"
-              role="alert"
-            >
-              {error}
-            </div>
-          ) : null}
-          {feedback ? (
-            <div
-              className="text-[12px] text-status-done-fg"
-              data-testid="permissions-feedback"
-            >
-              {feedback}
-            </div>
-          ) : null}
-
-          {workspaces.length === 0 ? (
-            <div className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline">
-              {t.noProjectSelected}
-            </div>
-          ) : (
-            <>
-              {/* Permission preset cards + Morandi 3-segment proportional bar */}
-              <section className="flex flex-col gap-3 rounded-[14px] bg-tray p-3 shadow-hairline">
-                <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
-                  {presets.map((preset) => {
-                    const isActive = activePreset === preset.policy
-                    const isApplying = applyingPreset === preset.policy
-                    const disabled =
-                      updatingAgentIds.size > 0 ||
-                      (applyingPreset !== null &&
-                        applyingPreset !== preset.policy)
-                    return (
-                      <div
-                        className="flex"
-                        data-testid={`preset-card-${preset.policy}`}
-                        key={preset.policy}
-                      >
-                        <button
-                          aria-pressed={isActive}
-                          className={`flex w-full cursor-pointer flex-col items-start justify-between gap-2 rounded-[10px] p-3.5 text-left transition-all duration-[var(--t-fast)] disabled:cursor-not-allowed disabled:opacity-50 ${
-                            isActive
-                              ? "bg-accent-soft/25 shadow-[inset_0_0_0_1.5px_var(--accent-bg)]"
-                              : "bg-surface shadow-hairline hover:bg-hover"
-                          }`}
-                          data-active={isActive || undefined}
-                          data-testid={`policy-preset-${preset.policy}`}
-                          disabled={disabled}
-                          onClick={() => {
-                            void applyPreset(preset.policy)
-                          }}
-                          type="button"
-                        >
-                          <div className="flex w-full items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink-primary">
-                              <span
-                                className={
-                                  isActive
-                                    ? "text-accent-text"
-                                    : "text-ink-muted"
-                                }
-                              >
-                                <PresetIcon policy={preset.policy} />
-                              </span>
-                              <span>{preset.title}</span>
-                            </span>
-                            {isApplying ? (
-                              <span className="h-2 w-2 animate-pulse rounded-full bg-accent" />
-                            ) : isActive ? (
-                              <span
-                                aria-hidden
-                                className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-accent text-accent-fg"
-                              >
-                                <Check
-                                  aria-hidden
-                                  size={10}
-                                  strokeWidth={1.75}
-                                />
-                              </span>
-                            ) : null}
-                          </div>
-                          <span className="text-[12px] leading-snug text-ink-secondary">
-                            {preset.description}
-                          </span>
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
-
-                {/* 3-segment Morandi proportional summary bar */}
-                <div
-                  className="flex flex-col gap-2 px-1 pt-0.5"
-                  data-testid="permissions-summary-bar"
-                >
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-secondary">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        aria-hidden
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ background: "var(--m-teal)" }}
-                      />
-                      <strong className="font-semibold tabular-nums text-ink-primary">
-                        {autonomyCounts.onItsOwn}
-                      </strong>
-                      <span>{t.onItsOwn}</span>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        aria-hidden
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ background: "var(--m-terracotta)" }}
-                      />
-                      <strong className="font-semibold tabular-nums text-ink-primary">
-                        {autonomyCounts.asksFirst}
-                      </strong>
-                      <span>{t.asksFirst}</span>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        aria-hidden
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ background: "var(--m-pewter)" }}
-                      />
-                      <strong className="font-semibold tabular-nums text-ink-primary">
-                        {autonomyCounts.readOnly}
-                      </strong>
-                      <span>{t.neverDoes}</span>
-                    </span>
-                  </div>
-                  <div className="flex h-1 w-full gap-0.5 overflow-hidden rounded-full bg-subtle">
-                    {totalAgents > 0 ? (
-                      <>
-                        {autonomyCounts.onItsOwn > 0 ? (
-                          <div
-                            className="h-full rounded-full transition-all duration-[var(--t-med)]"
-                            style={{
-                              flexGrow: autonomyCounts.onItsOwn,
-                              background: "var(--m-teal)",
-                            }}
-                          />
-                        ) : null}
-                        {autonomyCounts.asksFirst > 0 ? (
-                          <div
-                            className="h-full rounded-full transition-all duration-[var(--t-med)]"
-                            style={{
-                              flexGrow: autonomyCounts.asksFirst,
-                              background: "var(--m-terracotta)",
-                            }}
-                          />
-                        ) : null}
-                        {autonomyCounts.readOnly > 0 ? (
-                          <div
-                            className="h-full rounded-full transition-all duration-[var(--t-med)]"
-                            style={{
-                              flexGrow: autonomyCounts.readOnly,
-                              background: "var(--m-pewter)",
-                            }}
-                          />
-                        ) : null}
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              </section>
-
-              {/* Per-agent overrides table */}
-              <section className="flex flex-col gap-2">
-                <div className="flex items-center justify-between text-[12px] font-medium text-ink-muted">
-                  <span>{t.agentOverrides}</span>
-                  <span className="tabular-nums">{projectAgents.length}</span>
-                </div>
-                {projectAgents.length === 0 ? (
-                  <div className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline">
-                    {t.noActiveAgents}
-                  </div>
-                ) : (
-                  <div className="rounded-[12px] bg-surface shadow-hairline">
-                    <div className="grid grid-cols-[1fr_54px_164px_138px] items-center gap-3 border-b border-hairline px-4 py-2 text-[11px] font-medium text-ink-muted">
-                      <span>{t.agents}</span>
-                      <span aria-hidden />
-                      <span>{t.accessLevel}</span>
-                      <span>{t.hostToolsPolicy}</span>
-                    </div>
-                    {projectAgents.map((agent) => {
-                      const rowDisabled =
-                        applyingPreset !== null ||
-                        updatingAgentIds.has(agent.id)
-                      const level = accessLevelFromAgent(agent)
-                      return (
-                        <div
-                          className="grid grid-cols-[1fr_54px_164px_138px] items-center gap-3 border-b border-hairline px-4 py-2.5 last:border-b-0"
-                          data-testid={`permissions-agent-row-${agent.id}`}
-                          key={agent.id}
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <AgentAvatar
-                              avatar={agent.avatar}
-                              name={agent.name}
-                              providerId={agent.providerId}
-                              ringBg="var(--bg-surface)"
-                              size="sm"
-                            />
-                            <span className="truncate text-[13px] font-medium text-ink-primary">
-                              {agent.name}
-                            </span>
-                          </div>
-                          <AutonomyDots agent={agent} />
-                          <Select
-                            align="right"
-                            ariaLabel={`${agent.name} ${t.accessLevel}`}
-                            className="w-full"
-                            disabled={rowDisabled}
-                            onChange={(next) => {
-                              void updateAgentField(
-                                agent,
-                                agentFieldsFromAccessLevel(next),
-                              )
-                            }}
-                            options={accessOptions}
-                            size="sm"
-                            testId={`agent-policy-${agent.id}`}
-                            value={level}
-                            variant="field"
-                          />
-                          <Select
-                            align="right"
-                            ariaLabel={`${agent.name} ${t.hostToolsPolicy}`}
-                            className="w-full"
-                            disabled={rowDisabled}
-                            onChange={(next) => {
-                              void updateAgentField(agent, {
-                                hostToolsPolicy: next,
-                              })
-                            }}
-                            options={hostToolsOptions}
-                            size="sm"
-                            testId={`agent-host-tools-${agent.id}`}
-                            value={agent.hostToolsPolicy ?? "agent"}
-                            variant="field"
-                          />
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </section>
-
-              {/* Readonly guardrails ("Red lines") */}
-              <section className="rounded-[12px] bg-surface p-4 shadow-hairline">
-                <div className="pb-2 text-[12px] font-medium text-ink-muted">
-                  {t.readonlyRulesTitle}
-                </div>
-                <ul className="flex flex-col gap-1.5 text-[12.5px] text-ink-secondary">
-                  <li className="flex items-center gap-2">
-                    <span
-                      aria-hidden
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: "var(--status-fail-dot)" }}
-                    />
-                    <span>{t.readonlyRuleWrite}</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <span
-                      aria-hidden
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: "var(--status-warn-dot)" }}
-                    />
-                    <span>{t.readonlyRuleGate}</span>
-                  </li>
-                </ul>
-              </section>
-
-              {/* Resolved decision audit log */}
-              <section className="flex flex-col gap-2">
-                <div className="text-[12px] font-medium text-ink-muted">
-                  {t.resolvedGatesAudit}
-                </div>
-                {resolvedGates.length === 0 ? (
-                  <div
-                    className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline"
-                    data-testid="resolved-gates-empty"
-                  >
-                    {t.noResolvedGates}
-                  </div>
-                ) : (
-                  <div
-                    className="overflow-hidden rounded-[12px] bg-surface shadow-hairline"
-                    data-testid="resolved-gates-audit"
-                  >
-                    {resolvedGates.map((gate) => {
-                      const { outcome, note } = readResolution(gate)
-                      const badge = outcomeBadge(outcome)
-                      return (
-                        <div
-                          className="flex flex-col gap-1 border-b border-hairline px-4 py-2.5 last:border-b-0"
-                          data-testid={`audit-gate-${gate.id}`}
-                          key={gate.id}
-                        >
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="truncate text-[13px] font-medium text-ink-primary">
-                                {gate.title}
-                              </span>
-                              <span className="shrink-0 text-[11px] text-ink-muted">
-                                {gate.kind === "permission"
-                                  ? t.gatePermission
-                                  : t.gateQuestion}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <StatusBadge
-                                kind={badge.kind}
-                                label={badge.label}
-                              />
-                              <span className="text-[11px] text-ink-muted tabular-nums">
-                                {formatRelativeTime(
-                                  gate.resolvedAt ?? gate.createdAt,
-                                  locale,
-                                )}
-                              </span>
-                            </div>
-                          </div>
-                          {note ? (
-                            <div className="text-[12px] text-ink-secondary">
-                              {note}
-                            </div>
-                          ) : null}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </section>
-            </>
-          )}
+          {error}
         </div>
-      </div>
-    </div>
+      ) : null}
+      {feedback ? (
+        <div
+          className="text-[12px] text-status-done-fg"
+          data-testid="permissions-feedback"
+        >
+          {feedback}
+        </div>
+      ) : null}
+
+      {workspaces.length === 0 ? (
+        <div className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline">
+          {t.noProjectSelected}
+        </div>
+      ) : (
+        <>
+          {/* Permission preset cards + Morandi 3-segment proportional bar */}
+          <section className="flex flex-col gap-3 rounded-[14px] bg-tray p-3 shadow-hairline">
+            <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
+              {presets.map((preset) => {
+                const isActive = activePreset === preset.policy
+                const isApplying = applyingPreset === preset.policy
+                const disabled =
+                  updatingAgentIds.size > 0 ||
+                  (applyingPreset !== null && applyingPreset !== preset.policy)
+                return (
+                  <div
+                    className="flex"
+                    data-testid={`preset-card-${preset.policy}`}
+                    key={preset.policy}
+                  >
+                    <button
+                      aria-pressed={isActive}
+                      className={`flex w-full cursor-pointer flex-col items-start justify-between gap-2 rounded-[10px] p-3.5 text-left transition-all duration-[var(--t-fast)] disabled:cursor-not-allowed disabled:opacity-50 ${
+                        isActive
+                          ? "bg-accent-soft/25 shadow-[inset_0_0_0_1.5px_var(--accent-bg)]"
+                          : "bg-surface shadow-hairline hover:bg-hover"
+                      }`}
+                      data-active={isActive || undefined}
+                      data-testid={`policy-preset-${preset.policy}`}
+                      disabled={disabled}
+                      onClick={() => {
+                        void applyPreset(preset.policy)
+                      }}
+                      type="button"
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink-primary">
+                          <span
+                            className={
+                              isActive ? "text-accent-text" : "text-ink-muted"
+                            }
+                          >
+                            <PresetIcon policy={preset.policy} />
+                          </span>
+                          <span>{preset.title}</span>
+                        </span>
+                        {isApplying ? (
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-accent" />
+                        ) : isActive ? (
+                          <span
+                            aria-hidden
+                            className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-accent text-accent-fg"
+                          >
+                            <Check aria-hidden size={10} strokeWidth={1.75} />
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className="text-[12px] leading-snug text-ink-secondary">
+                        {preset.description}
+                      </span>
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+
+            {/* 3-segment Morandi proportional summary bar */}
+            <div
+              className="flex flex-col gap-2 px-1 pt-0.5"
+              data-testid="permissions-summary-bar"
+            >
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-secondary">
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ background: "var(--m-teal)" }}
+                  />
+                  <strong className="font-semibold tabular-nums text-ink-primary">
+                    {autonomyCounts.onItsOwn}
+                  </strong>
+                  <span>{t.onItsOwn}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ background: "var(--m-terracotta)" }}
+                  />
+                  <strong className="font-semibold tabular-nums text-ink-primary">
+                    {autonomyCounts.asksFirst}
+                  </strong>
+                  <span>{t.asksFirst}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ background: "var(--m-pewter)" }}
+                  />
+                  <strong className="font-semibold tabular-nums text-ink-primary">
+                    {autonomyCounts.readOnly}
+                  </strong>
+                  <span>{t.neverDoes}</span>
+                </span>
+              </div>
+              <div className="flex h-1 w-full gap-0.5 overflow-hidden rounded-full bg-subtle">
+                {totalAgents > 0 ? (
+                  <>
+                    {autonomyCounts.onItsOwn > 0 ? (
+                      <div
+                        className="h-full rounded-full transition-all duration-[var(--t-med)]"
+                        style={{
+                          flexGrow: autonomyCounts.onItsOwn,
+                          background: "var(--m-teal)",
+                        }}
+                      />
+                    ) : null}
+                    {autonomyCounts.asksFirst > 0 ? (
+                      <div
+                        className="h-full rounded-full transition-all duration-[var(--t-med)]"
+                        style={{
+                          flexGrow: autonomyCounts.asksFirst,
+                          background: "var(--m-terracotta)",
+                        }}
+                      />
+                    ) : null}
+                    {autonomyCounts.readOnly > 0 ? (
+                      <div
+                        className="h-full rounded-full transition-all duration-[var(--t-med)]"
+                        style={{
+                          flexGrow: autonomyCounts.readOnly,
+                          background: "var(--m-pewter)",
+                        }}
+                      />
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            </div>
+          </section>
+
+          {/* Per-agent overrides table */}
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[12px] font-medium text-ink-muted">
+              <span>{t.agentOverrides}</span>
+              <span className="tabular-nums">{projectAgents.length}</span>
+            </div>
+            {projectAgents.length === 0 ? (
+              <div className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline">
+                {t.noActiveAgents}
+              </div>
+            ) : (
+              <div className="rounded-[12px] bg-surface shadow-hairline">
+                <div className="grid grid-cols-[1fr_54px_164px_138px] items-center gap-3 border-b border-hairline px-4 py-2 text-[11px] font-medium text-ink-muted">
+                  <span>{t.agents}</span>
+                  <span aria-hidden />
+                  <span>{t.accessLevel}</span>
+                  <span>{t.hostToolsPolicy}</span>
+                </div>
+                {projectAgents.map((agent) => {
+                  const rowDisabled =
+                    applyingPreset !== null || updatingAgentIds.has(agent.id)
+                  const level = accessLevelFromAgent(agent)
+                  return (
+                    <div
+                      className="grid grid-cols-[1fr_54px_164px_138px] items-center gap-3 border-b border-hairline px-4 py-2.5 last:border-b-0"
+                      data-testid={`permissions-agent-row-${agent.id}`}
+                      key={agent.id}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <AgentAvatar
+                          avatar={agent.avatar}
+                          name={agent.name}
+                          providerId={agent.providerId}
+                          ringBg="var(--bg-surface)"
+                          size="sm"
+                        />
+                        <span className="truncate text-[13px] font-medium text-ink-primary">
+                          {agent.name}
+                        </span>
+                      </div>
+                      <AutonomyDots agent={agent} />
+                      <Select
+                        align="right"
+                        ariaLabel={`${agent.name} ${t.accessLevel}`}
+                        className="w-full"
+                        disabled={rowDisabled}
+                        onChange={(next) => {
+                          void updateAgentField(
+                            agent,
+                            agentFieldsFromAccessLevel(next),
+                          )
+                        }}
+                        options={accessOptions}
+                        size="sm"
+                        testId={`agent-policy-${agent.id}`}
+                        value={level}
+                        variant="field"
+                      />
+                      <Select
+                        align="right"
+                        ariaLabel={`${agent.name} ${t.hostToolsPolicy}`}
+                        className="w-full"
+                        disabled={rowDisabled}
+                        onChange={(next) => {
+                          void updateAgentField(agent, {
+                            hostToolsPolicy: next,
+                          })
+                        }}
+                        options={hostToolsOptions}
+                        size="sm"
+                        testId={`agent-host-tools-${agent.id}`}
+                        value={agent.hostToolsPolicy ?? "agent"}
+                        variant="field"
+                      />
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Readonly guardrails ("Red lines") */}
+          <section className="rounded-[12px] bg-surface p-4 shadow-hairline">
+            <div className="pb-2 text-[12px] font-medium text-ink-muted">
+              {t.readonlyRulesTitle}
+            </div>
+            <ul className="flex flex-col gap-1.5 text-[12.5px] text-ink-secondary">
+              <li className="flex items-center gap-2">
+                <span
+                  aria-hidden
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ background: "var(--status-fail-dot)" }}
+                />
+                <span>{t.readonlyRuleWrite}</span>
+              </li>
+              <li className="flex items-center gap-2">
+                <span
+                  aria-hidden
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ background: "var(--status-warn-dot)" }}
+                />
+                <span>{t.readonlyRuleGate}</span>
+              </li>
+            </ul>
+          </section>
+
+          {/* Resolved decision audit log */}
+          <section className="flex flex-col gap-2">
+            <div className="text-[12px] font-medium text-ink-muted">
+              {t.resolvedGatesAudit}
+            </div>
+            {resolvedGates.length === 0 ? (
+              <div
+                className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline"
+                data-testid="resolved-gates-empty"
+              >
+                {t.noResolvedGates}
+              </div>
+            ) : (
+              <div
+                className="overflow-hidden rounded-[12px] bg-surface shadow-hairline"
+                data-testid="resolved-gates-audit"
+              >
+                {resolvedGates.map((gate) => {
+                  const { outcome, note } = readResolution(gate)
+                  const badge = outcomeBadge(outcome)
+                  return (
+                    <div
+                      className="flex flex-col gap-1 border-b border-hairline px-4 py-2.5 last:border-b-0"
+                      data-testid={`audit-gate-${gate.id}`}
+                      key={gate.id}
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-[13px] font-medium text-ink-primary">
+                            {gate.title}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-ink-muted">
+                            {gate.kind === "permission"
+                              ? t.gatePermission
+                              : t.gateQuestion}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <StatusBadge kind={badge.kind} label={badge.label} />
+                          <span className="text-[11px] text-ink-muted tabular-nums">
+                            {formatRelativeTime(
+                              gate.resolvedAt ?? gate.createdAt,
+                              locale,
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                      {note ? (
+                        <div className="text-[12px] text-ink-secondary">
+                          {note}
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+    </SettingsPage>
   )
 }
 
@@ -767,7 +752,7 @@ const defaults = {
   gateTimeoutMinutes: 10,
 }
 function Guardrails() {
-  const { client, t } = useApp()
+  const { client, t, toast } = useApp()
   const [values, setValues] = useState(defaults)
   const [feedback, setFeedback] = useState("")
   const [busy, setBusy] = useState(false)
@@ -792,6 +777,7 @@ function Guardrails() {
       await client.call("settings.patch", next)
       setValues(next)
       setFeedback(t.saved)
+      showSettingsSaved(toast, t.saved)
     } catch (error) {
       setFeedback(String(error))
     } finally {
@@ -804,29 +790,25 @@ function Guardrails() {
     ["gateTimeoutMinutes", t.gateTimeoutMinutes, 120],
   ] as const
   return (
-    <section className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline">
-      <h2 className="font-semibold">{t.runtimeGuardrails}</h2>
+    <SettingsCard title={t.runtimeGuardrails}>
       {fields.map(([name, label, max]) => (
-        <label className="flex items-center justify-between" key={name}>
-          {label}
-          <input
+        <SettingsRow key={name} label={label}>
+          <Input
+            aria-label={label}
             type="number"
             min={1}
             max={max}
             disabled={busy}
-            className="w-20 rounded-md bg-canvas px-2 py-1"
+            className="max-w-20"
             value={Number.isNaN(values[name]) ? "" : values[name]}
             onChange={(e) => {
               setFeedback("")
               setValues({ ...values, [name]: e.target.valueAsNumber })
             }}
-            onKeyDown={(e) => {
-              if (isImeCompositionKey(e)) e.stopPropagation()
-            }}
           />
-        </label>
+        </SettingsRow>
       ))}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 px-4 py-3">
         <Button
           size="sm"
           disabled={
@@ -854,6 +836,6 @@ function Guardrails() {
           {feedback}
         </span>
       </div>
-    </section>
+    </SettingsCard>
   )
 }

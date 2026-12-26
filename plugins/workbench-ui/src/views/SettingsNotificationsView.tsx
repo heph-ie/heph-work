@@ -1,20 +1,21 @@
+import { Button, Switch } from "@heph/ui"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { playNotificationChime } from "../lib/preferences.js"
-import { Button } from "../primitives/Button.js"
-import { Switch } from "../primitives/Switch.js"
 import {
   PreferenceRow,
   SettingsCard,
   SettingsPage,
 } from "./SettingsPreferencesView.js"
+import { useSettingsPreferences } from "./settings-saved.js"
 
 function permissionStatus() {
   return typeof Notification === "undefined" ? null : Notification.permission
 }
 
 export function SettingsNotificationsView() {
-  const { t, preferences, updatePreferences } = useApp()
+  const { t } = useApp()
+  const { preferences, savePreference } = useSettingsPreferences()
   const [permission, setPermission] = useState(permissionStatus)
   async function request() {
     if (permissionStatus() !== "default") {
@@ -30,6 +31,7 @@ export function SettingsNotificationsView() {
   const enabled = preferences.notificationsEnabled
   return (
     <SettingsPage
+      layout="form"
       id="settings-notifications-view"
       title={t.settingsNotifications}
       subtitle={t.settingsNotificationsSubtitle}
@@ -62,7 +64,7 @@ export function SettingsNotificationsView() {
             ariaLabel={t.notificationsMaster}
             checked={enabled}
             onChange={(notificationsEnabled) => {
-              updatePreferences({ notificationsEnabled })
+              savePreference("notificationsEnabled", notificationsEnabled)
               if (notificationsEnabled) void request()
             }}
           />
@@ -80,7 +82,7 @@ export function SettingsNotificationsView() {
               ariaLabel={t[key]}
               disabled={!enabled}
               checked={preferences[key]}
-              onChange={(next) => updatePreferences({ [key]: next })}
+              onChange={(next) => savePreference(key, next)}
             />
           </PreferenceRow>
         ))}
@@ -101,7 +103,7 @@ export function SettingsNotificationsView() {
             ariaLabel={t.notificationSound}
             checked={preferences.notificationSound}
             onChange={(notificationSound) =>
-              updatePreferences({ notificationSound })
+              savePreference("notificationSound", notificationSound)
             }
           />
         </PreferenceRow>

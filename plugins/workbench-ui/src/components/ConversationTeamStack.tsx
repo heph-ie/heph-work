@@ -4,6 +4,7 @@ import type {
   Channel,
   Thread,
 } from "@heph/protocol"
+import { Select } from "@heph/ui"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -36,11 +37,18 @@ function useDismiss(close?: () => void) {
   useEffect(() => {
     if (!close) return
     function outside(e: MouseEvent) {
-      if (e.target instanceof Node && !ref.current?.contains(e.target))
-        close?.()
+      const root = ref.current
+      if (!(e.target instanceof Node) || root?.contains(e.target)) return
+      // The Select listbox is portalled outside the team popover.
+      const menuId = root
+        ?.querySelector('[role="combobox"]')
+        ?.getAttribute("aria-controls")
+      if (menuId && document.getElementById(menuId)?.contains(e.target)) return
+      close?.()
     }
     function handleEscape(e: KeyboardEvent) {
-      if (e.key === "Escape" && !isImeCompositionKey(e)) close?.()
+      if (e.key === "Escape" && !e.defaultPrevented && !isImeCompositionKey(e))
+        close?.()
     }
     document.addEventListener("mousedown", outside)
     document.addEventListener("keydown", handleEscape)
@@ -204,18 +212,18 @@ export function QuickAddAgentPopover({
                 }
               }}
             />
-            <select
-              className={field}
-              aria-label={t.agentPreset}
+            <Select
+              ariaLabel={t.agentPreset}
+              className="min-w-0"
+              size="sm"
+              disabled={busy}
               value={providerId}
-              onChange={(e) => setProvider(e.target.value)}
-            >
-              {Object.entries(PRESET_LABELS).map(([id, title]) => (
-                <option key={id} value={id}>
-                  {title}
-                </option>
-              ))}
-            </select>
+              onChange={setProvider}
+              options={Object.entries(PRESET_LABELS).map(([value, label]) => ({
+                value,
+                label,
+              }))}
+            />
             <button
               type="button"
               className={`${row} justify-center bg-hover`}
@@ -392,14 +400,19 @@ export function ConversationTeamStack({
                   {t.setLead}
                 </button>
               )}
-              <label className="flex items-center justify-between gap-2 p-2">
+              <div className="flex items-center justify-between gap-2 p-2">
                 {t.accessLevel}
-                <select
+                <Select
+                  ariaLabel={t.accessLevel}
+                  size="sm"
+                  className="min-w-0"
                   disabled={busy}
-                  className={field}
                   value={agent.permissionPolicy}
-                  onChange={(e) => {
-                    const permissionPolicy = e.target.value
+                  options={ACCESS_LEVELS.map((value) => ({
+                    value,
+                    label: accessLevelLabel(value, t),
+                  }))}
+                  onChange={(permissionPolicy) => {
                     void run(async () => {
                       const updated = await client.call<AgentProfile>(
                         "agent.update",
@@ -408,14 +421,8 @@ export function ConversationTeamStack({
                       stores.agent.set((prev) => upsertEntity(prev, updated))
                     })
                   }}
-                >
-                  {ACCESS_LEVELS.map((level) => (
-                    <option key={level} value={level}>
-                      {accessLevelLabel(level, t)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
               <button
                 type="button"
                 role="menuitem"

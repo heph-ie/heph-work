@@ -1,10 +1,19 @@
 import type { AgentProfile, Channel, Thread, Workspace } from "@heph/protocol"
+import {
+  Button,
+  Dialog,
+  Field,
+  Input,
+  isImeCompositionKey,
+  Select,
+  type SelectOption,
+  Textarea,
+} from "@heph/ui"
 import { ChevronRight } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useId, useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import type { Dictionary } from "../i18n/index.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   ACCESS_LEVELS,
   type AccessLevel,
@@ -14,8 +23,6 @@ import {
 } from "../lib/permissions.js"
 import { isActiveAgent } from "../lib/project-helpers.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "../primitives/AgentIcon.js"
-import { Button } from "../primitives/Button.js"
-import { Select, type SelectOption } from "../primitives/Select.js"
 import { CliOptionsProbeSection } from "./CliOptionsProbeSection.js"
 
 export type CreateEntityMode = "agent" | "channel"
@@ -107,18 +114,7 @@ export function CreateEntityModal({
     [t],
   )
 
-  useEffect(() => {
-    function handleWindowKeyDown(event: KeyboardEvent) {
-      if (isImeCompositionKey(event)) {
-        return
-      }
-      if (event.key === "Escape") {
-        onClose()
-      }
-    }
-    window.addEventListener("keydown", handleWindowKeyDown)
-    return () => window.removeEventListener("keydown", handleWindowKeyDown)
-  }, [onClose])
+  const formId = useId()
 
   async function ensureWorkspace(): Promise<Workspace> {
     if (activeWorkspace) {
@@ -233,29 +229,37 @@ export function CreateEntityModal({
       : accessLevelLabel(accessLevel, t)
 
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: modal backdrop
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/20"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) {
-          onClose()
-        }
-      }}
-      role="presentation"
+    <Dialog
+      open
+      onClose={onClose}
+      size="sm"
+      closeLabel={t.close}
+      title={mode === "agent" ? t.newAgent : t.newChannel}
+      footer={
+        <>
+          <Button onClick={onClose} size="sm" variant="ghost">
+            {t.cancel}
+          </Button>
+          <Button
+            data-testid="create-modal-submit"
+            loading={submitting}
+            size="sm"
+            form={formId}
+            type="submit"
+            variant="primary"
+          >
+            {submitting ? t.creating : t.create}
+          </Button>
+        </>
+      }
     >
       <form
-        className="w-[420px] max-w-[92vw] rounded-[var(--r-sheet)] bg-surface p-5 shadow-sheet"
+        id={formId}
         data-testid={`create-modal-${mode}`}
-        onKeyDown={(event) => {
-          // CJK IME guard (Red Line #6): swallow IME-confirm Enter.
-          if (isImeCompositionKey(event)) {
-            if (event.key === "Enter") {
-              event.preventDefault()
-            }
-            return
-          }
-          if (event.key === "Escape") {
-            onClose()
+        onKeyDownCapture={(event) => {
+          // Guard implicit submit before text controls stop IME propagation.
+          if (isImeCompositionKey(event) && event.key === "Enter") {
+            event.preventDefault()
           }
         }}
         onSubmit={(event) => {
@@ -263,32 +267,25 @@ export function CreateEntityModal({
           void handleSubmit()
         }}
       >
-        <div className="pb-3 text-[14px] font-semibold text-ink-primary">
-          {mode === "agent" ? t.newAgent : t.newChannel}
-        </div>
-
         {!activeWorkspace ? (
           <div className="mb-3 space-y-2 border-b border-hairline pb-3">
             <div className="text-[11px] font-medium uppercase tracking-wide text-ink-muted">
               {t.newWorkspace}
             </div>
-            <label className="block text-[12px] text-ink-secondary">
-              {t.workspaceName}
-              <input
-                className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 text-[13px] text-ink-primary outline-none"
+            <Field label={t.workspaceName}>
+              <Input
                 onChange={(event) => setWsName(event.target.value)}
                 value={wsName}
               />
-            </label>
-            <label className="block text-[12px] text-ink-secondary">
-              {t.workspacePath}
-              <input
-                className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 font-mono text-[12px] text-ink-primary outline-none"
+            </Field>
+            <Field label={t.workspacePath}>
+              <Input
+                className="font-mono"
                 onChange={(event) => setWsPath(event.target.value)}
                 placeholder="/path/to/repo"
                 value={wsPath}
               />
-            </label>
+            </Field>
           </div>
         ) : null}
 
@@ -325,31 +322,22 @@ export function CreateEntityModal({
               </div>
             </div>
 
-            <label className="block text-[12px] text-ink-secondary">
-              {t.agentName}
-              <input
-                className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 text-[13px] text-ink-primary outline-none shadow-hairline"
+            <Field label={t.agentName}>
+              <Input
                 data-testid="create-agent-name"
                 onChange={(event) => setAgentName(event.target.value)}
                 value={agentName}
               />
-            </label>
+            </Field>
 
-            <label className="block text-[12px] text-ink-secondary">
-              {t.instructions}
-              <textarea
-                className="mt-1 min-h-[60px] w-full resize-y rounded-[var(--r-sm)] bg-canvas px-2.5 py-1.5 text-[12px] leading-[1.45] text-ink-primary outline-none shadow-hairline"
+            <Field label={t.instructions}>
+              <Textarea
                 data-testid="create-agent-prompt"
                 onChange={(event) => setAgentPrompt(event.target.value)}
-                onKeyDown={(event) => {
-                  if (isImeCompositionKey(event) && event.key === "Enter") {
-                    event.preventDefault()
-                  }
-                }}
                 placeholder={t.systemPrompt}
                 value={agentPrompt}
               />
-            </label>
+            </Field>
 
             <div className="rounded-[var(--r-md)] bg-canvas/60 shadow-hairline">
               <button
@@ -413,16 +401,14 @@ export function CreateEntityModal({
           </div>
         ) : (
           <div className="space-y-3">
-            <label className="block text-[12px] text-ink-secondary">
-              {t.channelName}
-              <input
-                className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 text-[13px] text-ink-primary outline-none"
+            <Field label={t.channelName}>
+              <Input
                 data-testid="create-channel-name"
                 onChange={(event) => setChannelName(event.target.value)}
                 placeholder="architecture"
                 value={channelName}
               />
-            </label>
+            </Field>
             <div className="text-[12px] text-ink-secondary">
               <div className="pb-1.5">{t.selectMembers}</div>
               <div className="flex flex-wrap gap-1.5">
@@ -446,24 +432,22 @@ export function CreateEntityModal({
                 })}
               </div>
             </div>
-            <label className="block text-[12px] text-ink-secondary">
-              {t.selectLead}
-              <select
-                className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2 text-[12px] text-ink-primary outline-none"
-                onChange={(event) => setLeadId(event.target.value)}
+            <div className="grid gap-1.5 text-label">
+              <span className="font-medium">{t.selectLead}</span>
+              <Select
+                ariaLabel={t.selectLead}
+                className="w-full"
+                disabled={!memberIds.length}
+                placeholder={t.selectLead}
+                onChange={setLeadId}
                 value={
                   memberIds.includes(leadId) ? leadId : (memberIds[0] ?? "")
                 }
-              >
-                {agents
+                options={agents
                   .filter((agent) => memberIds.includes(agent.id))
-                  .map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.name}
-                    </option>
-                  ))}
-              </select>
-            </label>
+                  .map((agent) => ({ value: agent.id, label: agent.name }))}
+              />
+            </div>
           </div>
         )}
 
@@ -472,22 +456,7 @@ export function CreateEntityModal({
             {error}
           </div>
         ) : null}
-
-        <div className="mt-4 flex justify-end gap-2">
-          <Button onClick={onClose} size="sm" variant="ghost">
-            {t.cancel}
-          </Button>
-          <Button
-            data-testid="create-modal-submit"
-            loading={submitting}
-            size="sm"
-            type="submit"
-            variant="primary"
-          >
-            {submitting ? t.creating : t.create}
-          </Button>
-        </div>
       </form>
-    </div>
+    </Dialog>
   )
 }

@@ -1,26 +1,34 @@
+import {
+  Button,
+  Input,
+  Kbd,
+  SegmentedControl,
+  Select,
+  SettingsRow,
+} from "@heph/ui"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import { DEFAULT_PREFERENCES } from "../lib/preferences.js"
-import { Button } from "../primitives/Button.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
 import {
   PreferenceRow,
   SettingsCard,
   SettingsPage,
 } from "./SettingsPreferencesView.js"
+import { useSettingsPreferences } from "./settings-saved.js"
 
 export function SettingsChatView() {
-  const { preferences, updatePreferences, resetPreference, t, client } =
-    useApp()
+  const { t, client } = useApp()
+  const { preferences, savePreference, resetPreference } =
+    useSettingsPreferences()
   const shell = preferences.terminalShell
   const [editing, setEditing] = useState(false)
   const custom = editing || !["", "/bin/zsh", "/bin/bash"].includes(shell)
   const [draft, setDraft] = useState(custom ? shell : "")
   async function save(terminalShell: string) {
-    updatePreferences({ terminalShell })
     setEditing(false)
     setDraft(terminalShell)
+    if (terminalShell === shell) return
+    savePreference("terminalShell", terminalShell)
     try {
       await client.call("settings.patch", { defaultShell: terminalShell })
     } catch {
@@ -39,6 +47,7 @@ export function SettingsChatView() {
 
   return (
     <SettingsPage
+      layout="form"
       id="settings-chat-view"
       title={t.settingsChat}
       subtitle={t.settingsChatSubtitle}
@@ -56,7 +65,7 @@ export function SettingsChatView() {
           <SegmentedControl
             ariaLabel={t.sendShortcut}
             value={preferences.sendKey}
-            onChange={(sendKey) => updatePreferences({ sendKey })}
+            onChange={(sendKey) => savePreference("sendKey", sendKey)}
             options={[
               { value: "enter", label: t.sendKeyEnter },
               { value: "mod-enter", label: t.sendKeyModEnter },
@@ -77,7 +86,7 @@ export function SettingsChatView() {
             ariaLabel={t.toolTraceDefault}
             value={preferences.toolTraceDefault}
             onChange={(toolTraceDefault) =>
-              updatePreferences({ toolTraceDefault })
+              savePreference("toolTraceDefault", toolTraceDefault)
             }
             options={[
               { value: "collapsed", label: t.collapsed },
@@ -97,7 +106,7 @@ export function SettingsChatView() {
           <SegmentedControl
             ariaLabel={t.timeFormat}
             value={preferences.timeFormat}
-            onChange={(timeFormat) => updatePreferences({ timeFormat })}
+            onChange={(timeFormat) => savePreference("timeFormat", timeFormat)}
             options={[
               { value: "12h", label: t.timeFormat12h },
               { value: "24h", label: t.timeFormat24h },
@@ -111,34 +120,32 @@ export function SettingsChatView() {
           desc={t.terminalDefaultShellDesc}
           reset={custom || shell ? () => void save("") : undefined}
         >
-          <select
-            className="rounded-lg bg-surface px-3 py-1.5 text-sm text-ink-primary shadow-hairline"
-            aria-label={t.terminalDefaultShell}
+          <Select
+            ariaLabel={t.terminalDefaultShell}
             value={custom ? "__custom__" : shell}
-            onChange={(e) => {
-              const value = e.target.value
+            options={[
+              { value: "", label: t.shellSystemDefault },
+              { value: "/bin/zsh", label: "/bin/zsh" },
+              { value: "/bin/bash", label: "/bin/bash" },
+              { value: "__custom__", label: t.shellCustom },
+            ]}
+            onChange={(value) => {
               if (value === "__custom__") {
                 setEditing(true)
                 setDraft("")
               } else void save(value)
             }}
-          >
-            <option value="">{t.shellSystemDefault}</option>
-            <option>/bin/zsh</option>
-            <option>/bin/bash</option>
-            <option value="__custom__">{t.shellCustom}</option>
-          </select>
+          />
           {custom && (
             <div className="flex w-full items-center gap-2">
-              <input
-                className="min-w-0 flex-1 rounded-lg bg-surface px-3 py-2 font-mono text-xs text-ink-primary shadow-hairline"
+              <Input
+                className="flex-1 font-mono"
                 aria-label={t.shellCustom}
                 placeholder={t.shellCustomPlaceholder}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isImeCompositionKey(e)) return
-                  if (e.key === "Enter" && draft.trim()) {
+                onEnter={(e) => {
+                  if (draft.trim()) {
                     e.preventDefault()
                     void save(draft.trim())
                   }
@@ -155,33 +162,15 @@ export function SettingsChatView() {
           )}
         </PreferenceRow>
       </SettingsCard>
-      <section className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
-        <div className="border-b border-hairline px-4 py-2.5 text-[12px] font-medium text-ink-muted">
-          {t.shortcuts}
-        </div>
-        <div>
-          {shortcuts.map((entry) => (
-            <div
-              className="flex items-center justify-between border-b border-hairline px-4 py-2.5 last:border-b-0"
-              key={entry.label}
-            >
-              <span className="text-[13px] text-ink-secondary">
-                {entry.label}
-              </span>
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-primary">
-                {entry.keys.map((key) => (
-                  <kbd
-                    className="inline-flex h-5 min-w-5 items-center justify-center rounded-[5px] bg-tray px-1.5 shadow-hairline"
-                    key={key}
-                  >
-                    {key}
-                  </kbd>
-                ))}
-              </span>
-            </div>
-          ))}
-        </div>
-      </section>
+      <SettingsCard title={t.shortcuts}>
+        {shortcuts.map((entry) => (
+          <SettingsRow key={entry.label} label={entry.label}>
+            {entry.keys.map((key) => (
+              <Kbd key={key}>{key}</Kbd>
+            ))}
+          </SettingsRow>
+        ))}
+      </SettingsCard>
     </SettingsPage>
   )
 }

@@ -1,43 +1,35 @@
+import {
+  Button,
+  SegmentedControl,
+  SettingsCard,
+  type SettingsPageProps,
+  SettingsRow,
+  SettingsPage as UiSettingsPage,
+} from "@heph/ui"
 import { Monitor, Moon, Sun } from "lucide-react"
 import type { ReactNode } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
+import { dictionaryFor } from "../i18n/index.js"
 import { DEFAULT_PREFERENCES } from "../lib/preferences.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
+import { showSettingsSaved, useSettingsPreferences } from "./settings-saved.js"
 
+export { SettingsCard }
+
+// Reserve space above the scroll viewport for RightEdgeChrome.
 export function SettingsPage({
   id,
-  title,
-  subtitle,
-  children,
-}: {
-  id: string
-  title: string
-  subtitle: string
-  children: ReactNode
-}) {
+  contentTestId,
+  ...props
+}: SettingsPageProps & { id: string; contentTestId?: string }) {
   return (
     <div
       data-testid={id}
-      className="min-h-0 flex-1 overflow-y-auto bg-surface px-8 py-8"
+      className="min-h-0 min-w-0 flex-1 pt-8 text-ui text-ink-primary"
     >
-      <div className="mx-auto flex w-full max-w-[680px] flex-col gap-7">
-        <header>
-          <h1 className="text-[20px] font-semibold tracking-tight text-ink-primary">
-            {title}
-          </h1>
-          <p className="mt-1 text-[13px] text-ink-secondary">{subtitle}</p>
-        </header>
-        {children}
+      <div data-testid={contentTestId} className="h-full min-h-0">
+        <UiSettingsPage {...props} />
       </div>
     </div>
-  )
-}
-
-export function SettingsCard({ children }: { children: ReactNode }) {
-  return (
-    <section className="divide-y divide-hairline rounded-xl bg-surface shadow-hairline">
-      {children}
-    </section>
   )
 }
 
@@ -46,7 +38,7 @@ export function PreferenceRow({
   desc,
   reset,
   children,
-  disabled = false,
+  disabled,
 }: {
   label: string
   desc: string
@@ -56,44 +48,37 @@ export function PreferenceRow({
 }) {
   const { t } = useApp()
   return (
-    <div
-      className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 ${disabled ? "opacity-50" : ""}`}
+    <SettingsRow
+      label={label}
+      description={desc}
+      disabled={disabled}
+      reset={
+        reset && (
+          <Button variant="ghost" size="sm" onClick={reset}>
+            {t.resetDefault}
+          </Button>
+        )
+      }
     >
-      <div className="min-w-[180px] flex-1">
-        <div className="text-[13.5px] font-medium text-ink-primary">
-          {label}
-          {reset && (
-            <button
-              type="button"
-              className="ml-2 text-xs text-ink-muted hover:text-ink-primary"
-              onClick={reset}
-            >
-              {t.resetDefault}
-            </button>
-          )}
-        </div>
-        <div className="mt-0.5 text-xs text-ink-muted">{desc}</div>
-      </div>
       {children}
-    </div>
+    </SettingsRow>
   )
 }
 
 export function SettingsPreferencesView() {
-  const {
-    preferences,
-    updatePreferences,
-    resetPreference,
-    t,
-    locale,
-    setLocale,
-    theme,
-    streamWidth,
-    setStreamWidth,
-  } = useApp()
+  const { toast, t, locale, setLocale, theme, streamWidth, setStreamWidth } =
+    useApp()
 
-  const widthPreset: "standard" | "wide" | "full" =
-    streamWidth === "full" ? "full" : streamWidth >= 1000 ? "wide" : "standard"
+  const { preferences, savePreference, resetPreference } =
+    useSettingsPreferences()
+  const widthPreset =
+    streamWidth === "full"
+      ? "full"
+      : streamWidth === STREAM_WIDTH_DEFAULT
+        ? "standard"
+        : streamWidth === 1120
+          ? "wide"
+          : ""
 
   const languageHelper =
     locale === "zh-CN"
@@ -115,6 +100,7 @@ export function SettingsPreferencesView() {
 
   return (
     <SettingsPage
+      layout="form"
       id="settings-preferences-view"
       title={t.settingsAppearance}
       subtitle={t.settingsAppearanceSubtitle}
@@ -123,7 +109,11 @@ export function SettingsPreferencesView() {
         <PreferenceRow label={t.language} desc={languageHelper}>
           <SegmentedControl
             ariaLabel={t.language}
-            onChange={setLocale}
+            onChange={(next) => {
+              if (next === locale) return
+              setLocale(next)
+              showSettingsSaved(toast, dictionaryFor(next).saved)
+            }}
             options={[
               { value: "zh-CN", label: "简体中文" },
               { value: "en", label: "English" },
@@ -134,7 +124,11 @@ export function SettingsPreferencesView() {
         <PreferenceRow label={t.theme} desc={themeHelper}>
           <SegmentedControl
             ariaLabel={t.theme}
-            onChange={(next) => theme.setMode(next)}
+            onChange={(next) => {
+              if (next === theme.mode) return
+              theme.setMode(next)
+              showSettingsSaved(toast, t.saved)
+            }}
             options={[
               {
                 value: "system",
@@ -169,7 +163,7 @@ export function SettingsPreferencesView() {
           <SegmentedControl
             ariaLabel={t.uiDensity}
             value={preferences.density}
-            onChange={(density) => updatePreferences({ density })}
+            onChange={(density) => savePreference("density", density)}
             options={[
               { value: "compact", label: t.densityCompact },
               { value: "default", label: t.densityDefault },
@@ -194,9 +188,10 @@ export function SettingsPreferencesView() {
               label: `${size}px`,
             }))}
             onChange={(value) =>
-              updatePreferences({
-                monoFontSize: Number(value) as typeof preferences.monoFontSize,
-              })
+              savePreference(
+                "monoFontSize",
+                Number(value) as typeof preferences.monoFontSize,
+              )
             }
           />
         </PreferenceRow>
@@ -205,20 +200,30 @@ export function SettingsPreferencesView() {
           desc={t.readingWidthDesc}
           reset={
             streamWidth !== STREAM_WIDTH_DEFAULT
-              ? () => setStreamWidth(STREAM_WIDTH_DEFAULT)
+              ? () => {
+                  setStreamWidth(STREAM_WIDTH_DEFAULT)
+                  showSettingsSaved(toast, t.saved)
+                }
               : undefined
           }
         >
+          {widthPreset === "" && (
+            <span className="font-mono text-[12px] text-ink-secondary">
+              {streamWidth}px
+            </span>
+          )}
           <SegmentedControl
             ariaLabel={t.readingWidth}
             onChange={(next) => {
-              if (next === "full") {
-                setStreamWidth("full")
-              } else if (next === "wide") {
-                setStreamWidth(1120)
-              } else {
-                setStreamWidth(820)
-              }
+              if (next === widthPreset) return
+              setStreamWidth(
+                next === "full"
+                  ? "full"
+                  : next === "wide"
+                    ? 1120
+                    : STREAM_WIDTH_DEFAULT,
+              )
+              showSettingsSaved(toast, t.saved)
             }}
             options={[
               { value: "standard", label: t.widthStandard },

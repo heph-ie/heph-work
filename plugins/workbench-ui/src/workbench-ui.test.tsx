@@ -58,10 +58,11 @@ import {
   summarizeActivityEvent,
   summarizeToolTrace,
 } from "./lib/turn-event-format.js"
-import { NavService } from "./nav.js"
+import { LayoutState, NavService } from "./nav.js"
 import { AgentAvatar, MORANDI_AVATAR_TONES } from "./primitives/AgentAvatar.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "./primitives/AgentIcon.js"
 import { CommandMenu } from "./primitives/CommandMenu.js"
+import { createToastController, Toaster } from "./primitives/Toaster.js"
 import { DaemonRpcClient } from "./rpc-client.js"
 import { createStore, createWorkbenchStores } from "./stores.js"
 import { ChannelThreadView } from "./views/ChannelThreadView.js"
@@ -81,6 +82,7 @@ afterEach(() => {
   cleanup()
   window.localStorage.removeItem("heph.locale")
   window.localStorage.removeItem("heph.theme")
+  window.localStorage.removeItem("heph.preferences.v1")
 })
 
 const NOW = "2026-12-24T00:00:00.000Z"
@@ -955,12 +957,12 @@ describe("bilingual i18n toggle (zh-CN / en)", () => {
       screen.getByTestId("sidebar-settings-button").getAttribute("data-active"),
     ).toBe("true")
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "Preferences",
+      "Appearance",
     )
     expect(screen.getByTestId("settings-preferences-view")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "偏好设置",
+      "外观与排版",
     )
     fireEvent.click(screen.getByTestId("sidebar-back-button"))
     expect(
@@ -970,7 +972,7 @@ describe("bilingual i18n toggle (zh-CN / en)", () => {
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "Preferences",
+      "Appearance",
     )
   })
 })
@@ -2026,7 +2028,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
       confirm.mockRestore()
     }
   })
-  it("switches sidebar actions at 236px and opens Quick Add outside the scroll area", () => {
+  it("switches sidebar actions at 256px and opens Quick Add outside the scroll area", () => {
     const stores = createWorkbenchStores()
     seedProjectGraph(stores)
     renderApp(stores, mockClient(), <WorkbenchShell />)
@@ -2040,7 +2042,10 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
       fireEvent.mouseUp(window)
     }
     try {
-      resize(235)
+      resize(180)
+      expect(handle.getAttribute("aria-valuenow")).toBe("224")
+      expect(sidebar.dataset.compact).toBe("true")
+      resize(255)
       expect(sidebar.dataset.compact).toBe("true")
       fireEvent.click(screen.getByTestId("channel-compact-menu-ch_main"))
       const menu = within(screen.getByRole("menu"))
@@ -2051,7 +2056,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
         sidebar.contains(screen.getByTestId("quick-add-agent-popover")),
       ).toBe(false)
       fireEvent.keyDown(document, { key: "Escape" })
-      resize(236)
+      resize(256)
       expect(sidebar.dataset.compact).toBe("false")
       expect(
         within(screen.getByTestId("nav-channel-ch_main")).getAllByTestId(
@@ -2164,7 +2169,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
     expect(screen.getByTestId("nav-settings-daemon")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "偏好设置",
+      "外观与排版",
     )
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     fireEvent.click(screen.getByTestId("sidebar-back-button"))
@@ -3507,6 +3512,48 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
 })
 
 describe("Settings suite (Task 9)", () => {
+  it("shows one localized Saved toast only for explicit settings changes", () => {
+    const stores = createWorkbenchStores()
+    seedStores(stores)
+    renderApp(stores, mockClient(), <WorkbenchShell />)
+
+    const tab = (name: string) =>
+      fireEvent.click(screen.getByRole("tab", { name }))
+    const saved = (title: string) => {
+      const card = within(screen.getByTestId("toaster")).getByRole("status")
+      expect(card.getAttribute("data-toast-id")).toBe("settings-saved")
+      expect(card.getAttribute("data-tone")).toBe("done")
+      expect(card.textContent).toBe(title)
+      return card
+    }
+    const dismiss = () =>
+      fireEvent.click(within(screen.getByTestId("toaster")).getByRole("button"))
+
+    fireEvent.click(screen.getByTestId("sidebar-settings-button"))
+    expect(screen.queryByTestId("toaster")).toBeNull()
+    tab("English")
+    expect(screen.queryByTestId("toaster")).toBeNull()
+    tab("简体中文")
+    saved("已保存")
+    dismiss()
+    tab(zhCN.themeDark)
+    const card = saved("已保存")
+    tab("English")
+    expect(saved("Saved")).toBe(card)
+    dismiss()
+
+    fireEvent.click(screen.getByTestId("nav-settings-chat"))
+    expect(screen.queryByTestId("toaster")).toBeNull()
+    tab("24-hour")
+    saved("Saved")
+    dismiss()
+
+    fireEvent.click(screen.getByTestId("nav-settings-notifications"))
+    expect(screen.queryByTestId("toaster")).toBeNull()
+    fireEvent.click(screen.getByRole("switch", { name: "Notification sound" }))
+    saved("Saved")
+  })
+
   it("SettingsPreferencesView toggles zh-CN/en and theme mode", () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
@@ -7764,6 +7811,35 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     },
   )
 
+  it("keeps Settings navigation expanded and provides an icon-only Back button", () => {
+    const stores = createWorkbenchStores()
+    seedStores(stores, { channelKind: "channel" })
+    const layout = new LayoutState()
+    render(
+      <AppProvider client={mockClient()} shellLayout={layout} stores={stores}>
+        <WorkbenchShell />
+      </AppProvider>,
+    )
+    const collapsed = () => screen.getByTestId("sidebar").dataset.collapsed
+    fireEvent.click(screen.getByTestId("sidebar-toggle"))
+    expect(collapsed()).toBe("true")
+    fireEvent.click(screen.getByTestId("sidebar-settings-button"))
+    expect(collapsed()).toBe("false")
+    expect(screen.queryByTestId("sidebar-toggle")).toBeNull()
+    const back = screen.getByTestId("sidebar-back-button")
+    expect(screen.getByRole("button", { name: en.backToApp })).toBe(back)
+    expect(back.title).toBe(en.backToApp)
+    expect(back.textContent).toBe("")
+    expect(back.querySelector("svg")).toBeTruthy()
+    act(() => layout.toggleSidebar())
+    act(() => layout.toggleSidebar())
+    expect(collapsed()).toBe("false")
+    fireEvent.click(back)
+    expect(screen.queryByTestId("sidebar-back-button")).toBeNull()
+    expect(screen.getByTestId("sidebar-toggle")).toBeTruthy()
+    expect(collapsed()).toBe("true")
+  })
+
   it("renders macOS inset sidebar & sheet header aligned with traffic lights without brand chrome", () => {
     const g = globalThis as { __HEPH_DESKTOP__?: unknown }
     const previous = g.__HEPH_DESKTOP__
@@ -7835,3 +7911,72 @@ function DraftRoute() {
   const { route } = useApp()
   return <output data-testid="draft-route">{JSON.stringify(route)}</output>
 }
+
+describe("Toaster", () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("updates a body portal card in place and restarts its deadline", () => {
+    vi.useFakeTimers()
+    const controller = createToastController()
+    render(<Toaster controller={controller} />)
+    const input = { id: "settings-saved", durationMs: 2000 }
+    act(() => {
+      controller.show({
+        ...input,
+        title: "Saving",
+        description: "Pending",
+        tone: "warn",
+      })
+    })
+    expect(screen.getByTestId("toaster").parentElement).toBe(document.body)
+    const card = screen.getByRole("status")
+    act(() => {
+      vi.advanceTimersByTime(1500)
+      controller.show({ ...input, title: "Saved", tone: "done" })
+    })
+    expect(screen.getByRole("status")).toBe(card)
+    expect(card.dataset.toastId).toBe(input.id)
+    expect(card.dataset.tone).toBe("done")
+    expect(card.textContent).toBe("Saved")
+    act(() => {
+      vi.advanceTimersByTime(1999)
+    })
+    expect(screen.getByRole("status")).toBe(card)
+    act(() => {
+      vi.advanceTimersByTime(1)
+    })
+    expect(screen.queryByTestId("toaster")).toBeNull()
+  })
+
+  it("resumes the remaining time only after hover and focus both end", () => {
+    vi.useFakeTimers()
+    const controller = createToastController()
+    render(<Toaster controller={controller} />)
+    act(() => {
+      controller.show({ title: "Saved", durationMs: 2000 })
+      vi.advanceTimersByTime(1500)
+    })
+    const card = screen.getByRole("status")
+    const button = within(card).getByRole("button")
+    fireEvent.mouseEnter(card)
+    act(() => {
+      vi.advanceTimersByTime(3000)
+    })
+    fireEvent.focus(button)
+    fireEvent.mouseLeave(card)
+    act(() => {
+      vi.advanceTimersByTime(3000)
+    })
+    fireEvent.blur(button)
+    act(() => {
+      vi.advanceTimersByTime(499)
+    })
+    expect(screen.getByRole("status")).toBe(card)
+    act(() => {
+      vi.advanceTimersByTime(1)
+    })
+    expect(screen.queryByTestId("toaster")).toBeNull()
+  })
+})

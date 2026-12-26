@@ -1,19 +1,27 @@
+import {
+  Button,
+  Input,
+  SegmentedControl,
+  SettingsCard,
+  SettingsRow,
+  StatusBadge,
+  type StatusKind,
+  SurfaceCard,
+} from "@heph/ui"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { DaemonSwitcher } from "../components/DaemonSwitcher.js"
-import { SheetHeader } from "../components/SheetHeader.js"
 import { useStore } from "../hooks.js"
-import { Button } from "../primitives/Button.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
-import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import type { ConnectionState } from "../stores.js"
+import { SettingsPage } from "./SettingsPreferencesView.js"
+import { showSettingsSaved } from "./settings-saved.js"
 
 /**
  * Daemon view: connection status, endpoint URL/label (never exposes
  * credentials), and inline `Switch daemon` trigger reusing `DaemonSwitcher`.
  */
 export function SettingsDaemonView() {
-  const { stores, t } = useApp()
+  const { stores, t, toast } = useApp()
   const daemon = useStore(stores.daemon)
   const [switcherOpen, setSwitcherOpen] = useState(false)
 
@@ -42,73 +50,58 @@ export function SettingsDaemonView() {
   const badge = statusMeta(daemon.state)
 
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col"
-      data-testid="settings-daemon-view"
+    <SettingsPage
+      layout="form"
+      id="settings-daemon-view"
+      title={t.daemon}
+      actions={
+        <Button
+          data-testid="settings-daemon-switch-button"
+          onClick={() => setSwitcherOpen(true)}
+          size="sm"
+          variant="secondary"
+        >
+          {t.daemonSwitch}
+        </Button>
+      }
     >
-      <SheetHeader
-        actions={
-          <Button
-            data-testid="settings-daemon-switch-button"
-            onClick={() => setSwitcherOpen(true)}
-            size="sm"
-            variant="secondary"
-          >
-            {t.daemonSwitch}
-          </Button>
-        }
-        left={
-          <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
-            {t.daemon}
+      <SettingsCard>
+        <SettingsRow label={t.connectionStatus}>
+          <span data-testid="daemon-status-badge">
+            <StatusBadge kind={badge.kind} label={badge.label} />
           </span>
-        }
-      />
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
-        <div className="mx-auto flex w-full max-w-[720px] flex-col gap-4">
-          <section className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
-            <div className="flex items-center justify-between gap-4 border-b border-hairline px-4 py-3">
-              <span className="text-[13px] text-ink-secondary">
-                {t.connectionStatus}
-              </span>
-              <span data-testid="daemon-status-badge">
-                <StatusBadge kind={badge.kind} label={badge.label} />
-              </span>
-            </div>
-            {daemon.endpoint?.label ? (
-              <div className="flex items-center justify-between gap-4 border-b border-hairline px-4 py-3">
-                <span className="text-[13px] text-ink-secondary">
-                  {t.daemonLabel}
-                </span>
-                <span className="text-[13px] font-medium text-ink-primary">
-                  {daemon.endpoint.label}
-                </span>
-              </div>
-            ) : null}
-            <div className="flex items-center justify-between gap-4 px-4 py-3">
-              <span className="shrink-0 text-[13px] text-ink-secondary">
-                {t.endpointUrl}
-              </span>
-              <span
-                className="truncate font-mono text-[12px] text-ink-primary"
-                data-testid="daemon-endpoint-url"
-              >
-                {daemon.endpoint?.url ?? t.noEndpointConfigured}
-              </span>
-            </div>
-          </section>
+        </SettingsRow>
+        {daemon.endpoint?.label ? (
+          <SettingsRow label={t.daemonLabel}>
+            <span className="text-[13px] font-medium text-ink-primary">
+              {daemon.endpoint.label}
+            </span>
+          </SettingsRow>
+        ) : null}
+        <SettingsRow label={t.endpointUrl}>
+          <span
+            className="truncate font-mono text-[12px] text-ink-primary"
+            data-testid="daemon-endpoint-url"
+          >
+            {daemon.endpoint?.url ?? t.noEndpointConfigured}
+          </span>
+        </SettingsRow>
+      </SettingsCard>
 
-          <Diagnostics key={daemon.endpoint?.url} />
-          {daemon.missedEvents ? (
-            <div className="rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg">
-              {t.missedEvents}
-            </div>
-          ) : null}
+      <Diagnostics key={daemon.endpoint?.url} />
+      {daemon.missedEvents ? (
+        <div className="rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg">
+          {t.missedEvents}
         </div>
-      </div>
-      {switcherOpen ? (
-        <DaemonSwitcher onClose={() => setSwitcherOpen(false)} />
       ) : null}
-    </div>
+
+      {switcherOpen ? (
+        <DaemonSwitcher
+          onSaved={() => showSettingsSaved(toast, t.saved)}
+          onClose={() => setSwitcherOpen(false)}
+        />
+      ) : null}
+    </SettingsPage>
   )
 }
 
@@ -179,14 +172,13 @@ function Diagnostics() {
       setBusy(false)
     }
   }
-  const card =
-    "grid min-w-0 gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline"
+  const card = "grid min-w-0 gap-3 p-4"
   const count = (n: number) =>
     locale === "en" ? n + (n === 1 ? " file" : " files") : `${n} 个文件`
   return (
     <>
       {paths && (
-        <section className={card}>
+        <SurfaceCard className={card}>
           <h2 className="font-semibold">{t.dataPaths}</h2>
           {(
             [
@@ -196,7 +188,12 @@ function Diagnostics() {
           ).map(([label, path]) => (
             <div key={label} className="flex items-center gap-3">
               <span>{label}</span>
-              <code className="flex-1 break-all text-xs">{path}</code>
+              <Input
+                readOnly
+                aria-label={label}
+                className="flex-1 font-mono"
+                value={path}
+              />
               <Button
                 size="sm"
                 variant="ghost"
@@ -206,10 +203,10 @@ function Diagnostics() {
               </Button>
             </div>
           ))}
-        </section>
+        </SurfaceCard>
       )}
       {stats && (
-        <section className={card}>
+        <SurfaceCard className={card}>
           <h2 className="font-semibold">{t.storageAndCache}</h2>
           {(
             [
@@ -243,9 +240,9 @@ function Diagnostics() {
             </Button>
             <span role="status">{feedback}</span>
           </div>
-        </section>
+        </SurfaceCard>
       )}
-      <section className={card}>
+      <SurfaceCard className={card}>
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="mr-auto font-semibold">{t.daemonLogs}</h2>
           <SegmentedControl
@@ -263,7 +260,7 @@ function Diagnostics() {
           </Button>
         </div>
         <LogBox key={tick} level={level} />
-      </section>
+      </SurfaceCard>
     </>
   )
 }

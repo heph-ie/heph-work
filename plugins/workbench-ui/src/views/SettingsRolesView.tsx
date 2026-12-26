@@ -2,11 +2,21 @@ import type {
   AgentAvatar as AgentAvatarModel,
   AgentTemplate,
 } from "@heph/protocol"
+import {
+  Button,
+  Drawer,
+  EmptyState,
+  Field,
+  Input,
+  Select,
+  Textarea,
+} from "@heph/ui"
+import { Users } from "lucide-react"
 import { useEffect, useState } from "react"
+import { flushSync } from "react-dom"
 import { useApp } from "../app-context.js"
 import { AvatarPicker } from "../components/AvatarPicker.js"
 import { CliOptionsProbeSection } from "../components/CliOptionsProbeSection.js"
-import { SheetHeader } from "../components/SheetHeader.js"
 import { useStore } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
@@ -26,8 +36,8 @@ import {
 } from "../lib/project-helpers.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "../primitives/AgentIcon.js"
-import { Button } from "../primitives/Button.js"
-import { Select } from "../primitives/Select.js"
+import { SettingsPage } from "./SettingsPreferencesView.js"
+import { showSettingsSaved } from "./settings-saved.js"
 
 interface PresetProbeResult {
   id: string
@@ -84,7 +94,7 @@ function draftFromTemplate(tpl: AgentTemplate): DraftAgentForm {
 }
 
 export function SettingsRolesView() {
-  const { client, stores, t, locale } = useApp()
+  const { client, stores, t, locale, toast } = useApp()
   const templates = useStore(stores.agentTemplate)
   const workspaces = useStore(stores.workspace)
   const [draft, setDraft] = useState<DraftAgentForm | null>(null)
@@ -127,21 +137,26 @@ export function SettingsRolesView() {
     setError("")
     setDraft(next)
   }
-  async function mutate(action: () => Promise<void>) {
+  async function mutate(action: () => Promise<() => void>) {
     setSaving(true)
     setError("")
     try {
-      await action()
-      edit(null)
+      const publish = await action()
+      // The external store publishes synchronously. Enable the list and
+      // close the drawer in the same commit as the changed card.
+      flushSync(() => {
+        edit(null)
+        setSaving(false)
+        publish()
+      })
     } catch (e) {
       setError(String(e))
-    } finally {
       setSaving(false)
     }
   }
   async function remove(id: string) {
     await client.call("agentTemplate.delete", { id })
-    stores.agentTemplate.set((prev) => removeEntity(prev, id))
+    return () => stores.agentTemplate.set((prev) => removeEntity(prev, id))
   }
   async function save(form: DraftAgentForm) {
     const {
@@ -173,7 +188,10 @@ export function SettingsRolesView() {
         })
       : await client.call<AgentTemplate>("agentTemplate.create", payload)
     writeAgentSessionPrefs(saved.id, { modelId, thoughtLevel })
-    stores.agentTemplate.set((prev) => upsertEntity(prev, saved))
+    return () => {
+      stores.agentTemplate.set((prev) => upsertEntity(prev, saved))
+      showSettingsSaved(toast, t.saved)
+    }
   }
   const title = locale === "en" ? "New template" : "新建模板"
   const create = (
@@ -198,237 +216,96 @@ export function SettingsRolesView() {
     </p>
   )
   return (
-    <div
-      data-testid="settings-roles-view"
-      className="flex min-h-0 min-w-0 flex-1 flex-col text-[13px] text-ink-primary"
+    <SettingsPage
+      layout="wide"
+      id="settings-roles-view"
+      title={t.settingsRoles}
+      subtitle={t.settingsRolesDesc}
+      actions={templates.length ? create : null}
     >
-      <SheetHeader
-        left={
-          <div>
-            <h2 className="font-semibold">{t.settingsRoles}</h2>
-            <p className="text-xs text-ink-secondary">{t.settingsRolesDesc}</p>
-          </div>
-        }
-        actions={templates.length ? create : null}
-      />
-      <div className="relative flex min-h-0 flex-1">
-        <div inert={!!draft} className="min-w-0 flex-1 overflow-y-auto p-5">
-          <div className="mx-auto max-w-[920px] space-y-3">
-            {!draft && alert}
-            {!templates.length && (
-              <div className="flex flex-col items-center gap-3 py-16 text-ink-secondary">
-                {t.noTemplates}
-                {create}
-              </div>
-            )}
-            {templates.map((tpl) => (
-              <div
-                key={tpl.id}
-                className="flex items-center gap-2 rounded-xl bg-surface pr-3 shadow-hairline"
-              >
-                <button
-                  type="button"
-                  disabled={saving}
-                  data-testid={`settings-role-card-${tpl.id}`}
-                  onClick={() => edit(draftFromTemplate(tpl))}
-                  className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-4 text-left hover:bg-hover"
-                >
-                  <AgentAvatar
-                    name={tpl.name}
-                    avatar={tpl.avatar}
-                    providerId={tpl.providerId}
-                    size="lg"
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-semibold">
-                      {tpl.name}
-                    </span>
-                    <span className="block truncate text-xs text-ink-secondary">
-                      {tpl.description}
-                    </span>
-                    <span className="mt-1 flex flex-wrap gap-2 text-[11px] text-ink-secondary">
-                      <span className="rounded bg-subtle px-1.5">
-                        {providers.get(tpl.providerId)?.label ??
-                          PRESET_LABELS[tpl.providerId] ??
-                          tpl.providerId}
-                      </span>
-                      <span className="rounded-full px-2 shadow-hairline">
-                        {accessLevelLabel(accessLevelFromAgent(tpl), t)}
-                      </span>
-                    </span>
-                  </span>
-                </button>
-                {confirm === tpl.id ? (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={saving}
-                      onClick={() => edit(null)}
-                    >
-                      {t.cancel}
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={saving}
-                      onClick={() => mutate(() => remove(tpl.id))}
-                    >
-                      {t.confirmRemove}
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={saving}
-                    data-testid={`settings-role-delete-${tpl.id}`}
-                    onClick={() => setConfirm(tpl.id)}
-                  >
-                    {t.delete}
-                  </Button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-        {draft && (
-          <aside className="max-sm:absolute max-sm:inset-y-0 max-sm:right-0 flex w-[400px] max-w-full flex-col border-l border-hairline bg-surface">
-            <h3 className="border-b border-hairline p-4 font-semibold">
-              {draft.id ? t.editAgent : title}
-            </h3>
-            <fieldset
+      <div inert={!!draft} className="space-y-3">
+        {!draft && alert}
+        {!templates.length && (
+          <EmptyState
+            icon={<Users size={32} />}
+            title={t.noTemplates}
+            action={create}
+          />
+        )}
+        {templates.map((tpl) => (
+          <div
+            key={tpl.id}
+            className="flex items-center gap-2 rounded-xl bg-surface pr-3 shadow-hairline"
+          >
+            <button
+              type="button"
               disabled={saving}
-              className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto p-4"
-              onKeyDown={(event) => {
-                if (isImeCompositionKey(event)) event.stopPropagation()
-              }}
+              data-testid={`settings-role-card-${tpl.id}`}
+              onClick={() => edit(draftFromTemplate(tpl))}
+              className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-4 text-left hover:bg-hover"
             >
-              <AvatarPicker
-                name={draft.name || draft.providerId}
-                onChange={(avatar) => setDraft({ ...draft, avatar })}
-                providerId={draft.providerId}
-                value={draft.avatar}
+              <AgentAvatar
+                name={tpl.name}
+                avatar={tpl.avatar}
+                providerId={tpl.providerId}
+                size="lg"
               />
-
-              <label className="block text-[12px] text-ink-secondary">
-                {t.agentName}
-                <input
-                  className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 text-[13px] text-ink-primary outline-none shadow-hairline"
-                  required
-                  data-testid="settings-role-name-input"
-                  onChange={(event) =>
-                    setDraft({ ...draft, name: event.target.value })
-                  }
-                  value={draft.name}
-                />
-              </label>
-
-              <div className="text-[12px] text-ink-secondary">
-                <div className="pb-1">{t.agentPreset}</div>
-                <Select
-                  ariaLabel={t.agentPreset}
-                  className="w-full"
-                  onChange={(providerId) =>
-                    setDraft({
-                      ...draft,
-                      providerId,
-                      modelId: undefined,
-                      thoughtLevel: undefined,
-                    })
-                  }
-                  options={providerSelectOptions}
-                  size="md"
-                  testId="settings-role-provider-select"
-                  value={draft.providerId}
-                  variant="field"
-                />
-              </div>
-
-              <label className="block text-[12px] text-ink-secondary">
-                {t.description}
-                <input
-                  className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 text-[12.5px] text-ink-primary outline-none shadow-hairline"
-                  data-testid="settings-role-description-input"
-                  onChange={(event) =>
-                    setDraft({ ...draft, description: event.target.value })
-                  }
-                  value={draft.description}
-                />
-              </label>
-
-              <label className="block text-[12px] text-ink-secondary">
-                {t.systemPrompt}
-                <textarea
-                  className="mt-1 min-h-[120px] w-full resize-y rounded-[var(--r-sm)] bg-canvas px-2.5 py-2 font-mono text-[12px] leading-[1.5] text-ink-primary outline-none shadow-hairline"
-                  data-testid="settings-role-prompt-input"
-                  onChange={(event) =>
-                    setDraft({ ...draft, systemPrompt: event.target.value })
-                  }
-                  value={draft.systemPrompt}
-                />
-              </label>
-
-              <div>
-                {t.accessLevel}
-                <Select<AccessLevel>
-                  ariaLabel={t.accessLevel}
-                  className="w-full"
-                  variant="field"
-                  value={draft.accessLevel}
-                  options={ACCESS_LEVELS.map((value) => ({
-                    value,
-                    label: accessLevelLabel(value, t),
-                  }))}
-                  onChange={(accessLevel) =>
-                    setDraft({ ...draft, accessLevel })
-                  }
-                />
-              </div>
-              <div>
-                {t.hostToolsPolicy}
-                <Select<DraftAgentForm["hostToolsPolicy"]>
-                  ariaLabel={t.hostToolsPolicy}
-                  className="w-full"
-                  variant="field"
-                  value={draft.hostToolsPolicy}
-                  options={[
-                    // Template updates preserve omitted fields and cannot clear an explicit policy.
-                    {
-                      value: "auto",
-                      label: "auto",
-                      disabled: !!templates.find((tpl) => tpl.id === draft.id)
-                        ?.hostToolsPolicy,
-                    },
-                    { value: "cli_only", label: t.hostToolsAgent },
-                    { value: "host_tools", label: t.hostToolsHost },
-                  ]}
-                  onChange={(hostToolsPolicy) =>
-                    setDraft({ ...draft, hostToolsPolicy })
-                  }
-                />
-              </div>
-              <details
-                open={advanced}
-                onToggle={(e) => setAdvanced(e.currentTarget.open)}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-semibold">{tpl.name}</span>
+                <span className="block truncate text-xs text-ink-secondary">
+                  {tpl.description}
+                </span>
+                <span className="mt-1 flex flex-wrap gap-2 text-[11px] text-ink-secondary">
+                  <span className="rounded bg-subtle px-1.5">
+                    {providers.get(tpl.providerId)?.label ??
+                      PRESET_LABELS[tpl.providerId] ??
+                      tpl.providerId}
+                  </span>
+                  <span className="rounded-full px-2 shadow-hairline">
+                    {accessLevelLabel(accessLevelFromAgent(tpl), t)}
+                  </span>
+                </span>
+              </span>
+            </button>
+            {confirm === tpl.id ? (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={() => edit(null)}
+                >
+                  {t.cancel}
+                </Button>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => mutate(() => remove(tpl.id))}
+                >
+                  {t.confirmRemove}
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={saving}
+                data-testid={`settings-role-delete-${tpl.id}`}
+                onClick={() => setConfirm(tpl.id)}
               >
-                <summary className="cursor-pointer">
-                  {t.advancedOptions}
-                </summary>
-                <CliOptionsProbeSection
-                  enabled={advanced}
-                  cwd={workspaces[0]?.rootPath}
-                  providerId={draft.providerId}
-                  modelId={draft.modelId}
-                  thoughtLevel={draft.thoughtLevel}
-                  testIdPrefix="settings-role"
-                  onChange={(patch) =>
-                    setDraft((prev) => (prev ? { ...prev, ...patch } : prev))
-                  }
-                />
-              </details>
-            </fieldset>
-            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline p-4">
+                {t.delete}
+              </Button>
+            )}
+          </div>
+        ))}
+      </div>
+      {draft && (
+        <Drawer
+          open
+          title={draft.id ? t.editAgent : title}
+          footer={
+            <div className="flex flex-wrap items-center justify-end gap-2">
               {alert}
               <Button
                 variant="ghost"
@@ -446,9 +323,137 @@ export function SettingsRolesView() {
                 {t.save}
               </Button>
             </div>
-          </aside>
-        )}
-      </div>
-    </div>
+          }
+          closeLabel={t.cancel}
+          onClose={() => {
+            if (!saving) edit(null)
+          }}
+        >
+          <fieldset
+            disabled={saving}
+            className="min-w-0 space-y-3"
+            onKeyDown={(event) => {
+              if (isImeCompositionKey(event)) event.stopPropagation()
+            }}
+          >
+            <AvatarPicker
+              name={draft.name || draft.providerId}
+              onChange={(avatar) => setDraft({ ...draft, avatar })}
+              providerId={draft.providerId}
+              value={draft.avatar}
+            />
+
+            <Field label={t.agentName}>
+              <Input
+                required
+                data-testid="settings-role-name-input"
+                onChange={(event) =>
+                  setDraft({ ...draft, name: event.target.value })
+                }
+                value={draft.name}
+              />
+            </Field>
+
+            <div className="text-[12px] text-ink-secondary">
+              <div className="pb-1">{t.agentPreset}</div>
+              <Select
+                ariaLabel={t.agentPreset}
+                className="w-full"
+                onChange={(providerId) =>
+                  setDraft({
+                    ...draft,
+                    providerId,
+                    modelId: undefined,
+                    thoughtLevel: undefined,
+                  })
+                }
+                options={providerSelectOptions}
+                size="md"
+                testId="settings-role-provider-select"
+                value={draft.providerId}
+                variant="field"
+              />
+            </div>
+
+            <Field label={t.description}>
+              <Input
+                data-testid="settings-role-description-input"
+                onChange={(event) =>
+                  setDraft({ ...draft, description: event.target.value })
+                }
+                value={draft.description}
+              />
+            </Field>
+
+            <Field label={t.systemPrompt}>
+              <Textarea
+                mono
+                className="min-h-[120px]"
+                data-testid="settings-role-prompt-input"
+                onChange={(event) =>
+                  setDraft({ ...draft, systemPrompt: event.target.value })
+                }
+                value={draft.systemPrompt}
+              />
+            </Field>
+
+            <div>
+              {t.accessLevel}
+              <Select<AccessLevel>
+                ariaLabel={t.accessLevel}
+                className="w-full"
+                variant="field"
+                value={draft.accessLevel}
+                options={ACCESS_LEVELS.map((value) => ({
+                  value,
+                  label: accessLevelLabel(value, t),
+                }))}
+                onChange={(accessLevel) => setDraft({ ...draft, accessLevel })}
+              />
+            </div>
+            <div>
+              {t.hostToolsPolicy}
+              <Select<DraftAgentForm["hostToolsPolicy"]>
+                ariaLabel={t.hostToolsPolicy}
+                className="w-full"
+                variant="field"
+                value={draft.hostToolsPolicy}
+                options={[
+                  // Template updates preserve omitted fields and cannot clear an explicit policy.
+                  {
+                    value: "auto",
+                    label: "auto",
+                    disabled: !!templates.find((tpl) => tpl.id === draft.id)
+                      ?.hostToolsPolicy,
+                  },
+                  { value: "cli_only", label: t.hostToolsAgent },
+                  { value: "host_tools", label: t.hostToolsHost },
+                ]}
+                onChange={(hostToolsPolicy) =>
+                  setDraft({ ...draft, hostToolsPolicy })
+                }
+              />
+            </div>
+            <details
+              open={advanced}
+              onToggle={(e) => setAdvanced(e.currentTarget.open)}
+            >
+              <summary className="cursor-pointer">{t.advancedOptions}</summary>
+              <CliOptionsProbeSection
+                enabled={advanced}
+                cwd={workspaces[0]?.rootPath}
+                providerId={draft.providerId}
+                modelId={draft.modelId}
+                thoughtLevel={draft.thoughtLevel}
+                testIdPrefix="settings-role"
+                onChange={(patch) =>
+                  setDraft((prev) => (prev ? { ...prev, ...patch } : prev))
+                }
+              />
+            </details>
+          </fieldset>
+        </Drawer>
+      )}
+    </SettingsPage>
   )
 }

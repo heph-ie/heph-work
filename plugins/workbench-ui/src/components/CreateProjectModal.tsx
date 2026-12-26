@@ -1,9 +1,9 @@
 import type { Workspace } from "@heph/protocol"
-import { useEffect, useRef, useState } from "react"
+import { Button, Dialog, Field, Input } from "@heph/ui"
+import { useEffect, useId, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { upsertEntity } from "../lib/project-helpers.js"
-import { Button } from "../primitives/Button.js"
 import { DirectoryPicker } from "./DirectoryPicker.js"
 
 function basename(path: string) {
@@ -16,6 +16,7 @@ function basename(path: string) {
   )
 }
 export function CreateProjectModal({ onClose }: { onClose: () => void }) {
+  const formId = useId()
   const { client, stores, t, navigate } = useApp()
   const [name, setName] = useState("")
   const [rootPath, setRootPath] = useState("")
@@ -27,7 +28,11 @@ export function CreateProjectModal({ onClose }: { onClose: () => void }) {
   }
   useEffect(() => {
     function onWindowKeyDown(event: KeyboardEvent) {
-      if (isImeCompositionKey(event)) {
+      if (
+        event.eventPhase !== event.AT_TARGET ||
+        event.defaultPrevented ||
+        isImeCompositionKey(event)
+      ) {
         return
       }
       if (event.key === "Escape") {
@@ -71,75 +76,20 @@ export function CreateProjectModal({ onClose }: { onClose: () => void }) {
     }
   }
 
+  function changePath(next: string) {
+    if (!name.trim() || name === basename(rootPath)) setName(basename(next))
+    setRootPath(next)
+    setError(null)
+  }
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: modal backdrop
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/20"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) {
-          requestClose()
-        }
-      }}
-      role="presentation"
-    >
-      <form
-        className="w-[460px] max-w-[92vw] rounded-[var(--r-sheet)] bg-surface p-5 shadow-sheet"
-        data-testid="create-project-modal"
-        onKeyDown={(event) => {
-          if (isImeCompositionKey(event) && event.key === "Enter") {
-            event.preventDefault()
-          }
-        }}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void handleSubmit()
-        }}
-      >
-        <div className="pb-3 text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
-          {t.newProject}
-        </div>
-
-        <div className="space-y-3">
-          <div className="block text-[12px] text-ink-secondary">
-            <div>{t.workspacePath}</div>
-            <DirectoryPicker
-              disabled={submitting}
-              inputTestId="create-project-path"
-              onChange={(next) => {
-                if (!name.trim() || name === basename(rootPath))
-                  setName(basename(next))
-                setRootPath(next)
-                setError(null)
-              }}
-              placeholder="/path/to/repo"
-              value={rootPath}
-            />
-          </div>
-
-          <label className="block text-[12px] text-ink-secondary">
-            {t.projectName}
-            <input
-              className="mt-1 h-8 w-full rounded-[var(--r-sm)] bg-canvas px-2.5 text-[13px] text-ink-primary outline-none shadow-hairline disabled:opacity-60"
-              data-testid="create-project-name"
-              disabled={submitting}
-              onChange={(event) => setName(event.target.value)}
-              onKeyDown={(event) => {
-                if (isImeCompositionKey(event) && event.key === "Enter") {
-                  event.preventDefault()
-                }
-              }}
-              placeholder="heph-work"
-              value={name}
-            />
-          </label>
-        </div>
-        {error ? (
-          <div className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg">
-            {error}
-          </div>
-        ) : null}
-
-        <div className="mt-4 flex justify-end gap-2">
+    <Dialog
+      open
+      closeLabel={t.close}
+      size="md"
+      onClose={requestClose}
+      title={t.newProject}
+      footer={
+        <>
           <Button
             disabled={submitting}
             onClick={requestClose}
@@ -152,13 +102,64 @@ export function CreateProjectModal({ onClose }: { onClose: () => void }) {
             data-testid="create-project-submit"
             loading={submitting}
             size="sm"
+            form={formId}
             type="submit"
             variant="primary"
           >
             {submitting ? t.creating : t.create}
           </Button>
-        </div>
+        </>
+      }
+    >
+      <form
+        id={formId}
+        className="space-y-3"
+        data-testid="create-project-modal"
+        onKeyDownCapture={(event) => {
+          if (isImeCompositionKey(event) && event.key === "Enter") {
+            event.preventDefault()
+          }
+        }}
+        onSubmit={(event) => {
+          event.preventDefault()
+          void handleSubmit()
+        }}
+      >
+        <Field label={t.workspacePath}>
+          <div className="grid grid-cols-[1fr_auto] items-center gap-1.5 [&>div]:contents [&>div>div+div]:col-span-full">
+            <Input
+              className="font-mono"
+              disabled={submitting}
+              data-testid="create-project-path"
+              placeholder="/path/to/repo"
+              value={rootPath}
+              onChange={(event) => changePath(event.target.value)}
+            />
+            {/* Use only the browser portion of DirectoryPicker. */}
+            <DirectoryPicker
+              disabled={submitting}
+              inputClassName="hidden"
+              inputTestId="dir-picker-path"
+              value={rootPath}
+              onChange={changePath}
+            />
+          </div>
+        </Field>
+        <Field label={t.projectName}>
+          <Input
+            data-testid="create-project-name"
+            disabled={submitting}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="heph-work"
+            value={name}
+          />
+        </Field>
+        {error ? (
+          <div className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg">
+            {error}
+          </div>
+        ) : null}
       </form>
-    </div>
+    </Dialog>
   )
 }

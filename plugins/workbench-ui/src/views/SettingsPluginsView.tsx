@@ -1,4 +1,15 @@
 import {
+  Button,
+  EmptyState,
+  Field,
+  Input,
+  SegmentedControl,
+  StatusBadge,
+  type StatusKind,
+  SurfaceCard,
+  Textarea,
+} from "@heph/ui"
+import {
   useCallback,
   useEffect,
   useRef,
@@ -7,12 +18,10 @@ import {
 } from "react"
 import { useApp } from "../app-context.js"
 import type { SettingsPanelSpec } from "../client-kernel.js"
-import { SheetHeader } from "../components/SheetHeader.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import { Button } from "../primitives/Button.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
-import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
+import { SettingsPage } from "./SettingsPreferencesView.js"
+import { showSettingsSaved } from "./settings-saved.js"
 
 export type PluginsViewTab = "plugins" | "mcp" | "clis"
 
@@ -48,7 +57,7 @@ export function SettingsPluginsView({
 }: {
   initialTab?: PluginsViewTab
 }) {
-  const { client, t } = useApp()
+  const { client, t, toast } = useApp()
   const [tab, setTab] = useState<PluginsViewTab>(initialTab)
   const [hostPlugins, setHostPlugins] = useState<HostPluginEntry[] | null>(null)
   const [mcpServers, setMcpServers] = useState<McpServerEntry[] | null>(null)
@@ -172,7 +181,10 @@ export function SettingsPluginsView({
     setTabError("mcp", null)
     try {
       await client.call(method, params)
-      if (method === "mcp.upsert") setAdding(false)
+      if (method === "mcp.upsert") {
+        setAdding(false)
+        showSettingsSaved(toast, t.saved)
+      }
       setMcpServers(
         publicServers(await client.call<McpServerEntry[]>("mcp.list")),
       )
@@ -250,52 +262,102 @@ export function SettingsPluginsView({
   const activeError = errors[tab] ?? null
 
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col"
-      data-testid="settings-plugins-view"
+    <SettingsPage
+      layout="wide"
+      id="settings-plugins-view"
+      title={t.pluginsAndMcp}
+      actions={
+        tab === "clis" ? (
+          <Button
+            data-testid="acp-reprobe-button"
+            loading={probing}
+            onClick={() => {
+              void loadProbes()
+            }}
+            size="sm"
+            variant="secondary"
+          >
+            {t.reprobe}
+          </Button>
+        ) : null
+      }
     >
-      <SheetHeader
-        actions={
-          tab === "clis" ? (
-            <Button
-              data-testid="acp-reprobe-button"
-              loading={probing}
-              onClick={() => {
-                void loadProbes()
-              }}
-              size="sm"
-              variant="secondary"
-            >
-              {t.reprobe}
-            </Button>
-          ) : null
-        }
-        left={
-          <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
-            {t.pluginsAndMcp}
-          </span>
-        }
-      />
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <SegmentedControl
-              ariaLabel={t.pluginsAndMcp}
-              onChange={switchTab}
-              options={[
-                { value: "plugins", label: t.plugins },
-                { value: "mcp", label: t.mcpServers },
-                { value: "clis", label: t.acpClis },
-              ]}
-              value={tab}
-            />
-            {tab !== "clis" ? (
-              <span className="text-[12px] text-ink-muted">
-                {t.restartToApply}
-              </span>
-            ) : null}
-          </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SegmentedControl
+          ariaLabel={t.pluginsAndMcp}
+          onChange={switchTab}
+          options={[
+            { value: "plugins", label: t.plugins },
+            { value: "mcp", label: t.mcpServers },
+            { value: "clis", label: t.acpClis },
+          ]}
+          value={tab}
+        />
+        {tab !== "clis" ? (
+          <span className="text-[12px] text-ink-muted">{t.restartToApply}</span>
+        ) : null}
+      </div>
 
+      {tab === "mcp" && (
+        <>
+          <div>
+            <Button
+              size="sm"
+              data-testid="add-mcp-server-button"
+              onClick={() => setAdding(!adding)}
+            >
+              {adding ? t.cancel : `+ ${t.addMcpServer}`}
+            </Button>
+          </div>
+          {adding && (
+            <form
+              autoComplete="off"
+              className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline"
+              onKeyDownCapture={(e) => {
+                if (isImeCompositionKey(e)) {
+                  e.stopPropagation()
+                  if (e.key === "Enter") e.preventDefault()
+                }
+              }}
+              onSubmit={(e) => {
+                e.preventDefault()
+                add(e.currentTarget)
+              }}
+            >
+              {[
+                ["id", t.mcpServerId],
+                ["command", t.mcpServerCommand],
+                ["args", t.mcpServerArgs],
+              ].map(([name, label]) => (
+                <Field key={name} label={label}>
+                  <Input
+                    className="mt-1 font-mono"
+                    name={name}
+                    required={name !== "args"}
+                  />
+                </Field>
+              ))}
+              <Field label={t.mcpServerEnv}>
+                <Textarea
+                  className="mt-1 font-mono"
+                  spellCheck={false}
+                  name="env"
+                />
+              </Field>
+              <div>
+                <Button size="sm" loading={busy} type="submit">
+                  {t.save}
+                </Button>
+              </div>
+            </form>
+          )}
+        </>
+      )}
+      {activeError ? (
+        <div
+          className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+          data-testid="plugins-tab-error"
+        >
           {tab === "mcp" && (
             <>
               <div>
@@ -311,7 +373,7 @@ export function SettingsPluginsView({
                 <form
                   autoComplete="off"
                   className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline"
-                  onKeyDown={(e) => {
+                  onKeyDownCapture={(e) => {
                     if (isImeCompositionKey(e)) {
                       e.stopPropagation()
                       if (e.key === "Enter") e.preventDefault()
@@ -327,23 +389,21 @@ export function SettingsPluginsView({
                     ["command", t.mcpServerCommand],
                     ["args", t.mcpServerArgs],
                   ].map(([name, label]) => (
-                    <label key={name}>
-                      {label}
-                      <input
-                        className="mt-1 block w-full rounded-md bg-canvas p-2 font-mono"
+                    <Field key={name} label={label}>
+                      <Input
+                        className="mt-1 font-mono"
                         name={name}
                         required={name !== "args"}
                       />
-                    </label>
+                    </Field>
                   ))}
-                  <label>
-                    {t.mcpServerEnv}
-                    <textarea
-                      className="mt-1 block w-full rounded-md bg-canvas p-2 font-mono"
+                  <Field label={t.mcpServerEnv}>
+                    <Textarea
+                      className="mt-1 font-mono"
                       spellCheck={false}
                       name="env"
                     />
-                  </label>
+                  </Field>
                   <div>
                     <Button size="sm" loading={busy} type="submit">
                       {t.save}
@@ -353,302 +413,232 @@ export function SettingsPluginsView({
               )}
             </>
           )}
-          {activeError ? (
-            <div
-              className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
-              data-testid="plugins-tab-error"
-            >
-              {tab === "mcp" && (
-                <>
-                  <div>
-                    <Button
-                      size="sm"
-                      data-testid="add-mcp-server-button"
-                      onClick={() => setAdding(!adding)}
-                    >
-                      {adding ? t.cancel : `+ ${t.addMcpServer}`}
-                    </Button>
-                  </div>
-                  {adding && (
-                    <form
-                      autoComplete="off"
-                      className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline"
-                      onKeyDown={(e) => {
-                        if (isImeCompositionKey(e)) {
-                          e.stopPropagation()
-                          if (e.key === "Enter") e.preventDefault()
-                        }
-                      }}
-                      onSubmit={(e) => {
-                        e.preventDefault()
-                        add(e.currentTarget)
-                      }}
-                    >
-                      {[
-                        ["id", t.mcpServerId],
-                        ["command", t.mcpServerCommand],
-                        ["args", t.mcpServerArgs],
-                      ].map(([name, label]) => (
-                        <label key={name}>
-                          {label}
-                          <input
-                            className="mt-1 block w-full rounded-md bg-canvas p-2 font-mono"
-                            name={name}
-                            required={name !== "args"}
-                          />
-                        </label>
-                      ))}
-                      <label>
-                        {t.mcpServerEnv}
-                        <textarea
-                          className="mt-1 block w-full rounded-md bg-canvas p-2 font-mono"
-                          spellCheck={false}
-                          name="env"
-                        />
-                      </label>
-                      <div>
-                        <Button size="sm" loading={busy} type="submit">
-                          {t.save}
-                        </Button>
-                      </div>
-                    </form>
-                  )}
-                </>
-              )}
-              {activeError}
-            </div>
-          ) : null}
+          {activeError}
+        </div>
+      ) : null}
 
-          <div className="grid gap-4 md:grid-cols-[1fr_280px]">
-            <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
-              {tab === "plugins" ? (
-                hostPlugins === null ? (
-                  <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                    {t.loading}
-                  </div>
-                ) : hostPlugins.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                    {errors.plugins ? t.statusUnavailable : t.noHostPlugins}
-                  </div>
-                ) : (
-                  hostPlugins.map((plugin) => {
-                    const active = selectedPlugin?.id === plugin.id
-                    return (
-                      <button
-                        className={`flex w-full cursor-pointer items-center justify-between border-b border-hairline px-4 py-2.5 text-left transition-colors last:border-b-0 ${
-                          active ? "bg-active" : "hover:bg-hover"
-                        }`}
-                        data-testid={`plugin-row-${plugin.id}`}
-                        key={plugin.id}
-                        onClick={() => setSelectedId(plugin.id)}
-                        type="button"
-                      >
-                        <span className="truncate font-mono text-[13px] font-medium text-ink-primary">
-                          {plugin.id}
-                        </span>
-                        <StatusBadge
-                          kind={plugin.enabled ? "done" : "idle"}
-                          label={plugin.enabled ? t.enabled : t.disabled}
-                        />
-                      </button>
-                    )
-                  })
+      <div className="grid gap-4 md:grid-cols-[1fr_280px]">
+        <SurfaceCard className="overflow-hidden">
+          {tab === "plugins" ? (
+            hostPlugins === null ? (
+              <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
+                {t.loading}
+              </div>
+            ) : hostPlugins.length === 0 ? (
+              <EmptyState
+                title={errors.plugins ? t.statusUnavailable : t.noHostPlugins}
+              />
+            ) : (
+              hostPlugins.map((plugin) => {
+                const active = selectedPlugin?.id === plugin.id
+                return (
+                  <button
+                    className={`flex w-full cursor-pointer items-center justify-between border-b border-hairline px-4 py-2.5 text-left transition-colors last:border-b-0 ${
+                      active ? "bg-active" : "hover:bg-hover"
+                    }`}
+                    data-testid={`plugin-row-${plugin.id}`}
+                    key={plugin.id}
+                    onClick={() => setSelectedId(plugin.id)}
+                    type="button"
+                  >
+                    <span className="truncate font-mono text-[13px] font-medium text-ink-primary">
+                      {plugin.id}
+                    </span>
+                    <StatusBadge
+                      kind={plugin.enabled ? "done" : "idle"}
+                      label={plugin.enabled ? t.enabled : t.disabled}
+                    />
+                  </button>
                 )
-              ) : tab === "mcp" ? (
-                mcpServers === null ? (
-                  <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                    {t.loading}
-                  </div>
-                ) : mcpServers.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                    {errors.mcp ? t.statusUnavailable : t.noMcpServers}
-                  </div>
-                ) : (
-                  mcpServers.map((server) => {
-                    const rowKey = `${server.workspaceId ?? "*"}:${server.id}`
-                    const active =
-                      selectedMcp !== null &&
-                      `${selectedMcp.workspaceId ?? "*"}:${selectedMcp.id}` ===
-                        rowKey
-                    return (
-                      <div
-                        key={rowKey}
-                        className="flex items-center gap-2 pr-3 border-b border-hairline last:border-b-0"
-                      >
-                        <button
-                          className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3  px-4 py-2.5 text-left transition-colors last:border-b-0 ${
-                            active ? "bg-active" : "hover:bg-hover"
-                          }`}
-                          data-testid={`mcp-row-${server.id}`}
-                          onClick={() => setSelectedId(rowKey)}
-                          type="button"
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate text-[13px] font-medium text-ink-primary">
-                              {server.id}
-                            </div>
-                            <div className="truncate font-mono text-[11px] text-ink-muted">
-                              {server.command} {(server.args ?? []).join(" ")}
-                            </div>
-                            {server.envKeys?.map((key) => (
-                              <code
-                                key={key}
-                                className="mr-1 rounded bg-subtle px-1 text-[11px]"
-                              >
-                                {key}
-                              </code>
-                            ))}
-                          </div>
-                          <span className="shrink-0 font-mono text-[11px] text-ink-muted">
-                            {server.workspaceId ?? "*"}
-                          </span>
-                        </button>
-                        {server.managed && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={busy}
-                            onClick={() =>
-                              void mutate("mcp.delete", { id: server.id })
-                            }
-                          >
-                            {t.removeMcpServer}
-                          </Button>
-                        )}
-                      </div>
-                    )
-                  })
-                )
-              ) : probes === null ? (
-                <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                  {t.loading}
-                </div>
-              ) : probes.length === 0 ? (
-                <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                  {errors.clis ? t.statusUnavailable : t.noPresets}
-                </div>
-              ) : (
-                probes.map((probe) => {
-                  const active = selectedProbe?.id === probe.id
-                  const badge = cliBadge(probe)
-                  return (
+              })
+            )
+          ) : tab === "mcp" ? (
+            mcpServers === null ? (
+              <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
+                {t.loading}
+              </div>
+            ) : mcpServers.length === 0 ? (
+              <EmptyState
+                title={errors.mcp ? t.statusUnavailable : t.noMcpServers}
+              />
+            ) : (
+              mcpServers.map((server) => {
+                const rowKey = `${server.workspaceId ?? "*"}:${server.id}`
+                const active =
+                  selectedMcp !== null &&
+                  `${selectedMcp.workspaceId ?? "*"}:${selectedMcp.id}` ===
+                    rowKey
+                return (
+                  <div
+                    key={rowKey}
+                    className="flex items-center gap-2 pr-3 border-b border-hairline last:border-b-0"
+                  >
                     <button
-                      className={`flex w-full cursor-pointer items-center justify-between gap-3 border-b border-hairline px-4 py-2.5 text-left transition-colors last:border-b-0 ${
+                      className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3  px-4 py-2.5 text-left transition-colors last:border-b-0 ${
                         active ? "bg-active" : "hover:bg-hover"
                       }`}
-                      data-testid={`cli-row-${probe.id}`}
-                      key={probe.id}
-                      onClick={() => setSelectedId(probe.id)}
+                      data-testid={`mcp-row-${server.id}`}
+                      onClick={() => setSelectedId(rowKey)}
                       type="button"
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <AgentIcon agentId={probe.id} size="16" />
-                        <span className="truncate text-[13px] font-medium text-ink-primary">
-                          {probe.label}
-                        </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[13px] font-medium text-ink-primary">
+                          {server.id}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-ink-muted">
+                          {server.command} {(server.args ?? []).join(" ")}
+                        </div>
+                        {server.envKeys?.map((key) => (
+                          <code
+                            key={key}
+                            className="mr-1 rounded bg-subtle px-1 text-[11px]"
+                          >
+                            {key}
+                          </code>
+                        ))}
                       </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="rounded-[4px] bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
-                          {probe.channel}
-                        </span>
-                        <StatusBadge kind={badge.kind} label={badge.label} />
-                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-ink-muted">
+                        {server.workspaceId ?? "*"}
+                      </span>
                     </button>
-                  )
-                })
-              )}
+                    {server.managed && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          void mutate("mcp.delete", { id: server.id })
+                        }
+                      >
+                        {t.removeMcpServer}
+                      </Button>
+                    )}
+                  </div>
+                )
+              })
+            )
+          ) : probes === null ? (
+            <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
+              {t.loading}
             </div>
-
-            <aside
-              className="rounded-[12px] bg-surface p-4 shadow-hairline"
-              data-testid="plugins-detail-panel"
-            >
-              {tab === "plugins" && selectedPlugin ? (
-                <div className="flex flex-col gap-3">
-                  <div className="font-mono text-[13px] font-semibold text-ink-primary">
-                    {selectedPlugin.id}
-                  </div>
-                  <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-ink-muted">{t.statusLabel}</span>
-                    <StatusBadge
-                      kind={selectedPlugin.enabled ? "done" : "idle"}
-                      label={selectedPlugin.enabled ? t.enabled : t.disabled}
-                    />
-                  </div>
-                </div>
-              ) : tab === "mcp" && selectedMcp ? (
-                <div className="flex flex-col gap-3">
-                  <div className="text-[13px] font-semibold text-ink-primary">
-                    {selectedMcp.id}
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[11px] text-ink-muted">
-                      {t.commandLabel}
-                    </span>
-                    <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-primary">
-                      {selectedMcp.command}
-                    </code>
-                  </div>
-                  {selectedMcp.args && selectedMcp.args.length > 0 ? (
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[11px] text-ink-muted">
-                        {t.commandArgsLabel}
-                      </span>
-                      <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-secondary">
-                        {selectedMcp.args.join(" ")}
-                      </code>
-                    </div>
-                  ) : null}
-                  <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-ink-muted">{t.scopeLabel}</span>
-                    <span className="font-mono text-[11px] text-ink-primary">
-                      {selectedMcp.workspaceId ?? "*"}
+          ) : probes.length === 0 ? (
+            <EmptyState
+              title={errors.clis ? t.statusUnavailable : t.noPresets}
+            />
+          ) : (
+            probes.map((probe) => {
+              const active = selectedProbe?.id === probe.id
+              const badge = cliBadge(probe)
+              return (
+                <button
+                  className={`flex w-full cursor-pointer items-center justify-between gap-3 border-b border-hairline px-4 py-2.5 text-left transition-colors last:border-b-0 ${
+                    active ? "bg-active" : "hover:bg-hover"
+                  }`}
+                  data-testid={`cli-row-${probe.id}`}
+                  key={probe.id}
+                  onClick={() => setSelectedId(probe.id)}
+                  type="button"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <AgentIcon agentId={probe.id} size="16" />
+                    <span className="truncate text-[13px] font-medium text-ink-primary">
+                      {probe.label}
                     </span>
                   </div>
-                </div>
-              ) : tab === "clis" && selectedProbe ? (
-                <div className="flex flex-col gap-3">
-                  <div className="flex items-center gap-2">
-                    <AgentIcon agentId={selectedProbe.id} size="18" />
-                    <span className="text-[13px] font-semibold text-ink-primary">
-                      {selectedProbe.label}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="rounded-[4px] bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
+                      {probe.channel}
                     </span>
+                    <StatusBadge kind={badge.kind} label={badge.label} />
                   </div>
-                  <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-ink-muted">{t.channelLabel}</span>
-                    <span className="font-mono text-[11px] text-ink-primary">
-                      {selectedProbe.channel}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-ink-muted">{t.statusLabel}</span>
-                    <StatusBadge
-                      kind={cliBadge(selectedProbe).kind}
-                      label={cliBadge(selectedProbe).label}
-                    />
-                  </div>
-                  {selectedProbe.command ? (
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[11px] text-ink-muted">
-                        {t.commandLabel}
-                      </span>
-                      <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-primary">
-                        {selectedProbe.command}
-                      </code>
-                    </div>
-                  ) : null}
+                </button>
+              )
+            })
+          )}
+        </SurfaceCard>
+        <SurfaceCard className="p-4" data-testid="plugins-detail-panel">
+          {tab === "plugins" && selectedPlugin ? (
+            <div className="flex flex-col gap-3">
+              <div className="font-mono text-[13px] font-semibold text-ink-primary">
+                {selectedPlugin.id}
+              </div>
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-ink-muted">{t.statusLabel}</span>
+                <StatusBadge
+                  kind={selectedPlugin.enabled ? "done" : "idle"}
+                  label={selectedPlugin.enabled ? t.enabled : t.disabled}
+                />
+              </div>
+            </div>
+          ) : tab === "mcp" && selectedMcp ? (
+            <div className="flex flex-col gap-3">
+              <div className="text-[13px] font-semibold text-ink-primary">
+                {selectedMcp.id}
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-ink-muted">
+                  {t.commandLabel}
+                </span>
+                <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-primary">
+                  {selectedMcp.command}
+                </code>
+              </div>
+              {selectedMcp.args && selectedMcp.args.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-[11px] text-ink-muted">
+                    {t.commandArgsLabel}
+                  </span>
+                  <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-secondary">
+                    {selectedMcp.args.join(" ")}
+                  </code>
                 </div>
-              ) : (
-                <div className="py-6 text-center text-[12px] text-ink-muted">
-                  {t.noSelection}
+              ) : null}
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-ink-muted">{t.scopeLabel}</span>
+                <span className="font-mono text-[11px] text-ink-primary">
+                  {selectedMcp.workspaceId ?? "*"}
+                </span>
+              </div>
+            </div>
+          ) : tab === "clis" && selectedProbe ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex items-center gap-2">
+                <AgentIcon agentId={selectedProbe.id} size="18" />
+                <span className="text-[13px] font-semibold text-ink-primary">
+                  {selectedProbe.label}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-ink-muted">{t.channelLabel}</span>
+                <span className="font-mono text-[11px] text-ink-primary">
+                  {selectedProbe.channel}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-ink-muted">{t.statusLabel}</span>
+                <StatusBadge
+                  kind={cliBadge(selectedProbe).kind}
+                  label={cliBadge(selectedProbe).label}
+                />
+              </div>
+              {selectedProbe.command ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-[11px] text-ink-muted">
+                    {t.commandLabel}
+                  </span>
+                  <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-primary">
+                    {selectedProbe.command}
+                  </code>
                 </div>
-              )}
-            </aside>
-          </div>
-          {tab === "plugins" && <Panels />}
-        </div>
+              ) : null}
+            </div>
+          ) : (
+            <EmptyState title={t.noSelection} />
+          )}
+        </SurfaceCard>
       </div>
-    </div>
+      {tab === "plugins" && <Panels />}
+    </SettingsPage>
   )
 }
 
@@ -677,7 +667,7 @@ function Panels() {
       {panels.length ? (
         panels.map((spec) => <Panel key={spec.id} spec={spec} />)
       ) : (
-        <p className="text-ink-muted">{t.pluginSettingsPanelsEmpty}</p>
+        <EmptyState title={t.pluginSettingsPanelsEmpty} />
       )}
     </section>
   )

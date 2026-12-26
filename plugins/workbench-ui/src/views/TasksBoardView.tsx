@@ -10,12 +10,14 @@ import type {
   Workspace,
   Worktree,
 } from "@heph/protocol"
+import { EmptyState } from "@heph/ui"
 import {
   CheckCircle2,
   ChevronDown,
   CircleDot,
   FileText,
   Folder,
+  ListChecks,
   LoaderCircle,
 } from "lucide-react"
 import { useMemo, useRef, useState } from "react"
@@ -807,10 +809,18 @@ export function TasksBoardView() {
         <div className="min-w-0 flex-1 overflow-y-auto bg-surface">
           {projectGroups.length === 0 ? (
             <div
-              className="flex h-52 items-center justify-center text-[13px] text-ink-muted"
+              className="flex min-h-full items-center justify-center"
               data-testid="tasks-empty"
             >
-              {t.noTasksInColumn}
+              <EmptyState
+                icon={<ListChecks size={24} strokeWidth={1.5} />}
+                title={t.noTasksInColumn}
+                description={
+                  locale === "zh-CN"
+                    ? "符合当前筛选条件的任务会显示在这里。"
+                    : "Tasks matching this filter will appear here."
+                }
+              />
             </div>
           ) : (
             <div className="py-2">

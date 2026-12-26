@@ -1,12 +1,19 @@
 import type { Workspace } from "@heph/protocol"
+import {
+  Button,
+  EmptyState,
+  Field,
+  Input,
+  SettingsCard,
+  StatusBadge,
+} from "@heph/ui"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
-import { SheetHeader } from "../components/SheetHeader.js"
 import { useStore } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { removeEntity, upsertEntity } from "../lib/project-helpers.js"
-import { Button } from "../primitives/Button.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
+import { SettingsPage } from "./SettingsPreferencesView.js"
+import { showSettingsSaved } from "./settings-saved.js"
 
 interface WorktreeStatus {
   worktreeId: string
@@ -30,7 +37,7 @@ type StatusEntry =
  * active turns and confirming dirty removals.
  */
 export function SettingsWorkspacesView() {
-  const { client, stores, t } = useApp()
+  const { client, stores, t, toast } = useApp()
   const workspaces = useStore(stores.workspace)
   const worktrees = useStore(stores.worktree)
 
@@ -186,6 +193,7 @@ export function SettingsWorkspacesView() {
       setEditingWsId(null)
       setDraftName("")
       setWsSavedId(ws.id)
+      showSettingsSaved(toast, t.saved)
     } catch (cause) {
       setWsError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -302,343 +310,326 @@ export function SettingsWorkspacesView() {
   }
 
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col"
-      data-testid="settings-workspaces-view"
+    <SettingsPage
+      layout="wide"
+      id="settings-workspaces-view"
+      title={t.workspaces}
     >
-      <SheetHeader
-        left={
-          <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
-            {t.workspaces}
+      <SettingsCard title={t.worktreeDefaults}>
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+          <Field label={t.worktreeBranchPrefix}>
+            <Input
+              className="max-w-32 font-mono"
+              value={prefix}
+              onChange={(e) => {
+                setPrefix(e.target.value)
+                setFeedback("")
+              }}
+              onKeyDown={(e) => {
+                if (isImeCompositionKey(e)) e.stopPropagation()
+              }}
+            />
+          </Field>
+          <Button
+            size="sm"
+            onClick={() =>
+              void client
+                .call("settings.patch", { worktreeBranchPrefix: prefix })
+                .then(() => {
+                  setFeedback(t.saved)
+                  showSettingsSaved(toast, t.saved)
+                })
+                .catch((error) => setFeedback(String(error)))
+            }
+          >
+            {t.save}
+          </Button>
+          <span className="text-xs text-ink-muted" role="status">
+            {feedback}
           </span>
-        }
-      />
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-6">
-          <section className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline">
-            <h2 className="font-semibold">{t.worktreeDefaults}</h2>
-            <div className="flex flex-wrap items-center gap-2">
-              <label>
-                {t.worktreeBranchPrefix}{" "}
-                <input
-                  className="w-32 rounded-md bg-canvas px-2 py-1 font-mono"
-                  value={prefix}
-                  onChange={(e) => {
-                    setPrefix(e.target.value)
-                    setFeedback("")
-                  }}
-                  onKeyDown={(e) => {
-                    if (isImeCompositionKey(e)) e.stopPropagation()
-                  }}
-                />
-              </label>
-              <Button
-                size="sm"
-                onClick={() =>
-                  void client
-                    .call("settings.patch", { worktreeBranchPrefix: prefix })
-                    .then(() => setFeedback(t.saved))
-                    .catch((error) => setFeedback(String(error)))
-                }
-              >
-                {t.save}
-              </Button>
-              <span className="text-xs text-ink-muted" role="status">
-                {feedback}
-              </span>
-              {clean.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={cleaning || !!removingWtId || !!confirmingWtId}
-                  onClick={() => void cleanIdle()}
+          {clean.length > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={cleaning || !!removingWtId || !!confirmingWtId}
+              onClick={() => void cleanIdle()}
+            >
+              {t.cleanCleanWorktrees}
+            </Button>
+          )}
+        </div>
+      </SettingsCard>
+      <section className="flex flex-col gap-2">
+        <div className="text-[12px] font-medium text-ink-muted">
+          {t.projects}
+        </div>
+        {wsError ? (
+          <div
+            className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+            data-testid="workspace-error"
+          >
+            {wsError}
+          </div>
+        ) : null}
+        {workspaces.length === 0 ? (
+          <EmptyState title={t.noProjectSelected} />
+        ) : (
+          <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
+            {workspaces.map((ws) => {
+              const editing = editingWsId === ws.id
+              const saving = savingWsId === ws.id
+              return (
+                <div
+                  className="flex flex-col gap-2 border-b border-hairline px-4 py-3 last:border-b-0"
+                  data-testid={`workspace-row-${ws.id}`}
+                  key={ws.id}
                 >
-                  {t.cleanCleanWorktrees}
-                </Button>
-              )}
-            </div>
-          </section>
-          <section className="flex flex-col gap-2">
-            <div className="text-[12px] font-medium text-ink-muted">
-              {t.projects}
-            </div>
-            {wsError ? (
-              <div
-                className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
-                data-testid="workspace-error"
-              >
-                {wsError}
-              </div>
-            ) : null}
-            {workspaces.length === 0 ? (
-              <div className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline">
-                {t.noProjectSelected}
-              </div>
-            ) : (
-              <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
-                {workspaces.map((ws) => {
-                  const editing = editingWsId === ws.id
-                  const saving = savingWsId === ws.id
-                  return (
-                    <div
-                      className="flex flex-col gap-2 border-b border-hairline px-4 py-3 last:border-b-0"
-                      data-testid={`workspace-row-${ws.id}`}
-                      key={ws.id}
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        {editing ? (
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <input
-                              aria-label={t.projectName}
-                              className="h-7 min-w-0 flex-1 rounded-[var(--r-sm)] bg-canvas px-2.5 text-[13px] text-ink-primary outline-none placeholder:text-ink-placeholder"
-                              data-testid={`workspace-name-input-${ws.id}`}
-                              onChange={(event) =>
-                                setDraftName(event.target.value)
-                              }
-                              onKeyDown={(event) => {
-                                if (isImeCompositionKey(event)) {
-                                  return
-                                }
-                                if (event.key === "Enter") {
-                                  event.preventDefault()
-                                  void saveRename(ws)
-                                } else if (event.key === "Escape") {
-                                  event.preventDefault()
-                                  cancelRename()
-                                }
-                              }}
-                              value={draftName}
-                            />
-                            <Button
-                              data-testid={`workspace-save-${ws.id}`}
-                              loading={saving}
-                              onClick={() => {
-                                void saveRename(ws)
-                              }}
-                              size="sm"
-                              variant="primary"
-                            >
-                              {saving ? t.saving : t.save}
-                            </Button>
-                            <Button
-                              onClick={cancelRename}
-                              size="sm"
-                              variant="ghost"
-                            >
-                              {t.cancel}
-                            </Button>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-[13px] font-medium text-ink-primary">
-                                  {ws.name}
-                                </span>
-                                {wsSavedId === ws.id ? (
-                                  <span className="text-[11px] text-status-done-fg">
-                                    {t.saved}
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div
-                                className="truncate font-mono text-[11px] text-ink-muted"
-                                data-testid={`workspace-path-${ws.id}`}
-                              >
-                                {ws.rootPath}
-                              </div>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <Button
-                                disabled={!!savingWsId}
-                                data-testid={`workspace-rename-${ws.id}`}
-                                onClick={() => startRename(ws)}
-                                size="sm"
-                                variant="secondary"
-                              >
-                                {t.rename}
-                              </Button>
-                              <Button
-                                data-testid={`remove-workspace-${ws.id}`}
-                                loading={saving}
-                                disabled={!!savingWsId}
-                                onClick={() => void removeWorkspace(ws.id)}
-                                size="sm"
-                                variant="destructive"
-                              >
-                                {t.removeProject}
-                              </Button>
-                            </div>
-                          </>
-                        )}
+                  <div className="flex items-center justify-between gap-3">
+                    {editing ? (
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <Input
+                          aria-label={t.projectName}
+                          size="sm"
+                          className="flex-1"
+                          data-testid={`workspace-name-input-${ws.id}`}
+                          onChange={(event) => setDraftName(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (isImeCompositionKey(event)) {
+                              return
+                            }
+                            if (event.key === "Enter") {
+                              event.preventDefault()
+                              void saveRename(ws)
+                            } else if (event.key === "Escape") {
+                              event.preventDefault()
+                              cancelRename()
+                            }
+                          }}
+                          value={draftName}
+                        />
+                        <Button
+                          data-testid={`workspace-save-${ws.id}`}
+                          loading={saving}
+                          onClick={() => {
+                            void saveRename(ws)
+                          }}
+                          size="sm"
+                          variant="primary"
+                        >
+                          {saving ? t.saving : t.save}
+                        </Button>
+                        <Button
+                          onClick={cancelRename}
+                          size="sm"
+                          variant="ghost"
+                        >
+                          {t.cancel}
+                        </Button>
                       </div>
-                      {editing ? (
-                        <div className="truncate font-mono text-[11px] text-ink-muted">
-                          {ws.rootPath}
+                    ) : (
+                      <>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[13px] font-medium text-ink-primary">
+                              {ws.name}
+                            </span>
+                            {wsSavedId === ws.id ? (
+                              <span className="text-[11px] text-status-done-fg">
+                                {t.saved}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div
+                            className="truncate font-mono text-[11px] text-ink-muted"
+                            data-testid={`workspace-path-${ws.id}`}
+                          >
+                            {ws.rootPath}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Button
+                            disabled={!!savingWsId}
+                            data-testid={`workspace-rename-${ws.id}`}
+                            onClick={() => startRename(ws)}
+                            size="sm"
+                            variant="secondary"
+                          >
+                            {t.rename}
+                          </Button>
+                          <Button
+                            data-testid={`remove-workspace-${ws.id}`}
+                            loading={saving}
+                            disabled={!!savingWsId}
+                            onClick={() => void removeWorkspace(ws.id)}
+                            size="sm"
+                            variant="destructive"
+                          >
+                            {t.removeProject}
+                          </Button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  {editing ? (
+                    <div className="truncate font-mono text-[11px] text-ink-muted">
+                      {ws.rootPath}
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-medium text-ink-muted">
+            {t.activeWorktrees}
+          </span>
+          {activeWorktrees.length > 0 ? (
+            <Button
+              data-testid="worktrees-refresh"
+              onClick={refreshStatuses}
+              size="sm"
+              variant="ghost"
+            >
+              {t.refresh}
+            </Button>
+          ) : null}
+        </div>
+        {wtError ? (
+          <div
+            className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+            data-testid="worktree-error"
+          >
+            {wtError}
+          </div>
+        ) : null}
+        {activeWorktrees.length === 0 ? (
+          <div data-testid="worktrees-empty">
+            <EmptyState title={t.noActiveWorktrees} />
+          </div>
+        ) : (
+          <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
+            {activeWorktrees.map((wt) => {
+              const wsName = workspaceById.get(wt.workspaceId)?.name
+              const entry = statuses[wt.id] ?? { state: "loading" }
+              const status = entry.state === "ok" ? entry.data : null
+              const blocked = status !== null && status.activeTurns > 0
+              const confirming =
+                confirmingWtId === wt.id && status !== null && !blocked
+              const removing = removingWtId === wt.id
+              const removeDisabled =
+                cleaning || entry.state !== "ok" || blocked || removing
+
+              return (
+                <div
+                  className="flex flex-col gap-2 border-b border-hairline px-4 py-3 last:border-b-0"
+                  data-testid={`worktree-row-${wt.id}`}
+                  key={wt.id}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate font-mono text-[13px] font-medium text-ink-primary">
+                          {wt.branch}
+                        </span>
+                        {wsName ? (
+                          <span className="text-[11px] text-ink-muted">
+                            {wsName}
+                          </span>
+                        ) : null}
+                        <span data-testid={`worktree-status-${wt.id}`}>
+                          {entry.state === "loading" ? (
+                            <StatusBadge kind="idle" label={t.loading} />
+                          ) : entry.state === "error" ? (
+                            <StatusBadge
+                              kind="failed"
+                              label={t.statusUnavailable}
+                            />
+                          ) : entry.data.activeTurns > 0 ? (
+                            <StatusBadge
+                              count={entry.data.activeTurns}
+                              kind="running"
+                              label={t.running}
+                            />
+                          ) : !entry.data.isGit ? (
+                            <StatusBadge kind="idle" label={t.notGitRepo} />
+                          ) : entry.data.dirty ? (
+                            <StatusBadge
+                              count={entry.data.changedFiles}
+                              kind="needs-you"
+                              label={t.dirty}
+                            />
+                          ) : (
+                            <StatusBadge kind="done" label={t.clean} />
+                          )}
+                        </span>
+                      </div>
+                      <div className="truncate pt-0.5 font-mono text-[11px] text-ink-muted">
+                        {wt.path}
+                      </div>
+                      {blocked ? (
+                        <div
+                          className="pt-1 text-[12px] text-status-warn-fg"
+                          data-testid={`worktree-blocked-${wt.id}`}
+                        >
+                          {t.activeTurnsBlocked(status.activeTurns)}
+                        </div>
+                      ) : entry.state === "error" ? (
+                        <div className="pt-1 text-[12px] text-status-fail-fg">
+                          {entry.message}
                         </div>
                       ) : null}
                     </div>
-                  )
-                })}
-              </div>
-            )}
-          </section>
-
-          <section className="flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-medium text-ink-muted">
-                {t.activeWorktrees}
-              </span>
-              {activeWorktrees.length > 0 ? (
-                <Button
-                  data-testid="worktrees-refresh"
-                  onClick={refreshStatuses}
-                  size="sm"
-                  variant="ghost"
-                >
-                  {t.refresh}
-                </Button>
-              ) : null}
-            </div>
-            {wtError ? (
-              <div
-                className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
-                data-testid="worktree-error"
-              >
-                {wtError}
-              </div>
-            ) : null}
-            {activeWorktrees.length === 0 ? (
-              <div
-                className="rounded-[12px] bg-surface px-4 py-6 text-center text-[13px] text-ink-muted shadow-hairline"
-                data-testid="worktrees-empty"
-              >
-                {t.noActiveWorktrees}
-              </div>
-            ) : (
-              <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
-                {activeWorktrees.map((wt) => {
-                  const wsName = workspaceById.get(wt.workspaceId)?.name
-                  const entry = statuses[wt.id] ?? { state: "loading" }
-                  const status = entry.state === "ok" ? entry.data : null
-                  const blocked = status !== null && status.activeTurns > 0
-                  const confirming =
-                    confirmingWtId === wt.id && status !== null && !blocked
-                  const removing = removingWtId === wt.id
-                  const removeDisabled =
-                    cleaning || entry.state !== "ok" || blocked || removing
-
-                  return (
-                    <div
-                      className="flex flex-col gap-2 border-b border-hairline px-4 py-3 last:border-b-0"
-                      data-testid={`worktree-row-${wt.id}`}
-                      key={wt.id}
+                    <Button
+                      data-testid={`worktree-remove-${wt.id}`}
+                      disabled={removeDisabled}
+                      loading={removing}
+                      onClick={() => handleRemoveClick(wt.id)}
+                      size="sm"
+                      variant="destructive"
                     >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate font-mono text-[13px] font-medium text-ink-primary">
-                              {wt.branch}
-                            </span>
-                            {wsName ? (
-                              <span className="text-[11px] text-ink-muted">
-                                {wsName}
-                              </span>
-                            ) : null}
-                            <span data-testid={`worktree-status-${wt.id}`}>
-                              {entry.state === "loading" ? (
-                                <StatusBadge kind="idle" label={t.loading} />
-                              ) : entry.state === "error" ? (
-                                <StatusBadge
-                                  kind="failed"
-                                  label={t.statusUnavailable}
-                                />
-                              ) : entry.data.activeTurns > 0 ? (
-                                <StatusBadge
-                                  count={entry.data.activeTurns}
-                                  kind="running"
-                                  label={t.running}
-                                />
-                              ) : !entry.data.isGit ? (
-                                <StatusBadge kind="idle" label={t.notGitRepo} />
-                              ) : entry.data.dirty ? (
-                                <StatusBadge
-                                  count={entry.data.changedFiles}
-                                  kind="needs-you"
-                                  label={t.dirty}
-                                />
-                              ) : (
-                                <StatusBadge kind="done" label={t.clean} />
-                              )}
-                            </span>
-                          </div>
-                          <div className="truncate pt-0.5 font-mono text-[11px] text-ink-muted">
-                            {wt.path}
-                          </div>
-                          {blocked ? (
-                            <div
-                              className="pt-1 text-[12px] text-status-warn-fg"
-                              data-testid={`worktree-blocked-${wt.id}`}
-                            >
-                              {t.activeTurnsBlocked(status.activeTurns)}
-                            </div>
-                          ) : entry.state === "error" ? (
-                            <div className="pt-1 text-[12px] text-status-fail-fg">
-                              {entry.message}
-                            </div>
-                          ) : null}
-                        </div>
+                      {t.remove}
+                    </Button>
+                  </div>
+
+                  {confirming ? (
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg"
+                      data-testid={`worktree-confirm-${wt.id}`}
+                    >
+                      <span>{t.dirtyWorktreeWarning(status.changedFiles)}</span>
+                      <div className="flex items-center gap-2">
                         <Button
-                          data-testid={`worktree-remove-${wt.id}`}
-                          disabled={removeDisabled}
+                          data-testid={`worktree-confirm-cancel-${wt.id}`}
+                          onClick={() => setConfirmingWtId(null)}
+                          size="sm"
+                          variant="ghost"
+                        >
+                          {t.cancel}
+                        </Button>
+                        <Button
+                          data-testid={`worktree-confirm-remove-${wt.id}`}
                           loading={removing}
-                          onClick={() => handleRemoveClick(wt.id)}
+                          onClick={() => {
+                            void executeRemove(wt.id)
+                          }}
                           size="sm"
                           variant="destructive"
                         >
-                          {t.remove}
+                          {t.confirmRemove}
                         </Button>
                       </div>
-
-                      {confirming ? (
-                        <div
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg"
-                          data-testid={`worktree-confirm-${wt.id}`}
-                        >
-                          <span>
-                            {t.dirtyWorktreeWarning(status.changedFiles)}
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <Button
-                              data-testid={`worktree-confirm-cancel-${wt.id}`}
-                              onClick={() => setConfirmingWtId(null)}
-                              size="sm"
-                              variant="ghost"
-                            >
-                              {t.cancel}
-                            </Button>
-                            <Button
-                              data-testid={`worktree-confirm-remove-${wt.id}`}
-                              loading={removing}
-                              onClick={() => {
-                                void executeRemove(wt.id)
-                              }}
-                              size="sm"
-                              variant="destructive"
-                            >
-                              {t.confirmRemove}
-                            </Button>
-                          </div>
-                        </div>
-                      ) : null}
                     </div>
-                  )
-                })}
-              </div>
-            )}
-          </section>
-        </div>
-      </div>
-    </div>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+    </SettingsPage>
   )
 }
