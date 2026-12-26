@@ -174,7 +174,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
       "--token",
       TEST_TOKEN,
     ],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    {
+      env: { ...process.env, HOME: opts.homeDir, HEPH_HOME: opts.homeDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
   )
   const url = await new Promise<string>((resolve, reject) => {
     const timer = setTimeout(
@@ -199,6 +202,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
       // Surface daemon crashes/diagnostics into the Playwright report.
       process.stderr.write(`[heph-workd] ${text}`)
     })
+    proc.once("error", (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
     proc.once("exit", (code) => {
       clearTimeout(timer)
       reject(
@@ -207,6 +214,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
         ),
       )
     })
+  }).catch(async (error) => {
+    await stopDaemon(proc)
+    throw error
   })
   const daemon: DaemonProcess = {
     url,
@@ -216,7 +226,12 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
     cli: (args) => runCli(opts.homeDir, args),
     stop: () => stopDaemon(proc),
   }
-  await rpcCall(url, "daemon.health")
+  try {
+    await rpcCall(url, "daemon.health")
+  } catch (error) {
+    await daemon.stop()
+    throw error
+  }
   return daemon
 }
 
@@ -270,6 +285,7 @@ export async function runCli(homeDir: string, args: string[]): Promise<string> {
 }
 
 async function stopDaemon(proc: ChildProcess): Promise<void> {
+  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return
   await new Promise<void>((resolve) => {
     // 'close' also fires when stdio drains after exit; belt and braces.
     proc.once("exit", () => resolve())
