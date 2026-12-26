@@ -1,6 +1,6 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { app, BrowserWindow, Menu } from "electron"
+import { app, BrowserWindow, dialog, Menu, shell } from "electron"
 import { DaemonLauncher, defaultDaemonHomeDir } from "./daemon-launcher.js"
 import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
 
@@ -14,7 +14,13 @@ import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
  */
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const launcher = new DaemonLauncher({ homeDir: defaultDaemonHomeDir() })
+app.setName("Heph Work")
+const envPort = Number(process.env.HEPH_PORT)
+const launcher = new DaemonLauncher({
+  homeDir: defaultDaemonHomeDir(),
+  port: Number.isInteger(envPort) && envPort > 0 ? envPort : undefined,
+  profile: "desktop",
+})
 
 let mainWindow: BrowserWindow | null = null
 
@@ -44,18 +50,42 @@ function buildMenu(): void {
 }
 
 async function createWindow(): Promise<void> {
-  const { url, token } = await launcher.ensureDaemon()
+  let daemon: { url: string; token: string }
+  try {
+    daemon = await launcher.ensureDaemon()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    dialog.showErrorBox(
+      "Heph Work failed to start daemon",
+      `${message}\n\nCheck ${path.join(defaultDaemonHomeDir(), "daemon.log")} for details.`,
+    )
+    app.quit()
+    return
+  }
+  const { url, token } = daemon
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 960,
     minHeight: 600,
     title: "Heph Work",
+    ...(process.platform === "darwin"
+      ? {
+          titleBarStyle: "hiddenInset" as const,
+          trafficLightPosition: { x: 16, y: 25 },
+        }
+      : {}),
     webPreferences: {
-      preload: path.join(here, "preload.js"),
+      preload: path.join(here, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
     },
+  })
+  mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+      void shell.openExternal(targetUrl)
+    }
+    return { action: "deny" }
   })
   // The daemon serves the static workbench UI; the token rides the URL
   // once and is stripped by main.tsx (history.replaceState) after boot.

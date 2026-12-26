@@ -1236,9 +1236,13 @@ export async function startDaemon(
         continue
       }
       const ext = path.extname(candidate).toLowerCase()
-      res.writeHead(200, {
+      const headers: Record<string, string> = {
         "content-type": STATIC_CONTENT_TYPES[ext] ?? "application/octet-stream",
-      })
+      }
+      if (ext === ".html") {
+        headers["cache-control"] = "no-store"
+      }
+      res.writeHead(200, headers)
       res.end(readFileSync(candidate))
       return true
     }

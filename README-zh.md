@@ -82,7 +82,7 @@ pnpm build
 | `headless` | 远程服务器 / 无界面托管      | 仅挂载核心后端插件（`worktree`、`acp-runtime`、`channel-bus`） |
 
 ```bash
-# 本地启动在 8787 端口（数据与 Token 默认存储在 ~/.heph-work）
+# 本地启动在 8787 端口（数据与 Token 默认存储在 ~/.heph）
 node packages/daemon/dist/cli.js --profile desktop --port 8787
 
 # 监听局域网（0.0.0.0）并使用独立数据目录隔离
@@ -90,7 +90,7 @@ node packages/daemon/dist/cli.js \
   --profile web \
   --host 0.0.0.0 \
   --port 8787 \
-  --home ~/.heph-work-v2
+  --home ~/.heph-custom
 ```
 
 首次启动时，`heph-workd` 会自动生成并持久化 Bearer Token 至 `<home>/daemon.token`，并打印监听地址。
@@ -100,7 +100,7 @@ node packages/daemon/dist/cli.js \
 读取 Token 并在浏览器中打开工作台：
 
 ```bash
-TOKEN=$(cat ~/.heph-work/daemon.token)
+TOKEN=$(cat ~/.heph/daemon.token)
 echo "http://127.0.0.1:8787/?token=${TOKEN}"
 ```
 
@@ -175,6 +175,9 @@ pnpm test
 
 # 构建全部包与内置 Vite Web UI
 pnpm build
+
+# 打包 macOS 桌面应用（.app 与 .dmg，Bundle ID: ie.heph.heph-work）
+pnpm package:mac
 
 # 运行 Playwright 端到端测试（含 dsh-synapse 黄金验收）
 pnpm test:e2e

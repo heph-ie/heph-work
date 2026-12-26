@@ -1,8 +1,18 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { DaemonLauncher, resolveDaemonEntry } from "./daemon-launcher.js"
+import {
+  DaemonLauncher,
+  defaultDaemonHomeDir,
+  resolveDaemonEntry,
+} from "./daemon-launcher.js"
 
 const tmpDirs: string[] = []
 const launchers: DaemonLauncher[] = []
@@ -23,8 +33,32 @@ afterEach(async () => {
 })
 
 describe("Electron thin shell DaemonLauncher", () => {
+  it("defaults daemon home to ~/.heph and respects HEPH_HOME", () => {
+    expect(defaultDaemonHomeDir({})).toBe(path.join(os.homedir(), ".heph"))
+    expect(defaultDaemonHomeDir({ HEPH_HOME: "/tmp/custom-heph" })).toBe(
+      path.resolve("/tmp/custom-heph"),
+    )
+  })
+
+  it("prefers packaged runtime cli.js when resourcesPath contains runtime", () => {
+    const fakeResources = tmpHome()
+    const packagedCli = path.join(
+      fakeResources,
+      "runtime",
+      "packages",
+      "daemon",
+      "dist",
+      "cli.js",
+    )
+    mkdirSync(path.dirname(packagedCli), { recursive: true })
+    writeFileSync(packagedCli, "// packaged cli\n")
+    expect(resolveDaemonEntry(import.meta.url, fakeResources)).toBe(
+      realpathSync(packagedCli),
+    )
+  })
+
   it("resolves the built heph-workd entry from the workspace", () => {
-    const entry = resolveDaemonEntry(import.meta.url)
+    const entry = resolveDaemonEntry(import.meta.url, undefined)
     expect(entry.endsWith(path.join("dist", "cli.js"))).toBe(true)
   })
 

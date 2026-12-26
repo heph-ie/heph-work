@@ -1,12 +1,15 @@
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -24,6 +27,8 @@ export interface DaemonLauncherOptions {
   /** Defaults to 8787; the daemon is spawned with an explicit port so a detached reattach can find it. */
   port?: number
   host?: string
+  /** Cordis profile passed to `heph-workd` (defaults to "desktop"). */
+  profile?: string
   profilesDir?: string
   /** Test seam: overrides the daemon CLI entry path. */
   daemonEntry?: string
@@ -56,8 +61,31 @@ function tokenPath(homeDir: string): string {
   return path.join(homeDir, "daemon.token")
 }
 
-/** Resolves the built `heph-workd` CLI from the workspace-linked package. */
-export function resolveDaemonEntry(from = import.meta.url): string {
+/**
+ * Resolves the built `heph-workd` CLI entry.
+ * 1. Packaged Electron app: `<resourcesPath>/runtime/packages/daemon/dist/cli.js`
+ * 2. Development monorepo: workspace-linked `node_modules/@heph/daemon`
+ */
+export function resolveDaemonEntry(
+  from = import.meta.url,
+  resourcesPath: string | undefined = (
+    process as NodeJS.Process & { resourcesPath?: string }
+  ).resourcesPath,
+): string {
+  if (typeof resourcesPath === "string" && resourcesPath !== "") {
+    const packagedEntry = path.join(
+      resourcesPath,
+      "runtime",
+      "packages",
+      "daemon",
+      "dist",
+      "cli.js",
+    )
+    if (existsSync(packagedEntry)) {
+      return realpathSync(packagedEntry)
+    }
+  }
+
   // The package `exports` map is ESM-only (no `require` condition), so
   // CJS `require.resolve` cannot see it. Walk the module's ancestor
   // directories for the installed package (pnpm symlinks resolve through
@@ -108,26 +136,57 @@ export function resolveDaemonEntry(from = import.meta.url): string {
 }
 
 /**
- * Default per-OS daemon home directory (single-user local-first).
+ * Default daemon home directory shared by the Electron shell and `heph-workd`
+ * CLI (`~/.heph`, overridable via `HEPH_HOME`).
  */
-export function defaultDaemonHomeDir(): string {
-  switch (process.platform) {
-    case "darwin":
-      return path.join(
-        process.env.HOME ?? "~",
-        "Library",
-        "Application Support",
-        "heph-work",
-      )
-    case "win32":
-      return path.join(process.env.APPDATA ?? "~", "heph-work")
-    default:
-      return path.join(
-        process.env.XDG_DATA_HOME ??
-          path.join(process.env.HOME ?? "~", ".local", "share"),
-        "heph-work",
-      )
+export function defaultDaemonHomeDir(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const override = env.HEPH_HOME?.trim()
+  if (override !== undefined && override !== "") {
+    return path.resolve(override)
   }
+  return path.join(os.homedir(), ".heph")
+}
+
+/**
+ * On macOS/Linux GUI launches (Finder / Spotlight / Dock), `process.env.PATH`
+ * only contains `/usr/bin:/bin:/usr/sbin:/sbin`, hiding Homebrew, nvm/fnm,
+ * bun, and user-installed ACP CLIs. Merge the user's login-shell PATH so the
+ * detached daemon can locate `claude`, `codex`, `opencode`, `agy`, `git`, etc.
+ */
+function buildDaemonEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv, ELECTRON_RUN_AS_NODE: "1" }
+  if (process.platform === "win32") {
+    return env
+  }
+  const existing = (env.PATH ?? "").split(":").filter(Boolean)
+  const extra: string[] = []
+  const shell = env.SHELL || "/bin/zsh"
+  try {
+    const out = execFileSync(shell, ["-ilc", 'printf "%s" "$PATH"'], {
+      timeout: 3000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim()
+    if (out !== "") {
+      extra.push(...out.split(":").filter(Boolean))
+    }
+  } catch {
+    // Fall through to well-known user/Homebrew tool locations.
+  }
+  const home = os.homedir()
+  const fallbacks = [
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    path.join(home, ".local", "bin"),
+    path.join(home, ".bun", "bin"),
+    path.join(home, ".cargo", "bin"),
+  ]
+  const merged = Array.from(new Set([...extra, ...existing, ...fallbacks]))
+  env.PATH = merged.join(":")
+  return env
 }
 
 async function delay(ms: number): Promise<void> {
@@ -147,6 +206,7 @@ export class DaemonLauncher {
       homeDir: opts.homeDir,
       port: opts.port ?? DEFAULT_PORT,
       host: opts.host ?? "127.0.0.1",
+      profile: opts.profile ?? "desktop",
       profilesDir: opts.profilesDir,
       daemonEntry: opts.daemonEntry,
     }
@@ -279,24 +339,36 @@ export class DaemonLauncher {
       "--port",
       String(this.#opts.port),
       "--profile",
-      "headless",
+      this.#opts.profile,
     ]
     if (this.#opts.profilesDir !== undefined) {
       args.push("--profiles-dir", this.#opts.profilesDir)
     }
-    const child = spawn(process.execPath, args, {
-      detached: true,
-      stdio: "ignore",
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    })
-    child.unref()
-    this.#recordedPid = child.pid ?? null
-    this.#writeState({
-      url: this.url,
-      pid: child.pid ?? null,
-      port: this.#opts.port,
-    })
-    return child.pid ?? -1
+    let logFd: number | null = null
+    try {
+      logFd = openSync(path.join(this.#opts.homeDir, "daemon.log"), "a")
+    } catch {
+      logFd = null
+    }
+    try {
+      const child = spawn(process.execPath, args, {
+        detached: true,
+        stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+        env: buildDaemonEnv(process.env),
+      })
+      child.unref()
+      this.#recordedPid = child.pid ?? null
+      this.#writeState({
+        url: this.url,
+        pid: child.pid ?? null,
+        port: this.#opts.port,
+      })
+      return child.pid ?? -1
+    } finally {
+      if (logFd !== null) {
+        closeSync(logFd)
+      }
+    }
   }
 
   async #waitForBoot(): Promise<void> {

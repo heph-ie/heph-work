@@ -5,6 +5,7 @@
       "**",
       "!**/node_modules",
       "!**/dist",
+      "!apps/desktop/release",
       "!docs",
       "!assets/reference",
       "!public",

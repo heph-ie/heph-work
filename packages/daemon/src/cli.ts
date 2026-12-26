@@ -55,8 +55,9 @@ function printUsage(): void {
       "  --host <host>         bind host (default: 127.0.0.1)",
       "  --token <token>       Bearer token (default: generated + persisted)",
       "  --db <path>           SQLite database path",
-      "  --home <dir>          daemon home dir (default: ~/.heph-work)",
+      "  --home <dir>          daemon home dir (default: ~/.heph or $HEPH_HOME)",
       "  --profiles-dir <dir>  bundled profiles dir (default: <repo>/profiles)",
+      "  --plugins-dir <dir>   bundled plugins dir (default: <repo>/plugins)",
       "  --ui-dir <dir>        static web UI dir (default: bundled workbench-ui build when present)",
       "  --dump-config         print the resolved patch tree and exit",
       "plugin add flags:",
@@ -93,6 +94,16 @@ const CORE_BASELINE_PLUGINS: Record<string, PluginEntry> = {
   "@core/channel-bus": { enabled: true },
 }
 
+export function defaultDaemonHomeDir(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const override = env.HEPH_HOME?.trim()
+  if (override !== undefined && override !== "") {
+    return path.resolve(override)
+  }
+  return path.join(os.homedir(), ".heph")
+}
+
 /**
  * Pre-resolve every enabled plugin id in the patch tree to a Cordis
  * component (BF-1 / cycle-free assembly). The daemon never statically
@@ -103,6 +114,7 @@ async function resolveEnabledPlugins(
   homeDir: string,
   profile: string,
   profilesDir: string,
+  pluginsDir?: string,
 ): Promise<Map<string, Component>> {
   const tree = loadPatchTree(
     path.join(profilesDir, `${profile}.cordis.patch.yml`),
@@ -117,7 +129,7 @@ async function resolveEnabledPlugins(
     }
     const component = await resolvePluginComponent(id, {
       homeDir,
-      workspaceDir: workspacePluginsDir(),
+      workspaceDir: pluginsDir ?? workspacePluginsDir(),
     })
     if (!component) {
       throw new Error(
@@ -133,12 +145,14 @@ export async function main(argv: string[]): Promise<number> {
   const { flags, positionals } = parseArgs(argv)
   const homeDir =
     typeof flags.home === "string"
-      ? flags.home
-      : path.join(os.homedir(), ".heph-work")
+      ? path.resolve(flags.home)
+      : defaultDaemonHomeDir()
   const profilesDir =
     typeof flags["profiles-dir"] === "string"
       ? flags["profiles-dir"]
       : defaultProfilesDir()
+  const pluginsDir =
+    typeof flags["plugins-dir"] === "string" ? flags["plugins-dir"] : undefined
   const profile = typeof flags.profile === "string" ? flags.profile : "headless"
   const staticDir =
     typeof flags["ui-dir"] === "string" ? flags["ui-dir"] : defaultUiDir()
@@ -187,7 +201,12 @@ export async function main(argv: string[]): Promise<number> {
     return 2
   }
 
-  const components = await resolveEnabledPlugins(homeDir, profile, profilesDir)
+  const components = await resolveEnabledPlugins(
+    homeDir,
+    profile,
+    profilesDir,
+    pluginsDir,
+  )
   const handle = await startDaemon({
     host: typeof flags.host === "string" ? flags.host : "127.0.0.1",
     port: typeof flags.port === "string" ? Number(flags.port) : 0,

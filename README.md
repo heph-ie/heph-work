@@ -82,7 +82,7 @@ Choose one of the bundled profiles under `profiles/`:
 | `headless` | Remote server / API-only host      | Core plugins (`worktree`, `acp-runtime`, `channel-bus`) without static UI |
 
 ```bash
-# Local workbench on port 8787 (persists data & token under ~/.heph-work)
+# Local workbench on port 8787 (persists data & token under ~/.heph)
 node packages/daemon/dist/cli.js --profile desktop --port 8787
 
 # Bind to LAN (0.0.0.0) with an isolated home directory
@@ -90,7 +90,7 @@ node packages/daemon/dist/cli.js \
   --profile web \
   --host 0.0.0.0 \
   --port 8787 \
-  --home ~/.heph-work-v2
+  --home ~/.heph-custom
 ```
 
 On first start, `heph-workd` generates and persists a Bearer token at `<home>/daemon.token` and prints the listen URL.
@@ -100,7 +100,7 @@ On first start, `heph-workd` generates and persists a Bearer token at `<home>/da
 Read your token and open the workbench URL in your browser:
 
 ```bash
-TOKEN=$(cat ~/.heph-work/daemon.token)
+TOKEN=$(cat ~/.heph/daemon.token)
 echo "http://127.0.0.1:8787/?token=${TOKEN}"
 ```
 
@@ -175,6 +175,9 @@ pnpm test
 
 # Build all packages and the embedded Vite Web UI
 pnpm build
+
+# Package macOS desktop app (.app & .dmg, Bundle ID: ie.heph.heph-work)
+pnpm package:mac
 
 # Run Playwright end-to-end tests (includes dsh-synapse golden acceptance)
 pnpm test:e2e
