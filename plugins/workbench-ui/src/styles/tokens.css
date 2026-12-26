@@ -4,346 +4,25 @@
 @import "@fontsource/jetbrains-mono/500.css";
 @import "@xterm/xterm/css/xterm.css";
 
-/*
- * Clean monochrome × 18-color Morandi design tokens (spec §4.8), ported
- * from docs/superpowers/specs/heph-work-ui-preview.html. Light is the
- * default; dark applies via `[data-theme="dark"]` or when the system
- * prefers dark and no explicit override is set.
- */
-:root {
-  --font-mono-size: 13px;
-  --ui-scale: 1;
-  color-scheme: light;
-  /* 10% Morandi semantic & interactive palette (WCAG AA calibrated). */
-  --m-violet: #686789;
-  --m-terracotta: #b77f70;
-  --m-parchment: #e5e2b9;
-  --m-greige: #beb1a8;
-  --m-sand: #a79a89;
-  --m-slate-blue: #8a95a9;
-  --m-blush: #ecced0;
-  --m-umber: #7d7465;
-  --m-almond: #e8d3c0;
-  --m-moss: #7a8a71;
-  --m-teal: #789798;
-  --m-rose: #b57c82;
-  --m-steel: #9fabb9;
-  --m-pewter: #b0b1b6;
-  --m-cocoa: #99857e;
-  --m-graphite: #88878d;
-  --m-seafoam: #91a0a5;
-  --m-eucalyptus: #9aa690;
-
-  /* 90% pure neutral canvas & surfaces (light). */
-  --bg-canvas: #f5f5f5;
-  --bg-surface: #ffffff;
-  --bg-tray: #f8f8f9;
-  --bg-subtle: rgba(0, 0, 0, 0.032);
-  --bg-bubble: #f3f3f4;
-  --bg-hover: rgba(0, 0, 0, 0.045);
-  --bg-active: rgba(0, 0, 0, 0.06);
-
-  --ink-primary: rgba(0, 0, 0, 0.88);
-  --ink-secondary: rgba(0, 0, 0, 0.56);
-  --ink-muted: rgba(0, 0, 0, 0.42);
-  --ink-placeholder: rgba(0, 0, 0, 0.3);
-
-  --border-hairline: rgba(0, 0, 0, 0.075);
-  --border-strong: rgba(0, 0, 0, 0.13);
-
-  /* Crisp Codeg / T3 Code directional elevation (no blurry 0.5px spread halos). */
-  --shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.03);
-  --shadow-hairline: 0 0 0 1px rgba(0, 0, 0, 0.07);
-  --shadow-button: 0 1px 1px rgba(0, 0, 0, 0.04);
-  --shadow-button-hover: 0 1px 2px rgba(0, 0, 0, 0.06);
-  --shadow-composer:
-    0 0 0 1px rgba(0, 0, 0, 0.08), 0 3px 12px -4px rgba(0, 0, 0, 0.06);
-  --shadow-pill: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 1px rgba(0, 0, 0, 0.03);
-  --shadow-popover:
-    0 12px 28px -10px rgba(0, 0, 0, 0.16), 0 2px 6px -2px rgba(0, 0, 0, 0.05);
-
-  /* Interactive accents (light). */
-  --btn-ink-bg: rgba(0, 0, 0, 0.88);
-  --btn-ink-hover: rgba(0, 0, 0, 0.78);
-  --btn-ink-fg: #fcfcfc;
-
-  --accent-bg: #686789;
-  --accent-hover: #585776;
-  --accent-fg: #ffffff;
-  --accent-soft: rgba(104, 103, 137, 0.12);
-  --accent-text: #4f4e6e;
-  --focus-ring: rgba(104, 103, 137, 0.45);
-
-  /* Semantic soft-background status tokens (light). */
-  --status-run-bg: rgba(120, 151, 152, 0.16);
-  --status-run-fg: #3b5657;
-  --status-run-dot: #789798;
-  --status-warn-bg: rgba(183, 127, 112, 0.16);
-  --status-warn-fg: #7d4a3d;
-  --status-warn-dot: #b77f70;
-  --status-done-bg: rgba(122, 138, 113, 0.16);
-  --status-done-fg: #46553e;
-  --status-done-dot: #7a8a71;
-  --status-fail-bg: rgba(181, 124, 130, 0.14);
-  --status-fail-bg-hover: rgba(181, 124, 130, 0.23);
-  --status-fail-fg: #7c4249;
-  --status-fail-dot: #b57c82;
-  --status-idle-bg: rgba(136, 135, 141, 0.11);
-  --status-idle-fg: #54535a;
-  --status-idle-dot: #88878d;
-
-  /* Diff highlights (light). */
-  --diff-add-bg: rgba(122, 138, 113, 0.14);
-  --diff-add-fg: #3e4d37;
-  --diff-del-bg: rgba(181, 124, 130, 0.14);
-  --diff-del-fg: #7a3e45;
-
-  /* Morandi avatar background tones (light). */
-  --avatar-violet: #d9d6e4;
-  --avatar-blush: #edd4d6;
-  --avatar-almond: #ebd9c8;
-  --avatar-parchment: #e7e4c4;
-  --avatar-teal: #cddcdd;
-  --avatar-moss: #cfd9ca;
-  --avatar-steel: #d5dde6;
-  --avatar-greige: #ded6cf;
-
-  --r-sm: 6px;
-  --r-md: 10px;
-  --r-sheet: 14px;
-  --r-composer: 16px;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --t-fast: 150ms;
-  --t-med: 220ms;
-  --panel-slide-duration: 240ms;
-}
-
-[data-theme="dark"] {
-  color-scheme: dark;
-  --bg-canvas: #101012;
-  --bg-surface: #161618;
-  --bg-tray: #1b1b1e;
-  --bg-subtle: rgba(255, 255, 255, 0.04);
-  --bg-bubble: #222226;
-  --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.085);
-
-  --ink-primary: rgba(255, 255, 255, 0.9);
-  --ink-secondary: rgba(255, 255, 255, 0.6);
-  --ink-muted: rgba(255, 255, 255, 0.42);
-  --ink-placeholder: rgba(255, 255, 255, 0.28);
-
-  --border-hairline: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.15);
-
-  --shadow-sheet:
-    0 0 0 1px rgba(255, 255, 255, 0.08), 0 2px 6px rgba(0, 0, 0, 0.35);
-  --shadow-hairline: 0 0 0 1px rgba(255, 255, 255, 0.08);
-  --shadow-button: 0 1px 1px rgba(0, 0, 0, 0.3);
-  --shadow-button-hover: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-composer:
-    0 0 0 1px rgba(255, 255, 255, 0.09), 0 6px 18px -6px rgba(0, 0, 0, 0.5);
-  --shadow-pill:
-    0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 1px rgba(0, 0, 0, 0.35);
-  --shadow-popover:
-    0 16px 36px -12px rgba(0, 0, 0, 0.65), 0 2px 6px -2px rgba(0, 0, 0, 0.4);
-
-  --btn-ink-bg: rgba(255, 255, 255, 0.9);
-  --btn-ink-hover: rgba(255, 255, 255, 0.8);
-  --btn-ink-fg: #141416;
-
-  --accent-bg: #79789e;
-  --accent-hover: #8887ad;
-  --accent-fg: #ffffff;
-  --accent-soft: rgba(121, 120, 158, 0.22);
-  --accent-text: #c4c3dc;
-  --focus-ring: rgba(159, 171, 185, 0.55);
-
-  --status-run-bg: rgba(120, 151, 152, 0.2);
-  --status-run-fg: #a8c4c5;
-  --status-run-dot: #91b0b1;
-  --status-warn-bg: rgba(183, 127, 112, 0.22);
-  --status-warn-fg: #e2b3a6;
-  --status-warn-dot: #cf9285;
-  --status-done-bg: rgba(122, 138, 113, 0.22);
-  --status-done-fg: #b6c5ad;
-  --status-done-dot: #9aac91;
-  --status-fail-bg: rgba(181, 124, 130, 0.22);
-  --status-fail-bg-hover: rgba(181, 124, 130, 0.3);
-  --status-fail-fg: #e6b5ba;
-  --status-fail-dot: #cf969c;
-  --status-idle-bg: rgba(136, 135, 141, 0.18);
-  --status-idle-fg: #b0b1b6;
-  --status-idle-dot: #b0b1b6;
-
-  --diff-add-bg: rgba(122, 138, 113, 0.18);
-  --diff-add-fg: #b6c5ad;
-  --diff-del-bg: rgba(181, 124, 130, 0.18);
-  --diff-del-fg: #e6b5ba;
-
-  /* Morandi avatar background tones (dark). */
-  --avatar-violet: #a9a6bc;
-  --avatar-blush: #c7a9ac;
-  --avatar-almond: #c5b19e;
-  --avatar-parchment: #c0bd9b;
-  --avatar-teal: #9eb3b4;
-  --avatar-moss: #a1af9b;
-  --avatar-steel: #aab5c1;
-  --avatar-greige: #b5aba3;
-}
-
-/* Follow the system unless the user pinned a theme explicitly. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg-canvas: #101012;
-    --bg-surface: #161618;
-    --bg-tray: #1b1b1e;
-    --bg-subtle: rgba(255, 255, 255, 0.04);
-    --bg-bubble: #222226;
-    --bg-hover: rgba(255, 255, 255, 0.06);
-    --bg-active: rgba(255, 255, 255, 0.085);
-
-    --ink-primary: rgba(255, 255, 255, 0.9);
-    --ink-secondary: rgba(255, 255, 255, 0.6);
-    --ink-muted: rgba(255, 255, 255, 0.42);
-    --ink-placeholder: rgba(255, 255, 255, 0.28);
-
-    --border-hairline: rgba(255, 255, 255, 0.085);
-    --border-strong: rgba(255, 255, 255, 0.15);
-
-    --shadow-sheet:
-      0 0 0 1px rgba(255, 255, 255, 0.08), 0 2px 6px rgba(0, 0, 0, 0.35);
-    --shadow-hairline: 0 0 0 1px rgba(255, 255, 255, 0.08);
-    --shadow-button: 0 1px 1px rgba(0, 0, 0, 0.3);
-    --shadow-button-hover: 0 1px 2px rgba(0, 0, 0, 0.4);
-    --shadow-composer:
-      0 0 0 1px rgba(255, 255, 255, 0.09), 0 6px 18px -6px rgba(0, 0, 0, 0.5);
-    --shadow-pill:
-      0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 1px rgba(0, 0, 0, 0.35);
-    --shadow-popover:
-      0 16px 36px -12px rgba(0, 0, 0, 0.65), 0 2px 6px -2px rgba(0, 0, 0, 0.4);
-
-    --btn-ink-bg: rgba(255, 255, 255, 0.9);
-    --btn-ink-hover: rgba(255, 255, 255, 0.8);
-    --btn-ink-fg: #141416;
-
-    --accent-bg: #79789e;
-    --accent-hover: #8887ad;
-    --accent-fg: #ffffff;
-    --accent-soft: rgba(121, 120, 158, 0.22);
-    --accent-text: #c4c3dc;
-    --focus-ring: rgba(159, 171, 185, 0.55);
-
-    --status-run-bg: rgba(120, 151, 152, 0.2);
-    --status-run-fg: #a8c4c5;
-    --status-run-dot: #91b0b1;
-    --status-warn-bg: rgba(183, 127, 112, 0.22);
-    --status-warn-fg: #e2b3a6;
-    --status-warn-dot: #cf9285;
-    --status-done-bg: rgba(122, 138, 113, 0.22);
-    --status-done-fg: #b6c5ad;
-    --status-done-dot: #9aac91;
-    --status-fail-bg: rgba(181, 124, 130, 0.22);
-    --status-fail-bg-hover: rgba(181, 124, 130, 0.3);
-    --status-fail-fg: #e6b5ba;
-    --status-fail-dot: #cf969c;
-    --status-idle-bg: rgba(136, 135, 141, 0.18);
-    --status-idle-fg: #b0b1b6;
-    --status-idle-dot: #b0b1b6;
-
-    --diff-add-bg: rgba(122, 138, 113, 0.18);
-    --diff-add-fg: #b6c5ad;
-    --diff-del-bg: rgba(181, 124, 130, 0.18);
-    --diff-del-fg: #e6b5ba;
-
-    /* Morandi avatar background tones (dark). */
-    --avatar-violet: #a9a6bc;
-    --avatar-blush: #c7a9ac;
-    --avatar-almond: #c5b19e;
-    --avatar-parchment: #c0bd9b;
-    --avatar-teal: #9eb3b4;
-    --avatar-moss: #a1af9b;
-    --avatar-steel: #aab5c1;
-    --avatar-greige: #b5aba3;
-  }
-}
-
-/* Tailwind v4 theme bridge: CSS variables → utility classes. */
-@theme inline {
-  --color-canvas: var(--bg-canvas);
-  --color-surface: var(--bg-surface);
-  --color-tray: var(--bg-tray);
-  --color-subtle: var(--bg-subtle);
-  --color-bubble: var(--bg-bubble);
-  --color-hover: var(--bg-hover);
-  --color-active: var(--bg-active);
-
-  --color-ink-primary: var(--ink-primary);
-  --color-ink-secondary: var(--ink-secondary);
-  --color-ink-muted: var(--ink-muted);
-  --color-ink-placeholder: var(--ink-placeholder);
-
-  --color-hairline: var(--border-hairline);
-  --color-border-strong: var(--border-strong);
-
-  --color-accent: var(--accent-bg);
-  --color-accent-hover: var(--accent-hover);
-  --color-accent-fg: var(--accent-fg);
-  --color-accent-soft: var(--accent-soft);
-  --color-accent-text: var(--accent-text);
-  --color-focus-ring: var(--focus-ring);
-
-  --color-status-run: var(--status-run-bg);
-  --color-status-run-fg: var(--status-run-fg);
-  --color-status-warn: var(--status-warn-bg);
-  --color-status-warn-fg: var(--status-warn-fg);
-  --color-status-done: var(--status-done-bg);
-  --color-status-done-fg: var(--status-done-fg);
-  --color-status-fail: var(--status-fail-bg);
-  --color-status-fail-fg: var(--status-fail-fg);
-  --color-status-idle: var(--status-idle-bg);
-  --color-status-idle-fg: var(--status-idle-fg);
-
-  --color-diff-add: var(--diff-add-bg);
-  --color-diff-add-fg: var(--diff-add-fg);
-  --color-diff-del: var(--diff-del-bg);
-  --color-diff-del-fg: var(--diff-del-fg);
-
-  /* Morandi raw palette (identity colors, composer accents). */
-  --color-m-violet: var(--m-violet);
-  --color-m-rose: var(--m-rose);
-  --color-m-moss: var(--m-moss);
-  --color-m-teal: var(--m-teal);
-  --color-m-graphite: var(--m-graphite);
-  --color-m-steel: var(--m-steel);
-
-  --shadow-sheet: var(--shadow-sheet);
-  --shadow-hairline: var(--shadow-hairline);
-  --shadow-button: var(--shadow-button);
-  --shadow-composer: var(--shadow-composer);
-  --shadow-pill: var(--shadow-pill);
-  --shadow-popover: var(--shadow-popover);
-
-  --radius-sm: var(--r-sm);
-  --radius-md: var(--r-md);
-  --radius-sheet: var(--r-sheet);
-  --radius-composer: var(--r-composer);
-
-  --font-sans:
-    "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-}
+@import "@heph/ui/tokens.css";
+@source "../../../../packages/ui/src";
 
 [data-density="compact"] {
   --ui-scale: 0.94;
   font-size: 13.5px;
 }
 
+[data-density="compact"] #root {
+  zoom: 0.94;
+}
+
 [data-density="comfortable"] {
-  --ui-scale: 1.05;
-  font-size: 15px;
+  --ui-scale: 1.07;
+  font-size: 15.5px;
+}
+
+[data-density="comfortable"] #root {
+  zoom: 1.07;
 }
 
 .mono-body,
@@ -355,7 +34,7 @@ body {
   background: var(--bg-canvas);
   color: var(--ink-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: var(--text-body);
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
 }
@@ -373,40 +52,6 @@ body {
 [data-bare-input]:focus-visible {
   outline: none;
   box-shadow: none;
-}
-
-/* Button loading micro-animations (morph label blur-in + shimmer). */
-@keyframes heph-morph {
-  0%,
-  100% {
-    filter: blur(0);
-    opacity: 1;
-  }
-  50% {
-    filter: blur(1.5px);
-    opacity: 0.6;
-  }
-}
-
-@keyframes heph-shimmer {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(100%);
-  }
-}
-
-@keyframes heph-pulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.42;
-    transform: scale(0.84);
-  }
 }
 
 @keyframes heph-text-shimmer {
@@ -488,34 +133,6 @@ body {
 }
 
 /* Subtle upward slide-in for toast notifications. */
-@keyframes heph-toast-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-/* Smooth 240ms entrance for right Inspector sheet. */
-@keyframes heph-inspector-in {
-  from {
-    opacity: 0;
-    transform: translateX(18px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-.inspector-slide-in {
-  animation: heph-inspector-in var(--panel-slide-duration)
-    cubic-bezier(0.22, 1, 0.36, 1);
-}
-
 .panel-slide-x {
   transition:
     width var(--panel-slide-duration) cubic-bezier(0.22, 1, 0.36, 1),
@@ -543,16 +160,4 @@ body {
 .panel-slide-y[data-resizing="true"],
 .chrome-reserve[data-resizing="true"] {
   transition: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .panel-slide-x,
-  .panel-slide-y,
-  .chrome-reserve {
-    transition: none;
-  }
-
-  .inspector-slide-in {
-    animation: none;
-  }
 }

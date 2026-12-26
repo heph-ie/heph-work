@@ -13,6 +13,7 @@
     "lint": "biome check .",
     "build": "tsc --noEmit && pnpm -r --if-present build",
     "package:mac": "pnpm build && pnpm --filter @heph/desktop package:mac",
+    "check:ui": "node scripts/check-ui-system.mjs",
     "check:boundaries": "node scripts/check-dep-boundaries.mjs",
     "test:e2e:clickthrough": "pnpm test:e2e workbench-clickthrough desktop-shell",
     "test:e2e": "playwright test --config tests/e2e/playwright.config.ts"
