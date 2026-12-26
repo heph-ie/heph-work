@@ -1,0 +1,1661 @@
+import { execFileSync } from "node:child_process"
+import { once } from "node:events"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import http from "node:http"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import { type HostContext, rootContext } from "@heph/kernel"
+import { DaemonEventEnvelopeSchema, DecisionGateSchema } from "@heph/protocol"
+import type { HephStore } from "@heph/store"
+import type { Context } from "cordis"
+import { afterEach, describe, expect, it } from "vitest"
+import { WebSocket, WebSocketServer } from "ws"
+import { z } from "zod"
+import { type DaemonHandle, startDaemon } from "./index.js"
+
+const tmpDirs: string[] = []
+const handles: DaemonHandle[] = []
+
+function tmpDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix))
+  tmpDirs.push(dir)
+  return dir
+}
+
+function writeProfilesDir(profile: string, patch: string): string {
+  const dir = tmpDir("heph-profiles-")
+  writeFileSync(path.join(dir, `${profile}.cordis.patch.yml`), patch, "utf8")
+  return dir
+}
+
+function writeExtraPatch(pluginId: string): string {
+  const extra = path.join(tmpDir("heph-extra-"), "plugins.yml")
+  writeFileSync(
+    extra,
+    ["plugins:", `  "${pluginId}":`, "    enabled: true"].join("\n"),
+    "utf8",
+  )
+  return extra
+}
+
+function createGraph(
+  store: HephStore,
+  rootPath = "/tmp/demo",
+): {
+  workspaceId: string
+  threadId: string
+} {
+  const workspace = store.workspaces.create({
+    name: "demo",
+    rootPath,
+  })
+  const agent = store.agents.create({
+    workspaceId: workspace.id,
+    name: "claude",
+    providerId: "claude-code",
+    permissionPolicy: "ask",
+  })
+  const channel = store.channels.create({
+    workspaceId: workspace.id,
+    kind: "channel",
+    name: "core",
+    leadAgentId: agent.id,
+    memberAgentIds: [agent.id],
+  })
+  const thread = store.threads.create({
+    channelId: channel.id,
+    workspaceId: workspace.id,
+  })
+  return { workspaceId: workspace.id, threadId: thread.id }
+}
+
+const integrationPlugin = (sub: Context): void => {
+  sub.rpc.register({
+    method: "plugin.echo",
+    inputSchema: z.object({ text: z.string() }),
+    handler: async (params) => ({ echoed: (params as { text: string }).text }),
+  })
+  sub.http.register({
+    kind: "ws",
+    path: "/plugin/echo",
+    handler: (req, socket, head) => {
+      const wss = new WebSocketServer({ noServer: true })
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (data) => {
+          ws.send(`pong:${String(data)}`)
+        })
+      })
+    },
+  })
+}
+
+async function startTestDaemon(
+  overrides: Partial<Parameters<typeof startDaemon>[0]> = {},
+): Promise<DaemonHandle> {
+  const handle = await startDaemon({
+    host: "127.0.0.1",
+    port: 0,
+    token: "secret-tok",
+    dbPath: ":memory:",
+    profile: "headless",
+    homeDir: tmpDir("heph-home-"),
+    profilesDir: writeProfilesDir("headless", "plugins: {}\n"),
+    ...overrides,
+  })
+  handles.push(handle)
+  return handle
+}
+
+interface RawUpgradeResponse {
+  status?: number
+  headers: Record<string, string | string[] | undefined>
+}
+
+function rawUpgrade(
+  url: string,
+  headers: Record<string, string> = {},
+): Promise<RawUpgradeResponse> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url)
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: `${target.pathname}${target.search}`,
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-version": "13",
+        ...headers,
+      },
+    })
+    req.on("upgrade", (res) => {
+      resolve({ status: res.statusCode, headers: res.headers })
+      req.destroy()
+    })
+    req.on("response", (res) => {
+      resolve({ status: res.statusCode, headers: res.headers })
+      req.destroy()
+    })
+    req.on("error", reject)
+    req.end()
+  })
+}
+
+function waitForMessage(
+  ws: WebSocket,
+  predicate: (value: unknown) => boolean,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("timed out waiting for ws message"))
+    }, 5000)
+    ws.on("message", (data) => {
+      const value: unknown = JSON.parse(String(data))
+      if (predicate(value)) {
+        clearTimeout(timer)
+        resolve(value)
+      }
+    })
+    ws.once("error", (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+  })
+}
+
+afterEach(async () => {
+  for (const handle of handles.splice(0)) {
+    await handle.stop()
+  }
+  for (const dir of tmpDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe("@heph/daemon static UI vs API auth split (BF-2)", () => {
+  it("serves static UI assets unauthenticated while keeping /api/* behind Bearer", async () => {
+    const uiDir = tmpDir("heph-ui-")
+    writeFileSync(
+      path.join(uiDir, "index.html"),
+      "<html><body>workbench</body></html>",
+      "utf8",
+    )
+    writeFileSync(path.join(uiDir, "app.js"), "console.log(1)", "utf8")
+    const daemon = await startTestDaemon({ staticDir: uiDir })
+
+    const page = await fetch(`${daemon.url}/`)
+    expect(page.status).toBe(200)
+    expect(await page.text()).toContain("workbench")
+    // Browser subresource requests carry no Authorization header.
+    const asset = await fetch(`${daemon.url}/app.js`)
+    expect(asset.status).toBe(200)
+    expect(await asset.text()).toContain("console.log")
+
+    const unauthRpc = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      body: "{}",
+    })
+    expect(unauthRpc.status).toBe(401)
+    const unauthAttachment = await fetch(`${daemon.url}/api/attachments`, {
+      method: "POST",
+      body: "x",
+    })
+    expect(unauthAttachment.status).toBe(401)
+  })
+
+  it("refreshes a stale heph_token cookie on Bearer API requests and authorized static GETs", async () => {
+    const uiDir = tmpDir("heph-ui-cookie-")
+    writeFileSync(
+      path.join(uiDir, "index.html"),
+      "<html><body>workbench</body></html>",
+      "utf8",
+    )
+    const daemon = await startTestDaemon({ staticDir: uiDir })
+    const png = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ])
+    const upload = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "image/png",
+      },
+      body: png,
+    })
+    expect(upload.status).toBe(201)
+    const { avatarId } = (await upload.json()) as { avatarId: string }
+
+    const staleOnly = await fetch(`${daemon.url}/api/avatars/${avatarId}`, {
+      headers: { cookie: "heph_token=stale" },
+    })
+    expect(staleOnly.status).toBe(401)
+
+    const bearerRes = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        cookie: "heph_token=stale",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method: "daemon.health", params: {} }),
+    })
+    expect(bearerRes.status).toBe(200)
+    const bearerSetCookie = bearerRes.headers.get("set-cookie")
+    expect(bearerSetCookie).toContain(`heph_token=${daemon.token}`)
+    const bearerCookie = bearerSetCookie?.split(";")[0] ?? ""
+    const avatarAfterBearer = await fetch(
+      `${daemon.url}/api/avatars/${avatarId}`,
+      { headers: { cookie: bearerCookie } },
+    )
+    expect(avatarAfterBearer.status).toBe(200)
+
+    const staticRes = await fetch(`${daemon.url}/?token=${daemon.token}`, {
+      headers: { cookie: "heph_token=stale" },
+    })
+    expect(staticRes.status).toBe(200)
+    const staticSetCookie = staticRes.headers.get("set-cookie")
+    expect(staticSetCookie).toContain(`heph_token=${daemon.token}`)
+    const staticCookie = staticSetCookie?.split(";")[0] ?? ""
+    const avatarAfterStatic = await fetch(
+      `${daemon.url}/api/avatars/${avatarId}`,
+      { headers: { cookie: staticCookie } },
+    )
+    expect(avatarAfterStatic.status).toBe(200)
+
+    const unauthStatic = await fetch(`${daemon.url}/`)
+    expect(unauthStatic.status).toBe(200)
+    expect(unauthStatic.headers.get("set-cookie")).toBeNull()
+  })
+})
+
+describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
+  async function rpc(
+    daemon: DaemonHandle,
+    method: string,
+    params: unknown = {},
+  ): Promise<unknown> {
+    const response = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method, params }),
+    })
+    expect(response.status).toBe(200)
+    const payload = (await response.json()) as {
+      result?: unknown
+      error?: { message: string }
+    }
+    expect(payload.error).toBeUndefined()
+    return payload.result
+  }
+
+  it("hydrates workspaces, agents, channels, threads, messages, turns, worktrees, artifacts and mcp.list", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId, threadId } = createGraph(daemon.store)
+
+    const workspaces = (await rpc(daemon, "workspace.list")) as {
+      id: string
+    }[]
+    expect(workspaces.map((ws) => ws.id)).toContain(workspaceId)
+
+    const agents = (await rpc(daemon, "agent.list", {
+      workspaceId,
+    })) as unknown[]
+    expect(agents).toHaveLength(1)
+
+    const channels = (await rpc(daemon, "channel.list", { workspaceId })) as {
+      id: string
+    }[]
+    expect(channels).toHaveLength(1)
+
+    const threads = (await rpc(daemon, "thread.list", {
+      channelId: channels[0].id,
+    })) as { id: string }[]
+    expect(threads.map((thread) => thread.id)).toContain(threadId)
+
+    expect(
+      Array.isArray(await rpc(daemon, "message.listByThread", { threadId })),
+    ).toBe(true)
+    expect(
+      Array.isArray(await rpc(daemon, "turn.listByThread", { threadId })),
+    ).toBe(true)
+
+    const turns = (await rpc(daemon, "turn.listByThread", { threadId })) as {
+      id: string
+    }[]
+    if (turns.length > 0) {
+      expect(
+        Array.isArray(
+          await rpc(daemon, "turnEvent.listByTurn", { turnId: turns[0].id }),
+        ),
+      ).toBe(true)
+    }
+
+    expect(
+      Array.isArray(
+        await rpc(daemon, "worktree.listByWorkspace", { workspaceId }),
+      ),
+    ).toBe(true)
+    expect(
+      Array.isArray(await rpc(daemon, "artifact.listByThread", { threadId })),
+    ).toBe(true)
+    // N6: MCP server env values (which may carry secrets) are never
+    // exposed through the read surface.
+    daemon.ctx.mcpRegistry.register({
+      id: "zotero",
+      command: "zotero-mcp",
+      args: ["serve"],
+      env: { ZOTERO_API_KEY: "super-secret" },
+    })
+    const mcpServers = (await rpc(daemon, "mcp.list")) as Array<{
+      id: string
+      command: string
+      args?: string[]
+      env?: unknown
+    }>
+    const zotero = mcpServers.find((server) => server.id === "zotero")
+    expect(zotero).toBeDefined()
+    expect(zotero?.command).toBe("zotero-mcp")
+    expect(zotero?.args).toEqual(["serve"])
+    expect(zotero && "env" in zotero).toBe(false)
+  })
+
+  it("rejects malformed hydration params through the input schema", async () => {
+    const daemon = await startTestDaemon()
+    const response = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method: "channel.list", params: {} }),
+    })
+    const payload = (await response.json()) as {
+      error?: { code: number }
+    }
+    expect(payload.error?.code).toBe(-32602)
+  })
+})
+
+describe("@heph/daemon auth", () => {
+  it("rejects unauthenticated RPC with 401 and serves daemon.health with a token", async () => {
+    const daemon = await startTestDaemon()
+    const unauth = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      body: "{}",
+    })
+    expect(unauth.status).toBe(401)
+
+    const ok = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer secret-tok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method: "daemon.health", params: {} }),
+    })
+    expect(ok.status).toBe(200)
+    const body = (await ok.json()) as { result: { status: string } }
+    expect(body.result.status).toBe("ok")
+
+    const queryAuth = await fetch(`${daemon.url}/api/rpc?token=secret-tok`, {
+      method: "POST",
+      "content-type": "application/json",
+      body: JSON.stringify({
+        id: "2",
+        method: "daemon.health",
+        params: {},
+      }),
+    } as RequestInit)
+    expect(queryAuth.status).toBe(200)
+
+    const unknown = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: { authorization: "Bearer secret-tok" },
+      body: JSON.stringify({ id: "3", method: "nope.nope", params: {} }),
+    })
+    const payload = (await unknown.json()) as {
+      error: { code: number; message: string }
+      result?: unknown
+    }
+    expect(payload.error.code).toBe(-32601)
+    expect(payload.result).toBeUndefined()
+  })
+})
+
+describe("@heph/daemon rpc seam dispatch", () => {
+  it("invokes a plugin-registered rpc method over authenticated HTTP", async () => {
+    const extra = path.join(tmpDir("heph-extra-"), "plugins.yml")
+    writeFileSync(
+      extra,
+      ["plugins:", '  "test/integration":', "    enabled: true"].join("\n"),
+      "utf8",
+    )
+    const daemon = await startTestDaemon({
+      extraPatches: [extra],
+      resolvePlugin: (id) =>
+        id === "test/integration" ? integrationPlugin : undefined,
+    })
+
+    const ok = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: { authorization: "Bearer secret-tok" },
+      body: JSON.stringify({
+        id: "a",
+        method: "plugin.echo",
+        params: { text: "hi" },
+      }),
+    })
+    expect(ok.status).toBe(200)
+    const body = (await ok.json()) as { result: { echoed: string } }
+    expect(body.result.echoed).toBe("hi")
+
+    const invalid = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: { authorization: "Bearer secret-tok" },
+      body: JSON.stringify({
+        id: "b",
+        method: "plugin.echo",
+        params: { text: 42 },
+      }),
+    })
+    const invalidBody = (await invalid.json()) as {
+      error: { code: number }
+    }
+    expect(invalidBody.error.code).toBe(-32602)
+  })
+})
+
+describe("@heph/daemon websocket auth", () => {
+  it("rejects unauthenticated upgrades with raw 401 before handshake", async () => {
+    const daemon = await startTestDaemon()
+    const response = await rawUpgrade(`${daemon.url}/api/events`)
+    expect(response.status).toBe(401)
+    const wrong = await rawUpgrade(`${daemon.url}/api/events`, {
+      authorization: "Bearer wrong-tok",
+    })
+    expect(wrong.status).toBe(401)
+  })
+
+  it("accepts Sec-WebSocket-Protocol token auth and echoes the subprotocol", async () => {
+    const daemon = await startTestDaemon()
+    const response = await rawUpgrade(`${daemon.url}/api/events`, {
+      "sec-websocket-protocol": "bearer, secret-tok",
+    })
+    expect(response.status).toBe(101)
+    expect(response.headers["sec-websocket-protocol"]).toBe("secret-tok")
+  })
+})
+
+describe("@heph/daemon event streaming", () => {
+  it("streams a gate.raised envelope with top-level threadId", async () => {
+    const daemon = await startTestDaemon()
+    const ws = new WebSocket(`${daemon.url}/api/events`, {
+      headers: { authorization: "Bearer secret-tok" },
+    })
+    await once(ws, "open")
+    const { workspaceId, threadId } = createGraph(daemon.store)
+    const received = waitForMessage(
+      ws,
+      (value) =>
+        typeof value === "object" &&
+        value !== null &&
+        (value as { type?: string }).type === "gate.raised",
+    )
+    const gate = daemon.store.gates.raise({
+      workspaceId,
+      threadId,
+      kind: "question",
+      title: "Approve?",
+      payload: {},
+    })
+    const envelope = (await received) as Record<string, unknown>
+    expect(envelope.threadId).toBe(threadId)
+    expect(() => DaemonEventEnvelopeSchema.parse(envelope)).not.toThrow()
+    const gatePayload = DaemonEventEnvelopeSchema.parse(envelope).payload as {
+      gate: unknown
+    }
+    expect(() => DecisionGateSchema.parse(gatePayload.gate)).not.toThrow()
+    expect((gatePayload.gate as { id: string; threadId: string }).id).toBe(
+      gate.id,
+    )
+    ws.close()
+  })
+})
+
+describe("@heph/daemon plugin ws routes", () => {
+  it("routes authenticated upgrades to registered ws handlers", async () => {
+    const extra = path.join(tmpDir("heph-extra-"), "plugins.yml")
+    writeFileSync(
+      extra,
+      ["plugins:", '  "test/integration":', "    enabled: true"].join("\n"),
+      "utf8",
+    )
+    const daemon = await startTestDaemon({
+      extraPatches: [extra],
+      resolvePlugin: (id) =>
+        id === "test/integration" ? integrationPlugin : undefined,
+    })
+
+    const rejected = await rawUpgrade(`${daemon.url}/plugin/echo`)
+    expect(rejected.status).toBe(401)
+
+    const ws = new WebSocket(`${daemon.url}/plugin/echo`, {
+      headers: { authorization: "Bearer secret-tok" },
+    })
+    await once(ws, "open")
+    const reply = new Promise<string>((resolve) => {
+      ws.on("message", (data) => {
+        resolve(String(data))
+      })
+    })
+    ws.send("ping")
+    expect(await reply).toBe("pong:ping")
+    ws.close()
+  })
+})
+
+describe("@heph/daemon attachments", () => {
+  it("stores uploads and attaches an absolute file:// artifact", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId, threadId } = createGraph(daemon.store)
+
+    const raw = await fetch(
+      `${daemon.url}/api/attachments?workspaceId=${workspaceId}&threadId=${threadId}&kind=file&label=notes`,
+      {
+        method: "POST",
+        headers: {
+          authorization: "Bearer secret-tok",
+          "content-type": "application/octet-stream",
+        },
+        body: "attachment-bytes",
+      },
+    )
+    expect(raw.status).toBe(201)
+    const artifact = (await raw.json()) as { id: string; uri: string }
+    expect(artifact.uri.startsWith("file://")).toBe(true)
+    const localPath = fileURLToPath(artifact.uri)
+    expect(statSync(localPath).isFile()).toBe(true)
+    expect(
+      daemon.ctx.artifacts.listByThread(threadId).map((a) => a.id),
+    ).toContain(artifact.id)
+
+    const form = new FormData()
+    form.set("workspaceId", workspaceId)
+    form.set("threadId", threadId)
+    form.set("kind", "file")
+    form.set("label", "photo")
+    form.set("file", new Blob([new Uint8Array([1, 2, 3])]), "shot.png")
+    const multipart = await fetch(`${daemon.url}/api/attachments`, {
+      method: "POST",
+      headers: { authorization: "Bearer secret-tok" },
+      body: form,
+    })
+    expect(multipart.status).toBe(201)
+    const photo = (await multipart.json()) as { uri: string }
+    expect(photo.uri.endsWith(".png")).toBe(true)
+
+    const missing = await fetch(
+      `${daemon.url}/api/attachments?workspaceId=${workspaceId}&threadId=${threadId}&kind=file`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer secret-tok" },
+        body: "x",
+      },
+    )
+    expect(missing.status).toBe(400)
+  })
+
+  it("rejects oversized uploads with 413", async () => {
+    const daemon = await startTestDaemon({ attachmentSizeLimit: 8 })
+    const { workspaceId, threadId } = createGraph(daemon.store)
+    const response = await fetch(
+      `${daemon.url}/api/attachments?workspaceId=${workspaceId}&threadId=${threadId}&kind=file&label=big`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer secret-tok" },
+        body: "0123456789abcdef",
+      },
+    )
+    expect(response.status).toBe(413)
+  })
+})
+
+describe("@heph/daemon upgraded socket teardown (BF-2)", () => {
+  it("stops cleanly while a plugin WS client is still attached", async () => {
+    const daemon = await startTestDaemon({
+      extraPatches: [writeExtraPatch("test/integration")],
+      resolvePlugin: (id) =>
+        id === "test/integration" ? integrationPlugin : undefined,
+    })
+    const ws = new WebSocket(
+      `${daemon.url.replace(/^http/, "ws")}/plugin/echo`,
+      {
+        headers: { authorization: "Bearer secret-tok" },
+      },
+    )
+    await once(ws, "open")
+    ws.send("ping")
+
+    // Node drops upgraded sockets from the server connection map; the
+    // daemon must destroy them itself or stop() hangs forever.
+    const t0 = Date.now()
+    await daemon.stop()
+    expect(Date.now() - t0).toBeLessThan(5000)
+    ws.close()
+  }, 15000)
+})
+
+describe("@heph/daemon lifecycle", () => {
+  it("replays effects interrupted during dispatch on restart", async () => {
+    const dbPath = path.join(tmpDir("heph-replay-"), "state.db")
+    const first = await startTestDaemon({ dbPath })
+    const {
+      effectIds: [id],
+    } = first.store.orchestrator.dispatch({
+      type: "workspace.create",
+      name: "demo",
+      rootPath: "/tmp/demo",
+      effects: [{ lane: "worktree", kind: "cleanup", payload: {} }],
+    })
+    first.store.outbox.markDispatched(id)
+    await first.stop()
+    const seen: string[] = []
+    const second = await startTestDaemon({
+      dbPath,
+      effectHandler: async (effect) => {
+        seen.push(effect.id)
+      },
+    })
+    await second.stop()
+    expect(seen).toEqual([id])
+  })
+  it("shares shutdown completion across concurrent callers", async () => {
+    const daemon = await startTestDaemon()
+    const first = daemon.stop()
+    const second = daemon.stop()
+    expect(second).toBe(first)
+    await Promise.all([first, second])
+    expect(() => daemon.store.db.prepare("SELECT 1")).toThrow()
+  })
+  it.each(["running", "waiting_gate"] as const)(
+    "reconciles orphaned %s turns and exposes plugin.list on boot",
+    async (status) => {
+      const dir = tmpDir("heph-reconcile-")
+      const dbPath = path.join(dir, "state.db")
+      const daemonA = await startTestDaemon({
+        dbPath,
+        extraPatches: [writeExtraPatch("test/integration")],
+        resolvePlugin: (id) =>
+          id === "test/integration" ? integrationPlugin : undefined,
+      })
+      const { workspaceId, threadId } = createGraph(daemonA.store)
+      const agent = daemonA.store.agents.listByWorkspace(workspaceId)[0]
+      const session = daemonA.store.memberSessions.upsert({
+        threadId,
+        agentProfileId: agent.id,
+        status: "running",
+      })
+      const orphan = daemonA.store.turns.start({
+        threadId,
+        memberSessionId: session.id,
+      })
+      const gate = daemonA.store.gates.raise({
+        workspaceId,
+        threadId,
+        turnId: orphan.id,
+        kind: "permission",
+        title: "still pending",
+        payload: {},
+      })
+      daemonA.store.db
+        .prepare("UPDATE turns SET status = ? WHERE id = ?")
+        .run(status, orphan.id)
+      daemonA.store.db
+        .prepare("UPDATE member_sessions SET status = ? WHERE id = ?")
+        .run(status, session.id)
+      await daemonA.stop()
+
+      const daemonB = await startTestDaemon({
+        dbPath,
+        extraPatches: [writeExtraPatch("test/integration")],
+        resolvePlugin: (id) =>
+          id === "test/integration" ? integrationPlugin : undefined,
+      })
+      expect(daemonB.store.turns.get(orphan.id)?.status).toBe("cancelled")
+      expect(
+        daemonB.store.memberSessions.getByThreadAgent(threadId, agent.id)
+          ?.status,
+      ).toBe("idle")
+      // Pending gates stay intact so reload/hydration continues working.
+      expect(daemonB.store.gates.get(gate.id)?.status).toBe("pending")
+
+      const rpc = await fetch(`${daemonB.url}/api/rpc`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer secret-tok",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ id: "p1", method: "plugin.list", params: {} }),
+      })
+      const body = (await rpc.json()) as {
+        result: Array<{ id: string; enabled: boolean }>
+      }
+      expect(body.result).toEqual([{ id: "test/integration", enabled: true }])
+    },
+  )
+
+  it("closes servers first, then disposes, drains and shuts down", async () => {
+    const daemon = await startTestDaemon()
+    const url = daemon.url
+    await daemon.stop()
+    await expect(
+      fetch(`${url}/api/rpc`, { method: "POST", body: "{}" }),
+    ).rejects.toThrow()
+    await expect(daemon.stop()).resolves.toBeUndefined()
+  })
+})
+
+describe("@heph/daemon persona, template & membership RPCs", () => {
+  async function rpcCall(
+    daemon: DaemonHandle,
+    method: string,
+    params: unknown = {},
+  ): Promise<{
+    result?: unknown
+    error?: { code: number; message: string }
+  }> {
+    const response = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method, params }),
+    })
+    expect(response.status).toBe(200)
+    return (await response.json()) as {
+      result?: unknown
+      error?: { code: number; message: string }
+    }
+  }
+
+  async function rpc(
+    daemon: DaemonHandle,
+    method: string,
+    params: unknown = {},
+  ): Promise<unknown> {
+    const payload = await rpcCall(daemon, method, params)
+    expect(payload.error).toBeUndefined()
+    return payload.result
+  }
+
+  it("promotes, renames and deletes a DM over RPC", async () => {
+    const daemon = await startTestDaemon()
+    const { store } = daemon
+    const { workspaceId } = createGraph(store)
+    const lead = store.agents.listByWorkspace(workspaceId)[0]
+    if (!lead) throw new Error("Missing lead")
+    const agent = store.agents.create({
+      workspaceId,
+      name: "codex",
+      providerId: "codex",
+    })
+    const { id: channelId } = store.channels.create({
+      workspaceId,
+      kind: "dm",
+      name: "solo",
+      leadAgentId: lead.id,
+      memberAgentIds: [lead.id],
+    })
+    expect(
+      await rpc(daemon, "channel.addMember", { channelId, agentId: agent.id }),
+    ).toMatchObject({ kind: "channel" })
+    expect(
+      (await rpcCall(daemon, "channel.rename", { channelId, name: " " })).error,
+    ).toBeDefined()
+    expect(
+      await rpc(daemon, "channel.rename", { channelId, name: " team " }),
+    ).toMatchObject({ name: "team" })
+    expect(await rpc(daemon, "channel.delete", { channelId })).toEqual({
+      deletedChannelId: channelId,
+    })
+    expect(
+      (await rpcCall(daemon, "channel.delete", { channelId })).error,
+    ).toBeDefined()
+  })
+
+  it("protects the main thread and deletes tasks and workspace records over RPC", async () => {
+    const daemon = await startTestDaemon()
+    const rootPath = tmpDir("heph-repo-")
+    const marker = path.join(rootPath, "keep.txt")
+    writeFileSync(marker, "keep")
+    const { workspaceId, threadId } = createGraph(daemon.store, rootPath)
+    const { channelId } = daemon.store.threads.get(threadId) ?? {}
+    if (!channelId) throw new Error("Missing root thread")
+    const child = daemon.store.threads.create({
+      workspaceId,
+      channelId,
+      parentThreadId: threadId,
+    })
+    const rejected = await rpcCall(daemon, "thread.delete", { threadId })
+    expect(rejected.error?.message).toContain(
+      "Cannot delete the main root thread",
+    )
+    expect(await rpc(daemon, "thread.delete", { threadId: child.id })).toEqual({
+      deletedThreadId: child.id,
+      deletedChildThreadIds: [],
+      worktreeIds: [],
+    })
+    expect(daemon.store.threads.get(child.id)).toBeUndefined()
+    expect(await rpc(daemon, "workspace.delete", { workspaceId })).toEqual({
+      deletedWorkspaceId: workspaceId,
+    })
+    expect(daemon.store.threads.get(threadId)).toBeUndefined()
+    expect(await rpc(daemon, "workspace.list")).toEqual([])
+    expect(existsSync(marker)).toBe(true)
+  })
+
+  it("lists workspace skills only for the requested workspace", async () => {
+    const daemon = await startTestDaemon()
+    const root = tmpDir("heph-skills-")
+    const { workspaceId } = createGraph(daemon.store, root)
+    const dir = path.join(root, ".agents", "skills", "demo")
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(
+      path.join(dir, "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill\n---\n",
+    )
+    const skill = expect.objectContaining({ name: "demo", source: "workspace" })
+    expect(await rpc(daemon, "skills.list", { workspaceId })).toContainEqual(
+      skill,
+    )
+    expect(await rpc(daemon, "skills.list")).not.toContainEqual(skill)
+  })
+
+  it("round-trips agent templates, persona lifecycle, workspace.update and channel membership", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId } = createGraph(daemon.store)
+    const initialAgents = (await rpc(daemon, "agent.list", {
+      workspaceId,
+    })) as Array<{ id: string }>
+    const initialAgentId = initialAgents[0].id
+    const channels = (await rpc(daemon, "channel.list", {
+      workspaceId,
+    })) as Array<{ id: string; leadAgentId: string; memberAgentIds: string[] }>
+    const channelId = channels[0].id
+
+    // agentTemplate.{create,list,update,delete}
+    const tpl = (await rpc(daemon, "agentTemplate.create", {
+      name: "Reviewer",
+      providerId: "claude-code",
+      description: "Careful code reviewer",
+      systemPrompt: "Review thoroughly.",
+      avatar: { kind: "notionists", seed: "rev-1", bgTone: "teal" },
+      permissionPolicy: "readonly",
+      hostToolsPolicy: "agent",
+    })) as {
+      id: string
+      name: string
+      systemPrompt?: string
+      avatar?: { kind: string; seed?: string; bgTone?: string }
+    }
+    expect(tpl.name).toBe("Reviewer")
+    expect(tpl.systemPrompt).toBe("Review thoroughly.")
+    expect(tpl.avatar).toEqual({
+      kind: "notionists",
+      seed: "rev-1",
+      bgTone: "teal",
+    })
+
+    const listedTpls = (await rpc(daemon, "agentTemplate.list")) as Array<{
+      id: string
+    }>
+    expect(listedTpls.map((t) => t.id)).toContain(tpl.id)
+
+    const updatedTpl = (await rpc(daemon, "agentTemplate.update", {
+      id: tpl.id,
+      name: "Lead Reviewer",
+      systemPrompt: "Review strictly.",
+    })) as { id: string; name: string; systemPrompt?: string }
+    expect(updatedTpl.name).toBe("Lead Reviewer")
+    expect(updatedTpl.systemPrompt).toBe("Review strictly.")
+
+    // agent.create from templateId snapshots unset fields
+    const fromTpl = (await rpc(daemon, "agent.create", {
+      workspaceId,
+      templateId: tpl.id,
+    })) as {
+      id: string
+      templateId?: string
+      name: string
+      providerId: string
+      systemPrompt?: string
+      permissionPolicy: string
+      hostToolsPolicy?: string
+      avatar?: { kind: string; seed?: string; bgTone?: string }
+    }
+    expect(fromTpl.templateId).toBe(tpl.id)
+    expect(fromTpl.name).toBe("Lead Reviewer")
+    expect(fromTpl.providerId).toBe("claude-code")
+    expect(fromTpl.systemPrompt).toBe("Review strictly.")
+    expect(fromTpl.permissionPolicy).toBe("readonly")
+    expect(fromTpl.hostToolsPolicy).toBe("agent")
+    expect(fromTpl.avatar).toEqual({
+      kind: "notionists",
+      seed: "rev-1",
+      bgTone: "teal",
+    })
+
+    // agent.create with explicit overrides
+    const overridden = (await rpc(daemon, "agent.create", {
+      workspaceId,
+      templateId: tpl.id,
+      name: "Custom Reviewer",
+      systemPrompt: "Custom prompt.",
+      avatar: { kind: "notionists", seed: "custom-2", bgTone: "violet" },
+    })) as {
+      id: string
+      name: string
+      systemPrompt?: string
+      avatar?: { kind: string; seed?: string; bgTone?: string }
+    }
+    expect(overridden.name).toBe("Custom Reviewer")
+    expect(overridden.systemPrompt).toBe("Custom prompt.")
+    expect(overridden.avatar).toEqual({
+      kind: "notionists",
+      seed: "custom-2",
+      bgTone: "violet",
+    })
+
+    // agent.update maps RPC agentId -> store id
+    const updatedAgent = (await rpc(daemon, "agent.update", {
+      agentId: fromTpl.id,
+      name: "Renamed Reviewer",
+      providerId: "codex",
+      description: "Updated desc",
+      systemPrompt: "Updated prompt.",
+      avatar: { kind: "notionists", seed: "rev-2", bgTone: "moss" },
+      permissionPolicy: "accept_edits",
+      hostToolsPolicy: "host",
+    })) as {
+      id: string
+      name: string
+      providerId: string
+      description?: string
+      systemPrompt?: string
+      avatar?: { kind: string; seed?: string; bgTone?: string }
+      permissionPolicy: string
+      hostToolsPolicy?: string
+    }
+    expect(updatedAgent.id).toBe(fromTpl.id)
+    expect(updatedAgent.name).toBe("Renamed Reviewer")
+    expect(updatedAgent.providerId).toBe("codex")
+    expect(updatedAgent.description).toBe("Updated desc")
+    expect(updatedAgent.systemPrompt).toBe("Updated prompt.")
+    expect(updatedAgent.avatar).toEqual({
+      kind: "notionists",
+      seed: "rev-2",
+      bgTone: "moss",
+    })
+    expect(updatedAgent.permissionPolicy).toBe("accept_edits")
+    expect(updatedAgent.hostToolsPolicy).toBe("host")
+
+    // channel.{addMember,reassignLead,removeMember}
+    const afterAdd = (await rpc(daemon, "channel.addMember", {
+      channelId,
+      agentId: fromTpl.id,
+    })) as { memberAgentIds: string[]; leadAgentId: string }
+    expect(afterAdd.memberAgentIds).toContain(fromTpl.id)
+
+    const afterReassign = (await rpc(daemon, "channel.reassignLead", {
+      channelId,
+      leadAgentId: fromTpl.id,
+    })) as { leadAgentId: string }
+    expect(afterReassign.leadAgentId).toBe(fromTpl.id)
+
+    const removeLeadErr = await rpcCall(daemon, "channel.removeMember", {
+      channelId,
+      agentId: fromTpl.id,
+    })
+    expect(removeLeadErr.error).toBeDefined()
+
+    const afterRemove = (await rpc(daemon, "channel.removeMember", {
+      channelId,
+      agentId: initialAgentId,
+    })) as { memberAgentIds: string[]; leadAgentId: string }
+    expect(afterRemove.memberAgentIds).not.toContain(initialAgentId)
+    expect(afterRemove.leadAgentId).toBe(fromTpl.id)
+
+    // agent.archive + agent.list({ includeArchived: true })
+    await rpc(daemon, "channel.addMember", {
+      channelId,
+      agentId: overridden.id,
+    })
+    const task = (await rpc(daemon, "thread.create", {
+      workspaceId,
+      channelId,
+      activeAgentProfileId: overridden.id,
+    })) as { id: string }
+    expect(daemon.store.threads.get(task.id)?.activeAgentProfileId).toBe(
+      overridden.id,
+    )
+    const archived = (await rpc(daemon, "agent.archive", {
+      agentId: overridden.id,
+    })) as { id: string; archivedAt?: string }
+    expect(archived.id).toBe(overridden.id)
+    expect(archived.archivedAt).toBeTruthy()
+    expect(daemon.store.threads.get(task.id)?.activeAgentProfileId).toBe(
+      fromTpl.id,
+    )
+
+    const activeAgents = (await rpc(daemon, "agent.list", {
+      workspaceId,
+    })) as Array<{ id: string }>
+    expect(activeAgents.map((a) => a.id)).not.toContain(overridden.id)
+
+    const allAgents = (await rpc(daemon, "agent.list", {
+      workspaceId,
+      includeArchived: true,
+    })) as Array<{ id: string }>
+    expect(allAgents.map((a) => a.id)).toContain(overridden.id)
+
+    // agentTemplate.delete keeps snapshot-copied agent intact
+    await rpc(daemon, "agentTemplate.delete", { id: tpl.id })
+    const remainingTpls = (await rpc(daemon, "agentTemplate.list")) as Array<{
+      id: string
+    }>
+    expect(remainingTpls.map((t) => t.id)).not.toContain(tpl.id)
+
+    // workspace.update trims name and rejects empty/rootPath
+    const renamedWs = (await rpc(daemon, "workspace.update", {
+      id: workspaceId,
+      name: "  Renamed Workspace  ",
+    })) as { id: string; name: string }
+    expect(renamedWs.id).toBe(workspaceId)
+    expect(renamedWs.name).toBe("Renamed Workspace")
+
+    const blankWs = await rpcCall(daemon, "workspace.update", {
+      id: workspaceId,
+      name: "   ",
+    })
+    expect(blankWs.error?.code).toBe(-32602)
+
+    const rootPathWs = await rpcCall(daemon, "workspace.update", {
+      id: workspaceId,
+      name: "Valid",
+      rootPath: "/other",
+    })
+    expect(rootPathWs.error?.code).toBe(-32602)
+  })
+})
+
+describe("@heph/daemon avatars (Review Focus #3)", () => {
+  const PNG_HEADER = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  ])
+  const JPEG_HEADER = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+  const WEBP_HEADER = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+  ])
+  const SVG_BODY = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+    "utf8",
+  )
+
+  it("uploads valid PNG/JPEG/WEBP/SVG and serves them with sandboxed headers", async () => {
+    const homeDir = tmpDir("heph-avatars-")
+    const daemon = await startTestDaemon({ homeDir })
+
+    // Raw PNG upload
+    const pngRes = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "image/png",
+      },
+      body: PNG_HEADER,
+    })
+    expect(pngRes.status).toBe(201)
+    const pngMeta = (await pngRes.json()) as {
+      avatarId: string
+      mimeType: string
+      size: number
+    }
+    expect(pngMeta.avatarId).toMatch(/^[a-f0-9]{32}$/)
+    expect(pngMeta.mimeType).toBe("image/png")
+    expect(pngMeta.size).toBe(PNG_HEADER.length)
+    expect(
+      existsSync(path.join(homeDir, "avatars", `${pngMeta.avatarId}.png`)),
+    ).toBe(true)
+
+    const getPng = await fetch(
+      `${daemon.url}/api/avatars/${pngMeta.avatarId}`,
+      {
+        headers: { authorization: `Bearer ${daemon.token}` },
+      },
+    )
+    expect(getPng.status).toBe(200)
+    expect(getPng.headers.get("content-type")).toBe("image/png")
+    expect(getPng.headers.get("content-security-policy")).toBe(
+      "sandbox; default-src 'none'",
+    )
+    expect(getPng.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(getPng.headers.get("cache-control")).toBe(
+      "private, max-age=31536000, immutable",
+    )
+    expect(Buffer.from(await getPng.arrayBuffer())).toEqual(PNG_HEADER)
+
+    // Session cookie auth also works on GET /api/avatars/:id
+    const cookieGet = await fetch(
+      `${daemon.url}/api/avatars/${pngMeta.avatarId}`,
+      { headers: { cookie: `heph_token=${daemon.token}` } },
+    )
+    expect(cookieGet.status).toBe(200)
+    expect(Buffer.from(await cookieGet.arrayBuffer())).toEqual(PNG_HEADER)
+
+    // Multipart PNG upload
+    const form = new FormData()
+    form.set("file", new Blob([PNG_HEADER], { type: "image/png" }), "av.png")
+    const mpRes = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${daemon.token}` },
+      body: form,
+    })
+    expect(mpRes.status).toBe(201)
+    const mpMeta = (await mpRes.json()) as {
+      avatarId: string
+      mimeType: string
+      size: number
+    }
+    expect(mpMeta.mimeType).toBe("image/png")
+    expect(mpMeta.size).toBe(PNG_HEADER.length)
+
+    // Exact 512 KB multipart PNG succeeds
+    const exactPng = Buffer.alloc(512 * 1024, 0)
+    PNG_HEADER.copy(exactPng)
+    const exactForm = new FormData()
+    exactForm.set(
+      "file",
+      new Blob([exactPng], { type: "image/png" }),
+      "exact.png",
+    )
+    const exactRes = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${daemon.token}` },
+      body: exactForm,
+    })
+    expect(exactRes.status).toBe(201)
+
+    // Valid SVG upload
+    const svgRes = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "image/svg+xml; charset=utf-8",
+      },
+      body: SVG_BODY,
+    })
+    expect(svgRes.status).toBe(201)
+    const svgMeta = (await svgRes.json()) as {
+      avatarId: string
+      mimeType: string
+      size: number
+    }
+    expect(svgMeta.mimeType).toBe("image/svg+xml")
+    expect(svgMeta.size).toBe(SVG_BODY.length)
+    const getSvg = await fetch(
+      `${daemon.url}/api/avatars/${svgMeta.avatarId}`,
+      {
+        headers: { authorization: `Bearer ${daemon.token}` },
+      },
+    )
+    expect(getSvg.status).toBe(200)
+    expect(getSvg.headers.get("content-type")).toBe("image/svg+xml")
+    expect(getSvg.headers.get("content-security-policy")).toBe(
+      "sandbox; default-src 'none'",
+    )
+    expect(getSvg.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(Buffer.from(await getSvg.arrayBuffer())).toEqual(SVG_BODY)
+
+    // Valid JPEG and WEBP uploads
+    const jpgRes = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "image/jpeg",
+      },
+      body: JPEG_HEADER,
+    })
+    expect(jpgRes.status).toBe(201)
+    const webpRes = await fetch(`${daemon.url}/api/avatars`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "image/webp",
+      },
+      body: WEBP_HEADER,
+    })
+    expect(webpRes.status).toBe(201)
+  })
+
+  it("enforces size limit, MIME/magic-byte validation, path-traversal blocking and auth", async () => {
+    const daemon = await startTestDaemon()
+
+    // Unauthenticated upload and reads
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body: PNG_HEADER,
+        })
+      ).status,
+    ).toBe(401)
+    expect(
+      (await fetch(`${daemon.url}/api/avatars/..%2fdaemon.token`)).status,
+    ).toBe(401)
+    expect(
+      (await fetch(`${daemon.url}/api/avatars/${"a".repeat(32)}`)).status,
+    ).toBe(401)
+
+    // 513 KB raw and multipart rejected with 413
+    const oversized = Buffer.alloc(513 * 1024, 0)
+    PNG_HEADER.copy(oversized)
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${daemon.token}`,
+            "content-type": "image/png",
+          },
+          body: oversized,
+        })
+      ).status,
+    ).toBe(413)
+    const oversizedForm = new FormData()
+    oversizedForm.set(
+      "file",
+      new Blob([oversized], { type: "image/png" }),
+      "big.png",
+    )
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${daemon.token}` },
+          body: oversizedForm,
+        })
+      ).status,
+    ).toBe(413)
+
+    // Mismatched magic bytes & invalid SVG & disallowed MIME rejected with 400
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${daemon.token}`,
+            "content-type": "image/png",
+          },
+          body: JPEG_HEADER,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${daemon.token}`,
+            "content-type": "image/svg+xml",
+          },
+          body: "not an svg document",
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${daemon.token}`,
+            "content-type": "image/svg+xml",
+          },
+          body: PNG_HEADER,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await fetch(`${daemon.url}/api/avatars`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${daemon.token}`,
+            "content-type": "image/gif",
+          },
+          body: Buffer.from("GIF89a"),
+        })
+      ).status,
+    ).toBe(400)
+
+    // Traversal and unknown valid id
+    const traversal = await fetch(
+      `${daemon.url}/api/avatars/..%2fdaemon.token`,
+      { headers: { authorization: `Bearer ${daemon.token}` } },
+    )
+    expect([400, 404]).toContain(traversal.status)
+
+    const missing = await fetch(`${daemon.url}/api/avatars/${"f".repeat(32)}`, {
+      headers: { authorization: `Bearer ${daemon.token}` },
+    })
+    expect(missing.status).toBe(404)
+  })
+})
+
+describe("@heph/daemon CORS allowOrigins", () => {
+  it("echoes only exact allowlisted origins, handles OPTIONS preflight, and never emits *", async () => {
+    const allowedOrigin = "http://localhost:5173"
+    const daemon = await startTestDaemon({
+      allowOrigins: [allowedOrigin, "*"],
+    })
+
+    // Matching OPTIONS preflight succeeds without auth
+    const okPreflight = await fetch(`${daemon.url}/api/rpc`, {
+      method: "OPTIONS",
+      headers: { origin: allowedOrigin },
+    })
+    expect(okPreflight.status).toBe(204)
+    expect(okPreflight.headers.get("access-control-allow-origin")).toBe(
+      allowedOrigin,
+    )
+    expect(okPreflight.headers.get("vary")).toBe("Origin")
+    expect(okPreflight.headers.get("access-control-allow-credentials")).toBe(
+      "true",
+    )
+
+    // Non-matching OPTIONS preflight is rejected with no ACAO header
+    const badPreflight = await fetch(`${daemon.url}/api/rpc`, {
+      method: "OPTIONS",
+      headers: { origin: "http://evil.example" },
+    })
+    expect(badPreflight.status).toBe(403)
+    expect(badPreflight.headers.get("access-control-allow-origin")).toBeNull()
+
+    // Wildcard origin is never echoed even if misconfigured in allowOrigins
+    const starPreflight = await fetch(`${daemon.url}/api/rpc`, {
+      method: "OPTIONS",
+      headers: { origin: "*" },
+    })
+    expect(starPreflight.status).toBe(403)
+    expect(starPreflight.headers.get("access-control-allow-origin")).toBeNull()
+
+    // Authorized POST echoes exact matching origin, never *
+    const okPost = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        origin: allowedOrigin,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method: "daemon.health", params: {} }),
+    })
+    expect(okPost.status).toBe(200)
+    expect(okPost.headers.get("access-control-allow-origin")).toBe(
+      allowedOrigin,
+    )
+    expect(okPost.headers.get("vary")).toBe("Origin")
+
+    // Authorized POST with non-matching origin emits no ACAO header
+    const badPost = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        origin: "http://evil.example",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method: "daemon.health", params: {} }),
+    })
+    expect(badPost.status).toBe(200)
+    expect(badPost.headers.get("access-control-allow-origin")).toBeNull()
+  })
+
+  it("omits CORS headers when allowOrigins is unset", async () => {
+    const daemon = await startTestDaemon()
+    const res = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        origin: "http://localhost:5173",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method: "daemon.health", params: {} }),
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get("access-control-allow-origin")).toBeNull()
+  })
+})
+
+describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
+  async function rpc(
+    daemon: DaemonHandle,
+    method: string,
+    params: unknown = {},
+  ): Promise<unknown> {
+    const response = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "1", method, params }),
+    })
+    expect(response.status).toBe(200)
+    const payload = (await response.json()) as {
+      result?: unknown
+      error?: { message: string }
+    }
+    expect(payload.error).toBeUndefined()
+    return payload.result
+  }
+
+  it("lists git files, ranks basename prefix matches first, honors thread repoPath, falls back on non-git dirs, and requires auth", async () => {
+    const repoDir = tmpDir("heph-git-files-")
+    execFileSync("git", ["init"], { cwd: repoDir })
+    mkdirSync(path.join(repoDir, "src"), { recursive: true })
+    mkdirSync(path.join(repoDir, "app-dir"), { recursive: true })
+    writeFileSync(path.join(repoDir, ".gitignore"), "ignored.log\n", "utf8")
+    writeFileSync(path.join(repoDir, "tracked.ts"), "export const a = 1\n")
+    writeFileSync(path.join(repoDir, "untracked.ts"), "export const b = 2\n")
+    writeFileSync(path.join(repoDir, "ignored.log"), "secret\n")
+    writeFileSync(path.join(repoDir, "src", "myapp.ts"), "")
+    writeFileSync(path.join(repoDir, "src", "app.ts"), "")
+    writeFileSync(path.join(repoDir, "app-dir", "index.ts"), "")
+    execFileSync("git", ["add", "tracked.ts"], { cwd: repoDir })
+
+    const nonGitDir = tmpDir("heph-non-git-files-")
+    mkdirSync(path.join(nonGitDir, "node_modules", "pkg"), { recursive: true })
+    mkdirSync(path.join(nonGitDir, ".git"), { recursive: true })
+    mkdirSync(path.join(nonGitDir, "src"), { recursive: true })
+    writeFileSync(path.join(nonGitDir, "node_modules", "pkg", "index.js"), "")
+    writeFileSync(path.join(nonGitDir, ".git", "config"), "")
+    writeFileSync(path.join(nonGitDir, "src", "main.ts"), "")
+
+    const daemon = await startTestDaemon()
+    const workspace = daemon.store.workspaces.create({
+      name: "files-ws",
+      rootPath: repoDir,
+    })
+    const agent = daemon.store.agents.create({
+      workspaceId: workspace.id,
+      name: "claude",
+      providerId: "claude-code",
+      permissionPolicy: "ask",
+    })
+    const channel = daemon.store.channels.create({
+      workspaceId: workspace.id,
+      kind: "channel",
+      name: "files",
+      leadAgentId: agent.id,
+      memberAgentIds: [agent.id],
+    })
+    const thread = daemon.store.threads.create({
+      channelId: channel.id,
+      workspaceId: workspace.id,
+      repoPath: nonGitDir,
+    })
+
+    const unauth = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "1",
+        method: "workspace.listFiles",
+        params: { workspaceId: workspace.id },
+      }),
+    })
+    expect(unauth.status).toBe(401)
+
+    const allGitFiles = (await rpc(daemon, "workspace.listFiles", {
+      workspaceId: workspace.id,
+      limit: 50,
+    })) as Array<{ path: string; name: string }>
+    const allPaths = allGitFiles.map((entry) => entry.path)
+    expect(allPaths).toContain("tracked.ts")
+    expect(allPaths).toContain("untracked.ts")
+    expect(allPaths).not.toContain("ignored.log")
+
+    const ranked = (await rpc(daemon, "workspace.listFiles", {
+      workspaceId: workspace.id,
+      query: "app",
+    })) as Array<{ path: string; name: string }>
+    expect(ranked.map((entry) => entry.path)).toEqual([
+      "src/app.ts",
+      "src/myapp.ts",
+      "app-dir/index.ts",
+    ])
+
+    const threadFiles = (await rpc(daemon, "workspace.listFiles", {
+      workspaceId: workspace.id,
+      threadId: thread.id,
+    })) as Array<{ path: string; name: string }>
+    expect(threadFiles).toEqual([{ path: "src/main.ts", name: "main.ts" }])
+  })
+
+  it("lists subdirectories with git detection, prefix filtering, parentPath, home expansion, and auth", async () => {
+    const baseDir = tmpDir("heph-dirs-")
+    const alphaDir = path.join(baseDir, "alpha")
+    const betaDir = path.join(baseDir, "beta")
+    const evalDir = path.join(baseDir, "eval")
+    mkdirSync(path.join(alphaDir, ".git"), { recursive: true })
+    mkdirSync(betaDir, { recursive: true })
+    mkdirSync(evalDir, { recursive: true })
+    mkdirSync(path.join(baseDir, ".hidden"), { recursive: true })
+    writeFileSync(path.join(baseDir, "file.txt"), "not a dir\n")
+
+    const daemon = await startTestDaemon()
+
+    const unauth = await fetch(`${daemon.url}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "1",
+        method: "fs.listDirs",
+        params: { path: baseDir },
+      }),
+    })
+    expect(unauth.status).toBe(401)
+
+    const listed = (await rpc(daemon, "fs.listDirs", {
+      path: baseDir,
+    })) as {
+      currentPath: string
+      parentPath: string | null
+      exists: boolean
+      dirs: Array<{ name: string; path: string; isGit: boolean }>
+    }
+    expect(listed.currentPath).toBe(path.resolve(baseDir))
+    expect(listed.parentPath).toBe(path.dirname(path.resolve(baseDir)))
+    expect(listed.exists).toBe(true)
+    expect(listed.dirs).toEqual([
+      { name: "alpha", path: alphaDir, isGit: true },
+      { name: "beta", path: betaDir, isGit: false },
+      { name: "eval", path: evalDir, isGit: false },
+    ])
+
+    const filtered = (await rpc(daemon, "fs.listDirs", {
+      path: path.join(baseDir, "al"),
+    })) as {
+      currentPath: string
+      parentPath: string | null
+      exists: boolean
+      dirs: Array<{ name: string; path: string; isGit: boolean }>
+    }
+    expect(filtered.currentPath).toBe(path.resolve(baseDir))
+    expect(filtered.exists).toBe(false)
+    expect(filtered.dirs.map((d) => d.name)).toEqual(["alpha", "eval"])
+
+    const home = (await rpc(daemon, "fs.listDirs", { path: "~" })) as {
+      currentPath: string
+      parentPath: string | null
+      exists: boolean
+      dirs: Array<{ name: string; path: string; isGit: boolean }>
+    }
+    expect(home.currentPath).toBe(path.resolve(os.homedir()))
+    expect(home.exists).toBe(true)
+    expect(Array.isArray(home.dirs)).toBe(true)
+
+    const largeDir = tmpDir("heph-large-dirs-")
+    writeFileSync(path.join(largeDir, "a-file.txt"), "not a dir\n")
+    for (let i = 0; i < 105; i += 1) {
+      mkdirSync(path.join(largeDir, `d-${String(i).padStart(3, "0")}`))
+    }
+    const capped = (await rpc(daemon, "fs.listDirs", {
+      path: largeDir,
+    })) as {
+      dirs: Array<{ name: string; path: string; isGit: boolean }>
+    }
+    expect(capped.dirs).toHaveLength(100)
+    expect(capped.dirs[0]?.name).toBe("d-000")
+    expect(capped.dirs[99]?.name).toBe("d-099")
+  })
+
+  it("populates ctx.daemonEndpoint after listen and maps 0.0.0.0 to 127.0.0.1 for lazy plugin readers", async () => {
+    const daemon = await startTestDaemon({
+      host: "0.0.0.0",
+      profilesDir: writeProfilesDir(
+        "headless",
+        ["plugins:", '  "@test/probe":', "    enabled: true"].join("\n"),
+      ),
+      resolvePlugin: (id) =>
+        id === "@test/probe"
+          ? (sub: Context) => {
+              sub.rpc.register({
+                method: "probe.endpoint",
+                handler: async () =>
+                  (rootContext(sub) as HostContext).daemonEndpoint,
+              })
+            }
+          : undefined,
+    })
+
+    expect(daemon.ctx.daemonEndpoint).toEqual({
+      daemonUrl: `http://127.0.0.1:${daemon.port}`,
+      daemonToken: daemon.token,
+    })
+    const seen = await rpc(daemon, "probe.endpoint", {})
+    expect(seen).toEqual(daemon.ctx.daemonEndpoint)
+  })
+})

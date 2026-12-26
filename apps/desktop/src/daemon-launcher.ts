@@ -1,0 +1,333 @@
+import { spawn } from "node:child_process"
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+/**
+ * Pure-Node Electron shell launcher (BF-4: no `electron` import here so
+ * root `pnpm test` runs headless). Spawns `heph-workd` as a *detached*
+ * background process, reattaches to an already-healthy daemon, and —
+ * crucially — never kills the daemon when the Electron window closes
+ * or reloads (Red Line #5): teardown happens only via explicit
+ * `stopDaemon()` (test cleanup / tray quit).
+ */
+
+export interface DaemonLauncherOptions {
+  homeDir: string
+  /** Defaults to 8787; the daemon is spawned with an explicit port so a detached reattach can find it. */
+  port?: number
+  host?: string
+  profilesDir?: string
+  /** Test seam: overrides the daemon CLI entry path. */
+  daemonEntry?: string
+  fetchImpl?: typeof fetch
+}
+
+export interface DaemonAttachResult {
+  url: string
+  token: string
+  pid: number | null
+  /** True when an already-healthy daemon was adopted instead of spawned. */
+  reattached: boolean
+}
+
+interface DaemonStateFile {
+  url: string
+  pid: number | null
+  port: number
+}
+
+const BOOT_TIMEOUT_MS = 60_000
+const POLL_INTERVAL_MS = 250
+const DEFAULT_PORT = 8787
+
+function statePath(homeDir: string): string {
+  return path.join(homeDir, "daemon.json")
+}
+
+function tokenPath(homeDir: string): string {
+  return path.join(homeDir, "daemon.token")
+}
+
+/** Resolves the built `heph-workd` CLI from the workspace-linked package. */
+export function resolveDaemonEntry(from = import.meta.url): string {
+  // The package `exports` map is ESM-only (no `require` condition), so
+  // CJS `require.resolve` cannot see it. Walk the module's ancestor
+  // directories for the installed package (pnpm symlinks resolve through
+  // plain fs access) and locate the CLI bin beside the main entry.
+  let dir = path.dirname(fileURLToPath(from))
+  let pkgJsonPath: string | null = null
+  for (;;) {
+    const candidate = path.join(
+      dir,
+      "node_modules",
+      "@heph",
+      "daemon",
+      "package.json",
+    )
+    if (existsSync(candidate)) {
+      pkgJsonPath = candidate
+      break
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) {
+      break
+    }
+    dir = parent
+  }
+  if (pkgJsonPath === null) {
+    throw new Error("@heph/daemon is not installed in the workspace")
+  }
+  const manifest = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
+    exports?: { ".": { import?: string } }
+  }
+  const mainEntry = manifest.exports?.["."]?.import
+  if (mainEntry === undefined) {
+    throw new Error("@heph/daemon package.json has no main export")
+  }
+  const entry = path.join(
+    path.dirname(path.join(path.dirname(pkgJsonPath), mainEntry)),
+    "cli.js",
+  )
+  if (!existsSync(entry)) {
+    throw new Error(
+      `@heph/daemon build output not found at ${entry} — run "pnpm build" first`,
+    )
+  }
+  // pnpm installs are symlinked; the CLI's direct-run guard compares
+  // `process.argv[1]` against the module's realpath, so hand it the
+  // canonical path.
+  return realpathSync(entry)
+}
+
+/**
+ * Default per-OS daemon home directory (single-user local-first).
+ */
+export function defaultDaemonHomeDir(): string {
+  switch (process.platform) {
+    case "darwin":
+      return path.join(
+        process.env.HOME ?? "~",
+        "Library",
+        "Application Support",
+        "heph-work",
+      )
+    case "win32":
+      return path.join(process.env.APPDATA ?? "~", "heph-work")
+    default:
+      return path.join(
+        process.env.XDG_DATA_HOME ??
+          path.join(process.env.HOME ?? "~", ".local", "share"),
+        "heph-work",
+      )
+  }
+}
+
+async function delay(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export class DaemonLauncher {
+  readonly #opts: Required<
+    Omit<DaemonLauncherOptions, "profilesDir" | "daemonEntry" | "fetchImpl">
+  > &
+    Pick<DaemonLauncherOptions, "profilesDir" | "daemonEntry">
+  readonly #fetch: typeof fetch
+  #recordedPid: number | null = null
+
+  constructor(opts: DaemonLauncherOptions) {
+    this.#opts = {
+      homeDir: opts.homeDir,
+      port: opts.port ?? DEFAULT_PORT,
+      host: opts.host ?? "127.0.0.1",
+      profilesDir: opts.profilesDir,
+      daemonEntry: opts.daemonEntry,
+    }
+    this.#fetch = opts.fetchImpl ?? fetch
+  }
+
+  get url(): string {
+    return `http://${this.#opts.host}:${this.#opts.port}`
+  }
+
+  /**
+   * `POST /api/rpc daemon.health` with query-token auth (the daemon's
+   * own auth seam accepts `?token=` for tooling).
+   */
+  async probeHealth(token: string): Promise<boolean> {
+    try {
+      const response = await this.#fetch(
+        `${this.url}/api/rpc?token=${encodeURIComponent(token)}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: "health",
+            method: "daemon.health",
+            params: {},
+          }),
+          signal: AbortSignal.timeout(2000),
+        },
+      )
+      if (response.status !== 200) {
+        return false
+      }
+      const payload = (await response.json()) as {
+        result?: { status?: string }
+      }
+      return payload.result?.status === "ok"
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Reattach when a healthy daemon answers on the target port with the
+   * persisted token; otherwise spawn `heph-workd` detached (survives
+   * window close/refresh) and wait for boot.
+   */
+  async ensureDaemon(): Promise<DaemonAttachResult> {
+    const homeDir = this.#opts.homeDir
+    mkdirSync(homeDir, { recursive: true })
+
+    const state = this.#readState()
+    const token = existsSync(tokenPath(homeDir))
+      ? readFileSync(tokenPath(homeDir), "utf8").trim()
+      : ""
+
+    if (token !== "" && (await this.probeHealth(token))) {
+      // Adopt the running daemon; do NOT own its lifecycle.
+      if (state !== null && state.url === this.url) {
+        this.#recordedPid = state.pid
+      }
+      this.#writeState({
+        url: this.url,
+        pid: state?.pid ?? null,
+        port: this.#opts.port,
+      })
+      return { url: this.url, token, pid: state?.pid ?? null, reattached: true }
+    }
+
+    if (token === "") {
+      // Fresh home: spawn; the daemon generates and persists the token.
+      const pid = this.#spawnDetached()
+      await this.#waitForBoot()
+      const spawnedToken = existsSync(tokenPath(homeDir))
+        ? readFileSync(tokenPath(homeDir), "utf8").trim()
+        : ""
+      if (spawnedToken === "") {
+        throw new Error("daemon booted but did not persist a Bearer token")
+      }
+      return { url: this.url, token: spawnedToken, pid, reattached: false }
+    }
+
+    // Token exists but the port is dead: respawn on the same home.
+    const pid = this.#spawnDetached()
+    await this.#waitForBoot()
+    return { url: this.url, token, pid, reattached: false }
+  }
+
+  /**
+   * Explicit lifecycle teardown (tests / tray quit). The detached
+   * daemon survives window close/refresh because nothing else calls
+   * this.
+   */
+  async stopDaemon(): Promise<void> {
+    const state = this.#readState()
+    const pid = state?.pid ?? this.#recordedPid
+    if (pid === null || pid === undefined) {
+      return
+    }
+    try {
+      process.kill(pid, "SIGTERM")
+    } catch {
+      return
+    }
+    const token = existsSync(tokenPath(this.#opts.homeDir))
+      ? readFileSync(tokenPath(this.#opts.homeDir), "utf8").trim()
+      : ""
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      if (!(await this.probeHealth(token))) {
+        rmSync(statePath(this.#opts.homeDir), { force: true })
+        return
+      }
+      await delay(POLL_INTERVAL_MS)
+    }
+    try {
+      process.kill(pid, "SIGKILL")
+    } catch {
+      // Already gone.
+    }
+  }
+
+  #spawnDetached(): number {
+    const entry = this.#opts.daemonEntry ?? resolveDaemonEntry()
+    const args = [
+      entry,
+      "--home",
+      this.#opts.homeDir,
+      "--host",
+      this.#opts.host,
+      "--port",
+      String(this.#opts.port),
+      "--profile",
+      "headless",
+    ]
+    if (this.#opts.profilesDir !== undefined) {
+      args.push("--profiles-dir", this.#opts.profilesDir)
+    }
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    })
+    child.unref()
+    this.#recordedPid = child.pid ?? null
+    this.#writeState({
+      url: this.url,
+      pid: child.pid ?? null,
+      port: this.#opts.port,
+    })
+    return child.pid ?? -1
+  }
+
+  async #waitForBoot(): Promise<void> {
+    const deadline = Date.now() + BOOT_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      const token = existsSync(tokenPath(this.#opts.homeDir))
+        ? readFileSync(tokenPath(this.#opts.homeDir), "utf8").trim()
+        : ""
+      if (token !== "" && (await this.probeHealth(token))) {
+        return
+      }
+      await delay(POLL_INTERVAL_MS)
+    }
+    throw new Error(`daemon did not become healthy within ${BOOT_TIMEOUT_MS}ms`)
+  }
+
+  #readState(): DaemonStateFile | null {
+    const file = statePath(this.#opts.homeDir)
+    if (!existsSync(file)) {
+      return null
+    }
+    try {
+      return JSON.parse(readFileSync(file, "utf8")) as DaemonStateFile
+    } catch {
+      return null
+    }
+  }
+
+  #writeState(state: DaemonStateFile): void {
+    writeFileSync(statePath(this.#opts.homeDir), JSON.stringify(state), {
+      mode: 0o600,
+    })
+  }
+}

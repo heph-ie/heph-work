@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "plugins/*"
+  - "apps/*"
+allowBuilds:
+  electron: true
+minimumReleaseAgeExclude:
+  - vite@8.4.6
+  - "@agentclientprotocol/sdk@2.16.1"

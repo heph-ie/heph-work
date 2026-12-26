@@ -1,0 +1,5 @@
+# Default desktop profile: full local workbench (acp-runtime, worktree,
+# channel-bus, workbench-ui are mounted by their tasks on this base).
+# Bundled defaults stay pristine; user edits live in
+# <homeDir>/profiles/desktop.cordis.patch.yml and are merged on top.
+plugins: {}

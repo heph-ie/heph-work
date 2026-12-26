@@ -1,0 +1,1261 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { createHostContext, type HostContext } from "@heph/kernel"
+import type {
+  AgentProfile,
+  Channel,
+  PermissionPolicy,
+  Thread,
+  Turn,
+} from "@heph/protocol"
+import { type HephStore, openStore } from "@heph/store"
+import { afterEach, describe, expect, it, type Mock, vi } from "vitest"
+import { ChannelBusEngine } from "./channel-service.js"
+import {
+  callCollabTool,
+  createCollabBridgeServer,
+  MCP_RESULT_MAX_BYTES,
+  toolsForRole,
+} from "./collab-bridge.js"
+import {
+  COLLAB_MCP_SERVER_ID,
+  COLLAB_TOOLS,
+  type CollabEnginePort,
+  type CollabMcpDeps,
+  CollabMcpRuntime,
+  collabMcpServerSpec,
+  LEAD_COLLAB_TOOLS,
+  RUNNING_TASK_NEXT,
+  SUBAGENT_COLLAB_TOOLS,
+} from "./collab-mcp.js"
+import { GateService } from "./gate-service.js"
+import {
+  clampPermissionPolicy,
+  PermissionEscalationError,
+  permissionRank,
+  resolveChildPermissionPolicy,
+} from "./permission-ceiling.js"
+
+const tmpDirs: string[] = []
+const disposers: Array<() => Promise<void> | void> = []
+
+function tmpDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix))
+  tmpDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  for (const dispose of disposers.splice(0).reverse()) await dispose()
+  for (const dir of tmpDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+interface Rig {
+  store: HephStore
+  ctx: HostContext
+  workspaceId: string
+  channel: Channel
+  leadThread: Thread
+  subagentThread: Thread
+  unrelatedThread: Thread
+  otherWorkspaceThread: Thread
+  lead: AgentProfile
+  worker: AgentProfile
+  readonlyAgent: AgentProfile
+  archivedAgent: AgentProfile
+  otherWorkspaceAgent: AgentProfile
+  gates: GateService
+  engine: CollabEnginePort & {
+    delegateTask: Mock<CollabEnginePort["delegateTask"]>
+    getDelegatedTaskView: Mock<CollabEnginePort["getDelegatedTaskView"]>
+    sendToDelegatedTask: Mock<CollabEnginePort["sendToDelegatedTask"]>
+    cancelDelegatedTask: Mock<CollabEnginePort["cancelDelegatedTask"]>
+    askParentQuestion: Mock<CollabEnginePort["askParentQuestion"]>
+    answerDelegatedQuestion: Mock<CollabEnginePort["answerDelegatedQuestion"]>
+    takeSteeringSnapshot: Mock<CollabEnginePort["takeSteeringSnapshot"]>
+  }
+  runtime: CollabMcpRuntime
+}
+
+function makeRig(): Rig {
+  const store = openStore(":memory:")
+  const ws = store.workspaces.create({
+    name: "ws-main",
+    rootPath: tmpDir("heph-collab-v2-main-"),
+  })
+  const otherWs = store.workspaces.create({
+    name: "ws-other",
+    rootPath: tmpDir("heph-collab-v2-other-"),
+  })
+  const lead = store.agents.create({
+    workspaceId: ws.id,
+    name: "lead",
+    providerId: "claude",
+    description: "Team lead",
+    permissionPolicy: "full_access",
+  })
+  const worker = store.agents.create({
+    workspaceId: ws.id,
+    name: "worker",
+    providerId: "codex",
+    description: "Implementation worker",
+    permissionPolicy: "accept_edits",
+  })
+  const readonlyAgent = store.agents.create({
+    workspaceId: ws.id,
+    name: "reviewer",
+    providerId: "claude",
+    permissionPolicy: "readonly",
+  })
+  const archivedTemp = store.agents.create({
+    workspaceId: ws.id,
+    name: "retired",
+    providerId: "codex",
+    permissionPolicy: "ask",
+  })
+  const archivedAgent = store.agents.archive(archivedTemp.id)
+  const otherWorkspaceAgent = store.agents.create({
+    workspaceId: otherWs.id,
+    name: "outsider",
+    providerId: "codex",
+    permissionPolicy: "full_access",
+  })
+
+  const channel = store.channels.create({
+    workspaceId: ws.id,
+    kind: "channel",
+    name: "eng",
+    leadAgentId: lead.id,
+    memberAgentIds: [lead.id, worker.id, readonlyAgent.id],
+  })
+  const otherChannel = store.channels.create({
+    workspaceId: otherWs.id,
+    kind: "channel",
+    name: "other",
+    leadAgentId: otherWorkspaceAgent.id,
+    memberAgentIds: [otherWorkspaceAgent.id],
+  })
+  const leadThread = store.threads.create({
+    channelId: channel.id,
+    workspaceId: ws.id,
+    title: "Lead thread",
+  })
+  const subagentThread = store.threads.create({
+    channelId: channel.id,
+    workspaceId: ws.id,
+    title: "Child subagent thread",
+    parentThreadId: leadThread.id,
+    relationshipToParent: "subagent",
+  })
+  const unrelatedThread = store.threads.create({
+    channelId: channel.id,
+    workspaceId: ws.id,
+    title: "Unrelated thread",
+  })
+  const otherWorkspaceThread = store.threads.create({
+    channelId: otherChannel.id,
+    workspaceId: otherWs.id,
+    title: "Other workspace thread",
+  })
+
+  const ctx = createHostContext({
+    store,
+    profile: "headless",
+    homeDir: tmpDir("heph-collab-v2-home-"),
+  }) as HostContext
+  const gates = new GateService({
+    store,
+    registerHook: (hook) => ctx.gates.registerHook(hook),
+  })
+  disposers.push(() => {
+    gates.dispose()
+    return ctx.dispose()
+  })
+
+  const engine: Rig["engine"] = {
+    appendLedgerMessage: (input) =>
+      Promise.resolve(store.messages.append(input)),
+    takeSteeringSnapshot: vi.fn<CollabEnginePort["takeSteeringSnapshot"]>(
+      () => ({
+        header: "Live Steering",
+        notes: [],
+        queuedMessages: 0,
+      }),
+    ),
+    delegateTask: vi.fn<CollabEnginePort["delegateTask"]>(async () => ({
+      taskId: "task_mock",
+      childThreadId: subagentThread.id,
+      status: "running",
+      isolation: "worktree",
+      permissionPolicy: "accept_edits",
+      next: RUNNING_TASK_NEXT,
+    })),
+    getDelegatedTaskView: vi.fn<CollabEnginePort["getDelegatedTaskView"]>(
+      (_parentThreadId, taskId) => ({
+        taskId,
+        childThreadId: subagentThread.id,
+        status: "running",
+        isolation: "worktree",
+        permissionPolicy: "accept_edits",
+        next: RUNNING_TASK_NEXT,
+      }),
+    ),
+    sendToDelegatedTask: vi.fn<CollabEnginePort["sendToDelegatedTask"]>(
+      async (input) => ({
+        status: "dispatched",
+        childThreadId: input.childThreadId,
+      }),
+    ),
+    cancelDelegatedTask: vi.fn<CollabEnginePort["cancelDelegatedTask"]>(
+      async (input) => ({
+        taskId: input.taskId,
+        childThreadId: subagentThread.id,
+        status: "cancelled",
+      }),
+    ),
+    askParentQuestion: vi.fn<CollabEnginePort["askParentQuestion"]>(
+      async () => ({
+        status: "answered",
+        questionId: "q_mock",
+        answer: "yes",
+        answeredBy: "lead_agent",
+      }),
+    ),
+    answerDelegatedQuestion: vi.fn<CollabEnginePort["answerDelegatedQuestion"]>(
+      (input) =>
+        store.delegatedQuestions.answer(
+          input.questionId,
+          input.answer,
+          input.answeredBy,
+        ),
+    ),
+  }
+
+  const deps: CollabMcpDeps = {
+    store,
+    engine,
+    gates,
+    getWorktree: () => undefined,
+  }
+  const runtime = new CollabMcpRuntime(deps)
+
+  return {
+    store,
+    ctx,
+    workspaceId: ws.id,
+    channel,
+    leadThread,
+    subagentThread,
+    unrelatedThread,
+    otherWorkspaceThread,
+    lead,
+    worker,
+    readonlyAgent,
+    archivedAgent,
+    otherWorkspaceAgent,
+    gates,
+    engine,
+    runtime,
+  }
+}
+
+function startTurn(
+  store: HephStore,
+  thread: Thread,
+  agent: AgentProfile,
+  opts?: { withTrigger?: boolean },
+): Turn {
+  const session = store.memberSessions.upsert({
+    threadId: thread.id,
+    agentProfileId: agent.id,
+  })
+  if (opts?.withTrigger === false) {
+    return store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+      agentProfileId: agent.id,
+    })
+  }
+  const trigger = store.messages.append({
+    threadId: thread.id,
+    authorType: "human",
+    authorLabel: "human",
+    body: "start",
+  })
+  return store.turns.start({
+    threadId: thread.id,
+    memberSessionId: session.id,
+    agentProfileId: agent.id,
+    triggerMessageId: trigger.id,
+    triggerSequence: trigger.sequence,
+  })
+}
+
+function linkDelegatedTask(rig: Rig, childThread = rig.subagentThread) {
+  return rig.store.delegatedTasks.create({
+    workspaceId: rig.workspaceId,
+    parentThreadId: rig.leadThread.id,
+    childThreadId: childThread.id,
+    targetAgentProfileId: rig.worker.id,
+    title: "Delegated task",
+    prompt: "Do the work",
+    isolation: "shared",
+    mode: "async",
+    status: "running",
+    completionWake: "always",
+    permissionPolicy: "accept_edits",
+  })
+}
+
+// ---------------------------------------------------------------------------
+// permission-ceiling.ts
+// ---------------------------------------------------------------------------
+
+describe("permission-ceiling", () => {
+  const policies: PermissionPolicy[] = [
+    "readonly",
+    "ask",
+    "accept_edits",
+    "full_access",
+  ]
+
+  it("ranks policies strictly from narrowest to broadest", () => {
+    expect(permissionRank("readonly")).toBeLessThan(permissionRank("ask"))
+    expect(permissionRank("ask")).toBe(0)
+    expect(permissionRank("accept_edits")).toBe(1)
+    expect(permissionRank("full_access")).toBe(2)
+  })
+
+  it("clamps every policy pair to the narrower policy", () => {
+    for (const a of policies) {
+      for (const b of policies) {
+        const expected = permissionRank(a) <= permissionRank(b) ? a : b
+        expect(clampPermissionPolicy(a, b)).toBe(expected)
+      }
+    }
+  })
+
+  it("inherits clamped policy for writers and preserves readonly", () => {
+    expect(
+      resolveChildPermissionPolicy("accept_edits", undefined, {
+        permissionPolicy: "full_access",
+      }),
+    ).toBe("accept_edits")
+    expect(
+      resolveChildPermissionPolicy("full_access", "inherit", {
+        permissionPolicy: "ask",
+      }),
+    ).toBe("ask")
+    expect(
+      resolveChildPermissionPolicy("full_access", "inherit", {
+        permissionPolicy: "readonly",
+      }),
+    ).toBe("readonly")
+    expect(
+      resolveChildPermissionPolicy("full_access", "accept_edits", {
+        permissionPolicy: "readonly",
+      }),
+    ).toBe("readonly")
+  })
+
+  it("allows explicit narrower or equal writer policy, clamps to target agent policy, and throws on escalation", () => {
+    expect(
+      resolveChildPermissionPolicy("full_access", "accept_edits", {
+        permissionPolicy: "full_access",
+      }),
+    ).toBe("accept_edits")
+    expect(
+      resolveChildPermissionPolicy("accept_edits", "accept_edits", {
+        permissionPolicy: "full_access",
+      }),
+    ).toBe("accept_edits")
+    expect(
+      resolveChildPermissionPolicy("full_access", "accept_edits", {
+        permissionPolicy: "ask",
+      }),
+    ).toBe("ask")
+    expect(
+      resolveChildPermissionPolicy("full_access", "full_access", {
+        permissionPolicy: "accept_edits",
+      }),
+    ).toBe("accept_edits")
+
+    for (const [parent, requested, permissionPolicy] of [
+      ["ask", "accept_edits", "full_access"],
+      ["ask", "full_access", "full_access"],
+      ["accept_edits", "full_access", "full_access"],
+      ["ask", "accept_edits", "readonly"],
+      ["accept_edits", "full_access", "readonly"],
+    ] as const) {
+      let caught: unknown
+      try {
+        resolveChildPermissionPolicy(parent, requested, {
+          permissionPolicy,
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(PermissionEscalationError)
+      expect((caught as PermissionEscalationError).code).toBe(
+        "permission_escalation_denied",
+      )
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// collab-bridge.ts
+// ---------------------------------------------------------------------------
+
+describe("collab-bridge", () => {
+  it("exposes role-scoped tools in ListTools for leads and subagents", async () => {
+    const invoke = vi.fn(async () => ({ ok: true }))
+    const leadServer = createCollabBridgeServer(invoke, { isSubagent: false })
+    const subagentServer = createCollabBridgeServer(invoke, {
+      isSubagent: true,
+    })
+
+    const leadNames = (await leadServer.listTools()).map((t) => t.name)
+    const subagentNames = (await subagentServer.listTools()).map((t) => t.name)
+
+    expect(leadNames).toEqual([...LEAD_COLLAB_TOOLS])
+    expect(leadNames).toEqual([...toolsForRole(false)])
+    expect(leadNames).not.toContain("ask_parent")
+
+    expect(subagentNames).toEqual([...SUBAGENT_COLLAB_TOOLS])
+    expect(subagentNames).toEqual([...toolsForRole(true)])
+    for (const hidden of [
+      "list_team_agents",
+      "delegate_task",
+      "task_status",
+      "task_send",
+      "task_cancel",
+      "pending_request",
+    ]) {
+      expect(subagentNames).not.toContain(hidden)
+    }
+  })
+
+  it("enforces role whitelist and unknown tool rejection in callCollabTool", async () => {
+    const invoke = vi.fn(async () => ({ ok: true }))
+    const leadServer = createCollabBridgeServer(invoke, { isSubagent: false })
+    const subagentServer = createCollabBridgeServer(invoke, {
+      isSubagent: true,
+    })
+
+    await expect(
+      subagentServer.callTool("delegate_task", {
+        targetAgent: "worker",
+        task: "hi",
+      }),
+    ).rejects.toThrow(/subagent/i)
+    await expect(
+      leadServer.callTool("ask_parent", { question: "hi?" }),
+    ).rejects.toThrow(/lead/i)
+    await expect(
+      callCollabTool("gate.resolve", {}, invoke, { isSubagent: false }),
+    ).rejects.toThrow(/unknown collab tool/i)
+    await expect(callCollabTool("gate.cancel", {}, invoke)).rejects.toThrow(
+      /unknown collab tool/i,
+    )
+    expect(invoke).not.toHaveBeenCalled()
+
+    // Without opts, callCollabTool still accepts any tool in COLLAB_TOOLS.
+    for (const name of COLLAB_TOOLS) {
+      await callCollabTool(name, {}, invoke)
+    }
+    expect(invoke).toHaveBeenCalledTimes(COLLAB_TOOLS.length)
+  })
+
+  it("truncates huge CJK and emoji payloads cleanly at MCP_RESULT_MAX_BYTES", async () => {
+    const cjkPayload = { body: "中文测试内容".repeat(4_000) }
+    const rawBytes = Buffer.byteLength(JSON.stringify(cjkPayload), "utf8")
+    expect(rawBytes).toBeGreaterThan(MCP_RESULT_MAX_BYTES)
+
+    const result = await callCollabTool(
+      "thread_read",
+      {},
+      async () => cjkPayload,
+      { isSubagent: false },
+    )
+    const text = result.content[0]?.text ?? ""
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+      MCP_RESULT_MAX_BYTES,
+    )
+    expect(text).not.toContain("\uFFFD")
+
+    const parsed = JSON.parse(text) as {
+      truncated: boolean
+      originalBytes: number
+      preview: string
+    }
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.originalBytes).toBe(rawBytes)
+    expect(parsed.preview).not.toContain("\uFFFD")
+    expect(JSON.stringify(cjkPayload).startsWith(parsed.preview)).toBe(true)
+
+    // 4-byte emoji payload should also cut on a full code point boundary.
+    const emojiPayload = { body: "🚀".repeat(10_000) }
+    const emojiText = (
+      await callCollabTool("thread_read", {}, async () => emojiPayload)
+    ).content[0]?.text as string
+    expect(Buffer.byteLength(emojiText, "utf8")).toBeLessThanOrEqual(
+      MCP_RESULT_MAX_BYTES,
+    )
+    const emojiParsed = JSON.parse(emojiText) as {
+      truncated: boolean
+      preview: string
+    }
+    expect(emojiParsed.truncated).toBe(true)
+    expect(emojiParsed.preview).not.toContain("\uFFFD")
+    expect(/[\uD800-\uDBFF]$/.test(emojiParsed.preview)).toBe(false)
+
+    // Small payload passes through untouched.
+    const small = { hello: "世界" }
+    const smallText = (
+      await callCollabTool("thread_read", {}, async () => small)
+    ).content[0]?.text
+    expect(smallText).toBe(JSON.stringify(small))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// collab-mcp.ts
+// ---------------------------------------------------------------------------
+
+describe("collab-mcp", () => {
+  it("builds a turn-independent MCP spec without HEPH_TURN_ID", () => {
+    const bridge = {
+      daemonUrl: "http://127.0.0.1:4321",
+      daemonToken: "secret-token",
+    }
+    const specTurn1 = collabMcpServerSpec(
+      {
+        threadId: "thr_1",
+        agentProfileId: "ag_1",
+        isSubagent: false,
+      },
+      bridge,
+    )
+    const specTurn2 = collabMcpServerSpec(
+      {
+        threadId: "thr_1",
+        agentProfileId: "ag_1",
+        isSubagent: false,
+      },
+      bridge,
+    )
+    const subagentSpec = collabMcpServerSpec(
+      {
+        threadId: "thr_2",
+        agentProfileId: "ag_2",
+        isSubagent: true,
+      },
+      bridge,
+    )
+
+    expect(specTurn1.id).toBe(COLLAB_MCP_SERVER_ID)
+    expect(specTurn1.env).toEqual({
+      HEPH_THREAD_ID: "thr_1",
+      HEPH_AGENT_PROFILE_ID: "ag_1",
+      HEPH_IS_SUBAGENT: "0",
+      HEPH_DAEMON_URL: bridge.daemonUrl,
+      HEPH_TOKEN: bridge.daemonToken,
+    })
+    expect("HEPH_TURN_ID" in specTurn1.env).toBe(false)
+    expect(specTurn1).toEqual(specTurn2)
+    expect(subagentSpec.env.HEPH_IS_SUBAGENT).toBe("1")
+    expect("HEPH_TURN_ID" in subagentSpec.env).toBe(false)
+  })
+
+  it("derives isSubagent server-side and ignores spoofed identity flags", async () => {
+    const rig = makeRig()
+    linkDelegatedTask(rig)
+    startTurn(rig.store, rig.leadThread, rig.lead)
+    startTurn(rig.store, rig.subagentThread, rig.worker)
+
+    // Subagent spoofing isSubagent: false cannot call delegate_task.
+    await expect(
+      rig.runtime.invokeTool(
+        "delegate_task",
+        {
+          threadId: rig.subagentThread.id,
+          agentProfileId: rig.worker.id,
+          isSubagent: false,
+        },
+        { targetAgent: "reviewer", task: "escape" },
+      ),
+    ).rejects.toThrow(/subagent/i)
+    expect(rig.engine.delegateTask).not.toHaveBeenCalled()
+
+    // Subagent spoofing isSubagent: false can still call ask_parent.
+    await expect(
+      rig.runtime.invokeTool(
+        "ask_parent",
+        {
+          threadId: rig.subagentThread.id,
+          agentProfileId: rig.worker.id,
+          isSubagent: false,
+        },
+        { question: "Need guidance?" },
+      ),
+    ).resolves.toMatchObject({ status: "answered" })
+
+    // Lead spoofing isSubagent: true cannot call ask_parent.
+    await expect(
+      rig.runtime.invokeTool(
+        "ask_parent",
+        {
+          threadId: rig.leadThread.id,
+          agentProfileId: rig.lead.id,
+          isSubagent: true,
+        },
+        { question: "Should fail" },
+      ),
+    ).rejects.toThrow(/lead/i)
+
+    // Cross-workspace agent profile is rejected.
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        {
+          threadId: rig.leadThread.id,
+          agentProfileId: rig.otherWorkspaceAgent.id,
+        },
+        {},
+      ),
+    ).rejects.toThrow(/workspace/i)
+  })
+
+  it("lists non-archived workspace team agents excluding self", async () => {
+    const rig = makeRig()
+    const result = (await rig.runtime.invokeTool(
+      "list_team_agents",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      {},
+    )) as { agents: Array<{ id: string; name: string }> }
+
+    const names = result.agents.map((a) => a.name).sort()
+    expect(names).toEqual(["reviewer", "worker"])
+    expect(result.agents.map((a) => a.id)).not.toContain(rig.lead.id)
+    expect(result.agents.map((a) => a.id)).not.toContain(rig.archivedAgent.id)
+    expect(result.agents.map((a) => a.id)).not.toContain(
+      rig.otherWorkspaceAgent.id,
+    )
+  })
+
+  it("delegates tasks with clamped timeoutMs and active parentTurnId", async () => {
+    const rig = makeRig()
+    const leadTurn = startTurn(rig.store, rig.leadThread, rig.lead)
+
+    await rig.runtime.invokeTool(
+      "delegate_task",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      {
+        targetAgent: "worker",
+        task: "Implement feature",
+        isolation: "worktree",
+        mode: "wait",
+        timeoutMs: 999_999,
+        permissionPolicy: "accept_edits",
+        relayNote: "keep it concise",
+        includeReferenceContext: true,
+        clientRequestId: "req-1",
+      },
+    )
+
+    expect(rig.engine.delegateTask).toHaveBeenCalledWith({
+      parentThreadId: rig.leadThread.id,
+      parentTurnId: leadTurn.id,
+      parentAgentProfileId: rig.lead.id,
+      targetAgent: "worker",
+      task: "Implement feature",
+      isolation: "worktree",
+      mode: "wait",
+      timeoutMs: 45_000,
+      permissionPolicy: "accept_edits",
+      relayNote: "keep it concise",
+      includeReferenceContext: true,
+      clientRequestId: "req-1",
+    })
+
+    // task_status & task_cancel pass through.
+    await expect(
+      rig.runtime.invokeTool(
+        "task_status",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { taskId: "task_mock" },
+      ),
+    ).resolves.toMatchObject({ taskId: "task_mock", status: "running" })
+    await expect(
+      rig.runtime.invokeTool(
+        "task_cancel",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { taskId: "task_mock", reason: "no longer needed" },
+      ),
+    ).resolves.toMatchObject({ taskId: "task_mock", status: "cancelled" })
+    expect(rig.engine.cancelDelegatedTask).toHaveBeenCalledWith({
+      parentThreadId: rig.leadThread.id,
+      taskId: "task_mock",
+      reason: "no longer needed",
+    })
+  })
+
+  it("rejects caller impersonation on lead and subagent threads", async () => {
+    const rig = makeRig()
+    linkDelegatedTask(rig)
+
+    // Non-lead member cannot impersonate Lead on a non-subagent thread.
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        { threadId: rig.leadThread.id, agentProfileId: rig.worker.id },
+        {},
+      ),
+    ).rejects.toThrow("collab caller is not the active Lead of this thread")
+
+    // When activeAgentProfileId points to a non-archived agent, that agent is active Lead.
+    rig.store.threads.setActiveAgent(rig.leadThread.id, rig.worker.id)
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        { threadId: rig.leadThread.id, agentProfileId: rig.worker.id },
+        {},
+      ),
+    ).resolves.toHaveProperty("agents")
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {},
+      ),
+    ).rejects.toThrow("collab caller is not the active Lead of this thread")
+
+    // Archived activeAgentProfileId falls back to channel.leadAgentId.
+    const tempLead = rig.store.agents.create({
+      workspaceId: rig.leadThread.workspaceId,
+      name: "temp-lead",
+      providerId: "claude-code",
+      permissionPolicy: "full_access",
+    })
+    rig.store.threads.setActiveAgent(rig.leadThread.id, tempLead.id)
+    rig.store.agents.archive(tempLead.id)
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {},
+      ),
+    ).resolves.toHaveProperty("agents")
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        { threadId: rig.leadThread.id, agentProfileId: tempLead.id },
+        {},
+      ),
+    ).rejects.toThrow("collab caller is not the active Lead of this thread")
+
+    // Another agent cannot impersonate the assigned subagent.
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        {
+          threadId: rig.subagentThread.id,
+          agentProfileId: rig.readonlyAgent.id,
+        },
+        {},
+      ),
+    ).rejects.toThrow(/not the assigned subagent/i)
+
+    // Subagent thread without a delegated_tasks row rejects cleanly.
+    const orphanSubagent = rig.store.threads.create({
+      channelId: rig.channel.id,
+      workspaceId: rig.workspaceId,
+      title: "Orphan subagent",
+      parentThreadId: rig.leadThread.id,
+      relationshipToParent: "subagent",
+    })
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: orphanSubagent.id, agentProfileId: rig.worker.id },
+        {},
+      ),
+    ).rejects.toThrow(/not the assigned subagent/i)
+  })
+
+  it("refuses task_send when child has a pending delegated question", async () => {
+    const rig = makeRig()
+    startTurn(rig.store, rig.leadThread, rig.lead)
+    const task = linkDelegatedTask(rig)
+    const question = rig.store.delegatedQuestions.raise({
+      workspaceId: rig.workspaceId,
+      taskId: task.id,
+      parentThreadId: rig.leadThread.id,
+      childThreadId: rig.subagentThread.id,
+      question: "Which API shape?",
+    })
+
+    await expect(
+      rig.runtime.invokeTool(
+        "task_send",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { childThreadId: rig.subagentThread.id, message: "keep going" },
+      ),
+    ).rejects.toThrow(new RegExp(`pending_request.*${question.id}`, "s"))
+    expect(rig.engine.sendToDelegatedTask).not.toHaveBeenCalled()
+
+    // Unowned child thread is refused.
+    await expect(
+      rig.runtime.invokeTool(
+        "task_send",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { childThreadId: rig.unrelatedThread.id, message: "hi" },
+      ),
+    ).rejects.toThrow(/not a delegated task owned/i)
+
+    // Once answered via pending_request, task_send succeeds.
+    await rig.runtime.invokeTool(
+      "pending_request",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      {
+        action: "respond",
+        childThreadId: rig.subagentThread.id,
+        questionId: question.id,
+        answer: "Use REST",
+      },
+    )
+    await expect(
+      rig.runtime.invokeTool(
+        "task_send",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {
+          childThreadId: rig.subagentThread.id,
+          message: "proceed",
+          mode: "auto",
+        },
+      ),
+    ).resolves.toEqual({
+      status: "dispatched",
+      childThreadId: rig.subagentThread.id,
+    })
+  })
+
+  it("pending_request reads/answers delegated_questions only and never touches decision_gates", async () => {
+    const rig = makeRig()
+    const task = linkDelegatedTask(rig)
+    const question = rig.store.delegatedQuestions.raise({
+      workspaceId: rig.workspaceId,
+      taskId: task.id,
+      parentThreadId: rig.leadThread.id,
+      childThreadId: rig.subagentThread.id,
+      question: "Pick option A or B?",
+      options: ["A", { label: "Option B", value: "B" }],
+    })
+    const humanGate = rig.store.gates.raise({
+      workspaceId: rig.workspaceId,
+      threadId: rig.subagentThread.id,
+      kind: "permission",
+      title: "Approve write",
+      payload: { path: "foo.ts" },
+    })
+
+    const readRes = (await rig.runtime.invokeTool(
+      "pending_request",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      {
+        action: "read",
+        childThreadId: rig.subagentThread.id,
+        questionId: question.id,
+      },
+    )) as { status: string; question: string; questionId: string }
+    expect(readRes).toMatchObject({
+      questionId: question.id,
+      status: "pending",
+      question: "Pick option A or B?",
+    })
+
+    // Cannot target a human DecisionGate via pending_request.
+    startTurn(rig.store, rig.leadThread, rig.lead)
+    await expect(
+      rig.runtime.invokeTool(
+        "pending_request",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {
+          action: "respond",
+          childThreadId: rig.subagentThread.id,
+          questionId: humanGate.id,
+          answer: "approved",
+        },
+      ),
+    ).rejects.toThrow(/delegated question/i)
+    expect(rig.store.gates.get(humanGate.id)?.status).toBe("pending")
+
+    const answerRes = (await rig.runtime.invokeTool(
+      "pending_request",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      {
+        action: "respond",
+        childThreadId: rig.subagentThread.id,
+        questionId: question.id,
+        answer: "B",
+      },
+    )) as { status: string; answer: string; answeredBy: string }
+    expect(answerRes).toMatchObject({
+      status: "answered",
+      answer: "B",
+      answeredBy: "lead_agent",
+    })
+    expect(rig.engine.answerDelegatedQuestion).toHaveBeenCalledWith({
+      questionId: question.id,
+      answer: "B",
+      answeredBy: "lead_agent",
+      expectedParentThreadId: rig.leadThread.id,
+    })
+    expect(rig.store.gates.get(humanGate.id)?.status).toBe("pending")
+  })
+
+  it("thread_read enforces thread access boundaries and paginates multi-byte CJK by UTF-8 bytes", async () => {
+    const rig = makeRig()
+    linkDelegatedTask(rig)
+    const siblingThread = rig.store.threads.create({
+      channelId: rig.channel.id,
+      workspaceId: rig.workspaceId,
+      title: "Sibling subagent",
+      parentThreadId: rig.leadThread.id,
+      relationshipToParent: "subagent",
+    })
+    rig.store.messages.append({
+      threadId: rig.leadThread.id,
+      authorType: "human",
+      authorLabel: "human",
+      body: "parent message",
+    })
+    const longCjk = "你好世界测试🚀分段读取"
+    const childMsg = rig.store.messages.append({
+      threadId: rig.subagentThread.id,
+      authorType: "agent",
+      authorLabel: "worker",
+      body: longCjk,
+    })
+
+    // Subagent can read itself and its ancestor, but not sibling/unrelated/other-ws.
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+        { threadId: rig.leadThread.id },
+      ),
+    ).resolves.toMatchObject({ threadId: rig.leadThread.id })
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+        { threadId: siblingThread.id },
+      ),
+    ).rejects.toThrow(/access denied/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+        { threadId: rig.unrelatedThread.id },
+      ),
+    ).rejects.toThrow(/access denied/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+        { threadId: rig.otherWorkspaceThread.id },
+      ),
+    ).rejects.toThrow(/not accessible/i)
+
+    // Lead can read owned delegated child and paginate CJK bytes cleanly.
+    const chunks: string[] = []
+    let textOffset: number | null = 0
+    while (textOffset !== null) {
+      const page = (await rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {
+          threadId: rig.subagentThread.id,
+          messageId: childMsg.id,
+          textOffset,
+          maxBytes: 7,
+        },
+      )) as {
+        message: {
+          body: string
+          textTruncated: boolean
+          nextTextOffset: number | null
+        }
+      }
+      expect(page.message.body).not.toContain("\uFFFD")
+      expect(Buffer.byteLength(page.message.body, "utf8")).toBeLessThanOrEqual(
+        7,
+      )
+      chunks.push(page.message.body)
+      textOffset = page.message.nextTextOffset
+    }
+    expect(chunks.join("")).toBe(longCjk)
+    expect(chunks.length).toBeGreaterThan(2)
+  })
+
+  it("thread_read enforces shared serialized UTF-8 budget in list mode and preserves nextTextOffset for escaped single messages", async () => {
+    const rig = makeRig()
+    const chunkBody = "你好世界\n".repeat(700)
+    for (let i = 0; i < 4; i++) {
+      rig.store.messages.append({
+        threadId: rig.leadThread.id,
+        authorType: "agent",
+        authorLabel: "lead",
+        body: `${i}:${chunkBody}`,
+      })
+    }
+
+    const listRes = (await rig.runtime.invokeTool(
+      "thread_read",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      { limit: 10, maxBytes: 12_000 },
+    )) as {
+      threadId: string
+      messages: Array<{ sequence: number; body: string }>
+      hasMore: boolean
+      nextSequence: number | null
+    }
+    const listJsonBytes = Buffer.byteLength(JSON.stringify(listRes), "utf8")
+    expect(listJsonBytes).toBeLessThan(MCP_RESULT_MAX_BYTES)
+    expect(listRes.hasMore).toBe(true)
+    expect(listRes.messages.length).toBeGreaterThanOrEqual(1)
+    expect(listRes.messages.length).toBeLessThan(4)
+    expect(listRes.nextSequence).toBe(listRes.messages.at(-1)?.sequence)
+
+    // Single-message CJK + newline-heavy content with maxBytes = MCP_RESULT_MAX_BYTES
+    // shrinks the body slice so JSON escaping keeps the result under 30,000 bytes
+    // while preserving exact nextTextOffset continuation.
+    const heavyBody = '中\n"\\'.repeat(5_000)
+    const heavyMsg = rig.store.messages.append({
+      threadId: rig.leadThread.id,
+      authorType: "agent",
+      authorLabel: "lead",
+      body: heavyBody,
+    })
+
+    const parts: string[] = []
+    let offset: number | null = 0
+    while (offset !== null) {
+      const page = (await rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {
+          messageId: heavyMsg.id,
+          textOffset: offset,
+          maxBytes: MCP_RESULT_MAX_BYTES,
+        },
+      )) as {
+        threadId: string
+        message: {
+          body: string
+          textTruncated: boolean
+          nextTextOffset: number | null
+        }
+      }
+      const serializedBytes = Buffer.byteLength(JSON.stringify(page), "utf8")
+      expect(serializedBytes).toBeLessThan(MCP_RESULT_MAX_BYTES)
+      expect(page.message.body).not.toContain("\uFFFD")
+      if (offset === 0) {
+        expect(page.message.textTruncated).toBe(true)
+        expect(page.message.nextTextOffset).toBeGreaterThan(0)
+      }
+      parts.push(page.message.body)
+      offset = page.message.nextTextOffset
+    }
+    expect(parts.join("")).toBe(heavyBody)
+  })
+
+  it("supports thread_post_artifact without rootRequestId and requires active turn for turn-bound and mutating lead tools", async () => {
+    const rig = makeRig()
+    const task = linkDelegatedTask(rig)
+    const question = rig.store.delegatedQuestions.raise({
+      workspaceId: rig.workspaceId,
+      taskId: task.id,
+      parentThreadId: rig.leadThread.id,
+      childThreadId: rig.subagentThread.id,
+      question: "Need input?",
+    })
+
+    // Without active turn: read-only tools work, mutating lead and turn-bound tools reject.
+    await expect(
+      rig.runtime.invokeTool(
+        "list_team_agents",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {},
+      ),
+    ).resolves.toHaveProperty("agents")
+    await expect(
+      rig.runtime.invokeTool(
+        "task_status",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { taskId: task.id },
+      ),
+    ).resolves.toMatchObject({ taskId: task.id })
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_read",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {},
+      ),
+    ).resolves.toMatchObject({ threadId: rig.leadThread.id, messages: [] })
+    await expect(
+      rig.runtime.invokeTool(
+        "pending_request",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {
+          action: "read",
+          childThreadId: rig.subagentThread.id,
+          questionId: question.id,
+        },
+      ),
+    ).resolves.toMatchObject({ questionId: question.id, status: "pending" })
+    await expect(
+      rig.runtime.invokeTool(
+        "delegate_task",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { targetAgent: "worker", task: "do work" },
+      ),
+    ).rejects.toThrow(/active turn/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "task_send",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { childThreadId: rig.subagentThread.id, message: "follow up" },
+      ),
+    ).rejects.toThrow(/active turn/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "task_cancel",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { taskId: task.id },
+      ),
+    ).rejects.toThrow(/active turn/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "pending_request",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {
+          action: "respond",
+          childThreadId: rig.subagentThread.id,
+          questionId: question.id,
+          answer: "yes",
+        },
+      ),
+    ).rejects.toThrow(/active turn/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "ask_human_gate",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { question: "Proceed?" },
+      ),
+    ).rejects.toThrow(/active turn/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "thread_post_artifact",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        { title: "Memo", body: "hello" },
+      ),
+    ).rejects.toThrow(/active turn/i)
+    await expect(
+      rig.runtime.invokeTool(
+        "check_user_feedback",
+        { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+        {},
+      ),
+    ).rejects.toThrow(/active turn/i)
+
+    // Turn without triggerMessageId (no rootRequestId) can still post artifact.
+    const subTurn = startTurn(rig.store, rig.subagentThread, rig.worker, {
+      withTrigger: false,
+    })
+    const artifactRes = (await rig.runtime.invokeTool(
+      "thread_post_artifact",
+      { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+      { title: "Summary", body: "Done without rootRequestId" },
+    )) as { status: string; artifactId: string }
+    expect(artifactRes.status).toBe("attached")
+    const posted = rig.store.messages.listByThread(rig.subagentThread.id).at(-1)
+    expect(posted?.artifactIds).toEqual([artifactRes.artifactId])
+    expect(posted?.rootRequestId).toBeUndefined()
+
+    // check_user_feedback uses the dynamically resolved active turnId.
+    await rig.runtime.invokeTool(
+      "check_user_feedback",
+      { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+      {},
+    )
+    expect(rig.engine.takeSteeringSnapshot).toHaveBeenCalledWith(
+      rig.subagentThread.id,
+      subTurn.id,
+    )
+
+    // ask_human_gate binds to active turn and resolves through GateService.
+    const gatePromise = rig.runtime.invokeTool(
+      "ask_human_gate",
+      { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+      { question: "Ship it?" },
+    )
+    const pendingGate = rig.store.gates.listPending(rig.workspaceId)[0]
+    expect(pendingGate?.turnId).toBe(subTurn.id)
+    if (!pendingGate) throw new Error("expected pending gate")
+    rig.gates.resolveGate(pendingGate.id, { answer: "yes" }, "human")
+    await expect(gatePromise).resolves.toMatchObject({
+      status: "resolved",
+      gateId: pendingGate.id,
+      resolution: { answer: "yes" },
+    })
+
+    // Once completed, ask_parent requires an active turn again.
+    rig.store.turns.complete({ turnId: subTurn.id })
+    await expect(
+      rig.runtime.invokeTool(
+        "ask_parent",
+        { threadId: rig.subagentThread.id, agentProfileId: rig.worker.id },
+        { question: "After turn ended?" },
+      ),
+    ).rejects.toThrow(/active turn/i)
+  })
+})
+
+it.each(["completed", "failed"] as const)(
+  "ignores stale %s after reactivation",
+  async (status) => {
+    const rig = makeRig()
+    const task = linkDelegatedTask(rig)
+    const engine = new ChannelBusEngine({
+      store: rig.store,
+      getAcp: () => undefined,
+      getWorktree: () => undefined,
+    })
+    disposers.push(() => engine.dispose())
+    const turn = startTurn(rig.store, rig.subagentThread, rig.worker)
+    engine["acquireBusy"](task.childThreadId, turn.id)
+    rig.store.delegatedTasks.update(task.id, { status: "completed" })
+    await engine.sendToDelegatedTask({
+      parentThreadId: task.parentThreadId,
+      childThreadId: task.childThreadId,
+      message: "continue",
+      mode: "queue",
+    })
+    engine["onSubagentTurnSettled"](
+      rig.subagentThread,
+      { ...turn, status },
+      undefined,
+      task.handoffVersion,
+    )
+    expect(rig.store.delegatedTasks.get(task.id)).toMatchObject({
+      status: "running",
+      handoffVersion: task.handoffVersion + 1,
+    })
+  },
+)

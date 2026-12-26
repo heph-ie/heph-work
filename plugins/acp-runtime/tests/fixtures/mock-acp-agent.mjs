@@ -1,0 +1,247 @@
+// Deterministic stdio ACP v1 agent used by @core/acp-runtime tests.
+// Scenarios are selected with CLI flags so every test drives the same
+// fixture:
+//   --scenario default|permission|slow|background
+//   --permission-intent edit|execute   (toolCall.kind for `permission`)
+//   --supports-mcp true|false          (advertise mcpCapabilities)
+//   --supports-fork true|false         (advertise sessionCapabilities.fork)
+//   --mcp-log <path>                   (dump session/new mcpServers JSON)
+//   --prompt-log <path>                (append one JSON line per prompt text)
+//   --fork-log <path>                  (append one JSON line per session/fork)
+//   --reply-note <text>                (append one agent_message_chunk with
+//                                       this text before end_turn — E2E
+//                                       handoff/Stop scenarios; default off)
+//   --delay <ms>                       (slow-scenario settle delay)
+//   --ignore-cancel true|false         (ignore session/cancel notifications)
+import { appendFileSync, writeFileSync } from "node:fs"
+import readline from "node:readline"
+
+function arg(name, fallback) {
+  const i = process.argv.indexOf(`--${name}`)
+  return i >= 0 && process.argv[i + 1] !== undefined
+    ? process.argv[i + 1]
+    : fallback
+}
+
+const scenario = arg("scenario", "default")
+const permissionIntent = arg("permission-intent", "edit")
+const supportsMcp = arg("supports-mcp", "true") === "true"
+const supportsFork = arg("supports-fork", "false") === "true"
+const mcpLog = arg("mcp-log", "")
+const promptLog = arg("prompt-log", "")
+const forkLog = arg("fork-log", "")
+const replyNote = arg("reply-note", "")
+const delay = Number(arg("delay", "2500"))
+const ignoreCancel = arg("ignore-cancel", "false") === "true"
+
+const write = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`)
+const respond = (id, result) => write({ jsonrpc: "2.0", id, result })
+const notify = (method, params) => write({ jsonrpc: "2.0", method, params })
+
+let nextId = 1
+const pendingResponses = new Map()
+function request(method, params) {
+  const id = nextId++
+  write({ jsonrpc: "2.0", id, method, params })
+  return new Promise((resolve) => pendingResponses.set(id, resolve))
+}
+
+let settlePrompt = null
+const sessionId = "mock-session-1"
+let forkCounter = 0
+
+const rl = readline.createInterface({ input: process.stdin })
+rl.on("line", (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.id !== undefined && msg.method === undefined) {
+    pendingResponses.get(msg.id)?.(msg.result)
+    pendingResponses.delete(msg.id)
+    return
+  }
+  switch (msg.method) {
+    case "initialize":
+      respond(msg.id, {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: {
+            image: true,
+            audio: false,
+            embeddedContext: true,
+          },
+          ...(supportsMcp
+            ? { mcpCapabilities: { http: true, sse: false } }
+            : {}),
+          ...(supportsFork ? { sessionCapabilities: { fork: {} } } : {}),
+        },
+        authMethods: [],
+      })
+      break
+    case "session/new":
+      if (mcpLog) {
+        writeFileSync(mcpLog, JSON.stringify(msg.params?.mcpServers ?? []))
+      }
+      respond(msg.id, { sessionId })
+      break
+    case "session/load":
+      respond(msg.id, { sessionId })
+      break
+    case "session/fork": {
+      if (forkLog) {
+        appendFileSync(forkLog, `${JSON.stringify(msg.params ?? {})}\n`)
+      }
+      // fork-error scenario: capability advertised, runtime failure —
+      // the client must fall back to the Logical Fork.
+      if (scenario === "fork-error") {
+        write({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32000, message: "fork unavailable" },
+        })
+        break
+      }
+      forkCounter += 1
+      respond(msg.id, { sessionId: `mock-session-fork-${forkCounter}` })
+      break
+    }
+    case "session/cancel": {
+      // Settle an in-flight slow prompt as cancelled unless ignored.
+      if (!ignoreCancel && settlePrompt) {
+        settlePrompt({ stopReason: "cancelled" })
+        settlePrompt = null
+      }
+      break
+    }
+    case "session/prompt": {
+      if (promptLog) {
+        const text = (msg.params?.prompt ?? [])
+          .map((block) =>
+            typeof block === "string"
+              ? block
+              : (block?.text ?? JSON.stringify(block)),
+          )
+          .join("\n")
+        appendFileSync(promptLog, `${JSON.stringify(text)}\n`)
+      }
+      runScenario(msg).then((result) => {
+        if (replyNote !== "") {
+          notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: replyNote },
+            },
+          })
+        }
+        respond(msg.id, result)
+      })
+      break
+    }
+    default:
+      if (msg.id !== undefined) respond(msg.id, {})
+  }
+})
+
+async function runScenario(msg) {
+  switch (scenario) {
+    case "permission": {
+      const outcome = await request("session/request_permission", {
+        sessionId,
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "reject", name: "Reject", kind: "reject_once" },
+        ],
+        toolCall: {
+          toolCallId: "tc_perm_1",
+          title: `Perform ${permissionIntent}`,
+          kind: permissionIntent,
+        },
+      })
+      const inner = outcome?.outcome
+      const picked =
+        inner && inner.outcome === "selected" ? inner.optionId : "cancelled"
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `permission:${picked}` },
+        },
+      })
+      return { stopReason: "end_turn" }
+    }
+    case "slow": {
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "working" },
+        },
+      })
+      return await new Promise((resolve) => {
+        settlePrompt = resolve
+        setTimeout(() => {
+          if (settlePrompt === resolve) {
+            settlePrompt = null
+            resolve({ stopReason: "end_turn" })
+          }
+        }, delay)
+      })
+    }
+    case "crash": {
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "about to die" },
+        },
+      })
+      // Die mid-turn without settling session/prompt: the wire dies and
+      // the client must reject cleanly instead of hanging or crashing.
+      process.exit(3)
+      return { stopReason: "end_turn" }
+    }
+    case "background": {
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_bg_1",
+          title: "Background watcher",
+          kind: "search",
+          status: "in_progress",
+          _meta: { background: true },
+        },
+      })
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "spawned background work" },
+        },
+      })
+      return { stopReason: "end_turn" }
+    }
+    default: {
+      const blocks = msg.params?.prompt ?? []
+      const image = blocks.find((b) => b.type === "image")
+      const imageNote = image
+        ? ` image:${image.mimeType}:${String(image.data ?? "").length}`
+        : ""
+      const mcpNote = msg.params?.mcpServers?.length
+        ? ` mcp:${msg.params.mcpServers.length}`
+        : ""
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: `hello from mock${imageNote}${mcpNote}`,
+          },
+        },
+      })
+      return { stopReason: "end_turn" }
+    }
+  }
+}

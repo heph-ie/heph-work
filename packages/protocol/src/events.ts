@@ -1,0 +1,92 @@
+import { type ZodRawShape, z } from "zod"
+import {
+  AgentProfileSchema,
+  AgentTemplateSchema,
+  ArtifactRefSchema,
+  ChannelSchema,
+  ContextHandoffSchema,
+  DecisionGateSchema,
+  DelegatedQuestionSchema,
+  DelegatedTaskSchema,
+  MemberSessionSchema,
+  MessageSchema,
+  ThreadSchema,
+  TurnEventSchema,
+  TurnSchema,
+  WorkspaceSchema,
+  WorktreeSchema,
+} from "./entities.js"
+
+const eventEnvelopeFields = {
+  id: z.string().min(1),
+  seq: z.number().int().min(1),
+  workspaceId: z.string().min(1),
+  createdAt: z.string(),
+}
+
+function event(type: string, payload: ZodRawShape) {
+  return z.object({
+    ...eventEnvelopeFields,
+    type: z.literal(type),
+    payload: z.object(payload),
+  })
+}
+
+/**
+ * Domain events the store orchestrator commits inside its transaction
+ * and the effect workers consume. Payloads embed the entity snapshot so
+ * consumers never re-derive shapes from table rows. Tombstones
+ * (`*.removed` / `*.cancelled`) carry identifiers instead of snapshots.
+ * Shell PTY frames are transport traffic, not domain events, and are
+ * excluded here by design.
+ */
+export const StoreDomainEventSchema = z.discriminatedUnion("type", [
+  event("workspace.created", { workspace: WorkspaceSchema }),
+  event("workspace.updated", { workspace: WorkspaceSchema }),
+  event("workspace.deleted", { workspaceId: z.string().min(1) }),
+  event("agent_template.created", { agentTemplate: AgentTemplateSchema }),
+  event("agent_template.updated", { agentTemplate: AgentTemplateSchema }),
+  event("agent_template.deleted", { agentTemplateId: z.string().min(1) }),
+  event("agent_profile.added", { agentProfile: AgentProfileSchema }),
+  event("agent_profile.updated", { agentProfile: AgentProfileSchema }),
+  event("agent_profile.removed", { agentProfile: AgentProfileSchema }),
+  event("channel.created", { channel: ChannelSchema }),
+  event("channel.updated", { channel: ChannelSchema }),
+  event("channel.deleted", {
+    workspaceId: z.string().min(1),
+    channelId: z.string().min(1),
+  }),
+  event("thread.created", { thread: ThreadSchema }),
+  event("thread.updated", { thread: ThreadSchema }),
+  event("thread.deleted", {
+    threadId: z.string().min(1),
+    channelId: z.string().min(1),
+  }),
+  event("member_session.upserted", { memberSession: MemberSessionSchema }),
+  event("member_session.removed", { memberSessionId: z.string().min(1) }),
+  event("message.appended", { message: MessageSchema }),
+  event("turn.started", { turn: TurnSchema }),
+  event("turn_event.appended", { turnEvent: TurnEventSchema }),
+  event("turn.completed", { turn: TurnSchema }),
+  event("gate.raised", { gate: DecisionGateSchema }),
+  event("gate.resolved", { gate: DecisionGateSchema }),
+  event("gate.cancelled", { gateId: z.string().min(1) }),
+  event("worktree.created", { worktree: WorktreeSchema }),
+  event("worktree.removed", { worktree: WorktreeSchema }),
+  event("artifact.attached", { artifactRef: ArtifactRefSchema }),
+  event("delegated_task.created", { delegatedTask: DelegatedTaskSchema }),
+  event("delegated_task.updated", { delegatedTask: DelegatedTaskSchema }),
+  event("delegated_question.raised", {
+    delegatedQuestion: DelegatedQuestionSchema,
+  }),
+  event("delegated_question.answered", {
+    delegatedQuestion: DelegatedQuestionSchema,
+  }),
+  event("delegated_question.cancelled", {
+    delegatedQuestionId: z.string().min(1),
+    parentThreadId: z.string().min(1),
+    childThreadId: z.string().min(1),
+  }),
+  event("context_handoff.recorded", { contextHandoff: ContextHandoffSchema }),
+])
+export type StoreDomainEvent = z.infer<typeof StoreDomainEventSchema>

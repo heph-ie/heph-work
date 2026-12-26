@@ -1,0 +1,511 @@
+import type { DatabaseSync } from "node:sqlite"
+
+interface Migration {
+  sql: string
+  disableForeignKeys?: boolean
+}
+
+/**
+ * Sequential schema migrations tracked via `PRAGMA user_version`. Each
+ * entry runs exactly once, inside a transaction, in array order.
+ */
+const MIGRATIONS: Migration[] = [
+  // v1: canonical tables for the event-sourced store.
+  {
+    sql: `
+  CREATE TABLE workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE agent_profiles (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    name TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    description TEXT,
+    role TEXT NOT NULL CHECK (role IN ('writer', 'readonly')),
+    permission_policy TEXT NOT NULL
+      CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+    host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+    created_at TEXT NOT NULL,
+    UNIQUE (workspace_id, name)
+  );
+
+  CREATE TABLE worktrees (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    repo_path TEXT NOT NULL,
+    path TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_ref TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE channels (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    kind TEXT NOT NULL CHECK (kind IN ('dm', 'channel')),
+    name TEXT NOT NULL,
+    lead_agent_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    max_auto_hops INTEGER NOT NULL DEFAULT 5,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE channel_members (
+    channel_id TEXT NOT NULL REFERENCES channels(id),
+    agent_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    PRIMARY KEY (channel_id, agent_id)
+  );
+
+  CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL REFERENCES channels(id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    title TEXT,
+    parent_thread_id TEXT REFERENCES threads(id),
+    fork_from_turn_id TEXT REFERENCES turns(id),
+    repo_path TEXT,
+    worktree_id TEXT REFERENCES worktrees(id),
+    origin_cwd TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE member_sessions (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    acp_session_id TEXT,
+    status TEXT NOT NULL
+      CHECK (status IN ('idle', 'running', 'waiting_gate', 'stopped', 'error')),
+    last_seen_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_seen_sequence >= 0),
+    stopped_through_sequence INTEGER NOT NULL DEFAULT 0
+      CHECK (stopped_through_sequence >= 0),
+    pending_fork_prefix TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (thread_id, agent_profile_id)
+  );
+
+  CREATE TABLE turns (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    member_session_id TEXT NOT NULL REFERENCES member_sessions(id),
+    agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    trigger_message_id TEXT REFERENCES messages(id),
+    trigger_sequence INTEGER NOT NULL DEFAULT 0 CHECK (trigger_sequence >= 0),
+    status TEXT NOT NULL CHECK (
+      status IN ('queued', 'running', 'waiting_gate', 'completed', 'failed', 'cancelled')
+    ),
+    completed_reply TEXT,
+    handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),
+    token_usage TEXT,
+    duration_ms INTEGER,
+    artifact_ids TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+  );
+
+  CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    sequence INTEGER NOT NULL CHECK (sequence >= 1),
+    author_type TEXT NOT NULL
+      CHECK (author_type IN ('human', 'agent', 'system', 'gate_resolution')),
+    author_label TEXT NOT NULL,
+    agent_profile_id TEXT REFERENCES agent_profiles(id),
+    body TEXT NOT NULL,
+    root_request_id TEXT,
+    hop_count INTEGER NOT NULL DEFAULT 0 CHECK (hop_count >= 0),
+    attachments TEXT,
+    artifact_ids TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, sequence)
+  );
+
+  CREATE TABLE turn_events (
+    id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL REFERENCES turns(id),
+    parent_id TEXT REFERENCES turn_events(id),
+    sequence INTEGER NOT NULL CHECK (sequence >= 0),
+    kind TEXT NOT NULL CHECK (
+      kind IN ('text_delta', 'tool_call', 'tool_result', 'diff', 'plan_step', 'thinking', 'error')
+    ),
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE decision_gates (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    turn_id TEXT REFERENCES turns(id),
+    kind TEXT NOT NULL CHECK (kind IN ('permission', 'question')),
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'resolved', 'cancelled')),
+    title TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    resolution TEXT,
+    resolved_by TEXT CHECK (resolved_by = 'human'),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  );
+
+  CREATE TABLE artifacts (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    turn_id TEXT REFERENCES turns(id),
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    uri TEXT NOT NULL,
+    metadata TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE outbox_effects (
+    id TEXT PRIMARY KEY,
+    lane TEXT NOT NULL CHECK (lane IN ('control', 'acp', 'worktree', 'mcp')),
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'dispatched', 'done', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    dispatched_at TEXT
+  );
+
+  CREATE INDEX idx_messages_thread_seq ON messages(thread_id, sequence);
+  CREATE INDEX idx_turns_thread ON turns(thread_id);
+  CREATE INDEX idx_turn_events_turn ON turn_events(turn_id, sequence);
+  CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
+  CREATE INDEX idx_member_sessions_thread ON member_sessions(thread_id);
+  CREATE INDEX idx_outbox_lane_status ON outbox_effects(lane, status);
+  `,
+  },
+  // v2: global agent templates, persona/avatar/archive columns on
+  // agent_profiles (replacing inline UNIQUE with a partial unique index for
+  // active rows), and session-reset tracking on member_sessions.
+  {
+    disableForeignKeys: true,
+    sql: `
+  CREATE TABLE agent_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    description TEXT,
+    system_prompt TEXT,
+    avatar TEXT,
+    role TEXT NOT NULL CHECK (role IN ('writer', 'readonly')),
+    permission_policy TEXT NOT NULL
+      CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+    host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE agent_profiles_new (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    template_id TEXT REFERENCES agent_templates(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    description TEXT,
+    system_prompt TEXT,
+    avatar TEXT,
+    role TEXT NOT NULL CHECK (role IN ('writer', 'readonly')),
+    permission_policy TEXT NOT NULL
+      CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+    host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    archived_at TEXT
+  );
+
+  INSERT INTO agent_profiles_new (
+    id, workspace_id, template_id, name, provider_id, description,
+    system_prompt, avatar, role, permission_policy, host_tools_policy,
+    created_at, updated_at, archived_at
+  )
+  SELECT
+    id, workspace_id, NULL, name, provider_id, description,
+    NULL, NULL, role, permission_policy, host_tools_policy,
+    created_at, created_at, NULL
+  FROM agent_profiles;
+
+  DROP TABLE agent_profiles;
+  ALTER TABLE agent_profiles_new RENAME TO agent_profiles;
+
+  CREATE UNIQUE INDEX idx_agent_profiles_active_name
+    ON agent_profiles(workspace_id, name)
+    WHERE archived_at IS NULL;
+
+  ALTER TABLE member_sessions
+    ADD COLUMN needs_session_reset INTEGER NOT NULL DEFAULT 0
+      CHECK (needs_session_reset IN (0, 1));
+  ALTER TABLE member_sessions
+    ADD COLUMN applied_persona_hash TEXT;
+  `,
+  },
+  // v3: thread hierarchy/active-agent columns, delegated tasks & questions,
+  // and context handoffs.
+  {
+    sql: `
+  ALTER TABLE threads
+    ADD COLUMN relationship_to_parent TEXT
+      CHECK (relationship_to_parent IN ('fork', 'subagent'));
+  ALTER TABLE threads
+    ADD COLUMN root_thread_id TEXT REFERENCES threads(id);
+  ALTER TABLE threads
+    ADD COLUMN permission_policy_ceiling TEXT
+      CHECK (permission_policy_ceiling IN ('ask', 'accept_edits', 'full_access'));
+  ALTER TABLE threads
+    ADD COLUMN active_agent_profile_id TEXT REFERENCES agent_profiles(id);
+
+  UPDATE threads
+    SET relationship_to_parent = 'fork'
+    WHERE fork_from_turn_id IS NOT NULL AND relationship_to_parent IS NULL;
+
+  UPDATE threads
+    SET root_thread_id = id
+    WHERE parent_thread_id IS NULL AND root_thread_id IS NULL;
+
+  CREATE TABLE delegated_tasks (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    parent_thread_id TEXT NOT NULL REFERENCES threads(id),
+    parent_turn_id TEXT REFERENCES turns(id),
+    child_thread_id TEXT NOT NULL REFERENCES threads(id),
+    target_agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    isolation TEXT NOT NULL CHECK (isolation IN ('shared', 'worktree')),
+    mode TEXT NOT NULL CHECK (mode IN ('async', 'wait')),
+    status TEXT NOT NULL CHECK (
+      status IN ('queued', 'starting', 'running', 'waiting_question', 'completed', 'failed', 'cancelled')
+    ),
+    completion_wake TEXT NOT NULL
+      CHECK (completion_wake IN ('always', 'settled_only', 'none')),
+    permission_policy TEXT NOT NULL
+      CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+    worktree_id TEXT REFERENCES worktrees(id),
+    result_summary TEXT,
+    error_message TEXT,
+    client_request_id TEXT,
+    handoff_version INTEGER NOT NULL DEFAULT 1 CHECK (handoff_version >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  );
+
+  CREATE INDEX idx_delegated_tasks_parent
+    ON delegated_tasks(parent_thread_id, created_at);
+  CREATE INDEX idx_delegated_tasks_child
+    ON delegated_tasks(child_thread_id);
+  CREATE UNIQUE INDEX idx_delegated_tasks_client_req
+    ON delegated_tasks(parent_thread_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
+
+  CREATE TABLE delegated_questions (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    task_id TEXT NOT NULL REFERENCES delegated_tasks(id),
+    parent_thread_id TEXT NOT NULL REFERENCES threads(id),
+    child_thread_id TEXT NOT NULL REFERENCES threads(id),
+    child_turn_id TEXT REFERENCES turns(id),
+    question TEXT NOT NULL,
+    options TEXT,
+    context TEXT,
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'answered', 'cancelled')),
+    answer TEXT,
+    answered_by TEXT CHECK (answered_by IN ('lead_agent', 'human')),
+    created_at TEXT NOT NULL,
+    answered_at TEXT
+  );
+
+  CREATE INDEX idx_delegated_questions_parent
+    ON delegated_questions(parent_thread_id, status);
+  CREATE INDEX idx_delegated_questions_child
+    ON delegated_questions(child_thread_id, status);
+
+  CREATE TABLE context_handoffs (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    target_agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    target_acp_session_id TEXT,
+    strategy TEXT NOT NULL CHECK (
+      strategy IN ('delegation_bundle', 'provider_switch_delta', 'full_summary', 'fork_delta')
+    ),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    covered_from_seq INTEGER NOT NULL CHECK (covered_from_seq >= 0),
+    covered_to_seq INTEGER NOT NULL CHECK (covered_to_seq >= 0),
+    omitted_message_ids TEXT NOT NULL,
+    rendered_text TEXT NOT NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (delivery_status IN ('pending', 'inline')),
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX idx_context_handoffs_thread_agent
+    ON context_handoffs(thread_id, target_agent_profile_id, version);
+  `,
+  },
+  // v4: fold legacy roles into the permission policy.
+  {
+    disableForeignKeys: true,
+    sql: `
+  CREATE TABLE agent_templates_new (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    description TEXT,
+    system_prompt TEXT,
+    avatar TEXT,
+    permission_policy TEXT NOT NULL
+      CHECK (permission_policy IN ('readonly', 'ask', 'accept_edits', 'full_access')),
+    host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE agent_profiles_new (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    template_id TEXT REFERENCES agent_templates(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    description TEXT,
+    system_prompt TEXT,
+    avatar TEXT,
+    permission_policy TEXT NOT NULL
+      CHECK (permission_policy IN ('readonly', 'ask', 'accept_edits', 'full_access')),
+    host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    archived_at TEXT
+  );
+
+  INSERT INTO agent_templates_new (
+    id,
+    name,
+    provider_id,
+    description,
+    system_prompt,
+    avatar,
+    permission_policy,
+    host_tools_policy,
+    created_at,
+    updated_at
+  ) SELECT
+    id,
+    name,
+    provider_id,
+    description,
+    system_prompt,
+    avatar,
+    CASE WHEN role = 'readonly' THEN 'readonly' ELSE permission_policy END,
+    host_tools_policy,
+    created_at,
+    updated_at
+  FROM agent_templates;
+  DROP TABLE agent_templates;
+  ALTER TABLE agent_templates_new RENAME TO agent_templates;
+
+  INSERT INTO agent_profiles_new (
+    id,
+    workspace_id,
+    template_id,
+    name,
+    provider_id,
+    description,
+    system_prompt,
+    avatar,
+    permission_policy,
+    host_tools_policy,
+    created_at,
+    updated_at,
+    archived_at
+  ) SELECT
+    id,
+    workspace_id,
+    template_id,
+    name,
+    provider_id,
+    description,
+    system_prompt,
+    avatar,
+    CASE WHEN role = 'readonly' THEN 'readonly' ELSE permission_policy END,
+    host_tools_policy,
+    created_at,
+    updated_at,
+    archived_at
+  FROM agent_profiles;
+  DROP TABLE agent_profiles;
+  ALTER TABLE agent_profiles_new RENAME TO agent_profiles;
+
+  CREATE UNIQUE INDEX idx_agent_profiles_active_name
+    ON agent_profiles(workspace_id, name)
+    WHERE archived_at IS NULL;
+
+  ALTER TABLE threads RENAME COLUMN permission_policy_ceiling TO old_policy;
+  ALTER TABLE threads ADD COLUMN permission_policy_ceiling TEXT
+    CHECK (permission_policy_ceiling IN ('readonly', 'ask', 'accept_edits', 'full_access'));
+  UPDATE threads SET permission_policy_ceiling = old_policy;
+  ALTER TABLE threads DROP COLUMN old_policy;
+
+  ALTER TABLE delegated_tasks RENAME COLUMN permission_policy TO old_policy;
+  ALTER TABLE delegated_tasks ADD COLUMN permission_policy TEXT NOT NULL DEFAULT 'ask'
+    CHECK (permission_policy IN ('readonly', 'ask', 'accept_edits', 'full_access'));
+  UPDATE delegated_tasks SET permission_policy = old_policy;
+  ALTER TABLE delegated_tasks DROP COLUMN old_policy;
+  `,
+  },
+]
+
+export function runMigrations(db: DatabaseSync): void {
+  const row = db.prepare("PRAGMA user_version").get() as {
+    user_version: number
+  }
+  const current = row.user_version
+  for (let version = current; version < MIGRATIONS.length; version++) {
+    const migration = MIGRATIONS[version]
+    // PRAGMA foreign_keys = OFF is a no-op inside an active transaction, so
+    // toggle it outside BEGIN IMMEDIATE for table-rebuild migrations.
+    if (migration.disableForeignKeys) {
+      db.exec("PRAGMA foreign_keys = OFF")
+    }
+    try {
+      db.exec("BEGIN IMMEDIATE")
+      try {
+        db.exec(migration.sql)
+        if (migration.disableForeignKeys) {
+          const violations = db.prepare("PRAGMA foreign_key_check").all()
+          if (violations.length > 0) {
+            throw new Error(
+              `foreign key check failed during migration v${version + 1}: ${JSON.stringify(violations)}`,
+            )
+          }
+        }
+        db.exec(`PRAGMA user_version = ${version + 1}`)
+        db.exec("COMMIT")
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK")
+        } catch {
+          // transaction already closed by SQLite
+        }
+        throw error
+      }
+    } finally {
+      if (migration.disableForeignKeys) {
+        db.exec("PRAGMA foreign_keys = ON")
+      }
+    }
+  }
+}

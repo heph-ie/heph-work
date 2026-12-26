@@ -1,0 +1,5 @@
+# Default web profile: browser-accessible daemon (workbench-ui served
+# statically; acp-runtime, worktree, channel-bus mount on this base).
+# Bundled defaults stay pristine; user edits live in
+# <homeDir>/profiles/web.cordis.patch.yml and are merged on top.
+plugins: {}

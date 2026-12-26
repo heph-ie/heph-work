@@ -1,0 +1,1490 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Heph Work · Clean Monochrome × 18-Color Morandi Preview</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    /* =========================================================================
+       HEPH WORK · Workbench Screens (App Shell Inset + Agent/Thread + Inbox)
+       90% Pure Achromatic Neutral + 0.5px Hairline Shadows + 18-Color Morandi
+       ========================================================================= */
+    :root {
+      /* Curated 18-Color Morandi Palette */
+      --m-violet: #686789;
+      --m-terracotta: #B77F70;
+      --m-parchment: #E5E2B9;
+      --m-greige: #BEB1A8;
+      --m-sand: #A79A89;
+      --m-slate-blue: #8A95A9;
+      --m-blush: #ECCED0;
+      --m-umber: #7D7465;
+      --m-almond: #E8D3C0;
+      --m-moss: #7A8A71;
+      --m-teal: #789798;
+      --m-rose: #B57C82;
+      --m-steel: #9FABB9;
+      --m-pewter: #B0B1B6;
+      --m-cocoa: #99857E;
+      --m-graphite: #88878D;
+      --m-seafoam: #91A0A5;
+      --m-eucalyptus: #9AA690;
+
+      /* 90% Pure Neutral Canvas & Surfaces (Light) */
+      --bg-canvas: #F5F5F5;
+      --bg-surface: #FFFFFF;
+      --bg-tray: #F8F8F9;
+      --bg-subtle: rgba(0, 0, 0, 0.032);
+      --bg-bubble: #F3F3F4;
+      --bg-hover: rgba(0, 0, 0, 0.045);
+      --bg-active: rgba(0, 0, 0, 0.06);
+
+      --ink-primary: rgba(0, 0, 0, 0.88);
+      --ink-secondary: rgba(0, 0, 0, 0.56);
+      --ink-muted: rgba(0, 0, 0, 0.42);
+      --ink-placeholder: rgba(0, 0, 0, 0.30);
+
+      --border-hairline: rgba(0, 0, 0, 0.075);
+      --border-strong: rgba(0, 0, 0, 0.13);
+
+      /* 0.5px Hairline Shadows */
+      --shadow-sheet: 0 0 0 0.5px rgba(0, 0, 0, 0.075), 0 1px 3px rgba(0, 0, 0, 0.03);
+      --shadow-hairline: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.03);
+      --shadow-button: 0 0 0 0.5px rgba(0, 0, 0, 0.07), 0 1px 1px -1px rgba(0, 0, 0, 0.10), 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+      --shadow-button-hover: 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
+      --shadow-composer: 0 0 0 0.5px rgba(0, 0, 0, 0.09), 0 4px 16px -6px rgba(0, 0, 0, 0.07);
+      --shadow-pill: 0 0 0 0.5px rgba(0, 0, 0, 0.065), 0 1px 2px rgba(0, 0, 0, 0.05);
+
+      /* Morandi Interactive & Semantic Tokens (WCAG AA calibrated) */
+      --btn-ink-bg: rgba(0, 0, 0, 0.88);
+      --btn-ink-hover: rgba(0, 0, 0, 0.78);
+      --btn-ink-fg: #FCFCFC;
+
+      --accent-bg: #686789;
+      --accent-hover: #585776;
+      --accent-fg: #FFFFFF;
+      --accent-soft: rgba(104, 103, 137, 0.12);
+      --accent-text: #4F4E6E;
+      --focus-ring: rgba(104, 103, 137, 0.45);
+
+      --status-run-bg: rgba(120, 151, 152, 0.15);
+      --status-run-fg: #3B5657;
+      --status-run-dot: #789798;
+
+      --status-warn-bg: rgba(183, 127, 112, 0.16);
+      --status-warn-fg: #7D4A3D;
+      --status-warn-dot: #B77F70;
+
+      --status-ok-bg: rgba(122, 138, 113, 0.15);
+      --status-ok-fg: #46553E;
+      --status-ok-dot: #7A8A71;
+
+      --status-danger-bg: rgba(181, 124, 130, 0.14);
+      --status-danger-bg-hover: rgba(181, 124, 130, 0.23);
+      --status-danger-fg: #7C4249;
+      --status-danger-dot: #B57C82;
+
+      --status-idle-bg: rgba(136, 135, 141, 0.11);
+      --status-idle-fg: #54535A;
+
+      --diff-add-bg: rgba(122, 138, 113, 0.14);
+      --diff-add-fg: #3E4D37;
+      --diff-del-bg: rgba(181, 124, 130, 0.14);
+      --diff-del-fg: #7A3E45;
+
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+      --text-prose: 14px;
+      --text-ui: 13px;
+      --text-meta: 12px;
+
+      --r-sm: 6px;
+      --r-md: 10px;
+      --r-sheet: 14px;
+      --r-composer: 16px;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --t-fast: 150ms;
+      --t-med: 220ms;
+    }
+
+    [data-theme="dark"] {
+      --bg-canvas: #101012;
+      --bg-surface: #161618;
+      --bg-tray: #1B1B1E;
+      --bg-subtle: rgba(255, 255, 255, 0.04);
+      --bg-bubble: #222226;
+      --bg-hover: rgba(255, 255, 255, 0.06);
+      --bg-active: rgba(255, 255, 255, 0.085);
+
+      --ink-primary: rgba(255, 255, 255, 0.90);
+      --ink-secondary: rgba(255, 255, 255, 0.60);
+      --ink-muted: rgba(255, 255, 255, 0.42);
+      --ink-placeholder: rgba(255, 255, 255, 0.28);
+
+      --border-hairline: rgba(255, 255, 255, 0.085);
+      --border-strong: rgba(255, 255, 255, 0.15);
+
+      --shadow-sheet: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 2px 8px rgba(0, 0, 0, 0.4);
+      --shadow-hairline: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-button: 0 0 0 0.5px rgba(255, 255, 255, 0.11), 0 1px 2px rgba(0, 0, 0, 0.45);
+      --shadow-button-hover: 0 0 0 0.5px rgba(255, 255, 255, 0.18), 0 1px 3px rgba(0, 0, 0, 0.55);
+      --shadow-composer: 0 0 0 0.5px rgba(255, 255, 255, 0.11), 0 6px 20px -6px rgba(0, 0, 0, 0.55);
+      --shadow-pill: 0 0 0 0.5px rgba(255, 255, 255, 0.10), 0 1px 2px rgba(0, 0, 0, 0.45);
+
+      --btn-ink-bg: rgba(255, 255, 255, 0.90);
+      --btn-ink-hover: rgba(255, 255, 255, 0.80);
+      --btn-ink-fg: #141416;
+
+      --accent-bg: #79789E;
+      --accent-hover: #8887AD;
+      --accent-fg: #FFFFFF;
+      --accent-soft: rgba(121, 120, 158, 0.22);
+      --accent-text: #C4C3DC;
+      --focus-ring: rgba(159, 171, 185, 0.55);
+
+      --status-run-bg: rgba(120, 151, 152, 0.20);
+      --status-run-fg: #A8C4C5;
+      --status-run-dot: #91B0B1;
+
+      --status-warn-bg: rgba(183, 127, 112, 0.22);
+      --status-warn-fg: #E2B3A6;
+      --status-warn-dot: #C99182;
+
+      --status-ok-bg: rgba(122, 138, 113, 0.22);
+      --status-ok-fg: #B6C5AD;
+      --status-ok-dot: #9AA690;
+
+      --status-danger-bg: rgba(181, 124, 130, 0.22);
+      --status-danger-bg-hover: rgba(181, 124, 130, 0.30);
+      --status-danger-fg: #E6B5BA;
+      --status-danger-dot: #C89096;
+
+      --status-idle-bg: rgba(176, 177, 182, 0.14);
+      --status-idle-fg: #B0B1B6;
+
+      --diff-add-bg: rgba(122, 138, 113, 0.18);
+      --diff-add-fg: #B8C7AF;
+      --diff-del-bg: rgba(181, 124, 130, 0.18);
+      --diff-del-fg: #E5B4B9;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: var(--text-ui);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* =========================================================================
+       WORKBENCH PRIMITIVES (BUTTON, STATUS, SEGMENTED CONTROL)
+       ========================================================================= */
+    .hw-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: var(--r-sm);
+      font-family: var(--font-sans);
+      font-size: var(--text-ui);
+      font-weight: 500;
+      line-height: 1;
+      cursor: pointer;
+      white-space: nowrap;
+      user-select: none;
+      overflow: clip;
+      transition: background-color var(--t-fast) var(--ease-out),
+                  color var(--t-fast) var(--ease-out),
+                  box-shadow var(--t-fast) var(--ease-out),
+                  transform 90ms var(--ease-out);
+    }
+    .hw-btn:active:not(:disabled) { transform: scale(0.98); }
+    .hw-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+    .hw-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .hw-btn--sm { height: 24px; padding: 0 8px; font-size: var(--text-meta); }
+    .hw-btn--lg { height: 34px; padding: 0 14px; font-size: var(--text-prose); }
+    .hw-btn--icon-sm { width: 24px; height: 24px; padding: 0; }
+
+    .hw-btn--accent {
+      background: var(--accent-bg);
+      color: var(--accent-fg);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.10);
+    }
+    .hw-btn--accent:hover:not(:disabled) { background: var(--accent-hover); }
+    .hw-btn--ink { background: var(--btn-ink-bg); color: var(--btn-ink-fg); }
+    .hw-btn--ink:hover:not(:disabled) { background: var(--btn-ink-hover); }
+    .hw-btn--secondary { background: var(--bg-surface); color: var(--ink-primary); box-shadow: var(--shadow-button); }
+    .hw-btn--secondary:hover:not(:disabled) { box-shadow: var(--shadow-button-hover); }
+    .hw-btn--tonal-violet { background: var(--accent-soft); color: var(--accent-text); }
+    .hw-btn--tonal-violet:hover:not(:disabled) { background: rgba(104, 103, 137, 0.20); }
+    .hw-btn--tonal-teal { background: var(--status-run-bg); color: var(--status-run-fg); }
+    .hw-btn--tonal-teal:hover:not(:disabled) { background: rgba(120, 151, 152, 0.24); }
+    .hw-btn--tonal-sage { background: var(--status-ok-bg); color: var(--status-ok-fg); }
+    .hw-btn--tonal-sage:hover:not(:disabled) { background: rgba(122, 138, 113, 0.24); }
+    .hw-btn--tonal-terracotta { background: var(--status-warn-bg); color: var(--status-warn-fg); }
+    .hw-btn--tonal-terracotta:hover:not(:disabled) { background: rgba(183, 127, 112, 0.24); }
+    .hw-btn--ghost { background: transparent; color: var(--ink-secondary); }
+    .hw-btn--ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--ink-primary); }
+    .hw-btn--destructive { background: var(--status-danger-bg); color: var(--status-danger-fg); }
+    .hw-btn--destructive:hover:not(:disabled) { background: var(--status-danger-bg-hover); }
+
+    .hw-btn__label { position: relative; display: inline-block; }
+    .hw-btn[data-morphing="true"] .hw-btn__label { animation: hw-label-in 320ms var(--ease-out) both; }
+    .hw-btn[data-loading="true"] .hw-btn__label { color: color-mix(in srgb, currentColor 48%, transparent); }
+    .hw-btn[data-loading="true"] .hw-btn__label::after {
+      content: attr(data-text);
+      position: absolute;
+      inset: 0;
+      color: transparent;
+      background: linear-gradient(90deg, transparent 35%, #FFFFFF 50%, transparent 65%) 100% 0 / 280% 100% no-repeat;
+      -webkit-background-clip: text;
+      background-clip: text;
+      animation: hw-shimmer 1.35s linear infinite;
+    }
+    .hw-kbd {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      opacity: 0.72;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.16);
+    }
+    .hw-btn--secondary .hw-kbd, .hw-btn--ghost .hw-kbd { background: var(--bg-active); }
+
+    @keyframes hw-label-in {
+      from { opacity: 0; filter: blur(2px); transform: translateY(20%); }
+      to { opacity: 1; filter: blur(0); transform: translateY(0); }
+    }
+    @keyframes hw-shimmer {
+      from { background-position: 100% 0; }
+      to { background-position: 0% 0; }
+    }
+    @keyframes hw-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.42; transform: scale(0.84); }
+    }
+
+    .hw-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 5px;
+      font-size: var(--text-meta);
+      font-weight: 500;
+      line-height: 1;
+      white-space: nowrap;
+    }
+    .hw-status--run { background: var(--status-run-bg); color: var(--status-run-fg); }
+    .hw-status--warn { background: var(--status-warn-bg); color: var(--status-warn-fg); }
+    .hw-status--ok { background: var(--status-ok-bg); color: var(--status-ok-fg); }
+    .hw-status--danger { background: var(--status-danger-bg); color: var(--status-danger-fg); }
+    .hw-status--idle { background: var(--status-idle-bg); color: var(--status-idle-fg); }
+    .hw-status--violet { background: var(--accent-soft); color: var(--accent-text); }
+    .hw-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+    .hw-dot--live { animation: hw-pulse 1.6s ease-in-out infinite; }
+
+    .hw-seg {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      background: var(--bg-subtle);
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+      border-radius: 8px;
+      gap: 2px;
+    }
+    .hw-seg__item {
+      height: 24px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), box-shadow var(--t-fast) var(--ease-out);
+    }
+    .hw-seg__item:hover { color: var(--ink-primary); }
+    .hw-seg__item[aria-pressed="true"] {
+      background: var(--bg-surface);
+      color: var(--ink-primary);
+      box-shadow: var(--shadow-pill);
+    }
+
+    /* =========================================================================
+       "APP SHELL INSET" — LEAN 220px SIDEBAR + EXPANSIVE WHITE SHEET
+       ========================================================================= */
+    .shell {
+      display: flex;
+      height: 100vh;
+      width: 100vw;
+      background: var(--bg-canvas);
+      overflow: hidden;
+    }
+
+    .sidebar {
+      width: 224px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 12px 10px 14px;
+      gap: 10px;
+      background: var(--bg-canvas);
+      overflow-y: auto;
+    }
+    .sidebar__top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 6px 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-prose);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .search-trigger {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 30px;
+      padding: 0 7px 0 9px;
+      border: 0;
+      border-radius: 8px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-hairline);
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      cursor: pointer;
+    }
+    .search-trigger:hover { box-shadow: var(--shadow-button-hover); color: var(--ink-secondary); }
+    .search-trigger__left { display: flex; align-items: center; gap: 6px; }
+    .search-trigger__keys { display: inline-flex; gap: 2px; font-family: var(--font-mono); font-size: 11px; }
+    .search-trigger__keys kbd {
+      font-family: inherit;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+    }
+
+    .nav-section { display: flex; flex-direction: column; gap: 1px; }
+    .nav-section__head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 8px 3px;
+      font-size: var(--text-meta);
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 29px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: var(--text-ui);
+      font-weight: 450;
+      cursor: pointer;
+      text-align: left;
+      transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+    }
+    .nav-item:hover { background: var(--bg-hover); color: var(--ink-primary); }
+    .nav-item[data-active="true"] {
+      background: var(--bg-active);
+      color: var(--ink-primary);
+      font-weight: 500;
+    }
+    .nav-item__left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .nav-item__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .sidebar__footer {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 0.5px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .daemon-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 7px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-hairline);
+      border: 0;
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+    .daemon-chip:hover { color: var(--ink-primary); }
+
+    /* Main Inset Sheet Area — Full-width calm sheet by default, Inspector on demand */
+    .sheet-area {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      padding: 8px 8px 8px 0;
+      gap: 8px;
+    }
+    .main-sheet {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border-radius: var(--r-sheet);
+      box-shadow: var(--shadow-sheet);
+      overflow: hidden;
+    }
+    .sheet-header {
+      height: 46px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      border-bottom: 0.5px solid var(--border-hairline);
+    }
+    .sheet-header__left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .sheet-header__right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .sheet-title {
+      font-size: var(--text-prose);
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sheet-live-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    /* =========================================================================
+       "AGENT / THREAD" STREAM — GENEROUS 820px COLUMN, ZERO GUTTER WASTE
+       ========================================================================= */
+    .stage-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 26px 32px 24px;
+    }
+    .thread-col {
+      max-width: 820px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+    }
+
+    /* Human Bubble (right-aligned soft neutral pill — Agent/Thread pattern) */
+    .human-turn {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 8px;
+    }
+    .human-bubble {
+      max-width: 78%;
+      padding: 10px 15px;
+      border-radius: 14px;
+      background: var(--bg-bubble);
+      font-size: var(--text-prose);
+      line-height: 1.55;
+      color: var(--ink-primary);
+    }
+    .human-bubble code, .agent-prose code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-surface);
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+    }
+
+    /* Agent Turn (full-width column, inline brand icon header — zero left gutter!) */
+    .agent-turn {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .agent-turn__head {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: var(--text-meta);
+    }
+    .agent-turn__name { font-size: var(--text-ui); font-weight: 600; color: var(--ink-primary); }
+    .agent-turn__meta { color: var(--ink-muted); }
+    .agent-prose {
+      font-size: var(--text-prose);
+      line-height: 1.62;
+      color: var(--ink-primary);
+    }
+
+    /* Collapsed Tool Trace Line (Agent/Thread: "▸ Ran 4 tests · 1.8s") */
+    .trace-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      align-self: flex-start;
+      border: 0;
+      background: transparent;
+      padding: 2px 0;
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+    .trace-toggle:hover { color: var(--ink-primary); }
+    .thinking-shimmer {
+      font-weight: 500;
+      background: linear-gradient(90deg, var(--ink-secondary) 25%, var(--ink-primary) 50%, var(--ink-secondary) 75%) 100% 0 / 240% 100% no-repeat;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: hw-shimmer 2.1s linear infinite;
+    }
+    .source-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .source-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-hairline);
+      font-size: var(--text-meta);
+      color: var(--ink-primary);
+    }
+    .source-pill--muted { color: var(--ink-muted); background: var(--bg-subtle); box-shadow: none; }
+
+    /* Compact Inline Worktree Task Rows (Agent/Thread card stack) */
+    .task-stack {
+      display: flex;
+      flex-direction: column;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-hairline);
+      overflow: hidden;
+    }
+    .task-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 0.5px solid var(--border-hairline);
+      transition: background-color var(--t-fast) var(--ease-out);
+    }
+    .task-row:last-child { border-bottom: 0; }
+    .task-row:hover { background: var(--bg-subtle); }
+    .task-row__left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .task-row__title { font-size: var(--text-ui); font-weight: 500; color: var(--ink-primary); }
+    .task-row__sub { font-family: var(--font-mono); font-size: var(--text-meta); color: var(--ink-muted); }
+    .task-row__right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+
+    /* Handoff Strip */
+    .handoff-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: var(--bg-tray);
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+      font-size: var(--text-meta);
+    }
+    .handoff-strip__flow { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--ink-primary); }
+
+    .mention-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      vertical-align: -2px;
+      padding: 1px 6px 1px 4px;
+      border-radius: 5px;
+      font-size: var(--text-meta);
+      font-weight: 500;
+    }
+
+    /* Approval Card */
+    .approval-card {
+      border-radius: 12px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-composer);
+      overflow: hidden;
+    }
+    .approval-card__head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 15px;
+      border-bottom: 0.5px solid var(--border-hairline);
+    }
+    .approval-card__title { font-size: var(--text-ui); font-weight: 600; }
+    .approval-card__sub { font-size: var(--text-meta); color: var(--ink-secondary); margin-top: 2px; }
+    .approval-card__body {
+      padding: 10px 15px;
+      display: grid;
+      grid-template-columns: 82px 1fr;
+      row-gap: 6px;
+      font-size: var(--text-meta);
+    }
+    .approval-card__k { color: var(--ink-muted); }
+    .approval-card__v { font-family: var(--font-mono); color: var(--ink-primary); }
+    .approval-card__foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 15px;
+      background: var(--bg-tray);
+      border-top: 0.5px solid var(--border-hairline);
+    }
+    .approval-resolved {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 13px;
+      border-radius: 9px;
+      background: var(--bg-tray);
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+      font-size: var(--text-meta);
+      color: var(--ink-secondary);
+    }
+
+    /* =========================================================================
+       WIDE TWO-TIER CHAT COMPOSER + "AGENTS WORKING" STRIP (820px)
+       ========================================================================= */
+    .composer-dock {
+      flex-shrink: 0;
+      padding: 8px 32px 16px;
+      background: var(--bg-surface);
+    }
+    .composer-shell {
+      max-width: 820px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    /* Quiet live strip for "AI Chat / Agents" */
+    .agents-working {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 0 4px;
+      font-size: var(--text-meta);
+      color: var(--ink-muted);
+    }
+    .agent-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+      color: var(--ink-secondary);
+      font-size: var(--text-meta);
+    }
+
+    .composer {
+      border-radius: var(--r-composer);
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-composer);
+      overflow: hidden;
+      transition: box-shadow var(--t-fast) var(--ease-out);
+    }
+    .composer:focus-within {
+      box-shadow: 0 0 0 1px var(--accent-bg), 0 6px 20px -6px rgba(104, 103, 137, 0.22);
+    }
+    .composer__main {
+      padding: 14px 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .composer__input {
+      width: 100%;
+      border: 0;
+      outline: 0;
+      resize: none;
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: var(--text-prose);
+      line-height: 1.5;
+      min-height: 40px;
+    }
+    .composer__input::placeholder { color: var(--ink-placeholder); }
+    .composer__controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .composer__left, .composer__right { display: flex; align-items: center; gap: 6px; }
+    .composer__action {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 8px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: var(--text-ui);
+      cursor: pointer;
+    }
+    .composer__action:hover { background: var(--bg-hover); color: var(--ink-primary); }
+    .composer__send {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: 0;
+      background: var(--accent-bg);
+      color: var(--accent-fg);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color var(--t-fast) var(--ease-out), transform 90ms var(--ease-out);
+    }
+    .composer__send:hover { background: var(--accent-hover); }
+    .composer__send:active { transform: scale(0.95); }
+
+    .composer__tray {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 16px;
+      background: var(--bg-tray);
+      border-top: 0.5px solid var(--border-hairline);
+      font-size: var(--text-meta);
+      color: var(--ink-secondary);
+    }
+    .composer__tray-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: var(--text-meta);
+      cursor: pointer;
+    }
+    .composer__tray-btn:hover { color: var(--ink-primary); }
+    .composer__agents { display: inline-flex; align-items: center; gap: 8px; }
+
+    /* =========================================================================
+       "AGENT / INBOX" FULL-SCREEN NEEDS YOU TRIAGE VIEW
+       ========================================================================= */
+    .inbox-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 280px 1fr 270px;
+    }
+    .inbox-list {
+      border-right: 0.5px solid var(--border-hairline);
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      overflow-y: auto;
+    }
+    .inbox-item {
+      padding: 10px 11px;
+      border-radius: 9px;
+      border: 0;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--font-sans);
+    }
+    .inbox-item:hover { background: var(--bg-hover); }
+    .inbox-item[data-active="true"] { background: var(--bg-subtle); box-shadow: inset 0 0 0 0.5px var(--border-hairline); }
+    .inbox-item__title { font-size: var(--text-ui); font-weight: 500; color: var(--ink-primary); }
+    .inbox-item__meta { display: flex; align-items: center; gap: 6px; font-size: var(--text-meta); color: var(--ink-muted); }
+
+    .inbox-detail {
+      padding: 28px 36px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      max-width: 680px;
+    }
+    .inbox-detail h2 { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+    .choice-card {
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .choice-card[data-selected="true"] {
+      box-shadow: 0 0 0 1.2px var(--accent-bg), var(--shadow-hairline);
+      background: var(--accent-soft);
+    }
+
+    .inbox-ctx {
+      border-left: 0.5px solid var(--border-hairline);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      background: var(--bg-tray);
+      font-size: var(--text-meta);
+    }
+
+    /* =========================================================================
+       ON-DEMAND RIGHT INSPECTOR SHEET (CLOSED BY DEFAULT SO THREAD IS WIDE!)
+       ========================================================================= */
+    .inspector {
+      width: 380px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border-radius: var(--r-sheet);
+      box-shadow: var(--shadow-sheet);
+      overflow: hidden;
+    }
+    .inspector[data-open="false"] { display: none; }
+    .inspector__head {
+      height: 46px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      border-bottom: 0.5px solid var(--border-hairline);
+    }
+    .inspector__body { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+
+    .diff-file {
+      border-radius: 8px;
+      box-shadow: inset 0 0 0 0.5px var(--border-hairline);
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: var(--text-meta);
+    }
+    .diff-file__head {
+      padding: 7px 10px;
+      background: var(--bg-tray);
+      border-bottom: 0.5px solid var(--border-hairline);
+      display: flex;
+      justify-content: space-between;
+    }
+    .diff-body { overflow-x: auto; padding: 4px 0; }
+    .diff-line { padding: 2px 10px; white-space: pre; min-width: max-content; line-height: 1.6; }
+    .diff-line--add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+    .diff-line--del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+    .diff-line--ctx { color: var(--ink-secondary); }
+
+    /* Design System Specimen */
+    .ds-scroll { flex: 1; overflow-y: auto; padding: 26px 32px 48px; }
+    .ds-wrap { max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+    .ds-card {
+      padding: 18px 20px;
+      border-radius: 12px;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .ds-card h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.015em; }
+    .ds-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .ds-label { width: 112px; font-size: var(--text-meta); color: var(--ink-muted); flex-shrink: 0; }
+    .swatch-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 9px; }
+    .swatch { border-radius: 8px; overflow: hidden; box-shadow: var(--shadow-hairline); background: var(--bg-surface); }
+    .swatch__color { height: 38px; }
+    .swatch__meta { padding: 6px 8px; display: flex; flex-direction: column; gap: 1px; }
+    .swatch__hex { font-family: var(--font-mono); font-size: var(--text-meta); font-weight: 500; }
+    .swatch__role { font-size: 11px; color: var(--ink-muted); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Official Heph Work Agent Brand SVG Marks (from src/components/agent-icon.tsx) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="codex-grad" gradientUnits="userSpaceOnUse" x1="12" x2="12" y1="3" y2="21">
+        <stop stop-color="#B1A7FF" />
+        <stop offset=".5" stop-color="#7A9DFF" />
+        <stop offset="1" stop-color="#3941FF" />
+      </linearGradient>
+      <symbol id="ico-claude" viewBox="0 0 24 24">
+        <path fill="#D97757" fill-rule="evenodd" clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z"/>
+      </symbol>
+      <symbol id="ico-codex" viewBox="2 2 20 20">
+        <path fill="url(#codex-grad)" d="M9.064 3.344a4.578 4.578 0 012.285-.312c1 .115 1.891.54 2.673 1.275.01.01.024.017.037.021a.09.09 0 00.043 0 4.55 4.55 0 013.046.275l.047.022.116.057a4.581 4.581 0 012.188 2.399c.209.51.313 1.041.315 1.595a4.24 4.24 0 01-.134 1.223.123.123 0 00.03.115c.594.607.988 1.33 1.183 2.17.289 1.425-.007 2.71-.887 3.854l-.136.166a4.548 4.548 0 01-2.201 1.388.123.123 0 00-.081.076c-.191.551-.383 1.023-.74 1.494-.9 1.187-2.222 1.846-3.711 1.838-1.187-.006-2.239-.44-3.157-1.302a.107.107 0 00-.105-.024c-.388.125-.78.143-1.204.138a4.441 4.441 0 01-1.945-.466 4.544 4.544 0 01-1.61-1.335c-.152-.202-.303-.392-.414-.617a5.81 5.81 0 01-.37-.961 4.582 4.582 0 01-.014-2.298.124.124 0 00.006-.056.085.085 0 00-.027-.048 4.467 4.467 0 01-1.034-1.651 3.896 3.896 0 01-.251-1.192 5.189 5.189 0 01.141-1.6c.337-1.112.982-1.985 1.933-2.618.212-.141.413-.251.601-.33.215-.089.43-.164.646-.227a.098.098 0 00.065-.066 4.51 4.51 0 01.829-1.615 4.535 4.535 0 011.837-1.388zm3.482 10.565a.637.637 0 000 1.272h3.636a.637.637 0 100-1.272h-3.636zM8.462 9.23a.637.637 0 00-1.106.631l1.272 2.224-1.266 2.136a.636.636 0 101.095.649l1.454-2.455a.636.636 0 00.005-.64L8.462 9.23z"/>
+      </symbol>
+      <symbol id="ico-opencode" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/>
+      </symbol>
+      <symbol id="ico-antigravity" viewBox="0 0 16 16">
+        <path fill="currentColor" d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="shell">
+    <!-- Lean 224px Borderless Sidebar (App Shell Inset) -->
+    <aside class="sidebar">
+      <div class="sidebar__top">
+        <div class="brand">
+          <svg width="20" height="20" viewBox="0 0 128 128" aria-hidden="true">
+            <rect x="8" y="8" width="112" height="112" rx="28" fill="currentColor"/>
+            <rect x="35" y="32" width="14" height="64" rx="3" fill="var(--bg-canvas)"/>
+            <rect x="79" y="32" width="14" height="64" rx="3" fill="var(--bg-canvas)"/>
+            <rect x="55" y="57" width="18" height="14" rx="3" fill="var(--bg-canvas)"/>
+          </svg>
+          <span>Heph Work</span>
+        </div>
+        <button class="hw-btn hw-btn--ghost hw-btn--icon-sm" title="Collapse sidebar" type="button">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg>
+        </button>
+      </div>
+
+      <button class="search-trigger" type="button">
+        <span class="search-trigger__left">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7.2" cy="7.2" r="4.8"/><path d="M11 11l3 3" stroke-linecap="round"/></svg>
+          <span>Search…</span>
+        </span>
+        <span class="search-trigger__keys"><kbd>⌘</kbd><kbd>K</kbd></span>
+      </button>
+
+      <nav class="nav-section">
+        <button class="nav-item" id="nav-inbox" data-active="false" type="button">
+          <span class="nav-item__left">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.2l2 1.2" stroke-linecap="round"/></svg>
+            <span class="nav-item__name">Needs you</span>
+          </span>
+          <span class="hw-status hw-status--warn">2</span>
+        </button>
+        <button class="nav-item" id="nav-ds" data-active="false" type="button">
+          <span class="nav-item__left">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="5.5" cy="5.5" r="2"/><circle cx="10.5" cy="5.5" r="2"/><circle cx="5.5" cy="10.5" r="2"/><circle cx="10.5" cy="10.5" r="2"/></svg>
+            <span class="nav-item__name">Design System</span>
+          </span>
+        </button>
+      </nav>
+
+      <div class="nav-section">
+        <div class="nav-section__head"><span>Channels</span><span>3</span></div>
+        <button class="nav-item" id="nav-ch-arch" data-active="true" type="button">
+          <span class="nav-item__left"><span style="color:var(--ink-muted)">#</span><span class="nav-item__name">architecture</span></span>
+          <span class="hw-dot hw-dot--live" style="background: var(--status-run-dot)"></span>
+        </button>
+        <button class="nav-item" data-active="false" type="button">
+          <span class="nav-item__left"><span style="color:var(--ink-muted)">#</span><span class="nav-item__name">dsh-compat</span></span>
+        </button>
+        <button class="nav-item" data-active="false" type="button">
+          <span class="nav-item__left"><span style="color:var(--ink-muted)">#</span><span class="nav-item__name">experiments</span></span>
+        </button>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-section__head"><span>Agents (DM)</span><span>4</span></div>
+        <button class="nav-item" data-active="false" type="button">
+          <span class="nav-item__left"><svg width="15" height="15"><use href="#ico-claude"/></svg><span class="nav-item__name">Claude Code</span></span>
+          <span style="font-size:11px;color:var(--ink-muted)">Lead</span>
+        </button>
+        <button class="nav-item" data-active="false" type="button">
+          <span class="nav-item__left"><svg width="15" height="15"><use href="#ico-codex"/></svg><span class="nav-item__name">Codex</span></span>
+          <span class="hw-status hw-status--run" style="height:18px;padding:0 5px">Run</span>
+        </button>
+        <button class="nav-item" data-active="false" type="button">
+          <span class="nav-item__left"><svg width="15" height="15"><use href="#ico-opencode"/></svg><span class="nav-item__name">OpenCode</span></span>
+          <span style="font-size:11px;color:var(--ink-muted)">RO</span>
+        </button>
+        <button class="nav-item" data-active="false" type="button">
+          <span class="nav-item__left"><svg width="15" height="15"><use href="#ico-antigravity"/></svg><span class="nav-item__name">Antigravity</span></span>
+        </button>
+      </div>
+
+      <div class="sidebar__footer">
+        <button class="daemon-chip" type="button" title="Switch Local / Remote Daemon">
+          <span class="hw-dot" style="background: var(--status-ok-dot)"></span>
+          <span>local · :4310</span>
+        </button>
+        <button class="hw-btn hw-btn--ghost hw-btn--icon-sm" id="btn-theme" title="Toggle Dark Mode" type="button">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.5 9.8A5.8 5.8 0 0 1 6.2 2.5a5.8 5.8 0 1 0 7.3 7.3Z"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Expansive Main Sheet + On-Demand Inspector (Closed by Default!) -->
+    <div class="sheet-area">
+      <main class="main-sheet">
+        <header class="sheet-header">
+          <div class="sheet-header__left">
+            <span class="sheet-title" id="sheet-title"># architecture / ACP Logical Fork</span>
+            <span class="sheet-live-meta" id="sheet-meta">
+              <span><span class="hw-dot hw-dot--live" style="display:inline-block;background:var(--status-run-dot);margin-right:4px"></span>1 running</span>
+              <span><span class="hw-dot" style="display:inline-block;background:var(--status-warn-dot);margin-right:4px"></span>2 need you</span>
+            </span>
+          </div>
+          <div class="sheet-header__right">
+            <div class="hw-seg" role="group" aria-label="Projection View">
+              <button class="hw-seg__item" id="tab-thread" aria-pressed="true" type="button">Thread</button>
+              <button class="hw-seg__item" id="tab-synapse" aria-pressed="false" type="button">Synapse Map</button>
+            </div>
+            <button class="hw-btn hw-btn--destructive hw-btn--sm" type="button">Stop chain</button>
+            <button class="hw-btn hw-btn--secondary hw-btn--sm" id="btn-inspector" type="button">Diff &amp; Terminal</button>
+          </div>
+        </header>
+
+        <!-- VIEW A: SPACIOUS AGENT / THREAD STREAM (820px wide!) -->
+        <div id="panel-thread" style="flex:1;display:flex;flex-direction:column;min-height:0;">
+          <div class="stage-scroll">
+            <div class="thread-col">
+              <!-- Human Prompt — Right-Aligned Calm Bubble (Agent/Thread) -->
+              <div class="human-turn">
+                <div class="human-bubble">
+                  <span class="mention-chip" style="background: var(--accent-soft); color: var(--accent-text);">
+                    <svg width="12" height="12"><use href="#ico-claude"/></svg>claude
+                  </span>
+                  <span class="mention-chip" style="background: var(--status-run-bg); color: var(--status-run-fg);">
+                    <svg width="12" height="12"><use href="#ico-codex"/></svg>codex
+                  </span>
+                  Implement unified logical fork for ACP agents without native fork support, and have
+                  <span class="mention-chip" style="background: var(--status-ok-bg); color: var(--status-ok-fg);">
+                    <svg width="12" height="12"><use href="#ico-opencode"/></svg>opencode
+                  </span>
+                  audit the <code>inheritedEventCount</code> contract for <code>dsh-synapse</code>.
+                </div>
+              </div>
+
+              <!-- Agent Turn — Full Column Width, Inline Brand Logo Header -->
+              <article class="agent-turn">
+                <div class="agent-turn__head">
+                  <svg width="16" height="16"><use href="#ico-claude"/></svg>
+                  <span class="agent-turn__name">Claude Code</span>
+                  <span class="agent-turn__meta">Lead · 17:33</span>
+                  <span class="hw-status hw-status--ok">Done</span>
+                </div>
+
+                <button class="trace-toggle" type="button">
+                  <span>▸</span>
+                  <span class="thinking-shimmer">Ran 4 tools</span>
+                  <span style="color:var(--ink-muted)">· 1.8s</span>
+                </button>
+
+                <p class="agent-prose">
+                  Split the two concurrent writer requests into isolated Git Worktrees so edits stay cleanly separated. Added lazy hydration on child <code>MemberSession</code> rows and exact ancestor <code>TurnEvent</code> counting so <code>dsh-synapse</code> displays the split point accurately. Passing the diff snapshot to
+                  <span class="mention-chip" style="background: var(--status-ok-bg); color: var(--status-ok-fg);">
+                    <svg width="12" height="12"><use href="#ico-opencode"/></svg>opencode
+                  </span>.
+                </p>
+
+                <!-- Compact Single-Line Worktree Task Stack (Agent/Thread style) -->
+                <div class="task-stack">
+                  <div class="task-row">
+                    <div class="task-row__left">
+                      <svg width="15" height="15"><use href="#ico-claude"/></svg>
+                      <div>
+                        <div class="task-row__title">Logical fork &amp; lazy member hydration</div>
+                        <div class="task-row__sub">wt/fork-claude · +142 -18 · checkpoint 4f2a9c</div>
+                      </div>
+                    </div>
+                    <div class="task-row__right">
+                      <span class="hw-status hw-status--ok">Done</span>
+                      <button class="hw-btn hw-btn--secondary hw-btn--sm open-inspector-btn" type="button">Open Diff</button>
+                    </div>
+                  </div>
+                  <div class="task-row">
+                    <div class="task-row__left">
+                      <svg width="15" height="15"><use href="#ico-codex"/></svg>
+                      <div>
+                        <div class="task-row__title">Checkpoint snapshot &amp; E2E harness</div>
+                        <div class="task-row__sub">wt/fork-codex · +86 -4 · awaiting approval</div>
+                      </div>
+                    </div>
+                    <div class="task-row__right">
+                      <span class="hw-status hw-status--run"><span class="hw-dot hw-dot--live"></span>Running</span>
+                      <button class="hw-btn hw-btn--secondary hw-btn--sm open-inspector-btn" type="button">Open Diff</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="source-pills">
+                  <span class="source-pill">logical-fork.ts</span>
+                  <span class="source-pill">channel-service.ts</span>
+                  <span class="source-pill source-pill--muted">+2 files</span>
+                </div>
+
+                <div class="handoff-strip">
+                  <div class="handoff-strip__flow">
+                    <svg width="14" height="14"><use href="#ico-claude"/></svg>
+                    <span>Claude Code</span>
+                    <span style="color:var(--ink-muted)">→</span>
+                    <svg width="14" height="14"><use href="#ico-opencode"/></svg>
+                    <span>OpenCode</span>
+                    <span class="hw-status hw-status--idle">hop 1 / 5</span>
+                  </div>
+                  <span style="color:var(--ink-secondary)">1 delta turn quoted · readonly worktree snapshot</span>
+                </div>
+              </article>
+
+              <!-- Codex Inline Approval Card -->
+              <article class="agent-turn">
+                <div class="agent-turn__head">
+                  <svg width="16" height="16"><use href="#ico-codex"/></svg>
+                  <span class="agent-turn__name">Codex</span>
+                  <span class="agent-turn__meta">Writer · 17:34</span>
+                  <span class="hw-status hw-status--warn"><span class="hw-dot"></span>Needs you</span>
+                </div>
+
+                <div class="approval-card" id="approval-card">
+                  <div class="approval-card__head">
+                    <div>
+                      <div class="approval-card__title">Create git checkpoint &amp; run E2E fixture</div>
+                      <div class="approval-card__sub">Permission requested inside wt/fork-codex</div>
+                    </div>
+                    <span class="hw-status hw-status--warn">Medium risk</span>
+                  </div>
+                  <div class="approval-card__body">
+                    <span class="approval-card__k">Command</span>
+                    <span class="approval-card__v">git commit-tree &amp;&amp; pnpm test:e2e</span>
+                    <span class="approval-card__k">Worktree</span>
+                    <span class="approval-card__v">.heph/worktrees/wt-fork-codex</span>
+                  </div>
+                  <div class="approval-card__foot">
+                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-secondary);cursor:pointer;">
+                      <input type="checkbox" /> Always allow in this worktree
+                    </label>
+                    <div style="display:flex;gap:6px;">
+                      <button class="hw-btn hw-btn--ghost" id="btn-deny" type="button">Deny <span class="hw-kbd">Esc</span></button>
+                      <button class="hw-btn hw-btn--accent" id="btn-approve" type="button">Approve <span class="hw-kbd">⌘↵</span></button>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <!-- Wide 820px Two-Tier Chat Composer + "Agents working" Strip -->
+          <div class="composer-dock">
+            <div class="composer-shell">
+              <div class="agents-working">
+                <span>Agents in channel</span>
+                <span class="agent-chip"><svg width="12" height="12"><use href="#ico-claude"/></svg>Claude Code · Done</span>
+                <span class="agent-chip"><svg width="12" height="12"><use href="#ico-codex"/></svg>Codex · Waiting</span>
+                <span class="agent-chip"><svg width="12" height="12"><use href="#ico-opencode"/></svg>OpenCode · Reviewing</span>
+              </div>
+
+              <div class="composer">
+                <div class="composer__main">
+                  <textarea class="composer__input" rows="2" placeholder="Ask anything or @mention agents to fan out… (Enter routes to Lead Claude Code)"></textarea>
+                  <div class="composer__controls">
+                    <div class="composer__left">
+                      <button class="composer__action" title="Attach file or artifact" type="button">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3.2v9.6M3.2 8h9.6" stroke-linecap="round"/></svg>
+                      </button>
+                      <button class="composer__action" type="button">
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5v5.5M5.5 4.2v4.5M10.5 4.2v4.5M3.5 7.5v1.8a4.5 4.5 0 0 0 9 0V6.2" stroke-linecap="round"/></svg>
+                        <span>Ask approval</span>
+                      </button>
+                    </div>
+                    <div class="composer__right">
+                      <button class="composer__action" style="color:var(--ink-primary);font-weight:500;" type="button">
+                        <svg width="14" height="14"><use href="#ico-claude"/></svg>
+                        <span>Lead · Claude Code</span>
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4.5 6.5L8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      </button>
+                      <button class="composer__send" title="Send (Enter)" type="button">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 12.5V3.5M4.2 7.2L8 3.5l3.8 3.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="composer__tray">
+                  <button class="composer__tray-btn open-inspector-btn" type="button">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="var(--m-teal)" stroke-width="1.4"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h3l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+                    <span>Work in <strong style="font-weight:500;color:var(--ink-primary)">wt/fork-claude</strong></span>
+                  </button>
+                  <div class="composer__agents">
+                    <span>Connected ACP</span>
+                    <svg width="14" height="14"><use href="#ico-claude"/></svg>
+                    <svg width="14" height="14"><use href="#ico-codex"/></svg>
+                    <svg width="14" height="14"><use href="#ico-opencode"/></svg>
+                    <svg width="14" height="14"><use href="#ico-antigravity"/></svg>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW B: FULL-SCREEN "NEEDS YOU" DECISION INBOX (Agent/Inbox) -->
+        <div class="inbox-grid" id="panel-inbox" style="display:none;">
+          <div class="inbox-list">
+            <button class="inbox-item" data-active="true" type="button">
+              <span class="inbox-item__title">Run git checkpoint &amp; E2E fixture</span>
+              <span class="inbox-item__meta"><svg width="12" height="12"><use href="#ico-codex"/></svg>Codex · #architecture · 4m</span>
+            </button>
+            <button class="inbox-item" data-active="false" type="button">
+              <span class="inbox-item__title">Choose SQLite WAL checkpoint cadence</span>
+              <span class="inbox-item__meta"><svg width="12" height="12"><use href="#ico-claude"/></svg>Claude Code · #architecture · 11m</span>
+            </button>
+          </div>
+          <div class="inbox-detail">
+            <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-muted);">
+              <svg width="14" height="14"><use href="#ico-codex"/></svg>
+              <span>Codex · wt/fork-codex · 4 minutes ago</span>
+            </div>
+            <h2>Approve checkpoint commit &amp; E2E run?</h2>
+            <p class="agent-prose" style="color:var(--ink-secondary)">Codex finished updating the checkpoint filter to skip files larger than 5MB and wants to verify against the <code>dsh-synapse</code> fixture.</p>
+            <div class="choice-card" data-selected="true">
+              <div style="display:flex;align-items:center;gap:8px;font-weight:500;">
+                <span>Approve &amp; run in wt/fork-codex</span>
+                <span class="hw-status hw-status--ok">Recommended</span>
+              </div>
+              <span style="font-size:12px;color:var(--ink-secondary)">Isolated worktree; main branch remains untouched.</span>
+            </div>
+            <div class="choice-card" data-selected="false">
+              <span style="font-weight:500;">Deny &amp; inspect diff first</span>
+              <span style="font-size:12px;color:var(--ink-secondary)">Pause Codex turn and open unified diff in Inspector.</span>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+              <button class="hw-btn hw-btn--ghost" type="button">Later</button>
+              <button class="hw-btn hw-btn--accent" type="button">Send decision <span class="hw-kbd">⌘↵</span></button>
+            </div>
+          </div>
+          <div class="inbox-ctx">
+            <div style="font-weight:600;color:var(--ink-primary)">Thread Context</div>
+            <div>Status: <span class="hw-status hw-status--warn">Waiting on you</span></div>
+            <div>Channel: <strong>#architecture</strong></div>
+            <div>Worktree: <code>wt/fork-codex</code></div>
+            <div style="border-top:0.5px solid var(--border-hairline);padding-top:10px;display:flex;flex-direction:column;gap:6px;">
+              <span style="color:var(--ink-muted)">Artifacts</span>
+              <span class="source-pill">checkpoint.ts</span>
+              <span class="source-pill">dsh-synapse.e2e.test.ts</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW C: MORANDI DESIGN SYSTEM SPECIMEN -->
+        <div class="ds-scroll" id="panel-ds" style="display:none;">
+          <div class="ds-wrap">
+            <section class="ds-card">
+              <h2>Buttons (Clean hairline geometry · Morandi palette)</h2>
+              <div class="ds-row">
+                <span class="ds-label">Primary</span>
+                <button class="hw-btn hw-btn--accent" type="button">Approve <span class="hw-kbd">⌘↵</span></button>
+                <button class="hw-btn hw-btn--ink" type="button">Save changes</button>
+                <button class="hw-btn hw-btn--secondary" type="button">Secondary</button>
+                <button class="hw-btn hw-btn--ghost" type="button">Ghost</button>
+                <button class="hw-btn hw-btn--destructive" type="button">Delete</button>
+              </div>
+              <div class="ds-row">
+                <span class="ds-label">Morandi Tonal</span>
+                <button class="hw-btn hw-btn--tonal-violet" type="button">Fork branch</button>
+                <button class="hw-btn hw-btn--tonal-teal" type="button">Run ACP</button>
+                <button class="hw-btn hw-btn--tonal-sage" type="button">Checkpoint</button>
+                <button class="hw-btn hw-btn--tonal-terracotta" type="button">Needs you</button>
+              </div>
+              <div class="ds-row">
+                <span class="ds-label">Interactive</span>
+                <button class="hw-btn hw-btn--secondary hw-btn--sm" type="button">Small 24px</button>
+                <button class="hw-btn hw-btn--accent" id="btn-morph-demo" type="button"><span class="hw-btn__label" data-text="Morph & Load">Morph &amp; Load</span></button>
+                <button class="hw-btn hw-btn--accent hw-btn--lg" type="button">Large 34px</button>
+                <button class="hw-btn hw-btn--secondary" disabled type="button">Disabled</button>
+              </div>
+            </section>
+            <section class="ds-card">
+              <h2>Curated 18-Color Morandi Swatches</h2>
+              <div class="swatch-grid" id="swatch-grid"></div>
+            </section>
+          </div>
+        </div>
+      </main>
+
+      <!-- On-Demand Right Inspector Sheet (Closed by Default so Thread is Expansive!) -->
+      <aside class="inspector" id="inspector" data-open="false">
+        <div class="inspector__head">
+          <div class="hw-seg" role="group" aria-label="Inspector Tabs">
+            <button class="hw-seg__item" id="ins-diff" aria-pressed="true" type="button">Diff</button>
+            <button class="hw-seg__item" id="ins-term" aria-pressed="false" type="button">Terminal</button>
+          </div>
+          <button class="hw-btn hw-btn--ghost hw-btn--icon-sm" id="btn-close-ins" title="Close Inspector" type="button">✕</button>
+        </div>
+        <div class="inspector__body">
+          <div id="ins-panel-diff" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <span style="font-weight:600;">wt/fork-claude</span>
+              <span style="font-family:var(--font-mono);font-size:12px;color:var(--status-ok-fg);">+142 <span style="color:var(--status-danger-fg);">-18</span></span>
+            </div>
+            <div class="diff-file">
+              <div class="diff-file__head"><span>logical-fork.ts</span><span style="color:var(--ink-muted)">4f2a9c</span></div>
+              <div class="diff-body">
+                <div class="diff-line diff-line--ctx">  const count = countEvents(chain)</div>
+                <div class="diff-line diff-line--del">- await spawnAllSessions(child.id)</div>
+                <div class="diff-line diff-line--add">+ markLazyFork(child.id, prefix)</div>
+                <div class="diff-line diff-line--add">+ return { thread: child, count }</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="hw-btn hw-btn--tonal-sage" style="flex:1" type="button">Checkpoint</button>
+              <button class="hw-btn hw-btn--secondary" style="flex:1" type="button">Revert</button>
+            </div>
+          </div>
+          <div id="ins-panel-term" style="display:none;flex-direction:column;gap:10px;">
+            <div style="font-family:var(--font-mono);font-size:12px;padding:12px;border-radius:8px;background:#141416;color:#E5E5E7;line-height:1.65;">
+              <div style="color:#88878D">$ cd .heph/worktrees/wt-fork-claude</div>
+              <div>$ pnpm --filter @core/acp-runtime test</div>
+              <div style="color:#9AA690"> ✓ src/logical-fork.test.ts (4 tests) 180ms</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const MORANDI = [
+      { hex: "#686789", role: "Primary Accent / Focus" },
+      { hex: "#B77F70", role: "Needs You / Warning" },
+      { hex: "#E5E2B9", role: "Warm Note Tint" },
+      { hex: "#BEB1A8", role: "Warm Neutral Tint" },
+      { hex: "#A79A89", role: "Secondary Meta" },
+      { hex: "#8A95A9", role: "Focus / Slate Blue" },
+      { hex: "#ECCED0", role: "Blocked Swimlane" },
+      { hex: "#7D7465", role: "Umber Stone" },
+      { hex: "#E8D3C0", role: "Approval Soft Wash" },
+      { hex: "#7A8A71", role: "Done / Diff +" },
+      { hex: "#789798", role: "Running / Folder" },
+      { hex: "#B57C82", role: "Destructive / Diff -" },
+      { hex: "#9FABB9", role: "Steel Mist" },
+      { hex: "#B0B1B6", role: "Muted Icon" },
+      { hex: "#99857E", role: "Branch Tag" },
+      { hex: "#88878D", role: "Queued / Graphite" },
+      { hex: "#91A0A5", role: "Tool Accent" },
+      { hex: "#9AA690", role: "Dark-mode Done" },
+    ];
+    const grid = document.getElementById("swatch-grid");
+    for (const s of MORANDI) {
+      const d = document.createElement("div");
+      d.className = "swatch";
+      d.innerHTML = `<div class="swatch__color" style="background:${s.hex}"></div><div class="swatch__meta"><span class="swatch__hex">${s.hex}</span><span class="swatch__role">${s.role}</span></div>`;
+      grid.appendChild(d);
+    }
+
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      const h = document.documentElement;
+      h.setAttribute("data-theme", h.getAttribute("data-theme") === "light" ? "dark" : "light");
+    });
+
+    const views = {
+      thread: { el: document.getElementById("panel-thread"), display: "flex", nav: "nav-ch-arch", title: "# architecture / ACP Logical Fork" },
+      inbox: { el: document.getElementById("panel-inbox"), display: "grid", nav: "nav-inbox", title: "Needs you · Decision Inbox" },
+      ds: { el: document.getElementById("panel-ds"), display: "block", nav: "nav-ds", title: "Design System · Morandi Clean" },
+    };
+    function showView(key) {
+      for (const [k, v] of Object.entries(views)) {
+        v.el.style.display = k === key ? v.display : "none";
+        document.getElementById(v.nav).setAttribute("data-active", String(k === key));
+      }
+      document.getElementById("sheet-title").textContent = views[key].title;
+    }
+    document.getElementById("nav-ch-arch").addEventListener("click", () => showView("thread"));
+    document.getElementById("nav-inbox").addEventListener("click", () => showView("inbox"));
+    document.getElementById("nav-ds").addEventListener("click", () => showView("ds"));
+
+    const inspector = document.getElementById("inspector");
+    const toggleIns = (force) => inspector.setAttribute("data-open", String(typeof force === "boolean" ? force : inspector.getAttribute("data-open") !== "true"));
+    document.getElementById("btn-inspector").addEventListener("click", () => toggleIns());
+    document.getElementById("btn-close-ins").addEventListener("click", () => toggleIns(false));
+    for (const el of document.querySelectorAll(".open-inspector-btn")) {
+      el.addEventListener("click", () => toggleIns(true));
+    }
+
+    const insTabs = [["ins-diff", "ins-panel-diff"], ["ins-term", "ins-panel-term"]];
+    for (const [bId, pId] of insTabs) {
+      document.getElementById(bId).addEventListener("click", () => {
+        for (const [b, p] of insTabs) {
+          document.getElementById(b).setAttribute("aria-pressed", String(b === bId));
+          document.getElementById(p).style.display = p === pId ? "flex" : "none";
+        }
+      });
+    }
+
+    const approval = document.getElementById("approval-card");
+    const resolve = (txt, cls) => {
+      approval.outerHTML = `<div class="approval-resolved"><span>Create git checkpoint &amp; run E2E fixture</span><span class="hw-status ${cls}">${txt}</span></div>`;
+    };
+    document.getElementById("btn-approve").addEventListener("click", () => resolve("Approved", "hw-status--ok"));
+    document.getElementById("btn-deny").addEventListener("click", () => resolve("Denied", "hw-status--danger"));
+
+    const morphBtn = document.getElementById("btn-morph-demo");
+    morphBtn.addEventListener("click", () => {
+      const lbl = morphBtn.querySelector(".hw-btn__label");
+      morphBtn.setAttribute("data-loading", "true");
+      morphBtn.setAttribute("data-morphing", "true");
+      lbl.textContent = "Running ACP…";
+      lbl.setAttribute("data-text", "Running ACP…");
+      setTimeout(() => {
+        morphBtn.removeAttribute("data-loading");
+        lbl.textContent = "Done";
+        lbl.setAttribute("data-text", "Done");
+        setTimeout(() => {
+          lbl.textContent = "Morph & Load";
+          lbl.setAttribute("data-text", "Morph & Load");
+          morphBtn.removeAttribute("data-morphing");
+        }, 1200);
+      }, 1400);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,1349 @@
+import { randomBytes } from "node:crypto"
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { mkdir, readFile, stat } from "node:fs/promises"
+import {
+  createServer,
+  type Server as HttpServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import type {
+  HostContext,
+  Logger,
+  PatchHelpers,
+  PluginEntry,
+} from "@heph/kernel"
+import { createHostContext, defaultLogger } from "@heph/kernel"
+import {
+  type AgentAvatar,
+  AgentAvatarSchema,
+  type HostToolsPolicy,
+  HostToolsPolicySchema,
+  type PermissionPolicy,
+  PermissionPolicySchema,
+} from "@heph/protocol"
+import {
+  type EffectHandler,
+  EffectWorkerPool,
+  type HephStore,
+  openStore,
+} from "@heph/store"
+import type { Component } from "cordis"
+import { WebSocketServer } from "ws"
+import { z } from "zod"
+import {
+  authCookieValue,
+  constantTimeEquals,
+  cookieToken,
+  isAuthorized,
+  rejectUnauthorizedUpgrade,
+  verifyUpgradeAuth,
+} from "./auth.js"
+import {
+  AVATAR_MAX_BYTES,
+  AVATAR_SECURITY_HEADERS,
+  AvatarError,
+  loadAvatar,
+  normalizeMimeType,
+  saveAvatar,
+} from "./avatars.js"
+import { listDirectories, listWorkspaceFiles } from "./fs-browse.js"
+import { LogRing } from "./log-ring.js"
+import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
+import {
+  loadDaemonSettings,
+  patchDaemonSettings,
+  redactDaemonSettings,
+  redactMcpServer,
+  StoredMcpServerSchema,
+  saveDaemonSettings,
+} from "./settings-store.js"
+import { listInstalledSkills } from "./skills-scan.js"
+import { toEnvelope, WsHub } from "./ws-hub.js"
+
+export interface StartDaemonOptions {
+  /** Defaults to `127.0.0.1` (single-user local-first, Red Line #7). */
+  host?: string
+  /** Defaults to `0` (ephemeral port). */
+  port?: number
+  /** Defaults to generated + persisted at `<homeDir>/daemon.token`. */
+  token?: string
+  dbPath: string
+  profile: string
+  homeDir: string
+  profilesDir?: string
+  extraPatches?: string[]
+  helpers?: PatchHelpers
+  /** Programmatic base plugin layer; see `LoadPatchTreeOptions`. */
+  baselinePlugins?: Record<string, PluginEntry>
+  resolvePlugin?: (id: string) => Component | undefined
+  workerPool?: EffectWorkerPool
+  effectHandler?: EffectHandler
+  /** Static UI mount hook (workbench-ui mounts its build here). */
+  staticDir?: string
+  /** Defaults to 25 MiB. */
+  attachmentSizeLimit?: number
+  /** Exact-match Origin allowlist for CORS + OPTIONS preflight (never `*`). */
+  allowOrigins?: string[]
+  logger?: Logger
+}
+
+export interface DaemonHandle {
+  url: string
+  port: number
+  token: string
+  ctx: HostContext
+  store: HephStore
+  stop(): Promise<void>
+}
+
+const RPC_BODY_LIMIT = 1024 * 1024
+const DEFAULT_ATTACHMENT_LIMIT = 25 * 1024 * 1024
+const MULTIPART_OVERHEAD_LIMIT = 64 * 1024
+const rasterTypes = new Map([
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".webp", "image/webp"],
+  [".gif", "image/gif"],
+  [".avif", "image/avif"],
+])
+
+function localPath(uri: string) {
+  try {
+    const file = uri.startsWith("file://") ? fileURLToPath(uri) : uri
+    if (path.isAbsolute(file) && !file.includes("\0")) return file
+  } catch {
+    return undefined
+  }
+}
+
+function artifactType(file: string, metadata: unknown) {
+  const ext = path.extname(file).toLowerCase()
+  if (ext === ".svg") return "image/svg+xml"
+  const raster = rasterTypes.get(ext)
+  if (raster) return raster
+  if (metadata && typeof metadata === "object" && "mimeType" in metadata) {
+    for (const type of rasterTypes.values()) {
+      if (metadata.mimeType === type) return type
+    }
+  }
+  return "application/octet-stream"
+}
+
+async function serveMedia(
+  res: ServerResponse,
+  file: string,
+  type: string,
+  limit: number,
+  maxAge: number,
+) {
+  let data: Buffer
+  try {
+    const info = await stat(file)
+    if (!info.isFile()) return sendJson(res, 404, { error: "file not found" })
+    if (info.size > limit)
+      return sendJson(res, 413, { error: "file too large" })
+    data = await readFile(file)
+  } catch {
+    return sendJson(res, 404, { error: "file not found" })
+  }
+  if (data.length > limit)
+    return sendJson(res, 413, { error: "file too large" })
+  if (type === "image/svg+xml")
+    res.setHeader("content-security-policy", "sandbox")
+  if (type === "application/octet-stream")
+    res.setHeader("content-disposition", "attachment")
+  res.writeHead(200, {
+    "content-type": type,
+    "content-length": data.length,
+    "x-content-type-options": "nosniff",
+    "cache-control": `private, max-age=${maxAge}`,
+  })
+  res.end(data)
+}
+
+const AVATAR_PATH_PREFIX = "/api/avatars/"
+const STOP_IDLE_TIMEOUT_MS = 5_000
+
+class PayloadTooLargeError extends Error {
+  constructor(limit: number) {
+    super(`request body exceeds ${limit} bytes`)
+    this.name = "PayloadTooLargeError"
+  }
+}
+
+async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return await new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let overflowed = false
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length
+      if (total > limit) {
+        // Reject once and keep draining; destroying the socket here
+        // would kill the connection before the 413 can be delivered.
+        if (!overflowed) {
+          overflowed = true
+          reject(new PayloadTooLargeError(limit))
+        }
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on("error", reject)
+    req.on("end", () => {
+      if (!overflowed) {
+        resolve(Buffer.concat(chunks))
+      }
+    })
+  })
+}
+
+interface MultipartBody {
+  fields: Record<string, string>
+  file?: {
+    filename: string | null
+    contentType: string | null
+    data: Buffer
+  }
+}
+
+function parseMultipart(body: Buffer, contentType: string): MultipartBody {
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType)
+  if (!match) {
+    throw new RpcBadRequestError(400, "multipart body without boundary")
+  }
+  const boundary = `--${(match[1] ?? match[2]).trim()}`
+  const fields: Record<string, string> = {}
+  let file: MultipartBody["file"] | undefined
+  for (const segment of body.toString("latin1").split(boundary)) {
+    if (segment === "" || segment === "--" || segment === "--\r\n") {
+      continue
+    }
+    let part = segment
+    if (part.startsWith("\r\n")) {
+      part = part.slice(2)
+    }
+    if (part.endsWith("\r\n")) {
+      part = part.slice(0, -2)
+    }
+    const split = part.indexOf("\r\n\r\n")
+    if (split < 0) {
+      continue
+    }
+    const headerBlock = part.slice(0, split)
+    const data = part.slice(split + 4)
+    const disposition = /content-disposition:\s*form-data;([^\r\n]*)/i.exec(
+      headerBlock,
+    )
+    if (!disposition) {
+      continue
+    }
+    const nameMatch = /name="([^"]*)"/.exec(disposition[1])
+    const fileMatch = /filename="([^"]*)"/.exec(disposition[1])
+    if (fileMatch) {
+      const partType = /^content-type:\s*([^\r\n]+)/im.exec(headerBlock)
+      file = {
+        filename: fileMatch[1] || null,
+        contentType: partType ? partType[1].trim() : null,
+        data: Buffer.from(data, "latin1"),
+      }
+    } else if (nameMatch) {
+      fields[nameMatch[1]] = data
+    }
+  }
+  return { fields, file }
+}
+
+function safeExtension(filename: string | null): string {
+  if (filename === null) {
+    return ".bin"
+  }
+  const ext = path.extname(filename).toLowerCase()
+  return /^[.a-z0-9]{1,13}$/.test(ext) ? ext : ".bin"
+}
+
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" })
+  res.end(JSON.stringify(payload))
+}
+
+async function resolveToken(opts: StartDaemonOptions): Promise<string> {
+  if (opts.token !== undefined) {
+    return opts.token
+  }
+  const file = path.join(opts.homeDir, "daemon.token")
+  if (existsSync(file)) {
+    return readFileSync(file, "utf8").trim()
+  }
+  const token = randomBytes(32).toString("hex")
+  writeFileSync(file, token, { mode: 0o600 })
+  return token
+}
+
+export async function startDaemon(
+  opts: StartDaemonOptions,
+): Promise<DaemonHandle> {
+  const startedAt = Date.now()
+  const logRing = new LogRing()
+  const baseLogger = opts.logger ?? defaultLogger
+  const logger = logRing.wrapLogger(baseLogger)
+  const settings = loadDaemonSettings(opts.homeDir)
+  const host = opts.host ?? "127.0.0.1"
+  const attachmentLimit = opts.attachmentSizeLimit ?? DEFAULT_ATTACHMENT_LIMIT
+  const allowedOrigins = new Set(
+    (opts.allowOrigins ?? []).filter((origin) => origin !== "*"),
+  )
+  await mkdir(opts.homeDir, { recursive: true })
+  const token = await resolveToken(opts)
+
+  const workerPool = opts.workerPool ?? new EffectWorkerPool()
+  const store = openStore(opts.dbPath, {
+    workerPool,
+    effectHandler: opts.effectHandler,
+  })
+  store.outbox.recoverStaleDispatched()
+  // Reconcile orphaned in-flight turns left behind by a prior daemon
+  // exit: ACP child processes do not survive daemon restarts. Leave
+  // pending DecisionGates intact so reload/hydration keeps working.
+  const orphanTurns = store.db
+    .prepare("SELECT id FROM turns WHERE status IN ('running','waiting_gate')")
+    .all() as Array<{ id: string }>
+  for (const row of orphanTurns) {
+    try {
+      store.turns.cancel(row.id)
+    } catch {
+      // Already terminal.
+    }
+  }
+  store.db
+    .prepare(
+      "UPDATE member_sessions SET status = 'idle' WHERE status IN ('running','waiting_gate')",
+    )
+    .run()
+
+  const ctx = createHostContext({
+    store,
+    profile: opts.profile,
+    homeDir: opts.homeDir,
+    profilesDir: opts.profilesDir,
+    extraPatches: opts.extraPatches,
+    helpers: opts.helpers,
+    baselinePlugins: opts.baselinePlugins,
+    resolvePlugin: opts.resolvePlugin,
+    logger,
+  })
+  // Preserve explicit plugin levels before Cordis flattens them to Logger.
+  const pluginLogger = (ctx as typeof ctx & { logger: Logger }).logger
+  for (const level of ["warn", "error", "info", "debug"] as const) {
+    Object.assign(pluginLogger, {
+      [level]: logRing.wrapLogger(
+        baseLogger,
+        level === "debug" ? "info" : level,
+      ),
+    })
+  }
+  for (const spec of settings.mcpServers) ctx.mcpRegistry.upsert(spec)
+  ctx.rpc.register({
+    method: "daemon.health",
+    handler: async () => ({ status: "ok", profile: opts.profile }),
+  })
+  // Read-only hydration RPCs (BF-1): the workbench UI seeds its entity
+  // projections from these on connect/reload, then applies live deltas
+  // from the event stream. They never emit events and never mutate the
+  // store; all heavy graph reads stay inside the daemon.
+  ctx.rpc.register({
+    method: "workspace.list",
+    handler: async () => store.workspaces.list(),
+  })
+  ctx.rpc.register({
+    method: "skills.list",
+    inputSchema: z
+      .object({ workspaceId: z.string().min(1).optional() })
+      .optional(),
+    handler: async (params: unknown) => {
+      const workspaceId = (params as { workspaceId?: string } | undefined)
+        ?.workspaceId
+      const workspaceRoot = workspaceId
+        ? store.workspaces.get(workspaceId)?.rootPath
+        : undefined
+      return listInstalledSkills({ workspaceRoot })
+    },
+  })
+  ctx.rpc.register({
+    method: "workspace.listFiles",
+    inputSchema: z.object({
+      workspaceId: z.string().min(1),
+      threadId: z.string().min(1).optional(),
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }),
+    handler: async (params: unknown) => {
+      const { workspaceId, threadId, query, limit } = params as {
+        workspaceId: string
+        threadId?: string
+        query?: string
+        limit?: number
+      }
+      const workspace = store.workspaces.get(workspaceId)
+      if (!workspace) {
+        throw new Error(`workspace ${workspaceId} not found`)
+      }
+      let rootDir = workspace.rootPath
+      if (threadId) {
+        const thread = store.threads.get(threadId)
+        if (!thread || thread.workspaceId !== workspaceId) {
+          throw new Error(
+            `thread ${threadId} not found in workspace ${workspaceId}`,
+          )
+        }
+        if (thread.worktreeId) {
+          const worktree = store.worktrees.get(thread.worktreeId)
+          if (
+            worktree?.status === "active" &&
+            worktree.workspaceId === workspaceId
+          ) {
+            rootDir = worktree.path
+          } else if (thread.repoPath) {
+            rootDir = thread.repoPath
+          }
+        } else if (thread.repoPath) {
+          rootDir = thread.repoPath
+        }
+      }
+      return listWorkspaceFiles(rootDir, query, limit)
+    },
+  })
+  ctx.rpc.register({
+    method: "fs.listDirs",
+    inputSchema: z.object({
+      path: z.string().optional(),
+    }),
+    handler: async (params: unknown) =>
+      listDirectories((params as { path?: string }).path),
+  })
+  ctx.rpc.register({
+    method: "channel.list",
+    inputSchema: z.object({ workspaceId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.channels.listByWorkspace(
+        (params as { workspaceId: string }).workspaceId,
+      ),
+  })
+  ctx.rpc.register({
+    method: "thread.list",
+    inputSchema: z.object({ channelId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.threads.listByChannel((params as { channelId: string }).channelId),
+  })
+  ctx.rpc.register({
+    method: "message.listByThread",
+    inputSchema: z.object({
+      threadId: z.string().min(1),
+      afterSequence: z.number().int().min(0).optional(),
+    }),
+    handler: async (params: unknown) => {
+      const { threadId, afterSequence } = params as {
+        threadId: string
+        afterSequence?: number
+      }
+      return store.messages.listByThread(threadId, afterSequence)
+    },
+  })
+  ctx.rpc.register({
+    method: "agent.list",
+    inputSchema: z.object({
+      workspaceId: z.string().min(1),
+      includeArchived: z.boolean().optional(),
+    }),
+    handler: async (params: unknown) => {
+      const { workspaceId, includeArchived } = params as {
+        workspaceId: string
+        includeArchived?: boolean
+      }
+      return store.agents.listByWorkspace(
+        workspaceId,
+        includeArchived === undefined ? undefined : { includeArchived },
+      )
+    },
+  })
+  ctx.rpc.register({
+    method: "turn.listByThread",
+    inputSchema: z.object({ threadId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.turns.listByThread((params as { threadId: string }).threadId),
+  })
+  ctx.rpc.register({
+    method: "turnEvent.listByTurn",
+    inputSchema: z.object({ turnId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.turnEvents.listByTurn((params as { turnId: string }).turnId),
+  })
+  ctx.rpc.register({
+    method: "worktree.listByWorkspace",
+    inputSchema: z.object({ workspaceId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.worktrees.listByWorkspace(
+        (params as { workspaceId: string }).workspaceId,
+      ),
+  })
+  ctx.rpc.register({
+    method: "artifact.listByThread",
+    inputSchema: z.object({ threadId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.artifacts.listByThread((params as { threadId: string }).threadId),
+  })
+  ctx.rpc.register({
+    method: "settings.get",
+    handler: async () => redactDaemonSettings(loadDaemonSettings(opts.homeDir)),
+  })
+  ctx.rpc.register({
+    method: "settings.patch",
+    handler: async (params: unknown) =>
+      redactDaemonSettings(patchDaemonSettings(opts.homeDir, params)),
+  })
+  ctx.rpc.register({
+    method: "mcp.upsert",
+    handler: async (params: unknown) => {
+      const spec = StoredMcpServerSchema.parse(params)
+      const next = loadDaemonSettings(opts.homeDir)
+      const index = next.mcpServers.findIndex((item) => item.id === spec.id)
+      const merged = { ...spec, env: spec.env ?? next.mcpServers[index]?.env }
+      if (index < 0) next.mcpServers.push(merged)
+      else next.mcpServers[index] = merged
+      saveDaemonSettings(opts.homeDir, next)
+      ctx.mcpRegistry.upsert(merged)
+      return { ...redactMcpServer(merged), managed: true }
+    },
+  })
+  ctx.rpc.register({
+    method: "mcp.delete",
+    handler: async (params: unknown) => {
+      const { id } = StoredMcpServerSchema.pick({ id: true }).parse(params)
+      const next = loadDaemonSettings(opts.homeDir)
+      const previous = next.mcpServers.length
+      next.mcpServers = next.mcpServers.filter((item) => item.id !== id)
+      const changed = previous !== next.mcpServers.length
+      if (changed) saveDaemonSettings(opts.homeDir, next)
+      return { removed: ctx.mcpRegistry.remove(id) || changed }
+    },
+  })
+  ctx.rpc.register({
+    method: "mcp.list",
+    handler: async () => {
+      const managed = new Set(
+        loadDaemonSettings(opts.homeDir).mcpServers.map((item) => item.id),
+      )
+      return ctx.mcpRegistry.listAll().map((spec) => ({
+        ...redactMcpServer(spec),
+        managed: managed.has(spec.id),
+      }))
+    },
+  })
+  ctx.rpc.register({
+    method: "daemon.info",
+    handler: async () => ({
+      homeDir: opts.homeDir,
+      dbPath: opts.dbPath,
+      profile: opts.profile,
+      host,
+      port,
+      uptimeMs: Date.now() - startedAt,
+      startedAt: new Date(startedAt).toISOString(),
+    }),
+  })
+  ctx.rpc.register({
+    method: "daemon.logs",
+    handler: async (params: unknown) => {
+      const input = z
+        .object({
+          level: z.enum(["all", "warn", "error"]).optional(),
+          limit: z.number().int().nonnegative().optional(),
+        })
+        .optional()
+        .parse(params)
+      return { entries: logRing.list(input) }
+    },
+  })
+  function cacheFiles(name: "attachments" | "avatars") {
+    const dir = path.resolve(opts.homeDir, name)
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return []
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const file = path.join(dir, entry.name)
+        return { file, size: lstatSync(file).size }
+      })
+  }
+  ctx.rpc.register({
+    method: "storage.stats",
+    handler: async () => {
+      const dbBytes =
+        statSync(opts.dbPath, { throwIfNoEntry: false })?.size ?? 0
+      const attachments = cacheFiles("attachments")
+      const avatars = cacheFiles("avatars")
+      const attachmentsBytes = attachments.reduce(
+        (sum, item) => sum + item.size,
+        0,
+      )
+      const avatarsBytes = avatars.reduce((sum, item) => sum + item.size, 0)
+      return {
+        dbBytes,
+        attachmentsCount: attachments.length,
+        attachmentsBytes,
+        avatarsCount: avatars.length,
+        avatarsBytes,
+        totalBytes: dbBytes + attachmentsBytes + avatarsBytes,
+      }
+    },
+  })
+  ctx.rpc.register({
+    method: "storage.clearAttachments",
+    handler: async (params: unknown) => {
+      const input = z
+        .strictObject({ all: z.boolean().optional() })
+        .optional()
+        .parse(params)
+      const referenced = new Set<string>()
+      if (!input?.all) {
+        for (const row of store.db
+          .prepare("SELECT uri FROM artifacts")
+          .iterate()) {
+          const file = localPath(String(row.uri))
+          if (file) referenced.add(path.resolve(file))
+        }
+      }
+      let deletedCount = 0
+      let freedBytes = 0
+      for (const { file, size } of cacheFiles("attachments")) {
+        if (referenced.has(file)) continue
+        unlinkSync(file)
+        deletedCount++
+        freedBytes += size
+      }
+      return { deletedCount, freedBytes }
+    },
+  })
+  // Browser client plugin entries (BF-4): registered by host plugins
+  // into the kernel's generic registry; ids/URLs are opaque here.
+  ctx.rpc.register({
+    method: "plugin.clientEntries",
+    handler: async () => ctx.clientPlugins.list(),
+  })
+  // Generic host plugin list from the resolved patch tree (read-only).
+  ctx.rpc.register({
+    method: "plugin.list",
+    handler: async () => ctx.plugins ?? [],
+  })
+  // Mutating bootstrap RPCs (BF-2): a black-box client (workbench UI,
+  // E2E harness) seeds its workspace, agents, channels and threads over
+  // authenticated HTTP before any collaboration flow starts. Every call
+  // dispatches through the store orchestrator, so all invariants
+  // (Channel.leadAgentId NOT NULL + membership, sequence monotonicity)
+  // are enforced by the same commands the repos use; Bearer auth gates
+  // the whole /api surface, and single-user local-first (Red Line #7)
+  // means the daemon owner IS the authorized actor.
+  ctx.rpc.register({
+    method: "workspace.create",
+    inputSchema: z.object({
+      name: z.string().min(1),
+      rootPath: z.string().min(1),
+    }),
+    handler: async (params: unknown) =>
+      store.workspaces.create(params as { name: string; rootPath: string }),
+  })
+  ctx.rpc.register({
+    method: "workspace.delete",
+    inputSchema: z.object({ workspaceId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.workspaces.delete((params as { workspaceId: string }).workspaceId),
+  })
+  ctx.rpc.register({
+    method: "workspace.update",
+    inputSchema: z
+      .object({
+        id: z.string().min(1),
+        name: z.string().trim().min(1),
+      })
+      .strict(),
+    handler: async (params: unknown) => {
+      const { id, name } = params as { id: string; name: string }
+      return store.workspaces.update(id, { name })
+    },
+  })
+  ctx.rpc.register({
+    method: "agentTemplate.list",
+    handler: async () => store.agentTemplates.list(),
+  })
+  ctx.rpc.register({
+    method: "agentTemplate.create",
+    inputSchema: z.object({
+      name: z.string().min(1),
+      providerId: z.string().min(1),
+      description: z.string().optional(),
+      systemPrompt: z.string().optional(),
+      avatar: AgentAvatarSchema.optional(),
+      permissionPolicy: PermissionPolicySchema.optional(),
+      hostToolsPolicy: HostToolsPolicySchema.optional(),
+    }),
+    handler: async (params: unknown) =>
+      store.agentTemplates.create(params as never),
+  })
+  ctx.rpc.register({
+    method: "agentTemplate.update",
+    inputSchema: z.object({
+      id: z.string().min(1),
+      name: z.string().min(1).optional(),
+      providerId: z.string().min(1).optional(),
+      description: z.string().optional(),
+      systemPrompt: z.string().optional(),
+      avatar: AgentAvatarSchema.optional(),
+      permissionPolicy: PermissionPolicySchema.optional(),
+      hostToolsPolicy: HostToolsPolicySchema.optional(),
+    }),
+    handler: async (params: unknown) => {
+      const { id, ...patch } = params as {
+        id: string
+        name?: string
+        providerId?: string
+        description?: string
+        systemPrompt?: string
+        avatar?: AgentAvatar
+        permissionPolicy?: PermissionPolicy
+        hostToolsPolicy?: HostToolsPolicy
+      }
+      return store.agentTemplates.update(id, patch)
+    },
+  })
+  ctx.rpc.register({
+    method: "agentTemplate.delete",
+    inputSchema: z.object({ id: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.agentTemplates.delete((params as { id: string }).id),
+  })
+  ctx.rpc.register({
+    method: "agent.create",
+    inputSchema: z.object({
+      workspaceId: z.string().min(1),
+      templateId: z.string().min(1).optional(),
+      name: z.string().min(1).optional(),
+      providerId: z.string().min(1).optional(),
+      description: z.string().optional(),
+      systemPrompt: z.string().optional(),
+      avatar: AgentAvatarSchema.optional(),
+      permissionPolicy: PermissionPolicySchema.optional(),
+      hostToolsPolicy: HostToolsPolicySchema.optional(),
+    }),
+    handler: async (params: unknown) => store.agents.create(params as never),
+  })
+  ctx.rpc.register({
+    method: "agent.update",
+    inputSchema: z.object({
+      agentId: z.string().min(1),
+      name: z.string().min(1).optional(),
+      providerId: z.string().min(1).optional(),
+      description: z.string().optional(),
+      systemPrompt: z.string().optional(),
+      avatar: AgentAvatarSchema.optional(),
+      permissionPolicy: PermissionPolicySchema.optional(),
+      hostToolsPolicy: HostToolsPolicySchema.optional(),
+    }),
+    handler: async (params: unknown) => {
+      const { agentId, ...patch } = params as {
+        agentId: string
+        name?: string
+        providerId?: string
+        description?: string
+        systemPrompt?: string
+        avatar?: AgentAvatar
+        permissionPolicy?: PermissionPolicy
+        hostToolsPolicy?: HostToolsPolicy
+      }
+      return store.agents.update(agentId, patch)
+    },
+  })
+  ctx.rpc.register({
+    method: "agent.archive",
+    inputSchema: z.object({ agentId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.agents.archive((params as { agentId: string }).agentId),
+  })
+  ctx.rpc.register({
+    method: "channel.create",
+    inputSchema: z
+      .object({
+        workspaceId: z.string().min(1),
+        kind: z.enum(["dm", "channel"]),
+        name: z.string().min(1),
+        leadAgentId: z.string().min(1),
+        memberAgentIds: z.array(z.string().min(1)).min(1),
+        maxAutoHops: z.number().int().min(0).optional(),
+      })
+      .refine((input) => input.memberAgentIds.includes(input.leadAgentId), {
+        message: "leadAgentId must be a member of memberAgentIds",
+      }),
+    handler: async (params: unknown) => store.channels.create(params as never),
+  })
+  ctx.rpc.register({
+    method: "channel.rename",
+    inputSchema: z.object({
+      channelId: z.string().min(1),
+      name: z.string().trim().min(1),
+    }),
+    handler: async (params: unknown) => {
+      const { channelId, name } = params as { channelId: string; name: string }
+      return store.channels.rename(channelId, name)
+    },
+  })
+  ctx.rpc.register({
+    method: "channel.delete",
+    inputSchema: z.object({ channelId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.channels.delete((params as { channelId: string }).channelId),
+  })
+  ctx.rpc.register({
+    method: "channel.addMember",
+    inputSchema: z.object({
+      channelId: z.string().min(1),
+      agentId: z.string().min(1),
+    }),
+    handler: async (params: unknown) => {
+      const { channelId, agentId } = params as {
+        channelId: string
+        agentId: string
+      }
+      return store.channels.addMember(channelId, agentId)
+    },
+  })
+  ctx.rpc.register({
+    method: "channel.removeMember",
+    inputSchema: z.object({
+      channelId: z.string().min(1),
+      agentId: z.string().min(1),
+    }),
+    handler: async (params: unknown) => {
+      const { channelId, agentId } = params as {
+        channelId: string
+        agentId: string
+      }
+      return store.channels.removeMember(channelId, agentId)
+    },
+  })
+  ctx.rpc.register({
+    method: "channel.reassignLead",
+    inputSchema: z.object({
+      channelId: z.string().min(1),
+      leadAgentId: z.string().min(1),
+    }),
+    handler: async (params: unknown) => {
+      const { channelId, leadAgentId } = params as {
+        channelId: string
+        leadAgentId: string
+      }
+      return store.channels.reassignLead(channelId, leadAgentId)
+    },
+  })
+  ctx.rpc.register({
+    method: "thread.delete",
+    inputSchema: z.object({ threadId: z.string().min(1) }),
+    handler: async (params: unknown) => {
+      const result = store.threads.delete(
+        (params as { threadId: string }).threadId,
+      )
+      // The optional worktree service performs Git I/O after commit.
+      const host = ctx as HostContext & {
+        worktree?: { removeWorktree(id: string): Promise<void> }
+      }
+      for (const id of result.worktreeIds) {
+        try {
+          await host.worktree?.removeWorktree(id)
+        } catch (error) {
+          logger(`Failed to remove worktree ${id}`, error)
+        }
+      }
+      return result
+    },
+  })
+  ctx.rpc.register({
+    method: "thread.create",
+    inputSchema: z.object({
+      channelId: z.string().min(1),
+      workspaceId: z.string().min(1),
+      title: z.string().optional(),
+      activeAgentProfileId: z.string().min(1).optional(),
+      permissionPolicyCeiling: PermissionPolicySchema.optional(),
+      repoPath: z.string().min(1).optional(),
+      originCwd: z.string().min(1).optional(),
+    }),
+    handler: async (params: unknown) => store.threads.create(params as never),
+  })
+
+  const hub = new WsHub(logger)
+  const unsubscribeEvents = store.events.subscribe((event) => {
+    hub.publish(toEnvelope(event))
+  })
+  // Node removes upgraded sockets from the HTTP server's connection
+  // map, so `server.closeAllConnections()` cannot reach them — the
+  // daemon tracks every upgrade itself and destroys them on stop, or
+  // a still-open plugin WS client (e.g. an attached PTY) would block
+  // `server.close()` forever.
+  const upgradedSockets = new Set<import("node:stream").Duplex>()
+
+  const router = new RpcRouter(ctx.rpc, logger)
+  const server: HttpServer = createServer((req, res) => {
+    void handleRequest(req, res).catch((error) => {
+      logger("request handler crashed", error)
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: "internal error" })
+      }
+    })
+  })
+  server.on("upgrade", (req, socket, head) => {
+    handleUpgrade(req, socket, head).catch((error) => {
+      logger("upgrade handler crashed", error)
+      socket.destroy()
+    })
+  })
+
+  function applyCorsHeaders(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): boolean {
+    const origin = req.headers.origin
+    if (
+      typeof origin === "string" &&
+      origin !== "*" &&
+      allowedOrigins.has(origin)
+    ) {
+      res.setHeader("access-control-allow-origin", origin)
+      res.setHeader("access-control-allow-credentials", "true")
+      res.setHeader("vary", "Origin")
+      return true
+    }
+    return false
+  }
+
+  function ensureAuthCookie(
+    req: IncomingMessage,
+    res: ServerResponse,
+    expectedToken: string,
+  ): void {
+    const presented = cookieToken(req)
+    if (presented === null || !constantTimeEquals(presented, expectedToken)) {
+      res.setHeader("set-cookie", authCookieValue(expectedToken))
+    }
+  }
+
+  async function handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://localhost")
+    // Bearer auth gates 100% of the API surface (all `/api/*`) plus every
+    // plugin-registered `ctx.http` route, wherever it lives. Static UI
+    // assets from `staticDir` (non-API, non-plugin GETs) serve
+    // unauthenticated so browser `<script>`/`<link>` subresources — which
+    // never carry an Authorization header — load from a `/?token=` page.
+    const isApi = url.pathname.startsWith("/api/")
+    const isPluginRoute = ctx.http.has(req.method ?? "GET", url.pathname)
+    const originAllowed = applyCorsHeaders(req, res)
+    if (req.method === "OPTIONS" && (isApi || isPluginRoute)) {
+      if (originAllowed) {
+        res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS")
+        res.setHeader(
+          "access-control-allow-headers",
+          "Authorization, Content-Type",
+        )
+        res.setHeader("access-control-max-age", "600")
+        res.writeHead(204)
+        res.end()
+        return
+      }
+      sendJson(res, 403, { error: "origin not allowed" })
+      return
+    }
+    if (isApi || isPluginRoute) {
+      if (!isAuthorized(req, token)) {
+        sendJson(res, 401, { error: "unauthorized" })
+        return
+      }
+      // Mint or refresh the session cookie on authorized requests so
+      // plugin-served browser pages and same-origin image tags keep
+      // working after a token rotation or `/?token=` entry navigation.
+      ensureAuthCookie(req, res, token)
+    }
+    if (url.pathname === "/api/rpc" && req.method === "POST") {
+      let body: string
+      try {
+        body = (await readBody(req, RPC_BODY_LIMIT)).toString("utf8")
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: error.message })
+          return
+        }
+        throw error
+      }
+      try {
+        const response = await router.handle(body)
+        sendJson(res, 200, response)
+      } catch (error) {
+        if (error instanceof RpcBadRequestError) {
+          sendJson(res, error.status, { error: error.message })
+          return
+        }
+        throw error
+      }
+      return
+    }
+    if (url.pathname === "/api/attachments" && req.method === "POST") {
+      await handleAttachment(req, res, url)
+      return
+    }
+    if (url.pathname === "/api/avatars" && req.method === "POST") {
+      await handleAvatarUpload(req, res)
+      return
+    }
+    if (url.pathname.startsWith(AVATAR_PATH_PREFIX) && req.method === "GET") {
+      await handleAvatarGet(res, url)
+      return
+    }
+    if (req.method === "GET") {
+      const match = /^\/api\/artifacts\/([^/]+)\/content$/.exec(url.pathname)
+      if (match) {
+        let id: string
+        try {
+          id = decodeURIComponent(match[1])
+        } catch {
+          return sendJson(res, 400, { error: "invalid artifact id" })
+        }
+        const artifact = store.artifacts.get(id)
+        if (!artifact)
+          return sendJson(res, 404, { error: "artifact not found" })
+        const file = localPath(artifact.uri)
+        if (!file)
+          return sendJson(res, 404, { error: "artifact has no local file" })
+        return serveMedia(
+          res,
+          file,
+          artifactType(file, artifact.metadata),
+          attachmentLimit,
+          3600,
+        )
+      }
+      if (url.pathname === "/api/local-image") {
+        const rawPath = url.searchParams.get("path")?.trim()
+        const file = rawPath && !rawPath.includes("\0") && localPath(rawPath)
+        if (!file) return sendJson(res, 400, { error: "invalid image path" })
+        const type = rasterTypes.get(path.extname(file).toLowerCase())
+        if (!type)
+          return sendJson(res, 403, { error: "unsupported image type" })
+        return serveMedia(res, file, type, attachmentLimit, 300)
+      }
+    }
+    if (url.pathname === "/api/events") {
+      sendJson(res, 426, { error: "websocket upgrade required" })
+      return
+    }
+    const handler = ctx.http.lookup(req.method ?? "GET", url.pathname)
+    if (handler !== undefined) {
+      const response = await handler(req)
+      res.writeHead(response.status, response.headers)
+      res.end(response.body)
+      return
+    }
+    if (req.method === "GET") {
+      if (isAuthorized(req, token)) {
+        ensureAuthCookie(req, res, token)
+      }
+      if (serveStatic(url.pathname, res)) {
+        return
+      }
+    }
+    sendJson(res, 404, { error: "not found" })
+  }
+
+  async function handleAttachment(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<void> {
+    const contentType = req.headers["content-type"] ?? ""
+    let body: Buffer
+    try {
+      body = await readBody(req, attachmentLimit)
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { error: error.message })
+        return
+      }
+      throw error
+    }
+    let filename: string | null = null
+    let data = body
+    const fields: Record<string, string> = {}
+    for (const key of ["workspaceId", "threadId", "kind", "label"]) {
+      const value = url.searchParams.get(key)
+      if (value !== null) {
+        fields[key] = value
+      }
+    }
+    if (contentType.startsWith("multipart/form-data")) {
+      const parsed = parseMultipart(body, contentType)
+      Object.assign(fields, parsed.fields)
+      if (parsed.file !== undefined) {
+        filename = parsed.file.filename
+        data = parsed.file.data
+      }
+    }
+    for (const key of ["workspaceId", "threadId", "kind", "label"]) {
+      if (!fields[key]) {
+        sendJson(res, 400, { error: `missing "${key}"` })
+        return
+      }
+    }
+    const dir = path.join(opts.homeDir, "attachments")
+    const name = `${randomBytes(16).toString("hex")}${safeExtension(filename)}`
+    const filePath = path.join(dir, name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(filePath, data)
+    const artifact = ctx.artifacts.attach({
+      workspaceId: fields.workspaceId,
+      threadId: fields.threadId,
+      kind: fields.kind,
+      label: fields.label,
+      uri: pathToFileURL(filePath).href,
+      metadata: { size: data.length, filename },
+    })
+    sendJson(res, 201, artifact)
+  }
+
+  async function handleAvatarUpload(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const rawContentType = req.headers["content-type"] ?? ""
+    const isMultipart = rawContentType
+      .toLowerCase()
+      .startsWith("multipart/form-data")
+    const readLimit = isMultipart
+      ? AVATAR_MAX_BYTES + MULTIPART_OVERHEAD_LIMIT
+      : AVATAR_MAX_BYTES
+    let body: Buffer
+    try {
+      body = await readBody(req, readLimit)
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { error: error.message })
+        return
+      }
+      throw error
+    }
+    let mimeType: string | null
+    let data: Buffer
+    if (isMultipart) {
+      let parsed: MultipartBody
+      try {
+        parsed = parseMultipart(body, rawContentType)
+      } catch (error) {
+        if (error instanceof RpcBadRequestError) {
+          sendJson(res, error.status, { error: error.message })
+          return
+        }
+        throw error
+      }
+      if (parsed.file === undefined) {
+        sendJson(res, 400, { error: "missing avatar file" })
+        return
+      }
+      mimeType = normalizeMimeType(parsed.file.contentType ?? undefined)
+      data = parsed.file.data
+    } else {
+      mimeType = normalizeMimeType(rawContentType)
+      data = body
+    }
+    try {
+      const stored = await saveAvatar(opts.homeDir, mimeType, data)
+      sendJson(res, 201, stored)
+    } catch (error) {
+      if (error instanceof AvatarError) {
+        sendJson(res, error.status, { error: error.message })
+        return
+      }
+      throw error
+    }
+  }
+
+  async function handleAvatarGet(res: ServerResponse, url: URL): Promise<void> {
+    const rawId = url.pathname.slice(AVATAR_PATH_PREFIX.length)
+    try {
+      const avatar = await loadAvatar(opts.homeDir, rawId)
+      if (avatar === null) {
+        sendJson(res, 404, { error: "avatar not found" })
+        return
+      }
+      res.writeHead(200, {
+        "content-type": avatar.mimeType,
+        "content-length": String(avatar.data.length),
+        ...AVATAR_SECURITY_HEADERS,
+      })
+      res.end(avatar.data)
+    } catch (error) {
+      if (error instanceof AvatarError) {
+        sendJson(res, error.status, { error: error.message })
+        return
+      }
+      throw error
+    }
+  }
+
+  function serveStatic(pathname: string, res: ServerResponse): boolean {
+    if (opts.staticDir === undefined) {
+      return false
+    }
+    const root = path.resolve(opts.staticDir)
+    const target = path.resolve(root, `.${pathname}`)
+    if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
+      sendJson(res, 403, { error: "forbidden" })
+      return true
+    }
+    const candidates = [target, path.join(target, "index.html")]
+    for (const candidate of candidates) {
+      if (
+        !existsSync(candidate) ||
+        !candidate.startsWith(`${root}${path.sep}`)
+      ) {
+        continue
+      }
+      const ext = path.extname(candidate).toLowerCase()
+      res.writeHead(200, {
+        "content-type": STATIC_CONTENT_TYPES[ext] ?? "application/octet-stream",
+      })
+      res.end(readFileSync(candidate))
+      return true
+    }
+    return false
+  }
+
+  async function handleUpgrade(
+    req: IncomingMessage,
+    socket: import("node:stream").Duplex,
+    head: Buffer,
+  ): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://localhost")
+    const auth = verifyUpgradeAuth(req, token)
+    if (!auth.ok) {
+      rejectUnauthorizedUpgrade(socket)
+      return
+    }
+    upgradedSockets.add(socket)
+    socket.on("close", () => {
+      upgradedSockets.delete(socket)
+    })
+    if (url.pathname === "/api/events") {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        hub.add(ws)
+      })
+      return
+    }
+    const handler = ctx.http.lookupWs(url.pathname)
+    if (handler !== undefined) {
+      handler(req, socket, head)
+      return
+    }
+    socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+    socket.destroy()
+  }
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    handleProtocols: (protocols) => {
+      for (const protocol of protocols) {
+        if (constantTimeEquals(protocol, token)) {
+          return protocol
+        }
+      }
+      return false
+    },
+  })
+
+  await new Promise<void>((resolve) => {
+    server.listen(opts.port ?? 0, host, resolve)
+  })
+  const address = server.address()
+  const port =
+    typeof address === "object" && address !== null
+      ? address.port
+      : (opts.port ?? 0)
+  const bridgeHost =
+    host === "0.0.0.0" || host === ""
+      ? "127.0.0.1"
+      : host === "::" || host === "[::]"
+        ? "[::1]"
+        : host.includes(":") && !host.startsWith("[")
+          ? `[${host}]`
+          : host
+  ctx.daemonEndpoint = {
+    daemonUrl: `http://${bridgeHost}:${port}`,
+    daemonToken: token,
+  }
+  await ctx.start()
+
+  if (opts.effectHandler)
+    store.orchestrator.replayPending(store.outbox.listPending())
+  let stopPromise: Promise<void> | null = null
+  function stop(): Promise<void> {
+    stopPromise ??= Promise.resolve().then(shutdown)
+    return stopPromise
+  }
+  async function shutdown(): Promise<void> {
+    hub.close()
+    for (const socket of upgradedSockets) {
+      socket.destroy()
+    }
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve()
+      })
+    })
+    await ctx.dispose()
+    unsubscribeEvents()
+    await Promise.race([
+      workerPool.idle(),
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, STOP_IDLE_TIMEOUT_MS).unref()
+      }),
+    ])
+    store.db.close()
+  }
+
+  return {
+    url: `http://${host}:${port}`,
+    port,
+    token,
+    ctx,
+    store,
+    stop,
+  }
+}

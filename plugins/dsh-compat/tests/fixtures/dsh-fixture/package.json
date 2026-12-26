@@ -1,0 +1,22 @@
+{
+  "name": "test/dsh-fixture",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "sessions",
+        "workspaces",
+        "uiWorkspace",
+        "uiConversation",
+        "layout"
+      ],
+      "immediately": false
+    }
+  }
+}

@@ -1,0 +1,602 @@
+import { writeFileSync } from "node:fs"
+import path from "node:path"
+import { expect, type Page, test } from "@playwright/test"
+import {
+  type DaemonProcess,
+  freePort,
+  initGitRepo,
+  rmTmp,
+  rpcCall,
+  type SeedOutput,
+  seedWorkbench,
+  startDaemon,
+  tmpRoot,
+  waitFor,
+} from "./fixtures/daemon-harness.js"
+
+/**
+ * Multi-agent workbench golden flows:
+ * - 1v1 DM (reply, tool card, permission gate in Needs you)
+ * - Single-Lead Channel routing (bare and @mentioned messages hit Lead only)
+ * - Lead delegation (`delegate_task`) spawning concurrent isolated writer
+ *   worktrees, inline `DelegatedTaskRows`, `running-subagents-pill`, clean
+ *   Sidebar (subagents hidden), bubbled child permission gate, interactive
+ *   `SubagentDrawer` (direct message, Diff drawer, Shell PTY)
+ * - Mid-thread Lead switching (`lead-switcher`) + Fork `merge-back`
+ * - Atomic parent Stop cascading to cancel active delegated children
+ * - Browser reload survival of delegated tasks, turns, and PTY
+ */
+
+let daemon: DaemonProcess
+let root: string
+let repoPath: string
+let seed: SeedOutput
+let page: Page
+
+const PRESETS = {
+  "claude-code": { scenario: "default" },
+  codex: { scenario: "permission" },
+  opencode: {
+    scenario: "slow",
+    args: ["--delay", "3500", "--reply-note", "\nslow child done"],
+  },
+  pi: { scenario: "background" },
+  antigravity: {
+    scenario: "slow",
+    args: ["--delay", "15000"],
+  },
+}
+
+test.describe.configure({ mode: "serial" })
+
+test.beforeAll(async ({ browser }) => {
+  root = tmpRoot("workbench")
+  repoPath = path.join(root, "repo")
+  await initGitRepo(repoPath)
+  daemon = await startDaemon({
+    homeDir: path.join(root, "home"),
+    port: await freePort(),
+    presets: PRESETS,
+  })
+  seed = await seedWorkbench({
+    daemonUrl: daemon.url,
+    repoPath,
+    agents: [
+      { name: "claude", providerId: "claude-code" },
+      { name: "codex", providerId: "codex" },
+      { name: "runner", providerId: "opencode" },
+      { name: "reviewer", providerId: "pi", permissionPolicy: "readonly" },
+      { name: "coordinator", providerId: "antigravity" },
+    ],
+  })
+  page = await browser.newPage()
+  await page.goto(`${daemon.url}/?token=e2e-daemon-token`)
+  await expect(page.getByTestId("sidebar-settings-button")).toBeVisible()
+})
+
+test.afterAll(async () => {
+  await page?.close()
+  await daemon?.stop()
+  rmTmp(root)
+})
+
+async function openDm(name: string): Promise<void> {
+  await page.getByTestId(`nav-channel-${seed.dmChannelIds[name]}`).click()
+}
+
+async function sendComposer(body: string): Promise<void> {
+  await page.getByTestId("composer-input").fill(body)
+  await page.getByTestId("composer-send").click()
+}
+
+async function threadTurns(
+  threadId: string,
+): Promise<Array<{ id: string; agentProfileId: string; status: string }>> {
+  return await rpcCall(daemon.url, "turn.listByThread", { threadId })
+}
+
+interface DelegatedTaskRow {
+  id: string
+  parentThreadId: string
+  childThreadId: string
+  targetAgentProfileId: string
+  status: string
+  completionWake: string
+  isolation: string
+  worktreeId?: string
+}
+
+async function listDelegations(): Promise<DelegatedTaskRow[]> {
+  return await rpcCall(daemon.url, "delegation.list", {
+    parentThreadId: seed.channel.threadId,
+  })
+}
+
+async function openRootChannelThread(): Promise<void> {
+  await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
+  const rootTab = page.getByTestId(`thread-tab-${seed.channel.threadId}`)
+  if ((await rootTab.count()) > 0) {
+    await rootTab.click()
+  }
+}
+
+async function waitForThreadQuiet(threadId: string): Promise<void> {
+  await waitFor(
+    async () =>
+      (await threadTurns(threadId)).every(
+        (turn) =>
+          turn.status !== "queued" &&
+          turn.status !== "running" &&
+          turn.status !== "waiting_gate",
+      ),
+    30_000,
+    `thread ${threadId} quiet`,
+  )
+}
+
+async function waitForLead(name: string): Promise<void> {
+  const targetId = seed.agentIds[name]
+  await waitFor(
+    async () => {
+      const threads = await rpcCall<
+        Array<{ id: string; activeAgentProfileId?: string }>
+      >(daemon.url, "thread.list", { channelId: seed.channel.id })
+      const root = threads.find((th) => th.id === seed.channel.threadId)
+      return root?.activeAgentProfileId === targetId
+    },
+    15_000,
+    `lead switched to ${name}`,
+  )
+}
+
+async function switchLeadViaRpc(name: string): Promise<void> {
+  await rpcCall(daemon.url, "thread.switchAgent", {
+    threadId: seed.channel.threadId,
+    agentProfileId: seed.agentIds[name],
+  })
+  await waitForLead(name)
+}
+
+async function pickLeadAgent(agentId: string): Promise<void> {
+  await page.getByTestId("lead-switcher").click()
+  await page
+    .locator(`[role="listbox"] [role="option"][data-value="${agentId}"]`)
+    .click()
+}
+
+async function startCoordinatorTurn(body: string): Promise<void> {
+  const beforeIds = new Set(
+    (await threadTurns(seed.channel.threadId)).map((t) => t.id),
+  )
+  // Do not await postHumanMessage: it resolves only after the slow turn finishes.
+  void rpcCall(daemon.url, "channels.postHumanMessage", {
+    threadId: seed.channel.threadId,
+    body,
+  }).catch(() => {})
+  await waitFor(
+    async () => {
+      const turns = await threadTurns(seed.channel.threadId)
+      return turns.some(
+        (t) =>
+          !beforeIds.has(t.id) &&
+          t.agentProfileId === seed.agentIds.coordinator &&
+          t.status === "running",
+      )
+    },
+    30_000,
+    "coordinator lead turn running",
+  )
+}
+
+test("DM: mock reply and tool card render in the turn stream", async () => {
+  await openDm("claude")
+  await sendComposer("say hello")
+  await expect(page.getByTestId("composer-input")).toHaveText("")
+  await expect(page.getByText("hello from mock")).toBeVisible()
+
+  await openDm("reviewer")
+  await sendComposer("watch the background")
+  await expect(
+    page.locator('[data-testid^="tool-trace-"]').first(),
+  ).toBeVisible({
+    timeout: 30_000,
+  })
+})
+
+test("DM: permission request lands in Needs you and approving unblocks", async () => {
+  await openDm("codex")
+  await sendComposer("do the guarded edit")
+  await expect(
+    page.locator('[data-testid^="approval-card-"]').first(),
+  ).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId("global-needs-you-badge")).toBeVisible()
+  await page.getByTestId("approval-approve").click()
+  await expect(page.getByText("permission:allow")).toBeVisible({
+    timeout: 30_000,
+  })
+})
+
+test("Channel: bare and @mentioned messages route strictly to the single Lead", async () => {
+  await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
+  await sendComposer("check the build please")
+  await waitFor(
+    async () => (await threadTurns(seed.channel.threadId)).length === 1,
+    30_000,
+    "lead turn dispatch",
+  )
+  await waitForThreadQuiet(seed.channel.threadId)
+
+  const worktreesBefore = await rpcCall<Array<{ id: string }>>(
+    daemon.url,
+    "worktree.listByWorkspace",
+    { workspaceId: seed.workspaceId },
+  )
+  await sendComposer("@codex @runner propose fixes")
+  await waitFor(
+    async () => (await threadTurns(seed.channel.threadId)).length === 2,
+    30_000,
+    "second lead turn dispatch",
+  )
+  await waitForThreadQuiet(seed.channel.threadId)
+
+  const turns = await threadTurns(seed.channel.threadId)
+  expect(turns.every((t) => t.agentProfileId === seed.agentIds.claude)).toBe(
+    true,
+  )
+  const worktreesAfter = await rpcCall<Array<{ id: string }>>(
+    daemon.url,
+    "worktree.listByWorkspace",
+    { workspaceId: seed.workspaceId },
+  )
+  expect(worktreesAfter.length).toBe(worktreesBefore.length)
+})
+
+test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubble gates, and open in SubagentDrawer", async () => {
+  await openRootChannelThread()
+  await waitForThreadQuiet(seed.channel.threadId)
+
+  const beforeWorktrees = await rpcCall<Array<{ id: string }>>(
+    daemon.url,
+    "worktree.listByWorkspace",
+    { workspaceId: seed.workspaceId },
+  )
+
+  await switchLeadViaRpc("coordinator")
+  await startCoordinatorTurn("coordinate concurrent writers")
+
+  const codexTask = await rpcCall<{
+    taskId: string
+    childThreadId: string
+    worktreePath?: string
+  }>(daemon.url, "collab.invoke", {
+    tool: "delegate_task",
+    threadId: seed.channel.threadId,
+    agentProfileId: seed.agentIds.coordinator,
+    params: {
+      targetAgent: "codex",
+      title: "Guarded Codex Patch",
+      task: "Apply the guarded patch",
+      isolation: "worktree",
+      mode: "async",
+    },
+  })
+  const runnerTask = await rpcCall<{
+    taskId: string
+    childThreadId: string
+    worktreePath?: string
+  }>(daemon.url, "collab.invoke", {
+    tool: "delegate_task",
+    threadId: seed.channel.threadId,
+    agentProfileId: seed.agentIds.coordinator,
+    params: {
+      targetAgent: "runner",
+      title: "Slow Runner Audit",
+      task: "Run the slow audit",
+      isolation: "worktree",
+      mode: "async",
+    },
+  })
+
+  await waitFor(
+    async () => {
+      const worktrees = await rpcCall<Array<{ id: string }>>(
+        daemon.url,
+        "worktree.listByWorkspace",
+        { workspaceId: seed.workspaceId },
+      )
+      return worktrees.length === beforeWorktrees.length + 2
+    },
+    30_000,
+    "two delegated worktrees",
+  )
+
+  await openRootChannelThread()
+
+  // Inline delegated task rows + running subagents pill + sidebar badge.
+  await expect(
+    page.getByTestId(`delegated-task-row-${codexTask.taskId}`),
+  ).toBeVisible({ timeout: 30_000 })
+  await expect(
+    page.getByTestId(`delegated-task-row-${runnerTask.taskId}`),
+  ).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId("running-subagents-pill")).toBeVisible()
+  await expect(
+    page.getByTestId(`sidebar-subagents-${seed.channel.threadId}`),
+  ).toBeVisible()
+
+  // Only forks appear in the sidebar and thread tabs.
+  for (const { childThreadId } of [codexTask, runnerTask]) {
+    await expect(page.getByTestId(`nav-thread-${childThreadId}`)).toHaveCount(0)
+    await expect(page.getByTestId(`thread-tab-${childThreadId}`)).toHaveCount(0)
+  }
+
+  // Child permission gate bubbles into the parent stream with subagent pill.
+  const bubbledGate = page
+    .locator('[data-testid^="bubbled-gate-"]')
+    .filter({ has: page.locator('[data-testid^="bubbled-gate-pill-"]') })
+    .first()
+  await expect(bubbledGate).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId("global-needs-you-badge")).toBeVisible()
+  await bubbledGate.getByTestId("approval-approve").click()
+
+  await waitFor(
+    async () => {
+      const tasks = await listDelegations()
+      return (
+        tasks.find((t) => t.id === codexTask.taskId)?.status === "completed"
+      )
+    },
+    30_000,
+    "codex child completed after parent approval",
+  )
+
+  // Open the interactive SubagentDrawer, inspect child reply, steer directly.
+  await page.getByTestId(`delegated-task-open-${codexTask.taskId}`).click()
+  const drawer = page.getByTestId("subagent-drawer")
+  await expect(drawer).toBeVisible()
+  await expect(drawer.getByText("permission:allow")).toBeVisible({
+    timeout: 30_000,
+  })
+
+  // Write a file into the codex child worktree and verify Diff tab inside inspector.
+  const worktrees = await rpcCall<Array<{ id: string; path: string }>>(
+    daemon.url,
+    "worktree.listByWorkspace",
+    { workspaceId: seed.workspaceId },
+  )
+  const codexTaskRow = (await listDelegations()).find(
+    (t) => t.id === codexTask.taskId,
+  )
+  const childWt = worktrees.find((wt) => wt.id === codexTaskRow?.worktreeId)
+  expect(childWt?.path).toBeTruthy()
+  writeFileSync(path.join(childWt?.path ?? "", "hello.txt"), "hi\n", "utf8")
+
+  await drawer.getByTestId("subagent-diff").click()
+  await expect(page.getByText("hello.txt").first()).toBeVisible({
+    timeout: 15_000,
+  })
+  // Flipping back to the Subagent tab must keep the tab visible and restore codexTask (LOW #6).
+  await page
+    .getByTestId("resizable-inspector")
+    .getByRole("tab", { name: "Subagent" })
+    .click()
+  await expect(drawer).toBeVisible()
+
+  // Direct message from the embedded composer inside SubagentDrawer reaches child thread.
+  const codexTurnsBefore = (await threadTurns(codexTask.childThreadId)).length
+  await drawer.getByTestId("composer-input").fill("follow up directly")
+  await drawer.getByTestId("composer-send").click()
+  await waitFor(
+    async () =>
+      (await threadTurns(codexTask.childThreadId)).length > codexTurnsBefore,
+    30_000,
+    "direct child follow-up turn",
+  )
+  await page.getByTestId("inspector-close").click()
+
+  // Delegations tab renders both delegated task cards.
+  await page
+    .getByTestId("channel-view-toggle")
+    .getByRole("tab", { name: /^Delegations/ })
+    .click()
+  await expect(
+    page.getByTestId(`delegation-card-${codexTask.taskId}`),
+  ).toBeVisible()
+  await expect(
+    page.getByTestId(`delegation-card-${runnerTask.taskId}`),
+  ).toBeVisible()
+  await page
+    .getByTestId("channel-view-toggle")
+    .getByRole("tab", { name: "Thread" })
+    .click()
+
+  // Settle runner child cleanly before stopping the coordinator turn and restoring Lead.
+  await waitFor(
+    async () => {
+      const tasks = await listDelegations()
+      return (
+        tasks.find((t) => t.id === runnerTask.taskId)?.status === "completed"
+      )
+    },
+    30_000,
+    "runner child completed",
+  )
+  await rpcCall(daemon.url, "channels.stopThread", {
+    threadId: seed.channel.threadId,
+  })
+  await waitForThreadQuiet(seed.channel.threadId)
+  await switchLeadViaRpc("claude")
+})
+
+test("Channel: Lead switcher and Fork merge-back work end-to-end", async () => {
+  await openRootChannelThread()
+  await waitForThreadQuiet(seed.channel.threadId)
+
+  // Switch active Lead from claude to reviewer (readonly fast background scenario).
+  await pickLeadAgent(seed.agentIds.reviewer)
+  await waitForLead("reviewer")
+  await expect(page.getByTestId("lead-switcher")).toHaveAttribute(
+    "data-value",
+    seed.agentIds.reviewer,
+  )
+  const turnsBefore = (await threadTurns(seed.channel.threadId)).length
+  await sendComposer("respond as new lead")
+  await waitFor(
+    async () =>
+      (await threadTurns(seed.channel.threadId)).length === turnsBefore + 1,
+    30_000,
+    "new lead turn",
+  )
+  const updatedTurns = await threadTurns(seed.channel.threadId)
+  expect(updatedTurns.at(-1)?.agentProfileId).toBe(seed.agentIds.reviewer)
+  await waitForThreadQuiet(seed.channel.threadId)
+
+  // Switch back to claude so downstream tests use the default Lead.
+  await pickLeadAgent(seed.agentIds.claude)
+  await waitForLead("claude")
+  await expect(page.getByTestId("lead-switcher")).toHaveAttribute(
+    "data-value",
+    seed.agentIds.claude,
+  )
+
+  // Fork and merge back to parent thread.
+  await page.getByTestId("fork-thread-button").click()
+  await expect(page.getByTestId("merge-back-button")).toBeVisible({
+    timeout: 15_000,
+  })
+  await sendComposer("fork branch insight")
+  await waitFor(
+    async () => {
+      const threads = await rpcCall<
+        Array<{ id: string; relationshipToParent?: string }>
+      >(daemon.url, "thread.list", { channelId: seed.channel.id })
+      const forkThread = threads.find(
+        (th) => th.relationshipToParent === "fork",
+      )
+      if (!forkThread) return false
+      return (await threadTurns(forkThread.id)).some(
+        (t) => t.status === "completed",
+      )
+    },
+    30_000,
+    "fork turn completed",
+  )
+  await page.getByTestId("merge-back-button").click()
+  await expect(page.getByTestId("merge-back-button")).toHaveText(
+    "Merged back",
+    { timeout: 15_000 },
+  )
+  await waitFor(
+    async () => {
+      const messages = await rpcCall<Array<{ body: string }>>(
+        daemon.url,
+        "message.listByThread",
+        { threadId: seed.channel.threadId },
+      )
+      return messages.some((m) => m.body.includes("Merge-back context"))
+    },
+    15_000,
+    "merge-back summary appended to parent",
+  )
+})
+
+test("Channel: parent Stop cascades to cancel active delegated child without waking parent", async () => {
+  await openRootChannelThread()
+  await waitForThreadQuiet(seed.channel.threadId)
+
+  await switchLeadViaRpc("coordinator")
+  await startCoordinatorTurn("coordinate cancellable child")
+  const parentTurnsBefore = (await threadTurns(seed.channel.threadId)).length
+
+  const slowTask = await rpcCall<{ taskId: string; childThreadId: string }>(
+    daemon.url,
+    "collab.invoke",
+    {
+      tool: "delegate_task",
+      threadId: seed.channel.threadId,
+      agentProfileId: seed.agentIds.coordinator,
+      params: {
+        targetAgent: "runner",
+        title: "Cancellable Slow Child",
+        task: "Do slow cancellable work",
+        isolation: "worktree",
+        mode: "async",
+      },
+    },
+  )
+
+  await waitFor(
+    async () =>
+      (await threadTurns(slowTask.childThreadId)).some(
+        (t) => t.status === "running",
+      ),
+    30_000,
+    "slow child running",
+  )
+  await expect(
+    page.getByTestId(`delegated-task-row-${slowTask.taskId}`),
+  ).toBeVisible()
+  await page.getByTestId("stop-button").click()
+
+  await waitFor(
+    async () => {
+      const tasks = await listDelegations()
+      const row = tasks.find((t) => t.id === slowTask.taskId)
+      return row?.status === "cancelled" && row?.completionWake === "none"
+    },
+    30_000,
+    "delegated child cancelled with completionWake none",
+  )
+  await new Promise((resolve) => setTimeout(resolve, 4500))
+  const settledRow = (await listDelegations()).find(
+    (t) => t.id === slowTask.taskId,
+  )
+  expect(settledRow?.status).toBe("cancelled")
+  expect(settledRow?.completionWake).toBe("none")
+  expect((await threadTurns(seed.channel.threadId)).length).toBe(
+    parentTurnsBefore,
+  )
+
+  await waitForThreadQuiet(seed.channel.threadId)
+  await switchLeadViaRpc("claude")
+})
+
+test("Reload: delegated tasks, turns, and terminal drawer survive reload", async () => {
+  const beforeCount = (await listDelegations()).length
+  await page.reload()
+  await expect(page.getByTestId("sidebar-settings-button")).toBeVisible()
+  await openRootChannelThread()
+
+  await expect(
+    page.locator('[data-testid^="delegated-task-row-"]'),
+  ).toHaveCount(beforeCount, { timeout: 15_000 })
+
+  // Bottom terminal drawer attaches cleanly to daemon-owned PTY on the parent thread.
+  await page.getByTestId("inspector-terminal-button").click()
+  await expect(page.getByTestId("bottom-terminal-drawer")).toBeVisible()
+  await expect(page.getByTestId("terminal-drawer")).toBeVisible()
+  await expect(page.locator(".xterm-rows").first()).toBeVisible()
+  await page.locator(".xterm-screen").first().click()
+  await page.keyboard.type("echo marker-pty-reload")
+  await page.keyboard.press("Enter")
+  await expect
+    .poll(async () => (await page.locator(".xterm-rows").textContent()) ?? "")
+    .toContain("marker-pty-reload")
+  await page.getByTestId("bottom-terminal-close").click()
+  await expect(page.getByTestId("bottom-terminal-drawer")).toHaveAttribute(
+    "data-open",
+    "false",
+  )
+
+  await page.getByTestId("inspector-terminal-button").click()
+  await expect(page.getByTestId("bottom-terminal-drawer")).toHaveAttribute(
+    "data-open",
+    "true",
+  )
+  await expect
+    .poll(async () => (await page.locator(".xterm-rows").textContent()) ?? "")
+    .toContain("marker-pty-reload")
+
+  await page.locator('[data-testid^="terminal-tab-close-"]').first().click()
+  await expect(page.getByTestId("bottom-terminal-drawer")).toHaveCount(0)
+})

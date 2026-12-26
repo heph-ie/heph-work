@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Local runtime & SQLite state
+.heph/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Test & coverage
+coverage/
+playwright-report/
+test-results/
+tests/e2e/.cache/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+
+# Local worktrees & SDD scratch
+.worktrees/
+.superpowers/

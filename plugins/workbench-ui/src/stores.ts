@@ -1,0 +1,416 @@
+import type {
+  AgentProfile,
+  AgentTemplate,
+  ArtifactRef,
+  Channel,
+  DaemonEventEnvelope,
+  DecisionGate,
+  DelegatedQuestion,
+  DelegatedTask,
+  MemberSession,
+  Message,
+  Thread,
+  Turn,
+  TurnEvent,
+  Workspace,
+  Worktree,
+} from "@heph/protocol"
+import { StoreDomainEventSchema } from "@heph/protocol"
+
+/**
+ * Minimal `useSyncExternalStore`-compatible reactive store. Snapshots are
+ * replaced (never mutated) so React subscribers re-render only on real
+ * identity changes; updates to one store never notify another store's
+ * listeners.
+ */
+export interface Store<T> {
+  getSnapshot(): T
+  subscribe(listener: () => void): () => void
+  set(updater: (prev: T) => T): void
+}
+
+export function createStore<T>(initial: T): Store<T> {
+  let snapshot = initial
+  const listeners = new Set<() => void>()
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    set(updater: (prev: T) => T): void {
+      const next = updater(snapshot)
+      if (Object.is(next, snapshot)) {
+        return
+      }
+      snapshot = next
+      for (const listener of [...listeners]) {
+        listener()
+      }
+    },
+  }
+}
+
+export type ConnectionState =
+  | "idle"
+  | "connecting"
+  | "online"
+  | "offline"
+  | "auth_failed"
+  | "switching"
+  | "closed"
+
+export interface DaemonEndpointInfo {
+  url: string
+  label?: string
+}
+
+export interface DaemonSnapshot {
+  /** Never carries the token; credentials stay inside the RPC client. */
+  endpoint: DaemonEndpointInfo | null
+  state: ConnectionState
+  /** Set when the event stream detected a seq gap (`seq > lastSeq + 1`). */
+  missedEvents: boolean
+}
+
+function upsertById<T extends { id: string }>(
+  list: readonly T[],
+  next: T,
+): readonly T[] {
+  const index = list.findIndex((item) => item.id === next.id)
+  const updated = index === -1 ? [...list, next] : list.with(index, next)
+  return Object.freeze(updated)
+}
+
+function removeWhere<T>(
+  store: Store<readonly T[]>,
+  matches: (item: T) => boolean,
+): void {
+  store.set((prev) => {
+    const next = prev.filter((item) => !matches(item))
+    return next.length === prev.length ? prev : Object.freeze(next)
+  })
+}
+
+function removeById<T extends { id: string }>(
+  list: readonly T[],
+  id: string,
+): readonly T[] {
+  const index = list.findIndex((item) => item.id === id)
+  if (index === -1) {
+    return list
+  }
+  return Object.freeze(list.toSpliced(index, 1))
+}
+
+/**
+ * Event-driven projections of the daemon's canonical graph. Entities
+ * hydrate from `DaemonEventEnvelope`s (snapshots are embedded in event
+ * payloads, so consumers never re-derive shapes from table rows) and are
+ * seeded on connect from the daemon's read-only hydration RPCs, then
+ * kept fresh by the live stream. Ephemeral: `resetEphemeral()` clears
+ * them on daemon switch. The daemon snapshot itself is owned by the
+ * `DaemonRpcClient`.
+ */
+export interface WorkbenchStores {
+  daemon: Store<DaemonSnapshot>
+  workspace: Store<readonly Workspace[]>
+  agentTemplate: Store<readonly AgentTemplate[]>
+  agent: Store<readonly AgentProfile[]>
+  channel: Store<readonly Channel[]>
+  thread: Store<readonly Thread[]>
+  memberSession: Store<readonly MemberSession[]>
+  message: Store<readonly Message[]>
+  turn: Store<readonly Turn[]>
+  turnEvent: Store<readonly TurnEvent[]>
+  gate: Store<readonly DecisionGate[]>
+  worktree: Store<readonly Worktree[]>
+  artifact: Store<readonly ArtifactRef[]>
+  delegatedTask: Store<readonly DelegatedTask[]>
+  delegatedQuestion: Store<readonly DelegatedQuestion[]>
+  applyEnvelope(envelope: DaemonEventEnvelope): void
+  resetEphemeral(): void
+}
+
+const EMPTY_ENTITIES: readonly never[] = Object.freeze([])
+
+export function createWorkbenchStores(): WorkbenchStores {
+  const workspace = createStore<readonly Workspace[]>(EMPTY_ENTITIES)
+  const agentTemplate = createStore<readonly AgentTemplate[]>(EMPTY_ENTITIES)
+  const agent = createStore<readonly AgentProfile[]>(EMPTY_ENTITIES)
+  const channel = createStore<readonly Channel[]>(EMPTY_ENTITIES)
+  const thread = createStore<readonly Thread[]>(EMPTY_ENTITIES)
+  const memberSession = createStore<readonly MemberSession[]>(EMPTY_ENTITIES)
+  const message = createStore<readonly Message[]>(EMPTY_ENTITIES)
+  const turn = createStore<readonly Turn[]>(EMPTY_ENTITIES)
+  const turnEvent = createStore<readonly TurnEvent[]>(EMPTY_ENTITIES)
+  const gate = createStore<readonly DecisionGate[]>(EMPTY_ENTITIES)
+  const worktree = createStore<readonly Worktree[]>(EMPTY_ENTITIES)
+  const artifact = createStore<readonly ArtifactRef[]>(EMPTY_ENTITIES)
+  const delegatedTask = createStore<readonly DelegatedTask[]>(EMPTY_ENTITIES)
+  const delegatedQuestion =
+    createStore<readonly DelegatedQuestion[]>(EMPTY_ENTITIES)
+
+  function removeThreads(ids: Set<string>, workspaceId?: string): void {
+    const turnIds = new Set(
+      turn
+        .getSnapshot()
+        .filter((t) => ids.has(t.threadId))
+        .map((t) => t.id),
+    )
+    const related = (item: DelegatedTask | DelegatedQuestion) =>
+      item.workspaceId === workspaceId ||
+      ids.has(item.parentThreadId) ||
+      ids.has(item.childThreadId)
+    removeWhere(turnEvent, (e) => turnIds.has(e.turnId))
+    removeWhere(turn, (t) => ids.has(t.threadId))
+    removeWhere(memberSession, (s) => ids.has(s.threadId))
+    removeWhere(message, (m) => ids.has(m.threadId))
+    removeWhere(
+      gate,
+      (g) => g.workspaceId === workspaceId || ids.has(g.threadId),
+    )
+    removeWhere(
+      artifact,
+      (a) => a.workspaceId === workspaceId || ids.has(a.threadId),
+    )
+    removeWhere(delegatedQuestion, related)
+    removeWhere(delegatedTask, related)
+    removeWhere(thread, (t) => ids.has(t.id))
+  }
+
+  function applyEnvelope(envelope: DaemonEventEnvelope): void {
+    // Runtime-validated by the protocol schema; unknown future event
+    // types are ignored for forward compatibility. (The protocol union's
+    // discriminator is string-typed, so narrowing happens via these
+    // per-case payload casts instead of the union itself.)
+    let validated: unknown
+    try {
+      validated = StoreDomainEventSchema.parse(envelope)
+    } catch {
+      return
+    }
+    const { type, payload } = validated as { type: string; payload: unknown }
+    switch (type) {
+      case "workspace.deleted": {
+        const { workspaceId } = payload as { workspaceId: string }
+        const belongs = (item: { workspaceId: string }) =>
+          item.workspaceId === workspaceId
+        removeThreads(
+          new Set(
+            thread
+              .getSnapshot()
+              .filter(belongs)
+              .map((t) => t.id),
+          ),
+          workspaceId,
+        )
+        removeWhere(channel, belongs)
+        removeWhere(agent, belongs)
+        removeWhere(worktree, belongs)
+        workspace.set((prev) => removeById(prev, workspaceId))
+        return
+      }
+      case "channel.deleted": {
+        const { channelId } = payload as { channelId: string }
+        removeThreads(
+          new Set(
+            thread
+              .getSnapshot()
+              .filter((t) => t.channelId === channelId)
+              .map((t) => t.id),
+          ),
+        )
+        channel.set((prev) => removeById(prev, channelId))
+        return
+      }
+      case "thread.deleted": {
+        const { threadId } = payload as { threadId: string }
+        removeThreads(new Set([threadId]))
+        return
+      }
+      case "workspace.created":
+      case "workspace.updated": {
+        const current = (payload as { workspace: Workspace }).workspace
+        workspace.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "agent_template.created":
+      case "agent_template.updated": {
+        const current = (payload as { agentTemplate: AgentTemplate })
+          .agentTemplate
+        agentTemplate.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "agent_template.deleted": {
+        const removedId = (payload as { agentTemplateId: string })
+          .agentTemplateId
+        agentTemplate.set((prev) => removeById(prev, removedId))
+        return
+      }
+      case "agent_profile.added":
+      case "agent_profile.updated": {
+        const current = (payload as { agentProfile: AgentProfile }).agentProfile
+        agent.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "agent_profile.removed": {
+        // Tombstone carries the full snapshot (events.ts); the id rides
+        // along inside it.
+        const removed = (payload as { agentProfile: AgentProfile }).agentProfile
+        agent.set((prev) => removeById(prev, removed.id))
+        return
+      }
+      case "channel.created":
+      case "channel.updated": {
+        const current = (payload as { channel: Channel }).channel
+        channel.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "thread.created":
+      case "thread.updated": {
+        const current = (payload as { thread: Thread }).thread
+        thread.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "member_session.upserted": {
+        const current = (payload as { memberSession: MemberSession })
+          .memberSession
+        memberSession.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "member_session.removed": {
+        // Bare-id tombstone (events.ts).
+        const removedId = (payload as { memberSessionId: string })
+          .memberSessionId
+        memberSession.set((prev) => removeById(prev, removedId))
+        return
+      }
+      case "message.appended": {
+        const appended = (payload as { message: Message }).message
+        message.set((prev) => upsertById(prev, appended))
+        return
+      }
+      case "turn.started": {
+        const started = (payload as { turn: Turn }).turn
+        turn.set((prev) => upsertById(prev, started))
+        return
+      }
+      case "turn.completed": {
+        const completed = (payload as { turn: Turn }).turn
+        turn.set((prev) => upsertById(prev, completed))
+        return
+      }
+      case "turn_event.appended": {
+        const appended = (payload as { turnEvent: TurnEvent }).turnEvent
+        turnEvent.set((prev) => upsertById(prev, appended))
+        return
+      }
+      case "gate.raised":
+      case "gate.resolved": {
+        const updated = (payload as { gate: DecisionGate }).gate
+        gate.set((prev) => upsertById(prev, updated))
+        return
+      }
+      case "gate.cancelled": {
+        // Bare-id tombstone (events.ts).
+        const cancelledId = (payload as { gateId: string }).gateId
+        gate.set((prev) => {
+          const existing = prev.find((g) => g.id === cancelledId)
+          if (!existing || existing.status === "cancelled") {
+            return prev
+          }
+          return upsertById(prev, { ...existing, status: "cancelled" })
+        })
+        return
+      }
+      case "worktree.created":
+      case "worktree.removed": {
+        // `created` upserts the snapshot; `removed` carries the full
+        // snapshot (events.ts) and drops it from the projection.
+        const snapshot = (payload as { worktree: Worktree }).worktree
+        if (type === "worktree.removed") {
+          worktree.set((prev) => removeById(prev, snapshot.id))
+          return
+        }
+        worktree.set((prev) => upsertById(prev, snapshot))
+        return
+      }
+      case "artifact.attached": {
+        const attached = (payload as { artifactRef: ArtifactRef }).artifactRef
+        artifact.set((prev) => upsertById(prev, attached))
+        return
+      }
+      case "delegated_task.created":
+      case "delegated_task.updated": {
+        const current = (payload as { delegatedTask: DelegatedTask })
+          .delegatedTask
+        delegatedTask.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "delegated_question.raised":
+      case "delegated_question.answered": {
+        const current = (payload as { delegatedQuestion: DelegatedQuestion })
+          .delegatedQuestion
+        delegatedQuestion.set((prev) => upsertById(prev, current))
+        return
+      }
+      case "delegated_question.cancelled": {
+        const cancelledId = (payload as { delegatedQuestionId: string })
+          .delegatedQuestionId
+        delegatedQuestion.set((prev) => {
+          const existing = prev.find((q) => q.id === cancelledId)
+          if (!existing || existing.status === "cancelled") {
+            return prev
+          }
+          return upsertById(prev, { ...existing, status: "cancelled" })
+        })
+        return
+      }
+      default:
+    }
+  }
+
+  function resetEphemeral(): void {
+    workspace.set(() => EMPTY_ENTITIES)
+    agentTemplate.set(() => EMPTY_ENTITIES)
+    agent.set(() => EMPTY_ENTITIES)
+    channel.set(() => EMPTY_ENTITIES)
+    thread.set(() => EMPTY_ENTITIES)
+    memberSession.set(() => EMPTY_ENTITIES)
+    message.set(() => EMPTY_ENTITIES)
+    turn.set(() => EMPTY_ENTITIES)
+    turnEvent.set(() => EMPTY_ENTITIES)
+    gate.set(() => EMPTY_ENTITIES)
+    worktree.set(() => EMPTY_ENTITIES)
+    artifact.set(() => EMPTY_ENTITIES)
+    delegatedTask.set(() => EMPTY_ENTITIES)
+    delegatedQuestion.set(() => EMPTY_ENTITIES)
+  }
+
+  return {
+    daemon: createStore<DaemonSnapshot>({
+      endpoint: null,
+      state: "idle",
+      missedEvents: false,
+    }),
+    workspace,
+    agentTemplate,
+    agent,
+    channel,
+    thread,
+    memberSession,
+    message,
+    turn,
+    turnEvent,
+    gate,
+    worktree,
+    artifact,
+    delegatedTask,
+    delegatedQuestion,
+    applyEnvelope,
+    resetEphemeral,
+  }
+}

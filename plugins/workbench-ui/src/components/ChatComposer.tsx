@@ -1,0 +1,2117 @@
+import type {
+  AgentAvatar as AgentAvatarModel,
+  AgentProfile,
+  PermissionPolicy,
+} from "@heph/protocol"
+import {
+  Fragment,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import { useApp } from "../app-context.js"
+import { useStore } from "../hooks.js"
+import { isImeCompositionKey } from "../lib/ime.js"
+import {
+  type AccessLevel,
+  accessLevelFromAgent,
+  agentFieldsFromAccessLevel,
+  isPermissionNativeMode,
+  mapAccessLevelToNativeMode,
+  readAgentSessionPrefs,
+  readDefaultAccessLevel,
+  writeAgentSessionPrefs,
+} from "../lib/permissions.js"
+import {
+  collectDescendantTasks,
+  isActiveAgent,
+  upsertEntity,
+} from "../lib/project-helpers.js"
+import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
+import { Select, type SelectOption } from "../primitives/Select.js"
+import { StatusBadge } from "../primitives/StatusBadge.js"
+import { RpcCallError } from "../rpc-client.js"
+import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
+import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
+import {
+  RichComposerEditor,
+  type RichComposerHandle,
+} from "./RichComposerEditor.js"
+
+const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
+
+function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
+  switch (level) {
+    case "readonly":
+      return (
+        <svg
+          aria-hidden
+          fill="none"
+          height="13"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          viewBox="0 0 16 16"
+          width="13"
+        >
+          <path
+            d="M1.8 8s2.2-4 6.2-4 6.2 4 6.2 4-2.2 4-6.2 4-6.2-4-6.2-4Z"
+            strokeLinejoin="round"
+          />
+          <circle cx="8" cy="8" r="1.8" />
+        </svg>
+      )
+    case "ask":
+      return (
+        <svg
+          aria-hidden
+          fill="none"
+          height="13"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          viewBox="0 0 16 16"
+          width="13"
+        >
+          <path
+            d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
+            strokeLinejoin="round"
+          />
+          <path d="M8 5.6v2.8M8 10.6h.01" strokeLinecap="round" />
+        </svg>
+      )
+    case "accept_edits":
+      return (
+        <svg
+          aria-hidden
+          fill="none"
+          height="13"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          viewBox="0 0 16 16"
+          width="13"
+        >
+          <path
+            d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.2l-7.2 7.2-3 .8.8-3 7.2-7.2Z"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )
+    case "full_access":
+      return (
+        <svg
+          aria-hidden
+          fill="none"
+          height="13"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          viewBox="0 0 16 16"
+          width="13"
+        >
+          <path
+            d="M9 1.8L3.8 8.8H8L7 14.2L12.2 7.2H8L9 1.8Z"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )
+  }
+}
+
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
+const FENCE_CLOSE = /^(`{3,}|~{3,})$/
+
+function blankInlineCode(line: string): string {
+  const chars = line.split("")
+  let i = 0
+  while (i < chars.length) {
+    if (chars[i] !== "`") {
+      i += 1
+      continue
+    }
+    let runEnd = i
+    while (runEnd < chars.length && chars[runEnd] === "`") {
+      runEnd += 1
+    }
+    const runLength = runEnd - i
+    let closer = -1
+    let k = runEnd
+    while (k < chars.length) {
+      if (chars[k] !== "`") {
+        k += 1
+        continue
+      }
+      let runEnd2 = k
+      while (runEnd2 < chars.length && chars[runEnd2] === "`") {
+        runEnd2 += 1
+      }
+      if (runEnd2 - k === runLength) {
+        closer = k
+        break
+      }
+      k = runEnd2
+    }
+    if (closer === -1) {
+      i = runEnd
+      continue
+    }
+    for (let p = i; p < closer + runLength; p += 1) {
+      chars[p] = " "
+    }
+    i = closer + runLength
+  }
+  return chars.join("")
+}
+
+function blankMarkdownCode(markdown: string): string {
+  const lines = markdown.split("\n")
+  const out: string[] = []
+  let fence: { marker: "`" | "~"; length: number } | undefined
+  for (const line of lines) {
+    if (fence) {
+      const close = FENCE_CLOSE.exec(line.trimStart())
+      if (
+        close &&
+        close[1][0] === fence.marker &&
+        close[1].length >= fence.length
+      ) {
+        fence = undefined
+      }
+      out.push(" ".repeat(line.length))
+      continue
+    }
+    const open = FENCE_OPEN.exec(line)
+    if (open) {
+      fence = { marker: open[1][0] === "`" ? "`" : "~", length: open[1].length }
+      out.push(" ".repeat(line.length))
+      continue
+    }
+    out.push(blankInlineCode(line))
+  }
+  return out.join("\n")
+}
+
+function extractMentionedAgentIds(
+  markdown: string,
+  activeAgents: readonly AgentProfile[],
+  activeMemberIds: readonly string[],
+  leadAgentId: string | undefined,
+): string[] {
+  const candidates = activeAgents.filter(
+    (agent) => activeMemberIds.includes(agent.id) && agent.id !== leadAgentId,
+  )
+  if (candidates.length === 0) {
+    return []
+  }
+  const byLowerName = new Map(
+    candidates.map((agent) => [agent.name.toLowerCase(), agent.id]),
+  )
+  const alternation = candidates
+    .map((agent) => agent.name)
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|")
+  const blanked = blankMarkdownCode(markdown)
+  const pattern = new RegExp(`(?<![\\w@])@(?:${alternation})(?![\\w-])`, "gi")
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const match of blanked.matchAll(pattern)) {
+    const id = byLowerName.get(match[0].slice(1).toLowerCase())
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  return ids
+}
+
+interface AgentMention {
+  kind: "agent"
+  id: string
+  providerId: string
+  label: string
+  avatar?: AgentAvatarModel
+  permissionPolicy: PermissionPolicy
+  description?: string
+}
+
+interface FileMention {
+  kind: "file"
+  id: string
+  label: string
+  name: string
+}
+
+type MentionCandidate = AgentMention | FileMention
+
+interface AcpConfigOptionValue {
+  value: string
+  name?: string
+  description?: string | null
+}
+
+interface AcpConfigOptionGroup {
+  group?: string
+  options?: AcpConfigOptionValue[]
+}
+
+interface AcpConfigOption {
+  id: string
+  name?: string
+  category?: string | null
+  currentValue?: string
+  options?: Array<AcpConfigOptionValue | AcpConfigOptionGroup>
+}
+
+interface AcpModelInfo {
+  modelId: string
+  name?: string
+}
+
+interface AcpModeInfo {
+  id: string
+  name?: string
+}
+
+interface AcpCommandInfo {
+  name: string
+  description?: string
+}
+
+interface SlashCandidate extends AcpCommandInfo {
+  source: "agent" | "skill" | "mcp" | "workbench"
+  group: string
+}
+
+interface McpServer {
+  id: string
+  command: string
+  workspaceId?: string
+}
+
+interface AcpSessionMeta {
+  configOptions?: AcpConfigOption[]
+  models?: {
+    currentModelId?: string | null
+    availableModels?: AcpModelInfo[]
+  } | null
+  modes?: {
+    currentModeId?: string | null
+    availableModes?: AcpModeInfo[]
+  } | null
+  availableCommands?: AcpCommandInfo[]
+}
+
+interface DerivedSelect {
+  configId: string | null
+  currentValue: string
+  options: Array<{ value: string; label: string }>
+}
+
+interface InteractionModeSelect extends DerivedSelect {
+  hasDefaultToggle: boolean
+  defaultFallbackModeId?: string
+}
+
+function applyOptimisticSessionMeta(
+  prev: AcpSessionMeta,
+  kind: "model" | "mode" | "config",
+  select: DerivedSelect,
+  nextValue: string,
+): AcpSessionMeta {
+  if (select.configId !== null && Array.isArray(prev.configOptions)) {
+    return {
+      ...prev,
+      configOptions: prev.configOptions.map((opt) =>
+        opt.id === select.configId ? { ...opt, currentValue: nextValue } : opt,
+      ),
+    }
+  }
+  if (kind === "model" && prev.models) {
+    return {
+      ...prev,
+      models: { ...prev.models, currentModelId: nextValue },
+    }
+  }
+  if (kind === "mode" && prev.modes) {
+    return {
+      ...prev,
+      modes: { ...prev.modes, currentModeId: nextValue },
+    }
+  }
+  return prev
+}
+
+function buildSessionConfigPayload(
+  threadId: string,
+  agentProfileId: string,
+  kind: "model" | "mode" | "config",
+  select: DerivedSelect,
+  nextValue: string,
+) {
+  if (select.configId !== null) {
+    return {
+      threadId,
+      agentProfileId,
+      configId: select.configId,
+      value: nextValue,
+    }
+  }
+  if (kind === "model") {
+    return {
+      threadId,
+      agentProfileId,
+      modelId: nextValue,
+    }
+  }
+  return {
+    threadId,
+    agentProfileId,
+    modeId: nextValue,
+  }
+}
+
+function flattenConfigOptions(
+  raw: AcpConfigOption["options"],
+): Array<{ value: string; label: string }> {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const result: Array<{ value: string; label: string }> = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      continue
+    }
+    if ("options" in item && Array.isArray(item.options)) {
+      for (const nested of item.options) {
+        if (nested && typeof nested.value === "string") {
+          result.push({
+            value: nested.value,
+            label: nested.name ?? nested.value,
+          })
+        }
+      }
+    } else if ("value" in item && typeof item.value === "string") {
+      result.push({ value: item.value, label: item.name ?? item.value })
+    }
+  }
+  return result
+}
+
+function pickCurrentValue(
+  candidate: string | null | undefined,
+  options: ReadonlyArray<{ value: string; label: string }>,
+): string {
+  if (
+    candidate !== null &&
+    candidate !== undefined &&
+    options.some((opt) => opt.value === candidate)
+  ) {
+    return candidate
+  }
+  return options[0]?.value ?? ""
+}
+
+function isAcpSessionMeta(value: unknown): value is AcpSessionMeta {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    ("configOptions" in value ||
+      "models" in value ||
+      "modes" in value ||
+      "availableCommands" in value)
+  )
+}
+
+export interface DraftSubmitPayload {
+  body: string
+  files: File[]
+  mentionedAgentIds: string[]
+  accessLevel: AccessLevel
+  modelId?: string
+  thoughtLevel?: string
+}
+
+interface UploadedAttachment {
+  id: string
+  file: File
+  artifactId?: string
+}
+
+export function ChatComposer({
+  threadId,
+  workspaceId,
+  channelId,
+  memberAgentIds,
+  leadAgentId,
+  isSubagent = false,
+  worktreePath,
+  workspacePath,
+
+  draftMode = false,
+  onSubmitDraft,
+  draftTargetSlot,
+  draftFooterSlot,
+  draftProviderId,
+  draftCandidateKey,
+  draftDefaultAccessLevel,
+  placeholder,
+  compact = false,
+}: {
+  threadId: string
+  workspaceId: string
+  channelId?: string
+  memberAgentIds: readonly string[]
+  leadAgentId?: string
+  isSubagent?: boolean
+  worktreePath?: string
+  workspacePath?: string
+  hideMemberStrip?: boolean
+  draftMode?: boolean
+  onSubmitDraft?: (payload: DraftSubmitPayload) => Promise<void>
+  draftTargetSlot?: ReactNode
+  draftFooterSlot?: ReactNode
+  draftProviderId?: string
+  draftCandidateKey?: string
+  draftDefaultAccessLevel?: AccessLevel
+  placeholder?: string
+  compact?: boolean
+}) {
+  const { client, stores, preferences, t, setInspector, toggleBottomTerminal } =
+    useApp()
+  const agents = useStore(stores.agent)
+  const memberSessions = useStore(stores.memberSession)
+  const gates = useStore(stores.gate)
+  const delegatedTasks = useStore(stores.delegatedTask)
+  const worktrees = useStore(stores.worktree)
+  const daemon = useStore(stores.daemon)
+  const [body, setBody] = useState("")
+  const [before, setBefore] = useState("")
+  const [dragging, setDragging] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([])
+  const [composerError, setComposerError] = useState<string | null>(null)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [dismissedQuery, setDismissedQuery] = useState<string | null>(null)
+  const [fileMentions, setFileMentions] = useState<FileMention[]>([])
+  const [slashIndex, setSlashIndex] = useState(0)
+  const [dismissedSlashQuery, setDismissedSlashQuery] = useState<string | null>(
+    null,
+  )
+  const [sessionMeta, setSessionMeta] = useState<AcpSessionMeta | null>(null)
+  const [metaRefreshTick, setMetaRefreshTick] = useState(0)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const editorRef = useRef<RichComposerHandle>(null)
+  const [fileIds, setFileIds] = useState(new Set<string>())
+  const uploading =
+    sending || (!draftMode && attachments.some((a) => !a.artifactId))
+  const staged = draftMode && attachments.length > 0
+  const canSend = (body.trim() !== "" || staged) && !uploading
+  const images = attachments
+    .filter((a) => a.file.type.startsWith("image/"))
+    .map((a) => ({ ...a, uploading: !draftMode && !a.artifactId }))
+  const fileReqRef = useRef(0)
+  const configReqRef = useRef(0)
+  const appliedPrefsRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const activeAgents = useMemo(() => agents.filter(isActiveAgent), [agents])
+  const activeMemberIds = useMemo(
+    () => memberAgentIds.filter((id) => activeAgents.some((a) => a.id === id)),
+    [activeAgents, memberAgentIds],
+  )
+  const inspectPath = worktreePath ?? workspacePath
+  const leadAgent = leadAgentId
+    ? activeAgents.find((a) => a.id === leadAgentId)
+    : draftMode
+      ? undefined
+      : activeAgents.find((a) => activeMemberIds.includes(a.id))
+
+  const running = memberSessions.some(
+    (session) => session.threadId === threadId && session.status === "running",
+  )
+  const pending = memberSessions.some(
+    (session) =>
+      session.threadId === threadId && session.status === "waiting_gate",
+  )
+  const prevRunningRef = useRef(running)
+
+  useEffect(() => {
+    if (prevRunningRef.current && !running) {
+      setMetaRefreshTick((tick) => tick + 1)
+    }
+    prevRunningRef.current = running
+  }, [running])
+
+  // Keep SessionMeta (Model/Mode selectors) pinned to the Lead agent;
+  // @mentions delegate via Lead rather than retargeting the composer.
+  const targetAgentId = leadAgent?.id
+
+  const descendantTasks = useMemo(
+    () => collectDescendantTasks(threadId, delegatedTasks),
+    [delegatedTasks, threadId],
+  )
+  const activeDelegatedTasks = useMemo(
+    () =>
+      descendantTasks
+        .filter((task) => isDelegatedTaskActive(task.status))
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    [descendantTasks],
+  )
+  const hasWaitingChildGate = useMemo(() => {
+    const childIds = new Set(descendantTasks.map((task) => task.childThreadId))
+    return gates.some(
+      (gate) => gate.status === "pending" && childIds.has(gate.threadId),
+    )
+  }, [descendantTasks, gates])
+  const hasWaitingQuestion = activeDelegatedTasks.some(
+    (task) => task.status === "waiting_question",
+  )
+  const latestActiveTask = activeDelegatedTasks.at(-1)
+
+  const targetAgent = targetAgentId
+    ? activeAgents.find((a) => a.id === targetAgentId)
+    : undefined
+
+  const provider = draftMode
+    ? (targetAgent?.providerId ?? draftProviderId)
+    : undefined
+  const cwd = draftMode ? workspacePath : undefined
+  const metaKey = draftMode
+    ? JSON.stringify([workspaceId, targetAgentId, provider, draftCandidateKey])
+    : targetAgentId
+      ? `${threadId}:${targetAgentId}`
+      : ""
+  const activeMetaKeyRef = useRef(metaKey)
+  const prevMetaKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    void metaRefreshTick
+    activeMetaKeyRef.current = metaKey
+    const keyChanged = prevMetaKeyRef.current !== metaKey
+    prevMetaKeyRef.current = metaKey
+    if (keyChanged) {
+      configReqRef.current += 1
+      setSessionMeta(null)
+    }
+    if (draftMode ? !provider : !targetAgentId) {
+      setSessionMeta(null)
+      return
+    }
+    const reqMetaKey = metaKey
+    const reqId = configReqRef.current
+    let cancelled = false
+    const request = draftMode
+      ? client
+          .call<AcpSessionMeta | null>("acp.getSessionOptions", {
+            providerId: provider,
+            cwd,
+          })
+          .catch((error) => {
+            if (!(error instanceof RpcCallError && error.code === -32601))
+              throw error
+            return client.call<AcpSessionMeta | null>("acp.describeOptions", {
+              providerId: provider,
+              cwd,
+            })
+          })
+      : client.call<AcpSessionMeta | null>("acp.getSessionMeta", {
+          threadId,
+          agentProfileId: targetAgentId,
+          hydrate: true,
+        })
+    void request
+      .then((res) => {
+        if (
+          !cancelled &&
+          activeMetaKeyRef.current === reqMetaKey &&
+          configReqRef.current === reqId
+        ) {
+          setSessionMeta(isAcpSessionMeta(res) ? res : null)
+        }
+      })
+      .catch(() => {
+        if (
+          !cancelled &&
+          activeMetaKeyRef.current === reqMetaKey &&
+          configReqRef.current === reqId
+        ) {
+          setSessionMeta(null)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    client,
+    draftMode,
+    provider,
+    cwd,
+    metaKey,
+    metaRefreshTick,
+    targetAgentId,
+    threadId,
+  ])
+
+  const modelSelect = useMemo<DerivedSelect | null>(() => {
+    if (!sessionMeta) {
+      return null
+    }
+    const configOpt = sessionMeta.configOptions?.find(
+      (opt) => opt.category === "model" || opt.id === "model",
+    )
+    if (configOpt) {
+      const options = flattenConfigOptions(configOpt.options)
+      if (options.length > 0) {
+        return {
+          configId: configOpt.id,
+          currentValue: pickCurrentValue(configOpt.currentValue, options),
+          options,
+        }
+      }
+    }
+    const avail = sessionMeta.models?.availableModels
+    if (Array.isArray(avail) && avail.length > 0) {
+      const options = avail.map((m) => ({
+        value: m.modelId,
+        label: m.name ?? m.modelId,
+      }))
+      return {
+        configId: null,
+        currentValue: pickCurrentValue(
+          sessionMeta.models?.currentModelId,
+          options,
+        ),
+        options,
+      }
+    }
+    return null
+  }, [sessionMeta])
+
+  const [draftAccessLevel, setDraftAccessLevel] = useState<{
+    key: string
+    level: AccessLevel
+  }>()
+  const effectiveAccessLevel: AccessLevel =
+    draftMode && draftAccessLevel?.key === metaKey
+      ? draftAccessLevel.level
+      : targetAgent
+        ? accessLevelFromAgent(targetAgent)
+        : ((draftMode ? draftDefaultAccessLevel : undefined) ??
+          readDefaultAccessLevel())
+
+  const accessOptions = useMemo<readonly SelectOption<AccessLevel>[]>(
+    () => [
+      {
+        value: "readonly",
+        label: t.accessReadonly,
+        description: t.accessReadonlyDesc,
+        icon: <AccessLevelIcon level="readonly" />,
+      },
+      {
+        value: "ask",
+        label: t.accessAsk,
+        description: t.accessAskDesc,
+        icon: <AccessLevelIcon level="ask" />,
+      },
+      {
+        value: "accept_edits",
+        label: t.accessAcceptEdits,
+        description: t.accessAcceptEditsDesc,
+        icon: <AccessLevelIcon level="accept_edits" />,
+      },
+      {
+        value: "full_access",
+        label: t.accessFullAccess,
+        description: t.accessFullAccessDesc,
+        icon: <AccessLevelIcon level="full_access" />,
+      },
+    ],
+    [
+      t.accessAcceptEdits,
+      t.accessAcceptEditsDesc,
+      t.accessAsk,
+      t.accessAskDesc,
+      t.accessFullAccess,
+      t.accessFullAccessDesc,
+      t.accessReadonly,
+      t.accessReadonlyDesc,
+    ],
+  )
+
+  const rawModeSelect = useMemo<DerivedSelect | null>(() => {
+    if (!sessionMeta) {
+      return null
+    }
+    const avail = sessionMeta.modes?.availableModes
+    if (Array.isArray(avail) && avail.length > 0) {
+      const options = avail.map((m) => ({
+        value: m.id,
+        label: m.name ?? m.id,
+      }))
+      return {
+        configId: null,
+        currentValue: pickCurrentValue(
+          sessionMeta.modes?.currentModeId,
+          options,
+        ),
+        options,
+      }
+    }
+    const configOpt = sessionMeta.configOptions?.find(
+      (opt) => opt.category === "mode" || opt.id === "mode",
+    )
+    if (configOpt) {
+      const options = flattenConfigOptions(configOpt.options)
+      if (options.length > 0) {
+        return {
+          configId: configOpt.id,
+          currentValue: pickCurrentValue(configOpt.currentValue, options),
+          options,
+        }
+      }
+    }
+    return null
+  }, [sessionMeta])
+
+  const modeSelect = useMemo<InteractionModeSelect | null>(() => {
+    if (!rawModeSelect) {
+      return null
+    }
+    const providerId = targetAgent?.providerId ?? ""
+    const isReadonlyTarget = targetAgent?.permissionPolicy === "readonly"
+    const rawOptions = rawModeSelect.options
+    const nonPermOptions = rawOptions.filter(
+      (opt) => !isPermissionNativeMode(providerId, opt.value),
+    )
+
+    if (isReadonlyTarget) {
+      const readonlyOptions = nonPermOptions.filter((opt) =>
+        READONLY_MODE_IDS.has(opt.value.trim().toLowerCase()),
+      )
+      if (readonlyOptions.length === 0) {
+        return null
+      }
+      return {
+        configId: rawModeSelect.configId,
+        currentValue: pickCurrentValue(
+          rawModeSelect.currentValue,
+          readonlyOptions,
+        ),
+        options: readonlyOptions,
+        hasDefaultToggle: false,
+      }
+    }
+
+    if (nonPermOptions.length === 0) {
+      return null
+    }
+
+    if (nonPermOptions.length === 1 && rawOptions.length > 1) {
+      const rawDefaultOpt = rawOptions.find(
+        (opt) => opt.value.trim().toLowerCase() === "default",
+      )
+      const defaultLabel = rawDefaultOpt?.label ?? t.cliDefaultOption
+      const options = [
+        { value: "default", label: defaultLabel },
+        ...nonPermOptions,
+      ]
+      const currentIsNonPerm = nonPermOptions.some(
+        (opt) => opt.value === rawModeSelect.currentValue,
+      )
+      return {
+        configId: rawModeSelect.configId,
+        currentValue: currentIsNonPerm ? rawModeSelect.currentValue : "default",
+        options,
+        hasDefaultToggle: true,
+        defaultFallbackModeId: rawDefaultOpt?.value ?? rawOptions[0]?.value,
+      }
+    }
+
+    return {
+      configId: rawModeSelect.configId,
+      currentValue: pickCurrentValue(
+        rawModeSelect.currentValue,
+        nonPermOptions,
+      ),
+      options: nonPermOptions,
+      hasDefaultToggle: false,
+    }
+  }, [
+    rawModeSelect,
+    t.cliDefaultOption,
+    targetAgent?.providerId,
+    targetAgent?.permissionPolicy,
+  ])
+
+  const thoughtLevelSelect = useMemo<
+    (DerivedSelect & { label: string }) | null
+  >(() => {
+    if (!sessionMeta || !Array.isArray(sessionMeta.configOptions)) {
+      return null
+    }
+    const configOpt = sessionMeta.configOptions.find(
+      (opt) =>
+        opt.category === "thought_level" ||
+        opt.id === "thought_level" ||
+        opt.category === "reasoning_effort" ||
+        opt.id === "effort" ||
+        opt.id === "reasoning_effort",
+    )
+    if (!configOpt) {
+      return null
+    }
+    const options = flattenConfigOptions(configOpt.options)
+    if (options.length === 0) {
+      return null
+    }
+    return {
+      configId: configOpt.id,
+      currentValue: pickCurrentValue(configOpt.currentValue, options),
+      options,
+      label: configOpt.name?.trim() || t.thinkingLevel,
+    }
+  }, [sessionMeta, t.thinkingLevel])
+
+  useEffect(() => {
+    if (draftMode || !sessionMeta || !targetAgent || !metaKey) {
+      return
+    }
+    if (appliedPrefsRef.current.has(metaKey)) {
+      return
+    }
+    appliedPrefsRef.current.add(metaKey)
+
+    const prefs = readAgentSessionPrefs(targetAgent.id)
+    const steps: Array<{
+      kind: "model" | "mode" | "config"
+      select: DerivedSelect
+      value: string
+    }> = []
+
+    if (
+      prefs.modelId &&
+      modelSelect &&
+      prefs.modelId !== modelSelect.currentValue &&
+      modelSelect.options.some((opt) => opt.value === prefs.modelId)
+    ) {
+      steps.push({
+        kind: "model",
+        select: modelSelect,
+        value: prefs.modelId,
+      })
+    }
+
+    const savedThought =
+      prefs.thoughtLevel ??
+      (thoughtLevelSelect?.configId
+        ? prefs.configValues?.[thoughtLevelSelect.configId]
+        : undefined)
+    if (
+      savedThought &&
+      thoughtLevelSelect &&
+      savedThought !== thoughtLevelSelect.currentValue &&
+      thoughtLevelSelect.options.some((opt) => opt.value === savedThought)
+    ) {
+      steps.push({
+        kind: "config",
+        select: thoughtLevelSelect,
+        value: savedThought,
+      })
+    }
+
+    if (rawModeSelect) {
+      const currentNativeLower = rawModeSelect.currentValue.trim().toLowerCase()
+      if (currentNativeLower === "default") {
+        const desiredNativeMode = mapAccessLevelToNativeMode(
+          targetAgent.providerId,
+          effectiveAccessLevel,
+          rawModeSelect.options.map((opt) => opt.value),
+        )
+        if (
+          desiredNativeMode &&
+          desiredNativeMode.trim().toLowerCase() !== currentNativeLower
+        ) {
+          steps.push({
+            kind: "mode",
+            select: rawModeSelect,
+            value: desiredNativeMode,
+          })
+        }
+      }
+    }
+
+    if (steps.length === 0) {
+      return
+    }
+
+    const reqMetaKey = metaKey
+    const startReqId = configReqRef.current
+    const agentProfileId = targetAgent.id
+    void (async () => {
+      for (const step of steps) {
+        if (
+          !mountedRef.current ||
+          activeMetaKeyRef.current !== reqMetaKey ||
+          configReqRef.current !== startReqId
+        ) {
+          return
+        }
+        const payload = buildSessionConfigPayload(
+          threadId,
+          agentProfileId,
+          step.kind,
+          step.select,
+          step.value,
+        )
+        try {
+          const res = await client.call<AcpSessionMeta | null>(
+            "acp.setSessionConfig",
+            payload,
+          )
+          if (
+            !mountedRef.current ||
+            activeMetaKeyRef.current !== reqMetaKey ||
+            configReqRef.current !== startReqId
+          ) {
+            return
+          }
+          if (isAcpSessionMeta(res)) {
+            setSessionMeta(res)
+          } else {
+            setSessionMeta((prev) =>
+              prev
+                ? applyOptimisticSessionMeta(
+                    prev,
+                    step.kind,
+                    step.select,
+                    step.value,
+                  )
+                : prev,
+            )
+          }
+        } catch {
+          // Best-effort initial preference/mode hydration; leave live meta intact.
+        }
+      }
+    })()
+  }, [
+    client,
+    draftMode,
+    effectiveAccessLevel,
+    metaKey,
+    modelSelect,
+    rawModeSelect,
+    sessionMeta,
+    targetAgent,
+    thoughtLevelSelect,
+    threadId,
+  ])
+
+  const mentionQuery = useMemo(() => {
+    const match = /(?:^|\s)@([\w./-]*)$/.exec(before)
+    return match ? match[1] : null
+  }, [before])
+
+  const agentMentions = useMemo<AgentMention[]>(() => {
+    if (mentionQuery === null || mentionQuery === dismissedQuery) {
+      return []
+    }
+    const needle = mentionQuery.toLowerCase()
+    return activeAgents
+      .filter((agent) => activeMemberIds.includes(agent.id))
+      .filter((agent) => agent.name.toLowerCase().includes(needle))
+      .map((agent) => ({
+        kind: "agent",
+        id: agent.id,
+        providerId: agent.providerId,
+        label: agent.name,
+        avatar: agent.avatar,
+        permissionPolicy: agent.permissionPolicy,
+        description: agent.description,
+      }))
+  }, [activeAgents, activeMemberIds, dismissedQuery, mentionQuery])
+
+  useEffect(() => {
+    if (mentionQuery === null || mentionQuery === dismissedQuery) {
+      setFileMentions([])
+      return
+    }
+    let cancelled = false
+    const reqId = fileReqRef.current + 1
+    fileReqRef.current = reqId
+    const timer = setTimeout(() => {
+      void client
+        .call<Array<{ path: string; name: string }>>("workspace.listFiles", {
+          workspaceId,
+          threadId: threadId || undefined,
+          query: mentionQuery,
+          limit: 8,
+        })
+        .then((res) => {
+          if (cancelled || fileReqRef.current !== reqId) {
+            return
+          }
+          if (Array.isArray(res)) {
+            setFileMentions(
+              res
+                .filter(
+                  (item): item is { path: string; name: string } =>
+                    item !== null &&
+                    typeof item === "object" &&
+                    typeof item.path === "string" &&
+                    typeof item.name === "string",
+                )
+                .map((item) => ({
+                  kind: "file" as const,
+                  id: item.path,
+                  label: item.path,
+                  name: item.name,
+                })),
+            )
+          } else {
+            setFileMentions([])
+          }
+        })
+        .catch(() => {
+          if (!cancelled && fileReqRef.current === reqId) {
+            setFileMentions([])
+          }
+        })
+    }, 150)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [client, dismissedQuery, mentionQuery, threadId, workspaceId])
+
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
+    if (mentionQuery === null || mentionQuery === dismissedQuery) {
+      return []
+    }
+    return [...agentMentions, ...fileMentions]
+  }, [agentMentions, dismissedQuery, fileMentions, mentionQuery])
+
+  const [installedSkills, setInstalledSkills] = useState<AcpCommandInfo[]>([])
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([])
+  useEffect(() => {
+    let active = true
+    setInstalledSkills([])
+    setMcpServers([])
+    async function loadSkills() {
+      const skills = await client.call<AcpCommandInfo[]>("skills.list", {
+        workspaceId,
+      })
+      if (active && Array.isArray(skills)) setInstalledSkills(skills)
+    }
+    async function loadServers() {
+      const servers = await client.call<McpServer[]>("mcp.list")
+      if (active && Array.isArray(servers))
+        setMcpServers(
+          servers.filter(
+            (server) =>
+              !server.workspaceId || server.workspaceId === workspaceId,
+          ),
+        )
+    }
+    void loadSkills().catch(() => {})
+    void loadServers().catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [client, workspaceId])
+
+  const slashQuery =
+    mentionQuery === null
+      ? (/(?:^|\s)\/([\w.:/-]*)$/.exec(before)?.[1] ?? null)
+      : null
+  const slashCandidates = useMemo<SlashCandidate[]>(() => {
+    if (slashQuery === null || slashQuery === dismissedSlashQuery) return []
+    const needle = slashQuery.toLowerCase()
+    const candidates: SlashCandidate[] = []
+    function add(
+      source: SlashCandidate["source"],
+      group: string,
+      commands: AcpCommandInfo[],
+    ) {
+      for (const { name, description } of commands) {
+        if (
+          name.toLowerCase().includes(needle) ||
+          description?.toLowerCase().includes(needle)
+        ) {
+          candidates.push({ source, group, name, description })
+        }
+      }
+    }
+    add("agent", t.slashGroupAgent, sessionMeta?.availableCommands ?? [])
+    add("skill", t.slashGroupSkills, installedSkills)
+    add(
+      "mcp",
+      t.slashGroupMcp,
+      mcpServers.map((server) => ({
+        name: `mcp:${server.id}`,
+        description: server.command,
+      })),
+    )
+    add("workbench", t.slashGroupWorkbench, [
+      { name: "diff", description: t.slashCmdDiffDesc },
+      { name: "terminal", description: t.slashCmdTerminalDesc },
+      { name: "clear", description: t.slashCmdClearDesc },
+    ])
+    return candidates
+  }, [
+    slashQuery,
+    dismissedSlashQuery,
+    sessionMeta?.availableCommands,
+    installedSkills,
+    mcpServers,
+    t,
+  ])
+
+  const connectedProviders = useMemo(() => {
+    if (provider && !leadAgent)
+      return [{ providerId: provider, label: provider }]
+    const seen = new Set<string>()
+    const result: Array<{ providerId: string; label: string }> = []
+    for (const id of activeMemberIds) {
+      const agent = activeAgents.find((a) => a.id === id)
+      const providerId = agent?.providerId ?? id
+      if (seen.has(providerId)) {
+        continue
+      }
+      seen.add(providerId)
+      result.push({ providerId, label: agent?.name ?? id })
+    }
+    return result
+  }, [activeAgents, activeMemberIds, provider, leadAgent])
+
+  function applyMention(mention: MentionCandidate) {
+    editorRef.current?.replaceQueryBeforeCaret("@", {
+      kind: mention.kind,
+      id: mention.id,
+      token: `@${mention.label}`,
+      ...(mention.kind === "file"
+        ? { label: mention.name, path: mention.label }
+        : { label: mention.label, providerId: mention.providerId }),
+    })
+  }
+
+  function applySlashCommand(cmd: SlashCandidate) {
+    const editor = editorRef.current
+    if (cmd.source !== "workbench") {
+      editor?.replaceQueryBeforeCaret("/", {
+        kind: "command",
+        source: cmd.source,
+        id: cmd.name,
+        label: cmd.name,
+        token: `/${cmd.name}`,
+      })
+    } else if (cmd.name === "clear") {
+      editor?.clear()
+      setAttachments([])
+      setComposerError(null)
+    } else {
+      editor?.replaceQueryBeforeCaret("/")
+      const target = inspectPath
+        ? {
+            threadId,
+            workspaceId,
+            channelId,
+            title: locationLabel || inspectPath,
+          }
+        : undefined
+      if (cmd.name === "terminal") {
+        toggleBottomTerminal(
+          target && inspectPath ? { ...target, cwd: inspectPath } : undefined,
+        )
+      } else if (target && inspectPath) {
+        setInspector({ ...target, kind: "diff", worktreePath: inspectPath })
+      }
+    }
+    setSlashIndex(0)
+    setDismissedSlashQuery(null)
+    editorRef.current?.focus()
+  }
+
+  function updateSessionConfig(
+    kind: "model" | "mode" | "config",
+    select: DerivedSelect,
+    nextValue: string,
+  ) {
+    if (draftMode) {
+      setSessionMeta((prev) =>
+        prev ? applyOptimisticSessionMeta(prev, kind, select, nextValue) : prev,
+      )
+      return
+    }
+    if (!targetAgentId) {
+      return
+    }
+    const reqMetaKey = metaKey
+    const reqId = configReqRef.current + 1
+    configReqRef.current = reqId
+    const prevMeta = sessionMeta
+    setComposerError(null)
+    setSessionMeta((prev) =>
+      prev ? applyOptimisticSessionMeta(prev, kind, select, nextValue) : prev,
+    )
+    const payload = buildSessionConfigPayload(
+      threadId,
+      targetAgentId,
+      kind,
+      select,
+      nextValue,
+    )
+    void client
+      .call<AcpSessionMeta | null>("acp.setSessionConfig", payload)
+      .then((res) => {
+        if (
+          activeMetaKeyRef.current === reqMetaKey &&
+          configReqRef.current === reqId &&
+          isAcpSessionMeta(res)
+        ) {
+          setSessionMeta(res)
+        }
+      })
+      .catch((cause: unknown) => {
+        if (
+          activeMetaKeyRef.current === reqMetaKey &&
+          configReqRef.current === reqId
+        ) {
+          setSessionMeta(prevMeta)
+          setComposerError(
+            cause instanceof Error && cause.message.trim().length > 0
+              ? cause.message
+              : t.requestFailed,
+          )
+        }
+      })
+  }
+
+  function handleAccessLevelChange(nextLevel: AccessLevel) {
+    if (draftMode) {
+      setDraftAccessLevel({ key: metaKey, level: nextLevel })
+      return
+    }
+    if (!targetAgent) {
+      return
+    }
+    const prevAgent = targetAgent
+    const patch = agentFieldsFromAccessLevel(nextLevel)
+    setComposerError(null)
+    stores.agent.set((prev) =>
+      upsertEntity(prev, {
+        ...prevAgent,
+        ...patch,
+      }),
+    )
+    void client
+      .call<AgentProfile>("agent.update", {
+        agentId: prevAgent.id,
+        ...patch,
+      })
+      .then((updated) => {
+        if (updated && typeof updated === "object" && "id" in updated) {
+          stores.agent.set((prev) => upsertEntity(prev, updated))
+        }
+      })
+      .catch((cause: unknown) => {
+        stores.agent.set((prev) => upsertEntity(prev, prevAgent))
+        setComposerError(
+          cause instanceof Error && cause.message.trim().length > 0
+            ? cause.message
+            : t.requestFailed,
+        )
+      })
+
+    if (rawModeSelect) {
+      const rawModeIds = rawModeSelect.options.map((opt) => opt.value)
+      const nativeModeId = mapAccessLevelToNativeMode(
+        prevAgent.providerId,
+        nextLevel,
+        rawModeIds,
+      )
+      if (nativeModeId && nativeModeId !== rawModeSelect.currentValue) {
+        updateSessionConfig("mode", rawModeSelect, nativeModeId)
+      }
+    }
+  }
+
+  function handleModelChange(nextValue: string) {
+    if (!modelSelect) {
+      return
+    }
+    if (!draftMode && targetAgentId) {
+      writeAgentSessionPrefs(targetAgentId, { modelId: nextValue })
+    }
+    updateSessionConfig("model", modelSelect, nextValue)
+  }
+
+  function handleThoughtLevelChange(nextValue: string) {
+    if (!thoughtLevelSelect) {
+      return
+    }
+    if (!draftMode && targetAgentId) {
+      writeAgentSessionPrefs(targetAgentId, {
+        thoughtLevel: nextValue,
+        ...(thoughtLevelSelect.configId
+          ? { configValues: { [thoughtLevelSelect.configId]: nextValue } }
+          : {}),
+      })
+    }
+    updateSessionConfig("config", thoughtLevelSelect, nextValue)
+  }
+
+  function handleModeChange(nextValue: string) {
+    if (!modeSelect || !rawModeSelect) {
+      return
+    }
+    if (modeSelect.hasDefaultToggle && nextValue === "default") {
+      const rawModeIds = rawModeSelect.options.map((opt) => opt.value)
+      const nativeModeId =
+        (targetAgent
+          ? mapAccessLevelToNativeMode(
+              targetAgent.providerId,
+              effectiveAccessLevel,
+              rawModeIds,
+            )
+          : undefined) ??
+        modeSelect.defaultFallbackModeId ??
+        rawModeSelect.options[0]?.value
+      if (nativeModeId) {
+        updateSessionConfig("mode", rawModeSelect, nativeModeId)
+      }
+      return
+    }
+    updateSessionConfig("mode", rawModeSelect, nextValue)
+  }
+
+  async function submit() {
+    const rawBody = editorRef.current?.getText() ?? body
+    const trimmed = rawBody.trim()
+    if ((trimmed === "" && !staged) || uploading || sending) {
+      return
+    }
+    const snapshot = editorRef.current?.getSnapshot() ?? null
+    const sentAttachments = attachments
+    const sentFileIds = [...fileIds]
+    setSending(true)
+    setComposerError(null)
+    const mentionedAgentIds = extractMentionedAgentIds(
+      trimmed,
+      activeAgents,
+      activeMemberIds,
+      leadAgent?.id,
+    )
+    try {
+      if (draftMode) {
+        if (!onSubmitDraft) throw new Error(t.requestFailed)
+        await onSubmitDraft({
+          body: trimmed,
+          files: sentAttachments.map((a) => a.file),
+          mentionedAgentIds,
+          accessLevel: effectiveAccessLevel,
+          modelId: modelSelect?.currentValue,
+          thoughtLevel: thoughtLevelSelect?.currentValue,
+        })
+      }
+      const attachmentArtifactIds = [
+        ...sentFileIds,
+        ...sentAttachments.flatMap((a) => (a.artifactId ? [a.artifactId] : [])),
+      ]
+      editorRef.current?.clear()
+      setBody("")
+      setBefore("")
+      setFileIds(new Set())
+      setDismissedQuery(null)
+      setDismissedSlashQuery(null)
+      setAttachments((current) =>
+        current.filter((a) => !sentAttachments.includes(a)),
+      )
+      if (draftMode) return
+      await client.call("channels.postHumanMessage", {
+        threadId,
+        body: trimmed,
+        mode: running ? "steer" : "queue",
+        ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
+        ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
+      })
+    } catch (cause) {
+      if (draftMode || (editorRef.current?.getText() ?? "").trim() === "") {
+        if (snapshot) {
+          editorRef.current?.restoreSnapshot(snapshot)
+        } else {
+          editorRef.current?.setText(rawBody)
+        }
+        setBody(rawBody)
+        setFileIds(new Set(sentFileIds))
+        setAttachments((current) =>
+          !draftMode && current.length ? current : sentAttachments,
+        )
+      }
+      setComposerError(
+        cause instanceof Error && cause.message.trim().length > 0
+          ? cause.message
+          : t.requestFailed,
+      )
+    } finally {
+      setSending(false)
+    }
+  }
+
+  function onComposerKeyDown(event: KeyboardEvent) {
+    // CJK IME guard (Red Line #6): an IME selection Enter must never
+    // pick a mention or submit the message.
+    if (isImeCompositionKey(event)) {
+      return
+    }
+    if (mentionCandidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault()
+        setMentionIndex((i) => (i + 1) % mentionCandidates.length)
+        return
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault()
+        setMentionIndex(
+          (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
+        )
+        return
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault()
+        const selected =
+          mentionCandidates[
+            Math.min(mentionIndex, mentionCandidates.length - 1)
+          ] ?? mentionCandidates[0]
+        if (selected) {
+          applyMention(selected)
+        }
+        return
+      }
+      if (event.key === "Escape") {
+        event.preventDefault()
+        setDismissedQuery(mentionQuery)
+        return
+      }
+    }
+    if (slashCandidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault()
+        setSlashIndex((i) => (i + 1) % slashCandidates.length)
+        return
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault()
+        setSlashIndex(
+          (i) => (i - 1 + slashCandidates.length) % slashCandidates.length,
+        )
+        return
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault()
+        const selected =
+          slashCandidates[Math.min(slashIndex, slashCandidates.length - 1)] ??
+          slashCandidates[0]
+        if (selected) {
+          applySlashCommand(selected)
+        }
+        return
+      }
+      if (event.key === "Escape") {
+        event.preventDefault()
+        setDismissedSlashQuery(slashQuery)
+        return
+      }
+    }
+    if (
+      event.key === "Enter" &&
+      (preferences.sendKey === "mod-enter"
+        ? event.metaKey || event.ctrlKey
+        : !event.shiftKey)
+    ) {
+      event.preventDefault()
+      void submit()
+    }
+  }
+
+  async function uploadFile(file: File) {
+    const id =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `att_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    setAttachments((prev) => [...prev, { id, file }])
+    if (draftMode) return
+    try {
+      const artifact = await client.uploadAttachment(file, {
+        workspaceId,
+        threadId,
+        kind: file.type.startsWith("image/") ? "image" : "file",
+        label: file.name,
+        filename: file.name,
+      })
+      if (!mountedRef.current) return
+      setAttachments((prev) =>
+        file.type.startsWith("image/")
+          ? prev.map((a) =>
+              a.id === id ? { ...a, artifactId: artifact.id } : a,
+            )
+          : prev.filter((a) => a.id !== id),
+      )
+      if (!file.type.startsWith("image/")) {
+        const path =
+          (file as File & { path?: string }).path || artifact.uri || file.name
+        editorRef.current?.insertChip({
+          kind: "file",
+          id,
+          label: file.name,
+          path,
+          token: artifact.uri || path,
+          artifactId: artifact.id,
+        })
+      }
+    } catch (cause) {
+      setComposerError(
+        cause instanceof Error && cause.message.trim().length > 0
+          ? cause.message
+          : t.requestFailed,
+      )
+      setAttachments((prev) => prev.filter((a) => a.id !== id))
+    }
+  }
+  function intake(files: File[]) {
+    setComposerError(null)
+    for (const file of files) void uploadFile(file)
+  }
+  const locationLabel = worktreePath
+    ? `wt/${worktreePath.split("/").pop()}`
+    : workspacePath
+      ? (workspacePath.split("/").pop() ?? workspacePath)
+      : null
+
+  return (
+    <div
+      inert={draftMode && sending}
+      className={`shrink-0 bg-surface ${
+        draftMode ? "w-full" : compact ? "px-3 pb-3 pt-2" : "px-8 pb-4 pt-2"
+      }`}
+    >
+      <div className="mx-auto flex w-full max-w-[820px] flex-col gap-2">
+        {activeDelegatedTasks.length > 0 && latestActiveTask ? (
+          <button
+            className="inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-full bg-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)] transition-colors hover:bg-hover hover:text-ink-primary"
+            data-testid="running-subagents-pill"
+            onClick={() => {
+              const taskWorktree = latestActiveTask.worktreeId
+                ? worktrees.find((wt) => wt.id === latestActiveTask.worktreeId)
+                : undefined
+              setInspector({
+                kind: "subagent",
+                taskId: latestActiveTask.id,
+                childThreadId: latestActiveTask.childThreadId,
+                parentThreadId: latestActiveTask.parentThreadId,
+                title: latestActiveTask.title,
+                workspaceId: latestActiveTask.workspaceId,
+                channelId,
+                ...(taskWorktree?.path
+                  ? { worktreePath: taskWorktree.path }
+                  : {}),
+              })
+            }}
+            type="button"
+          >
+            <span
+              aria-hidden
+              className="h-1.5 w-1.5 shrink-0 animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
+              style={{
+                background:
+                  hasWaitingQuestion || hasWaitingChildGate
+                    ? "var(--status-warn-dot)"
+                    : "var(--status-run-dot)",
+              }}
+            />
+            <span>{t.subagentsRunning(activeDelegatedTasks.length)}</span>
+          </button>
+        ) : null}
+
+        <fieldset
+          data-testid="composer-dropzone"
+          onDragEnter={(event) => {
+            if (
+              event.dataTransfer.types?.includes("Files") ||
+              event.dataTransfer.files?.length
+            ) {
+              event.preventDefault()
+              setDragging(true)
+            }
+          }}
+          onDragOver={(event) => {
+            if (
+              event.dataTransfer.types?.includes("Files") ||
+              event.dataTransfer.files?.length
+            ) {
+              event.preventDefault()
+              event.dataTransfer.dropEffect = "copy"
+              setDragging(true)
+            }
+          }}
+          onDragLeave={(event) => {
+            if (
+              event.relatedTarget instanceof Node &&
+              event.currentTarget.contains(event.relatedTarget)
+            )
+              return
+            setDragging(false)
+          }}
+          onDrop={(event) => {
+            setDragging(false)
+            if (!event.dataTransfer.files?.length) return
+            event.preventDefault()
+            intake(Array.from(event.dataTransfer.files))
+          }}
+          className="relative min-w-0 rounded-[var(--r-composer)] bg-surface shadow-composer transition-shadow focus-within:shadow-[0_0_0_1px_var(--accent-bg),0_6px_20px_-6px_rgba(104,103,137,0.22)]"
+        >
+          {dragging && (
+            <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-[var(--r-composer)] border border-dashed border-accent bg-accent-soft/90 text-sm text-accent-text">
+              {t.dropFilesHint}
+            </div>
+          )}
+          {mentionCandidates.length > 0 ? (
+            <div
+              className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-[10px] bg-surface p-1 shadow-sheet"
+              data-testid="mention-menu"
+              role="listbox"
+            >
+              {agentMentions.length > 0 ? (
+                <>
+                  <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-muted">
+                    {t.agents}
+                  </div>
+                  {agentMentions.map((mention, index) => {
+                    const selected =
+                      index ===
+                      Math.min(mentionIndex, mentionCandidates.length - 1)
+                    return (
+                      <button
+                        aria-selected={selected}
+                        className={`flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                          selected
+                            ? "bg-hover text-ink-primary"
+                            : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                        }`}
+                        key={`agent:${mention.id}`}
+                        onClick={() => applyMention(mention)}
+                        onMouseEnter={() => setMentionIndex(index)}
+                        role="option"
+                        type="button"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <AgentAvatar
+                            avatar={mention.avatar}
+                            name={mention.label}
+                            providerId={mention.providerId}
+                            ringBg="var(--bg-surface)"
+                            size="sm"
+                          />
+                          <span className="truncate font-medium text-ink-primary">
+                            {mention.label}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[11px] text-ink-muted">
+                          {mention.permissionPolicy === "readonly"
+                            ? t.accessReadonly
+                            : mention.description || mention.providerId}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </>
+              ) : null}
+              {fileMentions.length > 0 ? (
+                <>
+                  <div
+                    className={`px-2.5 pb-0.5 text-[10.5px] font-medium uppercase tracking-wide text-ink-muted ${
+                      agentMentions.length > 0
+                        ? "mt-1 border-t border-hairline pt-1.5"
+                        : "pt-1"
+                    }`}
+                  >
+                    {t.files}
+                  </div>
+                  {fileMentions.map((mention, offset) => {
+                    const dir = mention.label
+                      .slice(0, -mention.name.length)
+                      .replace(/[\\/]$/, "")
+                    const index = agentMentions.length + offset
+                    const selected =
+                      index ===
+                      Math.min(mentionIndex, mentionCandidates.length - 1)
+                    return (
+                      <button
+                        aria-selected={selected}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                          selected
+                            ? "bg-hover text-ink-primary"
+                            : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                        }`}
+                        key={`file:${mention.id}`}
+                        onClick={() => applyMention(mention)}
+                        onMouseEnter={() => setMentionIndex(index)}
+                        role="option"
+                        type="button"
+                      >
+                        <span className="truncate font-mono text-ink-primary">
+                          {mention.name}
+                        </span>
+                        {dir && (
+                          <span className="truncate text-[11px] text-ink-muted">
+                            {dir}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </>
+              ) : null}
+            </div>
+          ) : slashCandidates.length > 0 ? (
+            <div
+              className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[260px] overflow-y-auto rounded-[10px] border border-hairline bg-surface p-1 shadow-popover"
+              data-testid="slash-menu"
+              role="listbox"
+            >
+              {slashCandidates.map((cmd, index) => {
+                const selected =
+                  index === Math.min(slashIndex, slashCandidates.length - 1)
+                return (
+                  <Fragment key={`${cmd.source}:${cmd.name}`}>
+                    {slashCandidates[index - 1]?.source !== cmd.source && (
+                      <div className="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-ink-muted">
+                        {cmd.group}
+                      </div>
+                    )}
+                    <button
+                      aria-selected={selected}
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                        selected
+                          ? "bg-hover text-ink-primary"
+                          : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                      }`}
+                      ref={
+                        selected
+                          ? (node) =>
+                              node?.scrollIntoView?.({ block: "nearest" })
+                          : undefined
+                      }
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => applySlashCommand(cmd)}
+                      onMouseEnter={() => setSlashIndex(index)}
+                      role="option"
+                      type="button"
+                    >
+                      <span className="shrink-0 font-mono font-medium text-ink-primary">
+                        /{cmd.name}
+                      </span>
+                      {cmd.description ? (
+                        <span className="truncate text-[11.5px] text-ink-muted">
+                          {cmd.description}
+                        </span>
+                      ) : null}
+                    </button>
+                  </Fragment>
+                )
+              })}
+            </div>
+          ) : null}
+
+          <div
+            className={`flex flex-col ${
+              compact ? "gap-2 px-3 pb-2 pt-2.5" : "gap-2.5 px-4 pb-2.5 pt-3.5"
+            }`}
+          >
+            {draftMode &&
+              attachments
+                .filter((a) => !a.file.type.startsWith("image/"))
+                .map(({ file, id }) => (
+                  <button
+                    type="button"
+                    className="w-fit max-w-full truncate rounded-md bg-subtle px-2 text-xs"
+                    key={id}
+                    title={t.removeAttachment}
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((a) => a.id !== id))
+                    }
+                  >
+                    {file.name} ×
+                  </button>
+                ))}
+            <ComposerImageThumbnails
+              images={images}
+              onRemove={(id) =>
+                setAttachments((prev) => prev.filter((a) => a.id !== id))
+              }
+            />
+
+            {composerError !== null ? (
+              <div
+                className="rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg"
+                data-testid="composer-error"
+                role="alert"
+              >
+                {composerError}
+              </div>
+            ) : null}
+
+            <RichComposerEditor
+              ref={editorRef}
+              placeholder={placeholder ?? t.composerPlaceholder}
+              onFilesChange={setFileIds}
+              onChange={(text, prefix) => {
+                setBody(text)
+                setBefore(prefix)
+                setMentionIndex(0)
+                setDismissedQuery(null)
+                setSlashIndex(0)
+                setDismissedSlashQuery(null)
+              }}
+              onKeyDown={onComposerKeyDown}
+              onPaste={intake}
+            />
+
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <div className="flex min-w-0 shrink-0 items-center gap-1">
+                <button
+                  aria-label={t.attachFile}
+                  className="inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+                  onClick={() => fileInputRef.current?.click()}
+                  title={t.attachFile}
+                  type="button"
+                >
+                  <svg
+                    aria-hidden
+                    fill="none"
+                    height="15"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    viewBox="0 0 16 16"
+                    width="15"
+                  >
+                    <path d="M8 3.2v9.6M3.2 8h9.6" strokeLinecap="round" />
+                  </svg>
+                </button>
+                <Select
+                  align="left"
+                  ariaLabel={t.accessLevel}
+                  disabled={!draftMode && !targetAgent}
+                  onChange={handleAccessLevelChange}
+                  options={accessOptions}
+                  placement="top"
+                  size="sm"
+                  testId="composer-access-select"
+                  title={t.accessLevel}
+                  triggerClassName="h-[26px]"
+                  value={effectiveAccessLevel}
+                  variant="ghost"
+                />
+                {uploading ? (
+                  <span className="px-1 text-[11px] text-ink-muted">…</span>
+                ) : pending && !running ? (
+                  <StatusBadge kind="needs-you" label={t.waitingGate} />
+                ) : null}
+              </div>
+
+              <div className="flex min-w-0 items-center justify-end gap-1.5">
+                {modelSelect ? (
+                  <Select
+                    align="right"
+                    ariaLabel={t.model}
+                    onChange={handleModelChange}
+                    options={modelSelect.options}
+                    placement="top"
+                    size="sm"
+                    testId="composer-model-select"
+                    title={t.model}
+                    triggerClassName="max-w-[160px]"
+                    value={modelSelect.currentValue}
+                    variant="ghost"
+                  />
+                ) : null}
+                {thoughtLevelSelect ? (
+                  <Select
+                    align="right"
+                    ariaLabel={thoughtLevelSelect.label}
+                    onChange={handleThoughtLevelChange}
+                    options={thoughtLevelSelect.options}
+                    placement="top"
+                    size="sm"
+                    testId="composer-thought-select"
+                    title={thoughtLevelSelect.label}
+                    triggerClassName="max-w-[140px]"
+                    value={thoughtLevelSelect.currentValue}
+                    variant="ghost"
+                  />
+                ) : null}
+                {!draftMode && modeSelect ? (
+                  <Select
+                    align="right"
+                    ariaLabel={t.mode}
+                    disabled={
+                      targetAgent?.permissionPolicy === "readonly" &&
+                      modeSelect.options.length <= 1
+                    }
+                    onChange={handleModeChange}
+                    options={modeSelect.options}
+                    placement="top"
+                    size="sm"
+                    testId="composer-mode-select"
+                    title={t.mode}
+                    triggerClassName="max-w-[160px]"
+                    value={modeSelect.currentValue}
+                    variant="ghost"
+                  />
+                ) : null}
+                {draftMode && draftTargetSlot !== undefined ? (
+                  draftTargetSlot
+                ) : leadAgent ? (
+                  <span className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-ink-primary">
+                    <AgentAvatar
+                      avatar={leadAgent.avatar}
+                      name={leadAgent.name}
+                      providerId={leadAgent.providerId}
+                      ringBg="var(--bg-surface)"
+                      size="sm"
+                    />
+                    <span>
+                      {isSubagent
+                        ? `${t.subagent} · `
+                        : leadAgentId
+                          ? `${t.lead} · `
+                          : ""}
+                      {leadAgent.name}
+                    </span>
+                  </span>
+                ) : null}
+                <button
+                  aria-label={t.send}
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+                    canSend
+                      ? "cursor-pointer bg-accent text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.10)] hover:bg-accent-hover active:scale-[0.98]"
+                      : "cursor-not-allowed bg-subtle text-ink-muted shadow-none"
+                  }`}
+                  data-testid="composer-send"
+                  disabled={!canSend}
+                  onClick={() => {
+                    void submit()
+                  }}
+                  type="button"
+                >
+                  <svg
+                    aria-hidden
+                    fill="none"
+                    height="15"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    viewBox="0 0 16 16"
+                    width="15"
+                  >
+                    <path
+                      d="M8 12.5V3.5M4.2 7.2L8 3.5l3.8 3.7"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            className={`flex items-center justify-between gap-2 rounded-b-[var(--r-composer)] border-t border-hairline bg-tray text-[12px] text-ink-secondary ${
+              compact ? "px-3 py-1.5" : "px-4 py-2"
+            }`}
+          >
+            {inspectPath && locationLabel ? (
+              <button
+                className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
+                onClick={() =>
+                  setInspector({
+                    kind: "diff",
+                    worktreePath: inspectPath,
+                    title: locationLabel,
+                    threadId,
+                    workspaceId,
+                    channelId,
+                  })
+                }
+                type="button"
+              >
+                <svg
+                  aria-hidden
+                  className="shrink-0"
+                  fill="none"
+                  height="14"
+                  stroke="var(--m-teal)"
+                  strokeWidth="1.4"
+                  viewBox="0 0 16 16"
+                  width="14"
+                >
+                  <path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h3l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+                </svg>
+                <span className="truncate">
+                  {t.workIn}{" "}
+                  <strong className="font-mono font-medium text-ink-primary">
+                    {locationLabel}
+                  </strong>
+                </span>
+              </button>
+            ) : (
+              <span />
+            )}
+            {draftMode && draftFooterSlot}
+            {running && !compact ? (
+              <span className="truncate text-[11px] text-ink-muted">
+                {t.steerNote}
+              </span>
+            ) : null}
+            <div className="inline-flex shrink-0 items-center gap-2">
+              {!compact ? <span>{t.connectedAcp}</span> : null}
+              <span className="inline-flex items-center gap-1.5">
+                {connectedProviders.map((entry) => (
+                  <AgentIcon
+                    agentId={entry.providerId}
+                    key={entry.providerId}
+                    label={entry.label}
+                    size="14"
+                  />
+                ))}
+              </span>
+            </div>
+          </div>
+        </fieldset>
+
+        <input
+          multiple
+          hidden
+          onChange={(event) => {
+            intake(Array.from(event.target.files ?? []))
+            event.target.value = ""
+          }}
+          ref={fileInputRef}
+          type="file"
+        />
+        {daemon.state === "offline" || daemon.state === "auth_failed" ? (
+          <div className="text-center text-[12px] text-ink-muted">
+            {daemon.state === "auth_failed" ? t.authFailed : t.connectPrompt}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,429 @@
+import type { IncomingMessage } from "node:http"
+import type { Duplex } from "node:stream"
+import type { ArtifactRef, StoreDomainEvent } from "@heph/protocol"
+import type { HephStore } from "@heph/store"
+import { Context, Service } from "cordis"
+import type { ZodType } from "zod"
+
+export type Logger = (message: string, error?: unknown) => void
+
+export const defaultLogger: Logger = (message, error) => {
+  const detail =
+    error instanceof Error
+      ? error.message
+      : error === undefined
+        ? ""
+        : String(error)
+  console.error(`[heph-work] ${message}${detail ? `: ${detail}` : ""}`)
+}
+
+export interface HttpRouteResponse {
+  status: number
+  headers?: Record<string, string>
+  body?: string | Uint8Array
+}
+
+export type HttpRequestHandler = (
+  req: IncomingMessage,
+) => HttpRouteResponse | Promise<HttpRouteResponse>
+
+/** Invoked strictly after Bearer auth verification of the upgrade request. */
+export type WsUpgradeHandler = (
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+) => void
+
+export interface HttpRouteSpec {
+  /** Defaults to `"http"`. */
+  kind?: "http" | "ws"
+  /**
+   * Route matching: `"exact"` (default) or `"prefix"`. Prefix routes match
+   * the path itself and everything under it (`/p` matches `/p` and `/p/x`,
+   * never `/p-x`). Only meaningful for `kind: "http"`.
+   */
+  match?: "exact" | "prefix"
+  /**
+   * Verb, uppercased. Required for exact http routes; prefix http routes
+   * default to the wildcard `"*"`. Ignored for `"ws"`.
+   */
+  method?: string
+  path: string
+  handler: HttpRequestHandler | WsUpgradeHandler
+}
+
+interface PrefixRoute {
+  method: string
+  path: string
+  handler: HttpRequestHandler
+}
+
+/** `Q` matches prefix `P` iff `Q === P` or `Q` lives strictly under `P`. */
+function prefixMatches(prefix: string, path: string): boolean {
+  return (
+    path === prefix ||
+    path.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`)
+  )
+}
+
+export class HttpRouteRegistryService extends Service {
+  private readonly httpRoutes = new Map<string, HttpRequestHandler>()
+  private readonly prefixRoutes: PrefixRoute[] = []
+  private readonly wsRoutes = new Map<string, WsUpgradeHandler>()
+
+  constructor(ctx: Context) {
+    super(ctx, "http")
+  }
+
+  register(spec: HttpRouteSpec): void {
+    const kind = spec.kind ?? "http"
+    if (kind === "http") {
+      const match = spec.match ?? "exact"
+      const handler = spec.handler as HttpRequestHandler
+      if (match === "prefix") {
+        const method = spec.method?.toUpperCase() ?? "*"
+        if (
+          this.prefixRoutes.some(
+            (route) => route.method === method && route.path === spec.path,
+          )
+        ) {
+          throw new Error(
+            `duplicate http route "prefix ${method} ${spec.path}"`,
+          )
+        }
+        const route: PrefixRoute = { method, path: spec.path, handler }
+        this.prefixRoutes.push(route)
+        this.ctx.effect(
+          () => () => {
+            const index = this.prefixRoutes.indexOf(route)
+            if (index >= 0) this.prefixRoutes.splice(index, 1)
+          },
+          `http.register(prefix ${method} ${spec.path})`,
+        )
+        return
+      }
+      const method = spec.method?.toUpperCase()
+      if (!method) {
+        throw new Error(`http route "${spec.path}" requires a method`)
+      }
+      const key = `${method} ${spec.path}`
+      if (this.httpRoutes.has(key)) {
+        throw new Error(`duplicate http route "${key}"`)
+      }
+      this.httpRoutes.set(key, handler)
+      this.ctx.effect(
+        () => () => {
+          this.httpRoutes.delete(key)
+        },
+        `http.register(${key})`,
+      )
+      return
+    }
+    if (this.wsRoutes.has(spec.path)) {
+      throw new Error(`duplicate ws route "${spec.path}"`)
+    }
+    const handler = spec.handler as WsUpgradeHandler
+    this.wsRoutes.set(spec.path, handler)
+    this.ctx.effect(
+      () => () => {
+        this.wsRoutes.delete(spec.path)
+      },
+      `ws.register(${spec.path})`,
+    )
+  }
+
+  has(method: string, path: string): boolean {
+    return this.lookup(method, path) !== undefined
+  }
+
+  hasWs(path: string): boolean {
+    return this.wsRoutes.has(path)
+  }
+
+  /**
+   * Exact-over-prefix and method-over-wildcard precedence:
+   * `METHOD path` → `"* path"` → longest matching `METHOD` prefix →
+   * longest matching `"*"` prefix.
+   */
+  lookup(method: string, path: string): HttpRequestHandler | undefined {
+    const verb = method.toUpperCase()
+    const exact = this.httpRoutes.get(`${verb} ${path}`)
+    if (exact !== undefined) return exact
+    const exactStar = this.httpRoutes.get(`* ${path}`)
+    if (exactStar !== undefined) return exactStar
+    let matched: PrefixRoute | undefined
+    for (const route of this.prefixRoutes) {
+      if (!prefixMatches(route.path, path)) continue
+      if (route.method !== verb && route.method !== "*") continue
+      if (matched === undefined) {
+        matched = route
+        continue
+      }
+      // A concrete-verb route beats a `"*"` route; then longer path wins.
+      const routeConcrete = route.method === verb ? 1 : 0
+      const matchedConcrete = matched.method === verb ? 1 : 0
+      if (routeConcrete !== matchedConcrete) {
+        if (routeConcrete > matchedConcrete) matched = route
+        continue
+      }
+      if (route.path.length > matched.path.length) matched = route
+    }
+    return matched?.handler
+  }
+
+  lookupWs(path: string): WsUpgradeHandler | undefined {
+    return this.wsRoutes.get(path)
+  }
+}
+
+export interface RpcMethodSpec {
+  method: string
+  /** Optional zod schema validated against `params` at dispatch time. */
+  inputSchema?: ZodType
+  handler: (params: unknown) => unknown | Promise<unknown>
+}
+
+export class RpcMethodNotFoundError extends Error {
+  constructor(method: string) {
+    super(`rpc method "${method}" is not registered`)
+    this.name = "RpcMethodNotFoundError"
+  }
+}
+
+export class RpcRegistryService extends Service {
+  private readonly methods = new Map<string, RpcMethodSpec>()
+
+  constructor(ctx: Context) {
+    super(ctx, "rpc")
+  }
+
+  register(spec: RpcMethodSpec): void {
+    if (!spec.method) {
+      throw new Error("rpc method spec requires a method name")
+    }
+    if (this.methods.has(spec.method)) {
+      throw new Error(`duplicate rpc method "${spec.method}"`)
+    }
+    this.methods.set(spec.method, spec)
+    this.ctx.effect(
+      () => () => {
+        this.methods.delete(spec.method)
+      },
+      `rpc.register(${spec.method})`,
+    )
+  }
+
+  has(method: string): boolean {
+    return this.methods.has(method)
+  }
+
+  list(): string[] {
+    return [...this.methods.keys()].sort()
+  }
+
+  async dispatch(method: string, params: unknown): Promise<unknown> {
+    const spec = this.methods.get(method)
+    if (!spec) {
+      throw new RpcMethodNotFoundError(method)
+    }
+    const validated = spec.inputSchema ? spec.inputSchema.parse(params) : params
+    return await spec.handler(validated)
+  }
+}
+
+export interface McpServerSpec {
+  id: string
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+  /** Unset means the spec applies to every workspace. */
+  workspaceId?: string
+}
+
+export class McpRegistryService extends Service {
+  private readonly specs = new Map<string, McpServerSpec>()
+
+  constructor(ctx: Context) {
+    super(ctx, "mcpRegistry")
+  }
+
+  register(spec: McpServerSpec): void {
+    if (this.specs.has(spec.id)) {
+      throw new Error(`duplicate mcp server "${spec.id}"`)
+    }
+    this.specs.set(spec.id, spec)
+    this.ctx.effect(
+      () => () => {
+        this.specs.delete(spec.id)
+      },
+      `mcpRegistry.register(${spec.id})`,
+    )
+  }
+
+  upsert(spec: McpServerSpec): void {
+    this.specs.set(spec.id, spec)
+  }
+
+  remove(id: string): boolean {
+    return this.specs.delete(id)
+  }
+
+  listAll(): McpServerSpec[] {
+    return [...this.specs.values()]
+  }
+
+  /** Global specs plus the specs scoped to `workspaceId`. */
+  listForWorkspace(workspaceId: string): McpServerSpec[] {
+    return [...this.specs.values()].filter(
+      (spec) =>
+        spec.workspaceId === undefined || spec.workspaceId === workspaceId,
+    )
+  }
+}
+
+export interface ArtifactAttachInput {
+  workspaceId: string
+  threadId: string
+  turnId?: string
+  kind: string
+  label: string
+  uri: string
+  metadata?: unknown
+}
+
+/** Thin seam over the persisted artifact repository. */
+export class ArtifactService extends Service {
+  private readonly store: HephStore
+
+  constructor(ctx: Context, store: HephStore) {
+    super(ctx, "artifacts")
+    this.store = store
+  }
+
+  attach(input: ArtifactAttachInput): ArtifactRef {
+    return this.store.artifacts.attach(input)
+  }
+
+  listByThread(threadId: string): ArtifactRef[] {
+    return this.store.artifacts.listByThread(threadId)
+  }
+}
+
+export type GateHook = (event: StoreDomainEvent) => void | Promise<void>
+
+/**
+ * Observers-only gate seam. Hooks fire on gate lifecycle domain events;
+ * there is deliberately NO resolve surface — `gate.resolve` is
+ * human-only at the store layer (Red Line #4).
+ */
+export class GateRegistryService extends Service {
+  private readonly store: HephStore
+  private readonly logger: Logger
+
+  constructor(ctx: Context, store: HephStore, logger: Logger = defaultLogger) {
+    super(ctx, "gates")
+    this.store = store
+    this.logger = logger
+  }
+
+  registerHook(hook: GateHook): () => void {
+    const unsubscribe = this.store.events.subscribe((event) => {
+      if (
+        event.type !== "gate.raised" &&
+        event.type !== "gate.resolved" &&
+        event.type !== "gate.cancelled"
+      ) {
+        return
+      }
+      try {
+        const result = hook(event)
+        if (result instanceof Promise) {
+          result.catch((error) => {
+            this.logger(`gate hook rejected for ${event.type}`, error)
+          })
+        }
+      } catch (error) {
+        this.logger(`gate hook threw for ${event.type}`, error)
+      }
+    })
+    this.ctx.effect(() => unsubscribe, "gates.registerHook")
+    return unsubscribe
+  }
+}
+
+/**
+ * A browser-runnable client plugin entry. Ids and URLs are opaque to the
+ * kernel — registrars (bundled or third-party plugins) decide what the
+ * URL serves and what `config` carries.
+ */
+export interface ClientPluginEntry {
+  /** Unique entry id; duplicates throw. */
+  id: string
+  /** Absolute path or daemon-relative URL of the loadable ES module. */
+  url: string
+  /** Opaque config handed to the mounted component as plugin config. */
+  config?: unknown
+}
+
+/**
+ * Registry of browser client plugin entries (extension seam 6). Host
+ * plugins register the entry URLs the workbench should load after it
+ * connects; entries are read by the daemon over a read-only RPC and
+ * mounted on the client Cordis kernel. Registrations are reversible
+ * `ctx.effect`s, mirroring `HttpRouteRegistryService`.
+ */
+export class ClientPluginRegistryService extends Service {
+  private readonly entries = new Map<string, ClientPluginEntry>()
+
+  constructor(ctx: Context) {
+    super(ctx, "clientPlugins")
+  }
+
+  register(entry: ClientPluginEntry): void {
+    if (this.entries.has(entry.id)) {
+      throw new Error(`duplicate client plugin entry "${entry.id}"`)
+    }
+    this.entries.set(entry.id, entry)
+    this.ctx.effect(
+      () => () => {
+        this.entries.delete(entry.id)
+      },
+      `clientPlugins.register(${entry.id})`,
+    )
+  }
+
+  /** Frozen snapshot in registration order (stable for RPC responses). */
+  list(): ClientPluginEntry[] {
+    return [...this.entries.values()]
+  }
+}
+
+/**
+ * The realm-root context. Cordis 4 rc scopes service provisions to the
+ * providing plugin's own fiber, and `locate()` walks parent fibers only
+ * — a sibling plugin reading `ctx.acp` throws. `Service.provide()`
+ * allocates each service's isolation key on the realm root with a
+ * realm-wide store, so reading through the ROOT context resolves
+ * sibling-provided services without `inject` declarations and without
+ * throwing (`_getImpl(prop, false)` on the root fiber). Falls back to
+ * the given context when it is already the root.
+ */
+export function rootContext(ctx: Context): Context {
+  const root = (ctx as unknown as Record<PropertyKey, unknown>)[
+    (Context as unknown as { root: PropertyKey }).root
+  ]
+  return typeof root === "object" && root !== null ? (root as Context) : ctx
+}
+
+declare module "cordis" {
+  interface Context {
+    store: HephStore
+    logger: Logger
+    http: HttpRouteRegistryService
+    rpc: RpcRegistryService
+    mcpRegistry: McpRegistryService
+    artifacts: ArtifactService
+    gates: GateRegistryService
+    clientPlugins: ClientPluginRegistryService
+  }
+}

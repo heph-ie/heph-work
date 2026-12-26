@@ -1,0 +1,26 @@
+{
+  "name": "heph-work",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "packageManager": "pnpm@12.30.1",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && pnpm -r --if-present typecheck",
+    "lint": "biome check .",
+    "build": "tsc --noEmit && pnpm -r --if-present build",
+    "check:boundaries": "node scripts/check-dep-boundaries.mjs",
+    "test:e2e": "playwright test --config tests/e2e/playwright.config.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@playwright/test": "^1.58.2",
+    "typescript": "~5.9.3",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  }
+}

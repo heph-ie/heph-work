@@ -1,0 +1,2709 @@
+import { randomUUID } from "node:crypto"
+import type { DatabaseSync, StatementSync } from "node:sqlite"
+import {
+  AgentAvatarSchema,
+  type AgentProfile,
+  AgentProfileSchema,
+  type AgentTemplate,
+  AgentTemplateSchema,
+  type ArtifactRef,
+  ArtifactRefSchema,
+  type Channel,
+  ChannelSchema,
+  type ContextHandoff,
+  ContextHandoffDeliveryStatusSchema,
+  ContextHandoffSchema,
+  ContextHandoffStrategySchema,
+  type DecisionGate,
+  DecisionGateSchema,
+  type DelegatedQuestion,
+  DelegatedQuestionAnsweredBySchema,
+  DelegatedQuestionSchema,
+  type DelegatedTask,
+  DelegatedTaskCompletionWakeSchema,
+  DelegatedTaskIsolationSchema,
+  DelegatedTaskModeSchema,
+  DelegatedTaskSchema,
+  DelegatedTaskStatusSchema,
+  GateOptionSchema,
+  HostToolsPolicySchema,
+  isTerminalDelegatedTaskStatus,
+  type MemberSession,
+  MemberSessionSchema,
+  type Message,
+  MessageSchema,
+  type OutboxAction,
+  type OutboxStatus,
+  PermissionPolicySchema,
+  PromptBlockSchema,
+  type StoreDomainEvent,
+  StoreDomainEventSchema,
+  type Thread,
+  ThreadSchema,
+  type Turn,
+  type TurnEvent,
+  TurnEventSchema,
+  TurnSchema,
+  transitionOutbox,
+  type Workspace,
+  WorkspaceSchema,
+  type Worktree,
+  WorktreeSchema,
+} from "@heph/protocol"
+import { z } from "zod"
+import {
+  EFFECT_LANES,
+  type EffectLane,
+  type EffectWorkerPool,
+} from "./effect-worker.js"
+
+export function now(): string {
+  return new Date().toISOString()
+}
+
+export type Row = Record<string, unknown>
+
+/** Coerce an optional TEXT column value into `string | undefined`. */
+export function opt(value: unknown): string | undefined {
+  return value === null || value === undefined ? undefined : String(value)
+}
+
+/** Parse a JSON TEXT column value, treating SQL NULL as `undefined`. */
+export function jparse<T>(value: unknown): T | undefined {
+  if (value === null || value === undefined) {
+    return undefined
+  }
+  return JSON.parse(String(value)) as T
+}
+
+/** Serialize an optional JSON payload for a TEXT column. */
+export function jstr(value: unknown): string | null {
+  if (value === undefined) {
+    return null
+  }
+  return JSON.stringify(value)
+}
+
+export class StatementCache {
+  private readonly statements = new Map<string, StatementSync>()
+
+  constructor(private readonly db: DatabaseSync) {}
+
+  sql(text: string): StatementSync {
+    let statement = this.statements.get(text)
+    if (!statement) {
+      statement = this.db.prepare(text)
+      this.statements.set(text, statement)
+    }
+    return statement
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Row mappers: SQLite rows -> @heph/protocol entity snapshots. Values are
+// trusted on read because every write path parses through the entity schema.
+// ---------------------------------------------------------------------------
+
+export function mapWorkspace(row: Row): Workspace {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    rootPath: String(row.root_path),
+    createdAt: String(row.created_at),
+  }
+}
+
+export function mapAgentTemplate(row: Row): AgentTemplate {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    providerId: String(row.provider_id),
+    description: opt(row.description),
+    systemPrompt: opt(row.system_prompt),
+    avatar: jparse<AgentTemplate["avatar"]>(row.avatar),
+    permissionPolicy:
+      row.permission_policy as AgentTemplate["permissionPolicy"],
+    hostToolsPolicy: opt(
+      row.host_tools_policy,
+    ) as AgentTemplate["hostToolsPolicy"],
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  }
+}
+
+export function mapAgent(row: Row): AgentProfile {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    templateId: opt(row.template_id),
+    name: String(row.name),
+    providerId: String(row.provider_id),
+    description: opt(row.description),
+    systemPrompt: opt(row.system_prompt),
+    avatar: jparse<AgentProfile["avatar"]>(row.avatar),
+    permissionPolicy: row.permission_policy as AgentProfile["permissionPolicy"],
+    hostToolsPolicy: opt(
+      row.host_tools_policy,
+    ) as AgentProfile["hostToolsPolicy"],
+    createdAt: String(row.created_at),
+    updatedAt: opt(row.updated_at),
+    archivedAt: opt(row.archived_at),
+  }
+}
+
+export function mapChannel(row: Row, memberAgentIds: string[]): Channel {
+  // Note: ChannelSchema intentionally carries no `createdAt` snapshot field.
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    kind: row.kind as Channel["kind"],
+    name: String(row.name),
+    leadAgentId: String(row.lead_agent_id),
+    memberAgentIds,
+    maxAutoHops: Number(row.max_auto_hops),
+  }
+}
+
+export function mapThread(row: Row): Thread {
+  return {
+    id: String(row.id),
+    channelId: String(row.channel_id),
+    workspaceId: String(row.workspace_id),
+    title: opt(row.title),
+    parentThreadId: opt(row.parent_thread_id),
+    forkFromTurnId: opt(row.fork_from_turn_id),
+    relationshipToParent: opt(
+      row.relationship_to_parent,
+    ) as Thread["relationshipToParent"],
+    rootThreadId: opt(row.root_thread_id),
+    permissionPolicyCeiling: opt(
+      row.permission_policy_ceiling,
+    ) as Thread["permissionPolicyCeiling"],
+    activeAgentProfileId: opt(row.active_agent_profile_id),
+    repoPath: opt(row.repo_path),
+    worktreeId: opt(row.worktree_id),
+    originCwd: opt(row.origin_cwd),
+    createdAt: String(row.created_at),
+  }
+}
+
+export function mapMemberSession(row: Row): MemberSession {
+  return {
+    id: String(row.id),
+    threadId: String(row.thread_id),
+    agentProfileId: String(row.agent_profile_id),
+    acpSessionId: opt(row.acp_session_id),
+    status: row.status as MemberSession["status"],
+    lastSeenSequence: Number(row.last_seen_sequence),
+    stoppedThroughSequence: Number(row.stopped_through_sequence),
+    pendingForkPrefix: opt(row.pending_fork_prefix),
+    needsSessionReset: Number(row.needs_session_reset) === 1,
+    appliedPersonaHash: opt(row.applied_persona_hash),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  }
+}
+
+export function mapMessage(row: Row): Message {
+  return {
+    id: String(row.id),
+    threadId: String(row.thread_id),
+    sequence: Number(row.sequence),
+    authorType: row.author_type as Message["authorType"],
+    authorLabel: String(row.author_label),
+    agentProfileId: opt(row.agent_profile_id),
+    body: String(row.body),
+    rootRequestId: opt(row.root_request_id),
+    hopCount: Number(row.hop_count),
+    attachments: jparse<Message["attachments"]>(row.attachments),
+    artifactIds: jparse<Message["artifactIds"]>(row.artifact_ids),
+    createdAt: String(row.created_at),
+  }
+}
+
+export function mapTurn(row: Row): Turn {
+  return {
+    id: String(row.id),
+    threadId: String(row.thread_id),
+    memberSessionId: String(row.member_session_id),
+    agentProfileId: String(row.agent_profile_id),
+    triggerMessageId: opt(row.trigger_message_id),
+    triggerSequence: Number(row.trigger_sequence),
+    status: row.status as Turn["status"],
+    completedReply: opt(row.completed_reply),
+    handedOff: Number(row.handed_off) === 1,
+    tokenUsage: jparse<Turn["tokenUsage"]>(row.token_usage),
+    durationMs:
+      row.duration_ms === null || row.duration_ms === undefined
+        ? undefined
+        : Number(row.duration_ms),
+    artifactIds: jparse<Turn["artifactIds"]>(row.artifact_ids),
+    createdAt: String(row.created_at),
+    completedAt: opt(row.completed_at),
+  }
+}
+
+export function mapTurnEvent(row: Row): TurnEvent {
+  return {
+    id: String(row.id),
+    turnId: String(row.turn_id),
+    parentId: opt(row.parent_id),
+    sequence: Number(row.sequence),
+    kind: row.kind as TurnEvent["kind"],
+    payload: jparse(row.payload),
+    createdAt: String(row.created_at),
+  }
+}
+
+export function mapGate(row: Row): DecisionGate {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    threadId: String(row.thread_id),
+    turnId: opt(row.turn_id),
+    kind: row.kind as DecisionGate["kind"],
+    status: row.status as DecisionGate["status"],
+    title: String(row.title),
+    payload: jparse(row.payload),
+    resolution: jparse(row.resolution),
+    resolvedBy: opt(row.resolved_by) as DecisionGate["resolvedBy"],
+    createdAt: String(row.created_at),
+    resolvedAt: opt(row.resolved_at),
+  }
+}
+
+export function mapWorktree(row: Row): Worktree {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    repoPath: String(row.repo_path),
+    path: String(row.path),
+    branch: String(row.branch),
+    baseRef: opt(row.base_ref),
+    status: row.status as Worktree["status"],
+    createdAt: String(row.created_at),
+  }
+}
+
+export function mapArtifact(row: Row): ArtifactRef {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    threadId: String(row.thread_id),
+    turnId: opt(row.turn_id),
+    kind: String(row.kind),
+    label: String(row.label),
+    uri: String(row.uri),
+    metadata: jparse(row.metadata),
+    createdAt: String(row.created_at),
+  }
+}
+
+export function mapDelegatedTask(row: Row): DelegatedTask {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    parentThreadId: String(row.parent_thread_id),
+    parentTurnId: opt(row.parent_turn_id),
+    childThreadId: String(row.child_thread_id),
+    targetAgentProfileId: String(row.target_agent_profile_id),
+    title: String(row.title),
+    prompt: String(row.prompt),
+    isolation: row.isolation as DelegatedTask["isolation"],
+    mode: row.mode as DelegatedTask["mode"],
+    status: row.status as DelegatedTask["status"],
+    completionWake: row.completion_wake as DelegatedTask["completionWake"],
+    permissionPolicy:
+      row.permission_policy as DelegatedTask["permissionPolicy"],
+    worktreeId: opt(row.worktree_id),
+    resultSummary: opt(row.result_summary),
+    errorMessage: opt(row.error_message),
+    clientRequestId: opt(row.client_request_id),
+    handoffVersion: Number(row.handoff_version),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    completedAt: opt(row.completed_at),
+  }
+}
+
+export function mapDelegatedQuestion(row: Row): DelegatedQuestion {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    taskId: String(row.task_id),
+    parentThreadId: String(row.parent_thread_id),
+    childThreadId: String(row.child_thread_id),
+    childTurnId: opt(row.child_turn_id),
+    question: String(row.question),
+    options: jparse<DelegatedQuestion["options"]>(row.options),
+    context: jparse(row.context),
+    status: row.status as DelegatedQuestion["status"],
+    answer: opt(row.answer),
+    answeredBy: opt(row.answered_by) as DelegatedQuestion["answeredBy"],
+    createdAt: String(row.created_at),
+    answeredAt: opt(row.answered_at),
+  }
+}
+
+export function mapContextHandoff(row: Row): ContextHandoff {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    threadId: String(row.thread_id),
+    targetAgentProfileId: String(row.target_agent_profile_id),
+    targetAcpSessionId: opt(row.target_acp_session_id),
+    strategy: row.strategy as ContextHandoff["strategy"],
+    version: Number(row.version),
+    coveredFromSeq: Number(row.covered_from_seq),
+    coveredToSeq: Number(row.covered_to_seq),
+    omittedMessageIds: jparse<string[]>(row.omitted_message_ids) ?? [],
+    renderedText: String(row.rendered_text),
+    deliveryStatus: row.delivery_status as ContextHandoff["deliveryStatus"],
+    createdAt: String(row.created_at),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+export type EffectRequest = {
+  lane: EffectLane
+  kind: string
+  payload: unknown
+}
+
+export type EffectHandler = (effect: {
+  id: string
+  lane: EffectLane
+  kind: string
+  payload: unknown
+}) => Promise<void>
+
+export interface CommitResult<T> {
+  value: T
+  events: StoreDomainEvent[]
+  effectIds: string[]
+}
+
+function cmd<const L extends string, S extends z.ZodRawShape>(
+  type: L,
+  shape: S,
+) {
+  return z.object({
+    type: z.literal(type),
+    effects: z
+      .array(
+        z.object({
+          lane: z.enum(EFFECT_LANES),
+          kind: z.string().min(1),
+          payload: z.unknown().optional(),
+        }),
+      )
+      .optional(),
+    ...shape,
+  })
+}
+
+const AgentStatus = z.enum([
+  "idle",
+  "running",
+  "waiting_gate",
+  "stopped",
+  "error",
+])
+const TurnEventKind = z.enum([
+  "text_delta",
+  "tool_call",
+  "tool_result",
+  "diff",
+  "plan_step",
+  "thinking",
+  "error",
+])
+
+const CommandSchemas = [
+  cmd("workspace.create", {
+    name: z.string().min(1),
+    rootPath: z.string().min(1),
+  }),
+  cmd("workspace.update", {
+    id: z.string().min(1),
+    name: z
+      .string()
+      .min(1)
+      .refine((value) => value.trim().length > 0, {
+        message: "workspace name must not be empty",
+      }),
+  }),
+  cmd("agent_template.create", {
+    name: z.string().min(1),
+    providerId: z.string().min(1),
+    description: z.string().optional(),
+    systemPrompt: z.string().optional(),
+    avatar: AgentAvatarSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    hostToolsPolicy: HostToolsPolicySchema.optional(),
+  }),
+  cmd("agent_template.update", {
+    id: z.string().min(1),
+    name: z.string().min(1).optional(),
+    providerId: z.string().min(1).optional(),
+    description: z.string().optional(),
+    systemPrompt: z.string().optional(),
+    avatar: AgentAvatarSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    hostToolsPolicy: HostToolsPolicySchema.optional(),
+  }),
+  cmd("agent_template.delete", { id: z.string().min(1) }),
+  cmd("agent.create", {
+    workspaceId: z.string().min(1),
+    templateId: z.string().min(1).optional(),
+    name: z.string().min(1).optional(),
+    providerId: z.string().min(1).optional(),
+    description: z.string().optional(),
+    systemPrompt: z.string().optional(),
+    avatar: AgentAvatarSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    hostToolsPolicy: HostToolsPolicySchema.optional(),
+  }),
+  cmd("agent.update", {
+    id: z.string().min(1),
+    name: z.string().min(1).optional(),
+    providerId: z.string().min(1).optional(),
+    description: z.string().optional(),
+    systemPrompt: z.string().optional(),
+    avatar: AgentAvatarSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    hostToolsPolicy: HostToolsPolicySchema.optional(),
+  }),
+  cmd("agent.archive", { id: z.string().min(1) }),
+  cmd("agent.remove", { id: z.string().min(1) }),
+  cmd("channel.create", {
+    workspaceId: z.string().min(1),
+    kind: z.enum(["dm", "channel"]),
+    name: z.string().min(1),
+    leadAgentId: z.string().min(1),
+    memberAgentIds: z.array(z.string().min(1)).min(1),
+    maxAutoHops: z.number().int().min(0).optional(),
+  }),
+  cmd("channel.rename", {
+    channelId: z.string().min(1),
+    name: z.string().trim().min(1),
+  }),
+  cmd("channel.delete", { channelId: z.string().min(1) }),
+  cmd("channel.addMember", {
+    channelId: z.string().min(1),
+    agentId: z.string().min(1),
+  }),
+  cmd("channel.removeMember", {
+    channelId: z.string().min(1),
+    agentId: z.string().min(1),
+  }),
+  cmd("channel.reassignLead", {
+    channelId: z.string().min(1),
+    leadAgentId: z.string().min(1),
+  }),
+  cmd("thread.create", {
+    channelId: z.string().min(1),
+    workspaceId: z.string().min(1),
+    title: z.string().optional(),
+    parentThreadId: z.string().min(1).optional(),
+    forkFromTurnId: z.string().min(1).optional(),
+    relationshipToParent: z.enum(["fork", "subagent"]).optional(),
+    rootThreadId: z.string().min(1).optional(),
+    permissionPolicyCeiling: PermissionPolicySchema.optional(),
+    activeAgentProfileId: z.string().min(1).optional(),
+    repoPath: z.string().min(1).optional(),
+    worktreeId: z.string().min(1).optional(),
+    originCwd: z.string().min(1).optional(),
+  }),
+  cmd("thread.createFork", {
+    threadId: z.string().min(1),
+    forkFromTurnId: z.string().min(1),
+    title: z.string().optional(),
+    repoPath: z.string().min(1).optional(),
+    worktreeId: z.string().min(1).optional(),
+  }),
+  cmd("thread.setActiveAgent", {
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+  }),
+  cmd("thread.reparentFromWorktree", {
+    worktreeId: z.string().min(1),
+    workspaceId: z.string().min(1),
+  }),
+  cmd("thread.bindWorktree", {
+    threadId: z.string().min(1),
+    worktreeId: z.string().min(1),
+  }),
+  cmd("member_session.upsert", {
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+    acpSessionId: z.string().min(1).optional(),
+    status: AgentStatus.optional(),
+    lastSeenSequence: z.number().int().min(0).optional(),
+    stoppedThroughSequence: z.number().int().min(0).optional(),
+    pendingForkPrefix: z.string().optional(),
+  }),
+  cmd("member_session.remove", { id: z.string().min(1) }),
+  cmd("member_session.markPendingForkPrefix", {
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+    prefix: z.string(),
+  }),
+  cmd("member_session.advanceStoppedThrough", {
+    threadId: z.string().min(1),
+    sequence: z.number().int().min(0),
+  }),
+  cmd("member_session.markPersonaApplied", {
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+    personaHash: z.string().min(1),
+  }),
+  cmd("message.append", {
+    threadId: z.string().min(1),
+    authorType: z.enum(["human", "agent", "system", "gate_resolution"]),
+    authorLabel: z.string().min(1),
+    agentProfileId: z.string().min(1).optional(),
+    body: z.string(),
+    rootRequestId: z.string().min(1).optional(),
+    hopCount: z.number().int().min(0).optional(),
+    attachments: z.array(PromptBlockSchema).optional(),
+    artifactIds: z.array(z.string().min(1)).optional(),
+  }),
+  cmd("turn.start", {
+    threadId: z.string().min(1),
+    memberSessionId: z.string().min(1),
+    agentProfileId: z.string().min(1).optional(),
+    triggerMessageId: z.string().min(1).optional(),
+    triggerSequence: z.number().int().min(0).optional(),
+  }),
+  cmd("turn.complete", {
+    turnId: z.string().min(1),
+    completedReply: z.string().optional(),
+    tokenUsage: z
+      .object({
+        inputTokens: z.number().int().min(0),
+        outputTokens: z.number().int().min(0),
+      })
+      .optional(),
+    durationMs: z.number().int().min(0).optional(),
+    artifactIds: z.array(z.string().min(1)).optional(),
+  }),
+  cmd("turn.fail", {
+    turnId: z.string().min(1),
+    message: z.string().optional(),
+  }),
+  cmd("turn.cancel", { turnId: z.string().min(1) }),
+  cmd("turn.claimHandoff", { turnId: z.string().min(1) }),
+  cmd("turn_event.append", {
+    turnId: z.string().min(1),
+    parentId: z.string().min(1).optional(),
+    kind: TurnEventKind,
+    payload: z.unknown().optional(),
+  }),
+  cmd("gate.raise", {
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
+    turnId: z.string().min(1).optional(),
+    kind: z.enum(["permission", "question"]),
+    title: z.string().min(1),
+    payload: z.unknown().optional(),
+  }),
+  cmd("gate.resolve", {
+    gateId: z.string().min(1),
+    resolution: z.unknown(),
+    actor: z.string(),
+  }),
+  cmd("gate.cancel", { gateId: z.string().min(1) }),
+  cmd("worktree.create", {
+    workspaceId: z.string().min(1),
+    repoPath: z.string().min(1),
+    path: z.string().min(1),
+    branch: z.string().min(1),
+    baseRef: z.string().min(1).optional(),
+  }),
+  cmd("worktree.remove", { worktreeId: z.string().min(1) }),
+  cmd("artifact.attach", {
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
+    turnId: z.string().min(1).optional(),
+    kind: z.string().min(1),
+    label: z.string().min(1),
+    uri: z.string().min(1),
+    metadata: z.unknown().optional(),
+  }),
+  cmd("delegated_task.create", {
+    workspaceId: z.string().min(1),
+    parentThreadId: z.string().min(1),
+    parentTurnId: z.string().min(1).optional(),
+    childThreadId: z.string().min(1),
+    targetAgentProfileId: z.string().min(1),
+    title: z.string().min(1),
+    prompt: z.string(),
+    isolation: DelegatedTaskIsolationSchema,
+    mode: DelegatedTaskModeSchema,
+    status: DelegatedTaskStatusSchema.optional(),
+    completionWake: DelegatedTaskCompletionWakeSchema,
+    permissionPolicy: PermissionPolicySchema,
+    worktreeId: z.string().min(1).optional(),
+    clientRequestId: z.string().min(1).optional(),
+    handoffVersion: z.number().int().min(1).optional(),
+  }),
+  cmd("delegated_task.update", {
+    taskId: z.string().min(1),
+    status: DelegatedTaskStatusSchema.optional(),
+    completionWake: DelegatedTaskCompletionWakeSchema.optional(),
+    worktreeId: z.string().min(1).nullable().optional(),
+    resultSummary: z.string().optional(),
+    errorMessage: z.string().optional(),
+    handoffVersion: z.number().int().min(1).optional(),
+    completedAt: z.string().optional(),
+  }),
+  cmd("delegated_question.raise", {
+    workspaceId: z.string().min(1),
+    taskId: z.string().min(1),
+    parentThreadId: z.string().min(1),
+    childThreadId: z.string().min(1),
+    childTurnId: z.string().min(1).optional(),
+    question: z.string().min(1),
+    options: z.array(GateOptionSchema).optional(),
+    context: z.unknown().optional(),
+  }),
+  cmd("delegated_question.answer", {
+    questionId: z.string().min(1),
+    answer: z
+      .string()
+      .min(1)
+      .refine((value) => value.trim().length > 0, {
+        message: "answer must not be empty",
+      }),
+    answeredBy: DelegatedQuestionAnsweredBySchema,
+  }),
+  cmd("delegated_question.cancel", {
+    questionId: z.string().min(1),
+  }),
+  cmd("context_handoff.record", {
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
+    targetAgentProfileId: z.string().min(1),
+    targetAcpSessionId: z.string().min(1).optional(),
+    strategy: ContextHandoffStrategySchema,
+    version: z.number().int().min(1).optional(),
+    coveredFromSeq: z.number().int().min(0),
+    coveredToSeq: z.number().int().min(0),
+    omittedMessageIds: z.array(z.string().min(1)).optional(),
+    renderedText: z.string(),
+    deliveryStatus: ContextHandoffDeliveryStatusSchema.optional(),
+  }),
+  cmd("context_handoff.markDelivered", {
+    id: z.string().min(1),
+    targetAcpSessionId: z.string().min(1).optional(),
+  }),
+] as const
+
+export const StoreCommandSchema = z.discriminatedUnion("type", CommandSchemas)
+
+export type StoreCommand = z.infer<typeof StoreCommandSchema>
+
+export class EventHub {
+  private readonly listeners = new Set<(event: StoreDomainEvent) => void>()
+
+  subscribe(listener: (event: StoreDomainEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  emit(event: StoreDomainEvent): void {
+    for (const listener of [...this.listeners]) {
+      // One throwing subscriber must not abort delivery to the rest, nor the
+      // post-commit effect drain that follows these emissions.
+      try {
+        listener(event)
+      } catch {
+        // subscriber errors are isolated; daemon-level logging comes later
+      }
+    }
+  }
+}
+
+type StoredEffect = EffectRequest & { id: string }
+
+type ApplyOutcome = {
+  value: unknown
+  events: StoreDomainEvent[]
+  effects: StoredEffect[]
+}
+
+export function updateOutbox(
+  cache: StatementCache,
+  id: string,
+  action: OutboxAction,
+  error?: unknown,
+): boolean {
+  const row = cache
+    .sql("SELECT status FROM outbox_effects WHERE id = ?")
+    .get(id)
+  if (!row) return false
+  const next = transitionOutbox(row.status as OutboxStatus, action)
+  if (next.kind === "rejected") throw new Error(next.reason)
+  if (next.kind === "ignored") return false
+  const failed = next.state === "failed"
+  return (
+    cache
+      .sql(`UPDATE outbox_effects SET status = ?,
+ dispatched_at = CASE WHEN ? = 'dispatched' THEN ? ELSE dispatched_at END,
+ attempts = attempts + ?, last_error = COALESCE(?, last_error)
+ WHERE id = ? AND status = ?`)
+      .run(
+        next.state,
+        next.state,
+        now(),
+        Number(failed),
+        failed
+          ? error instanceof Error
+            ? error.message
+            : String(error)
+          : null,
+        id,
+        row.status,
+      ).changes === 1
+  )
+}
+
+/**
+ * Validates commands and commits entity state + outbox rows in one
+ * synchronous SQLite transaction. Event listeners and effect workers only
+ * ever observe state strictly after the commit, never inside it.
+ */
+export class Orchestrator {
+  private readonly db: DatabaseSync
+  private readonly cache: StatementCache
+  private readonly hub: EventHub
+  private readonly pool?: EffectWorkerPool
+  private readonly effectHandler?: EffectHandler
+  private eventSeq = 0
+  private txDepth = 0
+
+  constructor(
+    db: DatabaseSync,
+    hub: EventHub,
+    options: {
+      workerPool?: EffectWorkerPool
+      effectHandler?: EffectHandler
+    } = {},
+  ) {
+    this.db = db
+    this.cache = new StatementCache(db)
+    this.hub = hub
+    this.pool = options.workerPool
+    this.effectHandler = options.effectHandler
+  }
+
+  get inTransaction(): boolean {
+    return this.txDepth > 0
+  }
+
+  sql(text: string): StatementSync {
+    return this.cache.sql(text)
+  }
+
+  deleteThreads(ids: string[]) {
+    // Fork threads reference turns, which in turn reference threads.
+    this.db.exec("PRAGMA defer_foreign_keys = ON")
+    const selected = "(SELECT value FROM json_each(:ids))"
+    const tasks = `parent_thread_id IN ${selected} OR child_thread_id IN ${selected}`
+    const thread = `thread_id IN ${selected}`
+    for (const statement of [
+      `DELETE FROM delegated_questions WHERE task_id IN
+       (SELECT id FROM delegated_tasks WHERE ${tasks})`,
+      `DELETE FROM delegated_tasks WHERE ${tasks}`,
+      `DELETE FROM context_handoffs WHERE ${thread}`,
+      `DELETE FROM artifacts WHERE ${thread}`,
+      `DELETE FROM decision_gates WHERE ${thread}`,
+      `DELETE FROM turn_events WHERE turn_id IN
+       (SELECT id FROM turns WHERE ${thread})`,
+      `DELETE FROM turns WHERE ${thread}`,
+      `DELETE FROM messages WHERE ${thread}`,
+      `DELETE FROM member_sessions WHERE ${thread}`,
+      `DELETE FROM threads WHERE id IN ${selected}`,
+    ])
+      this.sql(statement).run({ ":ids": JSON.stringify(ids) })
+  }
+
+  dispatch<T>(cmd: StoreCommand): CommitResult<T> {
+    const parsed = StoreCommandSchema.parse(cmd)
+    this.db.exec("BEGIN IMMEDIATE")
+    this.txDepth = 1
+    let outcome: ApplyOutcome
+    try {
+      outcome = this.apply(parsed)
+      for (const effect of outcome.effects) {
+        this.sql(
+          `INSERT INTO outbox_effects
+             (id, lane, kind, payload, status, attempts, created_at)
+           VALUES (?, ?, ?, ?, 'pending', 0, ?)`,
+        ).run(effect.id, effect.lane, effect.kind, jstr(effect.payload), now())
+      }
+      this.db.exec("COMMIT")
+    } catch (error) {
+      this.txDepth = 0
+      try {
+        this.db.exec("ROLLBACK")
+      } catch {
+        // transaction already closed by SQLite
+      }
+      throw error
+    }
+    this.txDepth = 0
+    for (const event of outcome.events) {
+      this.hub.emit(event)
+    }
+    for (const effect of outcome.effects) {
+      this.dispatchEffect(effect)
+    }
+    return {
+      value: outcome.value as T,
+      events: outcome.events,
+      effectIds: outcome.effects.map((effect) => effect.id),
+    }
+  }
+
+  replayPending(effects: StoredEffect[]): void {
+    for (const effect of effects) this.dispatchEffect(effect)
+  }
+
+  private dispatchEffect(effect: StoredEffect): void {
+    if (!this.pool || !this.effectHandler) {
+      return
+    }
+    if (!updateOutbox(this.cache, effect.id, { type: "dispatch" })) return
+    const handler = this.effectHandler
+    void this.pool.enqueue(effect.lane, async () => {
+      try {
+        await handler({
+          id: effect.id,
+          lane: effect.lane,
+          kind: effect.kind,
+          payload: effect.payload,
+        })
+        updateOutbox(this.cache, effect.id, { type: "succeed" })
+      } catch (error) {
+        updateOutbox(this.cache, effect.id, { type: "fail" }, error)
+      }
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Command application. Each branch validates against current SQLite state,
+  // parses the resulting entity snapshot through @heph/protocol, writes rows,
+  // and records post-commit events. No external I/O ever runs here.
+  // -------------------------------------------------------------------------
+
+  private apply(command: StoreCommand): ApplyOutcome {
+    switch (command.type) {
+      case "workspace.create": {
+        const workspace = WorkspaceSchema.parse({
+          id: randomUUID(),
+          name: command.name,
+          rootPath: command.rootPath,
+          createdAt: now(),
+        })
+        this.insert("workspaces", {
+          id: workspace.id,
+          name: workspace.name,
+          root_path: workspace.rootPath,
+          created_at: workspace.createdAt,
+        })
+        return {
+          value: workspace,
+          events: [
+            this.event("workspace.created", workspace.id, { workspace }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "workspace.update": {
+        const current = this.mustWorkspace(command.id)
+        const workspace = WorkspaceSchema.parse({
+          ...current,
+          name: command.name,
+        })
+        this.sql("UPDATE workspaces SET name = ? WHERE id = ?").run(
+          workspace.name,
+          workspace.id,
+        )
+        return {
+          value: workspace,
+          events: [
+            this.event("workspace.updated", workspace.id, { workspace }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent_template.create": {
+        const timestamp = now()
+        const agentTemplate = AgentTemplateSchema.parse({
+          id: randomUUID(),
+          name: command.name,
+          providerId: command.providerId,
+          description: command.description,
+          systemPrompt: command.systemPrompt,
+          avatar: command.avatar,
+          permissionPolicy: command.permissionPolicy ?? "ask",
+          hostToolsPolicy: command.hostToolsPolicy,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        })
+        this.insert("agent_templates", {
+          id: agentTemplate.id,
+          name: agentTemplate.name,
+          provider_id: agentTemplate.providerId,
+          description: agentTemplate.description ?? null,
+          system_prompt: agentTemplate.systemPrompt ?? null,
+          avatar: jstr(agentTemplate.avatar),
+          permission_policy: agentTemplate.permissionPolicy,
+          host_tools_policy: agentTemplate.hostToolsPolicy ?? null,
+          created_at: agentTemplate.createdAt,
+          updated_at: agentTemplate.updatedAt,
+        })
+        return {
+          value: agentTemplate,
+          events: [
+            this.event("agent_template.created", "*", { agentTemplate }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent_template.update": {
+        const current = this.mustAgentTemplate(command.id)
+        const updatedAt = now()
+        const agentTemplate = AgentTemplateSchema.parse({
+          ...current,
+          ...(command.name !== undefined ? { name: command.name } : {}),
+          ...(command.providerId !== undefined
+            ? { providerId: command.providerId }
+            : {}),
+          ...(command.description !== undefined
+            ? { description: command.description }
+            : {}),
+          ...(command.systemPrompt !== undefined
+            ? { systemPrompt: command.systemPrompt }
+            : {}),
+          ...(command.avatar !== undefined ? { avatar: command.avatar } : {}),
+          ...(command.permissionPolicy !== undefined
+            ? { permissionPolicy: command.permissionPolicy }
+            : {}),
+          ...(command.hostToolsPolicy !== undefined
+            ? { hostToolsPolicy: command.hostToolsPolicy }
+            : {}),
+          updatedAt,
+        })
+        this.sql(
+          `UPDATE agent_templates
+             SET name = ?, provider_id = ?, description = ?, system_prompt = ?,
+                 avatar = ?, permission_policy = ?,
+                 host_tools_policy = ?, updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          agentTemplate.name,
+          agentTemplate.providerId,
+          agentTemplate.description ?? null,
+          agentTemplate.systemPrompt ?? null,
+          jstr(agentTemplate.avatar),
+          agentTemplate.permissionPolicy,
+          agentTemplate.hostToolsPolicy ?? null,
+          updatedAt,
+          agentTemplate.id,
+        )
+        return {
+          value: agentTemplate,
+          events: [
+            this.event("agent_template.updated", "*", { agentTemplate }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent_template.delete": {
+        const template = this.mustAgentTemplate(command.id)
+        this.sql("DELETE FROM agent_templates WHERE id = ?").run(template.id)
+        return {
+          value: template.id,
+          events: [
+            this.event("agent_template.deleted", "*", {
+              agentTemplateId: template.id,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent.create": {
+        this.mustWorkspace(command.workspaceId)
+        const template = command.templateId
+          ? this.mustAgentTemplate(command.templateId)
+          : undefined
+        const timestamp = now()
+        const agent = AgentProfileSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          templateId: template?.id,
+          name: command.name ?? template?.name,
+          providerId: command.providerId ?? template?.providerId,
+          description: command.description ?? template?.description,
+          systemPrompt: command.systemPrompt ?? template?.systemPrompt,
+          avatar: command.avatar ?? template?.avatar,
+          permissionPolicy:
+            command.permissionPolicy ?? template?.permissionPolicy ?? "ask",
+          hostToolsPolicy: command.hostToolsPolicy ?? template?.hostToolsPolicy,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        })
+        this.insert("agent_profiles", {
+          id: agent.id,
+          workspace_id: agent.workspaceId,
+          template_id: agent.templateId ?? null,
+          name: agent.name,
+          provider_id: agent.providerId,
+          description: agent.description ?? null,
+          system_prompt: agent.systemPrompt ?? null,
+          avatar: jstr(agent.avatar),
+          permission_policy: agent.permissionPolicy,
+          host_tools_policy: agent.hostToolsPolicy ?? null,
+          created_at: agent.createdAt,
+          updated_at: agent.updatedAt ?? null,
+          archived_at: agent.archivedAt ?? null,
+        })
+        return {
+          value: agent,
+          events: [
+            this.event("agent_profile.added", agent.workspaceId, {
+              agentProfile: agent,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent.update": {
+        const current = this.mustAgent(command.id)
+        const updatedAt = now()
+        const agent = AgentProfileSchema.parse({
+          ...current,
+          ...(command.name !== undefined ? { name: command.name } : {}),
+          ...(command.providerId !== undefined
+            ? { providerId: command.providerId }
+            : {}),
+          ...(command.description !== undefined
+            ? { description: command.description }
+            : {}),
+          ...(command.systemPrompt !== undefined
+            ? { systemPrompt: command.systemPrompt }
+            : {}),
+          ...(command.avatar !== undefined ? { avatar: command.avatar } : {}),
+          ...(command.permissionPolicy !== undefined
+            ? { permissionPolicy: command.permissionPolicy }
+            : {}),
+          ...(command.hostToolsPolicy !== undefined
+            ? { hostToolsPolicy: command.hostToolsPolicy }
+            : {}),
+          updatedAt,
+        })
+        this.sql(
+          `UPDATE agent_profiles
+             SET name = ?, provider_id = ?, description = ?, system_prompt = ?,
+                 avatar = ?, permission_policy = ?,
+                 host_tools_policy = ?, updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          agent.name,
+          agent.providerId,
+          agent.description ?? null,
+          agent.systemPrompt ?? null,
+          jstr(agent.avatar),
+          agent.permissionPolicy,
+          agent.hostToolsPolicy ?? null,
+          updatedAt,
+          agent.id,
+        )
+        const personaChanged =
+          agent.systemPrompt !== current.systemPrompt ||
+          agent.providerId !== current.providerId ||
+          agent.permissionPolicy !== current.permissionPolicy ||
+          agent.hostToolsPolicy !== current.hostToolsPolicy
+        if (personaChanged) {
+          this.sql(
+            `UPDATE member_sessions
+                SET needs_session_reset = 1
+              WHERE agent_profile_id = ?`,
+          ).run(agent.id)
+        }
+        return {
+          value: agent,
+          events: [
+            this.event("agent_profile.updated", agent.workspaceId, {
+              agentProfile: agent,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent.archive": {
+        const current = this.mustAgent(command.id)
+        if (current.archivedAt !== undefined) {
+          throw new Error(`agent profile ${current.id} is already archived`)
+        }
+        const leadingChannel = this.sql(
+          `SELECT id, name FROM channels
+             WHERE lead_agent_id = ? AND kind = 'channel'
+             LIMIT 1`,
+        ).get(current.id) as Row | undefined
+        if (leadingChannel) {
+          throw new Error(
+            `cannot archive agent ${current.name} while it leads channel "${String(leadingChannel.name)}" — reassign lead first`,
+          )
+        }
+        const affectedChannelIds = this.sql(
+          `SELECT DISTINCT cm.channel_id
+             FROM channel_members cm
+             JOIN channels c ON c.id = cm.channel_id
+             WHERE cm.agent_id = ? AND c.kind = 'channel'
+             ORDER BY cm.channel_id`,
+        )
+          .all(current.id)
+          .map((row) => String((row as Row).channel_id))
+        this.sql(
+          `DELETE FROM channel_members
+             WHERE agent_id = ?
+               AND channel_id IN (SELECT id FROM channels WHERE kind = 'channel')`,
+        ).run(current.id)
+        const updatedChannels = affectedChannelIds.map((channelId) =>
+          this.mustChannel(channelId),
+        )
+        const timestamp = now()
+        const agent = AgentProfileSchema.parse({
+          ...current,
+          updatedAt: timestamp,
+          archivedAt: timestamp,
+        })
+        this.sql(
+          `UPDATE agent_profiles
+             SET archived_at = ?, updated_at = ?
+           WHERE id = ?`,
+        ).run(timestamp, timestamp, current.id)
+        return {
+          value: agent,
+          events: [
+            this.event("agent_profile.updated", agent.workspaceId, {
+              agentProfile: agent,
+            }),
+            ...updatedChannels.map((channel) =>
+              this.event("channel.updated", channel.workspaceId, { channel }),
+            ),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "agent.remove": {
+        const agent = this.mustAgent(command.id)
+        const refs: string[] = []
+        const msgCount = Number(
+          (
+            this.sql(
+              "SELECT COUNT(*) AS n FROM messages WHERE agent_profile_id = ?",
+            ).get(agent.id) as Row
+          ).n,
+        )
+        if (msgCount > 0) refs.push("messages")
+        const turnCount = Number(
+          (
+            this.sql(
+              "SELECT COUNT(*) AS n FROM turns WHERE agent_profile_id = ?",
+            ).get(agent.id) as Row
+          ).n,
+        )
+        if (turnCount > 0) refs.push("turns")
+        const sessionCount = Number(
+          (
+            this.sql(
+              "SELECT COUNT(*) AS n FROM member_sessions WHERE agent_profile_id = ?",
+            ).get(agent.id) as Row
+          ).n,
+        )
+        if (sessionCount > 0) refs.push("member_sessions")
+        if (refs.length > 0) {
+          throw new Error(
+            `cannot remove agent ${agent.name} because it is referenced by ${refs.join(", ")} — use archive instead`,
+          )
+        }
+        this.sql("DELETE FROM agent_profiles WHERE id = ?").run(agent.id)
+        return {
+          value: agent,
+          events: [
+            this.event("agent_profile.removed", agent.workspaceId, {
+              agentProfile: agent,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "channel.create": {
+        this.mustWorkspace(command.workspaceId)
+        // Dedupe so the snapshot matches `mustChannel` reads, whose members
+        // come from the UNIQUE-constrained channel_members table.
+        const memberAgentIds = [...new Set(command.memberAgentIds)]
+        if (!memberAgentIds.includes(command.leadAgentId)) {
+          throw new Error(
+            "channel leadAgentId must be a member of memberAgentIds",
+          )
+        }
+        for (const memberId of memberAgentIds) {
+          const member = this.mustAgent(memberId)
+          if (member.archivedAt !== undefined)
+            throw new Error(`cannot add archived agent ${memberId} to channel`)
+          if (member.workspaceId !== command.workspaceId) {
+            throw new Error(
+              `agent ${memberId} does not belong to the workspace`,
+            )
+          }
+        }
+        const channel = ChannelSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          kind: command.kind,
+          name: command.name,
+          leadAgentId: command.leadAgentId,
+          memberAgentIds,
+          maxAutoHops: command.maxAutoHops,
+        })
+        this.insert("channels", {
+          id: channel.id,
+          workspace_id: channel.workspaceId,
+          kind: channel.kind,
+          name: channel.name,
+          lead_agent_id: channel.leadAgentId,
+          max_auto_hops: channel.maxAutoHops,
+          created_at: now(),
+        })
+        this.insertMembers(channel.id, channel.memberAgentIds)
+        return {
+          value: channel,
+          events: [
+            this.event("channel.created", channel.workspaceId, { channel }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "channel.rename": {
+        const channel = {
+          ...this.mustChannel(command.channelId),
+          name: command.name,
+        }
+        this.sql("UPDATE channels SET name = ? WHERE id = ?").run(
+          channel.name,
+          channel.id,
+        )
+        return {
+          value: channel,
+          events: [
+            this.event("channel.updated", channel.workspaceId, { channel }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "channel.delete": {
+        const { channelId } = command
+        const { workspaceId } = this.mustChannel(channelId)
+        const rows = this.sql(
+          "SELECT id FROM threads WHERE channel_id = ?",
+        ).all(channelId)
+        this.deleteThreads(rows.map((row) => String(row.id)))
+        this.sql("DELETE FROM channel_members WHERE channel_id = ?").run(
+          channelId,
+        )
+        this.sql("DELETE FROM channels WHERE id = ?").run(channelId)
+        return {
+          value: { deletedChannelId: channelId },
+          events: [
+            this.event("channel.deleted", workspaceId, {
+              channelId,
+              workspaceId,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "channel.addMember": {
+        const channel = this.mustChannel(command.channelId)
+        const agent = this.mustAgent(command.agentId)
+        if (agent.workspaceId !== channel.workspaceId) {
+          throw new Error("agent does not belong to the channel workspace")
+        }
+        if (channel.memberAgentIds.includes(agent.id)) {
+          throw new Error("agent is already a channel member")
+        }
+        const updated = ChannelSchema.parse({
+          ...channel,
+          kind: "channel",
+          memberAgentIds: [...channel.memberAgentIds, agent.id],
+        })
+        if (channel.kind === "dm")
+          this.sql("UPDATE channels SET kind = 'channel' WHERE id = ?").run(
+            channel.id,
+          )
+        this.insertMembers(updated.id, [agent.id])
+        return {
+          value: updated,
+          events: [
+            this.event("channel.updated", channel.workspaceId, {
+              channel: updated,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "channel.removeMember": {
+        const channel = this.mustChannel(command.channelId)
+        if (channel.leadAgentId === command.agentId) {
+          throw new Error(
+            "cannot remove the channel lead — reassign the lead first",
+          )
+        }
+        if (!channel.memberAgentIds.includes(command.agentId)) {
+          throw new Error("agent is not a channel member")
+        }
+        const updated = ChannelSchema.parse({
+          ...channel,
+          memberAgentIds: channel.memberAgentIds.filter(
+            (memberId) => memberId !== command.agentId,
+          ),
+        })
+        this.sql(
+          "DELETE FROM channel_members WHERE channel_id = ? AND agent_id = ?",
+        ).run(channel.id, command.agentId)
+        return {
+          value: updated,
+          events: [
+            this.event("channel.updated", channel.workspaceId, {
+              channel: updated,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "channel.reassignLead": {
+        const channel = this.mustChannel(command.channelId)
+        if (!channel.memberAgentIds.includes(command.leadAgentId)) {
+          throw new Error(
+            "reassignLead target must be an existing channel member",
+          )
+        }
+        const updated = ChannelSchema.parse({
+          ...channel,
+          leadAgentId: command.leadAgentId,
+        })
+        this.sql("UPDATE channels SET lead_agent_id = ? WHERE id = ?").run(
+          command.leadAgentId,
+          channel.id,
+        )
+        return {
+          value: updated,
+          events: [
+            this.event("channel.updated", channel.workspaceId, {
+              channel: updated,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "thread.create": {
+        const channel = this.mustChannel(command.channelId)
+        if (channel.workspaceId !== command.workspaceId) {
+          throw new Error("channel does not belong to the workspace")
+        }
+        const parent = command.parentThreadId
+          ? this.mustThread(command.parentThreadId)
+          : undefined
+        if (command.rootThreadId) {
+          this.mustThread(command.rootThreadId)
+        }
+        if (command.forkFromTurnId) {
+          this.mustTurn(command.forkFromTurnId)
+        }
+        if (command.activeAgentProfileId) {
+          const activeAgent = this.mustAgent(command.activeAgentProfileId)
+          if (activeAgent.workspaceId !== command.workspaceId) {
+            throw new Error(
+              "active agent does not belong to the thread workspace",
+            )
+          }
+          if (activeAgent.archivedAt !== undefined) {
+            throw new Error(
+              `cannot set archived agent ${activeAgent.id} as active`,
+            )
+          }
+        }
+        if (command.worktreeId) {
+          this.mustActiveWorktree(command.worktreeId)
+        }
+        const threadId = randomUUID()
+        const rootThreadId =
+          command.rootThreadId ??
+          (parent ? (parent.rootThreadId ?? parent.id) : threadId)
+        const relationshipToParent =
+          command.relationshipToParent ??
+          (command.forkFromTurnId ? "fork" : undefined)
+        const thread = ThreadSchema.parse({
+          id: threadId,
+          channelId: channel.id,
+          workspaceId: command.workspaceId,
+          title: command.title,
+          parentThreadId: command.parentThreadId,
+          forkFromTurnId: command.forkFromTurnId,
+          relationshipToParent,
+          rootThreadId,
+          permissionPolicyCeiling: command.permissionPolicyCeiling,
+          activeAgentProfileId: command.activeAgentProfileId,
+          repoPath: command.repoPath,
+          worktreeId: command.worktreeId,
+          originCwd: command.originCwd,
+          createdAt: now(),
+        })
+        this.insert("threads", {
+          id: thread.id,
+          channel_id: thread.channelId,
+          workspace_id: thread.workspaceId,
+          title: thread.title ?? null,
+          parent_thread_id: thread.parentThreadId ?? null,
+          fork_from_turn_id: thread.forkFromTurnId ?? null,
+          relationship_to_parent: thread.relationshipToParent ?? null,
+          root_thread_id: thread.rootThreadId ?? null,
+          permission_policy_ceiling: thread.permissionPolicyCeiling ?? null,
+          active_agent_profile_id: thread.activeAgentProfileId ?? null,
+          repo_path: thread.repoPath ?? null,
+          worktree_id: thread.worktreeId ?? null,
+          origin_cwd: thread.originCwd ?? null,
+          created_at: thread.createdAt,
+        })
+        return {
+          value: thread,
+          events: [
+            this.event("thread.created", thread.workspaceId, { thread }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "thread.createFork": {
+        const source = this.mustThread(command.threadId)
+        const forkTurn = this.mustTurn(command.forkFromTurnId)
+        if (command.worktreeId) {
+          this.mustActiveWorktree(command.worktreeId)
+        }
+        const thread = ThreadSchema.parse({
+          id: randomUUID(),
+          channelId: source.channelId,
+          workspaceId: source.workspaceId,
+          title: command.title,
+          parentThreadId: source.id,
+          forkFromTurnId: forkTurn.id,
+          relationshipToParent: "fork",
+          rootThreadId: source.rootThreadId ?? source.id,
+          permissionPolicyCeiling: source.permissionPolicyCeiling,
+          repoPath: command.repoPath ?? source.repoPath,
+          worktreeId: command.worktreeId,
+          createdAt: now(),
+        })
+        this.insert("threads", {
+          id: thread.id,
+          channel_id: thread.channelId,
+          workspace_id: thread.workspaceId,
+          title: thread.title ?? null,
+          parent_thread_id: thread.parentThreadId ?? null,
+          fork_from_turn_id: thread.forkFromTurnId ?? null,
+          relationship_to_parent: thread.relationshipToParent ?? null,
+          root_thread_id: thread.rootThreadId ?? null,
+          permission_policy_ceiling: thread.permissionPolicyCeiling ?? null,
+          active_agent_profile_id: thread.activeAgentProfileId ?? null,
+          repo_path: thread.repoPath ?? null,
+          worktree_id: thread.worktreeId ?? null,
+          origin_cwd: thread.originCwd ?? null,
+          created_at: thread.createdAt,
+        })
+        return {
+          value: thread,
+          events: [
+            this.event("thread.created", thread.workspaceId, { thread }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "thread.setActiveAgent": {
+        const thread = this.mustThread(command.threadId)
+        const agent = this.mustAgent(command.agentProfileId)
+        if (agent.workspaceId !== thread.workspaceId) {
+          throw new Error("agent does not belong to the thread workspace")
+        }
+        if (agent.archivedAt !== undefined) {
+          throw new Error(`cannot set archived agent ${agent.id} as active`)
+        }
+        this.sql(
+          "UPDATE threads SET active_agent_profile_id = ? WHERE id = ?",
+        ).run(agent.id, thread.id)
+        const updated = this.mustThread(thread.id)
+        return {
+          value: updated,
+          events: [
+            this.event("thread.updated", updated.workspaceId, {
+              thread: updated,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "thread.reparentFromWorktree": {
+        const worktree = this.mustWorktree(command.worktreeId)
+        if (worktree.workspaceId !== command.workspaceId) {
+          throw new Error("worktree does not belong to the workspace")
+        }
+        const value = this.reparentThreads(worktree.id, command.workspaceId)
+        return { value, events: [], effects: this.effectsOf(command) }
+      }
+      case "thread.bindWorktree": {
+        const thread = this.mustThread(command.threadId)
+        const worktree = this.mustActiveWorktree(command.worktreeId)
+        if (worktree.workspaceId !== thread.workspaceId) {
+          throw new Error("worktree does not belong to the thread's workspace")
+        }
+        const value = this.bindThreadWorktree(thread.id, worktree)
+        return { value, events: [], effects: this.effectsOf(command) }
+      }
+      case "member_session.upsert": {
+        const thread = this.mustThread(command.threadId)
+        this.mustAgent(command.agentProfileId)
+        const existingRow = this.sql(
+          "SELECT * FROM member_sessions WHERE thread_id = ? AND agent_profile_id = ?",
+        ).get(thread.id, command.agentProfileId)
+        let session: MemberSession
+        if (existingRow) {
+          const current = mapMemberSession(existingRow as Row)
+          session = MemberSessionSchema.parse({
+            ...current,
+            ...(command.acpSessionId !== undefined
+              ? { acpSessionId: command.acpSessionId }
+              : {}),
+            ...(command.status !== undefined ? { status: command.status } : {}),
+            ...(command.lastSeenSequence !== undefined
+              ? { lastSeenSequence: command.lastSeenSequence }
+              : {}),
+            ...(command.stoppedThroughSequence !== undefined
+              ? { stoppedThroughSequence: command.stoppedThroughSequence }
+              : {}),
+            ...(command.pendingForkPrefix !== undefined
+              ? { pendingForkPrefix: command.pendingForkPrefix }
+              : {}),
+            needsSessionReset: current.needsSessionReset ?? false,
+            updatedAt: now(),
+          })
+          // In-place update: an INSERT OR REPLACE would implicitly delete the
+          // parent row that turns.member_session_id references.
+          this.sql(
+            `UPDATE member_sessions
+               SET acp_session_id = ?, status = ?, last_seen_sequence = ?,
+                   stopped_through_sequence = ?, pending_fork_prefix = ?,
+                   updated_at = ?
+             WHERE id = ?`,
+          ).run(
+            session.acpSessionId ?? null,
+            session.status,
+            session.lastSeenSequence,
+            session.stoppedThroughSequence,
+            session.pendingForkPrefix ?? null,
+            session.updatedAt,
+            session.id,
+          )
+        } else {
+          session = MemberSessionSchema.parse({
+            id: randomUUID(),
+            threadId: thread.id,
+            agentProfileId: command.agentProfileId,
+            acpSessionId: command.acpSessionId,
+            status: command.status ?? "idle",
+            lastSeenSequence: command.lastSeenSequence ?? 0,
+            stoppedThroughSequence: command.stoppedThroughSequence ?? 0,
+            pendingForkPrefix: command.pendingForkPrefix,
+            needsSessionReset: false,
+            createdAt: now(),
+            updatedAt: now(),
+          })
+          this.insert("member_sessions", {
+            id: session.id,
+            thread_id: session.threadId,
+            agent_profile_id: session.agentProfileId,
+            acp_session_id: session.acpSessionId ?? null,
+            status: session.status,
+            last_seen_sequence: session.lastSeenSequence,
+            stopped_through_sequence: session.stoppedThroughSequence,
+            pending_fork_prefix: session.pendingForkPrefix ?? null,
+            needs_session_reset: 0,
+            created_at: session.createdAt,
+            updated_at: session.updatedAt,
+          })
+        }
+        return {
+          value: session,
+          events: [
+            this.event("member_session.upserted", thread.workspaceId, {
+              memberSession: session,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "member_session.remove": {
+        const session = this.mustMemberSession(command.id)
+        this.sql("DELETE FROM member_sessions WHERE id = ?").run(session.id)
+        return {
+          value: session.id,
+          events: [
+            this.event("member_session.removed", session.threadId, {
+              memberSessionId: session.id,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "member_session.markPendingForkPrefix": {
+        const rows = this.sql(
+          "SELECT * FROM member_sessions WHERE thread_id = ? AND agent_profile_id = ?",
+        ).all(command.threadId, command.agentProfileId)
+        if (rows.length === 0) {
+          throw new Error("member session not found")
+        }
+        const current = mapMemberSession(rows[0] as Row)
+        this.sql(
+          "UPDATE member_sessions SET pending_fork_prefix = ?, updated_at = ? WHERE id = ?",
+        ).run(command.prefix, now(), current.id)
+        const session = this.mustMemberSession(current.id)
+        return {
+          value: session,
+          events: [
+            this.event("member_session.upserted", session.threadId, {
+              memberSession: session,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "member_session.advanceStoppedThrough": {
+        const thread = this.mustThread(command.threadId)
+        const targets = this.sql(
+          "SELECT id FROM member_sessions WHERE thread_id = ? AND stopped_through_sequence < ?",
+        ).all(thread.id, command.sequence)
+        for (const row of targets) {
+          this.sql(
+            "UPDATE member_sessions SET stopped_through_sequence = ?, updated_at = ? WHERE id = ?",
+          ).run(command.sequence, now(), String((row as Row).id))
+        }
+        const events = targets.map((row) =>
+          this.event("member_session.upserted", thread.workspaceId, {
+            memberSession: this.mustMemberSession(String((row as Row).id)),
+          }),
+        )
+        return {
+          value: targets.length,
+          events,
+          effects: this.effectsOf(command),
+        }
+      }
+      case "member_session.markPersonaApplied": {
+        const thread = this.mustThread(command.threadId)
+        const row = this.sql(
+          "SELECT * FROM member_sessions WHERE thread_id = ? AND agent_profile_id = ?",
+        ).get(command.threadId, command.agentProfileId)
+        if (!row) {
+          throw new Error("member session not found")
+        }
+        const current = mapMemberSession(row as Row)
+        this.sql(
+          `UPDATE member_sessions
+             SET needs_session_reset = 0,
+                 applied_persona_hash = ?,
+                 updated_at = ?
+           WHERE id = ?`,
+        ).run(command.personaHash, now(), current.id)
+        const session = this.mustMemberSession(current.id)
+        return {
+          value: session,
+          events: [
+            this.event("member_session.upserted", thread.workspaceId, {
+              memberSession: session,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "message.append": {
+        const thread = this.mustThread(command.threadId)
+        if (command.agentProfileId) {
+          this.mustAgent(command.agentProfileId)
+        }
+        const sequence = Number(
+          (
+            this.sql(
+              "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM messages WHERE thread_id = ?",
+            ).get(thread.id) as Row
+          ).next,
+        )
+        const message = MessageSchema.parse({
+          id: randomUUID(),
+          threadId: thread.id,
+          sequence,
+          authorType: command.authorType,
+          authorLabel: command.authorLabel,
+          agentProfileId: command.agentProfileId,
+          body: command.body,
+          rootRequestId: command.rootRequestId,
+          hopCount: command.hopCount ?? 0,
+          attachments: command.attachments,
+          artifactIds: command.artifactIds,
+          createdAt: now(),
+        })
+        this.insert("messages", {
+          id: message.id,
+          thread_id: message.threadId,
+          sequence: message.sequence,
+          author_type: message.authorType,
+          author_label: message.authorLabel,
+          agent_profile_id: message.agentProfileId ?? null,
+          body: message.body,
+          root_request_id: message.rootRequestId ?? null,
+          hop_count: message.hopCount,
+          attachments: jstr(message.attachments),
+          artifact_ids: jstr(message.artifactIds),
+          created_at: message.createdAt,
+        })
+        return {
+          value: message,
+          events: [
+            this.event("message.appended", thread.workspaceId, { message }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "turn.start": {
+        const thread = this.mustThread(command.threadId)
+        const session = this.mustMemberSession(command.memberSessionId)
+        if (session.threadId !== thread.id) {
+          throw new Error("member session does not belong to the thread")
+        }
+        if (command.agentProfileId) {
+          this.mustAgent(command.agentProfileId)
+        }
+        const turn = TurnSchema.parse({
+          id: randomUUID(),
+          threadId: thread.id,
+          memberSessionId: session.id,
+          agentProfileId: command.agentProfileId ?? session.agentProfileId,
+          triggerMessageId: command.triggerMessageId,
+          triggerSequence: command.triggerSequence ?? 0,
+          status: "running",
+          handedOff: false,
+          createdAt: now(),
+        })
+        this.insert("turns", {
+          id: turn.id,
+          thread_id: turn.threadId,
+          member_session_id: turn.memberSessionId,
+          agent_profile_id: turn.agentProfileId,
+          trigger_message_id: turn.triggerMessageId ?? null,
+          trigger_sequence: turn.triggerSequence,
+          status: turn.status,
+          completed_reply: turn.completedReply ?? null,
+          handed_off: turn.handedOff ? 1 : 0,
+          token_usage: jstr(turn.tokenUsage),
+          duration_ms: turn.durationMs ?? null,
+          artifact_ids: jstr(turn.artifactIds),
+          created_at: turn.createdAt,
+          completed_at: turn.completedAt ?? null,
+        })
+        return {
+          value: turn,
+          events: [this.event("turn.started", thread.workspaceId, { turn })],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "turn.complete": {
+        const turn = this.mustTurn(command.turnId)
+        this.mustNotFinished(turn)
+        this.sql(
+          `UPDATE turns
+             SET status = 'completed', completed_reply = ?, token_usage = ?,
+                 duration_ms = ?, artifact_ids = ?, completed_at = ?
+           WHERE id = ?`,
+        ).run(
+          command.completedReply ?? null,
+          jstr(command.tokenUsage),
+          command.durationMs ?? null,
+          jstr(command.artifactIds),
+          now(),
+          turn.id,
+        )
+        const finished = this.mustTurn(turn.id)
+        const thread = this.mustThread(finished.threadId)
+        return {
+          value: finished,
+          events: [
+            this.event("turn.completed", thread.workspaceId, {
+              turn: finished,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "turn.fail": {
+        const turn = this.mustTurn(command.turnId)
+        this.mustNotFinished(turn)
+        this.sql(
+          "UPDATE turns SET status = 'failed', completed_at = ? WHERE id = ?",
+        ).run(now(), turn.id)
+        const events: StoreDomainEvent[] = []
+        const thread = this.mustThread(turn.threadId)
+        if (command.message !== undefined) {
+          const failed = this.appendTurnEvent(turn.id, {
+            kind: "error",
+            payload: { message: command.message },
+          })
+          events.push(
+            this.event("turn_event.appended", thread.workspaceId, {
+              turnEvent: failed,
+            }),
+          )
+        }
+        const finished = this.mustTurn(turn.id)
+        events.push(
+          this.event("turn.completed", thread.workspaceId, {
+            turn: finished,
+          }),
+        )
+        return {
+          value: finished,
+          events,
+          effects: this.effectsOf(command),
+        }
+      }
+      case "turn.cancel": {
+        const turn = this.mustTurn(command.turnId)
+        this.mustNotFinished(turn)
+        this.sql(
+          "UPDATE turns SET status = 'cancelled', completed_at = ? WHERE id = ?",
+        ).run(now(), turn.id)
+        const finished = this.mustTurn(turn.id)
+        const thread = this.mustThread(finished.threadId)
+        return {
+          value: finished,
+          events: [
+            this.event("turn.completed", thread.workspaceId, {
+              turn: finished,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "turn.claimHandoff": {
+        const turn = this.mustTurn(command.turnId)
+        const result = this.sql(
+          "UPDATE turns SET handed_off = 1 WHERE id = ? AND handed_off = 0",
+        ).run(turn.id)
+        return {
+          value: Number(result.changes) === 1,
+          events: [],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "turn_event.append": {
+        const turn = this.mustTurn(command.turnId)
+        const event = this.appendTurnEvent(turn.id, command)
+        const thread = this.mustThread(turn.threadId)
+        return {
+          value: event,
+          events: [
+            this.event("turn_event.appended", thread.workspaceId, {
+              turnEvent: event,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "gate.raise": {
+        this.mustWorkspace(command.workspaceId)
+        const thread = this.mustThread(command.threadId)
+        if (thread.workspaceId !== command.workspaceId) {
+          throw new Error("thread does not belong to the workspace")
+        }
+        if (command.turnId) {
+          this.mustTurn(command.turnId)
+        }
+        const gate = DecisionGateSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          threadId: thread.id,
+          turnId: command.turnId,
+          kind: command.kind,
+          status: "pending",
+          title: command.title,
+          payload: command.payload,
+          createdAt: now(),
+        })
+        this.insert("decision_gates", {
+          id: gate.id,
+          workspace_id: gate.workspaceId,
+          thread_id: gate.threadId,
+          turn_id: gate.turnId ?? null,
+          kind: gate.kind,
+          status: gate.status,
+          title: gate.title,
+          payload: jstr(gate.payload) ?? "null",
+          resolution: null,
+          resolved_by: null,
+          created_at: gate.createdAt,
+          resolved_at: gate.resolvedAt ?? null,
+        })
+        return {
+          value: gate,
+          events: [this.event("gate.raised", gate.workspaceId, { gate })],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "gate.resolve": {
+        const gate = this.mustGate(command.gateId)
+        if (command.actor !== "human") {
+          throw new Error("only a human actor may resolve a decision gate")
+        }
+        if (gate.status !== "pending") {
+          throw new Error(`gate is not pending (status: ${gate.status})`)
+        }
+        this.sql(
+          `UPDATE decision_gates
+             SET status = 'resolved', resolution = ?, resolved_by = 'human',
+                 resolved_at = ?
+           WHERE id = ?`,
+        ).run(jstr(command.resolution) ?? "null", now(), gate.id)
+        const resolved = this.mustGate(gate.id)
+        return {
+          value: resolved,
+          events: [
+            this.event("gate.resolved", gate.workspaceId, { gate: resolved }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "gate.cancel": {
+        const gate = this.mustGate(command.gateId)
+        if (gate.status !== "pending") {
+          throw new Error(`gate is not pending (status: ${gate.status})`)
+        }
+        this.sql(
+          "UPDATE decision_gates SET status = 'cancelled' WHERE id = ?",
+        ).run(gate.id)
+        return {
+          value: true,
+          events: [
+            this.event("gate.cancelled", gate.workspaceId, { gateId: gate.id }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "worktree.create": {
+        this.mustWorkspace(command.workspaceId)
+        const worktree = WorktreeSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          repoPath: command.repoPath,
+          path: command.path,
+          branch: command.branch,
+          baseRef: command.baseRef,
+          status: "active",
+          createdAt: now(),
+        })
+        this.insert("worktrees", {
+          id: worktree.id,
+          workspace_id: worktree.workspaceId,
+          repo_path: worktree.repoPath,
+          path: worktree.path,
+          branch: worktree.branch,
+          base_ref: worktree.baseRef ?? null,
+          status: worktree.status,
+          created_at: worktree.createdAt,
+        })
+        return {
+          value: worktree,
+          events: [
+            this.event("worktree.created", worktree.workspaceId, {
+              worktree,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "worktree.remove": {
+        const worktree = this.mustWorktree(command.worktreeId)
+        if (worktree.status === "removed") {
+          throw new Error("worktree already removed")
+        }
+        this.reparentThreads(worktree.id, worktree.workspaceId)
+        this.sql("UPDATE worktrees SET status = 'removed' WHERE id = ?").run(
+          worktree.id,
+        )
+        const removed = this.mustWorktree(worktree.id)
+        return {
+          value: removed,
+          events: [
+            this.event("worktree.removed", worktree.workspaceId, {
+              worktree: removed,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "artifact.attach": {
+        this.mustWorkspace(command.workspaceId)
+        const thread = this.mustThread(command.threadId)
+        if (thread.workspaceId !== command.workspaceId) {
+          throw new Error("thread does not belong to the workspace")
+        }
+        if (command.turnId) {
+          this.mustTurn(command.turnId)
+        }
+        const artifact = ArtifactRefSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          threadId: thread.id,
+          turnId: command.turnId,
+          kind: command.kind,
+          label: command.label,
+          uri: command.uri,
+          metadata: command.metadata,
+          createdAt: now(),
+        })
+        this.insert("artifacts", {
+          id: artifact.id,
+          workspace_id: artifact.workspaceId,
+          thread_id: artifact.threadId,
+          turn_id: artifact.turnId ?? null,
+          kind: artifact.kind,
+          label: artifact.label,
+          uri: artifact.uri,
+          metadata: jstr(artifact.metadata),
+          created_at: artifact.createdAt,
+        })
+        return {
+          value: artifact,
+          events: [
+            this.event("artifact.attached", artifact.workspaceId, {
+              artifactRef: artifact,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "delegated_task.create": {
+        this.mustWorkspace(command.workspaceId)
+        const parentThread = this.mustThread(command.parentThreadId)
+        if (parentThread.workspaceId !== command.workspaceId) {
+          throw new Error("parent thread does not belong to the workspace")
+        }
+        const childThread = this.mustThread(command.childThreadId)
+        if (childThread.workspaceId !== command.workspaceId) {
+          throw new Error("child thread does not belong to the workspace")
+        }
+        const targetAgent = this.mustAgent(command.targetAgentProfileId)
+        if (targetAgent.workspaceId !== command.workspaceId) {
+          throw new Error("target agent does not belong to the workspace")
+        }
+        if (command.parentTurnId) {
+          const parentTurn = this.mustTurn(command.parentTurnId)
+          if (parentTurn.threadId !== parentThread.id) {
+            throw new Error("parent turn does not belong to parent thread")
+          }
+        }
+        if (command.worktreeId) {
+          const worktree = this.mustActiveWorktree(command.worktreeId)
+          if (worktree.workspaceId !== command.workspaceId) {
+            throw new Error("worktree does not belong to the workspace")
+          }
+        }
+        if (command.clientRequestId !== undefined) {
+          const existing = this.sql(
+            `SELECT * FROM delegated_tasks
+               WHERE parent_thread_id = ? AND client_request_id = ?`,
+          ).get(parentThread.id, command.clientRequestId)
+          if (existing) {
+            return {
+              value: mapDelegatedTask(existing as Row),
+              events: [],
+              effects: [],
+            }
+          }
+        }
+        const timestamp = now()
+        const status = command.status ?? "queued"
+        const terminal =
+          status === "completed" ||
+          status === "failed" ||
+          status === "cancelled"
+        const task = DelegatedTaskSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          parentThreadId: parentThread.id,
+          parentTurnId: command.parentTurnId,
+          childThreadId: childThread.id,
+          targetAgentProfileId: targetAgent.id,
+          title: command.title,
+          prompt: command.prompt,
+          isolation: command.isolation,
+          mode: command.mode,
+          status,
+          completionWake: command.completionWake,
+          permissionPolicy: command.permissionPolicy,
+          worktreeId: command.worktreeId,
+          clientRequestId: command.clientRequestId,
+          handoffVersion: command.handoffVersion ?? 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          completedAt: terminal ? timestamp : undefined,
+        })
+        this.insert("delegated_tasks", {
+          id: task.id,
+          workspace_id: task.workspaceId,
+          parent_thread_id: task.parentThreadId,
+          parent_turn_id: task.parentTurnId ?? null,
+          child_thread_id: task.childThreadId,
+          target_agent_profile_id: task.targetAgentProfileId,
+          title: task.title,
+          prompt: task.prompt,
+          isolation: task.isolation,
+          mode: task.mode,
+          status: task.status,
+          completion_wake: task.completionWake,
+          permission_policy: task.permissionPolicy,
+          worktree_id: task.worktreeId ?? null,
+          result_summary: task.resultSummary ?? null,
+          error_message: task.errorMessage ?? null,
+          client_request_id: task.clientRequestId ?? null,
+          handoff_version: task.handoffVersion,
+          created_at: task.createdAt,
+          updated_at: task.updatedAt,
+          completed_at: task.completedAt ?? null,
+        })
+        return {
+          value: task,
+          events: [
+            this.event("delegated_task.created", task.workspaceId, {
+              delegatedTask: task,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "delegated_task.update": {
+        const current = this.mustDelegatedTask(command.taskId)
+        if (typeof command.worktreeId === "string") {
+          const worktree = this.mustActiveWorktree(command.worktreeId)
+          if (worktree.workspaceId !== current.workspaceId) {
+            throw new Error("worktree does not belong to the task workspace")
+          }
+        }
+        const timestamp = now()
+        const nextStatus = command.status ?? current.status
+        if (current.status === "cancelled" && nextStatus !== "cancelled")
+          throw new Error("cannot reactivate cancelled task")
+        const terminal = isTerminalDelegatedTaskStatus(nextStatus)
+        const completedAt = terminal
+          ? (command.completedAt ?? current.completedAt ?? timestamp)
+          : undefined
+        const nextWorktreeId =
+          command.worktreeId === null
+            ? undefined
+            : command.worktreeId !== undefined
+              ? command.worktreeId
+              : current.worktreeId
+        const task = DelegatedTaskSchema.parse({
+          ...current,
+          status: nextStatus,
+          ...(command.completionWake !== undefined
+            ? { completionWake: command.completionWake }
+            : {}),
+          worktreeId: nextWorktreeId,
+          ...(command.resultSummary !== undefined
+            ? { resultSummary: command.resultSummary }
+            : {}),
+          ...(command.errorMessage !== undefined
+            ? { errorMessage: command.errorMessage }
+            : {}),
+          ...(command.handoffVersion !== undefined
+            ? { handoffVersion: command.handoffVersion }
+            : {}),
+          updatedAt: timestamp,
+          completedAt,
+        })
+        if (!terminal) {
+          delete task.completedAt
+          delete task.resultSummary
+          delete task.errorMessage
+        }
+        this.sql(
+          `UPDATE delegated_tasks
+             SET status = ?, completion_wake = ?, worktree_id = ?,
+                 result_summary = ?, error_message = ?, handoff_version = ?,
+                 updated_at = ?, completed_at = ?
+           WHERE id = ?`,
+        ).run(
+          task.status,
+          task.completionWake,
+          task.worktreeId ?? null,
+          task.resultSummary ?? null,
+          task.errorMessage ?? null,
+          task.handoffVersion,
+          task.updatedAt,
+          task.completedAt ?? null,
+          task.id,
+        )
+        return {
+          value: task,
+          events: [
+            this.event("delegated_task.updated", task.workspaceId, {
+              delegatedTask: task,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "delegated_question.raise": {
+        this.mustWorkspace(command.workspaceId)
+        const task = this.mustDelegatedTask(command.taskId)
+        if (task.workspaceId !== command.workspaceId) {
+          throw new Error("delegated task does not belong to the workspace")
+        }
+        const parentThread = this.mustThread(command.parentThreadId)
+        if (parentThread.workspaceId !== command.workspaceId) {
+          throw new Error("parent thread does not belong to the workspace")
+        }
+        const childThread = this.mustThread(command.childThreadId)
+        if (childThread.workspaceId !== command.workspaceId) {
+          throw new Error("child thread does not belong to the workspace")
+        }
+        if (
+          task.parentThreadId !== parentThread.id ||
+          task.childThreadId !== childThread.id
+        ) {
+          throw new Error(
+            "delegated question threads do not match the delegated task",
+          )
+        }
+        if (command.childTurnId) {
+          const childTurn = this.mustTurn(command.childTurnId)
+          if (childTurn.threadId !== childThread.id) {
+            throw new Error("child turn does not belong to child thread")
+          }
+        }
+        const delegatedQuestion = DelegatedQuestionSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          taskId: task.id,
+          parentThreadId: parentThread.id,
+          childThreadId: childThread.id,
+          childTurnId: command.childTurnId,
+          question: command.question,
+          options: command.options,
+          context: command.context,
+          status: "pending",
+          createdAt: now(),
+        })
+        this.insert("delegated_questions", {
+          id: delegatedQuestion.id,
+          workspace_id: delegatedQuestion.workspaceId,
+          task_id: delegatedQuestion.taskId,
+          parent_thread_id: delegatedQuestion.parentThreadId,
+          child_thread_id: delegatedQuestion.childThreadId,
+          child_turn_id: delegatedQuestion.childTurnId ?? null,
+          question: delegatedQuestion.question,
+          options: jstr(delegatedQuestion.options),
+          context: jstr(delegatedQuestion.context),
+          status: delegatedQuestion.status,
+          answer: null,
+          answered_by: null,
+          created_at: delegatedQuestion.createdAt,
+          answered_at: null,
+        })
+        return {
+          value: delegatedQuestion,
+          events: [
+            this.event(
+              "delegated_question.raised",
+              delegatedQuestion.workspaceId,
+              { delegatedQuestion },
+            ),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "delegated_question.answer": {
+        const current = this.mustDelegatedQuestion(command.questionId)
+        if (current.status !== "pending") {
+          throw new Error(
+            `delegated question is not pending (status: ${current.status})`,
+          )
+        }
+        const answeredAt = now()
+        this.sql(
+          `UPDATE delegated_questions
+             SET status = 'answered', answer = ?, answered_by = ?,
+                 answered_at = ?
+           WHERE id = ?`,
+        ).run(command.answer, command.answeredBy, answeredAt, current.id)
+        const delegatedQuestion = this.mustDelegatedQuestion(current.id)
+        return {
+          value: delegatedQuestion,
+          events: [
+            this.event(
+              "delegated_question.answered",
+              delegatedQuestion.workspaceId,
+              { delegatedQuestion },
+            ),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "delegated_question.cancel": {
+        const current = this.mustDelegatedQuestion(command.questionId)
+        if (current.status !== "pending") {
+          return { value: false, events: [], effects: [] }
+        }
+        this.sql(
+          "UPDATE delegated_questions SET status = 'cancelled' WHERE id = ?",
+        ).run(current.id)
+        return {
+          value: true,
+          events: [
+            this.event("delegated_question.cancelled", current.workspaceId, {
+              delegatedQuestionId: current.id,
+              parentThreadId: current.parentThreadId,
+              childThreadId: current.childThreadId,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "context_handoff.record": {
+        this.mustWorkspace(command.workspaceId)
+        const thread = this.mustThread(command.threadId)
+        if (thread.workspaceId !== command.workspaceId) {
+          throw new Error("thread does not belong to the workspace")
+        }
+        const targetAgent = this.mustAgent(command.targetAgentProfileId)
+        if (targetAgent.workspaceId !== command.workspaceId) {
+          throw new Error("target agent does not belong to the workspace")
+        }
+        const version =
+          command.version ??
+          Number(
+            (
+              this.sql(
+                `SELECT COALESCE(MAX(version), 0) + 1 AS next
+                   FROM context_handoffs
+                  WHERE thread_id = ? AND target_agent_profile_id = ?`,
+              ).get(thread.id, targetAgent.id) as Row
+            ).next,
+          )
+        const contextHandoff = ContextHandoffSchema.parse({
+          id: randomUUID(),
+          workspaceId: command.workspaceId,
+          threadId: thread.id,
+          targetAgentProfileId: targetAgent.id,
+          targetAcpSessionId: command.targetAcpSessionId,
+          strategy: command.strategy,
+          version,
+          coveredFromSeq: command.coveredFromSeq,
+          coveredToSeq: command.coveredToSeq,
+          omittedMessageIds: command.omittedMessageIds ?? [],
+          renderedText: command.renderedText,
+          deliveryStatus: command.deliveryStatus ?? "pending",
+          createdAt: now(),
+        })
+        this.insert("context_handoffs", {
+          id: contextHandoff.id,
+          workspace_id: contextHandoff.workspaceId,
+          thread_id: contextHandoff.threadId,
+          target_agent_profile_id: contextHandoff.targetAgentProfileId,
+          target_acp_session_id: contextHandoff.targetAcpSessionId ?? null,
+          strategy: contextHandoff.strategy,
+          version: contextHandoff.version,
+          covered_from_seq: contextHandoff.coveredFromSeq,
+          covered_to_seq: contextHandoff.coveredToSeq,
+          omitted_message_ids: jstr(contextHandoff.omittedMessageIds) ?? "[]",
+          rendered_text: contextHandoff.renderedText,
+          delivery_status: contextHandoff.deliveryStatus,
+          created_at: contextHandoff.createdAt,
+        })
+        return {
+          value: contextHandoff,
+          events: [
+            this.event("context_handoff.recorded", contextHandoff.workspaceId, {
+              contextHandoff,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "context_handoff.markDelivered": {
+        const current = this.mustContextHandoff(command.id)
+        if (command.targetAcpSessionId !== undefined) {
+          this.sql(
+            `UPDATE context_handoffs
+               SET delivery_status = 'inline', target_acp_session_id = ?
+             WHERE id = ?`,
+          ).run(command.targetAcpSessionId, current.id)
+        } else {
+          this.sql(
+            "UPDATE context_handoffs SET delivery_status = 'inline' WHERE id = ?",
+          ).run(current.id)
+        }
+        return {
+          value: this.mustContextHandoff(current.id),
+          events: [],
+          effects: this.effectsOf(command),
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Shared helpers
+  // -------------------------------------------------------------------------
+
+  private effectsOf(command: StoreCommand): StoredEffect[] {
+    return (command.effects ?? []).map((effect) => ({
+      id: randomUUID(),
+      lane: effect.lane,
+      kind: effect.kind,
+      payload: effect.payload,
+    }))
+  }
+
+  private event(
+    type: StoreDomainEvent["type"],
+    workspaceId: string,
+    payload: Record<string, unknown>,
+  ): StoreDomainEvent {
+    this.eventSeq += 1
+    return StoreDomainEventSchema.parse({
+      id: randomUUID(),
+      seq: this.eventSeq,
+      workspaceId,
+      createdAt: now(),
+      type,
+      payload,
+    })
+  }
+
+  private insert(
+    table: string,
+    row: Record<string, string | number | null>,
+  ): void {
+    const keys = Object.keys(row)
+    const columns = keys.join(", ")
+    const placeholders = keys.map(() => "?").join(", ")
+    this.sql(`INSERT INTO ${table} (${columns}) VALUES (${placeholders})`).run(
+      ...keys.map((key) => row[key]),
+    )
+  }
+
+  private insertMembers(channelId: string, agentIds: string[]): void {
+    for (const agentId of agentIds) {
+      this.sql(
+        "INSERT OR IGNORE INTO channel_members (channel_id, agent_id) VALUES (?, ?)",
+      ).run(channelId, agentId)
+    }
+  }
+
+  private reparentThreads(worktreeId: string, workspaceId: string): number {
+    const result = this.sql(
+      `UPDATE threads
+         SET origin_cwd = COALESCE(
+               origin_cwd,
+               (SELECT path FROM worktrees WHERE id = ?1)
+             ),
+             repo_path = (SELECT root_path FROM workspaces WHERE id = ?2),
+             worktree_id = NULL
+       WHERE worktree_id = ?1 AND workspace_id = ?2`,
+    ).run(worktreeId, workspaceId)
+    return Number(result.changes)
+  }
+
+  /**
+   * Mirror of `reparentThreads`: binding points the thread at the worktree
+   * (`worktreeId` set, `repoPath` follows the worktree path), so the bind →
+   * remove round-trip is symmetric — removal later fills `originCwd` from
+   * the worktree path via COALESCE and returns `repoPath` to the workspace
+   * root.
+   */
+  private bindThreadWorktree(threadId: string, worktree: Worktree): Thread {
+    this.sql(
+      `UPDATE threads
+         SET repo_path = ?2,
+             worktree_id = ?3
+       WHERE id = ?1`,
+    ).run(threadId, worktree.path, worktree.id)
+    return this.mustThread(threadId)
+  }
+
+  private appendTurnEvent(
+    turnId: string,
+    input: { parentId?: string; kind: TurnEvent["kind"]; payload?: unknown },
+  ): TurnEvent {
+    const sequence = Number(
+      (
+        this.sql(
+          "SELECT COALESCE(MAX(sequence), -1) + 1 AS next FROM turn_events WHERE turn_id = ?",
+        ).get(turnId) as Row
+      ).next,
+    )
+    const event = TurnEventSchema.parse({
+      id: randomUUID(),
+      turnId,
+      parentId: input.parentId,
+      sequence,
+      kind: input.kind,
+      payload: input.payload,
+      createdAt: now(),
+    })
+    this.insert("turn_events", {
+      id: event.id,
+      turn_id: event.turnId,
+      parent_id: event.parentId ?? null,
+      sequence: event.sequence,
+      kind: event.kind,
+      payload: jstr(event.payload) ?? "null",
+      created_at: event.createdAt,
+    })
+    return event
+  }
+
+  private mustNotFinished(turn: Turn): void {
+    if (["completed", "failed", "cancelled"].includes(turn.status)) {
+      throw new Error(`turn already finished (${turn.status})`)
+    }
+  }
+
+  private mustWorkspace(id: string): Workspace {
+    const row = this.sql("SELECT * FROM workspaces WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`workspace ${id} not found`)
+    }
+    return mapWorkspace(row as Row)
+  }
+
+  private mustAgentTemplate(id: string): AgentTemplate {
+    const row = this.sql("SELECT * FROM agent_templates WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`agent template ${id} not found`)
+    }
+    return mapAgentTemplate(row as Row)
+  }
+
+  private mustAgent(id: string): AgentProfile {
+    const row = this.sql("SELECT * FROM agent_profiles WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`agent profile ${id} not found`)
+    }
+    return mapAgent(row as Row)
+  }
+
+  private mustChannel(id: string): Channel {
+    const row = this.sql("SELECT * FROM channels WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`channel ${id} not found`)
+    }
+    const members = this.sql(
+      "SELECT agent_id FROM channel_members WHERE channel_id = ? ORDER BY agent_id",
+    )
+      .all(id)
+      .map((member) => String((member as Row).agent_id))
+    return mapChannel(row as Row, members)
+  }
+
+  private mustThread(id: string): Thread {
+    const row = this.sql("SELECT * FROM threads WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`thread ${id} not found`)
+    }
+    return mapThread(row as Row)
+  }
+
+  private mustMemberSession(id: string): MemberSession {
+    const row = this.sql("SELECT * FROM member_sessions WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`member session ${id} not found`)
+    }
+    return mapMemberSession(row as Row)
+  }
+
+  private mustTurn(id: string): Turn {
+    const row = this.sql("SELECT * FROM turns WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`turn ${id} not found`)
+    }
+    return mapTurn(row as Row)
+  }
+
+  private mustGate(id: string): DecisionGate {
+    const row = this.sql("SELECT * FROM decision_gates WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`gate ${id} not found`)
+    }
+    return mapGate(row as Row)
+  }
+
+  private mustWorktree(id: string): Worktree {
+    const row = this.sql("SELECT * FROM worktrees WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`worktree ${id} not found`)
+    }
+    return mapWorktree(row as Row)
+  }
+
+  private mustActiveWorktree(id: string): Worktree {
+    const worktree = this.mustWorktree(id)
+    if (worktree.status !== "active") {
+      throw new Error(`worktree ${id} is not active`)
+    }
+    return worktree
+  }
+
+  private mustDelegatedTask(id: string): DelegatedTask {
+    const row = this.sql("SELECT * FROM delegated_tasks WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`delegated task ${id} not found`)
+    }
+    return mapDelegatedTask(row as Row)
+  }
+
+  private mustDelegatedQuestion(id: string): DelegatedQuestion {
+    const row = this.sql("SELECT * FROM delegated_questions WHERE id = ?").get(
+      id,
+    )
+    if (!row) {
+      throw new Error(`delegated question ${id} not found`)
+    }
+    return mapDelegatedQuestion(row as Row)
+  }
+
+  private mustContextHandoff(id: string): ContextHandoff {
+    const row = this.sql("SELECT * FROM context_handoffs WHERE id = ?").get(id)
+    if (!row) {
+      throw new Error(`context handoff ${id} not found`)
+    }
+    return mapContextHandoff(row as Row)
+  }
+}

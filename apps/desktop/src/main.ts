@@ -1,0 +1,79 @@
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import { app, BrowserWindow, Menu } from "electron"
+import { DaemonLauncher, defaultDaemonHomeDir } from "./daemon-launcher.js"
+import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
+
+/**
+ * Electron thin shell (spec §4.1): the window is disposable — closing,
+ * refreshing or restarting it must never interrupt daemon-hosted turns,
+ * PTYs or CLI processes. The daemon is detached and adopted, never
+ * owned. Red Line #5: window close and normal quit keep the daemon
+ * alive on ALL platforms; only the explicit "Quit & Stop Daemon" menu
+ * action tears it down.
+ */
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const launcher = new DaemonLauncher({ homeDir: defaultDaemonHomeDir() })
+
+let mainWindow: BrowserWindow | null = null
+
+function buildMenu(): void {
+  const menu = Menu.buildFromTemplate([
+    {
+      label: "Heph Work",
+      submenu: [
+        { role: "about" },
+        { type: "separator" },
+        {
+          // The only daemon-stopping path: an explicit user action.
+          label: "Quit & Stop Daemon",
+          click: () => {
+            void quitAndStopDaemon(launcher, app)
+          },
+        },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+  ])
+  Menu.setApplicationMenu(menu)
+}
+
+async function createWindow(): Promise<void> {
+  const { url, token } = await launcher.ensureDaemon()
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 960,
+    minHeight: 600,
+    title: "Heph Work",
+    webPreferences: {
+      preload: path.join(here, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  // The daemon serves the static workbench UI; the token rides the URL
+  // once and is stripped by main.tsx (history.replaceState) after boot.
+  await mainWindow.loadURL(`${url}/?token=${encodeURIComponent(token)}`)
+}
+
+app.whenReady().then(() => {
+  buildMenu()
+  void createWindow()
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      void createWindow()
+    }
+  })
+})
+
+// Red Line #5: window close ≠ daemon death, on every platform. Just
+// drop the window; the detached daemon keeps running.
+app.on("window-all-closed", () => {
+  onWindowAllClosed(app)
+})

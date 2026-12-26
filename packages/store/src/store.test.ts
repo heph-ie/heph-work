@@ -1,0 +1,2222 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import type { StoreDomainEvent } from "@heph/protocol"
+import { describe, expect, it } from "vitest"
+import { EffectWorkerPool, openStore } from "./index.js"
+
+function setup() {
+  const store = openStore(":memory:")
+  const ws = store.workspaces.create({ name: "demo", rootPath: "/tmp/demo" })
+  const ag = store.agents.create({
+    workspaceId: ws.id,
+    name: "claude",
+    providerId: "claude-code",
+  })
+  const ag2 = store.agents.create({
+    workspaceId: ws.id,
+    name: "codex",
+    providerId: "codex",
+    permissionPolicy: "readonly",
+  })
+  const ch = store.channels.create({
+    workspaceId: ws.id,
+    kind: "channel",
+    name: "core",
+    leadAgentId: ag.id,
+    memberAgentIds: [ag.id],
+  })
+  return { store, ws, ag, ag2, ch }
+}
+
+describe("@heph/store", () => {
+  it("rejects archived channel leads and members", () => {
+    const { store, ws, ag, ag2 } = setup()
+    store.agents.archive(ag2.id)
+    for (const leadAgentId of [ag.id, ag2.id]) {
+      expect(() =>
+        store.channels.create({
+          workspaceId: ws.id,
+          name: "new",
+          kind: "channel",
+          leadAgentId,
+          memberAgentIds: [ag.id, ag2.id],
+        }),
+      ).toThrow(/archived/)
+    }
+  })
+  it("recovers dispatched effects only once and protects terminal effects", () => {
+    const store = openStore(":memory:")
+    const {
+      effectIds: [id],
+    } = store.orchestrator.dispatch({
+      type: "workspace.create",
+      name: "test",
+      rootPath: "/tmp/test",
+      effects: [{ lane: "worktree", kind: "cleanup", payload: {} }],
+    })
+    store.outbox.markDispatched(id)
+    expect(store.outbox.listPending()).toHaveLength(0)
+    expect(store.outbox.recoverStaleDispatched()).toBe(1)
+    expect(store.outbox.listPending()[0].id).toBe(id)
+    store.outbox.markDone(id)
+    expect(store.outbox.recoverStaleDispatched()).toBe(0)
+    expect(() => store.outbox.markFailed(id, "late")).toThrow(/terminal/)
+  })
+  it.each(["completed", "failed"] as const)(
+    "clears %s task metadata on follow-up",
+    (status) => {
+      const { store, ws, ag2, ch } = setup()
+      const parent = store.threads.create({
+        channelId: ch.id,
+        workspaceId: ws.id,
+      })
+      const child = store.threads.create({
+        channelId: ch.id,
+        workspaceId: ws.id,
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent",
+      })
+      const task = store.delegatedTasks.create({
+        workspaceId: ws.id,
+        parentThreadId: parent.id,
+        childThreadId: child.id,
+        targetAgentProfileId: ag2.id,
+        title: "Clarify schema",
+        prompt: "Ask if unsure",
+        isolation: "shared",
+        mode: "async",
+        completionWake: "always",
+        permissionPolicy: "ask",
+      })
+
+      const tasks = store.delegatedTasks
+      tasks.update(task.id, {
+        status,
+        ...(status === "completed"
+          ? { resultSummary: "done" }
+          : { errorMessage: "oops" }),
+      })
+      const active = tasks.update(task.id, { status: "running" })
+      for (const snapshot of [active, tasks.get(task.id)]) {
+        expect(snapshot?.status).toBe("running")
+        expect(snapshot?.completedAt).toBeUndefined()
+        expect(snapshot?.resultSummary).toBeUndefined()
+        expect(snapshot?.errorMessage).toBeUndefined()
+      }
+      tasks.update(task.id, { status: "cancelled" })
+      expect(() => tasks.update(task.id, { status: "running" })).toThrow(
+        /cancelled/,
+      )
+    },
+  )
+  it("defaults new agents and templates to ask", () => {
+    const { store, ag } = setup()
+    expect(ag.permissionPolicy).toBe("ask")
+    const template = store.agentTemplates.create({
+      name: "Default",
+      providerId: "codex",
+    })
+    expect(template.permissionPolicy).toBe("ask")
+  })
+
+  it("enforces non-null leadAgentId and blocks removing the channel lead without reassignment", () => {
+    const { store, ws, ag, ag2 } = setup()
+    const ch = store.channels.create({
+      workspaceId: ws.id,
+      kind: "channel",
+      name: "leads",
+      leadAgentId: ag.id,
+      memberAgentIds: [ag.id],
+    })
+    expect(ch.leadAgentId).toBe(ag.id)
+    expect(() => store.channels.removeMember(ch.id, ag.id)).toThrow(/lead/i)
+    store.channels.addMember(ch.id, ag2.id)
+    store.channels.reassignLead(ch.id, ag2.id)
+    store.channels.removeMember(ch.id, ag.id)
+    const updated = store.channels.get(ch.id)
+    expect(updated?.leadAgentId).toBe(ag2.id)
+    expect(updated?.memberAgentIds).toEqual([ag2.id])
+  })
+
+  it("validates leadAgentId is a member of memberAgentIds on channels.create", () => {
+    const { store, ws, ag, ag2 } = setup()
+    expect(() =>
+      store.channels.create({
+        workspaceId: ws.id,
+        kind: "channel",
+        name: "bad",
+        leadAgentId: ag2.id,
+        memberAgentIds: [ag.id],
+      }),
+    ).toThrow(/lead/i)
+    expect(() =>
+      store.channels.create({
+        workspaceId: ws.id,
+        kind: "channel",
+        name: "empty-lead",
+        leadAgentId: "",
+        memberAgentIds: [ag.id],
+      }),
+    ).toThrow()
+    expect(
+      store.db.prepare("SELECT COUNT(*) AS n FROM channels").get(),
+    ).toEqual({ n: 1 })
+  })
+
+  it("assigns strictly monotonic sequence numbers per thread", () => {
+    const { store, ws, ag, ch } = setup()
+    const t1 = store.threads.create({ channelId: ch.id, workspaceId: ws.id })
+    const m1 = store.messages.append({
+      threadId: t1.id,
+      authorType: "human",
+      authorLabel: "you",
+      body: "hi",
+    })
+    const m2 = store.messages.append({
+      threadId: t1.id,
+      authorType: "agent",
+      authorLabel: "claude",
+      agentProfileId: ag.id,
+      body: "hello",
+    })
+    expect(m1.sequence).toBe(1)
+    expect(m2.sequence).toBe(2)
+    const t2 = store.threads.create({ channelId: ch.id, workspaceId: ws.id })
+    const other = store.messages.append({
+      threadId: t2.id,
+      authorType: "human",
+      authorLabel: "you",
+      body: "independent",
+    })
+    expect(other.sequence).toBe(1)
+    expect(() =>
+      store.db
+        .prepare(
+          "INSERT INTO messages (id, thread_id, sequence, author_type, author_label, body, created_at) VALUES ('dup', ?, 1, 'human', 'x', '', 'now')",
+        )
+        .run(t1.id),
+    ).toThrow()
+  })
+
+  it("records fork pointers and traverses the fork DAG with turn event counts", () => {
+    const { store, ws, ag, ch } = setup()
+    const root = store.threads.create({ channelId: ch.id, workspaceId: ws.id })
+    const session = store.memberSessions.upsert({
+      threadId: root.id,
+      agentProfileId: ag.id,
+      status: "idle",
+    })
+    const early = store.turns.start({
+      threadId: root.id,
+      memberSessionId: session.id,
+    })
+    store.turnEvents.append({
+      turnId: early.id,
+      kind: "thinking",
+      payload: { step: 1 },
+    })
+    const forkAt = store.turns.start({
+      threadId: root.id,
+      memberSessionId: session.id,
+    })
+    store.turnEvents.append({
+      turnId: forkAt.id,
+      kind: "text_delta",
+      payload: { text: "fork here" },
+    })
+    const later = store.turns.start({
+      threadId: root.id,
+      memberSessionId: session.id,
+    })
+    store.turnEvents.append({
+      turnId: later.id,
+      kind: "text_delta",
+      payload: { text: "later" },
+    })
+    const child = store.threads.createFork({
+      threadId: root.id,
+      forkFromTurnId: forkAt.id,
+      title: "fork",
+    })
+    expect(child.parentThreadId).toBe(root.id)
+    expect(child.forkFromTurnId).toBe(forkAt.id)
+    expect(
+      store.threads.getAncestorChain(child.id, forkAt.id).map((t) => t.id),
+    ).toEqual([root.id, child.id])
+    expect(store.turnEvents.countThroughTurn(child.id, forkAt.id)).toBe(2)
+    const grandchild = store.threads.createFork({
+      threadId: child.id,
+      forkFromTurnId: forkAt.id,
+    })
+    expect(
+      store.threads.getAncestorChain(grandchild.id, forkAt.id).map((t) => t.id),
+    ).toEqual([root.id, child.id, grandchild.id])
+    // A fork point on an unrelated chain (same store, other workspace) is rejected.
+    const ws2 = store.workspaces.create({
+      name: "other",
+      rootPath: "/tmp/other",
+    })
+    const ag3 = store.agents.create({
+      workspaceId: ws2.id,
+      name: "gpt",
+      providerId: "codex",
+      permissionPolicy: "ask",
+    })
+    const ch2 = store.channels.create({
+      workspaceId: ws2.id,
+      kind: "channel",
+      name: "c",
+      leadAgentId: ag3.id,
+      memberAgentIds: [ag3.id],
+    })
+    const t3 = store.threads.create({ channelId: ch2.id, workspaceId: ws2.id })
+    const s3 = store.memberSessions.upsert({
+      threadId: t3.id,
+      agentProfileId: ag3.id,
+    })
+    const foreign = store.turns.start({
+      threadId: t3.id,
+      memberSessionId: s3.id,
+    })
+    expect(() => store.threads.getAncestorChain(child.id, foreign.id)).toThrow(
+      /chain/i,
+    )
+    expect(() =>
+      store.turnEvents.countThroughTurn(child.id, foreign.id),
+    ).toThrow(/chain/i)
+  })
+
+  it("executes control lane effects immediately even while acp lane is blocked", async () => {
+    const pool = new EffectWorkerPool({
+      acpConcurrency: 1,
+      controlConcurrency: 4,
+    })
+    let releaseAcp!: () => void
+    const blocked = new Promise<void>((resolve) => {
+      releaseAcp = resolve
+    })
+    const acpDone = pool.enqueue("acp", () => blocked)
+    const controlResult = await pool.enqueue("control", async () => "stopped")
+    expect(controlResult).toBe("stopped")
+    releaseAcp()
+    await acpDone
+    expect(pool.pending()).toBe(0)
+  })
+
+  it("claims handoff exactly once with an atomic idempotent update", () => {
+    const { store, ws, ag, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const session = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+    })
+    const turn = store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+    })
+    expect(turn.handedOff).toBe(false)
+    expect(store.turns.claimHandoff(turn.id)).toBe(true)
+    expect(store.turns.claimHandoff(turn.id)).toBe(false)
+    expect(store.turns.get(turn.id)?.handedOff).toBe(true)
+    expect(() => store.turns.claimHandoff("turn_missing")).toThrow(/not found/i)
+  })
+
+  it("upserts member sessions in place once turns reference them", () => {
+    const { store, ws, ag, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const session = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+    })
+    const turn = store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+      triggerSequence: 1,
+    })
+    const rowidBefore = store.db
+      .prepare("SELECT rowid FROM member_sessions WHERE id = ?")
+      .get(session.id)
+    // INSERT OR REPLACE would delete the referenced parent row and trip
+    // turns.member_session_id's FK here; an in-place upsert must not.
+    const updated = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+      status: "waiting_gate",
+      acpSessionId: "acp_1",
+      lastSeenSequence: 3,
+    })
+    expect(updated.id).toBe(session.id)
+    expect(updated.createdAt).toBe(session.createdAt)
+    expect(updated.status).toBe("waiting_gate")
+    expect(updated.acpSessionId).toBe("acp_1")
+    expect(updated.lastSeenSequence).toBe(3)
+    const linked = store.turns.get(turn.id)
+    expect(linked?.memberSessionId).toBe(session.id)
+    expect(store.memberSessions.listByThread(thread.id)).toHaveLength(1)
+    const rowidAfter = store.db
+      .prepare("SELECT rowid FROM member_sessions WHERE id = ?")
+      .get(session.id)
+    // INSERT OR REPLACE re-inserts (new rowid); the update path must not.
+    expect(rowidAfter?.rowid).toBe(rowidBefore?.rowid)
+  })
+
+  it("resolves decision gates only for the human actor", () => {
+    const { store, ws, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const gate = store.gates.raise({
+      workspaceId: ws.id,
+      threadId: thread.id,
+      kind: "permission",
+      title: "run rm -rf build",
+      payload: { command: "rm -rf build" },
+    })
+    expect(gate.status).toBe("pending")
+    expect(store.gates.listPending(ws.id).map((g) => g.id)).toContain(gate.id)
+    expect(() => store.gates.resolve(gate.id, { ok: true }, "agent")).toThrow(
+      /human/i,
+    )
+    const resolved = store.gates.resolve(gate.id, { ok: true }, "human")
+    expect(resolved.status).toBe("resolved")
+    expect(resolved.resolvedBy).toBe("human")
+    expect(resolved.resolvedAt).toBeDefined()
+    expect(store.gates.listPending(ws.id)).toHaveLength(0)
+    const second = store.gates.raise({
+      workspaceId: ws.id,
+      threadId: thread.id,
+      kind: "question",
+      title: "which branch?",
+      payload: {},
+    })
+    expect(() =>
+      store.gates.resolve(second.id, { ok: true }, "claude"),
+    ).toThrow(/human/i)
+    const cancelled = store.gates.cancel(second.id)
+    expect(cancelled).toBe(true)
+    expect(store.gates.get(second.id)?.status).toBe("cancelled")
+  })
+
+  it("converges threads DB-first when removing a worktree and emits a full snapshot", () => {
+    const { store, ws, ch } = setup()
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: "/tmp/demo/repo",
+      path: "/tmp/demo/wt-main",
+      branch: "agent/main",
+    })
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      repoPath: "/tmp/demo/repo",
+      worktreeId: wt.id,
+    })
+    store.worktrees.remove(wt.id)
+    const after = store.threads.get(thread.id)
+    expect(after?.worktreeId).toBeUndefined()
+    expect(after?.originCwd).toBe("/tmp/demo/wt-main")
+    expect(after?.repoPath).toBe("/tmp/demo")
+    const removed = store.worktrees.get(wt.id)
+    expect(removed?.status).toBe("removed")
+    const snapshot = events.find((ev) => ev.type === "worktree.removed")
+    expect(snapshot).toBeDefined()
+    const payload = snapshot?.payload as {
+      worktree: { status: string; path: string; branch: string }
+    }
+    expect(payload.worktree.status).toBe("removed")
+    expect(payload.worktree.path).toBe("/tmp/demo/wt-main")
+    expect(payload.worktree.branch).toBe("agent/main")
+    expect(() => store.worktrees.remove(wt.id)).toThrow(/removed|not found/i)
+    expect(() => store.worktrees.remove("wt_none")).toThrow(/not found/i)
+  })
+
+  it("binds an existing thread to an active worktree and converges symmetrically on removal", () => {
+    const { store, ws, ch } = setup()
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: "/tmp/demo/repo",
+      path: "/tmp/demo/.heph/worktrees/wt-bind",
+      branch: "heph/thread_bind",
+      baseRef: "0123456789abcdef0123456789abcdef01234567",
+    })
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    expect(thread.worktreeId).toBeUndefined()
+    const bound = store.threads.bindWorktree(thread.id, wt.id)
+    expect(bound.worktreeId).toBe(wt.id)
+    expect(bound.repoPath).toBe("/tmp/demo/.heph/worktrees/wt-bind")
+    const reread = store.threads.get(thread.id)
+    expect(reread?.worktreeId).toBe(wt.id)
+    expect(reread?.repoPath).toBe("/tmp/demo/.heph/worktrees/wt-bind")
+    store.worktrees.remove(wt.id)
+    const after = store.threads.get(thread.id)
+    expect(after?.worktreeId).toBeUndefined()
+    expect(after?.originCwd).toBe("/tmp/demo/.heph/worktrees/wt-bind")
+    expect(after?.repoPath).toBe("/tmp/demo")
+    expect(store.worktrees.get(wt.id)?.status).toBe("removed")
+  })
+
+  it("rejects thread.bindWorktree on missing, removed, or cross-workspace worktrees", () => {
+    const { store, ws, ch } = setup()
+    const ws2 = store.workspaces.create({
+      name: "other",
+      rootPath: "/tmp/other",
+    })
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: "/tmp/demo/repo",
+      path: "/tmp/demo/.heph/worktrees/wt-guard",
+      branch: "heph/thread_guard",
+    })
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const otherAgent = store.agents.create({
+      workspaceId: ws2.id,
+      name: "pi",
+      providerId: "pi",
+      permissionPolicy: "ask",
+    })
+    const otherThread = store.threads.create({
+      channelId: store.channels.create({
+        workspaceId: ws2.id,
+        kind: "channel",
+        name: "elsewhere",
+        leadAgentId: otherAgent.id,
+        memberAgentIds: [otherAgent.id],
+      }).id,
+      workspaceId: ws2.id,
+    })
+    expect(() => store.threads.bindWorktree(thread.id, "wt_none")).toThrow(
+      /not found/i,
+    )
+    expect(() => store.threads.bindWorktree("thread_none", wt.id)).toThrow(
+      /not found/i,
+    )
+    expect(() => store.threads.bindWorktree(otherThread.id, wt.id)).toThrow(
+      /workspace/i,
+    )
+    store.worktrees.remove(wt.id)
+    expect(() => store.threads.bindWorktree(thread.id, wt.id)).toThrow(
+      /not active/i,
+    )
+  })
+
+  it("advances stoppedThroughSequence monotonically and never regresses", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const s1 = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+    })
+    const s2 = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag2.id,
+    })
+    expect(store.memberSessions.advanceStoppedThrough(thread.id, 5)).toBe(2)
+    expect(store.memberSessions.get(s1.id)?.stoppedThroughSequence).toBe(5)
+    expect(store.memberSessions.get(s2.id)?.stoppedThroughSequence).toBe(5)
+    expect(store.memberSessions.advanceStoppedThrough(thread.id, 3)).toBe(0)
+    expect(store.memberSessions.get(s1.id)?.stoppedThroughSequence).toBe(5)
+    expect(() =>
+      store.memberSessions.advanceStoppedThrough("t_none", 1),
+    ).toThrow(/not found/i)
+  })
+
+  it("commits state and outbox atomically, emitting events and effects strictly post-commit", async () => {
+    const pool = new EffectWorkerPool()
+    const seen: string[] = []
+    const store = openStore(":memory:", {
+      workerPool: pool,
+      effectHandler: async (effect) => {
+        expect(store.orchestrator.inTransaction).toBe(false)
+        seen.push(`effect:${effect.kind}`)
+      },
+    })
+    store.events.subscribe((ev) => {
+      expect(store.orchestrator.inTransaction).toBe(false)
+      seen.push(`event:${ev.type}`)
+    })
+    const result = store.orchestrator.dispatch<{ id: string }>({
+      type: "workspace.create",
+      name: "demo",
+      rootPath: "/tmp/demo",
+      effects: [
+        {
+          lane: "worktree",
+          kind: "create_dir",
+          payload: { path: "/tmp/demo" },
+        },
+      ],
+    })
+    expect(result.value.id).toBeDefined()
+    expect(result.effectIds).toHaveLength(1)
+    await pool.idle()
+    expect(seen).toEqual(["event:workspace.created", "effect:create_dir"])
+    expect(store.outbox.listPending()).toHaveLength(0)
+    expect(store.db.prepare("SELECT status FROM outbox_effects").all()).toEqual(
+      [{ status: "done" }],
+    )
+    expect(() =>
+      store.channels.create({
+        workspaceId: result.value.id,
+        kind: "channel",
+        name: "x",
+        leadAgentId: "ag_none",
+        memberAgentIds: ["ag_none"],
+      }),
+    ).toThrow()
+    expect(
+      store.db.prepare("SELECT COUNT(*) AS n FROM channels").get(),
+    ).toEqual({ n: 0 })
+    expect(store.outbox.listPending()).toHaveLength(0)
+    expect(seen).toEqual(["event:workspace.created", "effect:create_dir"])
+  })
+
+  it("emits turn.completed with terminal snapshots on turn.fail and turn.cancel", () => {
+    const { store, ws, ag, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const session = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+      status: "running",
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+
+    const failing = store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+    })
+    store.turns.fail(failing.id, "boom")
+    const failCompleted = events.find(
+      (ev) =>
+        ev.type === "turn.completed" &&
+        (ev.payload as { turn: { id: string } }).turn.id === failing.id,
+    )
+    expect(
+      (failCompleted?.payload as { turn: { status: string } } | undefined)?.turn
+        .status,
+    ).toBe("failed")
+
+    const cancelling = store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+    })
+    store.turns.cancel(cancelling.id)
+    const cancelCompleted = events.find(
+      (ev) =>
+        ev.type === "turn.completed" &&
+        (ev.payload as { turn: { id: string } }).turn.id === cancelling.id,
+    )
+    expect(
+      (cancelCompleted?.payload as { turn: { status: string } } | undefined)
+        ?.turn.status,
+    ).toBe("cancelled")
+  })
+
+  it("migrates a populated v1 database to v3 with intact foreign keys", () => {
+    const dir = mkdtempSync(join(tmpdir(), "heph-store-v1-v2-"))
+    const dbPath = join(dir, "store.db")
+    try {
+      const legacy = new DatabaseSync(dbPath)
+      legacy.exec("PRAGMA journal_mode = WAL")
+      legacy.exec("PRAGMA foreign_keys = ON")
+      legacy.exec(`
+        CREATE TABLE workspaces (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          root_path TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE agent_profiles (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          name TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          description TEXT,
+          role TEXT NOT NULL CHECK (role IN ('writer', 'readonly')),
+          permission_policy TEXT NOT NULL
+            CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+          host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+          created_at TEXT NOT NULL,
+          UNIQUE (workspace_id, name)
+        );
+        CREATE TABLE worktrees (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          repo_path TEXT NOT NULL,
+          path TEXT NOT NULL,
+          branch TEXT NOT NULL,
+          base_ref TEXT,
+          status TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE channels (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          kind TEXT NOT NULL CHECK (kind IN ('dm', 'channel')),
+          name TEXT NOT NULL,
+          lead_agent_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          max_auto_hops INTEGER NOT NULL DEFAULT 5,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE channel_members (
+          channel_id TEXT NOT NULL REFERENCES channels(id),
+          agent_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          PRIMARY KEY (channel_id, agent_id)
+        );
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL REFERENCES channels(id),
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          title TEXT,
+          parent_thread_id TEXT REFERENCES threads(id),
+          fork_from_turn_id TEXT REFERENCES turns(id),
+          repo_path TEXT,
+          worktree_id TEXT REFERENCES worktrees(id),
+          origin_cwd TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE member_sessions (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          acp_session_id TEXT,
+          status TEXT NOT NULL
+            CHECK (status IN ('idle', 'running', 'waiting_gate', 'stopped', 'error')),
+          last_seen_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_seen_sequence >= 0),
+          stopped_through_sequence INTEGER NOT NULL DEFAULT 0
+            CHECK (stopped_through_sequence >= 0),
+          pending_fork_prefix TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (thread_id, agent_profile_id)
+        );
+        CREATE TABLE turns (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          member_session_id TEXT NOT NULL REFERENCES member_sessions(id),
+          agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          trigger_message_id TEXT REFERENCES messages(id),
+          trigger_sequence INTEGER NOT NULL DEFAULT 0 CHECK (trigger_sequence >= 0),
+          status TEXT NOT NULL CHECK (
+            status IN ('queued', 'running', 'waiting_gate', 'completed', 'failed', 'cancelled')
+          ),
+          completed_reply TEXT,
+          handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),
+          token_usage TEXT,
+          duration_ms INTEGER,
+          artifact_ids TEXT,
+          created_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          sequence INTEGER NOT NULL CHECK (sequence >= 1),
+          author_type TEXT NOT NULL
+            CHECK (author_type IN ('human', 'agent', 'system', 'gate_resolution')),
+          author_label TEXT NOT NULL,
+          agent_profile_id TEXT REFERENCES agent_profiles(id),
+          body TEXT NOT NULL,
+          root_request_id TEXT,
+          hop_count INTEGER NOT NULL DEFAULT 0 CHECK (hop_count >= 0),
+          attachments TEXT,
+          artifact_ids TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE (thread_id, sequence)
+        );
+        CREATE TABLE turn_events (
+          id TEXT PRIMARY KEY,
+          turn_id TEXT NOT NULL REFERENCES turns(id),
+          parent_id TEXT REFERENCES turn_events(id),
+          sequence INTEGER NOT NULL CHECK (sequence >= 0),
+          kind TEXT NOT NULL CHECK (
+            kind IN ('text_delta', 'tool_call', 'tool_result', 'diff', 'plan_step', 'thinking', 'error')
+          ),
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE decision_gates (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          turn_id TEXT REFERENCES turns(id),
+          kind TEXT NOT NULL CHECK (kind IN ('permission', 'question')),
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'resolved', 'cancelled')),
+          title TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          resolution TEXT,
+          resolved_by TEXT CHECK (resolved_by = 'human'),
+          created_at TEXT NOT NULL,
+          resolved_at TEXT
+        );
+        CREATE TABLE artifacts (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          turn_id TEXT REFERENCES turns(id),
+          kind TEXT NOT NULL,
+          label TEXT NOT NULL,
+          uri TEXT NOT NULL,
+          metadata TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE outbox_effects (
+          id TEXT PRIMARY KEY,
+          lane TEXT NOT NULL CHECK (lane IN ('control', 'acp', 'worktree', 'mcp')),
+          kind TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'dispatched', 'done', 'failed')),
+          attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT
+        );
+        PRAGMA user_version = 1;
+      `)
+      legacy
+        .prepare(
+          "INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .run("ws_1", "legacy", "/tmp/legacy", "2026-01-01T00:00:00.000Z")
+      legacy
+        .prepare(
+          "INSERT INTO agent_profiles (id, workspace_id, name, provider_id, description, role, permission_policy, host_tools_policy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "ag_1",
+          "ws_1",
+          "Reviewer",
+          "claude-code",
+          "reviews diffs",
+          "readonly",
+          "ask",
+          "agent",
+          "2026-01-01T00:00:00.000Z",
+        )
+      legacy
+        .prepare(
+          "INSERT INTO channels (id, workspace_id, kind, name, lead_agent_id, max_auto_hops, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "ch_1",
+          "ws_1",
+          "dm",
+          "Reviewer",
+          "ag_1",
+          5,
+          "2026-01-01T00:00:00.000Z",
+        )
+      legacy
+        .prepare(
+          "INSERT INTO channel_members (channel_id, agent_id) VALUES (?, ?)",
+        )
+        .run("ch_1", "ag_1")
+      legacy
+        .prepare(
+          "INSERT INTO threads (id, channel_id, workspace_id, title, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run("th_1", "ch_1", "ws_1", "init", "2026-01-01T00:00:00.000Z")
+      legacy
+        .prepare(
+          "INSERT INTO member_sessions (id, thread_id, agent_profile_id, acp_session_id, status, last_seen_sequence, stopped_through_sequence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "ms_1",
+          "th_1",
+          "ag_1",
+          "acp_legacy",
+          "idle",
+          1,
+          0,
+          "2026-01-01T00:00:00.000Z",
+          "2026-01-01T00:00:00.000Z",
+        )
+      legacy
+        .prepare(
+          "INSERT INTO messages (id, thread_id, sequence, author_type, author_label, agent_profile_id, body, hop_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "msg_1",
+          "th_1",
+          1,
+          "agent",
+          "Reviewer",
+          "ag_1",
+          "legacy message",
+          0,
+          "2026-01-01T00:00:00.000Z",
+        )
+      legacy
+        .prepare(
+          "INSERT INTO turns (id, thread_id, member_session_id, agent_profile_id, trigger_message_id, trigger_sequence, status, completed_reply, handed_off, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "turn_1",
+          "th_1",
+          "ms_1",
+          "ag_1",
+          "msg_1",
+          1,
+          "completed",
+          "done",
+          0,
+          "2026-01-01T00:00:00.000Z",
+          "2026-01-01T00:00:01.000Z",
+        )
+      legacy.close()
+
+      const store = openStore(dbPath)
+      expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
+        user_version: 4,
+      })
+      expect(store.db.prepare("PRAGMA foreign_keys").get()).toEqual({
+        foreign_keys: 1,
+      })
+      expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
+      expect(store.workspaces.get("ws_1")?.name).toBe("legacy")
+      expect(store.agents.get("ag_1")?.name).toBe("Reviewer")
+      expect(store.channels.get("ch_1")?.leadAgentId).toBe("ag_1")
+      expect(store.threads.get("th_1")?.title).toBe("init")
+      expect(store.threads.get("th_1")?.rootThreadId).toBe("th_1")
+      expect(store.messages.get("msg_1")?.body).toBe("legacy message")
+      expect(store.turns.get("turn_1")?.completedReply).toBe("done")
+      expect(store.memberSessions.get("ms_1")?.needsSessionReset).toBe(false)
+      expect(
+        store.memberSessions.get("ms_1")?.appliedPersonaHash,
+      ).toBeUndefined()
+
+      // Inline UNIQUE (workspace_id, name) is replaced by partial unique index.
+      expect(store.agents.get("ag_1")?.permissionPolicy).toBe("readonly")
+      store.agents.archive("ag_1")
+      const replacement = store.agents.create({
+        workspaceId: "ws_1",
+        name: "Reviewer",
+        providerId: "codex",
+        permissionPolicy: "readonly",
+      })
+      expect(replacement.name).toBe("Reviewer")
+      store.db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("archives agents with history, emits agent_profile.updated, and allows reusing active names", () => {
+    const { store, ws, ag, ch } = setup()
+    const reviewer = store.agents.create({
+      workspaceId: ws.id,
+      name: "Reviewer",
+      providerId: "codex",
+      permissionPolicy: "readonly",
+    })
+    store.channels.addMember(ch.id, reviewer.id)
+    const dm = store.channels.create({
+      workspaceId: ws.id,
+      kind: "dm",
+      name: "Reviewer DM",
+      leadAgentId: reviewer.id,
+      memberAgentIds: [reviewer.id],
+    })
+    const dmThread = store.threads.create({
+      channelId: dm.id,
+      workspaceId: ws.id,
+    })
+    store.messages.append({
+      threadId: dmThread.id,
+      authorType: "agent",
+      authorLabel: "Reviewer",
+      agentProfileId: reviewer.id,
+      body: "LGTM",
+    })
+    expect(() =>
+      store.agents.create({
+        workspaceId: ws.id,
+        name: "Reviewer",
+        providerId: "codex",
+        permissionPolicy: "readonly",
+      }),
+    ).toThrow(/UNIQUE/i)
+
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+    const archived = store.agents.archive(reviewer.id)
+    expect(archived.archivedAt).toBeDefined()
+    expect(archived.updatedAt).toBe(archived.archivedAt)
+    expect(events.some((ev) => ev.type === "agent_profile.removed")).toBe(false)
+    const updatedEv = events.find((ev) => ev.type === "agent_profile.updated")
+    expect(updatedEv).toBeDefined()
+    expect(
+      (
+        updatedEv?.payload as
+          | {
+              agentProfile: { id: string; archivedAt?: string }
+            }
+          | undefined
+      )?.agentProfile.archivedAt,
+    ).toBe(archived.archivedAt)
+    const channelUpdatedEvents = events.filter(
+      (ev) => ev.type === "channel.updated",
+    )
+    expect(channelUpdatedEvents).toHaveLength(1)
+    expect(
+      (
+        channelUpdatedEvents[0]?.payload as
+          | { channel: { id: string; memberAgentIds: string[] } }
+          | undefined
+      )?.channel,
+    ).toMatchObject({ id: ch.id, memberAgentIds: [ag.id] })
+
+    expect(
+      store.agents.listByWorkspace(ws.id).map((agent) => agent.name),
+    ).not.toContain("Reviewer")
+    expect(
+      store.agents
+        .listByWorkspace(ws.id, { includeArchived: true })
+        .map((agent) => agent.name),
+    ).toContain("Reviewer")
+    expect(store.channels.get(ch.id)?.memberAgentIds).toEqual([ag.id])
+    expect(store.channels.get(dm.id)?.memberAgentIds).toEqual([reviewer.id])
+    expect(() => store.agents.archive(reviewer.id)).toThrow(/archived/i)
+
+    const nextReviewer = store.agents.create({
+      workspaceId: ws.id,
+      name: "Reviewer",
+      providerId: "claude-code",
+      permissionPolicy: "readonly",
+    })
+    expect(nextReviewer.id).not.toBe(reviewer.id)
+    expect(nextReviewer.archivedAt).toBeUndefined()
+    expect(
+      store.agents
+        .listByWorkspace(ws.id)
+        .filter((agent) => agent.name === "Reviewer"),
+    ).toHaveLength(1)
+  })
+
+  it("blocks archiving an active non-DM channel lead until reassigned", () => {
+    const { store, ag, ag2, ch } = setup()
+    store.channels.addMember(ch.id, ag2.id)
+    expect(() => store.agents.archive(ag.id)).toThrow(/lead/i)
+    expect(store.agents.get(ag.id)?.archivedAt).toBeUndefined()
+    store.channels.reassignLead(ch.id, ag2.id)
+    const archived = store.agents.archive(ag.id)
+    expect(archived.archivedAt).toBeDefined()
+    expect(store.channels.get(ch.id)?.memberAgentIds).toEqual([ag2.id])
+  })
+
+  it("marks member sessions for reset without clearing acpSessionId when persona fields change", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const s1 = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+      status: "waiting_gate",
+      acpSessionId: "s1",
+    })
+    const s2 = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag2.id,
+      status: "idle",
+      acpSessionId: "s2",
+    })
+    expect(s1.needsSessionReset).toBe(false)
+
+    // Cosmetic fields do not trigger session reset.
+    store.agents.update(ag.id, {
+      name: "claude-renamed",
+      description: "updated bio",
+      avatar: { kind: "notionists", seed: "claude-2", bgTone: "teal" },
+    })
+    expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(false)
+
+    // Changing systemPrompt flags reset while preserving acpSessionId and status.
+    store.agents.update(ag.id, { systemPrompt: "Be concise." })
+    const afterPrompt = store.memberSessions.get(s1.id)
+    expect(afterPrompt?.acpSessionId).toBe("s1")
+    expect(afterPrompt?.status).toBe("waiting_gate")
+    expect(afterPrompt?.needsSessionReset).toBe(true)
+    expect(store.memberSessions.get(s2.id)?.needsSessionReset).toBe(false)
+
+    // markPersonaApplied clears the flag and records the hash.
+    const applied = store.memberSessions.markPersonaApplied(
+      thread.id,
+      ag.id,
+      "hash-abc",
+    )
+    expect(applied.needsSessionReset).toBe(false)
+    expect(applied.appliedPersonaHash).toBe("hash-abc")
+    expect(applied.acpSessionId).toBe("s1")
+
+    // Changing providerId / permissionPolicy / hostToolsPolicy also flags reset.
+    store.agents.update(ag.id, { providerId: "codex" })
+    expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(true)
+    expect(store.memberSessions.get(s1.id)?.acpSessionId).toBe("s1")
+
+    store.memberSessions.markPersonaApplied(thread.id, ag.id, "hash-def")
+    store.agents.update(ag.id, { permissionPolicy: "readonly" })
+    expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(true)
+
+    store.memberSessions.markPersonaApplied(thread.id, ag.id, "hash-ghi")
+    store.agents.update(ag.id, { permissionPolicy: "full_access" })
+    expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(true)
+
+    store.memberSessions.markPersonaApplied(thread.id, ag.id, "hash-jkl")
+    store.agents.update(ag.id, { hostToolsPolicy: "agent" })
+    expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(true)
+  })
+
+  it("manages global agent templates with snapshot-copy isolation on project agents", () => {
+    const { store, ws } = setup()
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+
+    const tpl = store.agentTemplates.create({
+      name: "Architect",
+      providerId: "claude-code",
+      description: "System designer",
+      systemPrompt: "Think in invariants.",
+      avatar: { kind: "notionists", seed: "architect", bgTone: "violet" },
+      permissionPolicy: "readonly",
+      hostToolsPolicy: "agent",
+    })
+    expect(store.agentTemplates.get(tpl.id)).toEqual(tpl)
+    expect(store.agentTemplates.list()).toEqual([tpl])
+
+    const agent = store.agents.create({
+      workspaceId: ws.id,
+      templateId: tpl.id,
+    })
+    expect(agent.templateId).toBe(tpl.id)
+    expect(agent.name).toBe("Architect")
+    expect(agent.providerId).toBe("claude-code")
+    expect(agent.description).toBe("System designer")
+    expect(agent.systemPrompt).toBe("Think in invariants.")
+    expect(agent.avatar).toEqual({
+      kind: "notionists",
+      seed: "architect",
+      bgTone: "violet",
+    })
+    expect(agent.permissionPolicy).toBe("readonly")
+    expect(agent.hostToolsPolicy).toBe("agent")
+
+    const overrideAgent = store.agents.create({
+      workspaceId: ws.id,
+      templateId: tpl.id,
+      name: "Architect Custom",
+      systemPrompt: "",
+    })
+    expect(overrideAgent.name).toBe("Architect Custom")
+    expect(overrideAgent.systemPrompt).toBe("")
+
+    const updatedTpl = store.agentTemplates.update(tpl.id, {
+      systemPrompt: "Changed later.",
+      avatar: { kind: "notionists", seed: "new-seed", bgTone: "moss" },
+    })
+    expect(updatedTpl.systemPrompt).toBe("Changed later.")
+    expect(store.agents.get(agent.id)?.systemPrompt).toBe(
+      "Think in invariants.",
+    )
+    expect(store.agents.get(agent.id)?.avatar).toEqual({
+      kind: "notionists",
+      seed: "architect",
+      bgTone: "violet",
+    })
+
+    const deletedId = store.agentTemplates.delete(tpl.id)
+    expect(deletedId).toBe(tpl.id)
+    expect(store.agentTemplates.get(tpl.id)).toBeUndefined()
+    expect(store.agents.get(agent.id)?.systemPrompt).toBe(
+      "Think in invariants.",
+    )
+    expect(store.agents.get(agent.id)?.templateId).toBeUndefined()
+
+    const templateEvents = events.filter((ev) =>
+      ev.type.startsWith("agent_template."),
+    )
+    expect(templateEvents.map((ev) => ev.type)).toEqual([
+      "agent_template.created",
+      "agent_template.updated",
+      "agent_template.deleted",
+    ])
+    for (const ev of templateEvents) {
+      expect(ev.workspaceId).toBe("*")
+    }
+  })
+
+  it("guards hard-delete for referenced agents and removes unreferenced ones", () => {
+    const { store, ws, ch } = setup()
+    const referenced = store.agents.create({
+      workspaceId: ws.id,
+      name: "HasMsg",
+      providerId: "claude-code",
+      permissionPolicy: "readonly",
+    })
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    store.messages.append({
+      threadId: thread.id,
+      authorType: "agent",
+      authorLabel: "HasMsg",
+      agentProfileId: referenced.id,
+      body: "history",
+    })
+    expect(() => store.agents.remove(referenced.id)).toThrow(/archive/i)
+
+    const withTurn = store.agents.create({
+      workspaceId: ws.id,
+      name: "HasTurn",
+      providerId: "codex",
+      permissionPolicy: "ask",
+    })
+    const session = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: withTurn.id,
+    })
+    store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+    })
+    expect(() => store.agents.remove(withTurn.id)).toThrow(/archive/i)
+
+    const unreferenced = store.agents.create({
+      workspaceId: ws.id,
+      name: "Disposable",
+      providerId: "pi",
+      permissionPolicy: "readonly",
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+    store.agents.remove(unreferenced.id)
+    expect(store.agents.get(unreferenced.id)).toBeUndefined()
+    expect(events.some((ev) => ev.type === "agent_profile.removed")).toBe(true)
+  })
+
+  it("updates workspace name without altering rootPath and rejects empty names", () => {
+    const { store, ws } = setup()
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+    expect(() => store.workspaces.update(ws.id, { name: "" })).toThrow()
+    expect(() => store.workspaces.update(ws.id, { name: "   " })).toThrow()
+
+    const updated = store.workspaces.update(ws.id, {
+      name: "renamed",
+      ...({ rootPath: "/tmp/evil" } as object),
+    })
+    expect(updated.name).toBe("renamed")
+    expect(updated.rootPath).toBe("/tmp/demo")
+    expect(store.workspaces.get(ws.id)?.rootPath).toBe("/tmp/demo")
+    expect(events.map((ev) => ev.type)).toEqual(["workspace.updated"])
+  })
+
+  it("lists decision gates filtered by workspace, status, and limit newest-first", () => {
+    const { store, ws, ch } = setup()
+    const ws2 = store.workspaces.create({
+      name: "ws2",
+      rootPath: "/tmp/ws2",
+    })
+    const agOther = store.agents.create({
+      workspaceId: ws2.id,
+      name: "other",
+      providerId: "codex",
+      permissionPolicy: "ask",
+    })
+    const ch2 = store.channels.create({
+      workspaceId: ws2.id,
+      kind: "channel",
+      name: "c2",
+      leadAgentId: agOther.id,
+      memberAgentIds: [agOther.id],
+    })
+    const t1 = store.threads.create({ channelId: ch.id, workspaceId: ws.id })
+    const t2 = store.threads.create({ channelId: ch2.id, workspaceId: ws2.id })
+
+    const g1 = store.gates.raise({
+      workspaceId: ws.id,
+      threadId: t1.id,
+      kind: "permission",
+      title: "oldest",
+      payload: {},
+    })
+    const g2 = store.gates.raise({
+      workspaceId: ws.id,
+      threadId: t1.id,
+      kind: "question",
+      title: "middle",
+      payload: {},
+    })
+    const g3 = store.gates.raise({
+      workspaceId: ws2.id,
+      threadId: t2.id,
+      kind: "permission",
+      title: "other-ws",
+      payload: {},
+    })
+    const g4 = store.gates.raise({
+      workspaceId: ws.id,
+      threadId: t1.id,
+      kind: "permission",
+      title: "newest",
+      payload: {},
+    })
+    store.db
+      .prepare("UPDATE decision_gates SET created_at = ? WHERE id = ?")
+      .run("2026-01-01T00:00:01.000Z", g1.id)
+    store.db
+      .prepare("UPDATE decision_gates SET created_at = ? WHERE id = ?")
+      .run("2026-01-01T00:00:02.000Z", g2.id)
+    store.db
+      .prepare("UPDATE decision_gates SET created_at = ? WHERE id = ?")
+      .run("2026-01-01T00:00:03.000Z", g3.id)
+    store.db
+      .prepare("UPDATE decision_gates SET created_at = ? WHERE id = ?")
+      .run("2026-01-01T00:00:04.000Z", g4.id)
+
+    store.gates.resolve(g2.id, { answer: "main" }, "human")
+    store.gates.cancel(g4.id)
+
+    expect(store.gates.list().map((g) => g.id)).toEqual([
+      g4.id,
+      g3.id,
+      g2.id,
+      g1.id,
+    ])
+    expect(
+      store.gates.list({ workspaceId: ws.id, status: "all" }).map((g) => g.id),
+    ).toEqual([g4.id, g2.id, g1.id])
+    expect(
+      store.gates
+        .list({ workspaceId: ws.id, status: "pending" })
+        .map((g) => g.id),
+    ).toEqual([g1.id])
+    expect(
+      store.gates
+        .list({ workspaceId: ws.id, status: "resolved" })
+        .map((g) => g.id),
+    ).toEqual([g2.id])
+    expect(
+      store.gates
+        .list({ workspaceId: ws.id, status: "cancelled" })
+        .map((g) => g.id),
+    ).toEqual([g4.id])
+    expect(store.gates.list({ limit: 2 }).map((g) => g.id)).toEqual([
+      g4.id,
+      g3.id,
+    ])
+  })
+
+  it("migrates a populated v2 database to v3 and backfills fork relationship and rootThreadId", () => {
+    const dir = mkdtempSync(join(tmpdir(), "heph-store-v2-v3-"))
+    const dbPath = join(dir, "store.db")
+    try {
+      const v2 = new DatabaseSync(dbPath)
+      v2.exec("PRAGMA journal_mode = WAL")
+      v2.exec("PRAGMA foreign_keys = ON")
+      v2.exec(`
+        CREATE TABLE workspaces (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          root_path TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE agent_templates (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          description TEXT,
+          system_prompt TEXT,
+          avatar TEXT,
+          role TEXT NOT NULL CHECK (role IN ('writer', 'readonly')),
+          permission_policy TEXT NOT NULL
+            CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+          host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE agent_profiles (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          template_id TEXT REFERENCES agent_templates(id) ON DELETE SET NULL,
+          name TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          description TEXT,
+          system_prompt TEXT,
+          avatar TEXT,
+          role TEXT NOT NULL CHECK (role IN ('writer', 'readonly')),
+          permission_policy TEXT NOT NULL
+            CHECK (permission_policy IN ('ask', 'accept_edits', 'full_access')),
+          host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT,
+          archived_at TEXT
+        );
+        CREATE TABLE worktrees (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          repo_path TEXT NOT NULL,
+          path TEXT NOT NULL,
+          branch TEXT NOT NULL,
+          base_ref TEXT,
+          status TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE channels (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          kind TEXT NOT NULL CHECK (kind IN ('dm', 'channel')),
+          name TEXT NOT NULL,
+          lead_agent_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          max_auto_hops INTEGER NOT NULL DEFAULT 5,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE channel_members (
+          channel_id TEXT NOT NULL REFERENCES channels(id),
+          agent_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          PRIMARY KEY (channel_id, agent_id)
+        );
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL REFERENCES channels(id),
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          title TEXT,
+          parent_thread_id TEXT REFERENCES threads(id),
+          fork_from_turn_id TEXT REFERENCES turns(id),
+          repo_path TEXT,
+          worktree_id TEXT REFERENCES worktrees(id),
+          origin_cwd TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE member_sessions (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          acp_session_id TEXT,
+          status TEXT NOT NULL
+            CHECK (status IN ('idle', 'running', 'waiting_gate', 'stopped', 'error')),
+          last_seen_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_seen_sequence >= 0),
+          stopped_through_sequence INTEGER NOT NULL DEFAULT 0
+            CHECK (stopped_through_sequence >= 0),
+          pending_fork_prefix TEXT,
+          needs_session_reset INTEGER NOT NULL DEFAULT 0
+            CHECK (needs_session_reset IN (0, 1)),
+          applied_persona_hash TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (thread_id, agent_profile_id)
+        );
+        CREATE TABLE turns (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          member_session_id TEXT NOT NULL REFERENCES member_sessions(id),
+          agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+          trigger_message_id TEXT REFERENCES messages(id),
+          trigger_sequence INTEGER NOT NULL DEFAULT 0 CHECK (trigger_sequence >= 0),
+          status TEXT NOT NULL CHECK (
+            status IN ('queued', 'running', 'waiting_gate', 'completed', 'failed', 'cancelled')
+          ),
+          completed_reply TEXT,
+          handed_off INTEGER NOT NULL DEFAULT 0 CHECK (handed_off IN (0, 1)),
+          token_usage TEXT,
+          duration_ms INTEGER,
+          artifact_ids TEXT,
+          created_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          sequence INTEGER NOT NULL CHECK (sequence >= 1),
+          author_type TEXT NOT NULL
+            CHECK (author_type IN ('human', 'agent', 'system', 'gate_resolution')),
+          author_label TEXT NOT NULL,
+          agent_profile_id TEXT REFERENCES agent_profiles(id),
+          body TEXT NOT NULL,
+          root_request_id TEXT,
+          hop_count INTEGER NOT NULL DEFAULT 0 CHECK (hop_count >= 0),
+          attachments TEXT,
+          artifact_ids TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE (thread_id, sequence)
+        );
+        CREATE TABLE turn_events (
+          id TEXT PRIMARY KEY,
+          turn_id TEXT NOT NULL REFERENCES turns(id),
+          parent_id TEXT REFERENCES turn_events(id),
+          sequence INTEGER NOT NULL CHECK (sequence >= 0),
+          kind TEXT NOT NULL CHECK (
+            kind IN ('text_delta', 'tool_call', 'tool_result', 'diff', 'plan_step', 'thinking', 'error')
+          ),
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE decision_gates (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          turn_id TEXT REFERENCES turns(id),
+          kind TEXT NOT NULL CHECK (kind IN ('permission', 'question')),
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'resolved', 'cancelled')),
+          title TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          resolution TEXT,
+          resolved_by TEXT CHECK (resolved_by = 'human'),
+          created_at TEXT NOT NULL,
+          resolved_at TEXT
+        );
+        CREATE TABLE artifacts (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          turn_id TEXT REFERENCES turns(id),
+          kind TEXT NOT NULL,
+          label TEXT NOT NULL,
+          uri TEXT NOT NULL,
+          metadata TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE outbox_effects (
+          id TEXT PRIMARY KEY,
+          lane TEXT NOT NULL CHECK (lane IN ('control', 'acp', 'worktree', 'mcp')),
+          kind TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'dispatched', 'done', 'failed')),
+          attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT
+        );
+        PRAGMA user_version = 2;
+      `)
+      v2.prepare(
+        "INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?, ?, ?, ?)",
+      ).run("ws_v2", "v2-ws", "/tmp/v2", "2026-01-01T00:00:00.000Z")
+      v2.prepare(
+        "INSERT INTO agent_profiles (id, workspace_id, name, provider_id, role, permission_policy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ag_v2",
+        "ws_v2",
+        "Lead",
+        "claude-code",
+        "writer",
+        "ask",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+      )
+      v2.prepare(
+        "INSERT INTO channels (id, workspace_id, kind, name, lead_agent_id, max_auto_hops, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ch_v2",
+        "ws_v2",
+        "channel",
+        "main",
+        "ag_v2",
+        5,
+        "2026-01-01T00:00:00.000Z",
+      )
+      v2.prepare(
+        "INSERT INTO channel_members (channel_id, agent_id) VALUES (?, ?)",
+      ).run("ch_v2", "ag_v2")
+      v2.prepare(
+        "INSERT INTO threads (id, channel_id, workspace_id, title, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run("th_root", "ch_v2", "ws_v2", "root", "2026-01-01T00:00:00.000Z")
+      v2.prepare(
+        "INSERT INTO member_sessions (id, thread_id, agent_profile_id, status, last_seen_sequence, stopped_through_sequence, needs_session_reset, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ms_v2",
+        "th_root",
+        "ag_v2",
+        "idle",
+        0,
+        0,
+        0,
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+      )
+      v2.prepare(
+        "INSERT INTO turns (id, thread_id, member_session_id, agent_profile_id, trigger_sequence, status, handed_off, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "turn_v2",
+        "th_root",
+        "ms_v2",
+        "ag_v2",
+        1,
+        "completed",
+        0,
+        "2026-01-01T00:00:00.000Z",
+      )
+      v2.prepare(
+        "INSERT INTO threads (id, channel_id, workspace_id, title, parent_thread_id, fork_from_turn_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "th_fork",
+        "ch_v2",
+        "ws_v2",
+        "fork",
+        "th_root",
+        "turn_v2",
+        "2026-01-01T00:00:01.000Z",
+      )
+      v2.exec(`
+        INSERT INTO agent_templates (
+          id, name, provider_id, role, permission_policy, created_at, updated_at
+        ) SELECT 'tpl_v2', name, provider_id, 'readonly', 'full_access',
+                 created_at, updated_at FROM agent_profiles WHERE id = 'ag_v2';
+        UPDATE agent_profiles SET template_id = 'tpl_v2' WHERE id = 'ag_v2';
+      `)
+      v2.close()
+
+      const store = openStore(dbPath)
+      expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
+        user_version: 4,
+      })
+      expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
+      expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
+        "readonly",
+      )
+      expect(store.agents.get("ag_v2")).toMatchObject({
+        templateId: "tpl_v2",
+        permissionPolicy: "ask",
+      })
+      const root = store.threads.get("th_root")
+      expect(root?.rootThreadId).toBe("th_root")
+      expect(root?.relationshipToParent).toBeUndefined()
+      const fork = store.threads.get("th_fork")
+      expect(fork?.relationshipToParent).toBe("fork")
+      expect(fork?.rootThreadId).toBeUndefined()
+      expect(store.delegatedTasks.listActive("ws_v2")).toEqual([])
+      expect(store.delegatedQuestions.listByWorkspace("ws_v2")).toEqual([])
+      expect(store.contextHandoffs.latestVersion("th_root", "ag_v2")).toBe(0)
+      store.db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("tracks thread rootThreadId, fork inheritance, and setActiveAgent validation", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const ws2 = store.workspaces.create({
+      name: "other",
+      rootPath: "/tmp/other",
+    })
+    const foreignAgent = store.agents.create({
+      workspaceId: ws2.id,
+      name: "foreign",
+      providerId: "codex",
+      permissionPolicy: "ask",
+    })
+    const archivedAgent = store.agents.create({
+      workspaceId: ws.id,
+      name: "retired",
+      providerId: "pi",
+      permissionPolicy: "readonly",
+    })
+    store.agents.archive(archivedAgent.id)
+
+    const root = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      permissionPolicyCeiling: "readonly",
+    })
+    expect(root.rootThreadId).toBe(root.id)
+    expect(root.relationshipToParent).toBeUndefined()
+
+    const session = store.memberSessions.upsert({
+      threadId: root.id,
+      agentProfileId: ag.id,
+    })
+    const turn = store.turns.start({
+      threadId: root.id,
+      memberSessionId: session.id,
+    })
+    const fork = store.threads.createFork({
+      threadId: root.id,
+      forkFromTurnId: turn.id,
+      title: "branch",
+    })
+    expect(fork.relationshipToParent).toBe("fork")
+    expect(fork.rootThreadId).toBe(root.id)
+    expect(fork.permissionPolicyCeiling).toBe("readonly")
+
+    const implicitFork = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      parentThreadId: fork.id,
+      forkFromTurnId: turn.id,
+    })
+    expect(implicitFork.relationshipToParent).toBe("fork")
+    expect(implicitFork.rootThreadId).toBe(root.id)
+
+    const subagent = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      parentThreadId: root.id,
+      relationshipToParent: "subagent",
+      activeAgentProfileId: ag2.id,
+    })
+    expect(subagent.relationshipToParent).toBe("subagent")
+    expect(subagent.rootThreadId).toBe(root.id)
+    expect(subagent.activeAgentProfileId).toBe(ag2.id)
+
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+
+    expect(() =>
+      store.threads.setActiveAgent(root.id, foreignAgent.id),
+    ).toThrow(/workspace/i)
+    expect(() =>
+      store.threads.setActiveAgent(root.id, archivedAgent.id),
+    ).toThrow(/archived/i)
+
+    const updated = store.threads.setActiveAgent(root.id, ag2.id)
+    expect(updated.activeAgentProfileId).toBe(ag2.id)
+    expect(store.threads.get(root.id)?.activeAgentProfileId).toBe(ag2.id)
+    const threadUpdated = events.find((ev) => ev.type === "thread.updated")
+    expect(threadUpdated).toBeDefined()
+    expect(
+      (
+        threadUpdated?.payload as
+          | { thread: { id: string; activeAgentProfileId?: string } }
+          | undefined
+      )?.thread,
+    ).toMatchObject({ id: root.id, activeAgentProfileId: ag2.id })
+
+    // bindWorktree and reparentFromWorktree preserve v3 columns.
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: "/tmp/demo/repo",
+      path: "/tmp/demo/wt-v3",
+      branch: "heph/v3",
+    })
+    const bound = store.threads.bindWorktree(root.id, wt.id)
+    expect(bound.activeAgentProfileId).toBe(ag2.id)
+    expect(bound.rootThreadId).toBe(root.id)
+    expect(bound.permissionPolicyCeiling).toBe("readonly")
+    store.threads.reparentFromWorktree(wt.id, ws.id)
+    const reparented = store.threads.get(root.id)
+    expect(reparented?.worktreeId).toBeUndefined()
+    expect(reparented?.activeAgentProfileId).toBe(ag2.id)
+    expect(reparented?.rootThreadId).toBe(root.id)
+    expect(reparented?.permissionPolicyCeiling).toBe("readonly")
+  })
+
+  it("manages delegated tasks with clientRequestId idempotency and lifecycle updates", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const parent = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const child1 = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      relationshipToParent: "subagent",
+    })
+    const child2 = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      relationshipToParent: "subagent",
+    })
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: "/tmp/demo/repo",
+      path: "/tmp/demo/wt-task",
+      branch: "heph/task",
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+
+    const t1 = store.delegatedTasks.create({
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      childThreadId: child1.id,
+      targetAgentProfileId: ag2.id,
+      title: "Audit store",
+      prompt: "Check migration v3",
+      isolation: "worktree",
+      mode: "async",
+      completionWake: "always",
+      permissionPolicy: "readonly",
+      worktreeId: wt.id,
+      clientRequestId: "req-1",
+    })
+    expect(t1.status).toBe("queued")
+    expect(t1.handoffVersion).toBe(1)
+    expect(t1.worktreeId).toBe(wt.id)
+
+    // Duplicate (parentThreadId, clientRequestId) returns existing row without extra event.
+    const dup = store.delegatedTasks.create({
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      childThreadId: child1.id,
+      targetAgentProfileId: ag2.id,
+      title: "Audit store retry",
+      prompt: "Check migration v3",
+      isolation: "worktree",
+      mode: "async",
+      completionWake: "always",
+      permissionPolicy: "ask",
+      clientRequestId: "req-1",
+    })
+    expect(dup.id).toBe(t1.id)
+    expect(
+      events.filter((ev) => ev.type === "delegated_task.created"),
+    ).toHaveLength(1)
+
+    const t2 = store.delegatedTasks.create({
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      childThreadId: child2.id,
+      targetAgentProfileId: ag.id,
+      title: "Write tests",
+      prompt: "Cover v3 repos",
+      isolation: "shared",
+      mode: "wait",
+      status: "running",
+      completionWake: "settled_only",
+      permissionPolicy: "accept_edits",
+    })
+
+    expect(store.delegatedTasks.getByChildThread(child1.id)?.id).toBe(t1.id)
+    expect(
+      store.delegatedTasks.getByClientRequestId(parent.id, "req-1")?.id,
+    ).toBe(t1.id)
+    expect(
+      store.delegatedTasks.listByParent(parent.id).map((t) => t.id),
+    ).toEqual([t1.id, t2.id])
+    expect(store.delegatedTasks.listActive(ws.id).map((t) => t.id)).toEqual([
+      t1.id,
+      t2.id,
+    ])
+    expect(store.delegatedTasks.listByWorkspace(ws.id)).toHaveLength(2)
+
+    const completed = store.delegatedTasks.update(t1.id, {
+      status: "completed",
+      resultSummary: "All checks green",
+      handoffVersion: 2,
+      worktreeId: null,
+    })
+    expect(completed.status).toBe("completed")
+    expect(completed.resultSummary).toBe("All checks green")
+    expect(completed.handoffVersion).toBe(2)
+    expect(completed.worktreeId).toBeUndefined()
+    expect(completed.completedAt).toBeDefined()
+    expect(store.delegatedTasks.listActive(ws.id).map((t) => t.id)).toEqual([
+      t2.id,
+    ])
+    expect(
+      events.filter((ev) => ev.type === "delegated_task.updated"),
+    ).toHaveLength(1)
+  })
+
+  it("handles delegated question raise/answer/cancel while keeping decision gates human-only", () => {
+    const { store, ws, ag2, ch } = setup()
+    const parent = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const child = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      relationshipToParent: "subagent",
+    })
+    const task = store.delegatedTasks.create({
+      workspaceId: ws.id,
+      parentThreadId: parent.id,
+      childThreadId: child.id,
+      targetAgentProfileId: ag2.id,
+      title: "Clarify schema",
+      prompt: "Ask if unsure",
+      isolation: "shared",
+      mode: "async",
+      completionWake: "always",
+      permissionPolicy: "ask",
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+
+    const q1 = store.delegatedQuestions.raise({
+      workspaceId: ws.id,
+      taskId: task.id,
+      parentThreadId: parent.id,
+      childThreadId: child.id,
+      question: "Use partial index?",
+      options: ["Yes", { label: "No", description: "Full unique" }],
+      context: { table: "delegated_tasks" },
+    })
+    const q2 = store.delegatedQuestions.raise({
+      workspaceId: ws.id,
+      taskId: task.id,
+      parentThreadId: parent.id,
+      childThreadId: child.id,
+      question: "Need human confirmation?",
+    })
+    const q3 = store.delegatedQuestions.raise({
+      workspaceId: ws.id,
+      taskId: task.id,
+      parentThreadId: parent.id,
+      childThreadId: child.id,
+      question: "Cancel me",
+    })
+    expect(
+      store.delegatedQuestions.listPendingByParent(parent.id).map((q) => q.id),
+    ).toEqual([q1.id, q2.id, q3.id])
+    expect(
+      store.delegatedQuestions.listPendingByChild(child.id).map((q) => q.id),
+    ).toEqual([q1.id, q2.id, q3.id])
+
+    const a1 = store.delegatedQuestions.answer(q1.id, "Yes", "lead_agent")
+    expect(a1.status).toBe("answered")
+    expect(a1.answeredBy).toBe("lead_agent")
+    expect(a1.answeredAt).toBeDefined()
+
+    const a2 = store.delegatedQuestions.answer(q2.id, "Confirmed", "human")
+    expect(a2.status).toBe("answered")
+    expect(a2.answeredBy).toBe("human")
+    expect(() =>
+      store.delegatedQuestions.answer(q3.id, "   ", "human"),
+    ).toThrow()
+
+    expect(store.delegatedQuestions.cancel(q3.id)).toBe(true)
+    expect(store.delegatedQuestions.cancel(q3.id)).toBe(false)
+    expect(store.delegatedQuestions.cancel(q1.id)).toBe(false)
+    expect(store.delegatedQuestions.get(q3.id)?.status).toBe("cancelled")
+    expect(store.delegatedQuestions.listPendingByParent(parent.id)).toEqual([])
+    expect(store.delegatedQuestions.listByWorkspace(ws.id)).toHaveLength(3)
+    expect(
+      store.delegatedQuestions.listByWorkspace(ws.id, "answered"),
+    ).toHaveLength(2)
+
+    expect(events.map((ev) => ev.type)).toEqual([
+      "delegated_question.raised",
+      "delegated_question.raised",
+      "delegated_question.raised",
+      "delegated_question.answered",
+      "delegated_question.answered",
+      "delegated_question.cancelled",
+    ])
+
+    // DecisionGate invariant remains strictly human-only.
+    const gate = store.gates.raise({
+      workspaceId: ws.id,
+      threadId: child.id,
+      kind: "permission",
+      title: "Delete file?",
+      payload: {},
+    })
+    expect(() =>
+      store.gates.resolve(gate.id, { ok: true }, "lead_agent"),
+    ).toThrow(/human/i)
+  })
+
+  it("auto-increments context handoff versions per (thread, agent) and marks delivery inline", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+
+    expect(store.contextHandoffs.latestVersion(thread.id, ag.id)).toBe(0)
+    const h1 = store.contextHandoffs.record({
+      workspaceId: ws.id,
+      threadId: thread.id,
+      targetAgentProfileId: ag.id,
+      strategy: "delegation_bundle",
+      coveredFromSeq: 0,
+      coveredToSeq: 3,
+      omittedMessageIds: ["m_2"],
+      renderedText: "v1 bundle",
+    })
+    const h2 = store.contextHandoffs.record({
+      workspaceId: ws.id,
+      threadId: thread.id,
+      targetAgentProfileId: ag.id,
+      strategy: "provider_switch_delta",
+      coveredFromSeq: 4,
+      coveredToSeq: 6,
+      renderedText: "v2 delta",
+    })
+    const otherAgent = store.contextHandoffs.record({
+      workspaceId: ws.id,
+      threadId: thread.id,
+      targetAgentProfileId: ag2.id,
+      strategy: "fork_delta",
+      coveredFromSeq: 0,
+      coveredToSeq: 2,
+      renderedText: "ag2 v1",
+    })
+
+    expect(h1.version).toBe(1)
+    expect(h1.deliveryStatus).toBe("pending")
+    expect(h2.version).toBe(2)
+    expect(otherAgent.version).toBe(1)
+    expect(store.contextHandoffs.latestVersion(thread.id, ag.id)).toBe(2)
+    expect(store.contextHandoffs.latestVersion(thread.id, ag2.id)).toBe(1)
+    expect(
+      store.contextHandoffs
+        .listByThreadAgent(thread.id, ag.id)
+        .map((h) => h.version),
+    ).toEqual([1, 2])
+
+    const delivered = store.contextHandoffs.markDelivered(h2.id, "acp_sess_42")
+    expect(delivered.deliveryStatus).toBe("inline")
+    expect(delivered.targetAcpSessionId).toBe("acp_sess_42")
+    expect(
+      store.contextHandoffs.listByThreadAgent(thread.id, ag.id)[1],
+    ).toMatchObject({
+      id: h2.id,
+      deliveryStatus: "inline",
+      targetAcpSessionId: "acp_sess_42",
+    })
+    expect(
+      events.filter((ev) => ev.type === "context_handoff.recorded"),
+    ).toHaveLength(3)
+  })
+})
+
+describe("lifecycle projections", () => {
+  it.each(["thread", "workspace"])(
+    "deletes a populated %s atomically",
+    (scope) => {
+      const { store, ws, ch, ag } = setup()
+      const other = store.workspaces.create({
+        name: "other",
+        rootPath: "/tmp/other",
+      })
+      const base = { workspaceId: ws.id, channelId: ch.id }
+      const root = store.threads.create(base)
+      const fork = store.threads.create({
+        ...base,
+        parentThreadId: root.id,
+        relationshipToParent: "fork",
+      })
+      const wt = store.worktrees.create({
+        workspaceId: ws.id,
+        repoPath: ws.rootPath,
+        path: "/tmp/demo-task",
+        branch: "task",
+      })
+      const task = store.threads.create({
+        ...base,
+        parentThreadId: fork.id,
+        relationshipToParent: "subagent",
+        worktreeId: wt.id,
+      })
+      store.delegatedTasks.create({
+        workspaceId: ws.id,
+        parentThreadId: fork.id,
+        childThreadId: task.id,
+        targetAgentProfileId: ag.id,
+        title: "test",
+        prompt: "test",
+        isolation: "worktree",
+        mode: "async",
+        completionWake: "always",
+        permissionPolicy: "ask",
+        worktreeId: wt.id,
+        clientRequestId: "task-1",
+      })
+      const session = store.memberSessions.upsert({
+        threadId: task.id,
+        agentProfileId: ag.id,
+        status: "idle",
+      })
+      const turn = store.turns.start({
+        threadId: task.id,
+        memberSessionId: session.id,
+      })
+      store.turnEvents.append({
+        turnId: turn.id,
+        kind: "thinking",
+        payload: {},
+      })
+      store.messages.append({
+        threadId: task.id,
+        authorType: "human",
+        authorLabel: "you",
+        body: "test",
+      })
+      store.gates.raise({
+        workspaceId: ws.id,
+        threadId: task.id,
+        kind: "permission",
+        title: "test",
+        payload: {},
+      })
+      const events: StoreDomainEvent[] = []
+      store.events.subscribe((ev) => events.push(ev))
+      if (scope === "thread") {
+        expect(() => store.threads.delete(root.id)).toThrow(
+          "Cannot delete the main root thread",
+        )
+        expect(events).toEqual([])
+        expect(store.threads.delete(fork.id)).toEqual({
+          deletedThreadId: fork.id,
+          deletedChildThreadIds: [task.id],
+          worktreeIds: [wt.id],
+        })
+        expect(store.threads.get(root.id)).toBeDefined()
+        for (const threadId of [fork.id, task.id]) {
+          expect(events).toContainEqual(
+            expect.objectContaining({
+              type: "thread.deleted",
+              payload: { threadId, channelId: ch.id },
+            }),
+          )
+        }
+        expect(() => store.threads.delete(fork.id)).toThrow()
+      } else {
+        expect(store.workspaces.delete(ws.id)).toEqual({
+          deletedWorkspaceId: ws.id,
+        })
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "workspace.deleted",
+            payload: { workspaceId: ws.id },
+          }),
+        )
+        expect(store.workspaces.get(ws.id)).toBeUndefined()
+        expect(() => store.workspaces.delete(ws.id)).toThrow()
+        for (const table of [
+          "channels",
+          "threads",
+          "channel_members",
+          "agent_profiles",
+          "worktrees",
+        ]) {
+          expect(store.db.prepare(`SELECT * FROM ${table}`).all()).toEqual([])
+        }
+      }
+      expect(store.workspaces.get(other.id)).toBeDefined()
+      expect(store.threads.get(fork.id)).toBeUndefined()
+      expect(store.threads.get(task.id)).toBeUndefined()
+      for (const table of [
+        "delegated_tasks",
+        "member_sessions",
+        "turns",
+        "turn_events",
+        "messages",
+        "decision_gates",
+      ]) {
+        expect(store.db.prepare(`SELECT * FROM ${table}`).all()).toEqual([])
+      }
+      expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
+    },
+  )
+
+  it("restores the channel lead and clears DM selection on archive while retaining subagent history", () => {
+    const { store, ws, ch, ag, ag2 } = setup()
+    store.channels.addMember(ch.id, ag2.id)
+    const dm = store.channels.create({
+      workspaceId: ws.id,
+      kind: "dm",
+      name: "private",
+      leadAgentId: ag2.id,
+      memberAgentIds: [ag2.id],
+    })
+    const base = {
+      workspaceId: ws.id,
+      channelId: ch.id,
+      activeAgentProfileId: ag2.id,
+    }
+    const root = store.threads.create(base)
+    const child = store.threads.create({
+      ...base,
+      parentThreadId: root.id,
+      relationshipToParent: "subagent",
+    })
+    const direct = store.threads.create({ ...base, channelId: dm.id })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((ev) => events.push(ev))
+    store.agents.archive(ag2.id)
+    expect(store.threads.get(root.id)?.activeAgentProfileId).toBe(ag.id)
+    expect(store.threads.get(direct.id)?.activeAgentProfileId).toBeUndefined()
+    expect(store.threads.get(child.id)?.activeAgentProfileId).toBe(ag2.id)
+    for (const id of [root.id, direct.id]) {
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "thread.updated",
+          payload: { thread: store.threads.get(id) },
+        }),
+      )
+    }
+  })
+})
+
+it("promotes a DM in place, renames it and deletes only its threads", () => {
+  const { store, ws, ag, ag2, ch } = setup()
+  const workspaceId = ws.id
+  const { id: channelId } = store.channels.create({
+    workspaceId,
+    kind: "dm",
+    name: "solo",
+    leadAgentId: ag.id,
+    memberAgentIds: [ag.id],
+  })
+  const root = store.threads.create({ workspaceId, channelId })
+  const child = store.threads.create({
+    workspaceId,
+    channelId,
+    parentThreadId: root.id,
+  })
+  const keep = store.threads.create({ workspaceId, channelId: ch.id })
+  const events: StoreDomainEvent[] = []
+  store.events.subscribe((event) => events.push(event))
+  store.channels.addMember(channelId, ag2.id)
+  expect(store.channels.get(channelId)).toMatchObject({
+    kind: "channel",
+    leadAgentId: ag.id,
+    memberAgentIds: expect.arrayContaining([ag.id, ag2.id]),
+  })
+  expect(() => store.channels.rename(channelId, "  ")).toThrow()
+  store.channels.rename(channelId, " team ")
+  expect(store.channels.get(channelId)?.name).toBe("team")
+  expect(events.at(-1)).toMatchObject({
+    type: "channel.updated",
+    payload: { channel: { name: "team" } },
+  })
+  store.channels.delete(channelId)
+  expect(events.at(-1)).toMatchObject({
+    type: "channel.deleted",
+    payload: { channelId, workspaceId },
+  })
+  expect(store.channels.get(channelId)).toBeUndefined()
+  expect(store.threads.get(root.id)).toBeUndefined()
+  expect(store.threads.get(child.id)).toBeUndefined()
+  expect(store.threads.get(keep.id)).toBeDefined()
+  expect(() => store.channels.delete(channelId)).toThrow()
+  expect(() => store.channels.rename(channelId, "missing")).toThrow()
+})

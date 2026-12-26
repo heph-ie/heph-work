@@ -1,0 +1,5 @@
+# Default headless profile: no UI plugin; core plugins (acp-runtime,
+# worktree, channel-bus) mount on this base for remote daemons.
+# Bundled defaults stay pristine; user edits live in
+# <homeDir>/profiles/headless.cordis.patch.yml and are merged on top.
+plugins: {}

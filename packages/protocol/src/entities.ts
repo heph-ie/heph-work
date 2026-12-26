@@ -1,0 +1,377 @@
+import { z } from "zod"
+import { PromptBlockSchema } from "./rpc.js"
+
+export const PermissionPolicySchema = z.enum([
+  "readonly",
+  "ask",
+  "accept_edits",
+  "full_access",
+])
+export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>
+
+export const HostToolsPolicySchema = z.enum(["host", "agent"])
+export type HostToolsPolicy = z.infer<typeof HostToolsPolicySchema>
+
+export const WorkspaceSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  rootPath: z.string().min(1),
+  createdAt: z.string(),
+})
+export type Workspace = z.infer<typeof WorkspaceSchema>
+
+export const MorandiAvatarToneSchema = z.enum([
+  "violet",
+  "blush",
+  "almond",
+  "parchment",
+  "teal",
+  "moss",
+  "steel",
+  "greige",
+])
+export type MorandiAvatarTone = z.infer<typeof MorandiAvatarToneSchema>
+
+export const AgentAvatarSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("notionists"),
+    seed: z.string().min(1).max(120),
+    bgTone: MorandiAvatarToneSchema,
+  }),
+  z.object({
+    kind: z.literal("uploaded"),
+    avatarId: z.string().regex(/^[a-f0-9]{32}$/),
+    mimeType: z.enum([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/svg+xml",
+    ]),
+    bgTone: MorandiAvatarToneSchema.optional(),
+  }),
+])
+export type AgentAvatar = z.infer<typeof AgentAvatarSchema>
+
+export const AgentTemplateSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  providerId: z.string().min(1),
+  description: z.string().optional(),
+  systemPrompt: z.string().optional(),
+  avatar: AgentAvatarSchema.optional(),
+  permissionPolicy: PermissionPolicySchema,
+  hostToolsPolicy: HostToolsPolicySchema.optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+})
+export type AgentTemplate = z.infer<typeof AgentTemplateSchema>
+
+export const AgentProfileSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  templateId: z.string().min(1).optional(),
+  name: z.string().min(1),
+  providerId: z.string().min(1),
+  description: z.string().optional(),
+  systemPrompt: z.string().optional(),
+  avatar: AgentAvatarSchema.optional(),
+  permissionPolicy: PermissionPolicySchema,
+  hostToolsPolicy: HostToolsPolicySchema.optional(),
+  createdAt: z.string(),
+  updatedAt: z.string().optional(),
+  archivedAt: z.string().optional(),
+})
+export type AgentProfile = z.infer<typeof AgentProfileSchema>
+
+/**
+ * Every channel — DM and multi-agent alike — must name a lead agent that
+ * is also a member; messages without an explicit @Name route to it.
+ */
+export const ChannelSchema = z
+  .object({
+    id: z.string().min(1),
+    workspaceId: z.string().min(1),
+    kind: z.enum(["dm", "channel"]),
+    name: z.string().min(1),
+    leadAgentId: z.string().min(1),
+    memberAgentIds: z.array(z.string().min(1)).min(1),
+    maxAutoHops: z.number().int().min(0).default(5),
+  })
+  .refine((channel) => channel.memberAgentIds.includes(channel.leadAgentId), {
+    message: "leadAgentId must be a member of memberAgentIds",
+  })
+export type Channel = z.infer<typeof ChannelSchema>
+
+export const ThreadSchema = z.object({
+  id: z.string().min(1),
+  channelId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  title: z.string().optional(),
+  parentThreadId: z.string().min(1).optional(),
+  forkFromTurnId: z.string().min(1).optional(),
+  relationshipToParent: z.enum(["fork", "subagent"]).optional(),
+  rootThreadId: z.string().min(1).optional(),
+  permissionPolicyCeiling: PermissionPolicySchema.optional(),
+  activeAgentProfileId: z.string().min(1).optional(),
+  repoPath: z.string().min(1).optional(),
+  worktreeId: z.string().min(1).optional(),
+  originCwd: z.string().min(1).optional(),
+  createdAt: z.string(),
+})
+export type Thread = z.infer<typeof ThreadSchema>
+
+export const MemberSessionSchema = z.object({
+  id: z.string().min(1),
+  threadId: z.string().min(1),
+  agentProfileId: z.string().min(1),
+  acpSessionId: z.string().min(1).optional(),
+  status: z.enum(["idle", "running", "waiting_gate", "stopped", "error"]),
+  lastSeenSequence: z.number().int().min(0).default(0),
+  stoppedThroughSequence: z.number().int().min(0).default(0),
+  pendingForkPrefix: z.string().optional(),
+  needsSessionReset: z.boolean().optional(),
+  appliedPersonaHash: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+})
+export type MemberSession = z.infer<typeof MemberSessionSchema>
+
+export const MessageSchema = z.object({
+  id: z.string().min(1),
+  threadId: z.string().min(1),
+  sequence: z.number().int().min(1),
+  authorType: z.enum(["human", "agent", "system", "gate_resolution"]),
+  authorLabel: z.string().min(1),
+  agentProfileId: z.string().min(1).optional(),
+  body: z.string(),
+  rootRequestId: z.string().min(1).optional(),
+  hopCount: z.number().int().min(0).default(0),
+  attachments: z.array(PromptBlockSchema).optional(),
+  artifactIds: z.array(z.string().min(1)).optional(),
+  createdAt: z.string(),
+})
+export type Message = z.infer<typeof MessageSchema>
+
+export const TurnSchema = z.object({
+  id: z.string().min(1),
+  threadId: z.string().min(1),
+  memberSessionId: z.string().min(1),
+  agentProfileId: z.string().min(1),
+  triggerMessageId: z.string().min(1).optional(),
+  triggerSequence: z.number().int().min(0),
+  status: z.enum([
+    "queued",
+    "running",
+    "waiting_gate",
+    "completed",
+    "failed",
+    "cancelled",
+  ]),
+  completedReply: z.string().optional(),
+  handedOff: z.boolean().default(false),
+  tokenUsage: z
+    .object({
+      inputTokens: z.number().int().min(0),
+      outputTokens: z.number().int().min(0),
+    })
+    .optional(),
+  durationMs: z.number().int().min(0).optional(),
+  artifactIds: z.array(z.string().min(1)).optional(),
+  createdAt: z.string(),
+  completedAt: z.string().optional(),
+})
+export type Turn = z.infer<typeof TurnSchema>
+
+export const TurnEventSchema = z.object({
+  id: z.string().min(1),
+  turnId: z.string().min(1),
+  parentId: z.string().min(1).optional(),
+  sequence: z.number().int().min(0),
+  kind: z.enum([
+    "text_delta",
+    "tool_call",
+    "tool_result",
+    "diff",
+    "plan_step",
+    "thinking",
+    "error",
+  ]),
+  payload: z.unknown(),
+  createdAt: z.string(),
+})
+export type TurnEvent = z.infer<typeof TurnEventSchema>
+
+export const GateOptionSchema = z.union([
+  z.string().min(1),
+  z.object({
+    label: z.string().min(1),
+    value: z.string().min(1).optional(),
+    description: z.string().optional(),
+  }),
+])
+export type GateOption = z.infer<typeof GateOptionSchema>
+
+export interface NormalizedGateOption {
+  label: string
+  value: string
+  description?: string
+}
+
+/** Human-only resolution is a schema-level invariant (`resolvedBy`). */
+export const DecisionGateSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  threadId: z.string().min(1),
+  turnId: z.string().min(1).optional(),
+  kind: z.enum(["permission", "question"]),
+  status: z.enum(["pending", "resolved", "cancelled"]),
+  title: z.string().min(1),
+  payload: z.unknown(),
+  resolution: z.unknown().optional(),
+  resolvedBy: z.literal("human").optional(),
+  createdAt: z.string(),
+  resolvedAt: z.string().optional(),
+})
+export type DecisionGate = z.infer<typeof DecisionGateSchema>
+
+export const WorktreeSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  repoPath: z.string().min(1),
+  path: z.string().min(1),
+  branch: z.string().min(1),
+  baseRef: z.string().min(1).optional(),
+  status: z.enum(["active", "removed"]),
+  createdAt: z.string(),
+})
+export type Worktree = z.infer<typeof WorktreeSchema>
+
+export const ArtifactRefSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  threadId: z.string().min(1),
+  turnId: z.string().min(1).optional(),
+  kind: z.string().min(1),
+  label: z.string().min(1),
+  uri: z.string().min(1),
+  metadata: z.unknown().optional(),
+  createdAt: z.string(),
+})
+export type ArtifactRef = z.infer<typeof ArtifactRefSchema>
+
+export const DelegatedTaskStatusSchema = z.enum([
+  "queued",
+  "starting",
+  "running",
+  "waiting_question",
+  "completed",
+  "failed",
+  "cancelled",
+])
+export type DelegatedTaskStatus = z.infer<typeof DelegatedTaskStatusSchema>
+
+export const DelegatedTaskIsolationSchema = z.enum(["shared", "worktree"])
+export type DelegatedTaskIsolation = z.infer<
+  typeof DelegatedTaskIsolationSchema
+>
+
+export const DelegatedTaskModeSchema = z.enum(["async", "wait"])
+export type DelegatedTaskMode = z.infer<typeof DelegatedTaskModeSchema>
+
+export const DelegatedTaskCompletionWakeSchema = z.enum([
+  "always",
+  "settled_only",
+  "none",
+])
+export type DelegatedTaskCompletionWake = z.infer<
+  typeof DelegatedTaskCompletionWakeSchema
+>
+
+export const DelegatedTaskSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  parentThreadId: z.string().min(1),
+  parentTurnId: z.string().min(1).optional(),
+  childThreadId: z.string().min(1),
+  targetAgentProfileId: z.string().min(1),
+  title: z.string().min(1),
+  prompt: z.string(),
+  isolation: DelegatedTaskIsolationSchema,
+  mode: DelegatedTaskModeSchema,
+  status: DelegatedTaskStatusSchema,
+  completionWake: DelegatedTaskCompletionWakeSchema,
+  permissionPolicy: PermissionPolicySchema,
+  worktreeId: z.string().min(1).optional(),
+  resultSummary: z.string().optional(),
+  errorMessage: z.string().optional(),
+  clientRequestId: z.string().min(1).optional(),
+  handoffVersion: z.number().int().min(1).default(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().optional(),
+})
+export type DelegatedTask = z.infer<typeof DelegatedTaskSchema>
+
+export const DelegatedQuestionStatusSchema = z.enum([
+  "pending",
+  "answered",
+  "cancelled",
+])
+export type DelegatedQuestionStatus = z.infer<
+  typeof DelegatedQuestionStatusSchema
+>
+
+export const DelegatedQuestionAnsweredBySchema = z.enum(["lead_agent", "human"])
+export type DelegatedQuestionAnsweredBy = z.infer<
+  typeof DelegatedQuestionAnsweredBySchema
+>
+
+export const DelegatedQuestionSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  taskId: z.string().min(1),
+  parentThreadId: z.string().min(1),
+  childThreadId: z.string().min(1),
+  childTurnId: z.string().min(1).optional(),
+  question: z.string().min(1),
+  options: z.array(GateOptionSchema).optional(),
+  context: z.unknown().optional(),
+  status: DelegatedQuestionStatusSchema,
+  answer: z.string().optional(),
+  answeredBy: DelegatedQuestionAnsweredBySchema.optional(),
+  createdAt: z.string(),
+  answeredAt: z.string().optional(),
+})
+export type DelegatedQuestion = z.infer<typeof DelegatedQuestionSchema>
+
+export const ContextHandoffStrategySchema = z.enum([
+  "delegation_bundle",
+  "provider_switch_delta",
+  "full_summary",
+  "fork_delta",
+])
+export type ContextHandoffStrategy = z.infer<
+  typeof ContextHandoffStrategySchema
+>
+
+export const ContextHandoffDeliveryStatusSchema = z.enum(["pending", "inline"])
+export type ContextHandoffDeliveryStatus = z.infer<
+  typeof ContextHandoffDeliveryStatusSchema
+>
+
+export const ContextHandoffSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  threadId: z.string().min(1),
+  targetAgentProfileId: z.string().min(1),
+  targetAcpSessionId: z.string().min(1).optional(),
+  strategy: ContextHandoffStrategySchema,
+  version: z.number().int().min(1),
+  coveredFromSeq: z.number().int().min(0),
+  coveredToSeq: z.number().int().min(0),
+  omittedMessageIds: z.array(z.string().min(1)),
+  renderedText: z.string(),
+  deliveryStatus: ContextHandoffDeliveryStatusSchema,
+  createdAt: z.string(),
+})
+export type ContextHandoff = z.infer<typeof ContextHandoffSchema>

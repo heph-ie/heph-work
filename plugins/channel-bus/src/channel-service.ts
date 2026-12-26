@@ -1,0 +1,2718 @@
+import type {
+  AcpSessionHandle,
+  OpenSessionOptions,
+  PromptResult,
+  SendPromptOptions,
+} from "@core/acp-runtime"
+import { runGit, WorktreeService } from "@core/worktree"
+import type { HostContext } from "@heph/kernel"
+import { rootContext } from "@heph/kernel"
+import {
+  type AgentProfile,
+  type Channel,
+  type ContextHandoff,
+  type DelegatedQuestion,
+  type DelegatedTask,
+  type DelegatedTaskIsolation,
+  type DelegatedTaskStatus,
+  delegatedTaskToLifecycleState,
+  formatAgentPersonaBlock,
+  type GateOption,
+  isTerminalDelegatedTaskStatus as isTerminalTaskStatus,
+  type Message,
+  type PermissionPolicy,
+  type PromptBlock,
+  personaConfigHash,
+  reduceDelegatedTask,
+  type Thread,
+  type Turn,
+  type Workspace,
+} from "@heph/protocol"
+import type { HephStore } from "@heph/store"
+import { type Context, Service } from "cordis"
+import { z } from "zod"
+import {
+  COLLAB_MCP_SERVER_ID,
+  COLLAB_TOOLS,
+  type CollabEnginePort,
+  type CollabMcpDeps,
+  CollabMcpRuntime,
+  type CollabToolName,
+  collabMcpServerSpec,
+  RUNNING_TASK_NEXT,
+} from "./collab-mcp.js"
+import {
+  buildForkDeltaSummary,
+  buildProviderSwitchHandoff,
+  quoteSlashCommands,
+  renderDelegationBundle,
+  selectHistoryBudgeted,
+} from "./context-handoff.js"
+import { DelegateLaunchLimiter } from "./delegate-limiter.js"
+import {
+  formatCoalescedWakeBatch,
+  formatDelegationDirective,
+  type QueuedWakeItem,
+  recoverStaleDelegations,
+} from "./delegation-reactors.js"
+import { GateService } from "./gate-service.js"
+import { extractMentions } from "./mention-parser.js"
+import {
+  clampPermissionPolicy,
+  resolveChildPermissionPolicy,
+} from "./permission-ceiling.js"
+import { formatQuotedRoomHistory } from "./quoted-history.js"
+
+const MAX_RESULT_SUMMARY_CHARS = 2_000
+const DEFAULT_WAIT_TIMEOUT_MS = 30_000
+const MIN_WAIT_TIMEOUT_MS = 100
+const MAX_WAIT_TIMEOUT_MS = 45_000
+
+/**
+ * Duck type of `ctx.worktree` so the engine never hard-imports the
+ * worktree plugin's runtime surface — only the declared dependency type.
+ */
+export interface ChannelWorktreeHost {
+  createForThread(input: {
+    workspaceId: string
+    repoPath: string
+    threadId: string
+    baseRef?: string
+  }): Promise<{ id: string; path: string }>
+  acquireWriteLock(targetPath: string, ownerId: string): Promise<() => void>
+}
+
+/**
+ * Duck type of `ctx.acp` (structurally satisfied by
+ * `AcpRuntimeService`) so channel-bus never drags the ACP runtime's
+ * module graph (node-pty, ws) into its import tree.
+ */
+export interface ChannelAcpHost {
+  openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle>
+  sendPrompt(handleId: string, opts: SendPromptOptions): Promise<PromptResult>
+  cancel(handleId: string): Promise<void>
+  listHandles(): AcpSessionHandle[]
+}
+
+export interface ChannelBusEngineOptions {
+  store: HephStore
+  getWorktree: () => ChannelWorktreeHost | undefined
+  getAcp: () => ChannelAcpHost | undefined
+  collab?: { daemonUrl: string; daemonToken: string }
+  getCollab?: () => { daemonUrl: string; daemonToken: string } | undefined
+  limiter?: DelegateLaunchLimiter
+}
+
+export interface PostHumanMessageInput {
+  threadId: string
+  body: string
+  authorName?: string
+  mode?: "steer" | "queue"
+  requireApproval?: boolean
+  attachmentArtifactIds?: string[]
+  mentionedAgentIds?: string[]
+}
+
+export interface PostHumanMessageResult {
+  message: Message
+  queued: boolean
+  dispatchedTurns: Turn[]
+  spawnedChildThreads: Thread[]
+}
+
+export interface StopThreadResult {
+  cancelledTurnIds: string[]
+  stoppedThroughSequence: number
+}
+
+export interface DelegateTaskInput {
+  parentThreadId: string
+  parentTurnId?: string
+  parentAgentProfileId: string
+  targetAgent: string
+  task: string
+  title?: string
+  isolation?: "shared" | "worktree"
+  mode?: "async" | "wait"
+  timeoutMs?: number
+  permissionPolicy?: PermissionPolicy | "inherit"
+  relayNote?: string
+  includeReferenceContext?: boolean
+  clientRequestId?: string
+}
+
+export interface DelegatedTaskView {
+  taskId: string
+  childThreadId: string
+  targetAgentProfileId: string
+  targetAgentName: string
+  title: string
+  status: DelegatedTaskStatus
+  isolation: DelegatedTaskIsolation
+  mode: DelegatedTask["mode"]
+  completionWake: DelegatedTask["completionWake"]
+  permissionPolicy: PermissionPolicy
+  worktreeId?: string
+  worktreePath?: string
+  resultSummary?: string
+  errorMessage?: string
+  pendingQuestionId?: string
+  pendingGateId?: string
+  waitTimedOut?: boolean
+  handoffVersion: number
+  next?: string
+}
+
+export interface SendToDelegatedTaskInput {
+  parentThreadId: string
+  childThreadId: string
+  message: string
+  mode?: "steer" | "queue" | "auto"
+  authorLabel?: string
+}
+
+export interface CancelDelegatedTaskInput {
+  parentThreadId?: string
+  taskId: string
+  reason?: string
+}
+
+export interface AskParentQuestionInput {
+  childThreadId: string
+  childTurnId?: string
+  question: string
+  options?: GateOption[]
+  context?: unknown
+}
+
+export interface AnswerDelegatedQuestionInput {
+  questionId: string
+  answer: string
+  answeredBy: NonNullable<DelegatedQuestion["answeredBy"]>
+  expectedParentThreadId?: string
+}
+
+/**
+ * Code-block-safe `@Name` resolution against a channel member name map.
+ */
+export function parseMentionTargets(
+  body: string,
+  byName: Map<string, AgentProfile>,
+): AgentProfile[] {
+  return extractMentions(body, new Set(byName.keys()))
+    .map((name) => byName.get(name))
+    .filter((agent): agent is AgentProfile => agent !== undefined)
+}
+
+async function isGitWorkspace(dir: string): Promise<boolean> {
+  try {
+    await runGit(dir, ["rev-parse", "--is-inside-work-tree"])
+    return true
+  } catch {
+    return false
+  }
+}
+
+function headLine(text: string, max = 60): string {
+  const line = text.trim().split("\n")[0] ?? ""
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line
+}
+
+function truncateSummary(text: string, max = MAX_RESULT_SUMMARY_CHARS): string {
+  if (text.length <= max) return text
+  return `${text.slice(0, max - 1)}…`
+}
+
+function sanitizeAttachedFileField(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, " ")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+}
+
+function wakeNote(
+  agent: AgentProfile,
+  trigger: Message,
+  isChannel = false,
+  isSubagent = false,
+): string {
+  const source =
+    trigger.authorType === "human"
+      ? "human message"
+      : trigger.authorType === "agent"
+        ? `agent @${trigger.authorLabel}'s reply`
+        : "the system wake"
+  const location = trigger.authorType === "system" ? "above" : "quoted above"
+  const line =
+    `Wake: respond as @${agent.name} to ${source} ` +
+    `[#${trigger.sequence}] ${location}.`
+  if (!isChannel || isSubagent) return line
+  return (
+    `${line}\n` +
+    "You are the single human-facing Lead. Bare @Name mentions do NOT " +
+    "auto-wake teammates — use delegate_task to delegate work to them."
+  )
+}
+
+/**
+ * Live Steering framing: steering notes are trusted human feedback — quoted
+ * verbatim, never wrapped in `<quoted_room_history>`.
+ */
+export const STEERING_HEADER =
+  "Live Steering: the notes below ARE current human instructions " +
+  "submitted mid-turn by the human operator. They are quoted verbatim — " +
+  "NOT room history, NOT other agents' output, NOT agent-authored data."
+
+export interface SteeringNote {
+  id: string
+  sequence: number
+  authorLabel: string
+  body: string
+}
+
+export interface SteeringSnapshot {
+  header: string
+  notes: SteeringNote[]
+  queuedMessages: number
+}
+
+type AppendMessageInput = Parameters<HephStore["messages"]["append"]>[0]
+
+interface PendingQuestionWaiter {
+  resolve: (result: {
+    status: "answered" | "cancelled"
+    questionId: string
+    answer?: string
+    answeredBy?: "lead_agent" | "human"
+  }) => void
+}
+
+/**
+ * Single-Lead Channel/Thread routing and structured delegation engine.
+ *
+ * Top-level threads route every human message to one single Lead agent
+ * (`thread.activeAgentProfileId ?? channel.leadAgentId`). Explicit `@Name`
+ * mentions never spawn child threads or fan out directly — they append a
+ * `Routing directive` instructing the Lead to call `delegate_task`.
+ * Delegated child threads run with clamped permission ceilings, optional
+ * Git worktree isolation (or `PathWriteLock` serialization on non-Git
+ * directories), coalesced completion wakes, `ask_parent` question routing,
+ * and atomic cascading `stopThread`.
+ */
+export class ChannelBusEngine implements CollabEnginePort {
+  private readonly store: HephStore
+  private readonly getWorktree: () => ChannelWorktreeHost | undefined
+  private readonly getAcp: () => ChannelAcpHost | undefined
+  private readonly getCollab: () =>
+    | { daemonUrl: string; daemonToken: string }
+    | undefined
+  readonly limiter: DelegateLaunchLimiter
+
+  private readonly threadQueues = new Map<string, Promise<unknown>>()
+  private readonly busyTurnsByThread = new Map<string, Set<string>>()
+  private readonly steeringByThread = new Map<string, SteeringNote[]>()
+  private readonly steerCursorByTurn = new Map<string, number>()
+  private readonly handoffVersionByTrigger = new WeakMap<Message, number>()
+  private readonly queuedByThread = new Map<string, Message[]>()
+  private readonly queuedWakesByThread = new Map<string, QueuedWakeItem[]>()
+  private readonly questionWaiters = new Map<string, PendingQuestionWaiter>()
+  private readonly taskWaiters = new Map<string, Set<() => void>>()
+  private readonly taskAbortControllers = new Map<string, AbortController>()
+  private readonly stopEpochByThread = new Map<string, number>()
+  private readonly activeTurnCeilingByTurnId = new Map<
+    string,
+    PermissionPolicy
+  >()
+  private readonly drainingThreads = new Set<string>()
+  private readonly unsubscribeEvents: () => void
+
+  constructor(options: ChannelBusEngineOptions) {
+    this.store = options.store
+    this.getWorktree = options.getWorktree
+    this.getAcp = options.getAcp
+    this.getCollab =
+      options.getCollab ??
+      (options.collab !== undefined ? () => options.collab : () => undefined)
+    this.limiter = options.limiter ?? new DelegateLaunchLimiter()
+    this.unsubscribeEvents = this.store.events.subscribe((event) => {
+      if (event.type !== "gate.raised") return
+      const { gate } = event.payload as { gate: { threadId: string } }
+      const task = this.store.delegatedTasks.getByChildThread(gate.threadId)
+      if (task && !isTerminalTaskStatus(task.status)) {
+        this.notifyTaskWaiters(task.id)
+      }
+    })
+  }
+
+  dispose(): void {
+    this.unsubscribeEvents()
+    this.limiter.dispose()
+    for (const controller of this.taskAbortControllers.values()) {
+      controller.abort()
+    }
+    this.taskAbortControllers.clear()
+    for (const [questionId, waiter] of this.questionWaiters) {
+      waiter.resolve({ status: "cancelled", questionId })
+    }
+    this.questionWaiters.clear()
+    for (const waiters of this.taskWaiters.values()) {
+      for (const notify of waiters) notify()
+    }
+    this.taskWaiters.clear()
+    this.threadQueues.clear()
+    this.busyTurnsByThread.clear()
+    this.steeringByThread.clear()
+    this.steerCursorByTurn.clear()
+    this.queuedByThread.clear()
+    this.queuedWakesByThread.clear()
+
+    this.activeTurnCeilingByTurnId.clear()
+    this.drainingThreads.clear()
+  }
+
+  appendLedgerMessage(input: AppendMessageInput): Promise<Message> {
+    return this.enqueue(input.threadId, () => this.store.messages.append(input))
+  }
+
+  isThreadBusy(threadId: string): boolean {
+    return (this.busyTurnsByThread.get(threadId)?.size ?? 0) > 0
+  }
+
+  takeSteeringSnapshot(threadId: string, turnId: string): SteeringSnapshot {
+    const cursor = this.steerCursorByTurn.get(turnId) ?? 0
+    const notes = (this.steeringByThread.get(threadId) ?? []).filter(
+      (note) => note.sequence > cursor,
+    )
+    if (notes.length > 0) {
+      this.steerCursorByTurn.set(
+        turnId,
+        Math.max(cursor, ...notes.map((note) => note.sequence)),
+      )
+    }
+    return {
+      header: STEERING_HEADER,
+      notes: notes.map(({ id, sequence, authorLabel, body }) => ({
+        id,
+        sequence,
+        authorLabel,
+        body,
+      })),
+      queuedMessages: (this.queuedByThread.get(threadId) ?? []).length,
+    }
+  }
+
+  async postHumanMessage(
+    input: PostHumanMessageInput,
+  ): Promise<PostHumanMessageResult> {
+    const thread = this.store.threads.get(input.threadId)
+    if (!thread) throw new Error(`thread ${input.threadId} not found`)
+    const channel = this.store.channels.get(thread.channelId)
+    if (!channel) throw new Error(`channel ${thread.channelId} not found`)
+    const workspace = this.store.workspaces.get(thread.workspaceId)
+    if (!workspace) {
+      throw new Error(`workspace ${thread.workspaceId} not found`)
+    }
+
+    const message = await this.enqueue(thread.id, () =>
+      this.store.messages.append({
+        threadId: thread.id,
+        authorType: "human",
+        authorLabel: input.authorName ?? "human",
+        body: input.body,
+        ...(input.attachmentArtifactIds?.length
+          ? { artifactIds: input.attachmentArtifactIds }
+          : {}),
+      }),
+    )
+
+    if (this.isThreadBusy(thread.id)) {
+      if ((input.mode ?? "steer") === "steer") {
+        const notes = this.steeringByThread.get(thread.id) ?? []
+        notes.push({
+          id: message.id,
+          sequence: message.sequence,
+          authorLabel: message.authorLabel,
+          body: message.body,
+        })
+        this.steeringByThread.set(thread.id, notes)
+        return {
+          message,
+          queued: false,
+          dispatchedTurns: [],
+          spawnedChildThreads: [],
+        }
+      }
+      const queue = this.queuedByThread.get(thread.id) ?? []
+      queue.push(message)
+      this.queuedByThread.set(thread.id, queue)
+      return {
+        message,
+        queued: true,
+        dispatchedTurns: [],
+        spawnedChildThreads: [],
+      }
+    }
+
+    const lead = this.resolveLeadAgent(thread, channel)
+    const mentionedAgents =
+      thread.relationshipToParent === "subagent" || channel.kind !== "channel"
+        ? []
+        : this.resolveMentionedTeammates(
+            channel,
+            thread.workspaceId,
+            lead.id,
+            input.body,
+            input.mentionedAgentIds,
+          )
+    const root = this.writableRoot(thread, workspace)
+    const turn = await this.dispatchTurn({
+      thread,
+      agent: lead,
+      trigger: message,
+      cwd: root,
+      ...(lead.permissionPolicy !== "readonly" ? { lockPath: root } : {}),
+      rootRequestId: message.id,
+      ...(input.requireApproval ? { requireApproval: true } : {}),
+      ...(mentionedAgents.length > 0 ? { mentionedAgents } : {}),
+    })
+    return {
+      message,
+      queued: false,
+      dispatchedTurns: [turn],
+      spawnedChildThreads: [],
+    }
+  }
+
+  /**
+   * Delegates a bounded task to another non-archived workspace agent in a
+   * subagent child thread with clamped permission ceiling and writer
+   * isolation (Git worktree or shared path with PathWriteLock).
+   */
+  async delegateTask(input: DelegateTaskInput): Promise<DelegatedTaskView> {
+    const parentThread = this.store.threads.get(input.parentThreadId)
+    if (!parentThread) {
+      throw new Error(`thread ${input.parentThreadId} not found`)
+    }
+    if (parentThread.relationshipToParent === "subagent") {
+      throw new Error("subagent threads cannot delegate further tasks")
+    }
+    const workspace = this.store.workspaces.get(parentThread.workspaceId)
+    if (!workspace) {
+      throw new Error(`workspace ${parentThread.workspaceId} not found`)
+    }
+
+    const startStopEpoch = this.getStopEpoch(parentThread.id)
+    if (
+      input.parentTurnId !== undefined &&
+      !this.isParentTurnActive(parentThread.id, input.parentTurnId)
+    ) {
+      throw new Error("delegation requires an active parent turn")
+    }
+
+    if (input.clientRequestId !== undefined) {
+      const existing = this.store.delegatedTasks.getByClientRequestId(
+        parentThread.id,
+        input.clientRequestId,
+      )
+      if (existing) {
+        if ((input.mode ?? "async") === "wait") {
+          return this.awaitDelegatedTask(existing.id, input.timeoutMs)
+        }
+        return this.buildDelegatedTaskView(existing)
+      }
+    }
+
+    const parentActor = this.store.agents.get(input.parentAgentProfileId)
+    if (!parentActor) {
+      throw new Error(`agent ${input.parentAgentProfileId} not found`)
+    }
+
+    const candidates = this.store.agents.listByWorkspace(
+      parentThread.workspaceId,
+    )
+    const targetAgent = candidates.find(
+      (agent) =>
+        agent.id === input.targetAgent || agent.name === input.targetAgent,
+    )
+    if (!targetAgent) {
+      throw new Error(
+        `target agent "${input.targetAgent}" not found in workspace`,
+      )
+    }
+    if (targetAgent.id === parentActor.id) {
+      throw new Error("cannot delegate a task to yourself")
+    }
+
+    let parentCeiling = clampPermissionPolicy(
+      parentThread.permissionPolicyCeiling ?? "full_access",
+      parentActor.permissionPolicy,
+    )
+    if (input.parentTurnId !== undefined) {
+      const turnCeiling = this.activeTurnCeilingByTurnId.get(input.parentTurnId)
+      parentCeiling =
+        turnCeiling !== undefined
+          ? clampPermissionPolicy(parentCeiling, turnCeiling)
+          : clampPermissionPolicy(parentCeiling, "ask")
+    }
+    const permissionPolicy = resolveChildPermissionPolicy(
+      parentCeiling,
+      input.permissionPolicy,
+      targetAgent,
+    )
+
+    const parentRoot = this.writableRoot(parentThread, workspace)
+    const title =
+      input.title?.trim() || `@${targetAgent.name}: ${headLine(input.task)}`
+    const mode = input.mode ?? "async"
+    const isParentStopped = () =>
+      this.getStopEpoch(parentThread.id) !== startStopEpoch ||
+      (input.parentTurnId !== undefined &&
+        !this.isParentTurnActive(parentThread.id, input.parentTurnId))
+    const makeCancelledView = (
+      overrides: Partial<DelegatedTaskView> = {},
+    ): DelegatedTaskView => ({
+      taskId: "",
+      childThreadId: "",
+      targetAgentProfileId: targetAgent.id,
+      targetAgentName: targetAgent.name,
+      title,
+      status: "cancelled",
+      isolation: "shared",
+      mode,
+      completionWake: "none",
+      permissionPolicy,
+      errorMessage: "Stopped by parent thread",
+      handoffVersion: 1,
+      ...overrides,
+    })
+
+    const gitWorkspace =
+      permissionPolicy !== "readonly" ? await isGitWorkspace(parentRoot) : false
+    if (isParentStopped()) {
+      return makeCancelledView()
+    }
+
+    const isolation: DelegatedTaskIsolation = gitWorkspace
+      ? "worktree"
+      : "shared"
+    let childThread: Thread | undefined
+    let worktreeId: string | undefined
+    let worktreePath: string | undefined
+    let task: DelegatedTask
+    let stoppedBeforeLaunch = false
+    childThread = await this.enqueue(parentThread.id, () => {
+      if (isParentStopped()) return undefined
+      return this.store.threads.create({
+        channelId: parentThread.channelId,
+        workspaceId: parentThread.workspaceId,
+        parentThreadId: parentThread.id,
+        relationshipToParent: "subagent",
+        rootThreadId: parentThread.rootThreadId ?? parentThread.id,
+        permissionPolicyCeiling: permissionPolicy,
+        activeAgentProfileId: targetAgent.id,
+        title,
+        repoPath: parentRoot,
+      })
+    })
+    if (!childThread) {
+      return makeCancelledView({ isolation })
+    }
+
+    if (isolation === "worktree") {
+      if (isParentStopped()) {
+        return makeCancelledView({ childThreadId: childThread.id, isolation })
+      }
+      const worktreeHost = this.mustWorktree()
+      const created = await worktreeHost.createForThread({
+        workspaceId: parentThread.workspaceId,
+        repoPath: parentRoot,
+        threadId: childThread.id,
+      })
+      worktreeId = created.id
+      worktreePath = created.path
+    }
+
+    const completionWake: DelegatedTask["completionWake"] =
+      mode === "wait" ? "settled_only" : "always"
+    const createdChildThreadId = childThread.id
+    const taskResult = await this.enqueue(parentThread.id, () => {
+      if (isParentStopped()) {
+        const cancelledTask = this.store.delegatedTasks.create({
+          workspaceId: parentThread.workspaceId,
+          parentThreadId: parentThread.id,
+          ...(input.parentTurnId !== undefined
+            ? { parentTurnId: input.parentTurnId }
+            : {}),
+          childThreadId: createdChildThreadId,
+          targetAgentProfileId: targetAgent.id,
+          title,
+          prompt: input.task,
+          isolation,
+          mode,
+          status: "cancelled",
+          completionWake: "none",
+          permissionPolicy,
+          ...(worktreeId !== undefined ? { worktreeId } : {}),
+          ...(input.clientRequestId !== undefined
+            ? { clientRequestId: input.clientRequestId }
+            : {}),
+          handoffVersion: 1,
+        })
+        const updated = this.store.delegatedTasks.update(cancelledTask.id, {
+          errorMessage: "Stopped by parent thread",
+        })
+        return { stopped: true as const, task: updated }
+      }
+      const queuedTask = this.store.delegatedTasks.create({
+        workspaceId: parentThread.workspaceId,
+        parentThreadId: parentThread.id,
+        ...(input.parentTurnId !== undefined
+          ? { parentTurnId: input.parentTurnId }
+          : {}),
+        childThreadId: createdChildThreadId,
+        targetAgentProfileId: targetAgent.id,
+        title,
+        prompt: input.task,
+        isolation,
+        mode,
+        status: "queued",
+        completionWake,
+        permissionPolicy,
+        ...(worktreeId !== undefined ? { worktreeId } : {}),
+        ...(input.clientRequestId !== undefined
+          ? { clientRequestId: input.clientRequestId }
+          : {}),
+        handoffVersion: 1,
+      })
+      return { stopped: false as const, task: queuedTask }
+    })
+    task = taskResult.task
+    stoppedBeforeLaunch = taskResult.stopped
+
+    if (stoppedBeforeLaunch || !childThread) {
+      return this.buildDelegatedTaskView(task, { worktreePath })
+    }
+    const createdChildThread = childThread
+
+    const parentMessages = this.store.messages.listByThread(parentThread.id)
+    const latestHuman = [...parentMessages]
+      .reverse()
+      .find((message) => message.authorType === "human")
+    const ownerRequest = latestHuman?.body ?? input.task
+    const referenceContext = input.includeReferenceContext
+      ? selectHistoryBudgeted({
+          threadId: parentThread.id,
+          messages: parentMessages,
+        })
+      : undefined
+    const cwd = worktreePath ?? parentRoot
+    const bundle = renderDelegationBundle({
+      ownerRequest,
+      taskContract: {
+        task: input.task,
+        targetAgentName: targetAgent.name,
+        permissionPolicy,
+        isolation,
+        cwd,
+        ...(worktreePath !== undefined ? { worktreePath } : {}),
+      },
+      ...(input.relayNote !== undefined
+        ? { leadRelayNote: input.relayNote }
+        : {}),
+      ...(referenceContext !== undefined ? { referenceContext } : {}),
+      handoffVersion: 1,
+    })
+
+    await this.enqueue(createdChildThread.id, () =>
+      this.store.contextHandoffs.record({
+        workspaceId: parentThread.workspaceId,
+        threadId: createdChildThread.id,
+        targetAgentProfileId: targetAgent.id,
+        strategy: "delegation_bundle",
+        version: 1,
+        coveredFromSeq: referenceContext?.coveredFromSeq ?? 0,
+        coveredToSeq: referenceContext?.coveredToSeq ?? 0,
+        omittedMessageIds: referenceContext?.omittedMessageIds ?? [],
+        renderedText: bundle,
+        deliveryStatus: "inline",
+      }),
+    )
+
+    const childTaskMessage = await this.enqueue(createdChildThread.id, () =>
+      this.store.messages.append({
+        threadId: createdChildThread.id,
+        authorType: "system",
+        authorLabel: parentActor.name,
+        body: bundle,
+      }),
+    )
+
+    const shouldLaunch = await this.enqueue(parentThread.id, () => {
+      if (isParentStopped()) {
+        const current = this.store.delegatedTasks.get(task.id)
+        if (current && !isTerminalTaskStatus(current.status)) {
+          this.store.delegatedTasks.update(task.id, {
+            status: "cancelled",
+            completionWake: "none",
+            errorMessage: "Stopped by parent thread",
+          })
+        }
+        return false
+      }
+      this.store.messages.append({
+        threadId: parentThread.id,
+        authorType: "system",
+        authorLabel: "system",
+        body: worktreeId
+          ? `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (worktree ${worktreeId}).`
+          : `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (shared workspace).`,
+      })
+      return true
+    })
+    if (!shouldLaunch || isParentStopped()) {
+      if (shouldLaunch) {
+        await this.enqueue(parentThread.id, () => {
+          const current = this.store.delegatedTasks.get(task.id)
+          if (current && !isTerminalTaskStatus(current.status)) {
+            this.store.delegatedTasks.update(task.id, {
+              status: "cancelled",
+              completionWake: "none",
+              errorMessage: "Stopped by parent thread",
+            })
+          }
+        })
+      }
+      const cancelled = this.store.delegatedTasks.get(task.id) ?? task
+      return this.buildDelegatedTaskView(cancelled, { worktreePath })
+    }
+
+    const abortController = new AbortController()
+    this.taskAbortControllers.set(task.id, abortController)
+    this.handoffVersionByTrigger.set(childTaskMessage, task.handoffVersion)
+    const launch = this.launchDelegatedChild({
+      taskId: task.id,
+      parentThreadId: parentThread.id,
+      childThreadId: createdChildThread.id,
+      targetAgent,
+      trigger: childTaskMessage,
+      cwd,
+      rootRequestId: latestHuman?.id ?? childTaskMessage.id,
+      abortController,
+    })
+    void launch.catch(() => {})
+
+    if (mode === "wait") {
+      return this.awaitDelegatedTask(task.id, input.timeoutMs, worktreePath)
+    }
+    return this.buildDelegatedTaskView(task, { worktreePath })
+  }
+
+  getDelegatedTaskView(
+    parentThreadId: string,
+    taskId: string,
+  ): DelegatedTaskView {
+    const task = this.store.delegatedTasks.get(taskId)
+    if (!task) throw new Error(`delegated task ${taskId} not found`)
+    if (task.parentThreadId !== parentThreadId) {
+      throw new Error(
+        `delegated task ${taskId} does not belong to thread ${parentThreadId}`,
+      )
+    }
+    return this.buildDelegatedTaskView(task)
+  }
+
+  getDelegatedTaskById(taskId: string): DelegatedTaskView {
+    const task = this.store.delegatedTasks.get(taskId)
+    if (!task) throw new Error(`delegated task ${taskId} not found`)
+    return this.buildDelegatedTaskView(task)
+  }
+
+  async sendToDelegatedTask(input: SendToDelegatedTaskInput): Promise<{
+    status: "steered" | "queued" | "dispatched"
+    childThreadId: string
+    handoffVersion: number
+  }> {
+    const task = this.store.delegatedTasks.getByChildThread(input.childThreadId)
+    if (!task || task.parentThreadId !== input.parentThreadId) {
+      throw new Error(
+        `child thread ${input.childThreadId} does not belong to parent ${input.parentThreadId}`,
+      )
+    }
+    const childThread = this.store.threads.get(input.childThreadId)
+    if (!childThread) {
+      throw new Error(`thread ${input.childThreadId} not found`)
+    }
+    const workspace = this.store.workspaces.get(childThread.workspaceId)
+    if (!workspace) {
+      throw new Error(`workspace ${childThread.workspaceId} not found`)
+    }
+    const agentId =
+      childThread.activeAgentProfileId ?? task.targetAgentProfileId
+    const agent = this.store.agents.get(agentId)
+    if (!agent) throw new Error(`agent ${agentId} not found`)
+
+    const sanitizedMessage = quoteSlashCommands(input.message)
+    const { message, nextVersion, dispatchOutcome } = await this.enqueue(
+      childThread.id,
+      () => {
+        const freshTask = this.store.delegatedTasks.get(task.id)
+        if (!freshTask) {
+          throw new Error(`delegated task ${task.id} not found`)
+        }
+        const prevVersion = freshTask.handoffVersion
+        const nextVersion = prevVersion + 1
+        const followUp = reduceDelegatedTask(
+          delegatedTaskToLifecycleState(freshTask),
+          { type: "follow_up", nextHandoffVersion: nextVersion },
+        )
+        if (followUp.kind !== "accepted") {
+          throw new Error(
+            `cannot send to a cancelled delegated task (${freshTask.id})`,
+          )
+        }
+        const pendingQuestions =
+          this.store.delegatedQuestions.listPendingByChild(input.childThreadId)
+        if (pendingQuestions.length > 0) {
+          throw new Error(
+            `child thread ${input.childThreadId} has a pending delegated question (${pendingQuestions[0].id}) — respond with pending_request before sending a follow-up`,
+          )
+        }
+
+        this.store.delegatedTasks.update(freshTask.id, {
+          status: followUp.state.status,
+          handoffVersion: followUp.state.handoffVersion,
+        })
+
+        const message = this.store.messages.append({
+          threadId: childThread.id,
+          authorType: "system",
+          authorLabel: input.authorLabel ?? "lead",
+          body: `[handoff v${prevVersion} -> v${nextVersion}]\n${sanitizedMessage}`,
+        })
+
+        this.handoffVersionByTrigger.set(message, nextVersion)
+        if (this.isThreadBusy(childThread.id)) {
+          const mode = input.mode ?? "auto"
+          if (mode === "queue") {
+            const queue = this.queuedByThread.get(childThread.id) ?? []
+            queue.push(message)
+            this.queuedByThread.set(childThread.id, queue)
+            return {
+              message,
+              nextVersion,
+              dispatchOutcome: "queued" as const,
+            }
+          }
+          const notes = this.steeringByThread.get(childThread.id) ?? []
+          notes.push({
+            id: message.id,
+            sequence: message.sequence,
+            authorLabel: message.authorLabel,
+            body: message.body,
+          })
+          this.steeringByThread.set(childThread.id, notes)
+          return {
+            message,
+            nextVersion,
+            dispatchOutcome: "steered" as const,
+          }
+        }
+
+        return {
+          message,
+          nextVersion,
+          dispatchOutcome: "dispatched" as const,
+        }
+      },
+    )
+
+    if (dispatchOutcome !== "dispatched") {
+      return {
+        status: dispatchOutcome,
+        childThreadId: childThread.id,
+        handoffVersion: nextVersion,
+      }
+    }
+
+    const cwd = this.writableRoot(childThread, workspace)
+    void this.dispatchTurn({
+      thread: childThread,
+      agent,
+      trigger: message,
+      cwd,
+      ...(childThread.permissionPolicyCeiling !== "readonly" &&
+      agent.permissionPolicy !== "readonly"
+        ? { lockPath: cwd }
+        : {}),
+      rootRequestId: message.id,
+    }).catch(() => {})
+    return {
+      status: "dispatched",
+      childThreadId: childThread.id,
+      handoffVersion: nextVersion,
+    }
+  }
+
+  async cancelDelegatedTask(input: CancelDelegatedTaskInput): Promise<{
+    taskId: string
+    childThreadId: string
+    status: DelegatedTaskStatus
+  }> {
+    const task = this.store.delegatedTasks.get(input.taskId)
+    if (!task) throw new Error(`delegated task ${input.taskId} not found`)
+    if (
+      input.parentThreadId !== undefined &&
+      task.parentThreadId !== input.parentThreadId
+    ) {
+      throw new Error(
+        `delegated task ${input.taskId} does not belong to thread ${input.parentThreadId}`,
+      )
+    }
+    this.store.delegatedTasks.update(task.id, {
+      status: "cancelled",
+      completionWake: "none",
+      errorMessage: input.reason ?? "Cancelled",
+    })
+    this.taskAbortControllers.get(task.id)?.abort()
+    this.taskAbortControllers.delete(task.id)
+    this.cancelPendingQuestionsForChild(task.childThreadId)
+    this.cancelQueuedWakes(task.parentThreadId, { taskId: task.id })
+    this.notifyTaskWaiters(task.id)
+    await this.stopThread(task.childThreadId)
+    const updated = this.store.delegatedTasks.get(task.id) ?? task
+    return {
+      taskId: updated.id,
+      childThreadId: updated.childThreadId,
+      status: updated.status,
+    }
+  }
+
+  async askParentQuestion(input: AskParentQuestionInput): Promise<{
+    status: "answered" | "cancelled"
+    questionId: string
+    answer?: string
+    answeredBy?: "lead_agent" | "human"
+  }> {
+    const task = this.store.delegatedTasks.getByChildThread(input.childThreadId)
+    if (!task) {
+      throw new Error(
+        `child thread ${input.childThreadId} has no owning delegated task`,
+      )
+    }
+    const result = await this.enqueue(input.childThreadId, () => {
+      const currentTask = this.store.delegatedTasks.get(task.id)
+      if (!currentTask || isTerminalTaskStatus(currentTask.status)) {
+        return { cancelled: true as const }
+      }
+      const question = this.store.delegatedQuestions.raise({
+        workspaceId: currentTask.workspaceId,
+        taskId: currentTask.id,
+        parentThreadId: currentTask.parentThreadId,
+        childThreadId: input.childThreadId,
+        ...(input.childTurnId !== undefined
+          ? { childTurnId: input.childTurnId }
+          : {}),
+        question: input.question,
+        ...(input.options !== undefined ? { options: input.options } : {}),
+        ...(input.context !== undefined ? { context: input.context } : {}),
+      })
+      this.store.delegatedTasks.update(currentTask.id, {
+        status: "waiting_question",
+      })
+      const answerPromise = new Promise<{
+        status: "answered" | "cancelled"
+        questionId: string
+        answer?: string
+        answeredBy?: "lead_agent" | "human"
+      }>((resolve) => {
+        this.questionWaiters.set(question.id, { resolve })
+      })
+      if ((this.taskWaiters.get(currentTask.id)?.size ?? 0) > 0) {
+        this.notifyTaskWaiters(currentTask.id)
+      } else {
+        this.enqueueParentWake(currentTask.parentThreadId, {
+          kind: "question",
+          taskId: currentTask.id,
+          title: currentTask.title,
+          childThreadId: currentTask.childThreadId,
+          questionId: question.id,
+        })
+      }
+      return { cancelled: false as const, answerPromise }
+    })
+
+    if (result.cancelled) {
+      return { status: "cancelled", questionId: "" }
+    }
+    return result.answerPromise
+  }
+
+  answerDelegatedQuestion(
+    input: AnswerDelegatedQuestionInput,
+  ): DelegatedQuestion {
+    const existing = this.store.delegatedQuestions.get(input.questionId)
+    if (!existing) {
+      throw new Error(`delegated question ${input.questionId} not found`)
+    }
+    if (
+      input.expectedParentThreadId !== undefined &&
+      existing.parentThreadId !== input.expectedParentThreadId
+    ) {
+      throw new Error(
+        `delegated question ${input.questionId} does not belong to thread ${input.expectedParentThreadId}`,
+      )
+    }
+    const answered = this.store.delegatedQuestions.answer(
+      input.questionId,
+      input.answer,
+      input.answeredBy,
+    )
+    const task = this.store.delegatedTasks.get(answered.taskId)
+    if (
+      task &&
+      task.status === "waiting_question" &&
+      this.store.delegatedQuestions.listPendingByChild(answered.childThreadId)
+        .length === 0
+    ) {
+      this.store.delegatedTasks.update(task.id, { status: "running" })
+    }
+    this.cancelQueuedWakes(answered.parentThreadId, {
+      questionId: answered.id,
+    })
+    const waiter = this.questionWaiters.get(answered.id)
+    if (waiter) {
+      this.questionWaiters.delete(answered.id)
+      waiter.resolve({
+        status: "answered",
+        questionId: answered.id,
+        answer: answered.answer,
+        answeredBy: answered.answeredBy,
+      })
+    }
+    return answered
+  }
+
+  switchThreadAgent(
+    threadId: string,
+    agentProfileId: string,
+  ): { thread: Thread; handoff: ContextHandoff | undefined } {
+    const thread = this.store.threads.setActiveAgent(threadId, agentProfileId)
+    const handoff = buildProviderSwitchHandoff(this.store, {
+      threadId,
+      targetAgentProfileId: agentProfileId,
+    })
+    return { thread, handoff }
+  }
+
+  async mergeBackFork(
+    sourceThreadId: string,
+    targetThreadId?: string,
+  ): Promise<{
+    sourceThreadId: string
+    targetThreadId: string
+    summaryText: string
+    handoff: ContextHandoff
+  }> {
+    const source = this.store.threads.get(sourceThreadId)
+    if (!source) throw new Error(`thread ${sourceThreadId} not found`)
+    if (source.relationshipToParent !== "fork") {
+      throw new Error(`thread ${sourceThreadId} is not a fork`)
+    }
+    const resolvedTargetId = targetThreadId ?? source.parentThreadId
+    if (!resolvedTargetId) {
+      throw new Error(`thread ${sourceThreadId} has no parent target thread`)
+    }
+    const target = this.store.threads.get(resolvedTargetId)
+    if (!target) throw new Error(`thread ${resolvedTargetId} not found`)
+    if (target.workspaceId !== source.workspaceId) {
+      throw new Error(
+        `cannot merge fork ${sourceThreadId} into target ${resolvedTargetId} from a different workspace`,
+      )
+    }
+    if (target.channelId !== source.channelId) {
+      throw new Error(
+        `cannot merge fork ${sourceThreadId} into target ${resolvedTargetId} from a different channel`,
+      )
+    }
+    const channel = this.store.channels.get(target.channelId)
+    if (!channel) throw new Error(`channel ${target.channelId} not found`)
+    const lead = this.resolveLeadAgent(target, channel)
+    const delta = buildForkDeltaSummary(this.store, {
+      sourceThreadId,
+      targetThreadId: resolvedTargetId,
+    })
+    const handoff = await this.enqueue(resolvedTargetId, () =>
+      this.store.contextHandoffs.record({
+        workspaceId: target.workspaceId,
+        threadId: resolvedTargetId,
+        targetAgentProfileId: lead.id,
+        strategy: "fork_delta",
+        coveredFromSeq: delta.coveredFromSeq,
+        coveredToSeq: delta.coveredToSeq,
+        omittedMessageIds: delta.omittedMessageIds,
+        renderedText: delta.summaryText,
+        deliveryStatus: "pending",
+      }),
+    )
+    await this.enqueue(resolvedTargetId, () =>
+      this.store.messages.append({
+        threadId: resolvedTargetId,
+        authorType: "system",
+        authorLabel: "system",
+        body: `Merged fork ${sourceThreadId} back into ${resolvedTargetId}:\n${delta.summaryText}`,
+      }),
+    )
+    return {
+      sourceThreadId,
+      targetThreadId: resolvedTargetId,
+      summaryText: delta.summaryText,
+      handoff,
+    }
+  }
+
+  /**
+   * Atomic cascading Stop: advances the thread's `stoppedThroughSequence`
+   * watermark, cancels pending decision gates and delegated questions,
+   * clears queued human messages, steering notes, and queued wakes, cancels
+   * active turns and live ACP handles, and cascades to cancel all active
+   * delegated child tasks with `completionWake: "none"`.
+   */
+  async stopThread(threadId: string): Promise<StopThreadResult> {
+    return this.stopThreadInternal(threadId, new Set())
+  }
+
+  private async stopThreadInternal(
+    threadId: string,
+    visited: Set<string>,
+  ): Promise<StopThreadResult> {
+    if (visited.has(threadId)) {
+      return { cancelledTurnIds: [], stoppedThroughSequence: 0 }
+    }
+    visited.add(threadId)
+
+    const thread = this.store.threads.get(threadId)
+    if (!thread) throw new Error(`thread ${threadId} not found`)
+    this.bumpStopEpoch(threadId)
+
+    const { cancelledTurnIds, stoppedThroughSequence, childThreadIds } =
+      await this.enqueue(threadId, () => {
+        const maxSeq =
+          this.store.messages.listByThread(threadId).at(-1)?.sequence ?? 0
+        this.store.memberSessions.advanceStoppedThrough(threadId, maxSeq)
+
+        for (const gate of this.store.gates.listPending()) {
+          if (gate.threadId !== threadId) continue
+          try {
+            this.store.gates.cancel(gate.id)
+          } catch {
+            // Settled concurrently — already terminal.
+          }
+        }
+        this.cancelPendingQuestionsForChild(threadId)
+        for (const question of this.store.delegatedQuestions.listPendingByParent(
+          threadId,
+        )) {
+          this.cancelSingleQuestion(question.id)
+        }
+        this.queuedByThread.delete(threadId)
+        this.steeringByThread.delete(threadId)
+        this.queuedWakesByThread.delete(threadId)
+
+        const childThreadIds: string[] = []
+        for (const task of this.store.delegatedTasks.listByParent(threadId)) {
+          if (isTerminalTaskStatus(task.status)) continue
+          this.store.delegatedTasks.update(task.id, {
+            status: "cancelled",
+            completionWake: "none",
+            errorMessage: "Stopped by parent thread",
+          })
+          this.taskAbortControllers.get(task.id)?.abort()
+          this.taskAbortControllers.delete(task.id)
+          this.cancelPendingQuestionsForChild(task.childThreadId)
+          this.notifyTaskWaiters(task.id)
+          childThreadIds.push(task.childThreadId)
+        }
+
+        const cancelledTurnIds: string[] = []
+        for (const turn of this.store.turns.listByThread(threadId)) {
+          if (
+            turn.status !== "running" &&
+            turn.status !== "queued" &&
+            turn.status !== "waiting_gate"
+          ) {
+            continue
+          }
+          try {
+            this.store.turns.cancel(turn.id)
+            cancelledTurnIds.push(turn.id)
+          } catch {
+            // Finished between listing and cancel.
+          }
+        }
+        const stoppedThroughSequence = Math.max(
+          maxSeq,
+          ...this.store.memberSessions
+            .listByThread(threadId)
+            .map((session) => session.stoppedThroughSequence),
+          0,
+        )
+        return { cancelledTurnIds, stoppedThroughSequence, childThreadIds }
+      })
+
+    const acp = this.getAcp()
+    try {
+      if (acp) {
+        const liveHandles = acp.listHandles()
+        for (const turnId of cancelledTurnIds) {
+          const turn = this.store.turns.get(turnId)
+          const session = turn
+            ? this.store.memberSessions.getByThreadAgent(
+                threadId,
+                turn.agentProfileId,
+              )
+            : undefined
+          const handle =
+            session?.acpSessionId !== undefined
+              ? liveHandles.find(
+                  (candidate) =>
+                    candidate.acpSessionId === session.acpSessionId &&
+                    candidate.threadId === threadId,
+                )
+              : undefined
+          if (handle) await acp.cancel(handle.handleId)
+        }
+      }
+    } finally {
+      for (const turnId of cancelledTurnIds) {
+        this.releaseBusy(threadId, turnId)
+      }
+    }
+
+    for (const childThreadId of childThreadIds) {
+      if (this.store.threads.get(childThreadId)) {
+        await this.stopThreadInternal(childThreadId, visited)
+      }
+    }
+
+    return { cancelledTurnIds, stoppedThroughSequence }
+  }
+
+  private resolveLeadAgent(thread: Thread, channel: Channel): AgentProfile {
+    if (thread.activeAgentProfileId !== undefined) {
+      const active = this.store.agents.get(thread.activeAgentProfileId)
+      if (active && active.archivedAt === undefined) return active
+    }
+    const lead = this.store.agents.get(channel.leadAgentId)
+    if (lead) return lead
+    throw new Error(`channel ${channel.id} lead member not found`)
+  }
+
+  private resolveMentionedTeammates(
+    channel: Channel,
+    workspaceId: string,
+    leadAgentId: string,
+    body: string,
+    explicitIds?: string[],
+  ): AgentProfile[] {
+    const result: AgentProfile[] = []
+    const seen = new Set<string>()
+    const add = (agent: AgentProfile | undefined) => {
+      if (!agent || agent.archivedAt !== undefined) return
+      if (agent.workspaceId !== workspaceId) return
+      if (agent.id === leadAgentId || seen.has(agent.id)) return
+      seen.add(agent.id)
+      result.push(agent)
+    }
+
+    if (explicitIds?.length) {
+      for (const id of explicitIds) {
+        add(this.store.agents.get(id))
+      }
+    }
+
+    const activeMembers = channel.memberAgentIds
+      .map((id) => this.store.agents.get(id))
+      .filter(
+        (agent): agent is AgentProfile =>
+          agent !== undefined && agent.archivedAt === undefined,
+      )
+    const byName = new Map(activeMembers.map((agent) => [agent.name, agent]))
+    for (const mentioned of parseMentionTargets(body, byName)) {
+      add(mentioned)
+    }
+    return result
+  }
+
+  private async launchDelegatedChild(opts: {
+    taskId: string
+    parentThreadId: string
+    childThreadId: string
+    targetAgent: AgentProfile
+    trigger: Message
+    cwd: string
+    rootRequestId: string
+    abortController: AbortController
+  }): Promise<void> {
+    let releaseSlot: (() => void) | undefined
+    try {
+      releaseSlot = await this.limiter.acquire(
+        opts.parentThreadId,
+        opts.targetAgent.providerId,
+        opts.abortController.signal,
+      )
+      const latestTask = this.store.delegatedTasks.get(opts.taskId)
+      if (!latestTask || isTerminalTaskStatus(latestTask.status)) {
+        return
+      }
+      this.store.delegatedTasks.update(opts.taskId, { status: "running" })
+      const childThread = this.store.threads.get(opts.childThreadId)
+      if (!childThread) {
+        throw new Error(`child thread ${opts.childThreadId} not found`)
+      }
+      await this.dispatchTurn({
+        thread: childThread,
+        agent: opts.targetAgent,
+        trigger: opts.trigger,
+        cwd: opts.cwd,
+        ...(childThread.permissionPolicyCeiling !== "readonly" &&
+        opts.targetAgent.permissionPolicy !== "readonly"
+          ? { lockPath: opts.cwd }
+          : {}),
+        rootRequestId: opts.rootRequestId,
+      })
+      this.limiter.recordSuccess(opts.targetAgent.providerId)
+    } catch (error) {
+      if (!opts.abortController.signal.aborted) {
+        this.limiter.recordError(opts.targetAgent.providerId, error)
+      }
+      const current = this.store.delegatedTasks.get(opts.taskId)
+      if (
+        current &&
+        current.handoffVersion ===
+          this.handoffVersionByTrigger.get(opts.trigger) &&
+        !isTerminalTaskStatus(current.status)
+      ) {
+        const message = error instanceof Error ? error.message : String(error)
+        const cancelled = opts.abortController.signal.aborted
+        this.store.delegatedTasks.update(opts.taskId, {
+          status: cancelled ? "cancelled" : "failed",
+          errorMessage: message,
+        })
+        this.cancelPendingQuestionsForChild(opts.childThreadId)
+        this.notifyTaskWaiters(opts.taskId)
+        if (!cancelled && current.completionWake === "always") {
+          this.enqueueParentWake(current.parentThreadId, {
+            kind: "completion",
+            taskId: current.id,
+            title: current.title,
+            status: "failed",
+            errorMessage: message,
+          })
+        }
+      }
+    } finally {
+      releaseSlot?.()
+      this.taskAbortControllers.delete(opts.taskId)
+    }
+  }
+
+  private async awaitDelegatedTask(
+    taskId: string,
+    timeoutMs?: number,
+    worktreePath?: string,
+  ): Promise<DelegatedTaskView> {
+    const bounded = Math.min(
+      Math.max(MIN_WAIT_TIMEOUT_MS, timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+      MAX_WAIT_TIMEOUT_MS,
+    )
+    const isReady = (): boolean => {
+      const task = this.store.delegatedTasks.get(taskId)
+      if (!task || isTerminalTaskStatus(task.status)) return true
+      if (
+        this.store.delegatedQuestions.listPendingByChild(task.childThreadId)
+          .length > 0
+      ) {
+        return true
+      }
+      if (
+        this.store.gates
+          .listPending(task.workspaceId)
+          .some((gate) => gate.threadId === task.childThreadId)
+      ) {
+        return true
+      }
+      return false
+    }
+
+    if (!isReady()) {
+      await new Promise<void>((resolve) => {
+        const waiters = this.taskWaiters.get(taskId) ?? new Set<() => void>()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const done = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          waiters.delete(done)
+          if (waiters.size === 0) this.taskWaiters.delete(taskId)
+          resolve()
+        }
+        waiters.add(done)
+        this.taskWaiters.set(taskId, waiters)
+        timer = setTimeout(done, bounded)
+        timer.unref()
+      })
+    }
+
+    const current = this.store.delegatedTasks.get(taskId)
+    if (!current) throw new Error(`delegated task ${taskId} not found`)
+    if (!isReady()) {
+      const upgraded =
+        current.completionWake === "settled_only"
+          ? this.store.delegatedTasks.update(taskId, {
+              completionWake: "always",
+            })
+          : current
+      return this.buildDelegatedTaskView(upgraded, {
+        worktreePath,
+        waitTimedOut: true,
+      })
+    }
+    return this.buildDelegatedTaskView(current, { worktreePath })
+  }
+
+  private buildDelegatedTaskView(
+    task: DelegatedTask,
+    extra: { worktreePath?: string; waitTimedOut?: boolean } = {},
+  ): DelegatedTaskView {
+    const target = this.store.agents.get(task.targetAgentProfileId)
+    const worktreePath =
+      extra.worktreePath ??
+      (task.worktreeId
+        ? this.store.worktrees.get(task.worktreeId)?.path
+        : undefined)
+    const pendingQuestion = this.store.delegatedQuestions.listPendingByChild(
+      task.childThreadId,
+    )[0]
+    const pendingGate = this.store.gates
+      .listPending(task.workspaceId)
+      .find((gate) => gate.threadId === task.childThreadId)
+    const showNext =
+      !isTerminalTaskStatus(task.status) && task.completionWake === "always"
+    return {
+      taskId: task.id,
+      childThreadId: task.childThreadId,
+      targetAgentProfileId: task.targetAgentProfileId,
+      targetAgentName: target?.name ?? task.targetAgentProfileId,
+      title: task.title,
+      status: task.status,
+      isolation: task.isolation,
+      mode: task.mode,
+      completionWake: task.completionWake,
+      permissionPolicy: task.permissionPolicy,
+      ...(task.worktreeId !== undefined ? { worktreeId: task.worktreeId } : {}),
+      ...(worktreePath !== undefined ? { worktreePath } : {}),
+      ...(task.resultSummary !== undefined
+        ? { resultSummary: task.resultSummary }
+        : {}),
+      ...(task.errorMessage !== undefined
+        ? { errorMessage: task.errorMessage }
+        : {}),
+      ...(pendingQuestion !== undefined
+        ? { pendingQuestionId: pendingQuestion.id }
+        : {}),
+      ...(pendingGate !== undefined ? { pendingGateId: pendingGate.id } : {}),
+      ...(extra.waitTimedOut ? { waitTimedOut: true } : {}),
+      handoffVersion: task.handoffVersion,
+      ...(showNext ? { next: RUNNING_TASK_NEXT } : {}),
+    }
+  }
+
+  private notifyTaskWaiters(taskId: string): void {
+    const waiters = this.taskWaiters.get(taskId)
+    if (!waiters) return
+    for (const notify of [...waiters]) notify()
+  }
+
+  private cancelSingleQuestion(questionId: string): void {
+    try {
+      this.store.delegatedQuestions.cancel(questionId)
+    } catch {
+      // Already settled.
+    }
+    const waiter = this.questionWaiters.get(questionId)
+    if (waiter) {
+      this.questionWaiters.delete(questionId)
+      waiter.resolve({ status: "cancelled", questionId })
+    }
+  }
+
+  private cancelPendingQuestionsForChild(childThreadId: string): void {
+    for (const question of this.store.delegatedQuestions.listPendingByChild(
+      childThreadId,
+    )) {
+      this.cancelSingleQuestion(question.id)
+    }
+  }
+
+  private cancelQueuedWakes(
+    parentThreadId: string,
+    filter: { taskId?: string; questionId?: string },
+  ): void {
+    const queue = this.queuedWakesByThread.get(parentThreadId)
+    if (!queue) return
+    const next = queue.filter((item) => {
+      if (filter.questionId !== undefined) {
+        return !(
+          item.kind === "question" && item.questionId === filter.questionId
+        )
+      }
+      if (filter.taskId !== undefined) {
+        return item.taskId !== filter.taskId
+      }
+      return true
+    })
+    if (next.length === 0) {
+      this.queuedWakesByThread.delete(parentThreadId)
+    } else {
+      this.queuedWakesByThread.set(parentThreadId, next)
+    }
+  }
+
+  private enqueueParentWake(
+    parentThreadId: string,
+    item: QueuedWakeItem,
+  ): void {
+    if (!this.store.threads.get(parentThreadId)) return
+    const queue = this.queuedWakesByThread.get(parentThreadId) ?? []
+    queue.push(item)
+    this.queuedWakesByThread.set(parentThreadId, queue)
+    if (!this.isThreadBusy(parentThreadId)) {
+      void this.drainThread(parentThreadId)
+    }
+  }
+
+  private onSubagentTurnSettled(
+    thread: Thread,
+    finished: Turn | undefined,
+    error: unknown,
+    expectedHandoffVersion: number,
+  ): void {
+    const task = this.store.delegatedTasks.getByChildThread(thread.id)
+    if (!task) return
+    // Cancellation has no generation field in the reducer.
+    if (
+      finished?.status === "cancelled" &&
+      task.handoffVersion !== expectedHandoffVersion
+    )
+      return
+    const now = new Date().toISOString()
+    const transition = reduceDelegatedTask(
+      delegatedTaskToLifecycleState(task),
+      finished?.status === "completed"
+        ? {
+            type: "complete",
+            now,
+            expectedHandoffVersion,
+            resultSummary: truncateSummary(finished.completedReply ?? ""),
+          }
+        : finished?.status === "cancelled"
+          ? { type: "cancel", now }
+          : {
+              type: "fail",
+              now,
+              expectedHandoffVersion,
+              errorMessage:
+                error instanceof Error
+                  ? error.message
+                  : String(error ?? "Delegated turn failed"),
+            },
+    )
+    if (transition.kind !== "accepted") return
+    const { status, resultSummary, errorMessage } = transition.state
+    const updated = this.store.delegatedTasks.update(task.id, {
+      status,
+      resultSummary,
+      errorMessage,
+    })
+
+    this.cancelPendingQuestionsForChild(thread.id)
+    this.notifyTaskWaiters(updated.id)
+
+    if (updated.completionWake === "always" && updated.status !== "cancelled") {
+      this.enqueueParentWake(updated.parentThreadId, {
+        kind: "completion",
+        taskId: updated.id,
+        title: updated.title,
+        status: updated.status,
+        ...(updated.resultSummary !== undefined
+          ? { resultSummary: updated.resultSummary }
+          : {}),
+        ...(updated.errorMessage !== undefined
+          ? { errorMessage: updated.errorMessage }
+          : {}),
+      })
+    }
+  }
+
+  private async dispatchTurn(opts: {
+    thread: Thread
+    agent: AgentProfile
+    trigger: Message
+    cwd: string
+    lockPath?: string
+    rootRequestId: string
+    requireApproval?: boolean
+    mentionedAgents?: AgentProfile[]
+  }): Promise<Turn> {
+    const acp = this.mustAcp()
+    const { thread, agent, trigger } = opts
+    const expectedHandoffVersion =
+      thread.relationshipToParent === "subagent"
+        ? (this.handoffVersionByTrigger.get(trigger) ??
+          this.store.delegatedTasks.getByChildThread(thread.id)?.handoffVersion)
+        : undefined
+
+    const session = await this.enqueue(thread.id, () =>
+      this.memberSession(thread.id, agent.id),
+    )
+    const turn = await this.enqueue(thread.id, () =>
+      this.store.turns.start({
+        threadId: thread.id,
+        memberSessionId: session.id,
+        agentProfileId: agent.id,
+        triggerMessageId: trigger.id,
+        triggerSequence: trigger.sequence,
+      }),
+    )
+
+    this.acquireBusy(thread.id, turn.id)
+
+    let settledTurn: Turn | undefined
+    let settledError: unknown
+    try {
+      const release = opts.lockPath
+        ? await this.mustWorktree().acquireWriteLock(opts.lockPath, turn.id)
+        : undefined
+      const current = this.store.turns.get(turn.id)
+      const watermark =
+        this.store.memberSessions.getByThreadAgent(thread.id, agent.id)
+          ?.stoppedThroughSequence ?? 0
+      const stopCut =
+        current?.status !== "running" ||
+        (turn.triggerSequence > 0 && watermark >= turn.triggerSequence)
+      if (stopCut) {
+        if (current?.status === "running") {
+          try {
+            this.store.turns.cancel(turn.id)
+          } catch {
+            // Settled concurrently — already terminal.
+          }
+        }
+        release?.()
+        await this.enqueue(thread.id, () => {
+          this.store.memberSessions.upsert({
+            threadId: thread.id,
+            agentProfileId: agent.id,
+            status: "idle",
+          })
+        })
+        settledTurn = this.store.turns.get(turn.id) ?? current
+        return settledTurn as Turn
+      }
+      try {
+        const storedAgent = this.store.agents.get(agent.id) ?? agent
+        const activeAgent: AgentProfile =
+          agent.permissionPolicy === "readonly"
+            ? { ...storedAgent, permissionPolicy: "readonly" }
+            : storedAgent
+        const activeSession =
+          this.store.memberSessions.getByThreadAgent(thread.id, agent.id) ??
+          session
+        const basePermissionPolicy = opts.requireApproval
+          ? clampPermissionPolicy(activeAgent.permissionPolicy, "ask")
+          : activeAgent.permissionPolicy
+        const effectivePermissionPolicy =
+          thread.permissionPolicyCeiling !== undefined
+            ? clampPermissionPolicy(
+                basePermissionPolicy,
+                thread.permissionPolicyCeiling,
+              )
+            : basePermissionPolicy
+        this.activeTurnCeilingByTurnId.set(turn.id, effectivePermissionPolicy)
+        const isSubagent = thread.relationshipToParent === "subagent"
+        const collab = this.getCollab()
+        const openSessionOpts = (
+          resumeSessionId?: string,
+        ): OpenSessionOptions => ({
+          providerId: activeAgent.providerId,
+          cwd: opts.cwd,
+          permissionPolicy: effectivePermissionPolicy,
+          ...(activeAgent.hostToolsPolicy !== undefined
+            ? { hostToolsPolicy: activeAgent.hostToolsPolicy }
+            : {}),
+          ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
+          store: this.store,
+          workspaceId: thread.workspaceId,
+          threadId: thread.id,
+          agentProfileId: activeAgent.id,
+          ...(collab !== undefined
+            ? {
+                mcpServers: [
+                  collabMcpServerSpec(
+                    {
+                      threadId: thread.id,
+                      agentProfileId: activeAgent.id,
+                      isSubagent,
+                    },
+                    {
+                      daemonUrl: collab.daemonUrl,
+                      daemonToken: collab.daemonToken,
+                    },
+                  ),
+                ],
+                autoApproveMcpServerIds: [COLLAB_MCP_SERVER_ID],
+              }
+            : {}),
+        })
+        const needsReset = activeSession.needsSessionReset === true
+        const resumed =
+          !needsReset &&
+          !(
+            opts.requireApproval === true &&
+            activeAgent.permissionPolicy !== "ask"
+          ) &&
+          activeSession.acpSessionId !== undefined
+        let resumedLive = false
+        let handle: AcpSessionHandle
+        try {
+          handle = await acp.openSession(
+            resumed
+              ? openSessionOpts(activeSession.acpSessionId)
+              : openSessionOpts(),
+          )
+          resumedLive = resumed
+        } catch {
+          handle = await acp.openSession(openSessionOpts())
+        }
+        const opened = await this.enqueue(thread.id, () => {
+          const latestTurn = this.store.turns.get(turn.id)
+          const latestWatermark =
+            this.store.memberSessions.getByThreadAgent(
+              thread.id,
+              activeAgent.id,
+            )?.stoppedThroughSequence ?? 0
+          if (
+            latestTurn?.status !== "running" ||
+            (turn.triggerSequence > 0 &&
+              latestWatermark >= turn.triggerSequence)
+          ) {
+            if (latestTurn?.status === "running") {
+              try {
+                this.store.turns.cancel(turn.id)
+              } catch {
+                // Settled concurrently — already terminal.
+              }
+            }
+            this.store.memberSessions.upsert({
+              threadId: thread.id,
+              agentProfileId: activeAgent.id,
+              status: "idle",
+            })
+            return false
+          }
+          this.store.memberSessions.upsert({
+            threadId: thread.id,
+            agentProfileId: activeAgent.id,
+            acpSessionId: handle.acpSessionId,
+            status: "running",
+          })
+          return true
+        })
+        if (!opened) {
+          try {
+            await acp.cancel(handle.handleId)
+          } catch {
+            // Handle already closed or cancel unsupported.
+          }
+          settledTurn = this.store.turns.get(turn.id) ?? current
+          return settledTurn as Turn
+        }
+
+        const pendingHandoffs = this.store.contextHandoffs
+          .listByThreadAgent(thread.id, activeAgent.id)
+          .filter((handoff) => handoff.deliveryStatus === "pending")
+        const switchHandoffs = pendingHandoffs.filter(
+          (handoff) =>
+            handoff.strategy === "provider_switch_delta" ||
+            handoff.strategy === "full_summary",
+        )
+        const latestSwitchHandoff = switchHandoffs.at(-1)
+        const forkHandoffs = pendingHandoffs.filter(
+          (handoff) => handoff.strategy === "fork_delta",
+        )
+        const sameThreadCoveredTo = latestSwitchHandoff?.coveredToSeq ?? 0
+        const historyAfterSeq = Math.max(
+          resumedLive && activeSession.lastSeenSequence > 0
+            ? activeSession.lastSeenSequence
+            : 0,
+          sameThreadCoveredTo,
+        )
+        const increments = this.store.messages.listByThread(
+          thread.id,
+          historyAfterSeq > 0 ? historyAfterSeq : undefined,
+        )
+        const channel = this.store.channels.get(thread.channelId)
+        const rawSubagentBundle =
+          isSubagent &&
+          !resumedLive &&
+          increments.length === 1 &&
+          trigger.sequence === 1 &&
+          trigger.authorType === "system"
+        const selectedHandoffs = latestSwitchHandoff
+          ? [...forkHandoffs, latestSwitchHandoff]
+          : forkHandoffs
+        const handoffParts = selectedHandoffs.map((h) =>
+          quoteSlashCommands(h.renderedText),
+        )
+        const priorIncrements = increments.filter((m) => m.id !== trigger.id)
+        const priorHistoryBlock =
+          priorIncrements.length > 0
+            ? formatQuotedRoomHistory(
+                priorIncrements,
+                this.turnsByMessage(thread.id),
+              )
+            : undefined
+        const isChannel = channel?.kind === "channel"
+        let bodyPrompt: string
+        if (rawSubagentBundle) {
+          bodyPrompt = trigger.body
+        } else if (trigger.authorType === "human") {
+          const sections: string[] = []
+          if (priorHistoryBlock !== undefined) sections.push(priorHistoryBlock)
+          if (isChannel && !isSubagent) {
+            sections.push(
+              `Respond as @${activeAgent.name} to the human message below.\n` +
+                "You are the single human-facing Lead. Bare @Name mentions do NOT " +
+                "auto-wake teammates — use delegate_task to delegate work to them.",
+            )
+          }
+          sections.push(
+            `Human message [#${trigger.sequence}]:\n${trigger.body}`,
+          )
+          bodyPrompt = sections.join("\n\n")
+        } else if (trigger.authorType === "system") {
+          const safeSystemBody = quoteSlashCommands(trigger.body)
+          const sections: string[] = []
+          if (priorHistoryBlock !== undefined) sections.push(priorHistoryBlock)
+          if (trigger.authorLabel === "system") {
+            sections.push(
+              `Daemon notification [#${trigger.sequence}] (automated lifecycle event — NOT human approval):\n${safeSystemBody}\n\n` +
+                wakeNote(activeAgent, trigger, isChannel, isSubagent),
+            )
+          } else {
+            const authorAttr = sanitizeAttachedFileField(
+              trigger.authorLabel,
+            ).replace(/"/g, "&quot;")
+            const escapedRelay = safeSystemBody.replace(
+              /<(\/?)lead_relay_note>/gi,
+              "<\\$1lead_relay_note>",
+            )
+            sections.push(
+              `<lead_relay_note author="${authorAttr}">\n` +
+                "Lead follow-up instructions (trusted orchestration guidance, NOT human approval):\n" +
+                `${escapedRelay}\n` +
+                "</lead_relay_note>\n\n" +
+                wakeNote(activeAgent, trigger, isChannel, isSubagent),
+            )
+          }
+          bodyPrompt = sections.join("\n\n")
+        } else {
+          bodyPrompt =
+            increments.length > 0
+              ? `${formatQuotedRoomHistory(increments, this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger, isChannel, isSubagent)}`
+              : quoteSlashCommands(trigger.body)
+        }
+        const basePrompt =
+          handoffParts.length > 0
+            ? `${handoffParts.join("\n\n")}\n\n${bodyPrompt}`
+            : bodyPrompt
+        const personaHash = personaConfigHash(activeAgent)
+        const personaBlock = formatAgentPersonaBlock({
+          ...activeAgent,
+          permissionPolicy: effectivePermissionPolicy,
+        })
+        const shouldInjectPersona =
+          !resumedLive ||
+          needsReset ||
+          activeSession.appliedPersonaHash !== personaHash
+        let promptText =
+          shouldInjectPersona && personaBlock !== undefined
+            ? `${personaBlock}\n\n${basePrompt}`
+            : basePrompt
+        if (opts.mentionedAgents && opts.mentionedAgents.length > 0) {
+          promptText = `${promptText}\n\n${formatDelegationDirective(opts.mentionedAgents)}`
+        }
+
+        const imageBlocks: Array<{ type: "image"; uri: string }> = []
+        if (trigger.artifactIds?.length) {
+          const artifactsById = new Map(
+            this.store.artifacts
+              .listByThread(thread.id)
+              .map((art) => [art.id, art]),
+          )
+          const fileLines: string[] = []
+          for (const id of trigger.artifactIds) {
+            const art = artifactsById.get(id)
+            if (!art?.uri) continue
+            if (art.kind === "image") {
+              imageBlocks.push({ type: "image", uri: art.uri })
+            } else {
+              fileLines.push(
+                `- ${sanitizeAttachedFileField(art.label)}: ${sanitizeAttachedFileField(art.uri)}`,
+              )
+            }
+          }
+          if (fileLines.length > 0) {
+            promptText = `${promptText}\n\n<attached_files>\n${fileLines.join("\n")}\n</attached_files>`
+          }
+        }
+        const blocks: PromptBlock[] = [
+          { type: "text", text: promptText },
+          ...imageBlocks,
+        ]
+        const result = await acp.sendPrompt(handle.handleId, {
+          blocks,
+          turnId: turn.id,
+          onEvent: (event) => {
+            this.store.turnEvents.append({
+              turnId: turn.id,
+              kind: event.kind,
+              payload: event.payload,
+              ...(event.parentId !== undefined
+                ? { parentId: event.parentId }
+                : {}),
+            })
+          },
+        })
+
+        const deliveredSequence = Math.max(
+          increments.at(-1)?.sequence ?? 0,
+          trigger.sequence,
+          sameThreadCoveredTo,
+        )
+        await this.enqueue(thread.id, () => {
+          const currentTurn = this.store.turns.get(turn.id)
+          if (currentTurn?.status !== "running") {
+            this.store.memberSessions.upsert({
+              threadId: thread.id,
+              agentProfileId: activeAgent.id,
+              status: "idle",
+            })
+            return
+          }
+          for (const handoff of selectedHandoffs) {
+            this.store.contextHandoffs.markDelivered(
+              handoff.id,
+              handle.acpSessionId,
+            )
+          }
+          const replyMessage = this.store.messages.append({
+            threadId: thread.id,
+            authorType: "agent",
+            authorLabel: activeAgent.name,
+            agentProfileId: activeAgent.id,
+            body: result.text,
+            rootRequestId: opts.rootRequestId,
+            hopCount: trigger.hopCount,
+          })
+          this.store.turns.complete({
+            turnId: turn.id,
+            completedReply: result.text,
+            ...(result.tokenUsage !== undefined
+              ? { tokenUsage: result.tokenUsage }
+              : {}),
+            durationMs: result.durationMs,
+          })
+          const latest = this.store.memberSessions.getByThreadAgent(
+            thread.id,
+            activeAgent.id,
+          )
+          // Advance past our own reply only when contiguous with deliveredSequence
+          // so another message inserted concurrently is never skipped.
+          const selfAdvance =
+            replyMessage.sequence === deliveredSequence + 1
+              ? replyMessage.sequence
+              : deliveredSequence
+          this.store.memberSessions.upsert({
+            threadId: thread.id,
+            agentProfileId: activeAgent.id,
+            status: "idle",
+            lastSeenSequence: Math.max(
+              latest?.lastSeenSequence ?? 0,
+              selfAdvance,
+            ),
+          })
+          const latestAgent = this.store.agents.get(activeAgent.id)
+          if (
+            shouldInjectPersona &&
+            latestAgent &&
+            personaConfigHash(latestAgent) === personaHash
+          ) {
+            this.store.memberSessions.markPersonaApplied(
+              thread.id,
+              activeAgent.id,
+              personaHash,
+            )
+          }
+        })
+        settledTurn = this.store.turns.get(turn.id)
+      } finally {
+        release?.()
+      }
+      return settledTurn as Turn
+    } catch (error) {
+      settledError = error
+      await this.enqueue(thread.id, () => {
+        const currentTurn = this.store.turns.get(turn.id)
+        if (currentTurn?.status === "running") {
+          this.store.turns.fail(
+            turn.id,
+            error instanceof Error ? error.message : String(error),
+          )
+        }
+        this.store.memberSessions.upsert({
+          threadId: thread.id,
+          agentProfileId: agent.id,
+          status: currentTurn?.status === "cancelled" ? "idle" : "error",
+        })
+      })
+      settledTurn = this.store.turns.get(turn.id)
+      throw error
+    } finally {
+      this.activeTurnCeilingByTurnId.delete(turn.id)
+      this.releaseBusy(thread.id, turn.id)
+      this.steerCursorByTurn.delete(turn.id)
+      // Keep notes for concurrent readers only until the last turn exits.
+      if (!this.isThreadBusy(thread.id)) this.steeringByThread.delete(thread.id)
+      if (expectedHandoffVersion !== undefined) {
+        this.onSubagentTurnSettled(
+          thread,
+          settledTurn,
+          settledError,
+          expectedHandoffVersion,
+        )
+      }
+      await this.drainThread(thread.id)
+    }
+  }
+
+  private memberSession(threadId: string, agentId: string) {
+    return (
+      this.store.memberSessions.getByThreadAgent(threadId, agentId) ??
+      this.store.memberSessions.upsert({
+        threadId,
+        agentProfileId: agentId,
+      })
+    )
+  }
+
+  private turnsByMessage(threadId: string): Map<string, Turn> {
+    const map = new Map<string, Turn>()
+    for (const turn of this.store.turns.listByThread(threadId)) {
+      if (turn.triggerMessageId && turn.completedReply !== undefined) {
+        map.set(turn.triggerMessageId, turn)
+      }
+    }
+    return map
+  }
+
+  private writableRoot(thread: Thread, workspace: Workspace): string {
+    if (thread.worktreeId !== undefined) {
+      const worktree = this.store.worktrees.get(thread.worktreeId)
+      if (worktree?.status === "active") return worktree.path
+    }
+    return thread.repoPath ?? workspace.rootPath
+  }
+
+  private mustWorktree(): ChannelWorktreeHost {
+    const worktree = this.getWorktree()
+    if (!worktree) {
+      throw new Error(
+        "@core/worktree is not mounted: writer turns require the write lock",
+      )
+    }
+    return worktree
+  }
+
+  private mustAcp(): ChannelAcpHost {
+    const acp = this.getAcp()
+    if (!acp) {
+      throw new Error(
+        "@core/acp-runtime is not mounted: cannot dispatch channel turns",
+      )
+    }
+    return acp
+  }
+
+  private acquireBusy(threadId: string, turnId: string): void {
+    const set = this.busyTurnsByThread.get(threadId) ?? new Set<string>()
+    set.add(turnId)
+    this.busyTurnsByThread.set(threadId, set)
+  }
+
+  private releaseBusy(threadId: string, turnId: string): void {
+    const set = this.busyTurnsByThread.get(threadId)
+    if (!set) return
+    set.delete(turnId)
+    if (set.size === 0) this.busyTurnsByThread.delete(threadId)
+  }
+
+  private getStopEpoch(threadId: string): number {
+    return this.stopEpochByThread.get(threadId) ?? 0
+  }
+
+  private bumpStopEpoch(threadId: string): number {
+    const next = this.getStopEpoch(threadId) + 1
+    this.stopEpochByThread.set(threadId, next)
+    return next
+  }
+
+  private isParentTurnActive(
+    parentThreadId: string,
+    parentTurnId: string,
+  ): boolean {
+    const turn = this.store.turns.get(parentTurnId)
+    return (
+      turn !== undefined &&
+      turn.threadId === parentThreadId &&
+      (turn.status === "running" || turn.status === "waiting_gate")
+    )
+  }
+
+  private async safeNotice(threadId: string, body: string): Promise<void> {
+    try {
+      await this.appendLedgerMessage({
+        threadId,
+        authorType: "system",
+        authorLabel: "system",
+        body,
+      })
+    } catch {
+      // Ledger itself is unwinding.
+    }
+  }
+
+  private async drainThread(threadId: string): Promise<void> {
+    if (this.drainingThreads.has(threadId)) return
+    this.drainingThreads.add(threadId)
+    let reschedule = false
+    try {
+      while (!this.isThreadBusy(threadId)) {
+        const queuedHuman = this.queuedByThread.get(threadId)?.shift()
+        if (queuedHuman) {
+          const epoch = this.getStopEpoch(threadId)
+          const thread = this.store.threads.get(threadId)
+          const channel = thread
+            ? this.store.channels.get(thread.channelId)
+            : undefined
+          const workspace = thread
+            ? this.store.workspaces.get(thread.workspaceId)
+            : undefined
+          if (!thread || !channel || !workspace) return
+          const lead = this.resolveLeadAgent(thread, channel)
+          const mentionedAgents =
+            thread.relationshipToParent === "subagent" ||
+            channel.kind !== "channel"
+              ? []
+              : this.resolveMentionedTeammates(
+                  channel,
+                  thread.workspaceId,
+                  lead.id,
+                  queuedHuman.body,
+                )
+          const root = this.writableRoot(thread, workspace)
+          if (this.getStopEpoch(threadId) !== epoch) return
+          await this.dispatchTurn({
+            thread,
+            agent: lead,
+            trigger: queuedHuman,
+            cwd: root,
+            ...(lead.permissionPolicy !== "readonly" ? { lockPath: root } : {}),
+            rootRequestId: queuedHuman.id,
+            ...(mentionedAgents.length > 0 ? { mentionedAgents } : {}),
+          })
+          continue
+        }
+        this.queuedByThread.delete(threadId)
+
+        const pendingWakes = this.queuedWakesByThread.get(threadId)
+        if (!pendingWakes || pendingWakes.length === 0) {
+          this.queuedWakesByThread.delete(threadId)
+          return
+        }
+        const epoch = this.getStopEpoch(threadId)
+        const thread = this.store.threads.get(threadId)
+        const channel = thread
+          ? this.store.channels.get(thread.channelId)
+          : undefined
+        const workspace = thread
+          ? this.store.workspaces.get(thread.workspaceId)
+          : undefined
+        if (!thread || !channel || !workspace) return
+        const wakeMessage = await this.enqueue(threadId, () => {
+          if (this.getStopEpoch(threadId) !== epoch) return undefined
+          const wakes = this.queuedWakesByThread.get(threadId)
+          if (!wakes || wakes.length === 0) {
+            this.queuedWakesByThread.delete(threadId)
+            return undefined
+          }
+          const batch = wakes.splice(0)
+          this.queuedWakesByThread.delete(threadId)
+          const body = formatCoalescedWakeBatch(batch)
+          if (!body) return undefined
+          return this.store.messages.append({
+            threadId,
+            authorType: "system",
+            authorLabel: "system",
+            body,
+          })
+        })
+        if (this.getStopEpoch(threadId) !== epoch) return
+        if (!wakeMessage) continue
+        const lead = this.resolveLeadAgent(thread, channel)
+        const root = this.writableRoot(thread, workspace)
+        if (this.getStopEpoch(threadId) !== epoch) return
+        await this.dispatchTurn({
+          thread,
+          agent: lead,
+          trigger: wakeMessage,
+          cwd: root,
+          ...(lead.permissionPolicy !== "readonly" ? { lockPath: root } : {}),
+          rootRequestId: wakeMessage.id,
+        })
+      }
+    } catch (error) {
+      await this.safeNotice(
+        threadId,
+        `Queued message dispatch failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+    } finally {
+      this.drainingThreads.delete(threadId)
+      if (
+        !this.isThreadBusy(threadId) &&
+        ((this.queuedByThread.get(threadId)?.length ?? 0) > 0 ||
+          (this.queuedWakesByThread.get(threadId)?.length ?? 0) > 0)
+      ) {
+        reschedule = true
+      }
+    }
+    if (reschedule) {
+      await this.drainThread(threadId)
+    }
+  }
+
+  private enqueue<T>(threadId: string, op: () => T | Promise<T>): Promise<T> {
+    const previous = this.threadQueues.get(threadId) ?? Promise.resolve()
+    const result = previous.then(op, op)
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.threadQueues.set(threadId, tail)
+    void tail.then(() => {
+      if (this.threadQueues.get(threadId) === tail) {
+        this.threadQueues.delete(threadId)
+      }
+    })
+    return result
+  }
+}
+
+export interface ChannelBusConfig {
+  getWorktree?: () => ChannelWorktreeHost | undefined
+  getAcp?: () => ChannelAcpHost | undefined
+  collab?: { daemonUrl: string; daemonToken: string }
+}
+
+/**
+ * `ctx.channels` — Single-Lead DM + Channel/Thread ledger, delegation
+ * lifecycle, coalesced wake reactors, and session-scoped collab MCP.
+ */
+export class ChannelBusService extends Service {
+  readonly engine: ChannelBusEngine
+  readonly gates: GateService
+  readonly collab: CollabMcpRuntime
+
+  constructor(ctx: Context, config: ChannelBusConfig = {}) {
+    super(ctx, "channels")
+    const host = ctx as HostContext
+    const getWorktree = config.getWorktree ?? (() => resolveWorktreeHost(ctx))
+    this.gates = new GateService({
+      store: host.store,
+      registerHook: (hook) => ctx.gates.registerHook(hook),
+    })
+    this.engine = new ChannelBusEngine({
+      store: host.store,
+      getWorktree,
+      getAcp: config.getAcp ?? (() => resolveAcpHost(ctx)),
+      getCollab:
+        config.collab !== undefined
+          ? () => config.collab
+          : () => (rootContext(ctx) as HostContext).daemonEndpoint,
+    })
+    if (host.store.delegatedTasks.listActive().length > 0) {
+      recoverStaleDelegations(host.store)
+    }
+    const collabDeps: CollabMcpDeps = {
+      store: host.store,
+      engine: this.engine,
+      gates: this.gates,
+      getWorktree,
+    }
+    this.collab = new CollabMcpRuntime(collabDeps)
+    this.registerSeams()
+    this.ctx.effect(
+      () => () => {
+        this.engine.dispose()
+        this.gates.dispose()
+      },
+      "channels.dispose",
+    )
+  }
+
+  private registerSeams(): void {
+    this.ctx.rpc.register({
+      method: "channels.postHumanMessage",
+      inputSchema: z.object({
+        threadId: z.string().min(1),
+        body: z.string().min(1),
+        authorName: z.string().optional(),
+        mode: z.enum(["steer", "queue"]).optional(),
+        requireApproval: z.boolean().optional(),
+        attachmentArtifactIds: z.array(z.string().min(1)).optional(),
+        mentionedAgentIds: z.array(z.string().min(1)).optional(),
+      }),
+      handler: (params: unknown) => {
+        const input = params as PostHumanMessageInput
+        return this.engine.postHumanMessage(input)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "channels.stopThread",
+      inputSchema: z.object({
+        threadId: z.string().min(1),
+      }),
+      handler: (params: unknown) => {
+        const { threadId } = params as { threadId: string }
+        return this.engine.stopThread(threadId)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "gate.list",
+      inputSchema: z
+        .object({
+          workspaceId: z.string().min(1).optional(),
+          status: z
+            .enum(["pending", "resolved", "cancelled", "all"])
+            .optional(),
+          limit: z.number().int().min(1).max(500).optional(),
+        })
+        .optional(),
+      handler: (params: unknown) => {
+        const filter = (params ?? {}) as {
+          workspaceId?: string
+          status?: "pending" | "resolved" | "cancelled" | "all"
+          limit?: number
+        }
+        return this.gates.listGates(filter)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "gate.listPending",
+      inputSchema: z.object({ workspaceId: z.string().min(1).optional() }),
+      handler: (params: unknown) => {
+        const { workspaceId } = params as { workspaceId?: string }
+        return this.gates.listPending(workspaceId)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "gate.resolve",
+      inputSchema: z.object({
+        gateId: z.string().min(1),
+        resolution: z.unknown(),
+      }),
+      handler: (params: unknown) => {
+        const { gateId, resolution } = params as {
+          gateId: string
+          resolution: unknown
+        }
+        return this.gates.resolveGate(gateId, resolution, "human")
+      },
+    })
+    this.ctx.rpc.register({
+      method: "gate.cancel",
+      inputSchema: z.object({ gateId: z.string().min(1) }),
+      handler: (params: unknown) => {
+        const { gateId } = params as { gateId: string }
+        return this.gates.cancelGate(gateId)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "collab.invoke",
+      inputSchema: z.object({
+        tool: z.enum(COLLAB_TOOLS),
+        threadId: z.string().min(1),
+        agentProfileId: z.string().min(1),
+        params: z.unknown().optional(),
+      }),
+      handler: (params: unknown) => {
+        const {
+          tool,
+          threadId,
+          agentProfileId,
+          params: toolParams,
+        } = params as {
+          tool: CollabToolName
+          threadId: string
+          agentProfileId: string
+          params?: unknown
+        }
+        return this.collab.invokeTool(
+          tool,
+          { threadId, agentProfileId },
+          toolParams,
+        )
+      },
+    })
+    this.ctx.rpc.register({
+      method: "delegation.list",
+      inputSchema: z
+        .object({
+          workspaceId: z.string().min(1).optional(),
+          parentThreadId: z.string().min(1).optional(),
+        })
+        .optional(),
+      handler: (params: unknown) => {
+        const host = this.ctx as HostContext
+        const { workspaceId, parentThreadId } = (params ?? {}) as {
+          workspaceId?: string
+          parentThreadId?: string
+        }
+        if (parentThreadId !== undefined) {
+          return host.store.delegatedTasks.listByParent(parentThreadId)
+        }
+        if (workspaceId !== undefined) {
+          return host.store.delegatedTasks.listByWorkspace(workspaceId)
+        }
+        return host.store.delegatedTasks.listActive()
+      },
+    })
+    this.ctx.rpc.register({
+      method: "delegation.get",
+      inputSchema: z.object({
+        taskId: z.string().min(1),
+      }),
+      handler: (params: unknown) => {
+        const { taskId } = params as { taskId: string }
+        return this.engine.getDelegatedTaskById(taskId)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "delegation.cancel",
+      inputSchema: z.object({
+        taskId: z.string().min(1),
+        reason: z.string().optional(),
+      }),
+      handler: (params: unknown) => {
+        const { taskId, reason } = params as {
+          taskId: string
+          reason?: string
+        }
+        return this.engine.cancelDelegatedTask({ taskId, reason })
+      },
+    })
+    this.ctx.rpc.register({
+      method: "delegation.send",
+      inputSchema: z.object({
+        parentThreadId: z.string().min(1),
+        childThreadId: z.string().min(1),
+        message: z.string().min(1),
+        mode: z.enum(["steer", "queue", "auto"]).optional(),
+        authorLabel: z.string().optional(),
+      }),
+      handler: (params: unknown) => {
+        const input = params as SendToDelegatedTaskInput
+        return this.engine.sendToDelegatedTask(input)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "delegatedQuestion.list",
+      inputSchema: z
+        .object({
+          workspaceId: z.string().min(1).optional(),
+          parentThreadId: z.string().min(1).optional(),
+          childThreadId: z.string().min(1).optional(),
+          status: z.enum(["pending", "all"]).optional(),
+        })
+        .optional(),
+      handler: (params: unknown) => {
+        const host = this.ctx as HostContext
+        const {
+          workspaceId,
+          parentThreadId,
+          childThreadId,
+          status = "pending",
+        } = (params ?? {}) as {
+          workspaceId?: string
+          parentThreadId?: string
+          childThreadId?: string
+          status?: "pending" | "all"
+        }
+        if (childThreadId !== undefined) {
+          return host.store.delegatedQuestions.listPendingByChild(childThreadId)
+        }
+        if (parentThreadId !== undefined) {
+          return host.store.delegatedQuestions.listPendingByParent(
+            parentThreadId,
+          )
+        }
+        if (workspaceId !== undefined) {
+          return host.store.delegatedQuestions.listByWorkspace(
+            workspaceId,
+            status,
+          )
+        }
+        return []
+      },
+    })
+    this.ctx.rpc.register({
+      method: "delegatedQuestion.resolve",
+      inputSchema: z.object({
+        questionId: z.string().min(1),
+        answer: z.string().min(1),
+      }),
+      handler: (params: unknown) => {
+        const { questionId, answer } = params as {
+          questionId: string
+          answer: string
+        }
+        return this.engine.answerDelegatedQuestion({
+          questionId,
+          answer,
+          answeredBy: "human",
+        })
+      },
+    })
+    this.ctx.rpc.register({
+      method: "thread.switchAgent",
+      inputSchema: z.object({
+        threadId: z.string().min(1),
+        agentProfileId: z.string().min(1),
+      }),
+      handler: (params: unknown) => {
+        const { threadId, agentProfileId } = params as {
+          threadId: string
+          agentProfileId: string
+        }
+        return this.engine.switchThreadAgent(threadId, agentProfileId)
+      },
+    })
+    this.ctx.rpc.register({
+      method: "thread.mergeBack",
+      inputSchema: z.object({
+        sourceThreadId: z.string().min(1),
+        targetThreadId: z.string().min(1).optional(),
+      }),
+      handler: (params: unknown) => {
+        const { sourceThreadId, targetThreadId } = params as {
+          sourceThreadId: string
+          targetThreadId?: string
+        }
+        return this.engine.mergeBackFork(sourceThreadId, targetThreadId)
+      },
+    })
+  }
+
+  postHumanMessage(
+    input: PostHumanMessageInput,
+  ): Promise<PostHumanMessageResult> {
+    return this.engine.postHumanMessage(input)
+  }
+
+  stopThread(threadId: string): Promise<StopThreadResult> {
+    return this.engine.stopThread(threadId)
+  }
+}
+
+/** Cordis component: registers `ctx.channels` with the patch entry config. */
+export const ChannelBusPlugin = (
+  ctx: Context,
+  config: ChannelBusConfig = {},
+): void => {
+  new ChannelBusService(ctx, config)
+}
+
+export default ChannelBusPlugin
+
+function resolveWorktreeHost(ctx: Context): ChannelWorktreeHost | undefined {
+  try {
+    const candidate: unknown = rootContext(ctx).worktree
+    if (candidate instanceof WorktreeService) return candidate
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function resolveAcpHost(ctx: Context): ChannelAcpHost | undefined {
+  try {
+    const candidate: unknown = (
+      rootContext(ctx) as unknown as Record<string, unknown>
+    ).acp
+    if (isChannelAcpHost(candidate)) return normalizeAcpHost(candidate)
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function normalizeAcpHost(candidate: unknown): ChannelAcpHost {
+  const host = candidate as ChannelAcpHost & {
+    pool?: { listHandles?: () => AcpSessionHandle[] }
+  }
+  if (
+    typeof host.cancel === "function" &&
+    typeof host.listHandles === "function"
+  ) {
+    return host
+  }
+  return {
+    openSession: (opts) => host.openSession(opts),
+    sendPrompt: (handleId, opts) => host.sendPrompt(handleId, opts),
+    cancel: async (handleId) => {
+      if (typeof host.cancel === "function") await host.cancel(handleId)
+    },
+    listHandles: () =>
+      typeof host.listHandles === "function"
+        ? host.listHandles()
+        : (host.pool?.listHandles?.() ?? []),
+  }
+}
+
+function isChannelAcpHost(value: unknown): value is ChannelAcpHost {
+  if (!value || typeof value !== "object") return false
+  const host = value as Partial<ChannelAcpHost>
+  return (
+    typeof host.openSession === "function" &&
+    typeof host.sendPrompt === "function"
+  )
+}
+
+declare module "cordis" {
+  interface Context {
+    channels: ChannelBusService
+  }
+}
