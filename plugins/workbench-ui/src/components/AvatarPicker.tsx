@@ -45,8 +45,7 @@ function nextRandomSeed(previous: string): string {
 
 /**
  * Dual-mode avatar customizer: offline Notionists seed shuffling + 8 Morandi
- * tone swatches, plus file upload (`POST /api/avatars`) and `faces.notion.com`
- * export shortcut.
+ * tone swatches, plus custom image file upload (`POST /api/avatars`).
  */
 export function AvatarPicker({
   value,
@@ -153,16 +152,6 @@ export function AvatarPicker({
             ref={inputRef}
             type="file"
           />
-          <a
-            className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] px-2 text-[12px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
-            data-testid="avatar-faces-link"
-            href="https://faces.notion.com"
-            rel="noreferrer noopener"
-            target="_blank"
-          >
-            <span>{t.facesHint}</span>
-            <span aria-hidden="true">↗</span>
-          </a>
         </div>
       </div>
 

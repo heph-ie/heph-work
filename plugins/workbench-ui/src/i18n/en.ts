@@ -98,7 +98,6 @@ export const en: Dictionary = {
   avatar: "Avatar",
   avatarShuffle: "Shuffle",
   avatarUpload: "Upload image",
-  facesHint: "faces.notion.com",
   systemPrompt: "System prompt",
   saveAsTemplate: "Save as template",
   resetFromTemplate: "Reset from template",

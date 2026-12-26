@@ -192,6 +192,11 @@ pnpm test:e2e
 - [视觉交互样稿（莫兰迪极简风格）](docs/superpowers/specs/heph-work-ui-preview.html)
 - [分阶段实现计划](docs/superpowers/plans/2026-12-24-heph-work-v2-implementation-plan.md)
 
+## 致谢
+
+- 内置离线 Agent 肖像采用 [`@dicebear/notionists`](https://www.dicebear.com/styles/notionists/)，同时支持直接上传从 [Notion Faces](https://faces.notion.com) 导出的自定义头像图片。
+- 工作台通用 UI 图标采用 [Lucide](https://lucide.dev)。
+
 ## 许可证
 
 基于 [Apache License 2.0](LICENSE) 协议开源。

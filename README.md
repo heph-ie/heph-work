@@ -192,6 +192,11 @@ pnpm test:e2e
 - [Interactive UI Preview (Morandi Clean)](docs/superpowers/specs/heph-work-ui-preview.html)
 - [Phased Implementation Plan](docs/superpowers/plans/2026-12-24-heph-work-v2-implementation-plan.md)
 
+## Acknowledgements
+
+- Built-in offline agent portraits use [`@dicebear/notionists`](https://www.dicebear.com/styles/notionists/), and custom avatar uploads also work seamlessly with portraits exported from [Notion Faces](https://faces.notion.com).
+- UI iconography is powered by [Lucide](https://lucide.dev).
+
 ## License
 
 Released under the [Apache License 2.0](LICENSE).

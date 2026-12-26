@@ -95,7 +95,6 @@ export const zhCN = {
   avatar: "头像",
   avatarShuffle: "随机换一张",
   avatarUpload: "上传图片",
-  facesHint: "faces.notion.com",
   systemPrompt: "系统提示词",
   saveAsTemplate: "存为全局模板",
   resetFromTemplate: "从模板重置",

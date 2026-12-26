@@ -1725,7 +1725,7 @@ describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPick
     expect(uploaded.getByTestId("agent-avatar-badge")).toBeTruthy()
   })
 
-  it("shuffles seed, switches 8 Morandi tones, uploads file, and links to faces.notion.com in AvatarPicker", async () => {
+  it("shuffles seed, switches 8 Morandi tones, and uploads custom avatar in AvatarPicker", async () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
     const onChange = vi.fn()
@@ -1747,13 +1747,11 @@ describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPick
       />,
     )
 
-    // Large preview + faces.notion.com link
+    // Large preview and no external faces.notion.com link inside the app UI
     expect(screen.getByTestId("agent-avatar").getAttribute("data-size")).toBe(
       "lg",
     )
-    const link = screen.getByTestId("avatar-faces-link") as HTMLAnchorElement
-    expect(link.href).toBe("https://faces.notion.com/")
-    expect(link.target).toBe("_blank")
+    expect(screen.queryByTestId("avatar-faces-link")).toBeNull()
 
     // Shuffle seed
     fireEvent.click(screen.getByTestId("avatar-shuffle"))
