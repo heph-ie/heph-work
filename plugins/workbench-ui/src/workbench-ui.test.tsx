@@ -77,7 +77,11 @@ import { StartPageView } from "./views/StartPageView.js"
 import { TasksBoardView } from "./views/TasksBoardView.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  window.localStorage.removeItem("heph.locale")
+  window.localStorage.removeItem("heph.theme")
+})
 
 const NOW = "2026-12-24T00:00:00.000Z"
 
@@ -7761,6 +7765,72 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       expect(currentScrollTop).toBe(1500)
     },
   )
+
+  it("renders macOS inset sidebar & sheet header aligned with traffic lights without brand chrome", () => {
+    const g = globalThis as { __HEPH_DESKTOP__?: unknown }
+    const previous = g.__HEPH_DESKTOP__
+    g.__HEPH_DESKTOP__ = { isDesktop: true, platform: "darwin" }
+    try {
+      const stores = createWorkbenchStores()
+      seedStores(stores, { channelKind: "channel" })
+      const client = mockClient()
+      renderApp(stores, client, <WorkbenchShell />)
+      const sidebarHeader = screen.getByTestId("sidebar-header")
+      expect(sidebarHeader.className).toContain("app-drag")
+      expect(screen.getAllByTestId("sidebar-toggle")).toHaveLength(1)
+      expect(screen.getAllByTestId("header-search-button")).toHaveLength(1)
+      expect(screen.getByTestId("sidebar").textContent).not.toContain(
+        "Heph Work",
+      )
+      // Collapse sidebar: toggle and search move into SheetHeader at the same height.
+      fireEvent.click(screen.getByTestId("sidebar-toggle"))
+      expect(screen.getAllByTestId("sidebar-toggle")).toHaveLength(1)
+      expect(screen.getAllByTestId("header-search-button")).toHaveLength(1)
+    } finally {
+      g.__HEPH_DESKTOP__ = previous
+    }
+  })
+
+  it("persists Language and Theme preferences across AppProvider restarts", () => {
+    window.localStorage.clear()
+    const stores = createWorkbenchStores()
+    seedStores(stores, { channelKind: "channel" })
+    const client = mockClient()
+
+    const first = render(
+      <AppProvider client={client} stores={stores}>
+        <SettingsPreferencesView />
+      </AppProvider>,
+    )
+    fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
+    fireEvent.click(screen.getByRole("tab", { name: zhCN.themeDark }))
+    expect(window.localStorage.getItem("heph.locale")).toBe("zh-CN")
+    expect(window.localStorage.getItem("heph.theme")).toBe("dark")
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark")
+    expect(document.documentElement.lang).toBe("zh-CN")
+    first.unmount()
+
+    // Remount fresh AppProvider without initialLocale -> restores persisted values.
+    document.documentElement.removeAttribute("data-theme")
+    document.documentElement.lang = ""
+    render(
+      <AppProvider client={client} stores={stores}>
+        <SettingsPreferencesView />
+      </AppProvider>,
+    )
+    expect(
+      screen
+        .getByRole("tab", { name: "简体中文" })
+        .getAttribute("aria-selected"),
+    ).toBe("true")
+    expect(
+      screen
+        .getByRole("tab", { name: zhCN.themeDark })
+        .getAttribute("aria-selected"),
+    ).toBe("true")
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark")
+    expect(document.documentElement.lang).toBe("zh-CN")
+  })
 })
 
 function DraftRoute() {

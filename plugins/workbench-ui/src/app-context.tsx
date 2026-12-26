@@ -10,7 +10,13 @@ import {
 } from "react"
 import type { UiService } from "./client-kernel.js"
 import { useStore } from "./hooks.js"
-import { type Dictionary, dictionaryFor, type Locale } from "./i18n/index.js"
+import {
+  type Dictionary,
+  dictionaryFor,
+  LOCALE_STORAGE_KEY,
+  type Locale,
+  readStoredLocale,
+} from "./i18n/index.js"
 import {
   DEFAULT_PREFERENCES,
   type DevicePreferences,
@@ -111,6 +117,20 @@ function persistStreamWidth(next: StreamWidth): void {
   }
 }
 
+export const THEME_STORAGE_KEY = "heph.theme"
+
+function readStoredThemeMode(): ThemeControl["mode"] {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (raw === "system" || raw === "light" || raw === "dark") {
+      return raw
+    }
+  } catch {
+    // Storage may be unavailable.
+  }
+  return "system"
+}
+
 export interface ThemeControl {
   mode: "system" | "light" | "dark"
   setMode: (mode: "system" | "light" | "dark") => void
@@ -206,7 +226,7 @@ export function AppProvider({
   shellLayout,
   hydratedStore,
   toast,
-  initialLocale = "en",
+  initialLocale,
   children,
 }: AppProviderProps) {
   const fallbackHydrated = useMemo(() => createStore(true), [])
@@ -288,10 +308,19 @@ export function AppProvider({
   const fallbackToast = useMemo(() => createToastController(), [])
   const resolvedToast = toast ?? fallbackToast
   useEffect(() => () => fallbackToast.clear(), [fallbackToast])
-  const [locale, setLocaleState] = useState<Locale>(initialLocale)
-  const [themeMode, setThemeMode] = useState<"system" | "light" | "dark">(
-    "system",
+  const [locale, setLocaleState] = useState<Locale>(
+    () => initialLocale ?? readStoredLocale() ?? "en",
   )
+  const [themeMode, setThemeModeState] =
+    useState<ThemeControl["mode"]>(readStoredThemeMode)
+  const setThemeMode = useCallback((next: ThemeControl["mode"]) => {
+    setThemeModeState(next)
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next)
+    } catch {
+      // Keep in-memory theme when storage is unavailable.
+    }
+  }, [])
   const [sidebarWidth, updateSidebarWidth] = useState(readSidebarWidth)
   const setSidebarWidth = useCallback((next: number) => {
     const width = clampSidebarWidth(next)
@@ -344,10 +373,21 @@ export function AppProvider({
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next)
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, next)
+    } catch {
+      // Keep in-memory locale when storage is unavailable.
+    }
     if (typeof document !== "undefined") {
       document.documentElement.lang = next
     }
   }, [])
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = locale
+    }
+  }, [locale])
 
   // Theme: `data-theme` attribute pinned per mode; "system" removes the
   // attribute so the tokens.css media-query preference applies.
@@ -664,6 +704,7 @@ export function AppProvider({
       locale,
       setLocale,
       themeMode,
+      setThemeMode,
       preferences,
       updatePreferences,
       resetPreference,
