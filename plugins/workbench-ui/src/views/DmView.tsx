@@ -1,4 +1,5 @@
 import type { Thread } from "@heph/protocol"
+import { Activity, FileDiff, MoreHorizontal, Plus, Users } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
@@ -13,96 +14,6 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
-
-function DiffIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <path
-        d="M5.5 3.5v9M3.5 5.5h4M3.5 10.5h4M10.5 3.5v9M8.5 8h4"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
-
-function TeamIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <circle cx="6" cy="5.5" r="2.2" />
-      <path d="M2.2 12.5a3.8 3.8 0 0 1 7.6 0" strokeLinecap="round" />
-      <circle cx="11.2" cy="6.2" r="1.6" />
-      <path d="M10.2 12.5a2.8 2.8 0 0 1 3.6-2.5" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-function MoreDotsIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="currentColor"
-      height="14"
-      viewBox="0 0 16 16"
-      width="14"
-    >
-      <circle cx="3.5" cy="8" r="1.2" />
-      <circle cx="8" cy="8" r="1.2" />
-      <circle cx="12.5" cy="8" r="1.2" />
-    </svg>
-  )
-}
-
-function PlusIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <path d="M8 3.2v9.6M3.2 8h9.6" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-function ActivityIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <path
-        d="M2 8.5h2.4l1.7-4 2.4 7 1.7-3H14"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
 
 /**
  * DM (1v1) view:
@@ -242,7 +153,7 @@ export function DmView({
     moreMenuItems.push({
       id: "new-thread",
       label: t.newThread,
-      icon: <PlusIcon />,
+      icon: <Plus aria-hidden size={13} strokeWidth={1.75} />,
       onSelect: () => onOpenCreateThread(channel.workspaceId),
     })
   }
@@ -250,7 +161,7 @@ export function DmView({
     moreMenuItems.push({
       id: "diff",
       label: t.diff,
-      icon: <DiffIcon />,
+      icon: <FileDiff aria-hidden size={13} strokeWidth={1.75} />,
       onSelect: () =>
         setInspector({
           kind: "diff",
@@ -265,7 +176,7 @@ export function DmView({
   moreMenuItems.push({
     id: "activity",
     label: t.activity,
-    icon: <ActivityIcon />,
+    icon: <Activity aria-hidden size={13} strokeWidth={1.75} />,
     onSelect: () =>
       setInspector({
         kind: "activity",
@@ -279,7 +190,7 @@ export function DmView({
   moreMenuItems.push({
     id: "team",
     label: t.team,
-    icon: <TeamIcon />,
+    icon: <Users aria-hidden size={13} strokeWidth={1.75} />,
     onSelect: () =>
       setInspector({
         kind: "team",
@@ -376,7 +287,9 @@ export function DmView({
               align="right"
               ariaLabel={t.moreActions}
               items={moreMenuItems}
-              trigger={<MoreDotsIcon />}
+              trigger={
+                <MoreHorizontal aria-hidden size={14} strokeWidth={1.75} />
+              }
               triggerClassName="h-6 w-6 rounded-[var(--r-sm)] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
               triggerTestId="thread-more-menu"
             />

@@ -1,3 +1,15 @@
+import {
+  CheckSquare,
+  Clock,
+  Globe,
+  Plus,
+  Server,
+  Settings,
+  Shield,
+  Sun,
+  Terminal,
+  User,
+} from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { type MainRoute, useApp } from "../app-context.js"
 import { BottomTerminalDrawer } from "../components/BottomTerminalDrawer.js"
@@ -45,163 +57,25 @@ import { TasksBoardView } from "./TasksBoardView.js"
 function CmdIcon({ kind }: { kind: string }) {
   switch (kind) {
     case "inbox":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <circle cx="8" cy="8" r="5.5" />
-          <path d="M8 5v3l2 1.2" strokeLinecap="round" />
-        </svg>
-      )
+      return <Clock aria-hidden size={14} strokeWidth={1.75} />
     case "tasks":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <rect height="11" rx="2" width="11" x="2.5" y="2.5" />
-          <path d="M5.5 6h5M5.5 9.5h3.5" strokeLinecap="round" />
-        </svg>
-      )
+      return <CheckSquare aria-hidden size={14} strokeWidth={1.75} />
     case "agents":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <circle cx="8" cy="5.5" r="2.4" />
-          <path d="M3 13a5 5 0 0 1 10 0" strokeLinecap="round" />
-        </svg>
-      )
+      return <User aria-hidden size={14} strokeWidth={1.75} />
     case "plus":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <path d="M8 3.2v9.6M3.2 8h9.6" strokeLinecap="round" />
-        </svg>
-      )
+      return <Plus aria-hidden size={14} strokeWidth={1.75} />
     case "theme":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <circle cx="8" cy="8" r="2.8" />
-          <path
-            d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5"
-            strokeLinecap="round"
-          />
-        </svg>
-      )
+      return <Sun aria-hidden size={14} strokeWidth={1.75} />
     case "globe":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <circle cx="8" cy="8" r="5.5" />
-          <path d="M2.5 8h11M8 2.5c1.8 1.6 1.8 9.4 0 11M8 2.5c-1.8 1.6-1.8 9.4 0 11" />
-        </svg>
-      )
+      return <Globe aria-hidden size={14} strokeWidth={1.75} />
     case "shield":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <path
-            d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )
+      return <Shield aria-hidden size={14} strokeWidth={1.75} />
     case "server":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <rect height="4.2" rx="1.2" width="11" x="2.5" y="2.6" />
-          <rect height="4.2" rx="1.2" width="11" x="2.5" y="9.2" />
-        </svg>
-      )
+      return <Server aria-hidden size={14} strokeWidth={1.75} />
     case "terminal":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <path d="M3 5l3 3-3 3M8 11h5" />
-        </svg>
-      )
+      return <Terminal aria-hidden size={14} strokeWidth={1.75} />
     default:
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="14"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="14"
-        >
-          <circle cx="8" cy="8" r="2.2" />
-          <path
-            d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5"
-            strokeLinecap="round"
-          />
-        </svg>
-      )
+      return <Settings aria-hidden size={14} strokeWidth={1.75} />
   }
 }
 
@@ -757,7 +631,6 @@ export function WorkbenchShell() {
 
   return (
     <div className="relative flex h-screen overflow-hidden bg-canvas">
-      <RightEdgeChrome onBackToApp={() => navigate(fallbackRoute())} />
       <Sidebar
         collapsed={sidebarCollapsed}
         onBackToApp={() => navigate(fallbackRoute())}
@@ -876,6 +749,7 @@ export function WorkbenchShell() {
           </div>
         ) : null}
       </div>
+      <RightEdgeChrome onBackToApp={() => navigate(fallbackRoute())} />
       <CommandMenu
         emptyText={t.noMatches}
         footerLeft={t.tabToJump}

@@ -1,4 +1,5 @@
 import type { Turn, TurnEvent } from "@heph/protocol"
+import { Search } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -387,18 +388,12 @@ export function ActivityDrawer({
         </div>
 
         <div className="relative flex items-center">
-          <svg
-            aria-hidden="true"
-            className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-muted"
-            fill="none"
-            stroke="currentColor"
-            strokeLinecap="round"
-            strokeWidth="1.5"
-            viewBox="0 0 16 16"
-          >
-            <circle cx="7" cy="7" r="4.5" />
-            <path d="M10.5 10.5L13.5 13.5" />
-          </svg>
+          <Search
+            aria-hidden
+            className="pointer-events-none absolute left-2.5 shrink-0 text-ink-muted"
+            size={14}
+            strokeWidth={1.75}
+          />
           <input
             aria-label={t.searchActivity}
             className="h-7 w-full rounded-[var(--r-sm)] bg-tray pl-7 pr-6 text-[12px] text-ink-primary placeholder:text-ink-placeholder shadow-hairline outline-none"

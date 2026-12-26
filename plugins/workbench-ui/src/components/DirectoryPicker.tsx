@@ -1,3 +1,4 @@
+import { Folder } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
@@ -220,18 +221,12 @@ export function DirectoryPicker({
                   type="button"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
-                    <svg
+                    <Folder
                       aria-hidden
                       className="shrink-0 text-ink-muted"
-                      fill="none"
-                      height="13"
-                      stroke="currentColor"
-                      strokeWidth="1.4"
-                      viewBox="0 0 16 16"
-                      width="13"
-                    >
-                      <path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h3l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
-                    </svg>
+                      size={13}
+                      strokeWidth={1.75}
+                    />
                     <span className="truncate font-mono">{dir.name}</span>
                   </span>
                   {dir.isGit ? (

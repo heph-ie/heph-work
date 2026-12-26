@@ -4,6 +4,15 @@ import type {
   PermissionPolicy,
 } from "@heph/protocol"
 import {
+  ArrowUp,
+  Eye,
+  Folder,
+  Pencil,
+  Plus,
+  ShieldAlert,
+  Zap,
+} from "lucide-react"
+import {
   Fragment,
   type ReactNode,
   useEffect,
@@ -47,73 +56,24 @@ function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
   switch (level) {
     case "readonly":
       return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M1.8 8s2.2-4 6.2-4 6.2 4 6.2 4-2.2 4-6.2 4-6.2-4-6.2-4Z"
-            strokeLinejoin="round"
-          />
-          <circle cx="8" cy="8" r="1.8" />
-        </svg>
+        <Eye aria-hidden className="shrink-0" size={13} strokeWidth={1.75} />
       )
     case "ask":
       return (
-        <svg
+        <ShieldAlert
           aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
-            strokeLinejoin="round"
-          />
-          <path d="M8 5.6v2.8M8 10.6h.01" strokeLinecap="round" />
-        </svg>
+          className="shrink-0"
+          size={13}
+          strokeWidth={1.75}
+        />
       )
     case "accept_edits":
       return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.2l-7.2 7.2-3 .8.8-3 7.2-7.2Z"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <Pencil aria-hidden className="shrink-0" size={13} strokeWidth={1.75} />
       )
     case "full_access":
       return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M9 1.8L3.8 8.8H8L7 14.2L12.2 7.2H8L9 1.8Z"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <Zap aria-hidden className="shrink-0" size={13} strokeWidth={1.75} />
       )
   }
 }
@@ -1894,17 +1854,12 @@ export function ChatComposer({
                   title={t.attachFile}
                   type="button"
                 >
-                  <svg
+                  <Plus
                     aria-hidden
-                    fill="none"
-                    height="15"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    viewBox="0 0 16 16"
-                    width="15"
-                  >
-                    <path d="M8 3.2v9.6M3.2 8h9.6" strokeLinecap="round" />
-                  </svg>
+                    className="shrink-0"
+                    size={15}
+                    strokeWidth={1.75}
+                  />
                 </button>
                 <Select
                   align="left"
@@ -2012,21 +1967,12 @@ export function ChatComposer({
                   }}
                   type="button"
                 >
-                  <svg
+                  <ArrowUp
                     aria-hidden
-                    fill="none"
-                    height="15"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    viewBox="0 0 16 16"
-                    width="15"
-                  >
-                    <path
-                      d="M8 12.5V3.5M4.2 7.2L8 3.5l3.8 3.7"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
+                    className="shrink-0"
+                    size={15}
+                    strokeWidth={1.75}
+                  />
                 </button>
               </div>
             </div>
@@ -2052,18 +1998,13 @@ export function ChatComposer({
                 }
                 type="button"
               >
-                <svg
+                <Folder
                   aria-hidden
                   className="shrink-0"
-                  fill="none"
-                  height="14"
-                  stroke="var(--m-teal)"
-                  strokeWidth="1.4"
-                  viewBox="0 0 16 16"
-                  width="14"
-                >
-                  <path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h3l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
-                </svg>
+                  color="var(--m-teal)"
+                  size={14}
+                  strokeWidth={1.75}
+                />
                 <span className="truncate">
                   {t.workIn}{" "}
                   <strong className="font-mono font-medium text-ink-primary">

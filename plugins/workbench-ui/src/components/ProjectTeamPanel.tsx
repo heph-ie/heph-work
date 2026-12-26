@@ -5,6 +5,7 @@ import type {
   Channel,
   HostToolsPolicy,
 } from "@heph/protocol"
+import { ChevronRight } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -658,22 +659,14 @@ export function ProjectTeamPanel({
                       type="button"
                     >
                       <span className="inline-flex items-center gap-1.5 font-medium">
-                        <svg
-                          aria-hidden="true"
-                          className={`h-3 w-3 shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
+                        <ChevronRight
+                          aria-hidden
+                          className={`shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
                             memberCliOpen ? "rotate-90" : ""
                           }`}
-                          fill="none"
-                          viewBox="0 0 16 16"
-                        >
-                          <path
-                            d="M6.25 4.25L10 8L6.25 11.75"
-                            stroke="currentColor"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth="1.5"
-                          />
-                        </svg>
+                          size={12}
+                          strokeWidth={1.75}
+                        />
                         <span>{t.customCliOptions}</span>
                       </span>
                       <span className="truncate rounded-[4px] bg-subtle px-1.5 py-0.5 text-[10.5px] text-ink-muted">
@@ -956,22 +949,14 @@ export function ProjectTeamPanel({
                   type="button"
                 >
                   <span className="inline-flex items-center gap-1.5 font-medium">
-                    <svg
-                      aria-hidden="true"
-                      className={`h-3 w-3 shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
+                    <ChevronRight
+                      aria-hidden
+                      className={`shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
                         customAdvancedOpen ? "rotate-90" : ""
                       }`}
-                      fill="none"
-                      viewBox="0 0 16 16"
-                    >
-                      <path
-                        d="M6.25 4.25L10 8L6.25 11.75"
-                        stroke="currentColor"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="1.5"
-                      />
-                    </svg>
+                      size={12}
+                      strokeWidth={1.75}
+                    />
                     <span>{t.advancedOptions}</span>
                   </span>
                   <span className="truncate rounded-[4px] bg-subtle px-1.5 py-0.5 text-[10.5px] text-ink-muted">

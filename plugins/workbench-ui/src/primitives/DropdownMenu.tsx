@@ -71,6 +71,8 @@ export function DropdownMenu({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null)
+  const compactSingle = items.length === 1 && !items[0]?.description
+  const minW = compactSingle ? 128 : 152
 
   const closeMenu = useCallback((refocusTrigger = false) => {
     setOpen(false)
@@ -112,7 +114,6 @@ export function DropdownMenu({
       const rect = triggerEl.getBoundingClientRect()
       const vw = window.innerWidth
       const vh = window.innerHeight
-      const minW = 184
       const menuH = Math.min(menuRef.current?.offsetHeight ?? 200, 280)
       const spaceBelow = vh - rect.bottom - 8
       const spaceAbove = rect.top - 8
@@ -149,7 +150,7 @@ export function DropdownMenu({
       window.removeEventListener("resize", updatePosition)
       window.removeEventListener("scroll", updatePosition, true)
     }
-  }, [align, open, placement])
+  }, [align, minW, open, placement])
 
   useEffect(() => {
     if (!open) {
@@ -213,7 +214,7 @@ export function DropdownMenu({
   const menuNode = open ? (
     <div
       aria-label={ariaLabel}
-      className="min-w-[184px] overflow-hidden rounded-[var(--r-md)] border border-hairline bg-surface p-1 shadow-[var(--shadow-popover)] outline-none"
+      className={`${compactSingle ? "min-w-[128px]" : "min-w-[152px]"} overflow-hidden rounded-[8px] border border-hairline bg-surface p-1 shadow-[var(--shadow-popover)] outline-none`}
       data-bare-input=""
       onKeyDown={handleKeyDown}
       onMouseLeave={() => setActiveIndex(-1)}
@@ -245,7 +246,7 @@ export function DropdownMenu({
               <hr className="my-1 border-0 border-t border-hairline" />
             ) : null}
             <button
-              className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-[13px] transition-colors duration-[var(--t-fast)] disabled:cursor-not-allowed disabled:opacity-45 ${toneClass}`}
+              className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-sm)] px-2 py-1 text-left text-[12.5px] transition-colors duration-[var(--t-fast)] disabled:cursor-not-allowed disabled:opacity-45 ${toneClass}`}
               data-active={isActive || undefined}
               data-destructive={item.destructive || undefined}
               disabled={item.disabled}
@@ -258,9 +259,13 @@ export function DropdownMenu({
               role="menuitem"
               type="button"
             >
-              <span className="flex min-w-0 items-start gap-2">
+              <span
+                className={`flex min-w-0 gap-2 ${item.description ? "items-start" : "items-center"}`}
+              >
                 {item.icon ? (
-                  <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center opacity-80">
+                  <span
+                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center opacity-80 ${item.description ? "mt-0.5" : ""}`}
+                  >
                     {item.icon}
                   </span>
                 ) : null}

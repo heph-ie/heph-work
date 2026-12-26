@@ -1,3 +1,4 @@
+import { Check, ChevronDown } from "lucide-react"
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -408,20 +409,12 @@ export function Select<T extends string = string>({
               </span>
             </span>
             {isSelected ? (
-              <svg
-                aria-hidden="true"
+              <Check
+                aria-hidden
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-primary"
-                fill="none"
-                viewBox="0 0 16 16"
-              >
-                <path
-                  d="M3.5 8.5L6.5 11.5L12.5 4.75"
-                  stroke="currentColor"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="1.6"
-                />
-              </svg>
+                size={14}
+                strokeWidth={1.75}
+              />
             ) : null}
           </div>
         )
@@ -472,22 +465,14 @@ export function Select<T extends string = string>({
             {selectedOption ? selectedOption.label : placeholder}
           </span>
         </span>
-        <svg
-          aria-hidden="true"
+        <ChevronDown
+          aria-hidden
           className={`h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
             open ? "rotate-180" : ""
           }`}
-          fill="none"
-          viewBox="0 0 16 16"
-        >
-          <path
-            d="M4.25 6.25L8 10L11.75 6.25"
-            stroke="currentColor"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth="1.4"
-          />
-        </svg>
+          size={14}
+          strokeWidth={1.75}
+        />
       </button>
 
       {listboxNode !== null

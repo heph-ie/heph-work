@@ -10,6 +10,14 @@ import type {
   Workspace,
   Worktree,
 } from "@heph/protocol"
+import {
+  CheckCircle2,
+  ChevronDown,
+  CircleDot,
+  FileText,
+  Folder,
+  LoaderCircle,
+} from "lucide-react"
 import { useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { SheetHeader } from "../components/SheetHeader.js"
@@ -210,119 +218,57 @@ function TaskStatusRing({
 }) {
   if (column === "needs-you") {
     return (
-      <svg
+      <CircleDot
         aria-hidden="true"
         className="shrink-0"
-        fill="none"
-        height={size}
-        viewBox="0 0 16 16"
-        width={size}
-      >
-        <circle
-          cx="8"
-          cy="8"
-          r="6"
-          stroke="var(--status-warn-dot)"
-          strokeWidth="1.5"
-        />
-        <circle cx="8" cy="8" fill="var(--status-warn-dot)" r="2" />
-      </svg>
+        color="var(--status-warn-dot)"
+        size={size}
+        strokeWidth={1.75}
+      />
     )
   }
   if (column === "running") {
     return (
-      <svg
+      <LoaderCircle
         aria-hidden="true"
         className="shrink-0 animate-spin"
-        fill="none"
-        height={size}
-        viewBox="0 0 16 16"
-        width={size}
-      >
-        <circle
-          cx="8"
-          cy="8"
-          opacity="0.28"
-          r="6"
-          stroke="var(--status-run-dot)"
-          strokeWidth="1.5"
-        />
-        <path
-          d="M8 2a6 6 0 0 1 6 6"
-          stroke="var(--status-run-dot)"
-          strokeLinecap="round"
-          strokeWidth="1.6"
-        />
-      </svg>
+        color="var(--status-run-dot)"
+        size={size}
+        strokeWidth={1.75}
+      />
     )
   }
   return (
-    <svg
+    <CheckCircle2
       aria-hidden="true"
       className="shrink-0"
-      fill="none"
-      height={size}
-      viewBox="0 0 16 16"
-      width={size}
-    >
-      <circle
-        cx="8"
-        cy="8"
-        fill="var(--status-done-bg)"
-        r="6.25"
-        stroke="var(--status-done-dot)"
-        strokeWidth="1.35"
-      />
-      <path
-        d="M5.4 8.2L7.2 10L10.7 6.3"
-        stroke="var(--status-done-dot)"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-      />
-    </svg>
+      color="var(--status-done-dot)"
+      fill="var(--status-done-bg)"
+      size={size}
+      strokeWidth={1.75}
+    />
   )
 }
 
 function FolderIcon() {
   return (
-    <svg
+    <Folder
       aria-hidden="true"
       className="h-3.5 w-3.5 shrink-0 text-ink-muted"
-      fill="none"
-      viewBox="0 0 16 16"
-    >
-      <path
-        d="M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.6c.33 0 .64.14.87.38l.85.87h4.68A1.25 1.25 0 0 1 13.75 5.5v6.25A1.25 1.25 0 0 1 12.5 13h-9a1.25 1.25 0 0 1-1.25-1.25v-7.5Z"
-        stroke="currentColor"
-        strokeLinejoin="round"
-        strokeWidth="1.3"
-      />
-    </svg>
+      size={14}
+      strokeWidth={1.75}
+    />
   )
 }
 
 function ArtifactDocIcon() {
   return (
-    <svg
+    <FileText
       aria-hidden="true"
       className="h-3 w-3 shrink-0 text-ink-muted"
-      fill="none"
-      viewBox="0 0 16 16"
-    >
-      <path
-        d="M4.25 2.5h5.1l2.4 2.4v8.6H4.25V2.5Z"
-        stroke="currentColor"
-        strokeLinejoin="round"
-        strokeWidth="1.3"
-      />
-      <path
-        d="M9.25 2.5v2.5h2.5"
-        stroke="currentColor"
-        strokeLinejoin="round"
-        strokeWidth="1.3"
-      />
-    </svg>
+      size={12}
+      strokeWidth={1.75}
+    />
   )
 }
 
@@ -884,22 +830,14 @@ export function TasksBoardView() {
                       onClick={() => toggleGroup(group.workspaceId)}
                       type="button"
                     >
-                      <svg
+                      <ChevronDown
                         aria-hidden="true"
                         className={`h-3 w-3 shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
                           collapsed ? "-rotate-90" : "rotate-0"
                         }`}
-                        fill="none"
-                        viewBox="0 0 12 12"
-                      >
-                        <path
-                          d="M3 4.5L6 7.5L9 4.5"
-                          stroke="currentColor"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth="1.4"
-                        />
-                      </svg>
+                        size={12}
+                        strokeWidth={1.75}
+                      />
                       <FolderIcon />
                       <span className="truncate text-[12.5px] font-medium text-ink-primary">
                         {group.name}

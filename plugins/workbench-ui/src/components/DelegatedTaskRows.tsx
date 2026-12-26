@@ -4,6 +4,14 @@ import type {
   DelegatedTaskStatus,
   Worktree,
 } from "@heph/protocol"
+import {
+  AlertCircle,
+  CheckCircle2,
+  CircleDashed,
+  CircleSlash,
+  Loader2,
+  XCircle,
+} from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -73,149 +81,72 @@ function statusToneClass(kind: StatusKind): string {
 function TaskStatusRing({ status }: { status: DelegatedTaskStatus }) {
   if (status === "running" || status === "starting") {
     return (
-      <svg
+      <Loader2
         aria-hidden
-        className="h-[18px] w-[18px] shrink-0 animate-spin"
-        fill="none"
+        className="shrink-0 animate-spin"
+        size={18}
+        strokeWidth={1.75}
         style={{ color: "var(--status-run-dot)", animationDuration: "1.4s" }}
-        viewBox="0 0 18 18"
-      >
-        <circle
-          cx="9"
-          cy="9"
-          r="6.75"
-          stroke="currentColor"
-          strokeOpacity={0.22}
-          strokeWidth={1.6}
-        />
-        <path
-          d="M9 2.25A6.75 6.75 0 0 1 15.75 9"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeWidth={1.6}
-        />
-      </svg>
+      />
     )
   }
 
   if (status === "queued") {
     return (
-      <svg
+      <CircleDashed
         aria-hidden
-        className="h-[18px] w-[18px] shrink-0"
-        fill="none"
+        className="shrink-0"
+        size={18}
+        strokeWidth={1.75}
         style={{ color: "var(--status-idle-dot)" }}
-        viewBox="0 0 18 18"
-      >
-        <circle
-          cx="9"
-          cy="9"
-          r="6.75"
-          stroke="currentColor"
-          strokeDasharray="2.5 2.5"
-          strokeLinecap="round"
-          strokeWidth={1.5}
-        />
-      </svg>
+      />
     )
   }
 
   if (status === "waiting_question") {
     return (
-      <svg
+      <AlertCircle
         aria-hidden
-        className="h-[18px] w-[18px] shrink-0"
-        fill="none"
+        className="shrink-0"
+        size={18}
+        strokeWidth={1.75}
         style={{ color: "var(--status-warn-dot)" }}
-        viewBox="0 0 18 18"
-      >
-        <circle
-          cx="9"
-          cy="9"
-          r="6.75"
-          stroke="currentColor"
-          strokeWidth={1.5}
-        />
-        <path
-          d="M9 5.75v3.5"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeWidth={1.6}
-        />
-        <circle cx="9" cy="12" fill="currentColor" r="0.95" />
-      </svg>
+      />
     )
   }
 
   if (status === "completed") {
     return (
-      <svg
+      <CheckCircle2
         aria-hidden
-        className="h-[18px] w-[18px] shrink-0"
-        fill="none"
+        className="shrink-0"
+        size={18}
+        strokeWidth={1.75}
         style={{ color: "var(--status-done-dot)" }}
-        viewBox="0 0 18 18"
-      >
-        <circle
-          cx="9"
-          cy="9"
-          r="6.75"
-          stroke="currentColor"
-          strokeWidth={1.5}
-        />
-        <path
-          d="M6.2 9.2 8.1 11.1 12 6.9"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={1.55}
-        />
-      </svg>
+      />
     )
   }
 
   if (status === "failed") {
     return (
-      <svg
+      <XCircle
         aria-hidden
-        className="h-[18px] w-[18px] shrink-0"
-        fill="none"
+        className="shrink-0"
+        size={18}
+        strokeWidth={1.75}
         style={{ color: "var(--status-fail-dot)" }}
-        viewBox="0 0 18 18"
-      >
-        <circle
-          cx="9"
-          cy="9"
-          r="6.75"
-          stroke="currentColor"
-          strokeWidth={1.5}
-        />
-        <path
-          d="M6.7 6.7 11.3 11.3M11.3 6.7 6.7 11.3"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeWidth={1.55}
-        />
-      </svg>
+      />
     )
   }
 
   return (
-    <svg
+    <CircleSlash
       aria-hidden
-      className="h-[18px] w-[18px] shrink-0"
-      fill="none"
+      className="shrink-0"
+      size={18}
+      strokeWidth={1.75}
       style={{ color: "var(--status-idle-dot)" }}
-      viewBox="0 0 18 18"
-    >
-      <circle cx="9" cy="9" r="6.75" stroke="currentColor" strokeWidth={1.5} />
-      <path
-        d="M6.2 11.8 11.8 6.2"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeWidth={1.5}
-      />
-    </svg>
+    />
   )
 }
 

@@ -7,6 +7,7 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
+import { Shield } from "lucide-react"
 import { Fragment, useEffect, useRef, useState } from "react"
 import {
   STREAM_WIDTH_DEFAULT,
@@ -434,17 +435,7 @@ function ApprovalChip({ gate }: { gate: DecisionGate }) {
       data-testid={`tool-approval-chip-${gate.id}`}
       title={`${gate.title} · ${time}`}
     >
-      <svg
-        aria-hidden="true"
-        width="12"
-        height="12"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-      >
-        <path d="M8 1.5 14 4v4c0 3-3 5.5-6 6.5C5 13.5 2 11 2 8V4Z" />
-      </svg>
+      <Shield aria-hidden className="shrink-0" size={12} strokeWidth={1.75} />
       {label}
     </span>
   )

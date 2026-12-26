@@ -8,6 +8,7 @@ import {
   useEditor,
 } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
+import { FileText, Plug } from "lucide-react"
 import {
   type Ref,
   useEffect,
@@ -42,18 +43,12 @@ function Chip({ node, selected }: NodeViewProps) {
           className={`inline-flex items-center gap-1 rounded-full px-1.5 py-px font-mono text-[12px] font-medium ${source === "skill" ? "bg-status-warn text-status-warn-fg shadow-[inset_0_0_0_0.5px_rgba(183,127,112,0.28)]" : source === "mcp" ? "bg-status-done text-status-done-fg shadow-[inset_0_0_0_0.5px_rgba(122,138,113,0.28)]" : "bg-accent-soft text-accent-text shadow-[inset_0_0_0_0.5px_rgba(104,103,137,0.28)]"}`}
         >
           {source === "mcp" && (
-            <svg
+            <Plug
               aria-hidden
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-            >
-              <path d="M6 2v4m4-4v4M4 6h8v2a4 4 0 0 1-8 0zM8 12v2" />
-            </svg>
+              className="shrink-0"
+              size={12}
+              strokeWidth={1.75}
+            />
           )}
           /{label}
         </span>
@@ -66,17 +61,12 @@ function Chip({ node, selected }: NodeViewProps) {
           title={path || label}
           className="inline-flex items-center gap-1 rounded-[5px] bg-status-run px-1.5 py-[1px] font-mono text-[12px] font-medium text-status-run-fg shadow-[inset_0_0_0_0.5px_rgba(120,151,152,0.28)]"
         >
-          <svg
+          <FileText
             aria-hidden
-            width="12"
-            height="12"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-          >
-            <path d="M3 1.5h6l4 4v9H3z M9 2v4h4" />
-          </svg>
+            className="shrink-0"
+            size={12}
+            strokeWidth={1.75}
+          />
           {label}
         </span>
       )}

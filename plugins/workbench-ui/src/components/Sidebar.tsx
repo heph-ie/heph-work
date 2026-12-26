@@ -1,4 +1,25 @@
 import type { Channel, Thread, Workspace } from "@heph/protocol"
+import {
+  Bell,
+  Blocks,
+  Bot,
+  CheckSquare,
+  ChevronRight,
+  Clock,
+  Folder,
+  MessageSquare,
+  PanelLeft,
+  Pencil,
+  Plus,
+  Search,
+  Server,
+  Shield,
+  SlidersHorizontal,
+  Trash2,
+  User,
+  UserPlus,
+  Users,
+} from "lucide-react"
 import { type ReactNode, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
@@ -10,6 +31,7 @@ import {
   useApp,
 } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
   conversationDisplayTitle,
@@ -40,158 +62,50 @@ function SettingsNavIcon({
   switch (kind) {
     case "settings-chat":
       return (
-        <svg
+        <MessageSquare
           aria-hidden
-          width="15"
-          height="15"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-        >
-          <path d="M2 3h12v8H7l-4 3v-3H2z M5 7h6" />
-        </svg>
+          className="shrink-0"
+          size={15}
+          strokeWidth={1.75}
+        />
       )
     case "settings-notifications":
       return (
-        <svg
-          aria-hidden
-          width="15"
-          height="15"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-        >
-          <path d="M3 11h10l-1-2V7a4 4 0 0 0-8 0v2z M7 13.5h2 M8 2v1" />
-        </svg>
+        <Bell aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
     case "settings-roles":
       return (
-        <svg
-          aria-hidden
-          className="shrink-0"
-          fill="none"
-          height="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="15"
-        >
-          <circle cx="8" cy="5.5" r="2.5" />
-          <path d="M3 13a5 5 0 0 1 10 0" strokeLinecap="round" />
-        </svg>
+        <User aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
     case "settings-acp-agents":
       return (
-        <svg
-          aria-hidden
-          width="15"
-          height="15"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-        >
-          <path d="M2 5h12v8H2z M8 2v3 M5.5 8v2 M10.5 8v2" />
-        </svg>
+        <Bot aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
     case "settings-preferences":
       return (
-        <svg
+        <SlidersHorizontal
           aria-hidden
           className="shrink-0"
-          fill="none"
-          height="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="15"
-        >
-          <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" strokeLinecap="round" />
-          <circle cx="5.5" cy="4.5" fill="var(--bg-canvas)" r="1.4" />
-          <circle cx="10.5" cy="8" fill="var(--bg-canvas)" r="1.4" />
-          <circle cx="6.5" cy="11.5" fill="var(--bg-canvas)" r="1.4" />
-        </svg>
+          size={15}
+          strokeWidth={1.75}
+        />
       )
     case "settings-workspaces":
       return (
-        <svg
-          aria-hidden
-          className="shrink-0"
-          fill="none"
-          height="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="15"
-        >
-          <path
-            d="M2.2 4.3A1.3 1.3 0 0 1 3.5 3h2.9l1.3 1.5h4.8a1.3 1.3 0 0 1 1.3 1.3v5.9a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3V4.3Z"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <Folder aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
     case "settings-permissions":
       return (
-        <svg
-          aria-hidden
-          className="shrink-0"
-          fill="none"
-          height="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="15"
-        >
-          <path
-            d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <Shield aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
     case "settings-plugins":
     case "settings-mcp":
       return (
-        <svg
-          aria-hidden
-          className="shrink-0"
-          fill="none"
-          height="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="15"
-        >
-          <rect height="4.5" rx="1" width="4.5" x="2.5" y="2.5" />
-          <rect height="4.5" rx="1" width="4.5" x="9" y="2.5" />
-          <rect height="4.5" rx="1" width="4.5" x="2.5" y="9" />
-          <path d="M11.25 9v4.5M9 11.25h4.5" strokeLinecap="round" />
-        </svg>
+        <Blocks aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
     case "settings-daemon":
       return (
-        <svg
-          aria-hidden
-          className="shrink-0"
-          fill="none"
-          height="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          viewBox="0 0 16 16"
-          width="15"
-        >
-          <rect height="4.5" rx="1.2" width="11" x="2.5" y="2.5" />
-          <rect height="4.5" rx="1.2" width="11" x="2.5" y="9" />
-          <circle cx="5" cy="4.75" fill="currentColor" r="0.7" />
-          <circle cx="5" cy="11.25" fill="currentColor" r="0.7" />
-        </svg>
+        <Server aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
       )
   }
 }
@@ -201,37 +115,6 @@ function focusMenu(menu: HTMLDivElement | null) {
 }
 function focusName(input: HTMLInputElement | null) {
   input?.select()
-}
-function BrandMark() {
-  return (
-    <svg aria-hidden height="20" viewBox="0 0 128 128" width="20">
-      <rect fill="currentColor" height="112" rx="28" width="112" x="8" y="8" />
-      <rect
-        fill="var(--bg-canvas)"
-        height="64"
-        rx="3"
-        width="14"
-        x="35"
-        y="32"
-      />
-      <rect
-        fill="var(--bg-canvas)"
-        height="64"
-        rx="3"
-        width="14"
-        x="79"
-        y="32"
-      />
-      <rect
-        fill="var(--bg-canvas)"
-        height="14"
-        rx="3"
-        width="18"
-        x="55"
-        y="57"
-      />
-    </svg>
-  )
 }
 
 export function Sidebar({
@@ -578,6 +461,7 @@ export function Sidebar({
       ),
     }))
     .filter((section) => section.entries.length)
+  const macDesktop = isMacDesktop()
   return (
     <aside
       aria-hidden={collapsed || undefined}
@@ -607,8 +491,13 @@ export function Sidebar({
         onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
         className="absolute inset-y-0 right-0 z-10 m-0 h-full w-2 cursor-col-resize border-0 border-r-2 border-transparent hover:border-[var(--border-strong)]"
       />
-      <div className="flex h-full w-full flex-col gap-2.5 overflow-y-auto pb-3.5 pt-3">
-        <div className="flex items-center justify-between px-1.5 pt-0.5">
+      <div className="flex h-full w-full flex-col gap-2 overflow-y-auto pb-3.5 pt-2">
+        <div
+          className={`flex h-[46px] shrink-0 items-center justify-between ${
+            macDesktop ? "app-drag pl-[74px] pr-1.5" : "px-1.5"
+          }`}
+          data-testid="sidebar-header"
+        >
           {sidebarMode === "settings" ? (
             <button
               className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-sm)] px-1 text-[13px] font-medium text-ink-primary transition-colors hover:bg-hover"
@@ -619,33 +508,40 @@ export function Sidebar({
               <span aria-hidden>‹</span>
               <span>{t.backToApp}</span>
             </button>
-          ) : (
-            <div className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.02em] text-ink-primary">
-              <BrandMark />
-              <span>{t.appName}</span>
+          ) : !collapsed ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                aria-label={t.sidebarCollapse}
+                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+                data-testid="sidebar-toggle"
+                onClick={() => shellLayout?.toggleSidebar()}
+                title={t.sidebarCollapse}
+                type="button"
+              >
+                <PanelLeft aria-hidden size={15} strokeWidth={1.75} />
+              </button>
+              <button
+                aria-label={t.search}
+                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+                data-testid="header-search-button"
+                onClick={() => setCommandMenuOpen(true)}
+                title={`${t.search} (⌘K)`}
+                type="button"
+              >
+                <Search aria-hidden size={15} strokeWidth={1.75} />
+              </button>
             </div>
-          )}
-          {!collapsed ? (
+          ) : null}
+          {sidebarMode === "settings" && !collapsed ? (
             <button
               aria-label={t.sidebarCollapse}
-              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="sidebar-toggle"
               onClick={() => shellLayout?.toggleSidebar()}
               title={t.sidebarCollapse}
               type="button"
             >
-              <svg
-                aria-hidden
-                fill="none"
-                height="15"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                viewBox="0 0 16 16"
-                width="15"
-              >
-                <rect height="11" rx="2" width="12" x="2" y="2.5" />
-                <path d="M6 2.5v11" />
-              </svg>
+              <PanelLeft aria-hidden size={15} strokeWidth={1.75} />
             </button>
           ) : null}
         </div>
@@ -721,36 +617,6 @@ export function Sidebar({
           </nav>
         ) : (
           <>
-            <button
-              className="flex h-[30px] cursor-pointer items-center justify-between rounded-[8px] bg-surface pl-[9px] pr-[7px] text-[12px] text-ink-muted shadow-hairline transition-shadow hover:text-ink-secondary hover:shadow-[var(--shadow-button-hover)]"
-              onClick={() => setCommandMenuOpen(true)}
-              type="button"
-            >
-              <span className="flex items-center gap-1.5">
-                <svg
-                  aria-hidden
-                  fill="none"
-                  height="13"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  viewBox="0 0 16 16"
-                  width="13"
-                >
-                  <circle cx="7.2" cy="7.2" r="4.8" />
-                  <path d="M11 11l3 3" strokeLinecap="round" />
-                </svg>
-                <span>{t.search}</span>
-              </span>
-              <span className="inline-flex gap-0.5 font-mono text-[11px]">
-                <kbd className="rounded-[4px] bg-subtle px-1 shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-                  ⌘
-                </kbd>
-                <kbd className="rounded-[4px] bg-subtle px-1 shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-                  K
-                </kbd>
-              </span>
-            </button>
-
             <nav className="flex flex-col gap-0.5">
               <button
                 className={`flex h-[29px] cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px] transition-colors ${
@@ -765,18 +631,12 @@ export function Sidebar({
                 }
                 type="button"
               >
-                <svg
+                <Plus
                   aria-hidden
                   className="shrink-0"
-                  fill="none"
-                  height="14"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  viewBox="0 0 16 16"
-                  width="14"
-                >
-                  <path d="M8 2v12M2 8h12" strokeLinecap="round" />{" "}
-                </svg>
+                  size={14}
+                  strokeWidth={1.75}
+                />
                 <span className="truncate">{t.newConversation}</span>
               </button>
 
@@ -792,19 +652,12 @@ export function Sidebar({
                 type="button"
               >
                 <span className="flex min-w-0 items-center gap-2">
-                  <svg
+                  <Clock
                     aria-hidden
                     className="shrink-0"
-                    fill="none"
-                    height="14"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    viewBox="0 0 16 16"
-                    width="14"
-                  >
-                    <circle cx="8" cy="8" r="6" />
-                    <path d="M8 5v3.2l2 1.2" strokeLinecap="round" />
-                  </svg>
+                    size={14}
+                    strokeWidth={1.75}
+                  />
                   <span className="truncate">{t.needsYou}</span>
                 </span>
                 {pendingGates.length > 0 ? (
@@ -825,19 +678,12 @@ export function Sidebar({
                 onClick={() => navigate({ kind: "tasks" })}
                 type="button"
               >
-                <svg
+                <CheckSquare
                   aria-hidden
                   className="shrink-0"
-                  fill="none"
-                  height="14"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  viewBox="0 0 16 16"
-                  width="14"
-                >
-                  <rect height="11" rx="2" width="11" x="2.5" y="2.5" />
-                  <path d="M5.5 6h5M5.5 9.5h3.5" strokeLinecap="round" />
-                </svg>
+                  size={14}
+                  strokeWidth={1.75}
+                />
                 <span className="truncate">{t.tasks}</span>
               </button>
 
@@ -924,20 +770,14 @@ export function Sidebar({
                           onClick={() => toggleProject(ws.id)}
                           type="button"
                         >
-                          <svg
+                          <ChevronRight
                             aria-hidden
                             className={`shrink-0 text-ink-muted transition-transform ${
                               expanded ? "rotate-90" : ""
                             }`}
-                            fill="none"
-                            height="12"
-                            stroke="currentColor"
-                            strokeWidth="1.6"
-                            viewBox="0 0 16 16"
-                            width="12"
-                          >
-                            <path d="M6 4l4 4-4 4" strokeLinecap="round" />
-                          </svg>
+                            size={12}
+                            strokeWidth={1.75}
+                          />
                           <span className="truncate">{ws.name}</span>
                         </button>
                       )}
@@ -959,22 +799,34 @@ export function Sidebar({
                         {
                           id: "new-thread",
                           label: t.newConversation,
+                          icon: (
+                            <Plus aria-hidden size={13} strokeWidth={1.75} />
+                          ),
                           onSelect: () =>
                             navigate({ kind: "start", workspaceId: ws.id }),
                         },
                         {
                           id: "rename",
                           label: t.renameProject,
+                          icon: (
+                            <Pencil aria-hidden size={13} strokeWidth={1.75} />
+                          ),
                           onSelect: () => setRenaming(ws.id),
                         },
                         {
                           id: "manage-team",
                           label: t.manageTeam,
+                          icon: (
+                            <Users aria-hidden size={13} strokeWidth={1.75} />
+                          ),
                           onSelect: manageTeam,
                         },
                         {
                           id: "remove",
                           label: t.removeProject,
+                          icon: (
+                            <Trash2 aria-hidden size={13} strokeWidth={1.75} />
+                          ),
                           destructive: true,
                           separatorBefore: true,
                           onSelect: () => void removeProject(ws),
@@ -1033,6 +885,13 @@ export function Sidebar({
                             {
                               id: "add",
                               label: `+ ${t.addAgentToThread}`,
+                              icon: (
+                                <UserPlus
+                                  aria-hidden
+                                  size={13}
+                                  strokeWidth={1.75}
+                                />
+                              ),
                               onSelect: () => {
                                 if (!row) return
                                 const rect = row.getBoundingClientRect()
@@ -1064,11 +923,25 @@ export function Sidebar({
                               id: "rename",
                               separatorBefore: true,
                               label: t.renameConversation,
+                              icon: (
+                                <Pencil
+                                  aria-hidden
+                                  size={13}
+                                  strokeWidth={1.75}
+                                />
+                              ),
                               onSelect: () => setEditing(id),
                             },
                             {
                               id: "delete",
                               label: t.deleteConversation,
+                              icon: (
+                                <Trash2
+                                  aria-hidden
+                                  size={13}
+                                  strokeWidth={1.75}
+                                />
+                              ),
                               destructive: true,
                               disabled: !next,
                               onSelect: () => {
@@ -1336,7 +1209,7 @@ export function Sidebar({
                                       key={thread.id}
                                     >
                                       <button
-                                        className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-between bg-transparent pl-5 pr-2 text-left text-[12.5px]"
+                                        className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-between bg-transparent pl-5 pr-7 text-left text-[12.5px]"
                                         data-active={active}
                                         data-testid={`nav-thread-${thread.id}`}
                                         onClick={() =>
@@ -1392,6 +1265,13 @@ export function Sidebar({
                                           {
                                             id: "delete",
                                             label: t.deleteThread,
+                                            icon: (
+                                              <Trash2
+                                                aria-hidden
+                                                size={13}
+                                                strokeWidth={1.75}
+                                              />
+                                            ),
                                             destructive: true,
                                             onSelect: () =>
                                               void deleteThread(thread, active),

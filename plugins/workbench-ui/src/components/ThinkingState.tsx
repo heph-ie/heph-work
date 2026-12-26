@@ -1,3 +1,4 @@
+import { Globe } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 
@@ -133,21 +134,12 @@ export function ThinkingState({
         <div className="flex flex-col gap-1.5 pl-[0.5px]">
           {trimmedStep.length > 0 ? (
             <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-secondary">
-              <svg
+              <Globe
                 aria-hidden
-                className="h-3 w-3 shrink-0 text-ink-muted"
-                fill="none"
-                stroke="currentColor"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={1.5}
-                viewBox="0 0 16 16"
-              >
-                <circle cx="8" cy="8" r="5.5" />
-                <path d="M2.8 8h10.4" />
-                <path d="M8 2.5a8.5 8.5 0 0 1 0 11" />
-                <path d="M8 2.5a8.5 8.5 0 0 0 0 11" />
-              </svg>
+                className="shrink-0 text-ink-muted"
+                size={12}
+                strokeWidth={1.75}
+              />
               <span className="truncate">{trimmedStep}</span>
             </div>
           ) : null}

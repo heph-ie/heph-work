@@ -4,6 +4,15 @@ import type {
   HostToolsPolicy,
   PermissionPolicy,
 } from "@heph/protocol"
+import {
+  Check,
+  Eye,
+  Pencil,
+  Shield,
+  ShieldAlert,
+  SlidersHorizontal,
+  Zap,
+} from "lucide-react"
 import { type ReactNode, useEffect, useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -43,131 +52,24 @@ function readResolution(gate: DecisionGate): {
 function PresetIcon({ policy }: { policy: PermissionPolicy }): ReactNode {
   if (policy === "readonly") return <AccessLevelIcon level={policy} />
   if (policy === "ask") {
-    return (
-      <svg
-        aria-hidden
-        fill="none"
-        height="14"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-        width="14"
-      >
-        <path
-          d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
-          strokeLinejoin="round"
-        />
-      </svg>
-    )
+    return <Shield aria-hidden size={14} strokeWidth={1.75} />
   }
   if (policy === "accept_edits") {
-    return (
-      <svg
-        aria-hidden
-        fill="none"
-        height="14"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-        width="14"
-      >
-        <path d="M3 5h10M3 8h10M3 11h10" strokeLinecap="round" />
-        <circle cx="5.5" cy="5" fill="currentColor" r="1.2" />
-        <circle cx="10.5" cy="8" fill="currentColor" r="1.2" />
-        <circle cx="7" cy="11" fill="currentColor" r="1.2" />
-      </svg>
-    )
+    return <SlidersHorizontal aria-hidden size={14} strokeWidth={1.75} />
   }
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="14"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-      width="14"
-    >
-      <path
-        d="M9 1.8L3.8 8.8H8L7 14.2L12.2 7.2H8L9 1.8Z"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
+  return <Zap aria-hidden size={14} strokeWidth={1.75} />
 }
 
 function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
   switch (level) {
     case "readonly":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M1.8 8s2.2-4 6.2-4 6.2 4 6.2 4-2.2 4-6.2 4-6.2-4-6.2-4Z"
-            strokeLinejoin="round"
-          />
-          <circle cx="8" cy="8" r="1.8" />
-        </svg>
-      )
+      return <Eye aria-hidden size={13} strokeWidth={1.75} />
     case "ask":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
-            strokeLinejoin="round"
-          />
-          <path d="M8 5.6v2.8M8 10.6h.01" strokeLinecap="round" />
-        </svg>
-      )
+      return <ShieldAlert aria-hidden size={13} strokeWidth={1.75} />
     case "accept_edits":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.2l-7.2 7.2-3 .8.8-3 7.2-7.2Z"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )
+      return <Pencil aria-hidden size={13} strokeWidth={1.75} />
     case "full_access":
-      return (
-        <svg
-          aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M9 1.8L3.8 8.8H8L7 14.2L12.2 7.2H8L9 1.8Z"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )
+      return <Zap aria-hidden size={13} strokeWidth={1.75} />
   }
 }
 
@@ -590,21 +492,11 @@ export function SettingsPermissionsView() {
                                 aria-hidden
                                 className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-accent text-accent-fg"
                               >
-                                <svg
+                                <Check
                                   aria-hidden
-                                  fill="none"
-                                  height="10"
-                                  stroke="currentColor"
-                                  strokeWidth="2"
-                                  viewBox="0 0 12 12"
-                                  width="10"
-                                >
-                                  <path
-                                    d="M2.5 6.2L5 8.6L9.5 3.6"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                  />
-                                </svg>
+                                  size={10}
+                                  strokeWidth={1.75}
+                                />
                               </span>
                             ) : null}
                           </div>

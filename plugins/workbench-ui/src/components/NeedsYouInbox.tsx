@@ -4,9 +4,18 @@ import type {
   NormalizedGateOption,
 } from "@heph/protocol"
 import { normalizeGateOption } from "@heph/protocol"
+import {
+  FileText,
+  Inbox,
+  MessageSquare,
+  PanelLeft,
+  Search,
+  ShieldAlert,
+} from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { isMacDesktop } from "../lib/desktop.js"
 import { formatRelativeTime } from "../lib/format.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { upsertEntity } from "../lib/project-helpers.js"
@@ -155,21 +164,12 @@ function GateCategoryIcon({ kind }: { kind: DecisionGate["kind"] }) {
         className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-status-warn text-status-warn-fg"
         data-gate-kind={kind}
       >
-        <svg
+        <ShieldAlert
           aria-hidden
-          fill="none"
-          height="13"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          viewBox="0 0 16 16"
-          width="13"
-        >
-          <path
-            d="M8 2.2L13 4.2V7.8C13 10.9 10.9 13.1 8 14C5.1 13.1 3 10.9 3 7.8V4.2L8 2.2Z"
-            strokeLinejoin="round"
-          />
-          <path d="M8 5.8V8.4M8 10.6H8.01" strokeLinecap="round" />
-        </svg>
+          className="shrink-0"
+          size={13}
+          strokeWidth={1.75}
+        />
       </span>
     )
   }
@@ -179,37 +179,24 @@ function GateCategoryIcon({ kind }: { kind: DecisionGate["kind"] }) {
       className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent-text"
       data-gate-kind={kind}
     >
-      <svg
+      <MessageSquare
         aria-hidden
-        fill="none"
-        height="13"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-        width="13"
-      >
-        <path
-          d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v5.1a1.7 1.7 0 0 1-1.7 1.7H7.2l-2.8 2.3V11H4.7A1.7 1.7 0 0 1 3 9.3V4.2Z"
-          strokeLinejoin="round"
-        />
-      </svg>
+        className="shrink-0"
+        size={13}
+        strokeWidth={1.75}
+      />
     </span>
   )
 }
 
 function SearchIcon() {
   return (
-    <svg
+    <Search
       aria-hidden
-      className="pointer-events-none h-3.5 w-3.5 shrink-0 text-ink-muted"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-    >
-      <circle cx="7.2" cy="7.2" r="4.6" />
-      <path d="M10.8 10.8L13.6 13.6" strokeLinecap="round" />
-    </svg>
+      className="pointer-events-none shrink-0 text-ink-muted"
+      size={14}
+      strokeWidth={1.75}
+    />
   )
 }
 
@@ -676,16 +663,12 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             title={artifact.uri}
             type="button"
           >
-            <svg
+            <FileText
               aria-hidden
-              className="h-3 w-3 shrink-0 text-ink-muted"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              viewBox="0 0 16 16"
-            >
-              <path d="M4 2.5h5l3 3v8H4v-11Z" strokeLinejoin="round" />
-            </svg>
+              className="shrink-0 text-ink-muted"
+              size={12}
+              strokeWidth={1.75}
+            />
             <span className="truncate font-mono text-[11px] text-ink-primary">
               {artifact.label}
             </span>
@@ -764,18 +747,12 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
           data-testid="needs-you-empty"
         >
           <span className="inline-flex h-10 w-10 items-center justify-center rounded-[10px] bg-subtle text-ink-muted">
-            <svg
+            <Inbox
               aria-hidden
-              fill="none"
-              height="20"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              viewBox="0 0 24 24"
-              width="20"
-            >
-              <rect height="14" rx="2.5" width="18" x="3" y="5" />
-              <path d="M3 13h5l1.5 2.5h5L16 13h5" strokeLinecap="round" />
-            </svg>
+              className="shrink-0"
+              size={20}
+              strokeWidth={1.75}
+            />
           </span>
           <span>{emptyMessage}</span>
         </div>
@@ -792,7 +769,11 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     >
       {/* Left queue rail */}
       <div className="flex min-h-0 flex-col border-r border-hairline">
-        <div className="flex h-[46px] shrink-0 items-center justify-between gap-2 px-3.5">
+        <div
+          className={`flex h-[46px] shrink-0 items-center justify-between gap-2 pr-3.5 ${
+            isMacDesktop() ? "app-drag" : ""
+          } ${isMacDesktop() && sidebarCollapsed ? "pl-[76px]" : "pl-3.5"}`}
+        >
           <div className="flex items-center gap-2">
             {sidebarCollapsed ? (
               <button
@@ -803,18 +784,12 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 title={t.sidebarExpand}
                 type="button"
               >
-                <svg
+                <PanelLeft
                   aria-hidden
-                  fill="none"
-                  height="15"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  viewBox="0 0 16 16"
-                  width="15"
-                >
-                  <rect height="11" rx="2" width="12" x="2" y="2.5" />
-                  <path d="M6 2.5v11" />
-                </svg>
+                  className="shrink-0"
+                  size={15}
+                  strokeWidth={1.75}
+                />
               </button>
             ) : null}
             <div className="flex items-baseline gap-1.5">

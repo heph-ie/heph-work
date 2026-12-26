@@ -1,42 +1,10 @@
+import { PanelLeft, Search } from "lucide-react"
 import type { ReactNode } from "react"
 import { useMemo } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { isMacDesktop } from "../lib/desktop.js"
 import { createStore } from "../stores.js"
-
-function ExpandSidebarIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="15"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="15"
-    >
-      <rect height="11" rx="2" width="12" x="2" y="2.5" />
-      <path d="M6 2.5v11" />
-    </svg>
-  )
-}
-
-function SearchIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="14"
-      stroke="currentColor"
-      strokeWidth="1.45"
-      viewBox="0 0 16 16"
-      width="14"
-    >
-      <circle cx="7.2" cy="7.2" r="4.8" />
-      <path d="M11 11l3 3" strokeLinecap="round" />
-    </svg>
-  )
-}
 
 /**
  * Single 46px borderless-feeling sheet header (App Shell Inset).
@@ -82,34 +50,39 @@ export function SheetHeader({
   const offline = daemon.state === "auth_failed" || daemon.state === "offline"
   const isThreadRoute = route?.kind === "channel" || route?.kind === "dm"
   const chromeReserveWidth =
-    inspector !== null ? "w-0" : isThreadRoute ? "w-[96px]" : "w-[36px]"
+    inspector !== null ? "w-5" : isThreadRoute ? "w-[116px]" : "w-[56px]"
 
+  const macDesktop = isMacDesktop()
   return (
     <header
-      className={`flex h-[46px] shrink-0 items-center justify-between gap-2 overflow-hidden px-5 ${borderless ? "" : "border-b border-hairline"}`}
+      className={`flex h-[46px] shrink-0 items-center justify-between gap-2 overflow-hidden ${
+        macDesktop ? "app-drag" : ""
+      } ${
+        macDesktop && sidebarCollapsed ? "pl-[76px]" : "pl-5"
+      } ${borderless ? "" : "border-b border-hairline"}`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-x-auto [scrollbar-width:none]">
         {sidebarCollapsed ? (
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               aria-label={t.sidebarExpand}
-              className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="sidebar-toggle"
               onClick={() => shellLayout?.toggleSidebar()}
               title={t.sidebarExpand}
               type="button"
             >
-              <ExpandSidebarIcon />
+              <PanelLeft aria-hidden size={15} strokeWidth={1.75} />
             </button>
             <button
               aria-label={t.search}
-              className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="header-search-button"
               onClick={() => setCommandMenuOpen(true)}
-              title={t.search}
+              title={`${t.search} (⌘K)`}
               type="button"
             >
-              <SearchIcon />
+              <Search aria-hidden size={15} strokeWidth={1.75} />
             </button>
           </div>
         ) : null}
@@ -139,7 +112,7 @@ export function SheetHeader({
           </span>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center">
+      <div className="flex h-full shrink-0 items-center">
         <div className="flex shrink-0 items-center gap-2">
           {topbarPills.map((pill) => (
             <button
@@ -186,7 +159,7 @@ export function SheetHeader({
         </div>
         <div
           aria-hidden
-          className={`chrome-reserve shrink-0 ${chromeReserveWidth}`}
+          className={`app-no-drag chrome-reserve h-full shrink-0 ${chromeReserveWidth}`}
           data-testid="sheet-header-chrome-reserve"
         />
       </div>

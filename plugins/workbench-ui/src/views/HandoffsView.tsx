@@ -5,6 +5,7 @@ import type {
   Message,
   Turn,
 } from "@heph/protocol"
+import { Check, Route, X } from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -659,22 +660,12 @@ function delegationStatusBadge(
 
 function EmptyDelegationsMark() {
   return (
-    <svg
+    <Route
       aria-hidden
-      className="text-ink-muted"
-      fill="none"
-      height="28"
-      opacity="0.65"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeWidth="1.35"
-      viewBox="0 0 32 24"
-      width="32"
-    >
-      <circle cx="6" cy="7" r="3" />
-      <circle cx="26" cy="17" r="3" />
-      <path d="M9 7c7 0 7 10 14 10" strokeDasharray="2.5 2.5" />
-    </svg>
+      className="text-ink-muted opacity-65"
+      size={28}
+      strokeWidth={1.75}
+    />
   )
 }
 
@@ -696,33 +687,24 @@ function formatClockTime(iso: string | undefined): string {
 function NodeStatusMark({ kind }: { kind: StatusKind }) {
   if (kind === "done") {
     return (
-      <svg
+      <Check
         aria-hidden="true"
         className="h-3.5 w-3.5 shrink-0"
-        fill="none"
-        stroke="var(--status-done-dot)"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.8"
-        viewBox="0 0 16 16"
-      >
-        <path d="M3.5 8.5L6.5 11.5L12.5 4.75" />
-      </svg>
+        color="var(--status-done-dot)"
+        size={14}
+        strokeWidth={1.75}
+      />
     )
   }
   if (kind === "failed") {
     return (
-      <svg
+      <X
         aria-hidden="true"
         className="h-3.5 w-3.5 shrink-0"
-        fill="none"
-        stroke="var(--status-fail-dot)"
-        strokeLinecap="round"
-        strokeWidth="1.8"
-        viewBox="0 0 16 16"
-      >
-        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-      </svg>
+        color="var(--status-fail-dot)"
+        size={14}
+        strokeWidth={1.75}
+      />
     )
   }
   const dotVar =

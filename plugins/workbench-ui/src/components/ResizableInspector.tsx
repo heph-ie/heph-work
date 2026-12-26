@@ -1,3 +1,12 @@
+import {
+  Activity,
+  ChevronDown,
+  FileDiff,
+  GitBranch,
+  PanelLeft,
+  Users,
+  X,
+} from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
@@ -77,94 +86,55 @@ type BuiltInTab = "diff" | "activity" | "team" | "subagent"
 
 function TabIcon({
   kind,
-  className = "h-[15px] w-[15px] shrink-0",
+  size = 15,
+  className = "shrink-0",
 }: {
   kind: BuiltInTab | "plugin"
+  size?: number
   className?: string
 }) {
   if (kind === "diff") {
     return (
-      <svg
-        aria-hidden="true"
+      <FileDiff
+        aria-hidden
         className={className}
-        fill="none"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-      >
-        <path d="M5 3v10M11 3v10M3 6h4M9 10h4" />
-      </svg>
+        size={size}
+        strokeWidth={1.75}
+      />
     )
   }
   if (kind === "activity") {
     return (
-      <svg
-        aria-hidden="true"
+      <Activity
+        aria-hidden
         className={className}
-        fill="none"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-      >
-        <path d="M2 8h2.5l2-4.5 3 9 2-4.5H14" />
-      </svg>
+        size={size}
+        strokeWidth={1.75}
+      />
     )
   }
   if (kind === "team") {
     return (
-      <svg
-        aria-hidden="true"
-        className={className}
-        fill="none"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-      >
-        <circle cx="6" cy="5.5" r="2.2" />
-        <path d="M2.5 13c.4-2.1 1.7-3.2 3.5-3.2s3.1 1.1 3.5 3.2" />
-        <circle cx="11.2" cy="6.2" r="1.7" />
-        <path d="M10.5 10c1.4.2 2.4 1.2 2.8 3" />
-      </svg>
+      <Users aria-hidden className={className} size={size} strokeWidth={1.75} />
     )
   }
   if (kind === "subagent") {
     return (
-      <svg
-        aria-hidden="true"
+      <GitBranch
+        aria-hidden
         className={className}
-        fill="none"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-        viewBox="0 0 16 16"
-      >
-        <circle cx="4.5" cy="4.5" r="2" />
-        <circle cx="11.5" cy="11.5" r="2" />
-        <path d="M6.5 4.5h2a3 3 0 0 1 3 3v2" />
-      </svg>
+        size={size}
+        strokeWidth={1.75}
+      />
     )
   }
   return (
-    <svg
-      aria-hidden="true"
+    <PanelLeft
+      aria-hidden
       className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-    >
-      <rect height="10" rx="2" width="10" x="3" y="3" />
-      <path d="M6.5 3v10" />
-    </svg>
+      size={size}
+      strokeWidth={1.75}
+    />
   )
 }
 
@@ -514,7 +484,7 @@ export function ResizableInspector({
             className="h-1.5 w-1.5 rounded-full bg-accent"
           />
         ) : (
-          <TabIcon className="h-[13px] w-[13px] shrink-0" kind="subagent" />
+          <TabIcon kind="subagent" size={13} />
         ),
         onSelect: () => {
           setActivePluginTabId(null)
@@ -569,10 +539,7 @@ export function ResizableInspector({
         <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span className="inline-flex shrink-0 items-center text-ink-secondary">
-              <TabIcon
-                className="h-[14px] w-[14px] shrink-0"
-                kind={activeTabMeta.iconKind}
-              />
+              <TabIcon kind={activeTabMeta.iconKind} size={14} />
             </span>
             <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink-primary">
               {activeTabMeta.label}
@@ -591,18 +558,12 @@ export function ResizableInspector({
                           ? inspector.title
                           : t.subagent)}
                     </span>
-                    <svg
-                      aria-hidden="true"
-                      className="h-3 w-3 shrink-0 opacity-70"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="1.6"
-                      viewBox="0 0 16 16"
-                    >
-                      <path d="M4.5 6.5 8 10l3.5-3.5" />
-                    </svg>
+                    <ChevronDown
+                      aria-hidden
+                      className="shrink-0 opacity-70"
+                      size={12}
+                      strokeWidth={1.75}
+                    />
                   </span>
                 }
                 triggerClassName="shrink-0 rounded-[6px]"
@@ -734,17 +695,12 @@ export function ResizableInspector({
               title={t.close}
               type="button"
             >
-              <svg
-                aria-hidden="true"
-                className="h-3.5 w-3.5"
-                fill="none"
-                stroke="currentColor"
-                strokeLinecap="round"
-                strokeWidth="1.6"
-                viewBox="0 0 16 16"
-              >
-                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-              </svg>
+              <X
+                aria-hidden
+                className="shrink-0"
+                size={14}
+                strokeWidth={1.75}
+              />
             </button>
           </div>
         </div>

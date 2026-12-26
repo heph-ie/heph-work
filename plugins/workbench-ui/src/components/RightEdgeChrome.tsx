@@ -1,65 +1,8 @@
+import { PanelRight, Settings, Terminal } from "lucide-react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { isSubagentThread } from "../lib/project-helpers.js"
 import { Button } from "../primitives/Button.js"
-
-function TerminalIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="14"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.45"
-      viewBox="0 0 16 16"
-      width="14"
-    >
-      <rect height="11" rx="2" width="12" x="2" y="2.5" />
-      <path d="M5 6.5 7 8.5 5 10.5M8.5 10.5h2.5" />
-    </svg>
-  )
-}
-
-function InspectorPanelIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="14"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.45"
-      viewBox="0 0 16 16"
-      width="14"
-    >
-      <rect height="11" rx="2" width="12" x="2" y="2.5" />
-      <path d="M10 2.5v11" />
-    </svg>
-  )
-}
-
-function SettingsGearIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="14"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="14"
-    >
-      <circle cx="8" cy="8" r="2.2" />
-      <path
-        d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
 
 /**
  * Persistent top-right utility chrome (`[>_] [◫] [⚙]`) pinned to the outer
@@ -217,7 +160,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
 
   return (
     <div
-      className="pointer-events-auto absolute right-[16px] top-[8px] z-30 flex h-[46px] items-center gap-1"
+      className="app-no-drag pointer-events-auto absolute right-[16px] top-[8px] z-30 flex h-[46px] items-center gap-1"
       data-testid="right-edge-chrome"
     >
       {showTerminalToggle ? (
@@ -233,7 +176,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
           title={t.toggleTerminal}
           variant="ghost"
         >
-          <TerminalIcon />
+          <Terminal aria-hidden size={15} strokeWidth={1.75} />
         </Button>
       ) : null}
       {showInspectorToggle ? (
@@ -249,7 +192,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
           title={t.toggleInspector}
           variant="ghost"
         >
-          <InspectorPanelIcon />
+          <PanelRight aria-hidden size={15} strokeWidth={1.75} />
         </Button>
       ) : null}
       <Button
@@ -265,7 +208,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
         title={t.settings}
         variant="ghost"
       >
-        <SettingsGearIcon />
+        <Settings aria-hidden size={15} strokeWidth={1.75} />
         {daemonAlert ? (
           <span
             aria-hidden

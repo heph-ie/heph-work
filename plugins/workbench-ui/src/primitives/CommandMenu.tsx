@@ -1,3 +1,4 @@
+import { Search } from "lucide-react"
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react"
 import { isImeCompositionKey } from "../lib/ime.js"
 
@@ -193,26 +194,12 @@ export function CommandMenu({
         role="dialog"
       >
         <div className="flex items-center gap-2.5 border-b border-hairline px-3.5">
-          <svg
-            aria-hidden="true"
+          <Search
+            aria-hidden
             className="h-4 w-4 shrink-0 text-ink-muted"
-            fill="none"
-            viewBox="0 0 16 16"
-          >
-            <circle
-              cx="7.25"
-              cy="7.25"
-              r="4.75"
-              stroke="currentColor"
-              strokeWidth="1.4"
-            />
-            <path
-              d="M10.75 10.75L13.75 13.75"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeWidth="1.4"
-            />
-          </svg>
+            size={16}
+            strokeWidth={1.75}
+          />
           <input
             className="h-11 flex-1 bg-transparent text-[14px] text-ink-primary outline-none placeholder:text-ink-placeholder"
             data-bare-input=""

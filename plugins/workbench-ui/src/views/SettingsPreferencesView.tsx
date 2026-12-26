@@ -1,3 +1,4 @@
+import { Monitor, Moon, Sun } from "lucide-react"
 import type { ReactNode } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
 import { DEFAULT_PREFERENCES } from "../lib/preferences.js"
@@ -78,59 +79,6 @@ export function PreferenceRow({
   )
 }
 
-function MonitorIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <rect height="9" rx="1.5" width="12" x="2" y="2.5" />
-      <path d="M5.5 13.5h5M8 11.5v2" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-function SunIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <circle cx="8" cy="8" r="2.8" />
-      <path
-        d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
-
-function MoonIcon() {
-  return (
-    <svg
-      aria-hidden
-      fill="none"
-      height="13"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      viewBox="0 0 16 16"
-      width="13"
-    >
-      <path d="M13.2 9.6A5.4 5.4 0 0 1 6.4 2.8a5.4 5.4 0 1 0 6.8 6.8Z" />
-    </svg>
-  )
-}
-
 export function SettingsPreferencesView() {
   const {
     preferences,
@@ -191,17 +139,17 @@ export function SettingsPreferencesView() {
               {
                 value: "system",
                 label: t.themeSystem,
-                icon: <MonitorIcon />,
+                icon: <Monitor aria-hidden size={13} strokeWidth={1.75} />,
               },
               {
                 value: "light",
                 label: t.themeLight,
-                icon: <SunIcon />,
+                icon: <Sun aria-hidden size={13} strokeWidth={1.75} />,
               },
               {
                 value: "dark",
                 label: t.themeDark,
-                icon: <MoonIcon />,
+                icon: <Moon aria-hidden size={13} strokeWidth={1.75} />,
               },
             ]}
             value={theme.mode}

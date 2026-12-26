@@ -1,3 +1,4 @@
+import { ChevronDown, Plus, Terminal, X } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { Button } from "../primitives/Button.js"
@@ -43,74 +44,6 @@ function persistHeight(height: number): void {
   } catch {
     // Ignore storage quota or private-mode restrictions.
   }
-}
-
-function TerminalTabIcon({ active }: { active: boolean }) {
-  return (
-    <svg
-      aria-hidden="true"
-      className={`h-3 w-3 shrink-0 ${
-        active ? "text-ink-primary" : "text-ink-muted"
-      }`}
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-    >
-      <path d="M3 5l3 3-3 3M8 11h5" />
-    </svg>
-  )
-}
-
-function TabCloseIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-2.5 w-2.5"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeWidth="1.6"
-      viewBox="0 0 16 16"
-    >
-      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-    </svg>
-  )
-}
-
-function PlusIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-3.5 w-3.5"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-    >
-      <path d="M8 3.5v9M3.5 8h9" />
-    </svg>
-  )
-}
-
-function ChevronDownIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-3.5 w-3.5"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.5"
-      viewBox="0 0 16 16"
-    >
-      <path d="M4 6l4 4 4-4" />
-    </svg>
-  )
 }
 
 /**
@@ -268,7 +201,14 @@ export function BottomTerminalDrawer({
                         role="tab"
                         type="button"
                       >
-                        <TerminalTabIcon active={isActive} />
+                        <Terminal
+                          aria-hidden
+                          className={`shrink-0 ${
+                            isActive ? "text-ink-primary" : "text-ink-muted"
+                          }`}
+                          size={12}
+                          strokeWidth={1.75}
+                        />
                         <span className="truncate">{label}</span>
                       </button>
                       <button
@@ -285,7 +225,12 @@ export function BottomTerminalDrawer({
                         }}
                         type="button"
                       >
-                        <TabCloseIcon />
+                        <X
+                          aria-hidden
+                          className="shrink-0"
+                          size={10}
+                          strokeWidth={1.75}
+                        />
                       </button>
                     </div>
                   )
@@ -299,7 +244,12 @@ export function BottomTerminalDrawer({
                 size="icon-sm"
                 variant="ghost"
               >
-                <PlusIcon />
+                <Plus
+                  aria-hidden
+                  className="shrink-0"
+                  size={14}
+                  strokeWidth={1.75}
+                />
               </Button>
             </div>
 
@@ -320,7 +270,12 @@ export function BottomTerminalDrawer({
                 size="icon-sm"
                 variant="ghost"
               >
-                <ChevronDownIcon />
+                <ChevronDown
+                  aria-hidden
+                  className="shrink-0"
+                  size={14}
+                  strokeWidth={1.75}
+                />
               </Button>
             </div>
           </div>

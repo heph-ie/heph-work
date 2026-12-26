@@ -2,6 +2,7 @@ import type { Workspace } from "@heph/protocol"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
+import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
   PRESET_LABELS,
@@ -154,20 +155,29 @@ export function OnboardingView({
       setSubmitting(false)
     }
   }
+  const macDesktop = isMacDesktop()
   return (
     <div
-      className="flex h-screen min-h-0 bg-canvas p-2"
+      className="flex h-screen min-h-0 flex-col bg-canvas p-2"
       data-testid="onboarding-view"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
         {/* Subtle inset breadcrumb bar for Onboarding */}
-        <header className="flex h-[44px] shrink-0 items-center justify-between border-b border-hairline px-5 text-[12px]">
+        <header
+          className={`flex h-[46px] shrink-0 items-center justify-between border-b border-hairline pr-5 text-[12px] ${
+            macDesktop ? "app-drag pl-[84px]" : "pl-5"
+          }`}
+        >
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 font-semibold tracking-[-0.015em] text-ink-primary">
-              <OnboardingBrandMark />
-              <span>{t.appName}</span>
-            </span>
-            <span className="text-ink-placeholder">/</span>
+            {!macDesktop ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 font-semibold tracking-[-0.015em] text-ink-primary">
+                  <OnboardingBrandMark />
+                  <span>{t.appName}</span>
+                </span>
+                <span className="text-ink-placeholder">/</span>
+              </>
+            ) : null}
             <span className="font-medium text-ink-secondary">
               {t.gettingStarted}
             </span>

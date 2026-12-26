@@ -6,6 +6,7 @@ import type {
   Workspace,
   Worktree,
 } from "@heph/protocol"
+import { ChevronDown, Folder, GitBranch } from "lucide-react"
 import { useEffect, useReducer, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
@@ -84,18 +85,7 @@ const menu =
   "absolute z-50 max-h-[36vh] w-64 overflow-auto rounded-xl border border-hairline bg-surface p-1.5 text-[13px] text-ink-primary shadow-[var(--shadow-popover)]"
 const row =
   "flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover"
-const chevron = (
-  <svg
-    aria-hidden
-    width="12"
-    height="12"
-    viewBox="0 0 12 12"
-    fill="none"
-    stroke="currentColor"
-  >
-    <path d="m3 5 3 3 3-3" />
-  </svg>
-)
+const chevron = <ChevronDown aria-hidden size={12} strokeWidth={1.75} />
 
 export function StartPageView({
   workspaceId,
@@ -160,16 +150,7 @@ export function StartPageView({
                 aria-expanded={open}
                 onClick={() => setOpen(!open)}
               >
-                <svg
-                  aria-hidden
-                  width="15"
-                  height="15"
-                  viewBox="0 0 16 16"
-                  stroke="currentColor"
-                  fill="none"
-                >
-                  <path d="M2 4q0-1 1-1h4l2 2h4q1 0 1 1v6q0 1-1 1H3q-1 0-1-1Z" />
-                </svg>
+                <Folder aria-hidden size={15} strokeWidth={1.75} />
                 {workspace.name}
                 {chevron}
               </button>
@@ -536,19 +517,7 @@ function ProjectDraft({
       className="mr-auto inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary disabled:cursor-not-allowed disabled:opacity-50 aria-pressed:bg-[var(--m-teal)]/15 aria-pressed:text-[var(--m-teal)]"
       onClick={() => setUseWorktree(!useWorktree)}
     >
-      <svg
-        aria-hidden
-        width="14"
-        height="14"
-        viewBox="0 0 16 16"
-        stroke="currentColor"
-        fill="none"
-        strokeWidth="1.4"
-      >
-        <circle cx="4" cy="12" r="2" />
-        <circle cx="12" cy="4" r="2" />
-        <path d="M4 10V2m0 8q8 0 8-4" />
-      </svg>
+      <GitBranch aria-hidden size={14} strokeWidth={1.75} />
       {t.startPageWorktree}
     </button>
   )
