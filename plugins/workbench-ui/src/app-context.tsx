@@ -49,10 +49,10 @@ export type {
 export type SidebarMode = "main" | "settings"
 
 export const SIDEBAR_WIDTH_STORAGE_KEY = "heph.sidebarWidth"
-export const SIDEBAR_WIDTH_MIN = 200
-export const SIDEBAR_WIDTH_DEFAULT = 260
+export const SIDEBAR_WIDTH_MIN = 224
+export const SIDEBAR_WIDTH_DEFAULT = 280
 export const SIDEBAR_WIDTH_MAX = 420
-export const SIDEBAR_COMPACT_THRESHOLD = 236
+export const SIDEBAR_COMPACT_THRESHOLD = 256
 export function clampSidebarWidth(width: number): number {
   return Number.isFinite(width)
     ? Math.min(
@@ -161,7 +161,7 @@ export interface AppContextValue {
   route: MainRoute | null
   navigate: (route: MainRoute) => void
   sidebarMode: SidebarMode
-  setSidebarMode: (mode: SidebarMode) => void
+  sidebarCollapsed: boolean
   inspector: InspectorState
   setInspector: (inspector: InspectorState) => void
   lastInspectorKind: "diff" | "activity" | "team"
@@ -354,7 +354,6 @@ export function AppProvider({
   >("diff")
   const [commandMenuOpen, setCommandMenuOpen] = useState(false)
   const [daemonSwitcherOpen, setDaemonSwitcherOpen] = useState(false)
-  const [sidebarMode, setSidebarMode] = useState<SidebarMode>("main")
   // Route lives in the shared NavService when one is supplied (plugin
   //-driven navigation); otherwise a local store keeps standalone renders
   // (tests, embedded views) working unchanged.
@@ -362,14 +361,13 @@ export function AppProvider({
   const routeStore = nav?.route ?? fallbackRoute
   const route = useStore(routeStore)
 
-  // Keep sidebar rail mode aligned with external route transitions
-  // (e.g. command palette, daemon chip, plugin `nav.setRoute`).
-  useEffect(() => {
-    if (route === null) {
-      return
-    }
-    setSidebarMode(isSettingsRoute(route) ? "settings" : "main")
-  }, [route])
+  const sidebarMode: SidebarMode = isSettingsRoute(route) ? "settings" : "main"
+  const expanded = useMemo(() => createStore(false), [])
+  const sidebarCollapsed = useStore(
+    sidebarMode === "settings"
+      ? expanded
+      : (shellLayout?.sidebarCollapsed ?? expanded),
+  )
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next)
@@ -648,7 +646,6 @@ export function AppProvider({
 
   const navigate = useCallback(
     (next: MainRoute) => {
-      setSidebarMode(isSettingsRoute(next) ? "settings" : "main")
       routeStore.set(() => next)
     },
     [routeStore],
@@ -676,7 +673,7 @@ export function AppProvider({
       route,
       navigate,
       sidebarMode,
-      setSidebarMode,
+      sidebarCollapsed,
       inspector,
       setInspector,
       lastInspectorKind,
@@ -715,6 +712,7 @@ export function AppProvider({
       route,
       navigate,
       sidebarMode,
+      sidebarCollapsed,
       inspector,
       setInspector,
       lastInspectorKind,

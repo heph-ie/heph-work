@@ -4,6 +4,7 @@ import type {
   NormalizedGateOption,
 } from "@heph/protocol"
 import { normalizeGateOption } from "@heph/protocol"
+import { EmptyState } from "@heph/ui"
 import {
   FileText,
   Inbox,
@@ -23,7 +24,6 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { SegmentedControl } from "../primitives/SegmentedControl.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
-import { createStore } from "../stores.js"
 import { SheetHeader } from "./SheetHeader.js"
 
 type InboxTab = "open" | "resolved"
@@ -211,6 +211,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   const {
     client,
     stores,
+    sidebarCollapsed,
     shellLayout,
     t,
     locale,
@@ -218,10 +219,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     setInspector,
     toast,
   } = useApp()
-  const fallbackCollapsed = useMemo(() => createStore(false), [])
-  const sidebarCollapsed = useStore(
-    shellLayout?.sidebarCollapsed ?? fallbackCollapsed,
-  )
   const gates = useStore(stores.gate)
   const workspaces = useStore(stores.workspace)
   const agents = useStore(stores.agent)
@@ -743,18 +740,13 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         />
 
         <div
-          className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-[13px] text-ink-muted"
+          className="flex flex-1 items-center justify-center"
           data-testid="needs-you-empty"
         >
-          <span className="inline-flex h-10 w-10 items-center justify-center rounded-[10px] bg-subtle text-ink-muted">
-            <Inbox
-              aria-hidden
-              className="shrink-0"
-              size={20}
-              strokeWidth={1.75}
-            />
-          </span>
-          <span>{emptyMessage}</span>
+          <EmptyState
+            icon={<Inbox size={24} strokeWidth={1.5} />}
+            title={emptyMessage}
+          />
         </div>
       </div>
     )

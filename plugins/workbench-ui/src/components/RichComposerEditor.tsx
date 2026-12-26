@@ -184,7 +184,7 @@ export function RichComposerEditor({ ref, ...props }: Props) {
         role: "textbox",
         "aria-multiline": "true",
         class:
-          "max-h-[160px] min-h-[40px] w-full overflow-y-auto whitespace-pre-wrap text-[14px] leading-[1.5] text-ink-primary outline-none",
+          "max-h-[160px] min-h-[40px] w-full overflow-y-auto whitespace-pre-wrap text-[14.5px] leading-[1.55] text-ink-primary outline-none",
       },
       handleDOMEvents: {
         keydown(_, event) {

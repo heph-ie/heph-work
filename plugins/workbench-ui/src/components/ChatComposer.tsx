@@ -50,6 +50,10 @@ import {
   type RichComposerHandle,
 } from "./RichComposerEditor.js"
 
+const menuSurface =
+  "absolute bottom-full left-0 right-0 z-30 mb-2 rounded-[10px] border border-hairline bg-surface p-1 shadow-popover max-h-[260px] overflow-y-auto"
+const menuHeading = "px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-ink-muted"
+
 const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
 
 function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
@@ -1645,15 +1649,13 @@ export function ChatComposer({
           )}
           {mentionCandidates.length > 0 ? (
             <div
-              className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-[10px] bg-surface p-1 shadow-sheet"
+              className={menuSurface}
               data-testid="mention-menu"
               role="listbox"
             >
               {agentMentions.length > 0 ? (
                 <>
-                  <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-muted">
-                    {t.agents}
-                  </div>
+                  <div className={menuHeading}>{t.agents}</div>
                   {agentMentions.map((mention, index) => {
                     const selected =
                       index ===
@@ -1684,7 +1686,7 @@ export function ChatComposer({
                             {mention.label}
                           </span>
                         </span>
-                        <span className="shrink-0 text-[11px] text-ink-muted">
+                        <span className="shrink-0 text-[12px] text-ink-secondary">
                           {mention.permissionPolicy === "readonly"
                             ? t.accessReadonly
                             : mention.description || mention.providerId}
@@ -1696,15 +1698,7 @@ export function ChatComposer({
               ) : null}
               {fileMentions.length > 0 ? (
                 <>
-                  <div
-                    className={`px-2.5 pb-0.5 text-[10.5px] font-medium uppercase tracking-wide text-ink-muted ${
-                      agentMentions.length > 0
-                        ? "mt-1 border-t border-hairline pt-1.5"
-                        : "pt-1"
-                    }`}
-                  >
-                    {t.files}
-                  </div>
+                  <div className={menuHeading}>{t.files}</div>
                   {fileMentions.map((mention, offset) => {
                     const dir = mention.label
                       .slice(0, -mention.name.length)
@@ -1731,7 +1725,7 @@ export function ChatComposer({
                           {mention.name}
                         </span>
                         {dir && (
-                          <span className="truncate text-[11px] text-ink-muted">
+                          <span className="truncate text-[12px] text-ink-secondary">
                             {dir}
                           </span>
                         )}
@@ -1743,7 +1737,7 @@ export function ChatComposer({
             </div>
           ) : slashCandidates.length > 0 ? (
             <div
-              className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[260px] overflow-y-auto rounded-[10px] border border-hairline bg-surface p-1 shadow-popover"
+              className={menuSurface}
               data-testid="slash-menu"
               role="listbox"
             >
@@ -1753,9 +1747,7 @@ export function ChatComposer({
                 return (
                   <Fragment key={`${cmd.source}:${cmd.name}`}>
                     {slashCandidates[index - 1]?.source !== cmd.source && (
-                      <div className="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-ink-muted">
-                        {cmd.group}
-                      </div>
+                      <div className={menuHeading}>{cmd.group}</div>
                     )}
                     <button
                       aria-selected={selected}
@@ -1780,7 +1772,7 @@ export function ChatComposer({
                         /{cmd.name}
                       </span>
                       {cmd.description ? (
-                        <span className="truncate text-[11.5px] text-ink-muted">
+                        <span className="truncate text-[12px] text-ink-secondary">
                           {cmd.description}
                         </span>
                       ) : null}
@@ -1849,7 +1841,7 @@ export function ChatComposer({
               <div className="flex min-w-0 shrink-0 items-center gap-1">
                 <button
                   aria-label={t.attachFile}
-                  className="inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
                   onClick={() => fileInputRef.current?.click()}
                   title={t.attachFile}
                   type="button"
@@ -1857,7 +1849,7 @@ export function ChatComposer({
                   <Plus
                     aria-hidden
                     className="shrink-0"
-                    size={15}
+                    size={16}
                     strokeWidth={1.75}
                   />
                 </button>
@@ -1871,7 +1863,7 @@ export function ChatComposer({
                   size="sm"
                   testId="composer-access-select"
                   title={t.accessLevel}
-                  triggerClassName="h-[26px]"
+                  triggerClassName="h-7"
                   value={effectiveAccessLevel}
                   variant="ghost"
                 />
@@ -1935,7 +1927,7 @@ export function ChatComposer({
                 {draftMode && draftTargetSlot !== undefined ? (
                   draftTargetSlot
                 ) : leadAgent ? (
-                  <span className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-ink-primary">
+                  <span className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12.5px] font-medium text-ink-primary">
                     <AgentAvatar
                       avatar={leadAgent.avatar}
                       name={leadAgent.name}
@@ -1955,7 +1947,7 @@ export function ChatComposer({
                 ) : null}
                 <button
                   aria-label={t.send}
-                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
                     canSend
                       ? "cursor-pointer bg-accent text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.10)] hover:bg-accent-hover active:scale-[0.98]"
                       : "cursor-not-allowed bg-subtle text-ink-muted shadow-none"
@@ -1970,7 +1962,7 @@ export function ChatComposer({
                   <ArrowUp
                     aria-hidden
                     className="shrink-0"
-                    size={15}
+                    size={16}
                     strokeWidth={1.75}
                   />
                 </button>
@@ -1979,7 +1971,7 @@ export function ChatComposer({
           </div>
 
           <div
-            className={`flex items-center justify-between gap-2 rounded-b-[var(--r-composer)] border-t border-hairline bg-tray text-[12px] text-ink-secondary ${
+            className={`flex items-center justify-between gap-2 rounded-b-[var(--r-composer)] border-t border-hairline bg-tray text-[12.5px] text-ink-secondary ${
               compact ? "px-3 py-1.5" : "px-4 py-2"
             }`}
           >
@@ -2002,7 +1994,7 @@ export function ChatComposer({
                   aria-hidden
                   className="shrink-0"
                   color="var(--m-teal)"
-                  size={14}
+                  size={15}
                   strokeWidth={1.75}
                 />
                 <span className="truncate">

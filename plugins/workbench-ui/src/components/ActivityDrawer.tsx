@@ -445,7 +445,7 @@ export function ActivityDrawer({
                   <span className="text-[11.5px] font-semibold tracking-[-0.01em] text-ink-primary">
                     {group.label}
                   </span>
-                  <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-subtle px-1.5 text-[10.5px] font-medium text-ink-muted tabular-nums">
+                  <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-subtle px-1.5 text-[11px] font-medium text-ink-secondary tabular-nums">
                     {group.eventCount}
                   </span>
                 </div>
@@ -488,7 +488,7 @@ export function ActivityDrawer({
                             <StatusBadge kind={status} label={statusLabel} />
                           </div>
                           {durationLabel ? (
-                            <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+                            <span className="shrink-0 font-mono text-[11px] text-ink-secondary tabular-nums">
                               {durationLabel}
                             </span>
                           ) : null}
@@ -520,7 +520,7 @@ export function ActivityDrawer({
                                   key={event.id}
                                 >
                                   <div className="group flex items-start gap-2 rounded-[var(--r-sm)] px-1.5 py-1.5 transition-colors hover:bg-hover/70">
-                                    <span className="w-[34px] shrink-0 pt-0.5 font-mono text-[10.5px] text-ink-muted tabular-nums">
+                                    <span className="w-[34px] shrink-0 pt-0.5 font-mono text-[11px] text-ink-secondary tabular-nums">
                                       {timeLabel}
                                     </span>
 
@@ -567,7 +567,7 @@ export function ActivityDrawer({
                                         </div>
 
                                         {deltaLabel ? (
-                                          <span className="shrink-0 font-mono text-[10.5px] text-ink-muted tabular-nums">
+                                          <span className="shrink-0 font-mono text-[11px] text-ink-secondary tabular-nums">
                                             {deltaLabel}
                                           </span>
                                         ) : null}
@@ -578,14 +578,14 @@ export function ActivityDrawer({
                                           className={`mt-0.5 line-clamp-2 break-words text-[11.5px] leading-[1.45] ${
                                             isError
                                               ? "text-status-fail-fg"
-                                              : "text-ink-muted"
+                                              : "text-ink-secondary"
                                           }`}
                                         >
                                           {detail}
                                         </p>
                                       ) : null}
 
-                                      <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-ink-muted">
+                                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-ink-secondary">
                                         <span
                                           aria-hidden="true"
                                           className="h-1 w-1 rounded-full"

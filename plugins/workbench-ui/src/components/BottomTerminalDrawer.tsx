@@ -2,6 +2,7 @@ import { ChevronDown, Plus, Terminal, X } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { Button } from "../primitives/Button.js"
+import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { BottomTerminalState } from "../routes.js"
 import { TerminalDrawer } from "./TerminalDrawer.js"
 
@@ -9,6 +10,13 @@ export const BOTTOM_TERMINAL_HEIGHT_STORAGE_KEY = "heph.bottomTerminalHeight"
 export const BOTTOM_TERMINAL_MIN_HEIGHT = 160
 export const BOTTOM_TERMINAL_MAX_HEIGHT = 520
 export const BOTTOM_TERMINAL_DEFAULT_HEIGHT = 240
+
+export function formatTerminalPath(cwd: string): string {
+  const path = cwd.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")
+  if (path.length <= 32) return path
+  const parts = path.replace(/\/+$/, "").split("/")
+  return parts.length > 2 ? `${parts[0]}/…/${parts.at(-1)}` : path
+}
 
 export function clampBottomTerminalHeight(height: number): number {
   if (!Number.isFinite(height)) {
@@ -150,28 +158,19 @@ export function BottomTerminalDrawer({
           style={{ height }}
         >
           {/* Top-edge drag divider: moving up increases drawer height. */}
-          {/* biome-ignore lint/a11y/useSemanticElements: interactive resize handle uses separator role */}
-          <div
+          <ResizeGrip
+            dragging={dragging}
             aria-label={t.terminalResize}
-            aria-orientation="horizontal"
+            orientation="horizontal"
             aria-valuemax={BOTTOM_TERMINAL_MAX_HEIGHT}
             aria-valuemin={BOTTOM_TERMINAL_MIN_HEIGHT}
             aria-valuenow={height}
-            className="group absolute top-0 right-2 left-2 z-20 flex h-2 cursor-row-resize items-start justify-center focus-visible:outline-none"
+            className="top-0 right-2 left-2 z-20"
             data-testid="bottom-terminal-resize-handle"
             onKeyDown={onResizeKeyDown}
             onMouseDown={startResize}
-            role="separator"
             tabIndex={0}
-          >
-            <span
-              className={`h-[2px] w-full rounded-full transition-colors ${
-                dragging
-                  ? "bg-accent"
-                  : "bg-transparent group-hover:bg-border-strong"
-              }`}
-            />
-          </div>
+          />
 
           {/* Compact 34px Codeg-style TerminalTabBar header. */}
           <div className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/40 px-2">
@@ -257,9 +256,10 @@ export function BottomTerminalDrawer({
               {activeTab?.cwd ? (
                 <span
                   className="max-w-[260px] truncate rounded-[var(--r-sm)] bg-hover/70 px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted"
+                  dir="rtl"
                   title={activeTab.cwd}
                 >
-                  {activeTab.cwd}
+                  <bdi dir="ltr">{formatTerminalPath(activeTab.cwd)}</bdi>
                 </span>
               ) : null}
 

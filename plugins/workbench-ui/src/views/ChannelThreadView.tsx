@@ -450,7 +450,7 @@ export function ChannelThreadView({
             <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] tracking-[-0.015em]">
               {workspace ? (
                 <>
-                  <span className="max-w-[140px] truncate text-ink-secondary">
+                  <span className="max-w-[clamp(140px,25vw,320px)] truncate text-ink-secondary">
                     {workspace.name}
                   </span>
                   <span aria-hidden className="text-ink-muted">

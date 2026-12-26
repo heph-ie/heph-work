@@ -16,7 +16,6 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     route,
     navigate,
     sidebarMode,
-    setSidebarMode,
     inspector,
     setInspector,
     lastInspectorKind,
@@ -148,14 +147,10 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
 
   function handleToggleSettings() {
     if (sidebarMode === "settings") {
-      setSidebarMode("main")
       onBackToApp()
       return
     }
-    setSidebarMode("settings")
-    if (route === null || !route.kind.startsWith("settings-")) {
-      navigate({ kind: "settings-preferences" })
-    }
+    navigate({ kind: "settings-preferences" })
   }
 
   return (
@@ -176,7 +171,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
           title={t.toggleTerminal}
           variant="ghost"
         >
-          <Terminal aria-hidden size={15} strokeWidth={1.75} />
+          <Terminal aria-hidden size={16} strokeWidth={1.75} />
         </Button>
       ) : null}
       {showInspectorToggle ? (
@@ -192,7 +187,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
           title={t.toggleInspector}
           variant="ghost"
         >
-          <PanelRight aria-hidden size={15} strokeWidth={1.75} />
+          <PanelRight aria-hidden size={16} strokeWidth={1.75} />
         </Button>
       ) : null}
       <Button
@@ -208,7 +203,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
         title={t.settings}
         variant="ghost"
       >
-        <Settings aria-hidden size={15} strokeWidth={1.75} />
+        <Settings aria-hidden size={16} strokeWidth={1.75} />
         {daemonAlert ? (
           <span
             aria-hidden

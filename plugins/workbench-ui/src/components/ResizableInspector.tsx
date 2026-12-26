@@ -16,6 +16,7 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
+import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
 import { ActivityDrawer } from "./ActivityDrawer.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
@@ -38,7 +39,7 @@ export function clampInspectorWidth(width: number): number {
   )
 }
 
-function readStoredWidth(): number {
+export function readStoredInspectorWidth(): number {
   try {
     const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY)
     if (raw === null) {
@@ -155,9 +156,13 @@ interface RailTabItem {
 export function ResizableInspector({
   inspector,
   onClose,
+  onWidthChange,
+  onDraggingChange,
 }: {
   inspector: NonNullable<InspectorState>
   onClose: () => void
+  onWidthChange?: (width: number) => void
+  onDraggingChange?: (dragging: boolean) => void
 }) {
   const { stores, ui, t, route, setInspector } = useApp()
   const workspaces = useStore(stores.workspace)
@@ -167,7 +172,7 @@ export function ResizableInspector({
   const worktrees = useStore(stores.worktree)
   const delegatedTasks = useStore(stores.delegatedTask)
 
-  const [width, setWidth] = useState<number>(() => readStoredWidth())
+  const [width, setWidth] = useState<number>(() => readStoredInspectorWidth())
   const [dragging, setDragging] = useState(false)
   const [activePluginTabId, setActivePluginTabId] = useState<string | null>(
     null,
@@ -182,10 +187,19 @@ export function ResizableInspector({
   const dragCleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
+    onWidthChange?.(width)
+  }, [onWidthChange, width])
+
+  useEffect(() => {
+    onDraggingChange?.(dragging)
+  }, [dragging, onDraggingChange])
+
+  useEffect(() => {
     return () => {
       dragCleanupRef.current?.()
+      onDraggingChange?.(false)
     }
-  }, [])
+  }, [onDraggingChange])
 
   // Track last subagent inspector state so Subagent -> Diff -> Subagent
   // preserves the exact task, and reset any active plugin tab when the
@@ -512,28 +526,19 @@ export function ResizableInspector({
       style={{ width }}
     >
       {/* Left-edge drag divider: moving left widens the right inspector. */}
-      {/* biome-ignore lint/a11y/useSemanticElements: interactive resize handle uses separator role */}
-      <div
+      <ResizeGrip
+        dragging={dragging}
         aria-label={t.inspectorResize}
-        aria-orientation="vertical"
+        orientation="vertical"
         aria-valuemax={INSPECTOR_MAX_WIDTH}
         aria-valuemin={INSPECTOR_MIN_WIDTH}
         aria-valuenow={width}
-        className="group absolute -left-1.5 bottom-2 top-2 z-20 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
+        className="-left-1.5 bottom-2 top-2 z-20"
         data-testid="inspector-resize-handle"
         onKeyDown={onResizeKeyDown}
         onMouseDown={startResize}
-        role="separator"
         tabIndex={0}
-      >
-        <span
-          className={`h-full w-[2px] rounded-full transition-colors ${
-            dragging
-              ? "bg-accent"
-              : "bg-transparent group-hover:bg-border-strong"
-          }`}
-        />
-      </div>
+      />
 
       <aside className="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
         <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
@@ -571,7 +576,7 @@ export function ResizableInspector({
               />
             ) : null}
           </div>
-          <div aria-hidden="true" className="w-[100px] shrink-0" />
+          <div aria-hidden="true" className="w-[116px] shrink-0" />
         </header>
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -687,9 +692,10 @@ export function ResizableInspector({
               })}
             </div>
 
+            <div aria-hidden className="my-1 h-px w-6 bg-hairline" />
             <button
               aria-label={t.close}
-              className="mt-auto inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
               data-testid="inspector-close"
               onClick={onClose}
               title={t.close}

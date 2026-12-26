@@ -715,13 +715,28 @@ export function renderMarkdown(
 
     // Ordered list
     if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = []
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+\.\s+/, ""))
-        i += 1
+      const firstNumber = Number.parseInt(trimmed, 10)
+      const indent = leadingSpaces(line)
+      const items: Array<{ text: string; nested: string[] }> = []
+      while (
+        i < lines.length &&
+        leadingSpaces(lines[i]) === indent &&
+        /^\d+\.\s+/.test(lines[i].trim())
+      ) {
+        const text = lines[i++].trim().replace(/^\d+\.\s+/, "")
+        const nested: string[] = []
+        while (
+          i < lines.length &&
+          leadingSpaces(lines[i]) > indent &&
+          /^(?:[-*]|\d+\.)\s+/.test(lines[i].trim())
+        ) {
+          nested.push(lines[i++])
+        }
+        items.push({ text, nested })
       }
       blocks.push(
         <ol
+          start={firstNumber > 1 ? firstNumber : undefined}
           className="my-1.5 list-decimal space-y-1 pl-5 text-[14px] leading-[1.6]"
           key={`${keyPrefix}-ol-${blockIdx}`}
         >
@@ -732,7 +747,20 @@ export function renderMarkdown(
                 idx
               }`}
             >
-              {inline(item, agents, `${keyPrefix}-oli-${blockIdx}-${idx}`)}
+              {inline(item.text, agents, `${keyPrefix}-oli-${blockIdx}-${idx}`)}
+              {item.nested.length > 0 &&
+                renderMarkdown(
+                  item.nested
+                    .map((line) =>
+                      line
+                        .replace(/\t/g, "  ")
+                        .slice(leadingSpaces(item.nested[0])),
+                    )
+                    .join("\n"),
+                  agents,
+                  `${keyPrefix}-nested-${blockIdx}-${idx}`,
+                  options,
+                )}
             </li>
           ))}
         </ol>,

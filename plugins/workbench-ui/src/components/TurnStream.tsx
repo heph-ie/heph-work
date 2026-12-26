@@ -36,6 +36,7 @@ import {
 } from "../lib/ui-lifecycles.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
+import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { ChildWorktreeCards } from "./ChildWorktreeCards.js"
 import { DelegatedTaskRows } from "./DelegatedTaskRows.js"
@@ -341,7 +342,7 @@ function ThinkingBlock({
     <div>
       <button
         aria-expanded={open}
-        className="inline-flex cursor-pointer items-center gap-1.5 py-0.5 text-[12px] text-ink-secondary transition-colors hover:text-ink-primary"
+        className="inline-flex cursor-pointer items-center gap-1.5 py-0.5 text-[13px] text-ink-secondary transition-colors hover:text-ink-primary"
         onClick={() => setOpen((prev) => !prev)}
         type="button"
       >
@@ -510,7 +511,7 @@ function ToolTraceRow({
     >
       <button
         aria-expanded={open}
-        className="inline-flex cursor-pointer items-center gap-1.5 py-0.5 text-[12px] text-ink-secondary transition-colors hover:text-ink-primary"
+        className="inline-flex cursor-pointer items-center gap-1.5 py-0.5 text-[13px] text-ink-secondary transition-colors hover:text-ink-primary"
         onClick={() => setOpen((prev) => !prev)}
         type="button"
       >
@@ -812,7 +813,7 @@ function AgentMessageRow({
             size="md"
           />
           <div className="flex min-w-0 flex-wrap items-center gap-[7px]">
-            <span className="text-[13px] font-semibold text-ink-primary">
+            <span className="text-[14px] font-semibold text-ink-primary">
               {displayName}
             </span>
             {roleLabel || time ? (
@@ -996,7 +997,7 @@ function LiveTurnRow({
           size="md"
         />
         <div className="flex min-w-0 flex-wrap items-center gap-[7px]">
-          <span className="text-[13px] font-semibold text-ink-primary">
+          <span className="text-[14px] font-semibold text-ink-primary">
             {displayName}
           </span>
           {roleLabel || time ? (
@@ -1151,7 +1152,7 @@ function HumanMessageRow({
 }) {
   return (
     <div className="flex justify-end" data-testid={`human-msg-${message.id}`}>
-      <div className="max-w-[78%] whitespace-pre-wrap break-words rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14px] leading-[1.55] text-ink-primary">
+      <div className="max-w-[78%] whitespace-pre-wrap break-words rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14.5px] leading-[1.6] text-ink-primary">
         {renderContent(
           message.body,
           agents,
@@ -1649,16 +1650,63 @@ export function TurnStream({
     if (!container) return
     scroll.current.top = container.scrollTop
 
+    const contentEl = streamContainerRef.current
+    if (!contentEl) return
+    let viewportWidth = container.clientWidth
+    let contentWidth = contentEl.getBoundingClientRect().width
+    let reading: { node: HTMLElement; offset: number } | undefined
+
+    const rememberPosition = () => {
+      reading = undefined
+      if (anchor.current.phase !== "detached") return
+      const top = container.getBoundingClientRect().top
+      const entries =
+        contentEl.querySelectorAll<HTMLElement>("[data-entry-key]")
+      // Entries are in document order. Avoid measuring the entire history.
+      let low = 0
+      let high = entries.length
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2)
+        if (entries[mid].getBoundingClientRect().bottom <= top) low = mid + 1
+        else high = mid
+      }
+      const node = entries[low]
+      if (node)
+        reading = { node, offset: node.getBoundingClientRect().top - top }
+    }
+
+    // A browser may dispatch a scroll from layout before ResizeObserver runs.
+    // Use the previous user intent and geometry in either callback.
+    const restoreWidthChange = () => {
+      const width = contentEl.getBoundingClientRect().width
+      if (viewportWidth === container.clientWidth && contentWidth === width)
+        return false
+      viewportWidth = container.clientWidth
+      contentWidth = width
+      if (anchor.current.phase !== "detached") {
+        scrollToBottom("content_changed")
+      } else if (reading?.node.isConnected) {
+        const offset =
+          reading.node.getBoundingClientRect().top -
+          container.getBoundingClientRect().top
+        container.scrollTop += offset - reading.offset
+        scroll.current.top = container.scrollTop
+      }
+      return true
+    }
+
     const handleWheel = (event: WheelEvent) => {
       if (
         event.deltaY < 0 &&
         container.scrollHeight > container.clientHeight + 2
       ) {
         transition({ type: "wheel_up" })
+        rememberPosition()
       }
     }
 
     const handleScroll = () => {
+      if (restoreWidthChange()) return
       const currentTop = container.scrollTop
       const scrolledUp = currentTop < scroll.current.top - 2
       scroll.current.top = currentTop
@@ -1669,16 +1717,20 @@ export function TurnStream({
         up: scrolledUp,
         nearBottom: distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX,
       })
+      rememberPosition()
     }
     container.addEventListener("wheel", handleWheel, { passive: true })
     container.addEventListener("scroll", handleScroll, { passive: true })
 
     let resizeObserver: ResizeObserver | null = null
-    const contentEl = streamContainerRef.current
-    if (contentEl && typeof ResizeObserver !== "undefined") {
+    if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
-        scrollToBottom("content_changed")
+        if (!restoreWidthChange()) {
+          scrollToBottom("content_changed")
+          rememberPosition()
+        }
       })
+      resizeObserver.observe(container)
       resizeObserver.observe(contentEl)
     }
 
@@ -1756,58 +1808,40 @@ export function TurnStream({
       >
         {!compact ? (
           <>
-            {/* biome-ignore lint/a11y/useSemanticElements: interactive reading-width handle uses separator role */}
-            <div
+            <ResizeGrip
+              dragging={draggingWidth}
+              sticky
               aria-label={t.readingWidth}
-              aria-orientation="vertical"
+              orientation="vertical"
               aria-valuemax={STREAM_WIDTH_MAX}
               aria-valuemin={STREAM_WIDTH_MIN}
               aria-valuenow={
                 streamWidth === "full" ? STREAM_WIDTH_MAX : streamWidth
               }
-              className="group absolute bottom-4 -left-4 top-4 z-10 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
+              className="bottom-4 -left-4 top-4 z-10"
               data-testid="stream-width-handle-left"
               onDoubleClick={() => setStreamWidth(STREAM_WIDTH_DEFAULT)}
               onKeyDown={(e) => onStreamWidthKeyDown("left", e)}
               onMouseDown={(e) => startStreamWidthDrag("left", e)}
-              role="separator"
               tabIndex={0}
-              title={t.readingWidthDragHint}
-            >
-              <span
-                className={`h-full w-[2px] rounded-full transition-colors ${
-                  draggingWidth
-                    ? "bg-accent"
-                    : "bg-transparent group-hover:bg-border-strong"
-                }`}
-              />
-            </div>
-            {/* biome-ignore lint/a11y/useSemanticElements: interactive reading-width handle uses separator role */}
-            <div
+            />
+            <ResizeGrip
+              dragging={draggingWidth}
+              sticky
               aria-label={t.readingWidth}
-              aria-orientation="vertical"
+              orientation="vertical"
               aria-valuemax={STREAM_WIDTH_MAX}
               aria-valuemin={STREAM_WIDTH_MIN}
               aria-valuenow={
                 streamWidth === "full" ? STREAM_WIDTH_MAX : streamWidth
               }
-              className="group absolute bottom-4 -right-4 top-4 z-10 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
+              className="bottom-4 -right-4 top-4 z-10"
               data-testid="stream-width-handle-right"
               onDoubleClick={() => setStreamWidth(STREAM_WIDTH_DEFAULT)}
               onKeyDown={(e) => onStreamWidthKeyDown("right", e)}
               onMouseDown={(e) => startStreamWidthDrag("right", e)}
-              role="separator"
               tabIndex={0}
-              title={t.readingWidthDragHint}
-            >
-              <span
-                className={`h-full w-[2px] rounded-full transition-colors ${
-                  draggingWidth
-                    ? "bg-accent"
-                    : "bg-transparent group-hover:bg-border-strong"
-                }`}
-              />
-            </div>
+            />
             {draggingWidth ? (
               <div
                 ref={widthPillRef}
@@ -1831,7 +1865,11 @@ export function TurnStream({
               ? anchored.map((anchoredTurn) => {
                   const anchoredTasks = tasksByTurnId.get(anchoredTurn.id)
                   return (
-                    <div className="flex flex-col gap-2" key={anchoredTurn.id}>
+                    <div
+                      className="flex flex-col gap-2"
+                      data-entry-key={anchoredTurn.id}
+                      key={anchoredTurn.id}
+                    >
                       <LiveTurnRow
                         gates={gates}
                         markdownOptions={markdownOptions}
@@ -1871,9 +1909,10 @@ export function TurnStream({
           }
           if (decision) {
             return (
-              <div className="flex flex-col gap-[22px]" key={message.id}>
+              <Fragment key={message.id}>
                 <div
                   className="inline-flex items-center gap-1.5 self-center whitespace-nowrap rounded-full bg-tray px-2.5 py-1 text-[11.5px] text-ink-muted"
+                  data-entry-key={message.id}
                   data-testid="gate-resolved-notice"
                 >
                   <span
@@ -1884,7 +1923,7 @@ export function TurnStream({
                   )}
                 </div>
                 {renderAnchored()}
-              </div>
+              </Fragment>
             )
           }
           if (
@@ -1892,19 +1931,21 @@ export function TurnStream({
             message.authorType === "system"
           ) {
             return (
-              <div className="flex flex-col gap-[22px]" key={message.id}>
-                {message.authorType === "human" ? (
-                  <HumanMessageRow
-                    artifacts={artifacts}
-                    markdownOptions={markdownOptions}
-                    agents={agents}
-                    message={message}
-                  />
-                ) : (
-                  <SystemMessageRow message={message} />
-                )}
+              <Fragment key={message.id}>
+                <div data-entry-key={message.id}>
+                  {message.authorType === "human" ? (
+                    <HumanMessageRow
+                      artifacts={artifacts}
+                      markdownOptions={markdownOptions}
+                      agents={agents}
+                      message={message}
+                    />
+                  ) : (
+                    <SystemMessageRow message={message} />
+                  )}
+                </div>
                 {renderAnchored()}
-              </div>
+              </Fragment>
             )
           }
           const turn = turnByMessageId.get(message.id)
@@ -1913,7 +1954,11 @@ export function TurnStream({
             : []
           const turnTasks = turn ? tasksByTurnId.get(turn.id) : undefined
           return (
-            <div className="flex flex-col gap-2" key={message.id}>
+            <div
+              className="flex flex-col gap-2"
+              data-entry-key={message.id}
+              key={message.id}
+            >
               <AgentMessageRow
                 gates={gates}
                 markdownOptions={markdownOptions}
@@ -1956,7 +2001,11 @@ export function TurnStream({
         {trailingUnclaimedTurns.map((turn) => {
           const turnTasks = tasksByTurnId.get(turn.id)
           return (
-            <div className="flex flex-col gap-2" key={turn.id}>
+            <div
+              className="flex flex-col gap-2"
+              data-entry-key={turn.id}
+              key={turn.id}
+            >
               <LiveTurnRow
                 gates={gates}
                 markdownOptions={markdownOptions}

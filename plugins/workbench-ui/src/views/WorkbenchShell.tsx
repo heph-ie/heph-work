@@ -20,7 +20,10 @@ import {
 import { CreateProjectModal } from "../components/CreateProjectModal.js"
 import { DaemonSwitcher } from "../components/DaemonSwitcher.js"
 import { NeedsYouInbox } from "../components/NeedsYouInbox.js"
-import { ResizableInspector } from "../components/ResizableInspector.js"
+import {
+  ResizableInspector,
+  readStoredInspectorWidth,
+} from "../components/ResizableInspector.js"
 import { RightEdgeChrome } from "../components/RightEdgeChrome.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { Sidebar } from "../components/Sidebar.js"
@@ -38,6 +41,7 @@ import {
 } from "../lib/ui-lifecycles.js"
 import { type CommandItem, CommandMenu } from "../primitives/CommandMenu.js"
 import { Toaster } from "../primitives/Toaster.js"
+import type { InspectorState } from "../routes.js"
 import { createStore } from "../stores.js"
 import { ChannelThreadView } from "./ChannelThreadView.js"
 import { DmView } from "./DmView.js"
@@ -141,7 +145,7 @@ export function WorkbenchShell() {
     stores,
     ui,
     nav,
-    shellLayout,
+    sidebarCollapsed,
     hydrated,
     t,
     locale,
@@ -179,10 +183,80 @@ export function WorkbenchShell() {
     },
     [mainViewStore],
   )
-  const fallbackCollapsed = useMemo(() => createStore(false), [])
-  const sidebarCollapsed = useStore(
-    shellLayout?.sidebarCollapsed ?? fallbackCollapsed,
+
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() =>
+    readStoredInspectorWidth(),
   )
+  const [inspectorDragging, setInspectorDragging] = useState(false)
+  const [renderedInspector, setRenderedInspector] =
+    useState<NonNullable<InspectorState> | null>(inspector)
+  const [inspectorSettled, setInspectorSettled] = useState(inspector !== null)
+  const inspectorSlotRef = useRef<HTMLDivElement>(null)
+  const inspectorOpen = inspector !== null
+
+  useEffect(() => {
+    if (inspector !== null) {
+      setRenderedInspector(inspector)
+    }
+  }, [inspector])
+
+  useEffect(() => {
+    const el = inspectorSlotRef.current
+    const durationMs = el
+      ? Number.parseFloat(getComputedStyle(el).transitionDuration) * 1000
+      : 0
+    const hasTransition = Number.isFinite(durationMs) && durationMs > 0
+
+    if (inspectorOpen) {
+      if (!hasTransition || !el) {
+        setInspectorSettled(true)
+        return
+      }
+      setInspectorSettled(false)
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        setInspectorSettled(true)
+      }
+      const onTransitionEnd = (event: TransitionEvent) => {
+        if (event.target === el && event.propertyName === "width") {
+          finish()
+        }
+      }
+      el.addEventListener("transitionend", onTransitionEnd)
+      const fallback = window.setTimeout(finish, Math.ceil(durationMs) + 60)
+      return () => {
+        el.removeEventListener("transitionend", onTransitionEnd)
+        window.clearTimeout(fallback)
+      }
+    }
+
+    setInspectorSettled(false)
+    if (!hasTransition || !el) {
+      setRenderedInspector(null)
+      return
+    }
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      setRenderedInspector(null)
+    }
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.target === el && event.propertyName === "width") {
+        finish()
+      }
+    }
+    el.addEventListener("transitionend", onTransitionEnd)
+    const fallback = window.setTimeout(finish, Math.ceil(durationMs) + 60)
+    return () => {
+      el.removeEventListener("transitionend", onTransitionEnd)
+      window.clearTimeout(fallback)
+    }
+  }, [inspectorOpen])
+
+  const activeInspector = inspector ?? renderedInspector
 
   const [createEntityModal, setCreateEntityModal] =
     useState<CreateEntityMode | null>(null)
@@ -637,7 +711,7 @@ export function WorkbenchShell() {
         onOpenCreateProject={() => setCreateProjectOpen(true)}
       />
       <div
-        className={`panel-slide-x flex min-w-0 flex-1 gap-2 py-2 pr-2 ${sidebarCollapsed ? "pl-2" : "pl-0"}`}
+        className={`panel-slide-x flex min-w-0 flex-1 py-2 pr-2 ${sidebarCollapsed ? "pl-2" : "pl-0"}`}
       >
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -726,7 +800,7 @@ export function WorkbenchShell() {
           </div>
         </main>
         {inspector === null && inspectorTabs.length > 0 ? (
-          <div className="flex w-[52px] flex-col gap-1 pt-1">
+          <div className="ml-2 flex w-[52px] flex-col gap-1 pt-1">
             {inspectorTabs.map((tab) => (
               <button
                 className="flex h-9 cursor-pointer items-center justify-center rounded-[var(--r-md)] text-[12px] text-ink-muted hover:bg-hover hover:text-ink-primary"
@@ -740,14 +814,32 @@ export function WorkbenchShell() {
             ))}
           </div>
         ) : null}
-        {inspector !== null ? (
-          <div className="inspector-slide-in flex h-full shrink-0">
+        <div
+          aria-hidden={!inspectorOpen || undefined}
+          className={`${inspectorDragging ? "transition-none select-none" : "panel-slide-x"} flex h-full shrink-0 ${
+            inspectorOpen
+              ? inspectorSettled
+                ? "ml-2 overflow-visible opacity-100"
+                : "ml-2 overflow-x-clip overflow-y-visible opacity-100"
+              : activeInspector !== null
+                ? "pointer-events-none ml-0 overflow-x-clip overflow-y-visible opacity-0"
+                : "pointer-events-none ml-0 overflow-hidden opacity-0"
+          }`}
+          data-collapsed={inspectorOpen ? "false" : "true"}
+          data-testid="inspector-slot"
+          inert={!inspectorOpen || undefined}
+          ref={inspectorSlotRef}
+          style={{ width: inspectorOpen ? `${inspectorWidth}px` : 0 }}
+        >
+          {activeInspector !== null ? (
             <ResizableInspector
-              inspector={inspector}
+              inspector={activeInspector}
               onClose={() => setInspector(null)}
+              onDraggingChange={setInspectorDragging}
+              onWidthChange={setInspectorWidth}
             />
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
       <RightEdgeChrome onBackToApp={() => navigate(fallbackRoute())} />
       <CommandMenu

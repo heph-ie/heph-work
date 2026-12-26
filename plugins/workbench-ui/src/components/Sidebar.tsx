@@ -1,5 +1,6 @@
 import type { Channel, Thread, Workspace } from "@heph/protocol"
 import {
+  ArrowLeft,
   Bell,
   Blocks,
   Bot,
@@ -50,6 +51,7 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
+import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { MainRoute } from "../routes.js"
 import { RpcCallError } from "../rpc-client.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
@@ -65,47 +67,47 @@ function SettingsNavIcon({
         <MessageSquare
           aria-hidden
           className="shrink-0"
-          size={15}
+          size={16}
           strokeWidth={1.75}
         />
       )
     case "settings-notifications":
       return (
-        <Bell aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <Bell aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
     case "settings-roles":
       return (
-        <User aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <User aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
     case "settings-acp-agents":
       return (
-        <Bot aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <Bot aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
     case "settings-preferences":
       return (
         <SlidersHorizontal
           aria-hidden
           className="shrink-0"
-          size={15}
+          size={16}
           strokeWidth={1.75}
         />
       )
     case "settings-workspaces":
       return (
-        <Folder aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <Folder aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
     case "settings-permissions":
       return (
-        <Shield aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <Shield aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
     case "settings-plugins":
     case "settings-mcp":
       return (
-        <Blocks aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <Blocks aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
     case "settings-daemon":
       return (
-        <Server aria-hidden className="shrink-0" size={15} strokeWidth={1.75} />
+        <Server aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
       )
   }
 }
@@ -141,7 +143,6 @@ export function Sidebar({
     route,
     navigate,
     sidebarMode,
-    setSidebarMode,
     setCommandMenuOpen,
   } = useApp()
   const sidebarItems = ui?.get("sidebarItem") ?? []
@@ -367,35 +368,23 @@ export function Sidebar({
     stores.channel.set((prev) => upsertEntity(prev, updated))
   }
 
-  function exitSettings() {
-    setSidebarMode("main")
-    if (onBackToApp) {
-      onBackToApp()
-    }
-  }
-
-  const [search, setSearch] = useState("")
-  const query = search.trim().toLowerCase()
   const settingsSections = [
     {
       title: t.settingsGroupPreferences,
       entries: [
         {
           kind: "settings-preferences" as const,
-          label: t.preferences,
-          keywords: "appearance theme font language 外观 字体 语言",
+          label: t.settingsAppearance,
           testid: "nav-settings-preferences",
         },
         {
           kind: "settings-chat" as const,
           label: t.settingsChat,
-          keywords: "shell terminal font chat 终端 字体",
           testid: "nav-settings-chat",
         },
         {
           kind: "settings-notifications" as const,
           label: t.settingsNotifications,
-          keywords: "sound notification alerts 声音 通知",
           testid: "nav-settings-notifications",
         },
       ],
@@ -406,19 +395,16 @@ export function Sidebar({
         {
           kind: "settings-acp-agents" as const,
           label: t.settingsAcpAgents,
-          keywords: "claude codex opencode pi antigravity cli",
           testid: "nav-settings-acp-agents",
         },
         {
           kind: "settings-roles" as const,
           label: t.settingsRoles,
-          keywords: "roles personas templates prompt 角色 模板 提示词",
           testid: "nav-settings-roles",
         },
         {
           kind: "settings-permissions" as const,
           label: t.permissions,
-          keywords: "guardrails timeout approval idle hops 权限 超时",
           testid: "nav-settings-permissions",
         },
       ],
@@ -429,13 +415,11 @@ export function Sidebar({
         {
           kind: "settings-workspaces" as const,
           label: t.workspaces,
-          keywords: "worktree branch project 工作树 分支",
           testid: "nav-settings-workspaces",
         },
         {
           kind: "settings-plugins" as const,
           label: t.pluginsAndMcp,
-          keywords: "plugins mcp cli extensions 插件",
           testid: "nav-settings-plugins",
         },
       ],
@@ -446,21 +430,11 @@ export function Sidebar({
         {
           kind: "settings-daemon" as const,
           label: t.daemon,
-          keywords: "log storage database cache 日志 缓存",
           testid: "nav-settings-daemon",
         },
       ],
     },
   ]
-    .map((section) => ({
-      ...section,
-      entries: section.entries.filter((item) =>
-        [section.title, item.label, item.keywords, item.kind].some((value) =>
-          value.toLowerCase().includes(query),
-        ),
-      ),
-    }))
-    .filter((section) => section.entries.length)
   const macDesktop = isMacDesktop()
   return (
     <aside
@@ -477,21 +451,19 @@ export function Sidebar({
       data-testid="sidebar"
       inert={collapsed || undefined}
     >
-      {/* biome-ignore lint/a11y/useSemanticElements: adjustable splitter between panels */}
-      <div
-        role="separator"
+      <ResizeGrip
+        dragging={draggingSidebar}
         data-testid="sidebar-resize-handle"
-        aria-orientation="vertical"
+        orientation="vertical"
         aria-label={t.sidebarResizeHint}
-        title={t.sidebarResizeHint}
         aria-valuemin={SIDEBAR_WIDTH_MIN}
         aria-valuemax={SIDEBAR_WIDTH_MAX}
         aria-valuenow={sidebarWidth}
         onMouseDown={startDrag}
         onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
-        className="absolute inset-y-0 right-0 z-10 m-0 h-full w-2 cursor-col-resize border-0 border-r-2 border-transparent hover:border-[var(--border-strong)]"
+        className="inset-y-0 right-0 z-10"
       />
-      <div className="flex h-full w-full flex-col gap-2 overflow-y-auto pb-3.5 pt-2">
+      <div className="flex h-full w-full flex-col gap-2 overflow-x-hidden overflow-y-auto pb-3.5 pt-2">
         <div
           className={`flex h-[46px] shrink-0 items-center justify-between ${
             macDesktop ? "app-drag pl-[74px] pr-1.5" : "px-1.5"
@@ -500,91 +472,46 @@ export function Sidebar({
         >
           {sidebarMode === "settings" ? (
             <button
-              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-sm)] px-1 text-[13px] font-medium text-ink-primary transition-colors hover:bg-hover"
+              aria-label={t.backToApp}
+              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="sidebar-back-button"
-              onClick={exitSettings}
+              onClick={onBackToApp}
+              title={t.backToApp}
               type="button"
             >
-              <span aria-hidden>‹</span>
-              <span>{t.backToApp}</span>
+              <ArrowLeft aria-hidden size={16} strokeWidth={1.75} />
             </button>
           ) : !collapsed ? (
             <div className="flex items-center gap-1.5">
               <button
                 aria-label={t.sidebarCollapse}
-                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
                 data-testid="sidebar-toggle"
                 onClick={() => shellLayout?.toggleSidebar()}
                 title={t.sidebarCollapse}
                 type="button"
               >
-                <PanelLeft aria-hidden size={15} strokeWidth={1.75} />
+                <PanelLeft aria-hidden size={16} strokeWidth={1.75} />
               </button>
               <button
                 aria-label={t.search}
-                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
                 data-testid="header-search-button"
                 onClick={() => setCommandMenuOpen(true)}
                 title={`${t.search} (⌘K)`}
                 type="button"
               >
-                <Search aria-hidden size={15} strokeWidth={1.75} />
+                <Search aria-hidden size={16} strokeWidth={1.75} />
               </button>
             </div>
-          ) : null}
-          {sidebarMode === "settings" && !collapsed ? (
-            <button
-              aria-label={t.sidebarCollapse}
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
-              data-testid="sidebar-toggle"
-              onClick={() => shellLayout?.toggleSidebar()}
-              title={t.sidebarCollapse}
-              type="button"
-            >
-              <PanelLeft aria-hidden size={15} strokeWidth={1.75} />
-            </button>
           ) : null}
         </div>
 
         {sidebarMode === "settings" ? (
           <nav className="flex flex-col gap-3 pt-1">
-            <div className="flex items-center rounded-lg bg-surface px-2 shadow-hairline">
-              <input
-                className="h-8 min-w-0 flex-1 text-[13px]"
-                data-testid="settings-search-input"
-                aria-label={t.settingsSearchPlaceholder}
-                placeholder={t.settingsSearchPlaceholder}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isImeCompositionKey(e)) {
-                    e.stopPropagation()
-                    return
-                  }
-                  if (e.key === "Escape" && search) {
-                    e.stopPropagation()
-                    setSearch("")
-                  }
-                }}
-              />
-              {search && (
-                <button
-                  type="button"
-                  aria-label={t.resetDefault}
-                  onClick={() => setSearch("")}
-                >
-                  ×
-                </button>
-              )}
-            </div>
-            {!settingsSections.length && (
-              <span className="px-2 text-xs text-ink-muted">
-                {t.settingsNoSearchMatches}
-              </span>
-            )}
             {settingsSections.map((section) => (
               <div className="flex flex-col gap-0.5" key={section.title}>
-                <div className="px-2 pb-1 text-[11.5px] font-medium text-ink-muted">
+                <div className="px-2 pb-1 text-[12px] font-medium text-ink-muted">
                   {section.title}
                 </div>
                 {section.entries.map((entry) => {
@@ -596,10 +523,10 @@ export function Sidebar({
                       route?.kind === "settings-mcp")
                   return (
                     <button
-                      className={`flex h-[29px] cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px] transition-colors ${
+                      className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
                         active
                           ? "bg-active font-medium text-ink-primary"
-                          : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                          : "text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
                       }`}
                       data-active={active}
                       data-testid={entry.testid}
@@ -619,10 +546,10 @@ export function Sidebar({
           <>
             <nav className="flex flex-col gap-0.5">
               <button
-                className={`flex h-[29px] cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px] transition-colors ${
+                className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
                   route?.kind === "start"
                     ? "bg-active font-medium text-ink-primary"
-                    : "font-normal text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                    : "font-normal text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
                 }`}
                 data-active={route?.kind === "start"}
                 data-testid="nav-new-conversation"
@@ -633,29 +560,29 @@ export function Sidebar({
               >
                 <Plus
                   aria-hidden
-                  className="shrink-0"
-                  size={14}
+                  className="shrink-0 text-ink-muted"
+                  size={16}
                   strokeWidth={1.75}
                 />
                 <span className="truncate">{t.newConversation}</span>
               </button>
 
               <button
-                className={`flex h-[29px] cursor-pointer items-center justify-between rounded-[7px] px-2 text-left text-[13px] transition-colors ${
+                className={`flex h-[34px] cursor-pointer items-center justify-between rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
                   route?.kind === "needs-you"
                     ? "bg-active font-medium text-ink-primary"
-                    : "font-normal text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                    : "font-normal text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
                 }`}
                 data-active={route?.kind === "needs-you"}
                 data-testid="nav-needs-you"
                 onClick={() => navigate({ kind: "needs-you" })}
                 type="button"
               >
-                <span className="flex min-w-0 items-center gap-2">
+                <span className="flex min-w-0 items-center gap-2.5">
                   <Clock
                     aria-hidden
-                    className="shrink-0"
-                    size={14}
+                    className="shrink-0 text-ink-muted"
+                    size={16}
                     strokeWidth={1.75}
                   />
                   <span className="truncate">{t.needsYou}</span>
@@ -668,10 +595,10 @@ export function Sidebar({
               </button>
 
               <button
-                className={`flex h-[29px] cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px] transition-colors ${
+                className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
                   route?.kind === "tasks"
                     ? "bg-active font-medium text-ink-primary"
-                    : "font-normal text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                    : "font-normal text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
                 }`}
                 data-active={route?.kind === "tasks"}
                 data-testid="nav-tasks"
@@ -680,8 +607,8 @@ export function Sidebar({
               >
                 <CheckSquare
                   aria-hidden
-                  className="shrink-0"
-                  size={14}
+                  className="shrink-0 text-ink-muted"
+                  size={16}
                   strokeWidth={1.75}
                 />
                 <span className="truncate">{t.tasks}</span>
@@ -689,7 +616,7 @@ export function Sidebar({
 
               {sidebarItems.map((item) => (
                 <button
-                  className="flex h-[29px] cursor-pointer items-center rounded-[7px] px-2 text-[13px] hover:bg-hover hover:text-ink-primary"
+                  className="flex h-[34px] cursor-pointer items-center rounded-[8px] px-2.5 text-[14px] hover:bg-hover hover:text-ink-primary"
                   data-testid={`sidebar-slot-${item.id}`}
                   key={item.id}
                   onClick={() => item.mount(document.body)}
@@ -701,7 +628,7 @@ export function Sidebar({
             </nav>
 
             <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between px-2 pb-[2px] pt-2 text-[12px] font-medium text-ink-muted">
+              <div className="flex items-center justify-between px-2.5 pb-[2px] pt-2 text-[12.5px] font-medium text-ink-muted">
                 <span>{t.projects}</span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <span>{workspaces.length}</span>
@@ -733,13 +660,13 @@ export function Sidebar({
                   })
                 return (
                   <div className="flex flex-col gap-0.5" key={ws.id}>
-                    <div className="group flex h-[28px] items-center gap-1 rounded-[7px] pl-1.5 pr-1 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
+                    <div className="group flex h-[32px] items-center gap-1 rounded-[8px] pl-1.5 pr-1 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
                       {renaming === ws.id ? (
                         <input
                           aria-label={t.renameProject}
                           defaultValue={ws.name}
                           ref={focusName}
-                          className="min-w-0 flex-1 rounded bg-surface px-1 text-[13px] text-ink-primary shadow-hairline"
+                          className="min-w-0 flex-1 rounded bg-surface px-1 text-[13.5px] text-ink-primary shadow-hairline"
                           onBlur={() => setRenaming(null)}
                           onKeyDown={(event) => {
                             if (isImeCompositionKey(event)) return
@@ -765,7 +692,7 @@ export function Sidebar({
                       ) : (
                         <button
                           aria-expanded={expanded}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[12.5px] font-medium text-ink-primary"
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[13.5px] font-medium text-ink-primary"
                           data-testid={`project-toggle-${ws.id}`}
                           onClick={() => toggleProject(ws.id)}
                           type="button"
@@ -775,7 +702,7 @@ export function Sidebar({
                             className={`shrink-0 text-ink-muted transition-transform ${
                               expanded ? "rotate-90" : ""
                             }`}
-                            size={12}
+                            size={14}
                             strokeWidth={1.75}
                           />
                           <span className="truncate">{ws.name}</span>
@@ -800,7 +727,7 @@ export function Sidebar({
                           id: "new-thread",
                           label: t.newConversation,
                           icon: (
-                            <Plus aria-hidden size={13} strokeWidth={1.75} />
+                            <Plus aria-hidden size={14} strokeWidth={1.75} />
                           ),
                           onSelect: () =>
                             navigate({ kind: "start", workspaceId: ws.id }),
@@ -809,7 +736,7 @@ export function Sidebar({
                           id: "rename",
                           label: t.renameProject,
                           icon: (
-                            <Pencil aria-hidden size={13} strokeWidth={1.75} />
+                            <Pencil aria-hidden size={14} strokeWidth={1.75} />
                           ),
                           onSelect: () => setRenaming(ws.id),
                         },
@@ -817,7 +744,7 @@ export function Sidebar({
                           id: "manage-team",
                           label: t.manageTeam,
                           icon: (
-                            <Users aria-hidden size={13} strokeWidth={1.75} />
+                            <Users aria-hidden size={14} strokeWidth={1.75} />
                           ),
                           onSelect: manageTeam,
                         },
@@ -825,7 +752,7 @@ export function Sidebar({
                           id: "remove",
                           label: t.removeProject,
                           icon: (
-                            <Trash2 aria-hidden size={13} strokeWidth={1.75} />
+                            <Trash2 aria-hidden size={14} strokeWidth={1.75} />
                           ),
                           destructive: true,
                           separatorBefore: true,
@@ -888,7 +815,7 @@ export function Sidebar({
                               icon: (
                                 <UserPlus
                                   aria-hidden
-                                  size={13}
+                                  size={14}
                                   strokeWidth={1.75}
                                 />
                               ),
@@ -926,7 +853,7 @@ export function Sidebar({
                               icon: (
                                 <Pencil
                                   aria-hidden
-                                  size={13}
+                                  size={14}
                                   strokeWidth={1.75}
                                 />
                               ),
@@ -938,7 +865,7 @@ export function Sidebar({
                               icon: (
                                 <Trash2
                                   aria-hidden
-                                  size={13}
+                                  size={14}
                                   strokeWidth={1.75}
                                 />
                               ),
@@ -955,13 +882,13 @@ export function Sidebar({
                           return (
                             <div key={id}>
                               <div
-                                className={`group relative flex h-[30px] items-center rounded-[8px] px-2 ${active ? "bg-active text-ink-primary" : "hover:bg-hover hover:text-ink-primary"}`}
+                                className={`group relative flex h-[32px] items-center rounded-[8px] px-2.5 ${active ? "bg-active text-ink-primary" : "hover:bg-hover hover:text-ink-primary"}`}
                               >
                                 {editing === id ? (
                                   <input
                                     ref={focusName}
                                     aria-label={t.renameConversation}
-                                    className="min-w-0 flex-1 rounded bg-surface px-1 text-[13px] shadow-hairline"
+                                    className="min-w-0 flex-1 rounded bg-surface px-1 text-[14px] shadow-hairline"
                                     defaultValue={title}
                                     onBlur={() => setEditing(null)}
                                     onKeyDown={(event) => {
@@ -1007,11 +934,15 @@ export function Sidebar({
                                               ? `nav-agent-${sole}`
                                               : undefined
                                           }
-                                          className="truncate text-[13px]"
+                                          className="truncate text-[14px]"
                                         >
                                           {title}
                                         </span>
-                                        <span className="relative flex min-w-5 shrink-0 items-center transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[aria-expanded=true]]:opacity-0 group-data-[compact=true]/sidebar:invisible group-data-[compact=true]/sidebar:w-5">
+                                        <span
+                                          aria-hidden
+                                          className="hidden w-6 shrink-0 group-data-[compact=true]/sidebar:block"
+                                        />
+                                        <span className="relative flex min-w-5 shrink-0 items-center transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[aria-expanded=true]]:opacity-0 group-data-[compact=true]/sidebar:hidden">
                                           {summary.hasNeedsYou && (
                                             <span
                                               title={t.needsYou}
@@ -1072,7 +1003,13 @@ export function Sidebar({
                                           event.currentTarget.getBoundingClientRect()
                                         setCompactMenu({
                                           id,
-                                          left: Math.max(4, rect.right - 228),
+                                          left: Math.max(
+                                            10,
+                                            Math.min(
+                                              rect.left,
+                                              window.innerWidth - 238,
+                                            ),
+                                          ),
                                           top: Math.max(
                                             4,
                                             Math.min(
@@ -1127,7 +1064,7 @@ export function Sidebar({
                                               top: compactMenu.top,
                                               left: compactMenu.left,
                                             }}
-                                            className="fixed max-h-[95vh] w-[228px] overflow-auto rounded-[10px] border border-hairline bg-surface p-1.5 text-[13px] text-ink-primary shadow-popover"
+                                            className="fixed max-h-[95vh] w-[228px] max-w-[calc(100vw-20px)] overflow-auto rounded-[10px] border border-hairline bg-surface p-1.5 text-[13px] text-ink-primary shadow-popover"
                                           >
                                             <div className="px-2 py-1 text-[11px] text-ink-muted">
                                               {t.inThisConversation}
@@ -1205,11 +1142,11 @@ export function Sidebar({
                                   )
                                   return (
                                     <div
-                                      className={`group relative flex h-[26px] items-center rounded-[7px] transition-colors ${active ? "bg-active font-medium text-ink-primary" : "text-ink-secondary hover:bg-hover hover:text-ink-primary has-[[aria-expanded='true']]:bg-hover has-[[aria-expanded='true']]:text-ink-primary"}`}
+                                      className={`group relative flex h-[30px] items-center rounded-[8px] transition-colors ${active ? "bg-active font-medium text-ink-primary" : "text-ink-secondary hover:bg-hover hover:text-ink-primary has-[[aria-expanded='true']]:bg-hover has-[[aria-expanded='true']]:text-ink-primary"}`}
                                       key={thread.id}
                                     >
                                       <button
-                                        className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-between bg-transparent pl-5 pr-7 text-left text-[12.5px]"
+                                        className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-between bg-transparent pl-5 pr-7 text-left text-[13px]"
                                         data-active={active}
                                         data-testid={`nav-thread-${thread.id}`}
                                         onClick={() =>
@@ -1268,7 +1205,7 @@ export function Sidebar({
                                             icon: (
                                               <Trash2
                                                 aria-hidden
-                                                size={13}
+                                                size={14}
                                                 strokeWidth={1.75}
                                               />
                                             ),

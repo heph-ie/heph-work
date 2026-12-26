@@ -26,6 +26,7 @@ export function SheetHeader({
     stores,
     ui,
     nav,
+    sidebarCollapsed,
     shellLayout,
     t,
     route,
@@ -36,10 +37,6 @@ export function SheetHeader({
   } = useApp()
   const daemon = useStore(stores.daemon)
   const gates = useStore(stores.gate)
-  const fallbackCollapsed = useMemo(() => createStore(false), [])
-  const sidebarCollapsed = useStore(
-    shellLayout?.sidebarCollapsed ?? fallbackCollapsed,
-  )
   const fallbackMainView = useMemo(() => createStore<string | null>(null), [])
   const mainViewStore = nav?.mainView ?? fallbackMainView
 
@@ -50,7 +47,7 @@ export function SheetHeader({
   const offline = daemon.state === "auth_failed" || daemon.state === "offline"
   const isThreadRoute = route?.kind === "channel" || route?.kind === "dm"
   const chromeReserveWidth =
-    inspector !== null ? "w-5" : isThreadRoute ? "w-[116px]" : "w-[56px]"
+    inspector !== null ? "w-5" : isThreadRoute ? "w-[128px]" : "w-[56px]"
 
   const macDesktop = isMacDesktop()
   return (
@@ -66,23 +63,23 @@ export function SheetHeader({
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               aria-label={t.sidebarExpand}
-              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="sidebar-toggle"
               onClick={() => shellLayout?.toggleSidebar()}
               title={t.sidebarExpand}
               type="button"
             >
-              <PanelLeft aria-hidden size={15} strokeWidth={1.75} />
+              <PanelLeft aria-hidden size={16} strokeWidth={1.75} />
             </button>
             <button
               aria-label={t.search}
-              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="header-search-button"
               onClick={() => setCommandMenuOpen(true)}
               title={`${t.search} (⌘K)`}
               type="button"
             >
-              <Search aria-hidden size={15} strokeWidth={1.75} />
+              <Search aria-hidden size={16} strokeWidth={1.75} />
             </button>
           </div>
         ) : null}
