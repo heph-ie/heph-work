@@ -1,7 +1,5 @@
-import { execFile } from "node:child_process"
-import { existsSync, mkdirSync } from "node:fs"
+import { mkdirSync } from "node:fs"
 import path from "node:path"
-import { promisify } from "node:util"
 import { expect, type Page, test } from "@playwright/test"
 import {
   type DaemonProcess,
@@ -14,6 +12,7 @@ import {
   tmpRoot,
   waitFor,
 } from "./fixtures/daemon-harness.js"
+import { ensureSynapse } from "./fixtures/synapse.js"
 
 /**
  * Golden acceptance bar (T15): the REAL `liangmianya/dsh-synapse` runs
@@ -25,43 +24,17 @@ import {
  * via `openSession`.
  */
 
-const run = promisify(execFile)
-const SYNAPSE_REF = process.env.SYNAPSE_REF ?? "v0.5.13"
-const SYNAPSE_CACHE = path.join(REPO_ROOT, "tests/e2e/.cache/dsh-synapse")
-
 let daemon: DaemonProcess
 let root: string
 let seed: { channelId: string; threadId: string }
 let page: Page
-
-async function ensureClone(): Promise<string> {
-  if (existsSync(path.join(SYNAPSE_CACHE, "package.json"))) {
-    return SYNAPSE_CACHE
-  }
-  await run(
-    "git",
-    [
-      "clone",
-      "--depth",
-      "1",
-      "--branch",
-      SYNAPSE_REF,
-      "https://github.com/liangmianya/dsh-synapse.git",
-      SYNAPSE_CACHE,
-    ],
-    {
-      cwd: path.join(REPO_ROOT, "tests/e2e"),
-    },
-  )
-  return SYNAPSE_CACHE
-}
 
 test.describe.configure({ mode: "serial" })
 
 test.beforeAll(async ({ browser }) => {
   root = tmpRoot("synapse")
   const home = path.join(root, "home")
-  const cloneDir = await ensureClone()
+  const cloneDir = await ensureSynapse()
   // Acquire + install through the REAL plugin manager CLI, then wire the
   // compat shim to the installed dir.
   await daemonCli(home, [
@@ -211,6 +184,15 @@ test("workbench mounts the client module and the map renders the thread", async 
     .locator('[aria-label="关闭支持提示"]')
     .click({ timeout: 10_000 })
     .catch(() => {})
+  const hostSidebar = page.getByTestId("sidebar")
+  const toggle = frame.locator('[data-action="toggle-host-sidebar"]')
+  const shell = frame.locator(".synapse-shell")
+  await expect(hostSidebar).toHaveAttribute("data-collapsed", "false")
+  await toggle.click()
+  await expect(shell).toHaveClass(/sidebar-collapsed/)
+  await expect(hostSidebar).toHaveAttribute("data-collapsed", "false")
+  await toggle.click()
+  await expect(shell).not.toHaveClass(/sidebar-collapsed/)
   // Multi-turn node tree: the card's canvas text carries the projected
   // thread title (derived from the user message) and the assistant reply.
   await waitFor(
@@ -311,4 +293,34 @@ test("openSession returns the workbench to the forked chat", async () => {
   await expect(page.getByTestId("composer-input")).toBeVisible({
     timeout: 30_000,
   })
+})
+
+test("macOS chrome clears the map and the visible host toggle controls both sidebars", async () => {
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      __HEPH_DESKTOP__: { platform: "darwin", isDesktop: true },
+    })
+  })
+  await page.goto(`${daemon.url}/?token=${TEST_TOKEN}`)
+  await page.locator('[data-view="map"]').click()
+  const overlay = page.locator(".dsh-synapse-overlay")
+  await expect(overlay).toBeVisible()
+  await expect(overlay).toHaveCSS("top", "54px")
+  await expect(page.locator(".dsh-synapse-switch")).toHaveCSS("top", "66px")
+  const frame = page.frameLocator(".dsh-synapse-overlay iframe")
+  const shell = frame.locator(".synapse-shell")
+  await expect(shell).toBeVisible()
+  const toggle = page.getByTestId("sidebar-toggle")
+  for (const collapsed of [true, false]) {
+    await toggle.click()
+    await expect(page.getByTestId("sidebar")).toHaveAttribute(
+      "data-collapsed",
+      String(collapsed),
+    )
+    if (collapsed) await expect(shell).toHaveClass(/sidebar-collapsed/)
+    else await expect(shell).not.toHaveClass(/sidebar-collapsed/)
+    await expect(
+      frame.locator('[data-action="toggle-host-sidebar"]'),
+    ).toHaveCount(0)
+  }
 })

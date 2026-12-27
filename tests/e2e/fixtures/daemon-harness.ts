@@ -80,6 +80,7 @@ export interface PresetOverride {
 }
 
 export interface DaemonOptions {
+  preload?: string
   homeDir: string
   port: number
   /** Provider id → mock agent scenario flags (written into the overlay). */
@@ -175,7 +176,16 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
       TEST_TOKEN,
     ],
     {
-      env: { ...process.env, HOME: opts.homeDir, HEPH_HOME: opts.homeDir },
+      env: {
+        ...process.env,
+        ...(opts.preload
+          ? {
+              NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${opts.preload}`,
+            }
+          : {}),
+        HOME: opts.homeDir,
+        HEPH_HOME: opts.homeDir,
+      },
       stdio: ["ignore", "pipe", "pipe"],
     },
   )
