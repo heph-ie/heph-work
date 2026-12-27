@@ -71,10 +71,22 @@ import {
   saveAvatar,
 } from "./avatars.js"
 import { PluginDiscovery } from "./discover.js"
+import {
+  externalApp,
+  type Launcher,
+  launchExternal,
+  listExternalApps,
+} from "./external-apps.js"
 import { listDirectories, listWorkspaceFiles } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
 import { packageDirs, resolvePluginTree } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
+import {
+  importSchema,
+  importSession,
+  listSchema,
+  listSessions,
+} from "./session-import.js"
 import {
   loadDaemonSettings,
   patchDaemonSettings,
@@ -85,6 +97,11 @@ import {
 } from "./settings-store.js"
 import { listInstalledSkills } from "./skills-scan.js"
 import { collectThemes } from "./theme-loader.js"
+import {
+  readWorkspaceFile,
+  serveWorkspaceFile,
+  workspaceTarget,
+} from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
 export const CORE_PLUGIN_IDS = [
@@ -311,6 +328,7 @@ function registerPluginManagement(
 }
 
 export interface StartDaemonOptions {
+  launchExternalApp?: Launcher
   /** Defaults to `127.0.0.1` (single-user local-first, Red Line #7). */
   host?: string
   /** Defaults to `0` (ephemeral port). */
@@ -654,6 +672,65 @@ export async function startDaemon(
         : undefined
       return listInstalledSkills({ workspaceRoot })
     },
+  })
+  const workspaceFile = z.object({
+    workspaceId: z.string().min(1),
+    path: z.string().min(1),
+  })
+  const openIn = workspaceFile.extend({
+    path: workspaceFile.shape.path.optional(),
+    app: externalApp,
+  })
+  const search = z.object({
+    query: z.string(),
+    workspaceId: z.string().min(1).optional(),
+    limit: z.number().int().positive().optional(),
+  })
+  ctx.rpc.register({
+    method: "workspace.readFile",
+    inputSchema: workspaceFile,
+    handler: async (params) => {
+      const input = params as z.infer<typeof workspaceFile>
+      return readWorkspaceFile(store, input.workspaceId, input.path)
+    },
+  })
+  ctx.rpc.register({
+    method: "workspace.listExternalApps",
+    handler: async () => listExternalApps(),
+  })
+  ctx.rpc.register({
+    method: "workspace.openIn",
+    inputSchema: openIn,
+    handler: async (params) => {
+      const input = params as z.infer<typeof openIn>
+      const { target } = workspaceTarget(
+        store,
+        input.workspaceId,
+        input.path ?? ".",
+        true,
+      )
+      await (opts.launchExternalApp ?? launchExternal)(input.app, target)
+      return { ok: true }
+    },
+  })
+  ctx.rpc.register({
+    method: "message.search",
+    inputSchema: search,
+    handler: async (params) => ({
+      hits: store.messages.search(params as z.infer<typeof search>),
+    }),
+  })
+  ctx.rpc.register({
+    method: "sessionImport.list",
+    inputSchema: listSchema,
+    handler: async (params) =>
+      listSessions(params as z.infer<typeof listSchema>),
+  })
+  ctx.rpc.register({
+    method: "sessionImport.import",
+    inputSchema: importSchema,
+    handler: async (params) =>
+      importSession(store, params as z.infer<typeof importSchema>),
   })
   ctx.rpc.register({
     method: "workspace.listFiles",
@@ -1271,6 +1348,15 @@ export async function startDaemon(
       // plugin-served browser pages and same-origin image tags keep
       // working after a token rotation or `/?token=` entry navigation.
       ensureAuthCookie(req, res, token)
+    }
+    if (url.pathname === "/api/workspace-file" && req.method === "GET") {
+      try {
+        await serveWorkspaceFile(store, res, url.searchParams)
+      } catch {
+        if (!res.headersSent && !res.destroyed)
+          sendJson(res, 404, { error: "Workspace file unavailable" })
+      }
+      return
     }
     if (url.pathname === "/api/rpc" && req.method === "POST") {
       let body: string

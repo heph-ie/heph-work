@@ -5,6 +5,7 @@ import type { Worktree } from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
 import { getUnifiedDiffForTop } from "./diff.js"
+import { status } from "./git-actions.js"
 import { GitError, runGit } from "./git-exec.js"
 import { PathWriteLock } from "./write-lock.js"
 
@@ -22,7 +23,7 @@ export interface CreateForThreadInput {
   baseRef?: string
 }
 
-export interface WorktreeStatus {
+export interface WorktreeStatus extends Awaited<ReturnType<typeof status>> {
   worktreeId: string
   path: string
   branch: string
@@ -190,44 +191,31 @@ export class WorktreeManager {
       throw new Error(`worktree ${worktreeId} not found`)
     }
     const activeTurns = this.activeTurnCountForWorktree(worktree)
-    if (!existsSync(worktree.path)) {
-      return {
-        worktreeId: worktree.id,
-        path: worktree.path,
-        branch: worktree.branch,
-        dirty: false,
-        changedFiles: 0,
-        activeTurns,
-        isGit: false,
-      }
+    const metadata = {
+      worktreeId: worktree.id,
+      path: worktree.path,
+      activeTurns,
     }
     try {
-      const { stdout } = await runGit(worktree.path, [
-        "status",
-        "--porcelain",
-        "-uall",
-      ])
-      const changedFiles = stdout
-        .split(/\r?\n/)
-        .filter((line) => line.length > 0).length
       return {
-        worktreeId: worktree.id,
-        path: worktree.path,
-        branch: worktree.branch,
-        dirty: changedFiles > 0,
-        changedFiles,
-        activeTurns,
+        ...metadata,
+        ...(await status({ worktreePath: worktree.path })),
         isGit: true,
       }
     } catch {
       return {
-        worktreeId: worktree.id,
-        path: worktree.path,
+        ...metadata,
         branch: worktree.branch,
         dirty: false,
         changedFiles: 0,
-        activeTurns,
         isGit: false,
+        clean: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        staged: [],
+        unstaged: [],
+        untracked: [],
       }
     }
   }

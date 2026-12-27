@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   existsSync,
@@ -7,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
@@ -19,8 +19,10 @@ import {
   type CheckpointOutcome,
   managedWorktreePath,
   PathWriteLock,
+  runGit,
   type WorktreeManager,
   WorktreePlugin,
+  writeCheckpoint,
 } from "./index.js"
 
 const tmpDirs: string[] = []
@@ -39,20 +41,15 @@ function tmpFile(dir: string, name: string, content: Buffer | string): string {
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      "git",
-      ["-c", "user.email=heph@test", "-c", "user.name=heph-test", ...args],
-      { cwd, maxBuffer: 64 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(`git ${args.join(" ")}: ${stderr}`))
-          return
-        }
-        resolve(stdout)
-      },
-    )
-  })
+  return (
+    await runGit(cwd, [
+      "-c",
+      "user.email=heph@test",
+      "-c",
+      "user.name=heph-test",
+      ...args,
+    ])
+  ).stdout
 }
 
 async function initFixtureRepo(root: string): Promise<string> {
@@ -60,6 +57,8 @@ async function initFixtureRepo(root: string): Promise<string> {
   mkdirSync(path.join(repo, "src"), { recursive: true })
   writeFileSync(path.join(repo, "src", "app.ts"), "export const v = 1\n")
   await git(repo, ["-c", "init.defaultBranch=main", "init"])
+  await git(repo, ["config", "user.name", "test"])
+  await git(repo, ["config", "user.email", "test@test"])
   await git(repo, ["add", "-A"])
   await git(repo, ["commit", "-m", "init"])
   return repo
@@ -473,6 +472,13 @@ describe("@core/worktree", () => {
       isGit: boolean
     }
     expect(cleanStatus).toEqual({
+      clean: true,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      staged: [],
+      unstaged: [],
+      untracked: [],
       worktreeId: wt.id,
       path: wt.path,
       branch: wt.branch,
@@ -528,4 +534,212 @@ describe("@core/worktree", () => {
     expect(store.worktrees.get(wt.id)?.status).toBe("removed")
     expect(existsSync(wt.path)).toBe(false)
   }, 30_000)
+})
+
+async function delivery() {
+  const { ctx, repo, root } = await setup()
+  return {
+    repo,
+    root,
+    call: (name: string, args: Record<string, unknown> = {}) =>
+      ctx.rpc.dispatch(`worktree.${name}`, { worktreePath: repo, ...args }),
+  }
+}
+
+describe("Git delivery", () => {
+  it("reports both sides of the index and discards only selected edits", async () => {
+    const { repo, root, call } = await delivery()
+    const file = "src/app.ts"
+    tmpFile(repo, file, "staged\n")
+    tmpFile(repo, "other", "keep")
+    await call("stage", { paths: [file] })
+    tmpFile(repo, file, "working\nextra\n")
+    expect(await call("status")).toMatchObject({
+      branch: "main",
+      clean: false,
+      staged: [{ path: file, status: "M", added: 1, deleted: 1 }],
+      unstaged: [{ path: file, status: "M", added: 2, deleted: 1 }],
+      untracked: ["other"],
+    })
+    symlinkSync(root, path.join(repo, "link"))
+    for (const bad of [
+      "../outside",
+      "src/../other",
+      ".git/config",
+      path.join(root, "outside"),
+      "link/outside",
+      ":(glob)**",
+      ".",
+    ]) {
+      for (const method of ["stage", "unstage", "discard"])
+        await expect(call(method, { paths: [bad] })).rejects.toThrow()
+    }
+    await expect(call("discard", { paths: [] })).rejects.toThrow()
+    tmpFile(repo, "*", "literal")
+    await call("discard", { paths: [file, "*"] })
+    expect(readFileSync(path.join(repo, file), "utf8")).toBe("staged\n")
+    expect(existsSync(path.join(repo, "*"))).toBe(false)
+    expect(existsSync(path.join(repo, "other"))).toBe(true)
+    await call("unstage", { paths: [file] })
+    expect(await call("status")).toMatchObject({ staged: [] })
+  })
+  it("unstages on unborn HEAD without deleting files", async () => {
+    const { root, call } = await delivery()
+    const worktreePath = path.join(root, "new")
+    await git(root, ["init", worktreePath])
+    tmpFile(worktreePath, "a", "1")
+    tmpFile(worktreePath, "b", "2")
+    await call("stage", { worktreePath, paths: [] })
+    tmpFile(worktreePath, "a", "3")
+    await call("unstage", { worktreePath, paths: ["a"] })
+    expect(await call("status", { worktreePath })).toMatchObject({
+      untracked: ["a"],
+    })
+    await call("unstage", { worktreePath })
+    expect(await call("status", { worktreePath })).toMatchObject({
+      untracked: ["a", "b"],
+    })
+  })
+  it("commits and pushes to a bare origin", async () => {
+    const { repo, root, call } = await delivery()
+    tmpFile(repo, "a", "1")
+    await expect(
+      call("commit", { message: " ", stageAll: true }),
+    ).rejects.toThrow()
+    expect(await call("push")).toMatchObject({ ok: false })
+    const remote = path.join(root, "remote")
+    await git(root, ["init", "--bare", remote])
+    await git(repo, ["remote", "add", "origin", remote])
+    expect(
+      await call("commit", { message: "  test  ", stageAll: true }),
+    ).toMatchObject({
+      branch: "main",
+      summary: "test",
+      sha: expect.any(String),
+    })
+    expect(await call("push", { setUpstream: true })).toMatchObject({
+      ok: true,
+      remote: "origin",
+    })
+    tmpFile(repo, "a", "2")
+    await call("commit", { message: "next", stageAll: true })
+    expect(await call("status")).toMatchObject({
+      upstream: "origin/main",
+      ahead: 1,
+      behind: 0,
+    })
+    expect(await call("push")).toMatchObject({ ok: true })
+    expect(await git(remote, ["rev-parse", "main"])).toBe(
+      await git(repo, ["rev-parse", "HEAD"]),
+    )
+  })
+  it.each([false, true])(
+    "merges and aborts conflicts, squash=%s",
+    async (squash) => {
+      const { repo, root, call } = await delivery()
+      const worktreePath = path.join(root, "child")
+      await git(repo, ["worktree", "add", "-b", "child", worktreePath])
+      tmpFile(worktreePath, "added", "child")
+      await call("commit", { worktreePath, message: "child", stageAll: true })
+      expect(await call("merge", { worktreePath, squash })).toMatchObject({
+        ok: true,
+        targetBranch: "main",
+        mergedBranch: "child",
+        sha: expect.any(String),
+      })
+      expect(readFileSync(path.join(repo, "added"), "utf8")).toBe("child")
+      for (const dir of [repo, worktreePath]) {
+        tmpFile(dir, "src/app.ts", dir)
+        await call("commit", {
+          worktreePath: dir,
+          message: "edit",
+          stageAll: true,
+        })
+      }
+      expect(await call("merge", { worktreePath, squash })).toMatchObject({
+        ok: false,
+        conflicts: ["src/app.ts"],
+      })
+      expect(await git(repo, ["status", "--porcelain"])).toBe("")
+      await expect(
+        git(repo, ["rev-parse", "--verify", "MERGE_HEAD"]),
+      ).rejects.toThrow()
+    },
+    15000,
+  )
+  it("restores snapshot, preserving ignored files and a recoverable safety ref", async () => {
+    const { repo, call } = await delivery()
+    tmpFile(repo, ".gitignore", "node_modules/\n")
+    tmpFile(repo, "src/app.ts", "before")
+    await writeCheckpoint(repo, { checkpointId: "snapshot" })
+    tmpFile(repo, "src/app.ts", "after")
+    tmpFile(repo, "node_modules/pkg", "ignored")
+    tmpFile(repo, "new", "unsaved")
+    for (const checkpointId of ["../HEAD", "missing"])
+      await expect(call("revertCheckpoint", { checkpointId })).rejects.toThrow()
+    const result = (await call("revertCheckpoint", {
+      checkpointId: "snapshot",
+    })) as { safetyCheckpointId: string }
+    expect(result).toMatchObject({
+      restoredCheckpointId: "snapshot",
+      safetyCheckpointId: expect.stringMatching(/^cp_pre_revert_/),
+    })
+    expect(
+      await git(repo, [
+        "show",
+        `refs/heph-work/checkpoints/${result.safetyCheckpointId}:new`,
+      ]),
+    ).toBe("unsaved")
+    expect(existsSync(path.join(repo, "new"))).toBe(false)
+    expect(readFileSync(path.join(repo, "node_modules/pkg"), "utf8")).toBe(
+      "ignored",
+    )
+    expect(readFileSync(path.join(repo, "src/app.ts"), "utf8")).toBe("before")
+    expect(await git(repo, ["diff"])).toBe("")
+  })
+
+  it("merges to a named local target without moving main", async () => {
+    const { repo, root, call } = await delivery()
+    const worktreePath = path.join(root, "other")
+    await git(repo, ["branch", "release"])
+    await git(repo, ["worktree", "add", "-b", "other", worktreePath])
+    tmpFile(worktreePath, "new", "content")
+    await call("commit", { worktreePath, message: "update", stageAll: true })
+    tmpFile(repo, "dirty", "keep")
+    expect(
+      await call("merge", { worktreePath, targetBranch: "release" }),
+    ).toMatchObject({ ok: false })
+    rmSync(path.join(repo, "dirty"))
+    expect(
+      await call("merge", { worktreePath, targetBranch: "release" }),
+    ).toMatchObject({ ok: true })
+    expect(await git(repo, ["show", "release:new"])).toBe("content")
+    expect(await git(repo, ["branch", "--show-current"])).toBe("main\n")
+    expect(existsSync(path.join(repo, "new"))).toBe(false)
+  })
+  it("blocks rollback over an ignored descendant", async () => {
+    const { repo, call } = await delivery()
+    const cache = tmpFile(repo, "cache", "old")
+    await writeCheckpoint(repo, { checkpointId: "old" })
+    rmSync(cache)
+    tmpFile(repo, ".gitignore", "cache/secret\n")
+    tmpFile(repo, "cache/visible", "tracked")
+    await call("stage")
+    tmpFile(repo, "cache/secret", "protected")
+    await expect(
+      call("revertCheckpoint", { checkpointId: "old" }),
+    ).rejects.toThrow(/ignored/)
+    expect(readFileSync(path.join(cache, "secret"), "utf8")).toBe("protected")
+  })
+  it("refuses to overwrite edits hidden from the safety snapshot", async () => {
+    const { repo, call } = await delivery()
+    tmpFile(repo, "src/app.ts", "old")
+    await writeCheckpoint(repo, { checkpointId: "old" })
+    await git(repo, ["update-index", "--assume-unchanged", "src/app.ts"])
+    tmpFile(repo, "src/app.ts", "hidden")
+    await expect(
+      call("revertCheckpoint", { checkpointId: "old" }),
+    ).rejects.toThrow()
+    expect(readFileSync(path.join(repo, "src/app.ts"), "utf8")).toBe("hidden")
+  })
 })

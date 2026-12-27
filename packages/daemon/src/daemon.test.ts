@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -31,6 +32,8 @@ import {
   resolveNativeClientEntry,
   resolvePluginComponent,
 } from "./plugin-resolver.js"
+
+import { containedPath } from "./workspace-files.js"
 
 const tmpDirs: string[] = []
 const handles: DaemonHandle[] = []
@@ -2422,5 +2425,245 @@ cp -R "$TEST_THEME_DIR" "$7/plugins/palette"
           error: expect.stringMatching(/manifest/i),
         }),
       )
+  })
+})
+
+describe("daily driver RPCs", () => {
+  it("distinguishes root access, nested paths and sibling prefixes", () => {
+    const parent = tmpDir("paths-")
+    const root = path.join(parent, "repo")
+    const sibling = `${root}2`
+    mkdirSync(root)
+    mkdirSync(sibling)
+    expect(() => containedPath(root, ".")).toThrow()
+    expect(containedPath(root, ".", true)).toBe(realpathSync(root))
+    expect(() => containedPath(root, sibling)).toThrow()
+    expect(() => containedPath(root, "sub/../file")).toThrow("Invalid path")
+  })
+
+  it("bounds UTF-8 reads and classifies image and binary previews", async () => {
+    const d = await startTestDaemon()
+    const dir = tmpDir("workspace-")
+    const { workspaceId } = createGraph(d.store, dir)
+    const read = (file: string) =>
+      rpc(d, "workspace.readFile", { workspaceId, path: file })
+    writeFileSync(path.join(dir, "test.ts"), "你好")
+    expect(await read("test.ts")).toMatchObject({
+      kind: "text",
+      size: 6,
+      language: "typescript",
+      content: "你好",
+      truncated: false,
+    })
+    const prefix = "a".repeat(512 * 1024 - 1)
+    writeFileSync(path.join(dir, "big"), `${prefix}你`)
+    expect(await read("big")).toMatchObject({
+      content: prefix,
+      truncated: true,
+    })
+    for (const file of ["a.zip", "unknown"]) {
+      writeFileSync(path.join(dir, file), file === "unknown" ? "a\0b" : "zip")
+      expect(await read(file)).toMatchObject({
+        kind: "binary",
+        previewUrl: expect.stringContaining(`path=${file}`),
+      })
+    }
+    const svg = "<svg><script/></svg>"
+    writeFileSync(path.join(dir, "a #.svg"), svg)
+    const preview = (await read("a #.svg")) as { previewUrl: string }
+    expect(preview).toMatchObject({
+      kind: "image",
+      mimeType: "image/svg+xml",
+      previewUrl: expect.stringContaining("path=a+%23.svg"),
+    })
+    const url = d.url + preview.previewUrl
+    expect((await fetch(url)).status).toBe(401)
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${d.token}` },
+    })
+    expect(res.headers.get("content-type")).toBe("image/svg+xml")
+    expect(res.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; sandbox",
+    )
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(await res.text()).toBe(svg)
+  })
+  it("restricts launches and both file endpoints to the workspace", async () => {
+    const launchExternalApp = vi.fn(async () => {})
+    const d = await startTestDaemon({ launchExternalApp })
+    const dir = tmpDir("workspace-")
+    const { workspaceId } = createGraph(d.store, dir)
+    const outside = path.join(tmpDir("outside-"), "secret")
+    writeFileSync(outside, "secret")
+    symlinkSync(outside, path.join(dir, "link"))
+    const file = "some $(echo foo).txt"
+    writeFileSync(path.join(dir, file), "ok")
+    const apps = (await rpc(d, "workspace.listExternalApps")) as {
+      id: string
+    }[]
+    expect(apps.map((a) => a.id).sort()).toEqual([
+      "cursor",
+      "finder",
+      "terminal",
+      "vscode",
+      "zed",
+    ])
+    await rpc(d, "workspace.openIn", { workspaceId, app: "finder" })
+    await rpc(d, "workspace.openIn", { workspaceId, app: "zed", path: file })
+    expect(launchExternalApp).toHaveBeenCalledWith("finder", realpathSync(dir))
+    expect(launchExternalApp).toHaveBeenCalledWith(
+      "zed",
+      realpathSync(path.join(dir, file)),
+    )
+    expect(
+      (await rpcCall(d, "workspace.openIn", { workspaceId, app: "sh" })).error,
+    ).toBeDefined()
+    for (const input of [
+      "link",
+      outside,
+      path.relative(dir, outside),
+      `sub/../${file}`,
+    ]) {
+      const params = { workspaceId, path: input }
+      for (const method of ["workspace.openIn", "workspace.readFile"])
+        expect(
+          (await rpcCall(d, method, { ...params, app: "zed" })).error,
+        ).toBeDefined()
+      const response = await fetch(
+        `${d.url}/api/workspace-file?${new URLSearchParams(params)}`,
+        { headers: { authorization: `Bearer ${d.token}` } },
+      )
+      expect(response.status).toBe(404)
+    }
+    expect(launchExternalApp).toHaveBeenCalledTimes(2)
+  })
+  it("searches stored messages within a workspace", async () => {
+    const d = await startTestDaemon()
+    const { workspaceId, threadId } = createGraph(d.store)
+    d.store.messages.append({
+      threadId,
+      body: "find Needle",
+      authorLabel: "you",
+      authorType: "human",
+    })
+    expect(
+      await rpc(d, "message.search", {
+        query: "needle",
+        workspaceId,
+        limit: 1,
+      }),
+    ).toMatchObject({ hits: [{ workspaceId, threadId, sequence: 1 }] })
+    expect(
+      await rpc(d, "message.search", {
+        query: "needle",
+        workspaceId: "elsewhere",
+      }),
+    ).toEqual({ hits: [] })
+    expect(
+      (await rpcCall(d, "message.search", { query: 123 })).error,
+    ).toBeDefined()
+  })
+  it("discovers and imports both CLI formats in order without touching originals", async () => {
+    const d = await startTestDaemon()
+    const cwd = tmpDir("project-")
+    const dirs = { claudeDir: tmpDir("claude-"), codexDir: tmpDir("codex-") }
+    const claude = path.join(dirs.claudeDir, "project", "chat.jsonl")
+    const codex = path.join(dirs.codexDir, "2026/12/27", "session.jsonl")
+    function fixture(file: string, rows: unknown[]) {
+      mkdirSync(path.dirname(file), { recursive: true })
+      const data = rows.map((row) => JSON.stringify(row)).join("\ninvalid\n")
+      writeFileSync(file, data)
+      return { data, mtime: statSync(file).mtimeMs }
+    }
+    const originals = [
+      fixture(claude, [
+        {
+          type: "user",
+          cwd,
+          timestamp: "2026-12-26T00:00:00Z",
+          message: { content: "Claude question" },
+        },
+        {
+          type: "user",
+          message: { content: [{ type: "tool_result", content: "ignored" }] },
+        },
+        {
+          type: "assistant",
+          message: { content: [{ type: "text", text: "answer" }] },
+        },
+      ]),
+      fixture(codex, [
+        {
+          type: "session_meta",
+          timestamp: "2026-12-27T00:00:00Z",
+          payload: { cwd },
+        },
+        {
+          type: "event_msg",
+          payload: { type: "user_message", message: "Codex question" },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Codex question" }],
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "answer" }],
+          },
+        },
+        {
+          type: "event_msg",
+          payload: { type: "agent_message", message: "answer" },
+        },
+      ]),
+    ]
+    const link = path.join(path.dirname(claude), "escape.jsonl")
+    symlinkSync(codex, link)
+    expect(await rpc(d, "sessionImport.list", dirs)).toMatchObject([
+      { filePath: codex, source: "codex", messageCount: 2, cwd },
+      { filePath: claude, source: "claude", messageCount: 2, cwd },
+    ])
+    expect(
+      await rpc(d, "sessionImport.list", { ...dirs, limit: 1 }),
+    ).toHaveLength(1)
+    for (const filePath of [codex, link, path.relative(dirs.claudeDir, codex)])
+      expect(
+        (
+          await rpcCall(d, "sessionImport.import", {
+            ...dirs,
+            source: "claude",
+            filePath,
+          })
+        ).error,
+      ).toBeDefined()
+    for (const [index, filePath] of [claude, codex].entries()) {
+      const source = index ? "codex" : "claude"
+      const title = index ? "Codex question" : "Claude question"
+      const result = (await rpc(d, "sessionImport.import", {
+        ...dirs,
+        source,
+        filePath,
+      })) as { threadId: string; channelId: string; workspaceId: string }
+      expect(result).toMatchObject({ title, importedMessages: 2 })
+      expect(d.store.workspaces.get(result.workspaceId)?.rootPath).toBe(cwd)
+      expect(d.store.channels.get(result.channelId)?.leadAgentId).toBeTruthy()
+      expect(d.store.threads.get(result.threadId)?.title).toBe(title)
+      expect(d.store.messages.listByThread(result.threadId)).toMatchObject([
+        { authorType: "human", body: title, sequence: 1 },
+        { authorType: "agent", body: "answer", sequence: 2 },
+      ])
+      expect({
+        data: readFileSync(filePath, "utf8"),
+        mtime: statSync(filePath).mtimeMs,
+      }).toEqual(originals[index])
+    }
+    expect(d.store.workspaces.list()).toHaveLength(1)
   })
 })

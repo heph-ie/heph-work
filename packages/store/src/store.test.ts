@@ -2220,3 +2220,80 @@ it("promotes a DM in place, renames it and deletes only its threads", () => {
   expect(() => store.channels.delete(channelId)).toThrow()
   expect(() => store.channels.rename(channelId, "missing")).toThrow()
 })
+
+describe("message search", () => {
+  function fixture() {
+    const { store, ws, ch } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      title: "Release",
+    })
+    const append = (body: string) =>
+      store.messages.append({
+        threadId: thread.id,
+        authorType: "human",
+        authorLabel: "you",
+        body,
+      })
+    return { store, ws, ch, thread, append }
+  }
+
+  it("returns jump metadata and bounded context for mixed-language matches", () => {
+    const { store, ws, ch, thread, append } = fixture()
+    const message = append(
+      `${"a".repeat(200)}  中文\n  Hello  ${"b".repeat(200)}`,
+    )
+    const hits = store.messages.search({ query: "  HELLO " })
+    expect(hits).toEqual([
+      {
+        messageId: message.id,
+        channelId: ch.id,
+        threadId: thread.id,
+        workspaceId: ws.id,
+        sequence: 1,
+        authorLabel: "you",
+        channelTitle: "core",
+        threadTitle: "Release",
+        snippet: expect.stringContaining("中文 Hello"),
+        createdAt: message.createdAt,
+      },
+    ])
+    expect(hits[0].snippet.length).toBeLessThanOrEqual(160)
+    expect(store.messages.search({ query: "中文" })).toMatchObject([
+      { messageId: message.id, snippet: expect.stringContaining("中文") },
+    ])
+  })
+
+  it("searches channel and thread titles within a workspace, newest first", () => {
+    const { store, ws, append } = fixture()
+    for (let i = 0; i < 101; i++) append(`turn ${i}`)
+    expect(
+      store.messages
+        .search({ query: "CORE", workspaceId: ws.id, limit: 2 })
+        .map((hit) => hit.snippet),
+    ).toEqual(["turn 100", "turn 99"])
+    expect(
+      store.messages.search({ query: "release", workspaceId: "other" }),
+    ).toEqual([])
+    expect(store.messages.search({ query: "release" })).toHaveLength(30)
+    expect(store.messages.search({ query: "release", limit: 0 })).toHaveLength(
+      1,
+    )
+    expect(
+      store.messages.search({ query: "release", limit: 101 }),
+    ).toHaveLength(100)
+  })
+
+  it("treats LIKE metacharacters literally and skips blank queries", () => {
+    const { store, append } = fixture()
+    append("unrelated")
+    for (const query of ["%", "_", "\\"]) {
+      const message = append(`literal ${query}`)
+      expect(
+        store.messages.search({ query }).map((hit) => hit.messageId),
+      ).toEqual([message.id])
+    }
+    expect(store.messages.search({ query: " \t " })).toEqual([])
+  })
+})

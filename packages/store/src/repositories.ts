@@ -687,6 +687,33 @@ export class MemberSessionsRepo {
   }
 }
 
+export interface MessageSearchHit {
+  messageId: string
+  channelId: string
+  threadId: string
+  workspaceId: string
+  sequence: number
+  authorLabel: string
+  channelTitle: string
+  threadTitle: string
+  snippet: string
+  createdAt: string
+}
+
+function messageSnippet(body: string, query: string, channel: string): string {
+  const text = body.trim().replace(/\s+/g, " ") || channel.trim()
+  const width = 160
+  if (text.length <= width) return text
+  const needle = query.replace(/\s+/g, " ").toLowerCase()
+  const match = text.toLowerCase().indexOf(needle)
+  const padding = Math.max(0, Math.floor((width - needle.length) / 2))
+  const start = Math.max(0, Math.min(match - padding, text.length - width))
+  return text
+    .slice(start, start + width)
+    .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "")
+    .trim()
+}
+
 export class MessagesRepo {
   constructor(private readonly store: HephStore) {}
 
@@ -710,6 +737,42 @@ export class MessagesRepo {
   get(id: string): Message | undefined {
     const row = this.store.sql("SELECT * FROM messages WHERE id = ?").get(id)
     return row ? mapMessage(row as ReadRow) : undefined
+  }
+
+  search(input: {
+    query: string
+    workspaceId?: string
+    limit?: number
+  }): MessageSearchHit[] {
+    const query = input.query.trim()
+    if (!query) return []
+    const limit = Math.min(100, Math.max(1, Math.trunc(input.limit ?? 30)))
+    const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`
+    const rows = this.store
+      .sql(
+        "SELECT m.id AS messageId, c.id AS channelId, t.id AS threadId, " +
+          "c.workspace_id AS workspaceId, m.sequence, m.author_label AS authorLabel, " +
+          "c.name AS channelTitle, coalesce(t.title, '') AS threadTitle, " +
+          "m.body AS snippet, m.created_at AS createdAt " +
+          "FROM messages m JOIN threads t ON m.thread_id = t.id " +
+          "JOIN channels c ON t.channel_id = c.id " +
+          "WHERE (? IS NULL OR c.workspace_id = ?) AND (" +
+          "m.body LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\' OR " +
+          "t.title LIKE ? ESCAPE '\\') " +
+          "ORDER BY m.created_at DESC, m.sequence DESC LIMIT ?",
+      )
+      .all(
+        input.workspaceId ?? null,
+        input.workspaceId ?? null,
+        pattern,
+        pattern,
+        pattern,
+        Number.isNaN(limit) ? 30 : limit,
+      ) as unknown as MessageSearchHit[]
+    return rows.map((hit) => ({
+      ...hit,
+      snippet: messageSnippet(hit.snippet, query, hit.channelTitle),
+    }))
   }
 
   listByThread(threadId: string, afterSequence?: number): Message[] {

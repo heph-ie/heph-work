@@ -2,7 +2,7 @@
 // `ctx.store` / `ctx.rpc` / `ctx.http` are known on the host context.
 
 import { type ChildProcess, execFile } from "node:child_process"
-import { realpathSync } from "node:fs"
+import { existsSync, realpathSync } from "node:fs"
 import path from "node:path"
 import { WorktreeService } from "@core/worktree"
 import type { HostContext } from "@heph/kernel"
@@ -350,6 +350,7 @@ export class AcpRuntimeService extends Service {
         env: value?.env ?? {},
         hostToolsPolicy: value?.hostToolsPolicy ?? "auto",
         nativeConfigPath: native?.path,
+        nativeConfigExists: native ? existsSync(native.path) : undefined,
         nativeConfigFormat: native?.format,
         installHint: install?.commandHint,
         canInstall: install?.kind === "npm",

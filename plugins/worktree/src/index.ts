@@ -5,11 +5,13 @@ import type { EffectHandler } from "@heph/store"
 import type { Context } from "cordis"
 import { Service } from "cordis"
 import { z } from "zod"
-import type { CheckpointOutcome } from "./checkpoint.js"
+import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
+import * as actions from "./git-actions.js"
 import { WorktreeManager } from "./worktree-manager.js"
 
 export * from "./checkpoint.js"
 export * from "./diff.js"
+export * from "./git-actions.js"
 export * from "./git-exec.js"
 export * from "./worktree-manager.js"
 export * from "./write-lock.js"
@@ -73,14 +75,77 @@ export class WorktreeService extends Service {
         })
       },
     })
+    const target = z.object({ worktreePath: z.string().min(1) })
+    const paths = z.array(z.string().min(1))
+    const selection = target.extend({ paths: paths.optional() })
+    const register = <T extends { worktreePath: string }>(
+      method: string,
+      inputSchema: z.ZodType<T>,
+      action: (params: T) => Promise<unknown>,
+    ) => {
+      this.ctx.rpc.register({
+        method,
+        inputSchema,
+        handler: async (raw: unknown) => {
+          const params = inputSchema.parse(raw)
+          const dir =
+            method === "worktree.merge"
+              ? await actions.mainWorktree(params.worktreePath)
+              : await actions.requireRoot(params.worktreePath)
+          const release = await this.acquireWriteLock(dir, method)
+          try {
+            return await action(params)
+          } finally {
+            release()
+          }
+        },
+      })
+    }
+    register("worktree.stage", selection, actions.stage)
+    register("worktree.unstage", selection, actions.unstage)
+    register(
+      "worktree.discard",
+      target.extend({ paths: paths.min(1) }),
+      actions.discard,
+    )
+    register(
+      "worktree.commit",
+      target.extend({
+        message: z.string().trim().min(1),
+        stageAll: z.boolean().optional(),
+      }),
+      actions.commit,
+    )
+    register(
+      "worktree.push",
+      target.extend({ setUpstream: z.boolean().optional() }),
+      actions.push,
+    )
+    register(
+      "worktree.merge",
+      target.extend({
+        targetBranch: z.string().min(1).optional(),
+        squash: z.boolean().optional(),
+      }),
+      actions.merge,
+    )
+    register(
+      "worktree.revertCheckpoint",
+      target.extend({ checkpointId: z.string().min(1) }),
+      revertCheckpoint,
+    )
+    const statusInput = z.union([
+      z.object({ worktreeId: z.string().min(1) }),
+      target,
+    ])
     this.ctx.rpc.register({
       method: "worktree.status",
-      inputSchema: z.object({
-        worktreeId: z.string().min(1),
-      }),
-      handler: (params: unknown) => {
-        const { worktreeId } = params as { worktreeId: string }
-        return this.manager.getWorktreeStatus(worktreeId)
+      inputSchema: statusInput,
+      handler: (raw: unknown) => {
+        const params = statusInput.parse(raw)
+        return "worktreeId" in params
+          ? this.manager.getWorktreeStatus(params.worktreeId)
+          : actions.status(params)
       },
     })
     this.ctx.rpc.register({

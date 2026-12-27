@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
-import { copyFile, rm, stat, writeFile } from "node:fs/promises"
+import { copyFile, lstat, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
+import { requireRoot } from "./git-actions.js"
 import { type GitResult, runGit } from "./git-exec.js"
 
 export const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
@@ -76,6 +77,7 @@ export async function stageIntoScratchIndex(
       "diff",
       "--cached",
       "--name-only",
+      "--no-renames",
       "-z",
       "HEAD",
     ])
@@ -85,12 +87,18 @@ export async function stageIntoScratchIndex(
       }
       let size: number
       try {
-        size = (await stat(resolve(top, entry))).size
+        size = (await lstat(resolve(top, entry))).size
       } catch {
         continue // deletion staged: nothing on disk to size-check
       }
       if (size > maxFileBytes) {
-        await gitWithScratch(top, scratchPath, ["reset", "-q", "--", entry])
+        await gitWithScratch(top, scratchPath, [
+          "--literal-pathspecs",
+          "reset",
+          "-q",
+          "--",
+          entry,
+        ])
         skippedFiles.push({ path: entry, reason: "oversize" })
       }
     }
@@ -126,6 +134,7 @@ export async function writeCheckpoint(
 ): Promise<Omit<CheckpointOutcome, "worktreeId">> {
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
   const checkpointId = options.checkpointId ?? `cp_${randomUUID()}`
+  await checkpointRef(top, checkpointId)
   const staged = await stageIntoScratchIndex(top, maxFileBytes)
   try {
     const env = { GIT_INDEX_FILE: staged.scratchPath }
@@ -150,5 +159,85 @@ export async function writeCheckpoint(
     }
   } finally {
     await rm(staged.scratchPath, { force: true })
+  }
+}
+
+async function checkpointRef(top: string, id: string) {
+  if (!/^[a-zA-Z0-9._-]+$/.test(id)) throw new Error("Invalid checkpoint ID")
+  const ref = `refs/heph-work/checkpoints/${id}`
+  await runGit(top, ["check-ref-format", ref])
+  return ref
+}
+
+export async function revertCheckpoint({
+  worktreePath,
+  checkpointId,
+}: {
+  worktreePath: string
+  checkpointId: string
+}) {
+  const top = await requireRoot(worktreePath)
+  const ref = await checkpointRef(top, checkpointId)
+  const target = (
+    await runGit(top, ["show-ref", "--verify", "--hash", ref])
+  ).stdout.trim()
+  const files = (
+    await runGit(top, ["ls-tree", "-r", "--name-only", "-z", target])
+  ).stdout
+    .split("\0")
+    .filter(Boolean)
+  const entries = (await runGit(top, ["ls-files", "-v", "-z"])).stdout.split(
+    "\0",
+  )
+  if (entries.some((entry) => /^[a-zS]/.test(entry)))
+    throw new Error("Cannot safely restore with hidden index entries")
+  const safety = await writeCheckpoint(top, {
+    checkpointId: `cp_pre_revert_${randomUUID()}`,
+  })
+  const targets = new Set(files)
+  const directories = new Set<string>()
+  for (const file of files) {
+    let parent = file
+    while (parent.includes("/")) {
+      parent = parent.slice(0, parent.lastIndexOf("/"))
+      directories.add(parent)
+    }
+  }
+  // Protect both file-to-directory and directory-to-file transitions.
+  for (const file of safety.skippedFiles) {
+    if (file.reason === "oversize")
+      throw new Error("Cannot safely restore with oversized changes")
+    const path = file.path.replace(/\/$/, "")
+    let prefix = ""
+    for (const part of path.split("/")) {
+      prefix = prefix ? `${prefix}/${part}` : part
+      if (targets.has(prefix))
+        throw new Error("Checkpoint overlaps ignored files")
+    }
+    if (directories.has(path))
+      throw new Error("Checkpoint overlaps ignored files")
+  }
+  // Pin the independent staged version too, including partially staged edits.
+  const index = (await runGit(top, ["write-tree"])).stdout.trim()
+  await runGit(top, [
+    "update-ref",
+    `refs/heph-work/indexes/${safety.checkpointId}`,
+    index,
+  ])
+  try {
+    // Treat captured untracked files as tracked for this restore only. Git
+    // removes precisely the extra snapshot entries without a blanket clean.
+    await runGit(top, ["read-tree", "--reset", safety.treeSha])
+    await runGit(top, ["read-tree", "--reset", "-u", target])
+  } catch (error) {
+    await runGit(top, ["read-tree", "--reset", index])
+    throw new Error(
+      `Restore failed. Safety checkpoint: ${safety.checkpointId}`,
+      { cause: error },
+    )
+  }
+  return {
+    restoredCheckpointId: checkpointId,
+    safetyCheckpointId: safety.checkpointId,
   }
 }

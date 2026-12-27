@@ -14,4 +14,4 @@ export {
   type StoreCommand,
   StoreCommandSchema,
 } from "./orchestrator.js"
-export { HephStore } from "./repositories.js"
+export { HephStore, type MessageSearchHit } from "./repositories.js"
