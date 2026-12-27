@@ -2,6 +2,9 @@
   "name": "@core/dsh-compat",
   "version": "0.0.0",
   "private": true,
+  "heph": {
+    "pluginAdapter": true
+  },
   "type": "module",
   "exports": {
     ".": {

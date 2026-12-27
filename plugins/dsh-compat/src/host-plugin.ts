@@ -99,6 +99,18 @@ export interface DshCompatPluginEntry {
 
 export interface DshCompatPluginConfig extends DshSessionsConfig {
   dshPlugins?: DshCompatPluginEntry[]
+  adoptedPlugins?: DshCompatPluginEntry[]
+}
+
+export function canAdoptPlugin(pluginDir: string): boolean {
+  try {
+    const raw = JSON.parse(
+      readFileSync(path.join(pluginDir, "package.json"), "utf8"),
+    )
+    return typeof raw.dsh === "object" && raw.dsh !== null
+  } catch {
+    return false
+  }
 }
 
 /** Reduce a loaded DSH host module to a cordis component. Exported for
@@ -130,7 +142,16 @@ export function normalizeDshComponent(
   const component: Component = {
     name: pluginId,
     ...(Array.isArray(inject) && inject.length > 0 ? { inject } : {}),
-    apply,
+    // Injected services become available after the parent fiber starts.
+    // Report delayed activation failures here and let Cordis unwind the child.
+    async apply(ctx: Context, config: unknown) {
+      try {
+        return await apply(ctx, config)
+      } catch (error) {
+        ctx.logger(`Failed to activate DSH plugin ${pluginId}`, error)
+        throw error
+      }
+    },
   }
   return component
 }
@@ -236,36 +257,52 @@ export const DshCompatPlugin: Component.Object<DshCompatPluginConfig> = {
       immediately?: boolean
     }> = []
 
-    for (const entry of config?.dshPlugins ?? []) {
-      const loaded = loadDshPluginManifest(
-        entry.dir,
-        host.homeDir ?? process.cwd(),
-      )
-      if (entry.id !== loaded.pluginId) {
-        throw new Error(
-          `DSH plugin id mismatch: expected "${entry.id}", manifest says "${loaded.pluginId}"`,
+    const seen = new Set<string>()
+    for (const entry of [
+      ...(config?.dshPlugins ?? []),
+      ...(config?.adoptedPlugins ?? []),
+    ]) {
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      try {
+        const loaded = loadDshPluginManifest(
+          entry.dir,
+          host.homeDir ?? process.cwd(),
         )
-      }
-      if (loaded.hostEntry === undefined) {
-        throw new Error(`DSH plugin ${loaded.pluginId} has no host entry`)
-      }
-      // Dynamic import stays strictly inside @core/dsh-compat.
-      const mod = (await import(
-        pathToFileURL(loaded.hostEntry).href
-      )) as Record<string, unknown>
-      ctx.plugin(
-        normalizeDshComponent(mod, loaded.pluginId),
-        extractPatchConfig(loaded.patch, loaded.pluginId),
-      )
-      if (loaded.clientInject.length > 0) {
-        registerClientFileRoute(ctx, loaded.pluginId, loaded.pluginDir)
-        clientSpecs.push({
-          id: loaded.pluginId,
-          scriptUrl: `/api/client-plugins/${loaded.pluginId}/client.js`,
-          ...(loaded.clientImmediately !== undefined
-            ? { immediately: loaded.clientImmediately }
-            : {}),
-        })
+        if (entry.id !== loaded.pluginId) {
+          throw new Error(
+            `DSH plugin id mismatch: expected "${entry.id}", manifest says "${loaded.pluginId}"`,
+          )
+        }
+        if (loaded.hostEntry === undefined) {
+          throw new Error(`DSH plugin ${loaded.pluginId} has no host entry`)
+        }
+        // Dynamic import stays strictly inside @core/dsh-compat.
+        const mod = (await import(
+          pathToFileURL(loaded.hostEntry).href
+        )) as Record<string, unknown>
+        ctx.plugin(
+          normalizeDshComponent(mod, loaded.pluginId),
+          extractPatchConfig(loaded.patch, loaded.pluginId),
+        )
+        if (loaded.clientInject.length > 0) {
+          registerClientFileRoute(ctx, loaded.pluginId, loaded.pluginDir)
+          clientSpecs.push({
+            id: loaded.pluginId,
+            scriptUrl: `/api/client-plugins/${loaded.pluginId}/client.js`,
+            ...(loaded.clientImmediately !== undefined
+              ? { immediately: loaded.clientImmediately }
+              : {}),
+          })
+        }
+      } catch (error) {
+        ;(
+          host as { reportPluginError?: (id: string, error: unknown) => void }
+        ).reportPluginError?.(entry.id, error)
+        host.logger(
+          `Failed to mount DSH plugin ${entry.id} from ${entry.dir}`,
+          error,
+        )
       }
     }
 

@@ -17,6 +17,7 @@ export type {
 } from "./dsh-types.js"
 export { DSH_SESSION_EVENT_TYPE } from "./dsh-types.js"
 export {
+  canAdoptPlugin,
   DshCompatPlugin,
   type DshCompatPluginConfig,
   type DshCompatPluginEntry,

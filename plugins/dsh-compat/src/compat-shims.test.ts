@@ -1,27 +1,32 @@
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { AcpRuntimeService } from "@core/acp-runtime"
 import {
   createClientKernel,
+  createStore,
   createWorkbenchStores,
   type DaemonRpcClient,
+  type MainRoute,
 } from "@core/workbench-ui"
 import { type DaemonHandle, startDaemon } from "@heph/daemon"
 import { createHostContext, defaultProfilesDir } from "@heph/kernel"
 import { type HephStore, openStore } from "@heph/store"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { clientRuntimeComponent } from "./client-runtime.js"
 import { mountDshClientShims } from "./client-shims.js"
-import { DshCompatPlugin } from "./host-plugin.js"
 import { translateTurnEvent } from "./host-sessions-shim.js"
 import { isReservedDshPath } from "./host-webserver-shim.js"
+import { canAdoptPlugin, DshCompatPlugin } from "./index.js"
 
 const tmpDirs: string[] = []
 
@@ -39,6 +44,83 @@ afterEach(() => {
 
 const SRC_DIR = path.dirname(new URL(import.meta.url).pathname)
 const FIXTURE_DIR = path.resolve(SRC_DIR, "../tests/fixtures/dsh-fixture")
+
+describe("DSH plugin adapter", () => {
+  it("recognizes DSH packages without adopting native or empty directories", () => {
+    const dir = tmpDir("heph-broken-")
+    for (const dsh of [{}, { host: "missing.js" }, null, "invalid"]) {
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dsh }))
+      expect(canAdoptPlugin(dir)).toBe(Boolean(dsh && typeof dsh === "object"))
+    }
+    expect(canAdoptPlugin(FIXTURE_DIR)).toBe(true)
+    expect(canAdoptPlugin(path.resolve(SRC_DIR, ".."))).toBe(false)
+    expect(canAdoptPlugin(tmpDir("heph-empty-"))).toBe(false)
+  })
+
+  it.each([false, true])(
+    "mounts adopted plugins once with explicit config %s",
+    async (explicit) => {
+      const homeDir = tmpDir("heph-adopt-")
+      const extra = path.join(homeDir, "plugins.yml")
+      const fixture = {
+        id: "test/dsh-fixture",
+        dir: path.join(homeDir, "fixture"),
+      }
+      cpSync(FIXTURE_DIR, fixture.dir, { recursive: true })
+      const duplicate = { ...fixture, dir: homeDir }
+      writeFileSync(
+        extra,
+        JSON.stringify({
+          plugins: {
+            "@core/dsh-compat": {
+              enabled: true,
+              dshPlugins: explicit
+                ? [{ id: "broken", dir: homeDir }, fixture]
+                : [],
+              adoptedPlugins: [
+                { id: "broken", dir: homeDir },
+                ...(explicit ? [duplicate] : [fixture, duplicate]),
+              ],
+            },
+          },
+        }),
+      )
+      const store = openStore(":memory:")
+      const logger = vi.fn()
+      const ctx = createHostContext({
+        store,
+        homeDir,
+        logger,
+        profile: "headless",
+        profilesDir: defaultProfilesDir(),
+        extraPatches: [extra],
+        resolvePlugin: (id) =>
+          id === "@core/dsh-compat" ? DshCompatPlugin : undefined,
+      })
+      const reportPluginError = vi.fn()
+      Object.assign(ctx, { reportPluginError })
+      try {
+        await ctx.start()
+        expect(reportPluginError).toHaveBeenCalledExactlyOnceWith(
+          "broken",
+          expect.any(Error),
+        )
+        expect(ctx.http.has("GET", "/fixture/exact")).toBe(true)
+        expect(logger).toHaveBeenCalledWith(
+          expect.stringContaining("DSH plugin broken"),
+          expect.any(Error),
+        )
+        expect(logger).not.toHaveBeenCalledWith(
+          expect.stringContaining("DSH plugin test/dsh-fixture"),
+          expect.anything(),
+        )
+      } finally {
+        await ctx.dispose()
+        store.db.close()
+      }
+    },
+  )
+})
 
 interface FixtureState {
   received: Array<[string, ...unknown[]]>
@@ -718,6 +800,212 @@ describe("DSH client shims (browser side)", () => {
       }
     })()
     expect(afterDispose === undefined || afterDispose === "thrown").toBe(true)
+  })
+})
+
+describe("DSH browser runtime", () => {
+  // Keep Node's file URLs for daemon tests. Scope Vitest's jsdom peer to
+  // the browser bridge, including its real MutationObserver.
+  const { JSDOM } = createRequire(import.meta.resolve("vitest"))("jsdom")
+  let root: HTMLElement
+  const cleanups: (() => void)[] = []
+  beforeEach(() => {
+    const { window } = new JSDOM()
+    for (const key of [
+      "window",
+      "document",
+      "DOMRect",
+      "Element",
+      "MutationObserver",
+    ]) {
+      vi.stubGlobal(key, window[key])
+    }
+    root = document.documentElement
+  })
+  afterEach(() => {
+    for (const dispose of cleanups.splice(0).reverse()) dispose()
+    window.close()
+    vi.unstubAllGlobals()
+  })
+
+  async function mount(minimal = false) {
+    const route = createStore<MainRoute | null>({ kind: "dm", channelId: "c2" })
+    const thread = createStore([
+      { id: "a", channelId: "c1" },
+      { id: "b", channelId: "c2" },
+    ])
+    const workspace = createStore([
+      { id: "p", name: "Project", rootPath: "/project" },
+    ])
+    const channel = createStore([{ id: "c2", workspaceId: "p" }])
+    const sidebarCollapsed = createStore(false)
+    const toggleSidebar = vi.fn(() => sidebarCollapsed.set((value) => !value))
+    const services: Record<string, unknown> = {}
+    await clientRuntimeComponent.apply(
+      {
+        provide(name, value) {
+          services[name] = value
+        },
+        plugin: vi.fn(),
+        effect(setup) {
+          cleanups.push(setup())
+        },
+      },
+      {
+        plugins: [],
+        stores: {
+          thread,
+          turn: createStore([]),
+          ...(!minimal && { channel, workspace }),
+        },
+        nav: {
+          openThread: vi.fn(),
+          closeMainView: vi.fn(),
+          route: minimal ? undefined : route,
+        },
+        shellLayout: { sidebarCollapsed, toggleSidebar },
+        client: {
+          call: async () =>
+            thread.getSnapshot().map((row) => ({ ...row, header: {} })),
+        },
+      },
+    )
+    const sessions = services.sessions as {
+      list: {
+        getSnapshot(): {
+          byId: Record<string, { retainedBy: Record<string, number> }>
+        }
+      }
+      retain(id: string, options: { source: string }): { release(): void }
+    }
+    const workspaces = services.workspaces as {
+      list: { getSnapshot(): { items: unknown[] } }
+    }
+    return {
+      route,
+      channel,
+      workspace,
+      thread,
+      toggleSidebar,
+      sidebarCollapsed,
+      toggle: (services.layout as { toggleSidebar(): void }).toggleSidebar,
+      open: (services.uiWorkspace as { openSession(id: string): void })
+        .openSession,
+      sessions,
+      rows: () => sessions.list.getSnapshot().byId,
+      groups: () => workspaces.list.getSnapshot().items,
+    }
+  }
+
+  it("tracks desktop chrome, system and explicit themes and restores on disposal", async () => {
+    Object.assign(window, { __HEPH_DESKTOP__: { platform: "darwin" } })
+    const media = Object.assign(new window.EventTarget(), { matches: false })
+    Object.assign(window, { matchMedia: () => media })
+    const key = "--dsh-frame-chrome-top"
+    root.style.setProperty(key, "7px")
+    root.dataset.platform = "original"
+    root.dataset.theme = "dark"
+    const dark = () => document.body.hasAttribute("data-ds-dark-theme")
+    await mount()
+    expect(root.style.getPropertyValue(key)).toBe("54px")
+    expect(root.dataset.platform).toBe("darwin")
+    expect(dark()).toBe(true)
+    root.dataset.theme = "light"
+    await Promise.resolve()
+    expect(dark()).toBe(false)
+    delete root.dataset.theme
+    media.matches = true
+    media.dispatchEvent(new window.Event("change"))
+    expect(dark()).toBe(true)
+    media.matches = false
+    media.dispatchEvent(new window.Event("change"))
+    expect(dark()).toBe(false)
+    root.classList.add("dark")
+    await Promise.resolve()
+    expect(dark()).toBe(true)
+    for (const dispose of cleanups.splice(0)) dispose()
+    media.dispatchEvent(new window.Event("change"))
+    expect(root.dataset.platform).toBe("original")
+    expect(root.style.getPropertyValue(key)).toBe("7px")
+    expect(dark()).toBe(false)
+  })
+
+  it.each(["Collapse sidebar", "收起侧栏"])(
+    "isolates covered toggles and mirrors visible ones (%s)",
+    async (label) => {
+      const button = document.createElement("button")
+      button.dataset.testid = "sidebar-toggle"
+      button.setAttribute("aria-label", label)
+      button.getBoundingClientRect = () => new DOMRect(80, 15, 32, 32)
+      const map = document.createElement("section")
+      map.className = "dsh-synapse-overlay"
+      document.body.append(button, map)
+      const { toggle, toggleSidebar, sidebarCollapsed } = await mount()
+      const collapsed = () => {
+        const name = button.getAttribute("aria-label") ?? ""
+        expect(name).toMatch(/侧边栏|sidebar/i)
+        if (/展开|expand/i.test(name)) return true
+        if (/收起|collapse/i.test(name)) return false
+        return map.hasAttribute("data-sidebar-collapsed")
+      }
+      toggle()
+      expect(collapsed()).toBe(true)
+      toggle()
+      expect(collapsed()).toBe(false)
+      expect(toggleSidebar).not.toHaveBeenCalled()
+      map.getBoundingClientRect = () => new DOMRect(0, 54, 800, 600)
+      toggleSidebar()
+      expect(collapsed()).toBe(true)
+      toggle()
+      expect(sidebarCollapsed.getSnapshot()).toBe(false)
+      expect(collapsed()).toBe(false)
+      root.dataset.fullscreen = ""
+      toggle()
+      expect(collapsed()).toBe(true)
+      expect(sidebarCollapsed.getSnapshot()).toBe(false)
+      map.hidden = true
+      await Promise.resolve()
+      expect(button.getAttribute("aria-label")).toBe(label)
+      toggle()
+      expect(sidebarCollapsed.getSnapshot()).toBe(true)
+    },
+  )
+
+  it("projects one route immediately and groups threads by workspace", async () => {
+    const { sessions, rows, route, groups, channel, workspace, thread } =
+      await mount()
+    expect(rows().b.retainedBy).toEqual({ mainView: 1 })
+    const ref = sessions.retain("b", { source: "synapse" })
+    route.set(() => ({ kind: "channel", channelId: "c1", threadId: "a" }))
+    expect(rows().a.retainedBy).toEqual({ mainView: 1 })
+    expect(rows().b.retainedBy).toEqual({ synapse: 1 })
+    route.set(() => null)
+    expect(rows().a.retainedBy).toEqual({})
+    expect(groups()).toEqual([
+      {
+        workspaceId: "p",
+        title: "Project",
+        path: "/project",
+        sessionIds: ["b"],
+      },
+    ])
+    channel.set(() => [{ id: "c1", workspaceId: "p" }])
+    expect(groups()).toMatchObject([{ sessionIds: ["a"] }])
+    thread.set(() => [])
+    expect(groups()).toMatchObject([{ sessionIds: [] }])
+    workspace.set(() => [])
+    expect(groups()).toEqual([])
+    ref.release()
+  })
+
+  it("replaces the fallback session without route or project stores", async () => {
+    const { open, rows, groups } = await mount(true)
+    open("a")
+    open("b")
+    open("b")
+    expect(rows().a.retainedBy).toEqual({})
+    expect(rows().b.retainedBy).toEqual({ mainView: 1 })
+    expect(groups()).toEqual([])
   })
 })
 
