@@ -3,8 +3,12 @@
  * manifest loader — browser consumers must import `./client` instead.
  */
 
+export * from "./contracts/profiles.js"
+export * from "./contracts/registry.js"
+export * from "./contracts/types.js"
 export type {
   DshCompatSession,
+  DshSessionBinding,
   DshSessionController,
   DshSessionEvent,
   DshSessionHeader,
@@ -22,6 +26,10 @@ export {
   type DshCompatPluginConfig,
   type DshCompatPluginEntry,
   default,
+  defaultCatalogSources,
+  inspectCatalogEntry,
+  inspectManifest,
+  registerRuntimeHooks,
 } from "./host-plugin.js"
 export {
   DshSessionsService,
@@ -41,14 +49,12 @@ export {
 export {
   checkDshPluginCompatibility,
   collectRequiredServices,
-  DSH_SHORT_ALIASES,
   type DshCompatibilityResult,
   type DshManifest,
   DshManifestSchema,
   type DshPackageManifest,
   DshPackageManifestSchema,
   IncompatibleDshPluginError,
-  SUPPORTED_DSH_CLIENT_SERVICE_PREFIX,
   SUPPORTED_DSH_HOST_SERVICES,
   UNSUPPORTED_LLM_INTERNAL_HOOKS,
 } from "./incompat-check.js"

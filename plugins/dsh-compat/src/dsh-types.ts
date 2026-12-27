@@ -1,3 +1,8 @@
+import type { UiConversationService } from "./suites/conversation/index.js"
+import type { SessionRegistry } from "./suites/sessions/index.js"
+import type { FrameAdapter } from "./suites/shell/index.js"
+import type { WorkspaceSuite } from "./suites/workspace/index.js"
+
 /**
  * Structural contracts for the DSH compatibility shims.
  *
@@ -68,42 +73,15 @@ export interface DshCompatSession extends DshSessionSnapshot {
   snapshotEvents(): DshSessionEvent[]
 }
 
-export interface DshSessionReference {
-  release(): void
-}
-
-/** `@deepseek-ai/dsh-api-session-controller` (short alias `sessions`). */
-export interface DshSessionController {
-  list(): Promise<DshSessionSnapshot[]>
-  binding(id: string): { id: string } | undefined
-  create(input: { cwd?: string; workspaceId?: string }): Promise<{ id: string }>
-  fork(input: {
-    sessionId: string
-    atSeq: number
-    increaseTitle?: boolean
-  }): Promise<{ id: string; inheritedEventCount: number }>
-  retain(id: string, options?: { source?: string }): DshSessionReference
-}
-
-/** `@deepseek-ai/dsh-api-workspace-controller` (short alias `workspaces`). */
-export interface DshWorkspaceController {
-  list(): Promise<unknown[]>
-  getActive(): unknown
-}
-
-/** `@deepseek-ai/dsh-client-ui-workspace` (short alias `uiWorkspace`). */
-export interface DshUiWorkspace {
-  openSession(sessionId: string): void
-}
-
-/** `@deepseek-ai/dsh-client-ui-conversation` (short alias `uiConversation`). */
-export interface DshUiConversation {
-  binding(id: string): { target(view: string): void }
-}
-
-/** `@deepseek-ai/dsh-client-ui-layout` (short alias `layout`). */
-export interface DshUiLayout {
-  toggleSidebar(): void
-  registerMainView(spec: Record<string, unknown>): void
-  registerTopbarToggle(spec: Record<string, unknown>): void
-}
+export type {
+  SessionBinding as DshSessionBinding,
+  SessionReference as DshSessionReference,
+} from "./suites/sessions/index.js"
+export type DshSessionController = Pick<
+  SessionRegistry,
+  "list" | "retain" | "binding" | "create" | "fork"
+>
+export type DshWorkspaceController = WorkspaceSuite["workspaces"]
+export type DshUiWorkspace = WorkspaceSuite["uiWorkspace"]
+export type DshUiConversation = Pick<UiConversationService, "binding">
+export type DshUiLayout = FrameAdapter["layout"]

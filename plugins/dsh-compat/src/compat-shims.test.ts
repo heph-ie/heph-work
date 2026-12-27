@@ -10,20 +10,29 @@ import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { constants, runInThisContext } from "node:vm"
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib"
 import { AcpRuntimeService } from "@core/acp-runtime"
-import {
-  createClientKernel,
-  createStore,
-  createWorkbenchStores,
-  type DaemonRpcClient,
-  type MainRoute,
-} from "@core/workbench-ui"
+import { createStore, type MainRoute } from "@core/workbench-ui"
 import { type DaemonHandle, startDaemon } from "@heph/daemon"
 import { createHostContext, defaultProfilesDir } from "@heph/kernel"
 import { type HephStore, openStore } from "@heph/store"
+import { Context } from "cordis"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  inspectDshCatalogEntry,
+  inspectDshManifest,
+} from "./capabilities/inspect.js"
+import { installModuleLoader } from "./client/module-loader.js"
+import type {
+  DshSessionController,
+  DshUiConversation,
+  DshUiLayout,
+  DshUiWorkspace,
+  DshWorkspaceController,
+} from "./client.js"
 import { clientRuntimeComponent } from "./client-runtime.js"
-import { mountDshClientShims } from "./client-shims.js"
+import { registerDshEsmPeerHook } from "./host/esm-peer-hook.js"
 import { translateTurnEvent } from "./host-sessions-shim.js"
 import { isReservedDshPath } from "./host-webserver-shim.js"
 import { canAdoptPlugin, DshCompatPlugin } from "./index.js"
@@ -146,7 +155,10 @@ async function loadFixture(): Promise<{
   return { state: mod.state as FixtureState, mod }
 }
 
-async function startCompatDaemon(dbPath: string): Promise<DaemonHandle> {
+async function startCompatDaemon(
+  dbPath: string,
+  homeDir = tmpDir("heph-home-"),
+): Promise<DaemonHandle> {
   const extra = path.join(tmpDir("heph-extra-"), "plugins.yml")
   mkdirSync(path.dirname(extra), { recursive: true })
   writeFileSync(
@@ -167,7 +179,7 @@ async function startCompatDaemon(dbPath: string): Promise<DaemonHandle> {
     token: "secret-tok",
     dbPath,
     profile: "headless",
-    homeDir: tmpDir("heph-home-"),
+    homeDir,
     profilesDir: defaultProfilesDir(),
     extraPatches: [extra],
     resolvePlugin: (id) => {
@@ -437,6 +449,12 @@ describe("DSH sessions projection, fork bridge and atSeq index", () => {
       kind: "text_delta",
       payload: { text: "again" },
     })
+    expect(
+      (await fetchState(daemon)).received.some(
+        (entry) => entry[0] === "event" && entry[2] === 7,
+      ),
+    ).toBe(false)
+    daemon.store.turns.complete({ turnId: turn3.id })
     const stateNow = await fetchState(daemon)
     const lastEvent = stateNow.received.find(
       (entry) => entry[0] === "event" && entry[2] === 7,
@@ -658,151 +676,6 @@ describe("Cordis delivery: session/created + session/event with teardown", () =>
   })
 })
 
-interface ShimmedSessions {
-  list(): Promise<unknown[]>
-  binding(id: string): { id: string } | undefined
-  create(input: Record<string, unknown>): Promise<{ id: string }>
-  fork(input: {
-    sessionId: string
-    atSeq: number
-    increaseTitle?: boolean
-  }): Promise<{ id: string; inheritedEventCount: number }>
-  retain(id: string, options?: { source?: string }): { release(): void }
-  retainCount(id: string): number
-}
-
-describe("DSH client shims (browser side)", () => {
-  it("provides all five tokens, refcounts retains and bridges fork/UI", async () => {
-    const stores = createWorkbenchStores()
-    const kernel = createClientKernel(stores)
-    const mockClient = {
-      call: vi.fn(async (method: string, _params?: unknown) => {
-        if (method === "dsh.sessions.list") {
-          return [{ id: "th_1", header: {}, inheritedEventCount: 0 }]
-        }
-        if (method === "dsh.sessions.fork") {
-          return { id: "th_child", inheritedEventCount: 4 }
-        }
-        if (method === "dsh.sessions.create") {
-          return { id: "th_new" }
-        }
-        return {}
-      }),
-    } as unknown as DaemonRpcClient
-    const shimFiber = kernel.ctx.plugin((sub) => {
-      mountDshClientShims(sub, {
-        client: mockClient,
-        stores,
-        nav: kernel.nav,
-        shellLayout: kernel.shellLayout,
-      })
-    })
-    await shimFiber
-    const sessions = kernel.ctx.sessions as unknown as ShimmedSessions
-    expect(kernel.ctx.uiWorkspace).toBeDefined()
-    expect(sessions).toBeDefined()
-    // Refcounting.
-    const ref1 = sessions.retain("th_1", { source: "map" })
-    const ref2 = sessions.retain("th_1", { source: "panel" })
-    expect(sessions.retainCount("th_1")).toBe(2)
-    ref1.release()
-    expect(sessions.retainCount("th_1")).toBe(1)
-    ref2.release()
-    expect(sessions.retainCount("th_1")).toBe(0)
-    // Fork bridge hits the daemon RPC and resolves the new session id.
-    const forked = await sessions.fork({
-      sessionId: "th_1",
-      atSeq: 4,
-      increaseTitle: true,
-    })
-    expect(forked).toEqual({ id: "th_child", inheritedEventCount: 4 })
-    expect(mockClient.call).toHaveBeenCalledWith("dsh.sessions.fork", {
-      sessionId: "th_1",
-      atSeq: 4,
-      increaseTitle: true,
-    })
-    await sessions.list()
-    expect(mockClient.call).toHaveBeenCalledWith("dsh.sessions.list")
-    await sessions.create({ cwd: "/tmp/x" })
-    expect(mockClient.call).toHaveBeenCalledWith("dsh.sessions.create", {
-      cwd: "/tmp/x",
-    })
-
-    // openSession navigates through the generic NavService.
-    const now = "2026-12-24T00:00:00.000Z"
-    const envelope = (
-      id: string,
-      seq: number,
-      type: string,
-      payload: unknown,
-    ) => ({ id, seq, type, workspaceId: "ws_1", createdAt: now, payload })
-    stores.applyEnvelope(
-      envelope("e1", 1, "channel.created", {
-        channel: {
-          id: "ch_room",
-          workspaceId: "ws_1",
-          kind: "channel",
-          name: "core",
-          leadAgentId: "ag_1",
-          memberAgentIds: ["ag_1"],
-          maxAutoHops: 5,
-        },
-      }) as never,
-    )
-    stores.applyEnvelope(
-      envelope("e2", 2, "thread.created", {
-        thread: {
-          id: "th_child",
-          channelId: "ch_room",
-          workspaceId: "ws_1",
-          createdAt: now,
-        },
-      }) as never,
-    )
-    kernel.ctx.uiWorkspace.openSession("th_child")
-    expect(kernel.nav.route.getSnapshot()).toEqual({
-      kind: "channel",
-      channelId: "ch_room",
-      threadId: "th_child",
-    })
-    // Conversation binding: target('chat') closes any plugin main view.
-    kernel.nav.setMainView("synapse-map")
-    kernel.ctx.uiConversation.binding("th_child").target("chat")
-    expect(kernel.nav.mainView.getSnapshot()).toBeNull()
-    // DSH layout alias toggles the generic shell layout state.
-    expect(kernel.shellLayout.sidebarCollapsed.getSnapshot()).toBe(false)
-    kernel.ctx.layout.toggleSidebar()
-    expect(kernel.shellLayout.sidebarCollapsed.getSnapshot()).toBe(true)
-    // Slot registration through the DSH layout token; the reversible
-    // effects bind to the shim's own mounting fiber.
-    kernel.ctx.layout.registerMainView({
-      id: "synapse-map",
-      title: "Map",
-      mount: () => {},
-    })
-    kernel.ctx.layout.registerTopbarToggle({
-      id: "synapse-toggle",
-      label: "Map",
-    })
-    expect(kernel.ui.get("mainView").map((v) => v.id)).toEqual(["synapse-map"])
-    expect(kernel.ui.get("topbarPill").map((p) => p.id)).toEqual([
-      "synapse-toggle",
-    ])
-    // Disposing the shim fiber removes every provided token AND slot.
-    await shimFiber.dispose()
-    expect(kernel.ui.get("mainView")).toEqual([])
-    expect(kernel.ui.get("topbarPill")).toEqual([])
-    const afterDispose = (() => {
-      try {
-        return kernel.ctx.uiWorkspace
-      } catch {
-        return "thrown"
-      }
-    })()
-    expect(afterDispose === undefined || afterDispose === "thrown").toBe(true)
-  })
-})
-
 describe("DSH browser runtime", () => {
   // Keep Node's file URLs for daemon tests. Scope Vitest's jsdom peer to
   // the browser bridge, including its real MutationObserver.
@@ -824,6 +697,7 @@ describe("DSH browser runtime", () => {
   })
   afterEach(() => {
     for (const dispose of cleanups.splice(0).reverse()) dispose()
+    vi.restoreAllMocks()
     window.close()
     vi.unstubAllGlobals()
   })
@@ -840,62 +714,135 @@ describe("DSH browser runtime", () => {
     const channel = createStore([{ id: "c2", workspaceId: "p" }])
     const sidebarCollapsed = createStore(false)
     const toggleSidebar = vi.fn(() => sidebarCollapsed.set((value) => !value))
-    const services: Record<string, unknown> = {}
+    const nav = {
+      openThread: vi.fn(),
+      closeMainView: vi.fn(),
+      route: minimal ? undefined : route,
+    }
+    const turnEvent = createStore([
+      {
+        turnId: "t",
+        id: "e",
+        sequence: 1,
+        kind: "text_delta",
+        payload: "first",
+      },
+    ])
+    const call = vi.fn(async (method: string, _params?: unknown) => {
+      if (method === "dsh.sessions.list")
+        return thread.getSnapshot().map((row) => ({ ...row, header: {} }))
+      if (method === "dsh.sessions.prompt")
+        return { ok: true, value: { accepted: true } }
+      if (method === "dsh.sessions.create") return { id: "created" }
+      if (method === "dsh.sessions.fork") return { id: "forked" }
+      throw new Error(method)
+    })
+    let services!: {
+      sessions: DshSessionController
+      uiConversation: DshUiConversation
+      uiWorkspace: DshUiWorkspace
+      workspaces: DshWorkspaceController
+      layout: DshUiLayout
+    }
+    const loader = installModuleLoader()
+    const append = document.head.append.bind(document.head)
+    vi.spyOn(document.head, "append").mockImplementation((...nodes) => {
+      append(...nodes)
+      for (const node of nodes) {
+        if (!(node instanceof window.HTMLScriptElement)) continue
+        loader.load({
+          id: "fixture",
+          factory: () => ({
+            apply(ctx: typeof services) {
+              services = ctx
+            },
+          }),
+        })
+        node.dispatchEvent(new window.Event("load"))
+      }
+    })
     await clientRuntimeComponent.apply(
       {
-        provide(name, value) {
-          services[name] = value
-        },
+        provide: vi.fn(),
         plugin: vi.fn(),
         effect(setup) {
           cleanups.push(setup())
         },
       },
       {
-        plugins: [],
+        plugins: [{ id: "fixture", scriptUrl: "/fixture.js" }],
         stores: {
           thread,
-          turn: createStore([]),
+          message: createStore([
+            { id: "m", threadId: "a", authorType: "human", body: "hi" },
+          ]),
+          turn: createStore([{ id: "t", threadId: "a", status: "running" }]),
+          turnEvent,
           ...(!minimal && { channel, workspace }),
         },
-        nav: {
-          openThread: vi.fn(),
-          closeMainView: vi.fn(),
-          route: minimal ? undefined : route,
-        },
+        nav,
         shellLayout: { sidebarCollapsed, toggleSidebar },
-        client: {
-          call: async () =>
-            thread.getSnapshot().map((row) => ({ ...row, header: {} })),
-        },
+        client: { call },
       },
     )
-    const sessions = services.sessions as {
-      list: {
-        getSnapshot(): {
-          byId: Record<string, { retainedBy: Record<string, number> }>
-        }
-      }
-      retain(id: string, options: { source: string }): { release(): void }
-    }
-    const workspaces = services.workspaces as {
-      list: { getSnapshot(): { items: unknown[] } }
-    }
     return {
+      ...services,
       route,
       channel,
       workspace,
       thread,
       toggleSidebar,
       sidebarCollapsed,
-      toggle: (services.layout as { toggleSidebar(): void }).toggleSidebar,
-      open: (services.uiWorkspace as { openSession(id: string): void })
-        .openSession,
-      sessions,
-      rows: () => sessions.list.getSnapshot().byId,
-      groups: () => workspaces.list.getSnapshot().items,
+      nav,
+      call,
+      turnEvent,
+      rows: () => services.sessions.list.getSnapshot().byId,
+      groups: () => services.workspaces.list.getSnapshot().items,
     }
   }
+
+  it("runs a plugin's retained session, chat and mutation contracts", async () => {
+    const { sessions, uiConversation, uiWorkspace, call, nav, turnEvent } =
+      await mount()
+    const ref = sessions.retain("a")
+    await ref.ready
+    expect(sessions.binding("a")).toBe(ref.binding)
+    const blocks = [{ type: "text", text: "hi" }] as const
+    expect(await ref.binding.session.prompt(blocks, "queue")).toEqual({
+      ok: true,
+      value: { accepted: true },
+    })
+    expect(call).toHaveBeenCalledWith("dsh.sessions.prompt", {
+      sessionId: "a",
+      blocks,
+      mode: "queue",
+    })
+    const chat = uiConversation.binding("a").target("chat")
+    const changed = vi.fn()
+    const unsubscribe = chat.subscribe(changed)
+    expect(chat.getSnapshot()?.nodes.get("message:m")?.text).toBe("hi")
+    changed.mockClear()
+    turnEvent.set((rows) => rows.map((row) => ({ ...row, payload: "updated" })))
+    expect(changed).toHaveBeenCalledOnce()
+    expect(chat.getSnapshot()?.legacy.partial?.blocks).toEqual([
+      { kind: "text", text: "updated" },
+    ])
+    expect(nav.closeMainView).not.toHaveBeenCalled()
+    expect(nav.openThread).not.toHaveBeenCalled()
+    unsubscribe()
+    ref[Symbol.dispose]()
+    expect(sessions.binding("a")).toBeUndefined()
+    const input = { sessionId: "a", atSeq: 4, increaseTitle: true }
+    expect(await sessions.fork(input)).toBe("forked")
+    expect(call).toHaveBeenCalledWith("dsh.sessions.fork", input)
+    expect(await sessions.create()).toBe("created")
+    expect(call).toHaveBeenCalledWith("dsh.sessions.create", {})
+    uiWorkspace.openSession("a")
+    expect(nav.openThread).toHaveBeenCalledWith({
+      channelId: "c1",
+      threadId: "a",
+    })
+  })
 
   it("tracks desktop chrome, system and explicit themes and restores on disposal", async () => {
     Object.assign(window, { __HEPH_DESKTOP__: { platform: "darwin" } })
@@ -930,56 +877,36 @@ describe("DSH browser runtime", () => {
     expect(dark()).toBe(false)
   })
 
-  it.each(["Collapse sidebar", "收起侧栏"])(
-    "isolates covered toggles and mirrors visible ones (%s)",
-    async (label) => {
-      const button = document.createElement("button")
-      button.dataset.testid = "sidebar-toggle"
-      button.setAttribute("aria-label", label)
-      button.getBoundingClientRect = () => new DOMRect(80, 15, 32, 32)
-      const map = document.createElement("section")
-      map.className = "dsh-synapse-overlay"
-      document.body.append(button, map)
-      const { toggle, toggleSidebar, sidebarCollapsed } = await mount()
-      const collapsed = () => {
-        const name = button.getAttribute("aria-label") ?? ""
-        expect(name).toMatch(/侧边栏|sidebar/i)
-        if (/展开|expand/i.test(name)) return true
-        if (/收起|collapse/i.test(name)) return false
-        return map.hasAttribute("data-sidebar-collapsed")
-      }
-      toggle()
-      expect(collapsed()).toBe(true)
-      toggle()
-      expect(collapsed()).toBe(false)
-      expect(toggleSidebar).not.toHaveBeenCalled()
-      map.getBoundingClientRect = () => new DOMRect(0, 54, 800, 600)
-      toggleSidebar()
-      expect(collapsed()).toBe(true)
-      toggle()
-      expect(sidebarCollapsed.getSnapshot()).toBe(false)
-      expect(collapsed()).toBe(false)
-      root.dataset.fullscreen = ""
-      toggle()
-      expect(collapsed()).toBe(true)
-      expect(sidebarCollapsed.getSnapshot()).toBe(false)
-      map.hidden = true
-      await Promise.resolve()
-      expect(button.getAttribute("aria-label")).toBe(label)
-      toggle()
-      expect(sidebarCollapsed.getSnapshot()).toBe(true)
-    },
-  )
+  it("mirrors host sidebar changes and releases the frame on disposal", async () => {
+    const { layout, toggleSidebar, sidebarCollapsed } = await mount()
+    const changed = vi.fn()
+    layout.subscribe(changed)
+    layout.toggleSidebar()
+    expect(toggleSidebar).toHaveBeenCalledOnce()
+    expect(sidebarCollapsed.getSnapshot()).toBe(true)
+    expect(layout.panelInfo.getSnapshot().sidebarCollapsed).toBe(true)
+    expect(root.hasAttribute("data-sidebar-collapsed")).toBe(true)
+    expect(document.body.hasAttribute("data-sidebar-collapsed")).toBe(true)
+    for (const dispose of cleanups.splice(0).reverse()) dispose()
+    expect(root.hasAttribute("data-sidebar-collapsed")).toBe(false)
+    expect(document.body.hasAttribute("data-sidebar-collapsed")).toBe(false)
+    toggleSidebar()
+    expect(changed).toHaveBeenCalledOnce()
+    expect(document.querySelector("[data-compat-portal]")).toBeNull()
+  })
 
   it("projects one route immediately and groups threads by workspace", async () => {
     const { sessions, rows, route, groups, channel, workspace, thread } =
       await mount()
     expect(rows().b.retainedBy).toEqual({ mainView: 1 })
     const ref = sessions.retain("b", { source: "synapse" })
+    const panel = sessions.retain("b", { source: "synapse" })
     route.set(() => ({ kind: "channel", channelId: "c1", threadId: "a" }))
+    expect(rows().b.retainedBy).toEqual({ synapse: 2 })
     expect(rows().a.retainedBy).toEqual({ mainView: 1 })
-    expect(rows().b.retainedBy).toEqual({ synapse: 1 })
+    panel.release()
     route.set(() => null)
+    expect(rows().b.retainedBy).toEqual({ synapse: 1 })
     expect(rows().a.retainedBy).toEqual({})
     expect(groups()).toEqual([
       {
@@ -998,13 +925,15 @@ describe("DSH browser runtime", () => {
     ref.release()
   })
 
-  it("replaces the fallback session without route or project stores", async () => {
-    const { open, rows, groups } = await mount(true)
-    open("a")
-    open("b")
-    open("b")
+  it("opens a thread without inventing a route or project", async () => {
+    const { uiWorkspace, nav, rows, groups } = await mount(true)
+    uiWorkspace.openSession("b")
+    expect(nav.openThread).toHaveBeenCalledWith({
+      channelId: "c2",
+      threadId: "b",
+    })
     expect(rows().a.retainedBy).toEqual({})
-    expect(rows().b.retainedBy).toEqual({ mainView: 1 })
+    expect(rows().b.retainedBy).toEqual({})
     expect(groups()).toEqual([])
   })
 })
@@ -1015,7 +944,6 @@ describe("./client browser safety", () => {
     const visited = new Set<string>()
     const queue = [
       path.join(SRC_DIR, "client.ts"),
-      path.join(SRC_DIR, "client-shims.ts"),
       path.join(SRC_DIR, "dsh-types.ts"),
       path.join(workbenchUiSrc, "index.ts"),
     ]
@@ -1025,7 +953,10 @@ describe("./client browser safety", () => {
       const file = queue.pop() as string
       if (visited.has(file)) continue
       visited.add(file)
-      const source = readFileSync(file, "utf8")
+      const source = readFileSync(file, "utf8").replace(
+        /export\s+type\s*\{[^}]*\}\s*from\s*["'][^"']+["']/g,
+        "",
+      )
       for (const match of source.matchAll(importPattern)) {
         const spec = match[1]
         expect(
@@ -1056,3 +987,191 @@ function existsVariant(resolved: string): string | undefined {
   }
   return undefined
 }
+
+it("keeps streaming, fork offsets and legacy log rebuilds aligned", async () => {
+  const home = tmpDir("heph-stream-")
+  const db = path.join(home, "data.db")
+  const daemon = await startCompatDaemon(db, home)
+  const { store } = daemon
+  const { threadId, agentId } = seedGraph(store)
+  const file = path.join(
+    home,
+    "sessions",
+    "heph",
+    threadId,
+    "session.jsonl.zstd",
+  )
+  const lines = () =>
+    zstdDecompressSync(readFileSync(file))
+      .toString()
+      .trim()
+      .split("\n")
+      .map((x) => JSON.parse(x))
+  let expected: unknown
+  try {
+    const start = (triggerSequence: number) =>
+      store.turns.start({
+        threadId,
+        agentProfileId: agentId,
+        memberSessionId: store.memberSessions.listByThread(threadId)[0].id,
+        triggerSequence,
+      })
+    const turn = start(3)
+    const append = (kind: TurnEventKind, ...chunks: string[]) => {
+      for (const text of chunks)
+        store.turnEvents.append({ turnId: turn.id, kind, payload: { text } })
+    }
+    append("text_delta", "[", "spec]", "(/path", "/to/file", ".md)")
+    append("tool_call", "")
+    append("tool_result", "")
+    append("thinking", "why", "?")
+    append("text_delta", "all", " ", "done")
+    expect(lines().at(-1)).toMatchObject({ seq: 10, data: { text: "why?" } })
+    store.turns.complete({ turnId: turn.id })
+    const events = daemon.ctx.sessions.snapshotEvents(threadId)
+    expect(events.slice(7)).toMatchObject([
+      {
+        seq: 7,
+        type: "assistant/message",
+        data: { message: { content: [{ text: "[spec](/path/to/file.md)" }] } },
+      },
+      { seq: 8, type: "tool/call" },
+      { seq: 9, type: "tool/result" },
+      { seq: 10, data: { text: "why?" } },
+      { seq: 11, data: { message: { content: [{ text: "all done" }] } } },
+    ])
+    expect(lines().slice(1)).toEqual(events)
+    const next = start(4)
+    store.turnEvents.append({
+      turnId: next.id,
+      kind: "text_delta",
+      payload: { text: "next" },
+    })
+    store.turns.complete({ turnId: next.id })
+    const fork = await daemon.ctx.sessions.fork({
+      sessionId: threadId,
+      atSeq: 13,
+    })
+    expect(store.threads.get(fork.id)?.forkFromTurnId).toBe(next.id)
+    expect(fork.inheritedEventCount).toBe(13)
+    expect(daemon.ctx.sessions.session(fork.id)?.inheritedEventCount).toBe(13)
+    const nested = await daemon.ctx.sessions.fork({
+      sessionId: fork.id,
+      atSeq: 2,
+    })
+    expect(nested.inheritedEventCount).toBe(2)
+    expect(daemon.ctx.sessions.snapshotEvents(nested.id)).toEqual(
+      events.slice(0, 2),
+    )
+    for (const [index, finish] of (["cancel", "fail"] as const).entries()) {
+      const { id } = start(index + 5)
+      for (const text of ["a", "b"])
+        store.turnEvents.append({
+          turnId: id,
+          kind: "text_delta",
+          payload: { text },
+        })
+      store.turns[finish](id)
+      expect(lines().at(-1)).toMatchObject({
+        seq: index + 13,
+        data: { message: { content: [{ text: "ab" }] } },
+      })
+    }
+    expected = daemon.ctx.sessions.snapshotEvents(threadId)
+    expect(lines().slice(1)).toEqual(expected)
+    expect(daemon.ctx.sessions.snapshotEvents(fork.id)).toHaveLength(13)
+  } finally {
+    await daemon.stop()
+  }
+  writeFileSync(
+    file,
+    zstdCompressSync(Buffer.from('{"seq":0,"type":"assistant/message"}\n')),
+  )
+  const restarted = await startCompatDaemon(db, home)
+  try {
+    const [header, ...events] = lines()
+    expect(header).toMatchObject({ hephLogVersion: 2 })
+    expect(events).toEqual(expected)
+  } finally {
+    await restarted.stop()
+  }
+})
+
+it("assesses published, client-only, unbuilt and incompatible DSH packages", () => {
+  const name = "dsh-synapse"
+  for (const result of [
+    inspectDshCatalogEntry({ npm: name }),
+    inspectDshManifest({ name, dsh: {} }),
+  ]) {
+    expect(result).toMatchObject({
+      level: "unverified",
+      recommendedSpec: "npm:dsh-synapse",
+    })
+    expect(result.verified).toBeFalsy()
+  }
+  const dir = tmpDir("heph-unbuilt-")
+  for (const entry of [
+    { main: "dist/index.js" },
+    { exports: { ".": { import: "./dist/index.js" } } },
+  ]) {
+    expect(inspectDshManifest({ name, dsh: {}, ...entry }, { dir }).level).toBe(
+      "unsupported",
+    )
+  }
+  const market = {
+    name: "dshmarket",
+    dsh: {
+      client: {
+        entry: "./client.js",
+        inject: ["slots", "@deepseek-ai/dsh-client-locale"],
+      },
+    },
+  }
+  expect(inspectDshManifest(market).level).toBe("partial")
+  expect(inspectDshManifest({ ...market, main: "host.js" })).toMatchObject({
+    level: "partial",
+  })
+  for (const dsh of [
+    { client: { external: ["@deepseek-ai/dsh-client-ui-dockkit"] } },
+    { client: { inject: ["missing"] } },
+    { client: { inject: ["settings"] } },
+    { host: { inject: ["pluginManager"] } },
+  ]) {
+    expect(inspectDshManifest({ name, dsh }).level).toBe("unsupported")
+  }
+})
+
+it("loads offline DSH peers from an external ESM file using host Cordis", async () => {
+  const dir = tmpDir("heph-peer-")
+  const file = path.join(dir, "external.mjs")
+  writeFileSync(
+    file,
+    `
+ import z from "@deepseek-ai/schemastery"
+ import {settingsNamespace} from "@deepseek-ai/dsh-settings"
+ export { Context } from "@deepseek-ai/cordis"
+ export const config=z.object({enabled:z.boolean().default(true).description("Enable")})({})
+ export const namespace=settingsNamespace("dsh-market")
+ `,
+  )
+  const release = registerDshEsmPeerHook([dir])
+  const releaseAgain = registerDshEsmPeerHook([dir])
+  releaseAgain()
+  // Bypass Vite’s module runner so Node invokes the registered loader.
+  const nativeImport = runInThisContext("(url) => import(url)", {
+    importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  })
+  const outside = path.join(tmpDir("heph-non-adopted-"), "outside.mjs")
+  writeFileSync(outside, 'export { Context } from "@deepseek-ai/cordis"')
+  await expect(nativeImport(pathToFileURL(outside).href)).rejects.toMatchObject(
+    { code: "ERR_MODULE_NOT_FOUND" },
+  )
+  const mod = await nativeImport(pathToFileURL(file).href)
+  expect(mod.Context).toBe(Context)
+  expect(mod.config).toEqual({ enabled: true })
+  expect(mod.namespace).toBe("dsh-market")
+  release()
+  await expect(
+    nativeImport(`${pathToFileURL(file).href}?disposed`),
+  ).rejects.toMatchObject({ code: "ERR_MODULE_NOT_FOUND" })
+})

@@ -1,9 +1,8 @@
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { parseDocument } from "yaml"
 import {
   checkDshPluginCompatibility,
-  type DshPackageManifest,
   DshPackageManifestSchema,
 } from "./incompat-check.js"
 
@@ -98,29 +97,35 @@ function parseDshPatch(source: string, homeDir: string): unknown {
   return resolveDshJsValues(doc.toJS(), homeDir)
 }
 
-function resolveEntryTarget(manifest: DshPackageManifest): string | undefined {
-  const exports = manifest.exports
-  if (typeof exports === "string") return exports
-  if (isPlainObject(exports)) {
-    const dot = exports["."]
-    if (typeof dot === "string") return dot
-    if (isPlainObject(dot)) {
-      const importTarget = dot.import
-      if (typeof importTarget === "string") return importTarget
-      const defaultTarget = dot.default
-      if (typeof defaultTarget === "string") return defaultTarget
-    }
-  }
-  if (typeof manifest.main === "string" && manifest.main !== "") {
-    return manifest.main
-  }
-  return undefined
+function target(
+  value: string | Record<string, string> | undefined,
+  browser = false,
+) {
+  if (typeof value === "string") return value
+  if (!value) return
+  return (
+    (browser ? value.browser : undefined) ??
+    value.import ??
+    value.default ??
+    value.require
+  )
+}
+
+export function pluginFile(dir: string, relative: string) {
+  const file = path.resolve(dir, relative)
+  if (
+    !file.startsWith(dir + path.sep) ||
+    !statSync(file, { throwIfNoEntry: false })?.isFile()
+  )
+    return
+  if (realpathSync(file).startsWith(realpathSync(dir) + path.sep)) return file
 }
 
 export interface LoadedDshPlugin {
   pluginId: string
   pluginDir: string
-  patchPath: string
+  clientEntry: string | undefined
+  patchPath: string | undefined
   patch: unknown
   hostEntry: string | undefined
   clientInject: string[]
@@ -160,36 +165,61 @@ export function loadDshPluginManifest(
   const compat = checkDshPluginCompatibility(manifest)
   if (!compat.compatible) throw compat.error
 
-  const patchDecl = manifest.dsh?.bundle?.patch
-  if (typeof patchDecl !== "string" || patchDecl === "") {
-    throw new Error(
-      `DSH plugin ${manifest.name} declares no dsh.bundle.patch — not a loadable DSH plugin`,
-    )
+  if (!manifest.dsh)
+    throw new Error("Expected a DSH declaration (dsh.bundle.patch is optional)")
+  const patchDecl = manifest.dsh.bundle?.patch
+  let patchPath: string | undefined
+  let patch: unknown
+  if (patchDecl) {
+    patchPath = pluginFile(resolvedDir, patchDecl)
+    if (!patchPath)
+      throw new Error(`unable to read DSH bundle patch ${patchDecl}`)
+    patch = parseDshPatch(readFileSync(patchPath, "utf8"), homeDir)
   }
-  const patchPath = path.resolve(resolvedDir, patchDecl)
-  let patchSource: string
-  try {
-    patchSource = readFileSync(patchPath, "utf8")
-  } catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause)
-    throw new Error(`unable to read DSH bundle patch ${patchPath}: ${message}`)
-  }
-  const patch = parseDshPatch(patchSource, homeDir)
-
-  const entryTarget = resolveEntryTarget(manifest)
+  const exports = manifest.exports
+  const root =
+    typeof exports === "string"
+      ? exports
+      : (exports?.["."] ??
+        exports?.import ??
+        exports?.default ??
+        exports?.require)
   let hostEntry: string | undefined
-  if (entryTarget !== undefined) {
-    hostEntry = path.resolve(resolvedDir, entryTarget)
-    if (!existsSync(hostEntry)) {
+  for (const entry of new Set([manifest.main, target(root)])) {
+    if (entry === undefined) continue
+    hostEntry = pluginFile(resolvedDir, entry)
+    if (!hostEntry)
       throw new Error(
-        `DSH plugin ${manifest.name} host entry not found: ${hostEntry}`,
+        `DSH plugin ${manifest.name} host entry not found: ${entry}`,
       )
-    }
   }
-
+  if (root !== undefined && target(root) === undefined)
+    throw new Error("Invalid DSH host entry")
+  const declaredClient =
+    target(
+      typeof exports === "object" ? exports["./client"] : undefined,
+      true,
+    ) ?? manifest.dsh.client?.entry
+  const client = declaredClient ?? "client.js"
+  const relative = path.relative(resolvedDir, path.resolve(resolvedDir, client))
+  if (
+    path.isAbsolute(client) ||
+    path.isAbsolute(relative) ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`)
+  )
+    throw new Error("Invalid DSH client entry")
+  const clientEntry = pluginFile(resolvedDir, client)
+    ? relative.split(path.sep).join("/")
+    : undefined
+  if (declaredClient !== undefined && !clientEntry)
+    throw new Error(
+      `DSH plugin ${manifest.name} client entry not found: ${client}`,
+    )
   return {
     pluginId: manifest.name,
     pluginDir: resolvedDir,
+    clientEntry,
     patchPath,
     patch,
     hostEntry,

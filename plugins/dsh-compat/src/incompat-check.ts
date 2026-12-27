@@ -1,4 +1,6 @@
 import { z } from "zod"
+import { missingCapabilities } from "./capabilities/compatibility.js"
+import { supportedHostServiceTokens } from "./contracts/registry.js"
 
 /**
  * Tolerant schema for the `dsh` section of a DSH plugin package.json.
@@ -11,9 +13,11 @@ const ServiceListSchema = z.array(z.string())
 export const DshManifestSchema = z.object({
   inject: ServiceListSchema.optional(),
   host: z.object({ inject: ServiceListSchema.optional() }).optional(),
-  bundle: z.object({ patch: z.string() }).optional(),
+  bundle: z.object({ patch: z.string().optional() }).optional(),
   client: z
     .object({
+      entry: z.string().min(1).optional(),
+      external: ServiceListSchema.optional(),
       platform: z.string().optional(),
       inject: ServiceListSchema.optional(),
       immediately: z.boolean().optional(),
@@ -37,19 +41,7 @@ export const DshPackageManifestSchema = z.object({
 })
 export type DshPackageManifest = z.infer<typeof DshPackageManifestSchema>
 
-/**
- * Host/client services `@core/dsh-compat` (Task 14 shims) actually maps:
- * Daemon webServer routes, session projection, and the DSH client
- * controller/UI token families.
- */
-export const SUPPORTED_DSH_HOST_SERVICES = [
-  "webServer",
-  "sessions",
-  "dsh-api-session-controller",
-  "dsh-api-workspace-controller",
-] as const
-
-export const SUPPORTED_DSH_CLIENT_SERVICE_PREFIX = "dsh-client-ui-"
+export const SUPPORTED_DSH_HOST_SERVICES = supportedHostServiceTokens()
 
 /**
  * LLM-internal DSH hooks this workbench never shims: intercepting or
@@ -101,51 +93,6 @@ export function collectRequiredServices(
   return services
 }
 
-const DSH_TOKEN_SCOPE = "@deepseek-ai/"
-
-/**
- * DSH client tokens are scoped (`@deepseek-ai/dsh-api-session-controller`);
- * matching normalizes the scope away so both scoped and bare forms
- * resolve against the same allow/deny lists.
- */
-function normalizeServiceToken(service: string): string {
-  return service.startsWith(DSH_TOKEN_SCOPE)
-    ? service.slice(DSH_TOKEN_SCOPE.length)
-    : service
-}
-
-/**
- * DSH client runtimes resolve the long package tokens to short service
- * aliases (`ctx.sessions`, `ctx.workspaces`, `ctx.uiWorkspace`,
- * `ctx.uiConversation`, `ctx.layout`), and plugins may declare either
- * form in `dsh.client.inject`. Aliases normalize onto the shimmed token
- * families before allow/deny matching — they never bypass the guard.
- */
-export const DSH_SHORT_ALIASES: Record<string, string> = {
-  sessions: "dsh-api-session-controller",
-  workspaces: "dsh-api-workspace-controller",
-  uiWorkspace: "dsh-client-ui-workspace",
-  uiConversation: "dsh-client-ui-conversation",
-  layout: "dsh-client-ui-layout",
-}
-
-function canonicalServiceToken(service: string): string {
-  const token = normalizeServiceToken(service)
-  return DSH_SHORT_ALIASES[token] ?? token
-}
-
-function isUnsupportedService(service: string): boolean {
-  const token = canonicalServiceToken(service)
-  const denylisted = (
-    UNSUPPORTED_LLM_INTERNAL_HOOKS as readonly string[]
-  ).includes(token)
-  if (denylisted) return true
-  const allowlisted =
-    (SUPPORTED_DSH_HOST_SERVICES as readonly string[]).includes(token) ||
-    token.startsWith(SUPPORTED_DSH_CLIENT_SERVICE_PREFIX)
-  return !allowlisted
-}
-
 export type DshCompatibilityResult =
   | { compatible: true }
   | { compatible: false; error: IncompatibleDshPluginError }
@@ -157,12 +104,12 @@ export type DshCompatibilityResult =
 export function checkDshPluginCompatibility(
   manifest: DshPackageManifest,
 ): DshCompatibilityResult {
-  const unsupported: string[] = []
-  for (const service of collectRequiredServices(manifest)) {
-    if (isUnsupportedService(service) && !unsupported.includes(service)) {
-      unsupported.push(service)
-    }
-  }
+  const dsh = manifest.dsh
+  const unsupported = missingCapabilities(
+    [...(dsh?.inject ?? []), ...(dsh?.host?.inject ?? [])],
+    dsh?.client?.inject ?? [],
+    dsh?.client?.external ?? [],
+  )
   if (unsupported.length > 0) {
     return {
       compatible: false,

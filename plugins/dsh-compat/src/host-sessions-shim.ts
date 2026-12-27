@@ -1,6 +1,12 @@
-import { appendFileSync, existsSync, mkdirSync } from "node:fs"
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs"
 import path from "node:path"
-import { zstdCompressSync } from "node:zlib"
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib"
 import { rootContext } from "@heph/kernel"
 import type {
   Message,
@@ -23,16 +29,8 @@ import {
  * committed domain event stream into Cordis `session/created` /
  * `session/event` deliveries.
  *
- * Projection universe (Stage 1 Rev 2/3): 1:1 with `turn_events` — each
- * committed `turn_event` is exactly one DSH session event, sequenced
- * 0-based along the thread's ancestor chain by `(turns.rowid,
- * turn_events.sequence)`, the same window `store.turnEvents
- * .countThroughTurn` uses for `inheritedEventCount`. That makes the
- * durable fork cut align exactly: a session forked with
- * `inheritedEventCount = N` replays live events from `seq >= N`.
- * `message.appended` / `turn.started` / `turn.completed` do not project;
- * `session/title` is never emitted because Heph titles are set only at
- * thread creation (no update command) and surface via `session.title`.
+ * Human messages and contiguous runs of assistant deltas share one
+ * zero-based sequence across live delivery, snapshots and fork cuts.
  *
  * Session views are live: getters re-read the store on access (a fork's
  * worktree checkout lands after `thread.created`, so a creation-time cwd
@@ -171,18 +169,47 @@ export function deriveThreadCwd(store: HephStore, thread: Thread): string {
 
 type EventRow = Record<string, unknown>
 
-function mapEventRow(row: EventRow): TurnEvent {
+function streaming(event: TurnEvent) {
+  return event.kind === "text_delta" || event.kind === "thinking"
+}
+
+function mergeDelta(first: TurnEvent, next: TurnEvent): TurnEvent | undefined {
+  if (
+    !streaming(first) ||
+    first.turnId !== next.turnId ||
+    first.kind !== next.kind
+  )
+    return
   return {
-    id: String(row.id),
-    turnId: String(row.turn_id),
-    ...(row.parent_id === null || row.parent_id === undefined
-      ? {}
-      : { parentId: String(row.parent_id) }),
-    sequence: Number(row.sequence),
-    kind: row.kind as TurnEvent["kind"],
-    payload: row.payload === null ? undefined : JSON.parse(String(row.payload)),
-    createdAt: String(row.created_at),
+    ...first,
+    payload: { text: extractText(first.payload) + extractText(next.payload) },
   }
+}
+
+export function aggregateTurnEvents(events: readonly TurnEvent[]): TurnEvent[] {
+  const result: TurnEvent[] = []
+  for (const event of events) {
+    const last = result.at(-1)
+    const merged = last && mergeDelta(last, event)
+    if (merged) result[result.length - 1] = merged
+    else result.push(event)
+  }
+  return result
+}
+
+interface Projected {
+  event: DshSessionEvent
+  source?: TurnEvent
+}
+
+const logHeader = { type: "session", hephLogVersion: 2 }
+
+function frame(records: readonly unknown[]) {
+  return zstdCompressSync(
+    Buffer.from(
+      `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+    ),
+  )
 }
 
 /**
@@ -277,47 +304,60 @@ export class DshSessionsService {
     return path.join(root, "heph", threadId, "session.jsonl.zstd")
   }
 
-  private writeLogEvent(threadId: string, event: DshSessionEvent): void {
-    if (typeof zstdCompressSync !== "function") return
-    const logPath = this.sessionLogPath(threadId)
-    if (logPath === undefined) return
-    mkdirSync(path.dirname(logPath), { recursive: true })
-    const line = `${JSON.stringify({
-      seq: event.seq,
-      type: event.type,
-      data: event.data,
-      ...(event.time !== undefined ? { time: event.time } : {}),
-    })}\n`
-    appendFileSync(logPath, zstdCompressSync(Buffer.from(line, "utf8")))
-  }
+  private readonly pending = new Map<string, TurnEvent>()
+  private readonly nextSeq = new Map<string, number>()
 
-  private backfillSessionLogs(): void {
-    if (typeof zstdCompressSync !== "function") return
-    for (const session of this.list()) {
-      this.writeSessionLogIfAbsent(session.id)
-    }
-  }
-
-  /** Write a session's projected universe to its log when absent. */
-  private writeSessionLogIfAbsent(threadId: string): void {
-    const logPath = this.sessionLogPath(threadId)
-    if (logPath === undefined || existsSync(logPath)) return
+  private publish(threadId: string, event: DshSessionEvent) {
     const session = this.session(threadId)
-    if (session === undefined) return
-    const events = session.snapshotEvents()
-    if (events.length === 0) return
-    const body = events
-      .map((event) =>
-        JSON.stringify({
-          seq: event.seq,
-          type: event.type,
-          data: event.data,
-          ...(event.time !== undefined ? { time: event.time } : {}),
-        }),
+    if (!session) return
+    this.nextSeq.set(threadId, event.seq + 1)
+    const file = this.sessionLogPath(threadId)
+    if (file && typeof zstdCompressSync === "function") {
+      mkdirSync(path.dirname(file), { recursive: true })
+      appendFileSync(
+        file,
+        frame(existsSync(file) ? [event] : [logHeader, event]),
       )
-      .join("\n")
-    mkdirSync(path.dirname(logPath), { recursive: true })
-    appendFileSync(logPath, zstdCompressSync(Buffer.from(`${body}\n`, "utf8")))
+    }
+    this.emitIsolated("session/event", session, event)
+  }
+
+  private backfillSessionLogs() {
+    for (const session of this.list()) this.seedLog(session.id)
+  }
+
+  private seedLog(threadId: string) {
+    const file = this.sessionLogPath(threadId)
+
+    const rows = this.project(threadId)
+    const last = rows.at(-1)?.source
+    if (last && streaming(last)) {
+      const turn = this.store.turns.get(last.turnId)
+      if (
+        turn?.threadId === threadId &&
+        ["running", "queued", "waiting_gate"].includes(turn.status)
+      ) {
+        this.pending.set(threadId, last)
+        rows.pop()
+      }
+    }
+    this.nextSeq.set(threadId, rows.length)
+    if (!file || typeof zstdCompressSync !== "function") return
+    if (existsSync(file)) {
+      try {
+        const body = zstdDecompressSync(readFileSync(file)).toString()
+        const header = JSON.parse(body.split("\n", 1)[0])
+        if (
+          header.hephLogVersion === 2 &&
+          body.split("\n").length === rows.length + 2
+        )
+          return
+      } catch {
+        // Incomplete frame or invalid header: rebuild from SQLite.
+      }
+    } else if (!rows.length) return
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, frame([logHeader, ...rows.map((row) => row.event)]))
   }
 
   /** Every thread in the workspace graph, oldest first. */
@@ -363,7 +403,7 @@ export class DshSessionsService {
           : self.inheritedCut(threadId, forkFromTurnId)
       },
       get blank() {
-        return self.countUniverse(threadId) === 0
+        return self.isBlank(threadId)
       },
       get running() {
         return self.hasActiveTurn(threadId)
@@ -384,60 +424,73 @@ export class DshSessionsService {
     return Number(row.n) > 0
   }
 
-  private chainOf(threadId: string): string[] {
-    return this.store.threads.getAncestorChain(threadId).map((t) => t.id)
-  }
-
-  /**
-   * Extended projection universe: human `messages` rows and `turn_events`
-   * rows merged in chronological order. The tuple sort key is
-   * `(created_at, rank, seq, record_id)` — rank 0 = human message, rank
-   * 1 = turn event — so a human message always precedes the turn it
-   * triggers, and turn events keep their stable relative order. The same
-   * ordering defines seqs, `snapshotEvents`, and the fork cut, keeping
-   * them mutually consistent (Rev 2 BF-5).
-   */
-  private universeFrom(chain: string[]): string {
-    const placeholders = chain.map(() => "?").join(", ")
-    return `FROM (
-        SELECT 1 AS rank,
-               COALESCE(te.sequence, -1) AS s,
-               te.id AS record_id,
-               te.turn_id AS turn_id,
-               te.sequence AS te_sequence,
-               te.parent_id AS parent_id,
-               te.kind AS kind,
-               te.payload AS payload,
-               te.created_at AS created_at,
-               NULL AS message_body
-        FROM turn_events te
-        JOIN turns t ON t.id = te.turn_id
-        WHERE t.thread_id IN (${placeholders})
+  // Use insertion order for same-millisecond deltas across turns.
+  private project(threadId: string): Projected[] {
+    const result: Projected[] = []
+    const chain = this.store.threads.getAncestorChain(threadId)
+    // A fork can cut inside an inherited turn. Skip intermediate branches
+    // and apply that cut directly to the ancestor that owns the turn.
+    for (let index = chain.length - 1; index > 0; index--) {
+      const cut = chain[index].forkFromTurnId
+      if (!cut) continue
+      const owner = this.store.turns.get(cut)?.threadId
+      while (index > 1 && chain[index - 1].id !== owner) {
+        chain.splice(index - 1, 1)
+        index--
+      }
+    }
+    for (const [index, thread] of chain.entries()) {
+      const rows = this.store
+        .sql(`
+        SELECT 1 AS rank, te.rowid AS ordinal, te.id, te.turn_id, te.parent_id,
+               te.sequence, te.kind, te.payload, te.created_at, NULL AS message_body
+        FROM turn_events te JOIN turns t ON t.id=te.turn_id
+        WHERE t.thread_id=?
         UNION ALL
-        SELECT 0 AS rank,
-               -1 AS s,
-               m.id AS record_id,
-               NULL AS turn_id,
-               NULL AS te_sequence,
-               NULL AS parent_id,
-               'user_message' AS kind,
-               NULL AS payload,
-               m.created_at AS created_at,
-               m.body AS message_body
-        FROM messages m
-        WHERE m.thread_id IN (${placeholders}) AND m.author_type = 'human'
-      ) u`
-  }
-
-  private universeOrdered(chain: string[], tail = ""): string {
-    return `${this.universeFrom(chain)}
-      ORDER BY u.created_at, u.rank, u.s, u.record_id${tail}`
-  }
-
-  private universeArgs(chain: string[], offset?: number): (string | number)[] {
-    return offset === undefined
-      ? [...chain, ...chain]
-      : [...chain, ...chain, offset]
+        SELECT 0, m.rowid, m.id, NULL, NULL, NULL, 'user_message', NULL, m.created_at, m.body
+        FROM messages m WHERE m.thread_id=? AND m.author_type='human'
+        ORDER BY created_at, rank, ordinal
+      `)
+        .all(thread.id, thread.id) as EventRow[]
+      const cut = chain[index + 1]?.forkFromTurnId
+      const end =
+        cut === undefined
+          ? rows.length
+          : rows.findLastIndex((row) => row.turn_id === cut) + 1
+      const batch: TurnEvent[] = []
+      const drain = () => {
+        for (const source of aggregateTurnEvents(batch)) {
+          result.push({
+            source,
+            event: translateTurnEvent(source, result.length),
+          })
+        }
+        batch.length = 0
+      }
+      for (const row of rows.slice(0, end)) {
+        if (row.turn_id === null) {
+          drain()
+          result.push({ event: this.userMessageEvent(result.length, row) })
+        } else {
+          batch.push({
+            id: String(row.id),
+            turnId: String(row.turn_id),
+            sequence: Number(row.sequence),
+            ...(row.parent_id === null
+              ? {}
+              : { parentId: String(row.parent_id) }),
+            kind: row.kind as TurnEvent["kind"],
+            payload:
+              row.payload === null
+                ? undefined
+                : JSON.parse(String(row.payload)),
+            createdAt: String(row.created_at),
+          })
+        }
+      }
+      drain()
+    }
+    return result
   }
 
   /**
@@ -456,154 +509,82 @@ export class DshSessionsService {
     }
   }
 
-  /** Full projected universe in seq order (the `snapshotEvents` body). */
-  snapshotEvents(threadId: string): DshSessionEvent[] {
-    const chain = this.chainOf(threadId)
-    const rows = this.store
-      .sql(`SELECT * ${this.universeOrdered(chain)}`)
-      .all(...this.universeArgs(chain)) as EventRow[]
-    return rows.map((row, index) =>
-      row.rank === 0
-        ? this.userMessageEvent(index, row)
-        : translateTurnEvent(
-            mapEventRow({
-              id: row.record_id,
-              turn_id: row.turn_id,
-              parent_id: row.parent_id,
-              sequence: row.te_sequence,
-              kind: row.kind,
-              payload: row.payload,
-              created_at: row.created_at,
-            }),
-            index,
-          ),
+  snapshotEvents(threadId: string) {
+    return this.project(threadId).map((row) => row.event)
+  }
+
+  private inheritedCut(threadId: string, turnId: string) {
+    return (
+      this.project(threadId).findLastIndex(
+        (row) => row.source?.turnId === turnId,
+      ) + 1
     )
   }
 
-  private countUniverse(threadId: string): number {
-    const chain = this.chainOf(threadId)
-    const row = this.store
-      .sql(`SELECT COUNT(*) AS n ${this.universeFrom(chain)}`)
-      .get(...this.universeArgs(chain)) as EventRow
-    return Number(row.n)
+  private isBlank(threadId: string) {
+    return (
+      !this.pending.has(threadId) &&
+      (this.nextSeq.get(threadId) ?? this.project(threadId).length) === 0
+    )
   }
 
-  /**
-   * Extended fork cut: every universe row up to and including the last
-   * event of `forkFromTurnId` (human messages interleaved before that
-   * point are inherited too). This is the DSH-side `inheritedEventCount`
-   * — the acp-runtime store counter stays turn-events-only.
-   */
-  private inheritedCut(threadId: string, forkFromTurnId: string): number {
-    const chain = this.chainOf(threadId)
-    const cut = this.store
-      .sql(
-        `SELECT created_at, s, record_id ${this.universeFrom(chain)}
-         WHERE u.turn_id = ?
-         ORDER BY u.created_at DESC, u.rank DESC, u.s DESC, u.record_id DESC
-         LIMIT 1`,
-      )
-      .get(...this.universeArgs(chain), String(forkFromTurnId)) as
-      | EventRow
-      | undefined
-    if (cut === undefined) {
-      return 0
-    }
-    const row = this.store
-      .sql(
-        `SELECT COUNT(*) AS n ${this.universeFrom(chain)}
-         WHERE (u.created_at, u.rank, u.s, u.record_id) <= (?, 1, ?, ?)`,
-      )
-      .get(
-        ...this.universeArgs(chain),
-        String(cut.created_at),
-        Number(cut.s),
-        String(cut.record_id),
-      ) as EventRow
-    return Number(row.n)
-  }
-
-  /** 0-based ordinal of a committed event inside its session universe. */
-  private seqFor(turnId: string, sequence: number): number {
-    const turn = this.store.turns.get(turnId)
-    if (turn === undefined) return 0
-    const chain = this.chainOf(turn.threadId)
-    const event = this.store
-      .sql(
-        "SELECT id, created_at FROM turn_events WHERE turn_id = ? AND sequence = ?",
-      )
-      .get(turnId, sequence) as EventRow | undefined
-    if (event === undefined) return 0
-    const row = this.store
-      .sql(
-        `SELECT COUNT(*) AS n ${this.universeFrom(chain)}
-          WHERE (u.created_at, u.rank, u.s, u.record_id) < (?, 1, ?, ?)`,
-      )
-      .get(
-        ...this.universeArgs(chain),
-        String(event.created_at),
-        sequence,
-        String(event.id),
-      ) as EventRow
-    return Number(row.n)
-  }
-
-  /** 0-based ordinal of a committed human message in its universe. */
-  private seqForMessage(messageId: string): number {
-    const message = this.store
-      .sql("SELECT thread_id, created_at FROM messages WHERE id = ?")
-      .get(messageId) as EventRow | undefined
-    if (message === undefined) return 0
-    const chain = this.chainOf(String(message.thread_id))
-    const row = this.store
-      .sql(
-        `SELECT COUNT(*) AS n ${this.universeFrom(chain)}
-          WHERE (u.created_at, u.rank, u.s, u.record_id) < (?, 0, -1, ?)`,
-      )
-      .get(
-        ...this.universeArgs(chain),
-        String(message.created_at),
-        String(messageId),
-      ) as EventRow
-    return Number(row.n)
+  private flush(threadId: string) {
+    const pending = this.pending.get(threadId)
+    if (!pending) return
+    this.pending.delete(threadId)
+    this.publish(
+      threadId,
+      translateTurnEvent(pending, this.nextSeq.get(threadId) ?? 0),
+    )
   }
 
   private onDomainEvent(event: StoreDomainEvent): void {
     if (event.type === "thread.created") {
       const thread = (event.payload as { thread: Thread }).thread
+      if (thread.parentThreadId) this.seedLog(thread.id)
+      else this.nextSeq.set(thread.id, 0)
       const session = this.session(thread.id)
-      if (session !== undefined) {
-        this.emitIsolated("session/created", session)
+      if (session) this.emitIsolated("session/created", session)
+      return
+    }
+    // The store publishes turn.completed for success, failure and cancellation.
+    if (event.type === "turn.started" || event.type === "turn.completed") {
+      const { turn } = event.payload as {
+        turn: { id: string; threadId: string }
       }
+      if (
+        event.type === "turn.started" ||
+        this.pending.get(turn.threadId)?.turnId === turn.id
+      )
+        this.flush(turn.threadId)
       return
     }
     if (event.type === "turn_event.appended") {
-      const appended = (event.payload as { turnEvent: TurnEvent }).turnEvent
-      const turn = this.store.turns.get(appended.turnId)
-      if (turn === undefined) return
-      const session = this.session(turn.threadId)
-      if (session === undefined) return
-      const seq = this.seqFor(appended.turnId, appended.sequence)
-      const projected = translateTurnEvent(appended, seq)
-      this.writeLogEvent(turn.threadId, projected)
-      this.emitIsolated("session/event", session, projected)
-      return
+      const { turnEvent: next } = event.payload as { turnEvent: TurnEvent }
+      const id = this.store.turns.get(next.turnId)?.threadId
+      if (!id) return
+      const previous = this.pending.get(id)
+      const merged = previous && mergeDelta(previous, next)
+      if (merged) {
+        this.pending.set(id, merged)
+        return
+      }
+      this.flush(id)
+      if (streaming(next)) this.pending.set(id, next)
+      else this.publish(id, translateTurnEvent(next, this.nextSeq.get(id) ?? 0))
     }
     if (event.type === "message.appended") {
-      // Human messages join the DSH universe as user/message rows so
-      // the canvas renders user nodes and derives thread titles from
-      // them (the golden acceptance bar). Agent/system rows are already
-      // represented through their turns' events.
-      const message = (event.payload as { message: Message }).message
+      const { message } = event.payload as { message: Message }
       if (message.authorType !== "human") return
-      const session = this.session(message.threadId)
-      if (session === undefined) return
-      const projected = this.userMessageEvent(this.seqForMessage(message.id), {
-        message_body: message.body,
-        created_at: message.createdAt,
-      })
-      this.writeLogEvent(message.threadId, projected)
-      this.emitIsolated("session/event", session, projected)
+      const id = message.threadId
+      this.flush(id)
+      this.publish(
+        id,
+        this.userMessageEvent(this.nextSeq.get(id) ?? 0, {
+          message_body: message.body,
+          created_at: message.createdAt,
+        }),
+      )
     }
   }
 
@@ -643,40 +624,17 @@ export class DshSessionsService {
     if (thread === undefined) {
       throw new Error(`session ${input.sessionId} not found`)
     }
-    const total = this.countUniverse(input.sessionId)
-    if (input.atSeq > total) {
-      throw new Error(`atSeq ${input.atSeq} exceeds session length ${total}`)
-    }
-    const chain = this.chainOf(input.sessionId)
-    const fromCut = this.store
-      .sql(
-        `SELECT created_at, rank, s, record_id ${this.universeOrdered(chain, " LIMIT 1 OFFSET ?")}`,
+    const rows = this.project(input.sessionId)
+    if (input.atSeq > rows.length)
+      throw new Error(
+        `atSeq ${input.atSeq} exceeds session length ${rows.length}`,
       )
-      .get(...this.universeArgs(chain, input.atSeq - 1)) as EventRow | undefined
-    if (fromCut === undefined) {
-      throw new Error(`atSeq ${input.atSeq} exceeds session length ${total}`)
-    }
-    const nextTurn = this.store
-      .sql(
-        `SELECT turn_id ${this.universeFrom(chain)}
-         WHERE u.turn_id IS NOT NULL
-           AND (u.created_at, u.rank, u.s, u.record_id) >= (?, ?, ?, ?)
-         ORDER BY u.created_at, u.rank, u.s, u.record_id
-         LIMIT 1`,
-      )
-      .get(
-        ...this.universeArgs(chain),
-        String(fromCut.created_at),
-        Number(fromCut.rank),
-        Number(fromCut.s),
-        String(fromCut.record_id),
-      ) as EventRow | undefined
-    if (nextTurn === undefined) {
+    const forkFromTurnId = rows.slice(input.atSeq - 1).find((row) => row.source)
+      ?.source?.turnId
+    if (!forkFromTurnId)
       throw new Error(
         `atSeq ${input.atSeq} points past the last turn — cannot fork`,
       )
-    }
-    const forkFromTurnId = String(nextTurn.turn_id)
     const title = input.increaseTitle
       ? `${thread.title ?? "Session"} (fork)`
       : undefined
@@ -694,7 +652,7 @@ export class DshSessionsService {
     // The child inherits the parent's canvas history through the fork
     // cut: seed its log with the ancestor universe so the golden
     // projection can replay `seq >= inheritedEventCount` in THIS run.
-    this.writeSessionLogIfAbsent(result.thread.id)
+    if (!this.nextSeq.has(result.thread.id)) this.seedLog(result.thread.id)
     // The DSH-side cut over the extended universe is the authoritative
     // replay offset for this projection (`replayFrom`).
     const child = this.session(result.thread.id)
@@ -761,7 +719,7 @@ export class DshSessionsService {
         ...(thread?.parentThreadId !== undefined
           ? { parentId: thread.parentThreadId }
           : {}),
-        blank: this.countUniverse(session.id) === 0,
+        blank: session.blank,
         running: Number(active.n) > 0,
       }
     })

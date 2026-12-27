@@ -1,6 +1,6 @@
 import type { IncomingMessage } from "node:http"
-import type { HostContext, HttpRouteResponse } from "@heph/kernel"
-import type { Context } from "cordis"
+import type { HttpRouteResponse } from "@heph/kernel"
+import { type Context, Service } from "cordis"
 
 /**
  * DSH `ctx.webServer` shim over the kernel `ctx.http` route registry.
@@ -156,10 +156,7 @@ export function adaptDshHandler(
 ): (req: IncomingMessage) => Promise<HttpRouteResponse> {
   return async (req) => {
     const capture = createResponseCapture()
-    const outcome = handler(req, capture.res)
-    if (outcome instanceof Promise) {
-      await outcome
-    }
+    await handler(req, capture.res)
     capture.settle()
     return await capture.settled
   }
@@ -171,18 +168,22 @@ export function adaptDshHandler(
  * owning fiber removes the routes.
  */
 export function createDshWebServerShim(ctx: Context): DshWebServer {
-  const host = ctx as HostContext
-  return {
-    register(registration: DshWebServerRegistration): void {
-      if (isReservedDshPath(registration.path)) {
-        throw new DshReservedPathError(registration.path)
-      }
-      host.http.register({
-        match: registration.kind === "prefix" ? "prefix" : "exact",
-        method: "*",
-        path: registration.path,
-        handler: adaptDshHandler(registration.handler),
-      })
-    },
+  return new WebServer(ctx)
+}
+
+class WebServer extends Service implements DshWebServer {
+  constructor(ctx: Context) {
+    super(ctx, "webServer")
+  }
+  register(registration: DshWebServerRegistration): void {
+    if (isReservedDshPath(registration.path)) {
+      throw new DshReservedPathError(registration.path)
+    }
+    this.ctx.http.register({
+      match: registration.kind === "prefix" ? "prefix" : "exact",
+      method: "*",
+      path: registration.path,
+      handler: adaptDshHandler(registration.handler),
+    })
   }
 }

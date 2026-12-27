@@ -1,17 +1,19 @@
 /**
- * Browser-safe entry for the DSH client shims (`@core/dsh-compat/client`).
+ * Browser-safe contracts for `@core/dsh-compat/client-contracts`.
+ * The daemon auto-mounts ./client exports. Only the configured bootstrap
+ * registered by the host plugin should mount this runtime.
  *
  * Zero `node:*` imports and zero React imports — verified by
  * `compat-shims.test.ts` scanning the transitive local import closure.
  */
-export {
-  DSH_CLIENT_SHORT_ALIASES,
-  DSH_CLIENT_TOKENS,
-  type DshClientShimDeps,
-  mountDshClientShims,
-} from "./client-shims.js"
+export type {
+  ClientRuntimeConfig,
+  ClientRuntimePluginSpec,
+  RuntimeContext,
+} from "./client/types.js"
 export type {
   DshCompatSession,
+  DshSessionBinding,
   DshSessionController,
   DshSessionEvent,
   DshSessionHeader,

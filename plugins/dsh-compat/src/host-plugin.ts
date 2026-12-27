@@ -1,16 +1,39 @@
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import type { IncomingMessage } from "node:http"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { extractMentions } from "@core/channel-bus"
 import type { HostContext, HttpRouteResponse } from "@heph/kernel"
 import type { Component, Context } from "cordis"
 import { z } from "zod"
+import { DEFAULT_DSH_CATALOG_SOURCES } from "./capabilities/catalog.js"
 import {
   type DshSessionsConfig,
   DshSessionsService,
 } from "./host-sessions-shim.js"
 import { createDshWebServerShim } from "./host-webserver-shim.js"
-import { loadDshPluginManifest } from "./manifest-loader.js"
+
+export {
+  inspectDshCatalogEntry as inspectCatalogEntry,
+  inspectDshManifest as inspectManifest,
+} from "./capabilities/inspect.js"
+
+import { actionCards } from "./host/action-cards-shim.js"
+import { commandsShim } from "./host/commands-shim.js"
+import { registerDshEsmPeerHook } from "./host/esm-peer-hook.js"
+import { readonlyLoader } from "./host/loader-readonly.js"
+import { DshMcpManager } from "./host/mcp-shim.js"
+import { DshSettings } from "./host/settings-shim.js"
+import { DshSkills } from "./host/skills-shim.js"
+import { DshTools } from "./host/tools-shim.js"
+import { loadDshPluginManifest, pluginFile } from "./manifest-loader.js"
+
+export function defaultCatalogSources() {
+  return DEFAULT_DSH_CATALOG_SOURCES
+}
+export function registerRuntimeHooks() {
+  registerDshEsmPeerHook()
+}
 
 const CLIENT_CONTENT_TYPES: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
@@ -31,18 +54,23 @@ function registerClientFileRoute(
   pluginId: string,
   pluginDir: string,
 ): void {
-  const prefix = `/api/client-plugins/${pluginId}/`
+  const prefix = `/api/client-plugins/${encodeURIComponent(pluginId)}/`
   ctx.http.register({
+    method: "GET",
     match: "prefix",
     path: prefix,
     handler: (req: IncomingMessage) => {
       const url = new URL(req.url ?? "/", "http://localhost")
-      const relative = decodeURIComponent(url.pathname.slice(prefix.length))
-      const resolved = path.resolve(pluginDir, relative)
-      if (
-        !resolved.startsWith(path.resolve(pluginDir) + path.sep) ||
-        !existsSync(resolved)
-      ) {
+      let resolved: string | undefined
+      try {
+        resolved = pluginFile(
+          pluginDir,
+          decodeURIComponent(url.pathname.slice(prefix.length)),
+        )
+      } catch {
+        return { status: 404, body: "not found" }
+      }
+      if (!resolved) {
         return { status: 404, headers: {}, body: "not found" }
       }
       const type =
@@ -76,21 +104,6 @@ function registerClientRuntime(ctx: Context): void {
   })
 }
 
-/**
- * `@core/dsh-compat` host plugin: provides the DSH host services
- * (`ctx.webServer`, `ctx.sessions`) on the daemon context, bridges them
- * to the kernel route registry and the canonical store, and mounts any
- * configured DSH plugin host entries as child plugin fibers.
- *
- * Everything registered here is fiber-bound: `ctx.provide` and the
- * sessions subscription unwind when this fiber is disposed, and each
- * loaded DSH plugin runs in its own child fiber (cordis resolves its
- * declared `inject` against the provided services and tears the fiber
- * down with the parent). This is the ONLY place `@deepseek-ai/*`-shaped
- * contracts are mounted — the kernel, daemon, and every other package
- * stay DSH-agnostic (boundary red line #1).
- */
-
 export interface DshCompatPluginEntry {
   id: string
   /** Directory holding the installed DSH plugin package. */
@@ -107,7 +120,9 @@ export function canAdoptPlugin(pluginDir: string): boolean {
     const raw = JSON.parse(
       readFileSync(path.join(pluginDir, "package.json"), "utf8"),
     )
-    return typeof raw.dsh === "object" && raw.dsh !== null
+    return (
+      typeof raw.dsh === "object" && raw.dsh !== null && !Array.isArray(raw.dsh)
+    )
   } catch {
     return false
   }
@@ -146,8 +161,12 @@ export function normalizeDshComponent(
     // Report delayed activation failures here and let Cordis unwind the child.
     async apply(ctx: Context, config: unknown) {
       try {
-        return await apply(ctx, config)
+        return await apply(
+          ctx.extend({ commands: commandsShim(ctx, pluginId) }),
+          config,
+        )
       } catch (error) {
+        ;(ctx as HostContext).reportPluginError?.(pluginId, error)
         ctx.logger(`Failed to activate DSH plugin ${pluginId}`, error)
         throw error
       }
@@ -194,6 +213,68 @@ export function extractPatchConfig(patch: unknown, pluginId: string): unknown {
 }
 
 function registerSessionRpcs(ctx: Context, sessions: DshSessionsService): void {
+  const promptSchema = z.object({
+    sessionId: z.string().trim().min(1),
+    blocks: z
+      .array(
+        z.object({
+          type: z.literal("text"),
+          text: z.string().refine((text) => text.trim().length > 0),
+        }),
+      )
+      .min(1),
+    mode: z.enum(["queue", "steer"]).default("queue"),
+    trustedUserGesture: z.boolean().optional(),
+  })
+  ctx.rpc.register({
+    method: "dsh.sessions.prompt",
+    handler: async (params) => {
+      const failure = (code: string, message: string) => ({
+        ok: false,
+        error: { code, message },
+      })
+      const parsed = promptSchema.safeParse(params)
+      if (!parsed.success)
+        return failure(
+          "INVALID_PROMPT",
+          "Expected a session and non-empty text blocks",
+        )
+      const { sessionId, blocks, mode } = parsed.data
+      if (mode === "steer")
+        return failure("UNSUPPORTED_MODE", "steer mode is not supported")
+      try {
+        const { store } = ctx as HostContext
+        const thread = store.threads.get(sessionId)
+        if (!thread) return failure("SESSION_NOT_FOUND", "Unknown session")
+        const channel = store.channels.get(thread.channelId)
+        if (!channel) return failure("CHANNEL_NOT_FOUND", "Unknown channel")
+        const body = blocks.map((block) => block.text).join("\n")
+        const writers = new Map<string, boolean>()
+        for (const id of channel.memberAgentIds) {
+          const agent = store.agents.get(id)
+          if (agent && agent.archivedAt === undefined)
+            writers.set(agent.name, agent.permissionPolicy !== "readonly")
+        }
+        const mentions = extractMentions(body, new Set(writers.keys()))
+        if (mentions.filter((name) => writers.get(name)).length > 1)
+          return failure(
+            "UNSAFE_MULTI_WRITER",
+            "Cannot prompt multiple writers in one session",
+          )
+        await ctx.rpc.dispatch("channels.postHumanMessage", {
+          threadId: thread.id,
+          body,
+          mode,
+        })
+        return { ok: true, value: { accepted: true } }
+      } catch (error) {
+        return failure(
+          "PROMPT_FAILED",
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    },
+  })
   ctx.rpc.register({
     method: "dsh.sessions.list",
     handler: async () => sessions.snapshots(),
@@ -243,8 +324,13 @@ export const DshCompatPlugin: Component.Object<DshCompatPluginConfig> = {
     const host = ctx as HostContext
     const store = host.store
 
-    const webServer = createDshWebServerShim(ctx)
-    ctx.provide("webServer", webServer)
+    new DshSettings(ctx, host.homeDir ?? process.cwd())
+    new DshSkills(ctx)
+    new DshTools(ctx)
+    new DshMcpManager(ctx)
+    ctx.provide("loader", readonlyLoader(host))
+    ctx.provide("actionCards", actionCards(ctx))
+    createDshWebServerShim(ctx)
 
     const sessions = new DshSessionsService(ctx, store, config)
     ctx.provide("sessions", sessions)
@@ -274,31 +360,29 @@ export const DshCompatPlugin: Component.Object<DshCompatPluginConfig> = {
             `DSH plugin id mismatch: expected "${entry.id}", manifest says "${loaded.pluginId}"`,
           )
         }
-        if (loaded.hostEntry === undefined) {
-          throw new Error(`DSH plugin ${loaded.pluginId} has no host entry`)
+        if (loaded.hostEntry !== undefined) {
+          ctx.effect(() => registerDshEsmPeerHook([loaded.pluginDir]))
+          // Dynamic import stays strictly inside @core/dsh-compat.
+          const mod = (await import(
+            pathToFileURL(loaded.hostEntry).href
+          )) as Record<string, unknown>
+          ctx.plugin(
+            normalizeDshComponent(mod, loaded.pluginId),
+            extractPatchConfig(loaded.patch, loaded.pluginId),
+          )
         }
-        // Dynamic import stays strictly inside @core/dsh-compat.
-        const mod = (await import(
-          pathToFileURL(loaded.hostEntry).href
-        )) as Record<string, unknown>
-        ctx.plugin(
-          normalizeDshComponent(mod, loaded.pluginId),
-          extractPatchConfig(loaded.patch, loaded.pluginId),
-        )
-        if (loaded.clientInject.length > 0) {
+        if (loaded.clientEntry) {
           registerClientFileRoute(ctx, loaded.pluginId, loaded.pluginDir)
           clientSpecs.push({
             id: loaded.pluginId,
-            scriptUrl: `/api/client-plugins/${loaded.pluginId}/client.js`,
+            scriptUrl: `/api/client-plugins/${encodeURIComponent(loaded.pluginId)}/${loaded.clientEntry.split("/").map(encodeURIComponent).join("/")}`,
             ...(loaded.clientImmediately !== undefined
               ? { immediately: loaded.clientImmediately }
               : {}),
           })
         }
       } catch (error) {
-        ;(
-          host as { reportPluginError?: (id: string, error: unknown) => void }
-        ).reportPluginError?.(entry.id, error)
+        host.reportPluginError?.(entry.id, error)
         host.logger(
           `Failed to mount DSH plugin ${entry.id} from ${entry.dir}`,
           error,

@@ -101,6 +101,7 @@ describe("@core/dsh-compat manifest loader", () => {
   it("resolves dsh.bundle.patch with dshHomePath(...) and extracts dsh.client.inject tokens", () => {
     const dir = writePlugin({
       "package.json": JSON.stringify(SYNAPSE_MANIFEST),
+      "client.js": "",
       "index.js": "export {}",
       "cordis.patch.yml": [
         "- insert:",
