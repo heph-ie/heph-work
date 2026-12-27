@@ -28,6 +28,10 @@ let daemon: DaemonProcess
 let root: string
 let seed: { channelId: string; threadId: string }
 let page: Page
+const errors: string[] = []
+const liveReplies: string[] = []
+const forkedIds: unknown[] = []
+const mapFrame = 'iframe[title="会话地图"]'
 
 test.describe.configure({ mode: "serial" })
 
@@ -57,12 +61,61 @@ test.beforeAll(async ({ browser }) => {
     }),
   ])
   const port = await freePort()
-  const presets = { "claude-code": { scenario: "default" } }
+  const presets = {
+    "claude-code": {
+      scenario: "default",
+      args: [
+        "--reply-delay",
+        "750",
+        "--reply-note",
+        " **Roll",
+        "--reply-note",
+        "out** [guide](https://exam",
+        "--reply-note",
+        "ple.org/plan)",
+      ],
+    },
+  }
   daemon = await startDaemon({ homeDir: home, port, presets })
   // Restart-load contract: host plugin changes take effect on restart.
   await daemon.stop()
   daemon = await startDaemon({ homeDir: home, port, presets })
   page = await browser.newPage()
+  await page.exposeFunction(
+    "observeBridge",
+    (data: {
+      type: string
+      sessionId: string
+      text: string
+      running: boolean
+      session?: { id: unknown }
+      message: string
+    }) => {
+      if (data.type === "synapse:bridge-error") errors.push(data.message)
+      if (data.type === "synapse:forked-session")
+        forkedIds.push(data.session?.id)
+      if (
+        data.type === "synapse:live-reply" &&
+        data.running &&
+        data.text.includes("hello from mock")
+      )
+        liveReplies.push(data.sessionId)
+    },
+  )
+  await page.addInitScript(() => {
+    if (window === window.top) return
+    window.addEventListener("message", ({ data, source }) => {
+      if (source === window.parent && data?.source === "dsh-synapse")
+        void (
+          window as Window &
+            typeof globalThis & { observeBridge(data: unknown): Promise<void> }
+        ).observeBridge(data)
+    })
+  })
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text())
+  })
 })
 
 test.afterAll(async () => {
@@ -156,6 +209,7 @@ test("real dsh-synapse installs, survives restart, and serves its page", async (
       config?: { plugins?: Array<{ id: string }> }
     }>
   >(daemon.url, "plugin.clientEntries")
+  expect(entries.map((entry) => entry.id)).not.toContain("@core/dsh-compat")
   const entry = entries.find((candidate) =>
     candidate.url.endsWith("bootstrap.js"),
   )
@@ -173,12 +227,12 @@ test("workbench mounts the client module and the map renders the thread", async 
 
   // The client plugin pipeline mounted the real module: its floating
   // switch pill is in the workbench DOM.
-  await expect(page.locator(".dsh-synapse-switch")).toBeVisible({
+  await expect(page.getByRole("group", { name: "视图切换" })).toBeVisible({
     timeout: 30_000,
   })
 
   await page.locator('[data-view="map"]').click()
-  const frame = page.frameLocator(".dsh-synapse-overlay iframe")
+  const frame = page.frameLocator(mapFrame)
   // First-run promo dialog: dismiss so it never intercepts clicks.
   await frame
     .locator('[aria-label="关闭支持提示"]')
@@ -190,9 +244,10 @@ test("workbench mounts the client module and the map renders the thread", async 
   await expect(hostSidebar).toHaveAttribute("data-collapsed", "false")
   await toggle.click()
   await expect(shell).toHaveClass(/sidebar-collapsed/)
-  await expect(hostSidebar).toHaveAttribute("data-collapsed", "false")
+  await expect(hostSidebar).toHaveAttribute("data-collapsed", "true")
   await toggle.click()
   await expect(shell).not.toHaveClass(/sidebar-collapsed/)
+  await expect(hostSidebar).toHaveAttribute("data-collapsed", "false")
   // Multi-turn node tree: the card's canvas text carries the projected
   // thread title (derived from the user message) and the assistant reply.
   await waitFor(
@@ -200,31 +255,85 @@ test("workbench mounts the client module and the map renders the thread", async 
     60_000,
     "synapse thread card",
   )
+  const card = frame
+    .locator("article.thread-card")
+    .filter({ hasText: userText })
+  await expect(card).toBeVisible()
+  await card.locator('[data-action="show-thread"]').click()
+  const assistant = frame.locator("article.message-assistant")
+  await expect(assistant).toHaveCount(1)
+  const body = assistant.locator(".message-body")
+  await expect(body).toBeVisible()
+  await expect(body.locator("strong")).toHaveText("Rollout")
+  // Synapse v0.5.13 leaves Markdown links as literal text.
+  await expect(body).toHaveText(
+    "hello from mock Rollout [guide](https://example.org/plan)",
+  )
+  await frame.locator('.canvas-tabs [data-action="show-canvas"]').click()
+})
+
+test("Synapse composer submits a prompt and renders the ACP reply in both chats", async () => {
+  const frame = page.frameLocator(mapFrame)
+  await frame
+    .locator("article.thread-card")
+    .filter({ hasText: "plan the migration rollout" })
+    .first()
+    .locator('[data-action="show-thread"]')
+    .click()
+  const prompt = "verify the rollout timeline"
+  await frame.getByLabel("继续当前会话").fill(prompt)
+  await frame.getByRole("button", { name: "发送", exact: true }).click()
   await expect(
-    frame.locator("article.thread-card").filter({ hasText: userText }),
+    frame.getByText("Cannot read properties of undefined (reading 'session')"),
+  ).toHaveCount(0)
+  await expect(frame.locator(".message-user .message-body").last()).toHaveText(
+    prompt,
+  )
+  const replies = frame.locator(
+    "article.message-assistant:not(.message-pending) .message-body",
+  )
+  await expect(replies).toHaveCount(2)
+  await expect(replies.last()).toHaveText(
+    "hello from mock Rollout [guide](https://example.org/plan)",
+  )
+  expect(liveReplies).toContain(seed.threadId)
+  const turns = await rpcCall<Array<{ id: string; status: string }>>(
+    daemon.url,
+    "turn.listByThread",
+    { threadId: seed.threadId },
+  )
+  expect(turns.map((t) => t.status)).toEqual(["completed", "completed"])
+  await frame.locator('.detail-head [data-action="open-dsh"]').click()
+  await expect(
+    page.getByTestId(/^human-msg-/).filter({ hasText: prompt }),
   ).toBeVisible()
+  const reply = page.getByTestId(`turn-${turns[1]?.id}`)
+  await expect(reply).toContainText("hello from mock Rollout guide")
+  await expect(reply.getByRole("link", { name: "guide" })).toHaveAttribute(
+    "href",
+    "https://example.org/plan",
+  )
+  expect(errors).toEqual([])
 })
 
 test("in-place fork creates a Logical Fork branch rendered in the map", async () => {
-  const frame = page.frameLocator(".dsh-synapse-overlay iframe")
-  // First-run promo dialog: dismiss so it never intercepts clicks.
+  const frame = page.frameLocator(mapFrame)
+  await page.locator('[data-view="map"]').click()
   await frame
-    .locator('[aria-label="关闭支持提示"]')
-    .click({ timeout: 10_000 })
-    .catch(() => {})
-  // Trigger the in-place fork over the black-box API: sessions.fork →
-  // Logical Fork (the mock advertises supportsNativeFork: false).
-  const seededSessions = await rpcCall<Array<{ id: string }>>(
-    daemon.url,
-    "dsh.sessions.list",
-  )
-  const parent = seededSessions.find((s) => s.id === seed.threadId)
-  expect(parent).toBeDefined()
-  await rpcCall(daemon.url, "dsh.sessions.fork", {
-    sessionId: seed.threadId,
-    atSeq: 2,
-    increaseTitle: true,
-  })
+    .locator("article.thread-card")
+    .filter({ hasText: "plan the migration rollout" })
+    .first()
+    .locator('[data-action="show-thread"]')
+    .click()
+  await frame
+    .locator("article.message-assistant .message-branch")
+    .first()
+    .click()
+  // Synapse renders the new branch draft on the canvas.
+  await frame.locator('.canvas-tabs [data-action="show-canvas"]').click()
+  const draft = frame.locator("[data-draft]")
+  await draft.locator("textarea").fill("branch: what about rollback")
+  await draft.getByRole("button", { name: "发送" }).click()
   let childId: string | undefined
   await waitFor(
     async () => {
@@ -250,17 +359,18 @@ test("in-place fork creates a Logical Fork branch rendered in the map", async ()
     "forked child session",
   )
   expect(childId).toBeDefined()
-  // Mirror the golden UI's own fork flow: the branch's first message is
-  // sent right after the fork, which projects the child's canvas card.
-  void rpcCall(daemon.url, "channels.postHumanMessage", {
-    threadId: childId,
-    body: "branch: what about rollback",
-  }).catch(() => {})
-  await waitFor(
-    async () => (await frame.locator("article.thread-card").count()) >= 2,
-    60_000,
-    "child branch node",
-  )
+  expect(forkedIds).toEqual([childId])
+  await expect
+    .poll(async () => {
+      const turns = await rpcCall<Array<{ status: string }>>(
+        daemon.url,
+        "turn.listByThread",
+        { threadId: childId },
+      )
+      return turns.at(-1)?.status
+    })
+    .toBe("completed")
+
   await expect(
     frame
       .locator("article.thread-card")
@@ -269,20 +379,7 @@ test("in-place fork creates a Logical Fork branch rendered in the map", async ()
 })
 
 test("openSession returns the workbench to the forked chat", async () => {
-  const frame = page.frameLocator(".dsh-synapse-overlay iframe")
-  // First-run promo dialog: dismiss so it never intercepts clicks.
-  await frame
-    .locator('[aria-label="关闭支持提示"]')
-    .click({ timeout: 10_000 })
-    .catch(() => {})
-  const sessions = await rpcCall<Array<{ id: string; parentId?: string }>>(
-    daemon.url,
-    "dsh.sessions.list",
-  )
-  const child = sessions.find((session) => session.parentId === seed.threadId)
-  expect(child).toBeDefined()
-  // Drive the plugin's own open-in-chat affordance: reading panel →
-  // synapse:open-session → uiWorkspace.openSession → workbench nav.
+  const frame = page.frameLocator(mapFrame)
   // The card footer's open-in-DSH action posts synapse:open-session →
   // uiWorkspace.openSession → workbench navigation.
   await frame
@@ -293,6 +390,11 @@ test("openSession returns the workbench to the forked chat", async () => {
   await expect(page.getByTestId("composer-input")).toBeVisible({
     timeout: 30_000,
   })
+  await expect(
+    page
+      .getByTestId(/^human-msg-/)
+      .filter({ hasText: "branch: what about rollback" }),
+  ).toBeVisible()
 })
 
 test("macOS chrome clears the map and the visible host toggle controls both sidebars", async () => {
@@ -302,12 +404,24 @@ test("macOS chrome clears the map and the visible host toggle controls both side
     })
   })
   await page.goto(`${daemon.url}/?token=${TEST_TOKEN}`)
+  await page.getByTestId(`nav-channel-${seed.channelId}`).click()
+  const controls = [
+    "fork-thread-button",
+    "stop-button",
+    "inspector-terminal-button",
+    "inspector-toggle-button",
+  ]
+  for (const id of controls) await expect(page.getByTestId(id)).toBeVisible()
   await page.locator('[data-view="map"]').click()
-  const overlay = page.locator(".dsh-synapse-overlay")
+  for (const id of controls) await expect(page.getByTestId(id)).toBeHidden()
+  const overlay = page.locator(`section:has(> ${mapFrame})`)
   await expect(overlay).toBeVisible()
   await expect(overlay).toHaveCSS("top", "54px")
-  await expect(page.locator(".dsh-synapse-switch")).toHaveCSS("top", "66px")
-  const frame = page.frameLocator(".dsh-synapse-overlay iframe")
+  await expect(page.getByRole("group", { name: "视图切换" })).toHaveCSS(
+    "top",
+    "66px",
+  )
+  const frame = page.frameLocator(mapFrame)
   const shell = frame.locator(".synapse-shell")
   await expect(shell).toBeVisible()
   const toggle = page.getByTestId("sidebar-toggle")
@@ -323,4 +437,9 @@ test("macOS chrome clears the map and the visible host toggle controls both side
       frame.locator('[data-action="toggle-host-sidebar"]'),
     ).toHaveCount(0)
   }
+  const settings = page.getByTestId("sidebar-settings-button")
+  await expect(settings).toBeVisible()
+  await settings.click()
+  await expect(settings).toHaveAttribute("data-active", "true")
+  expect(errors).toEqual([])
 })
