@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { constants } from "node:fs"
+import { constants, readdirSync, statSync } from "node:fs"
 import { access, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -88,6 +88,7 @@ export interface ResolvedPreset {
   command: string
   args: string[]
   channel: PresetChannel["kind"]
+  extraDirs?: string[]
   env?: Record<string, string>
 }
 
@@ -103,24 +104,62 @@ export interface PresetProbeResult {
   command?: string
 }
 
-/**
- * Additional POSIX binary directories searched after `PATH` so GUI-launched
- * daemons with a minimal `PATH` can still locate user-installed CLI tools.
- */
-export function extraBinaryDirs(): string[] {
-  if (process.platform === "win32") return []
-  const home = os.homedir()
-  return Array.from(
-    new Set([
-      path.join(home, ".local", "bin"),
-      path.join(home, ".opencode", "bin"),
+export function managedToolsDir(homeDir: string) {
+  return path.join(homeDir, "tools")
+}
+
+export function managedToolsBinDir(homeDir: string) {
+  return path.join(managedToolsDir(homeDir), "node_modules", ".bin")
+}
+
+function latestNvmBin(home: string) {
+  const root = path.join(home, ".nvm", "versions", "node")
+  try {
+    return readdirSync(root)
+      .filter((version) => /^v?\d+\.\d+\.\d+$/.test(version))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))
+      .map((version) => path.join(root, version, "bin"))
+      .find((bin) => statSync(bin, { throwIfNoEntry: false })?.isDirectory())
+  } catch {
+    return undefined
+  }
+}
+
+export function extraBinaryDirs(homeDir?: string): string[] {
+  const dirs: string[] = []
+  if (process.platform !== "win32") {
+    const home = os.homedir()
+    dirs.push(
+      path.join(home, ".local/bin"),
+      path.join(home, ".opencode/bin"),
       "/opt/homebrew/bin",
       "/usr/local/bin",
-      path.join(home, ".npm-global", "bin"),
-      path.join(home, ".bun", "bin"),
-      path.join(home, ".cargo", "bin"),
-    ]),
-  )
+      path.join(home, ".npm-global/bin"),
+      path.join(home, ".bun/bin"),
+      path.join(home, ".cargo/bin"),
+      path.join(home, ".volta/bin"),
+      path.join(home, ".fnm/current/bin"),
+      path.join(home, ".local/share/fnm/aliases/default/bin"),
+      path.join(home, ".local/share/mise/shims"),
+      path.join(home, ".asdf/shims"),
+    )
+    const nvm = latestNvmBin(home)
+    if (nvm) dirs.push(nvm)
+  }
+  if (homeDir) dirs.push(managedToolsBinDir(homeDir))
+  return dirs
+}
+
+export function enrichedPath(
+  command: string,
+  extraDirs = extraBinaryDirs(),
+  base = process.env.PATH ?? "",
+) {
+  const dirs = new Set(base.split(path.delimiter).filter(Boolean))
+  if (path.isAbsolute(command) && !extraDirs.includes(path.dirname(command)))
+    dirs.add(path.dirname(command))
+  for (const dir of extraDirs) dirs.add(dir)
+  return [...dirs].join(path.delimiter)
 }
 
 async function isExecutableFile(p: string): Promise<boolean> {
@@ -149,7 +188,9 @@ export async function resolveExecutablePath(
   }
   if (process.platform === "win32") {
     try {
-      const { stdout } = await execFileAsync("where", [command])
+      const { stdout } = await execFileAsync("where", [command], {
+        env: { ...process.env, PATH: enrichedPath(command, extraDirs) },
+      })
       const first = stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -159,12 +200,9 @@ export async function resolveExecutablePath(
       return null
     }
   }
-  const pathEntries = (process.env.PATH ?? "")
+  const searchDirs = enrichedPath(command, extraDirs)
     .split(path.delimiter)
-    .filter((entry) => entry.length > 0)
-  const searchDirs = Array.from(
-    new Set([...pathEntries, ...(extraDirs ?? extraBinaryDirs())]),
-  )
+    .filter(Boolean)
   for (const dir of searchDirs) {
     const candidate = path.resolve(dir, command)
     if (await isExecutableFile(candidate)) {
@@ -266,6 +304,7 @@ export async function resolvePreset(
     )
   const result = {
     presetId,
+    extraDirs: opts.extraDirs,
     command: found.command,
     channel: found.channel,
     args: override?.args ?? found.args,

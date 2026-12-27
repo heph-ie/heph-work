@@ -45,7 +45,7 @@ import {
   extractToolCallPaths,
   isPathWithinWorkspace,
 } from "./permission-mapping.js"
-import { extraBinaryDirs, type ResolvedPreset } from "./presets.js"
+import { enrichedPath, type ResolvedPreset } from "./presets.js"
 
 export interface NegotiatedCapabilities {
   supportsNativeFork: boolean
@@ -711,17 +711,7 @@ export function spawnAcpConnection(
   cwd: string,
 ): SpawnedConnection {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(preset.env ?? {}) }
-  if (process.platform !== "win32") {
-    const merged = new Set(
-      (env.PATH ?? "")
-        .split(path.delimiter)
-        .filter((entry) => entry.length > 0),
-    )
-    for (const dir of extraBinaryDirs()) {
-      merged.add(dir)
-    }
-    env.PATH = [...merged].join(path.delimiter)
-  }
+  env.PATH = enrichedPath(preset.command, preset.extraDirs, env.PATH)
   const child = spawn(preset.command, preset.args, {
     cwd,
     stdio: ["pipe", "pipe", "pipe"],

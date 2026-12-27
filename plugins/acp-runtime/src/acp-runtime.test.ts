@@ -19,6 +19,7 @@ import {
   isTrustedMcpToolCall,
   selectPolicyModePatch,
 } from "./acp-client.js"
+import { NATIVE_CONFIG_SPECS } from "./agent-config-store.js"
 import type { TurnEventInput } from "./contract.js"
 import {
   AcpRuntimeService,
@@ -33,6 +34,7 @@ import {
   probePresets,
   resolveExecutablePath,
 } from "./index.js"
+import { extraBinaryDirs } from "./presets.js"
 import { PtyHost } from "./pty-host.js"
 
 const FIXTURE = fileURLToPath(
@@ -855,6 +857,69 @@ describe("@core/acp-runtime", () => {
     })
     expect(ok).toEqual({ ok: false })
     void svc
+  })
+
+  it("installs the package that provides the Pi ACP binary", () => {
+    expect(NATIVE_CONFIG_SPECS.pi?.install.packageSpec).toBe("pi-acp")
+  })
+
+  it("installs locally with an enriched PATH and prefers user binaries on subsequent probes", async () => {
+    const rig = await buildRig()
+    // Avoid collisions with a real Pi installation on the developer's machine.
+    const command = "heph-test-pi-acp"
+    makeService(rig, { pi: { command, args: [] } })
+    const tools = path.join(rig.homeDir, "tools")
+    const managedBin = path.join(tools, "node_modules", ".bin")
+    const userBin = tmpDir("heph-acp-bin-")
+    const log = path.join(userBin, "npm.log")
+    writeFileSync(
+      path.join(userBin, "npm"),
+      `#!/bin/sh
+set -eu
+printf '%s\\n' "$PATH" "$@" > "$0.log"
+[ "$2" = --prefix ] && [ -d "$3" ] || exit 1
+bin="$3/node_modules/.bin"
+/bin/mkdir -p "$bin"
+/bin/ln -s /bin/sh "$bin/${command}"
+`,
+      { mode: 0o755 },
+    )
+    vi.stubEnv("PATH", userBin)
+    try {
+      const result = await rig.ctx.rpc.dispatch("acp.installAgent", {
+        id: "pi",
+      })
+      const [childPath, ...args] = readFileSync(log, "utf8")
+        .trimEnd()
+        .split("\n")
+      expect(args).toEqual([
+        "install",
+        "--prefix",
+        tools,
+        "--no-audit",
+        "--no-fund",
+        "pi-acp",
+      ])
+      const dirs = extraBinaryDirs(rig.homeDir)
+      expect(dirs.at(-1)).toBe(managedBin)
+      expect(childPath?.split(path.delimiter)).toEqual(
+        expect.arrayContaining([userBin, ...dirs]),
+      )
+      expect(result).toMatchObject({
+        installDir: tools,
+        probe: {
+          available: true,
+          resolvedPath: path.join(managedBin, command),
+        },
+      })
+      const userCommand = path.join(userBin, command)
+      symlinkSync("/bin/sh", userCommand)
+      expect(await rig.ctx.rpc.dispatch("acp.probePresets", {})).toContainEqual(
+        expect.objectContaining({ id: "pi", resolvedPath: userCommand }),
+      )
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it("probePresets reports binary, npx (without executing npx), and missing, and registers acp.probePresets", async () => {

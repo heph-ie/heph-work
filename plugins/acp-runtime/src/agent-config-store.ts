@@ -114,7 +114,7 @@ export const NATIVE_CONFIG_SPECS: Record<
   ),
   codex: spec(".codex/config.toml", "@agentclientprotocol/codex-acp"),
   opencode: spec(".config/opencode/opencode.json", "opencode-ai"),
-  pi: spec(".pi/agent/settings.json", "@mariozechner/pi-coding-agent"),
+  pi: spec(".pi/agent/settings.json", "pi-acp"),
   antigravity: spec(".gemini/antigravity/settings.json"),
 })
 export function nativeLocation(id: string, agents: CustomAcpAgent[] = []) {

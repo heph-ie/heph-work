@@ -30,7 +30,7 @@ import type {
   PromptResult,
   SendPromptOptions,
 } from "./contract.js"
-import { resolvePreset } from "./presets.js"
+import { extraBinaryDirs, resolvePreset } from "./presets.js"
 
 const PROBE_FAILURE_BACKOFF_MS = 30_000
 const PROBE_SIGKILL_DELAY_MS = 500
@@ -296,12 +296,14 @@ export class SessionPool {
     string,
     { command: string; args?: string[] }
   >
+  private readonly homeDir: string | undefined
   private readonly attachmentsDir: string | undefined
   private readonly pool: EffectWorkerPool
   private sweeper: NodeJS.Timeout | undefined
 
   constructor(opts: {
     store: HephStore
+    homeDir?: string
     timings?: Partial<PoolTimings>
     presetOverrides?: Record<string, { command: string; args?: string[] }>
     attachmentsDir?: string
@@ -310,6 +312,7 @@ export class SessionPool {
     this.store = opts.store
     this.timings = { ...DEFAULT_TIMINGS, ...opts.timings }
     this.presetOverrides = opts.presetOverrides ?? {}
+    this.homeDir = opts.homeDir
     this.attachmentsDir = opts.attachmentsDir
     this.pool = new EffectWorkerPool({
       acpConcurrency: opts.acpConcurrency,
@@ -418,7 +421,9 @@ export class SessionPool {
         }
       }
     }
-    const preset = await resolvePreset(opts.providerId, this.presetOverrides)
+    const preset = await resolvePreset(opts.providerId, this.presetOverrides, {
+      extraDirs: extraBinaryDirs(this.homeDir),
+    })
     const target: { current?: AcpSessionConnection } = {}
     const app = createAcpApp(target)
     const { child, connection } = spawnAcpConnection(app, preset, opts.cwd)
@@ -1146,7 +1151,9 @@ export class SessionPool {
         | undefined
       let timer: NodeJS.Timeout | undefined
       try {
-        const preset = await resolvePreset(providerId, this.presetOverrides)
+        const preset = await resolvePreset(providerId, this.presetOverrides, {
+          extraDirs: extraBinaryDirs(this.homeDir),
+        })
         if (this.disposed) return null
         const app = createAcpApp({})
         const spawned = spawnAcpConnection(app, preset, cwd)

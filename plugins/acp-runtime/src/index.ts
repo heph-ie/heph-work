@@ -2,7 +2,7 @@
 // `ctx.store` / `ctx.rpc` / `ctx.http` are known on the host context.
 
 import { type ChildProcess, execFile } from "node:child_process"
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import path from "node:path"
 import { WorktreeService } from "@core/worktree"
 import type { HostContext } from "@heph/kernel"
@@ -37,6 +37,9 @@ export * from "./agent-config-store.js"
 import {
   type AcpPreset,
   BUILT_IN_PRESETS,
+  enrichedPath,
+  extraBinaryDirs,
+  managedToolsDir,
   resolveExecutablePath,
 } from "./presets.js"
 import { PtyHost } from "./pty-host.js"
@@ -77,6 +80,8 @@ export type {
 export {
   BUILT_IN_PRESETS,
   extraBinaryDirs,
+  managedToolsBinDir,
+  managedToolsDir,
   probePresets,
   resolveExecutablePath,
   resolvePreset,
@@ -121,6 +126,7 @@ function runCommand(
   command: string,
   args: string[],
   timeout: number,
+  homeDir: string | undefined,
   cwd?: string,
 ) {
   return new Promise<{ ok: boolean; exitCode: number | null; output: string }>(
@@ -128,7 +134,16 @@ function runCommand(
       const child = execFile(
         command,
         args,
-        { timeout, cwd, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 },
+        {
+          timeout,
+          cwd,
+          env: {
+            ...process.env,
+            PATH: enrichedPath(command, extraBinaryDirs(homeDir)),
+          },
+          killSignal: "SIGKILL",
+          maxBuffer: 1024 * 1024,
+        },
         (error, out, err) => {
           const output = Buffer.from(out + err || error?.message || "")
             .subarray(0, 16384)
@@ -220,6 +235,7 @@ export class AcpRuntimeService extends Service {
   readonly ptys: PtyHost
   readonly forks: ForkEngine
   private readonly wss: WebSocketServer
+  private readonly homeDir: string | undefined
   private readonly agents: AgentConfigStore
   private readonly defaults: Record<string, AgentPresetOverride>
   private readonly presetOverrides: Record<
@@ -240,7 +256,8 @@ export class AcpRuntimeService extends Service {
 
   constructor(ctx: Context, config: AcpRuntimeConfig = {}) {
     super(ctx, "acp")
-    this.agents = new AgentConfigStore((ctx as HostContext).homeDir)
+    this.homeDir = (ctx as HostContext).homeDir
+    this.agents = new AgentConfigStore(this.homeDir)
     this.defaults = config.presetOverrides ?? {}
     // SessionPool retains this map and looks up each provider at launch.
     this.presetOverrides = new Proxy(
@@ -274,6 +291,7 @@ export class AcpRuntimeService extends Service {
     this.pool = new SessionPool({
       store: ctx.store,
       timings,
+      homeDir: this.homeDir,
       presetOverrides: this.presetOverrides,
       attachmentsDir,
       acpConcurrency: config.acpConcurrency,
@@ -329,6 +347,7 @@ export class AcpRuntimeService extends Service {
   }
   private probes(settings = this.settings()) {
     return probePresets(settings.overrides, {
+      extraDirs: extraBinaryDirs(this.homeDir),
       customPresets: settings.customPresets,
     })
   }
@@ -448,23 +467,38 @@ export class AcpRuntimeService extends Service {
     register(
       "installAgent",
       agentId.extend({
-        method: z.enum(["npm_global", "npx_prewarm"]).optional(),
+        method: z.enum(["npm_managed", "npx_prewarm"]).optional(),
       }),
       async ({ id, method }) => {
         const install = NATIVE_CONFIG_SPECS[id]?.install
         if (install?.kind !== "npm")
           throw new Error("Automatic install unavailable")
-        const npm = await resolveExecutablePath("npm")
-        const global = method ? method === "npm_global" : !!npm
-        const bin = global ? npm : await resolveExecutablePath("npx")
+        if (!this.homeDir)
+          throw new Error("Agent installation requires a home directory")
+        const dirs = extraBinaryDirs(this.homeDir)
+        const npm =
+          method === "npx_prewarm"
+            ? null
+            : await resolveExecutablePath("npm", dirs)
+        const bin = npm ?? (await resolveExecutablePath("npx", dirs))
         if (!bin) throw new Error("Install tool unavailable")
-        const args = global
-          ? ["install", "-g", install.packageSpec]
+        const toolsDir = managedToolsDir(this.homeDir)
+        if (npm) mkdirSync(toolsDir, { recursive: true })
+        const args = npm
+          ? [
+              "install",
+              "--prefix",
+              toolsDir,
+              "--no-audit",
+              "--no-fund",
+              install.packageSpec,
+            ]
           : ["-y", install.packageSpec, "--help"]
-        const result = await runCommand(bin, args, 90000)
+        const result = await runCommand(bin, args, 120_000, this.homeDir)
         this.invalidate(id)
         return {
           ...result,
+          installDir: npm ? toolsDir : undefined,
           command: [bin, ...args].join(" "),
           probe: (await this.probes()).find((p) => p.id === id),
         }
@@ -477,7 +511,13 @@ export class AcpRuntimeService extends Service {
         const probe = (await this.probes()).find((p) => p.id === id)
         if (!probe) throw new Error("Unknown agent")
         const version = probe.resolvedPath
-          ? await runCommand(probe.resolvedPath, ["--version"], 3000, cwd)
+          ? await runCommand(
+              probe.resolvedPath,
+              ["--version"],
+              3000,
+              this.homeDir,
+              cwd,
+            )
           : undefined
         const meta = await this.describeOptions({ providerId: id, cwd }, true)
         const modelsCount = meta.models?.availableModels.length ?? 0
@@ -891,7 +931,9 @@ export class AcpRuntimeService extends Service {
     }
     let preset: ResolvedPreset
     try {
-      preset = await resolvePreset(input.providerId, this.presetOverrides)
+      preset = await resolvePreset(input.providerId, this.presetOverrides, {
+        extraDirs: extraBinaryDirs(this.homeDir),
+      })
     } catch {
       return {
         providerId: input.providerId,
