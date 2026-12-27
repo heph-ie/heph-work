@@ -18,13 +18,21 @@ import {
 } from "node:http"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { isDeepStrictEqual } from "node:util"
 import type {
+  CreateHostContextOptions,
   HostContext,
+  HostPluginInfo,
   Logger,
   PatchHelpers,
   PluginEntry,
 } from "@heph/kernel"
-import { createHostContext, defaultLogger } from "@heph/kernel"
+import {
+  createHostContext,
+  defaultLogger,
+  defaultProfilesDir,
+  PluginManager,
+} from "@heph/kernel"
 import {
   type AgentAvatar,
   AgentAvatarSchema,
@@ -72,6 +80,108 @@ import {
 import { listInstalledSkills } from "./skills-scan.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
+export const CORE_PLUGIN_IDS = [
+  "@core/worktree",
+  "@core/acp-runtime",
+  "@core/channel-bus",
+]
+
+function registerPluginManagement(
+  ctx: HostContext,
+  opts: StartDaemonOptions,
+  logger: Logger,
+) {
+  const { profile, homeDir, onRestart } = opts
+  const manager = new PluginManager({
+    homeDir,
+    profilesDir: opts.profilesDir ?? defaultProfilesDir(),
+    protectedIds: CORE_PLUGIN_IDS,
+  })
+  // Keep the original overlay separate from the effective tree, which also
+  // includes bundled defaults, extra patches and automatically added adapters.
+  const initial = manager.listOverlay(profile)
+  const boot = new Map(ctx.plugins?.map((info) => [info.id, info]))
+  ctx.rpc.register({
+    method: "plugin.list",
+    handler: async () => {
+      const current = manager.listOverlay(profile)
+      const ids = new Set([...boot.keys(), ...Object.keys(current)])
+      return Array.from(ids, (id) => {
+        const running = boot.get(id)
+        const entry = Object.hasOwn(current, id) ? current[id] : undefined
+        const before = Object.hasOwn(initial, id) ? initial[id] : undefined
+        // Toggling back to a profile default may leave an explicit
+        // enabled flag where there was previously no overlay.
+        const changed = entry
+          ? !isDeepStrictEqual(
+              { enabled: running?.enabled, ...before },
+              { enabled: true, ...entry },
+            )
+          : before !== undefined
+        const info: HostPluginInfo = running
+          ? { ...running }
+          : { id, enabled: false, status: "disabled" }
+        if (changed || !running) {
+          info.enabled = entry !== undefined && entry.enabled !== false
+          for (const key of ["dir", "version", "source"] as const) {
+            if (typeof entry?.[key] === "string") info[key] = entry[key]
+          }
+        }
+        return { ...info, pendingRestart: !running || changed }
+      })
+    },
+  })
+  const id = z.string().trim().min(1)
+  const install = z.object({
+    spec: z.string().trim().min(1),
+    config: z.record(z.string(), z.unknown()).optional(),
+    noEnable: z.boolean().optional(),
+  })
+  ctx.rpc.register({
+    method: "plugin.install",
+    handler: async (params) => {
+      const { spec, ...options } = install.parse(params)
+      return manager.install(spec, profile, options)
+    },
+  })
+  ctx.rpc.register({
+    method: "plugin.setEnabled",
+    handler: async (params) => {
+      const input = z.object({ id, enabled: z.boolean() }).parse(params)
+      return manager.setEnabled(input.id, input.enabled, profile)
+    },
+  })
+  ctx.rpc.register({
+    method: "plugin.remove",
+    handler: async (params) =>
+      manager.remove(z.object({ id }).parse(params).id, profile),
+  })
+  let restarting = false
+  ctx.rpc.register({
+    method: "daemon.restart",
+    handler: async () => {
+      if (!onRestart)
+        return {
+          ok: false,
+          restarting: false,
+          reason: "manual_restart_required",
+        }
+      if (!restarting) {
+        restarting = true
+        setTimeout(() => {
+          void Promise.resolve()
+            .then(onRestart)
+            .catch((error) => {
+              restarting = false
+              logger("Daemon restart failed", error)
+            })
+        }, 50)
+      }
+      return { ok: true, restarting: true }
+    },
+  })
+}
+
 export interface StartDaemonOptions {
   /** Defaults to `127.0.0.1` (single-user local-first, Red Line #7). */
   host?: string
@@ -83,6 +193,10 @@ export interface StartDaemonOptions {
   profile: string
   homeDir: string
   profilesDir?: string
+  pluginsDir?: string
+  onRestart?: () => void | Promise<void>
+  resolvePluginMeta?: CreateHostContextOptions["resolvePluginMeta"]
+  autoPlugins?: CreateHostContextOptions["autoPlugins"]
   extraPatches?: string[]
   helpers?: PatchHelpers
   /** Programmatic base plugin layer; see `LoadPatchTreeOptions`. */
@@ -352,6 +466,8 @@ export async function startDaemon(
     helpers: opts.helpers,
     baselinePlugins: opts.baselinePlugins,
     resolvePlugin: opts.resolvePlugin,
+    resolvePluginMeta: opts.resolvePluginMeta,
+    autoPlugins: opts.autoPlugins,
     logger,
   })
   // Preserve explicit plugin levels before Cordis flattens them to Logger.
@@ -651,11 +767,7 @@ export async function startDaemon(
     method: "plugin.clientEntries",
     handler: async () => ctx.clientPlugins.list(),
   })
-  // Generic host plugin list from the resolved patch tree (read-only).
-  ctx.rpc.register({
-    method: "plugin.list",
-    handler: async () => ctx.plugins ?? [],
-  })
+  registerPluginManagement(ctx, opts, logger)
   // Mutating bootstrap RPCs (BF-2): a black-box client (workbench UI,
   // E2E harness) seeds its workspace, agents, channels and threads over
   // authenticated HTTP before any collaboration flow starts. Every call
@@ -1311,7 +1423,12 @@ export async function startDaemon(
     daemonUrl: `http://${bridgeHost}:${port}`,
     daemonToken: token,
   }
-  await ctx.start()
+  try {
+    await ctx.start()
+  } catch (error) {
+    await shutdown()
+    throw error
+  }
 
   if (opts.effectHandler)
     store.orchestrator.replayPending(store.outbox.listPending())

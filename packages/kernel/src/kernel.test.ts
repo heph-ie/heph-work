@@ -1,4 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { DecisionGateSchema } from "@heph/protocol"
@@ -7,9 +14,11 @@ import { afterEach, describe, expect, it } from "vitest"
 import {
   createHostContext,
   dumpConfig,
+  type HostContext,
   loadPatchTree,
   type PluginEntry,
   PluginManager,
+  parsePluginSpec,
 } from "./index.js"
 
 const tmpDirs: string[] = []
@@ -131,6 +140,105 @@ describe("@heph/kernel patch loader", () => {
 })
 
 describe("@heph/kernel host context", () => {
+  it("isolates resolution and fiber errors while stripping metadata from plugin config", async () => {
+    const profilesDir = writeProfilesDir(
+      "test",
+      `plugins:
+  missing: {}
+  broken: {}
+  failed: {}
+  healthy:
+    enabled: true
+    source: demo
+    version: '1'
+    dir: /test
+    workers: 4
+`,
+    )
+    let received: unknown
+    const errors: string[] = []
+    const ctx = createHostContext({
+      store: openStore(":memory:"),
+      profile: "test",
+      homeDir: tmpDir("heph-home-"),
+      profilesDir,
+      logger: (message) => errors.push(message),
+      resolvePlugin(id) {
+        if (id === "missing") return undefined
+        if (id === "broken") throw new Error("bad resolver")
+        if (id === "failed")
+          return async () => {
+            throw new Error("bad fiber")
+          }
+        return (_ctx, config) => {
+          received = config
+        }
+      },
+    })
+    await ctx.start()
+    expect(received).toEqual({ workers: 4 })
+    expect(ctx.plugins).toMatchObject([
+      { id: "missing", status: "error" },
+      {
+        id: "broken",
+        status: "error",
+        error: expect.stringContaining("bad resolver"),
+      },
+      {
+        id: "failed",
+        status: "error",
+        error: expect.stringContaining("bad fiber"),
+      },
+      {
+        id: "healthy",
+        status: "active",
+        source: "demo",
+        version: "1",
+        dir: "/test",
+      },
+    ])
+    expect(errors.length).toBeGreaterThanOrEqual(3)
+    await ctx.dispose()
+  })
+
+  it("lets an adapter report a mount failure for an adopted plugin", async () => {
+    const ctx = createHostContext({
+      store: openStore(":memory:"),
+      profile: "test",
+      homeDir: tmpDir("heph-home-"),
+      profilesDir: writeProfilesDir("test", "plugins: { adopted: {} }"),
+      autoPlugins: { adapter: { enabled: true } },
+      logger: () => {},
+      resolvePluginMeta(id) {
+        if (id === "adopted") return { adoptedBy: "adapter" }
+        return {
+          component(context) {
+            const host = context as HostContext
+            host.reportPluginError?.("adopted", new Error("mount failed"))
+          },
+        }
+      },
+    })
+    await ctx.start()
+    expect(ctx.plugins).toMatchObject([
+      { id: "adopted", status: "error", error: "mount failed" },
+      { id: "adapter", status: "active" },
+    ])
+    await ctx.dispose()
+  })
+
+  it("fails fast for unresolved baseline components", () => {
+    expect(() =>
+      createHostContext({
+        store: openStore(":memory:"),
+        profile: "test",
+        homeDir: tmpDir("heph-home-"),
+        profilesDir: writeProfilesDir("test", "plugins: {}"),
+        baselinePlugins: { required: { enabled: true } },
+      }),
+    ).toThrow(/required/)
+  })
+
   it("resolves and awaits tree plugins via ctx.start()", async () => {
     const store = openStore(":memory:")
     const profilesDir = writeProfilesDir("headless", "plugins: {}\n")
@@ -367,6 +475,119 @@ describe("@heph/kernel host context", () => {
 })
 
 describe("@heph/kernel plugin manager", () => {
+  it("parses local paths, remote refs and scoped npm specs", () => {
+    expect(parsePluginSpec("~/foo")).toEqual({
+      kind: "dir",
+      dir: path.join(os.homedir(), "foo"),
+    })
+    expect(parsePluginSpec("../foo")).toEqual({ kind: "dir", dir: "../foo" })
+    expect(parsePluginSpec("github:owner/repo#feature/foo")).toEqual({
+      kind: "git",
+      url: "https://github.com/owner/repo.git",
+      ref: "feature/foo",
+    })
+    expect(parsePluginSpec("git@github.com:owner/repo.git#v2")).toEqual({
+      kind: "git",
+      url: "git@github.com:owner/repo.git",
+      ref: "v2",
+    })
+    expect(parsePluginSpec("npm:@scope/pkg@1")).toEqual({
+      kind: "npm",
+      pkg: "@scope/pkg@1",
+    })
+  })
+
+  it("preserves metadata and configuration on toggles and only cleans managed paths", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const manager = new PluginManager({
+      homeDir,
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    const dir = tmpDir("heph-local-")
+    const manifest = JSON.stringify({ name: "demo", version: "1.2.3" })
+    writeFileSync(path.join(dir, "package.json"), manifest)
+    const source = `dir:${dir}`
+    expect(
+      await manager.install(source, "test", {
+        config: { workers: 2 },
+        noEnable: true,
+      }),
+    ).toEqual({
+      id: "demo",
+      dir,
+      source,
+      version: "1.2.3",
+      enabled: false,
+      requiresRestart: true,
+    })
+    expect(manager.setEnabled("demo", true, "test")).toEqual({
+      id: "demo",
+      enabled: true,
+      requiresRestart: true,
+    })
+    expect(manager.listOverlay("test").demo).toEqual({
+      workers: 2,
+      dir,
+      source,
+      version: "1.2.3",
+      enabled: true,
+    })
+    manager.remove("demo", "test")
+    expect(existsSync(dir)).toBe(true)
+    const managed = path.join(homeDir, "plugins", "other")
+    mkdirSync(managed, { recursive: true })
+    writeFileSync(path.join(managed, "package.json"), manifest)
+    await manager.install(managed, "test")
+    expect(manager.listOverlay("test").demo.dir).toBe(managed)
+    manager.remove("demo", "test")
+    expect(existsSync(managed)).toBe(false)
+    const linked = path.join(homeDir, "plugins", "linked")
+    symlinkSync(path.dirname(dir), linked, "dir")
+    await manager.install(path.join(linked, path.basename(dir)), "test")
+    manager.remove("demo", "test")
+    expect(existsSync(dir)).toBe(true)
+  })
+
+  it("records scoped npm packages and removes their private prefix", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const manager = new PluginManager({
+      homeDir,
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    const bin = tmpDir("heph-bin-")
+    writeFileSync(
+      path.join(bin, "npm"),
+      `#!/bin/sh
+set -eu
+test "$1 $2 $4 $5 $6" = "install --prefix --no-audit --no-fund @scope/demo@1"
+mkdir -p "$3/node_modules/@scope/demo"
+echo '{"name":"@scope/demo","version":"1.0.0"}' > "$3/node_modules/@scope/demo/package.json"
+`,
+      { mode: 0o755 },
+    )
+    const previous = process.env.PATH
+    try {
+      process.env.PATH = `${bin}${path.delimiter}${previous}`
+      const result = await manager.install("npm:@scope/demo@1", "test")
+      expect(result).toMatchObject({
+        id: "@scope/demo",
+        version: "1.0.0",
+        source: "npm:@scope/demo@1",
+      })
+      const dir = String(manager.listOverlay("test")[result.id].dir)
+      expect(dir).toBe(result.dir)
+      expect(dir.endsWith("/node_modules/@scope/demo")).toBe(true)
+      const prefix = path.resolve(dir, "../../..")
+      expect(path.dirname(prefix)).toBe(path.join(homeDir, "plugins"))
+      expect(existsSync(dir)).toBe(true)
+      manager.remove(result.id, "test")
+      expect(existsSync(prefix)).toBe(false)
+    } finally {
+      if (previous === undefined) delete process.env.PATH
+      else process.env.PATH = previous
+    }
+  })
+
   it("installs and removes plugins in the user-home overlay", async () => {
     const profilesDir = writeProfilesDir(
       "desktop",
@@ -376,6 +597,9 @@ describe("@heph/kernel plugin manager", () => {
     const manager = new PluginManager({ profilesDir, homeDir })
 
     expect(await manager.install("local/some-plugin", "desktop")).toEqual({
+      id: "local/some-plugin",
+      source: "local/some-plugin",
+      enabled: true,
       requiresRestart: true,
     })
     let parsed = loadPatchTree(
@@ -388,6 +612,8 @@ describe("@heph/kernel plugin manager", () => {
     expect(parsed.plugins["bundled/plugin"].enabled).toBe(true)
 
     expect(manager.remove("local/some-plugin", "desktop")).toEqual({
+      id: "local/some-plugin",
+      removed: true,
       requiresRestart: true,
     })
     parsed = loadPatchTree(

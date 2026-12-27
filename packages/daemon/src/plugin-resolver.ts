@@ -1,21 +1,15 @@
-import { existsSync, readFileSync } from "node:fs"
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import type { Component } from "cordis"
-
-/**
- * Generic, DSH-agnostic plugin component resolver for the `heph-workd`
- * CLI (BF-1). The daemon carries NO static workspace dependencies on
- * plugins — every enabled plugin id (bundled core trio, first-party
- * plugins like a compat shim, or third-party installed packages) is
- * resolved through the SAME path: locate the package dir, read its
- * manifest entry, and dynamically import it via absolute file URL.
- *
- * This keeps `@heph/daemon` free of `@core/*` dependency edges (zero
- * workspace cycles: plugins dev-depend on the daemon for tests, never
- * the reverse) and free of any compat-plugin strings (boundary red
- * line #1). Import specifiers are computed, never literal.
- */
+import type { HttpRequestHandler } from "@heph/kernel"
+import type { Component, Context } from "cordis"
 
 /** The workspace `plugins/` dir, resolved relative to this build output. */
 export function workspacePluginsDir(from: string = import.meta.url): string {
@@ -48,7 +42,11 @@ export function resolveExport(
     return candidate
   }
   for (const [name, value] of Object.entries(mod)) {
-    if (name.endsWith("Plugin") && isComponentLike(value)) {
+    if (
+      name !== "canAdoptPlugin" &&
+      name.endsWith("Plugin") &&
+      isComponentLike(value)
+    ) {
       return value
     }
   }
@@ -61,82 +59,214 @@ export function resolveExport(
 }
 
 interface ManifestEntryTarget {
+  name?: string
   exports?: unknown
   main?: unknown
+  heph?: { client?: string; pluginAdapter?: boolean }
 }
 
-/** Mirror of the canonical manifest entry resolution for plain packages. */
+function readManifest(dir: string): ManifestEntryTarget | undefined {
+  try {
+    return JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
+  } catch {
+    return undefined
+  }
+}
+
+function exportPath(manifest: ManifestEntryTarget, key: "." | "./client") {
+  const targets = manifest.exports
+  if (!targets || typeof targets !== "object") {
+    return key === "." && typeof targets === "string" ? targets : undefined
+  }
+  const target = (targets as Record<string, unknown>)[key]
+  if (typeof target === "string") return target
+  if (target && typeof target === "object") {
+    const record = target as Record<string, unknown>
+    if (key === "./client" && typeof record.browser === "string")
+      return record.browser
+    if (typeof record.import === "string") return record.import
+    if (typeof record.default === "string") return record.default
+  }
+}
+
+function declaredHostEntry(manifest: ManifestEntryTarget) {
+  return (
+    exportPath(manifest, ".") ??
+    (typeof manifest.main === "string" && manifest.main.trim()
+      ? manifest.main
+      : undefined)
+  )
+}
+
 export function resolveManifestEntry(manifest: ManifestEntryTarget): string {
-  const { exports } = manifest
-  if (typeof exports === "string") return exports
-  if (typeof exports === "object" && exports !== null) {
-    const dot = (exports as Record<string, unknown>)["."]
-    if (typeof dot === "string") return dot
-    if (typeof dot === "object" && dot !== null) {
-      const record = dot as Record<string, unknown>
-      if (typeof record.import === "string") return record.import
-      if (typeof record.default === "string") return record.default
-    }
-  }
-  if (typeof manifest.main === "string" && manifest.main !== "") {
-    return manifest.main
-  }
-  return "./index.js"
+  return declaredHostEntry(manifest) ?? "./index.js"
 }
 
 export interface PluginResolverOptions {
   homeDir: string
-  /** Workspace plugins dir override (defaults to the repo checkout). */
   workspaceDir?: string
+  dir?: string
 }
 
-function packageBasename(pluginId: string): string {
-  const parts = pluginId.split("/")
-  return parts[parts.length - 1] ?? pluginId
+function packageDirs(root: string): string[] {
+  if (!existsSync(root)) return []
+  return readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+    .map((entry) => path.resolve(root, entry.name))
 }
 
-/**
- * Resolve one enabled plugin id to its Cordis component. Search order:
- * workspace `plugins/<basename>` (repo checkout) → `<homeDir>/plugins/
- * <basename>` (installed by `heph-workd plugin add`). Both package.json
- * presence and the manifest entry file must exist; otherwise the id is
- * unresolvable here and `undefined` is returned (createHostContext
- * reports it against the patch tree).
- */
+export function resolvePluginDir(id: string, opts: PluginResolverOptions) {
+  if (opts.dir) return path.resolve(opts.dir)
+  const basename = path.basename(id)
+  if (!basename || basename === "." || basename === "..") return
+  const installed = path.join(opts.homeDir, "plugins")
+  for (const root of [opts.workspaceDir ?? workspacePluginsDir(), installed]) {
+    const dir = path.resolve(root, basename)
+    if (existsSync(path.join(dir, "package.json"))) return dir
+  }
+  return packageDirs(installed).find((dir) => readManifest(dir)?.name === id)
+}
+
+// Resolve symlinks too, including links in intermediate path components.
+function clientAsset(root: string, relative: string): string | undefined {
+  try {
+    const file = realpathSync(path.resolve(root, relative))
+    if (file.startsWith(root + path.sep) && statSync(file).isFile()) return file
+  } catch {
+    return undefined
+  }
+}
+
+export function resolveNativeClientEntry(
+  pluginDir: string,
+  manifest = readManifest(pluginDir),
+  host?: Component,
+): { clientFile: string } | undefined {
+  if (!manifest) return
+  const relative =
+    manifest.heph?.client ??
+    (host ? exportPath(manifest, "./client") : undefined)
+  if (typeof relative !== "string" || !relative) return
+  const clientFile = clientAsset(realpathSync(pluginDir), relative)
+  if (clientFile) return { clientFile }
+}
+
+const clientTypes: Record<string, string> = {
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".wasm": "application/wasm",
+  ".png": "image/png",
+}
+
+function withClient(
+  id: string,
+  root: string,
+  clientFile: string,
+  host?: Component,
+): Component {
+  const prefix = `/api/client-plugins/${encodeURIComponent(id)}/`
+  const url =
+    prefix +
+    path
+      .relative(root, clientFile)
+      .split(path.sep)
+      .map(encodeURIComponent)
+      .join("/")
+  const handler: HttpRequestHandler = async (req) => {
+    try {
+      const { pathname } = new URL(req.url ?? "/", "http://localhost")
+      const relative = decodeURIComponent(pathname.slice(prefix.length))
+      const file = clientAsset(root, relative)
+      if (file)
+        return {
+          status: 200,
+          headers: {
+            "content-type":
+              clientTypes[path.extname(file).toLowerCase()] ??
+              "application/octet-stream",
+          },
+          body: await readFile(file),
+        }
+    } catch {
+      // Malformed escapes and assets removed after lookup are unavailable.
+    }
+    return { status: 404, body: "not found" }
+  }
+  return {
+    name: id,
+    async apply(ctx: Context, config: unknown) {
+      if (host) await ctx.plugin(host, config)
+      ctx.http.register({
+        method: "GET",
+        match: "prefix",
+        path: prefix,
+        handler,
+      })
+      ctx.clientPlugins.register({ id, url })
+    },
+  }
+}
+
+async function loadModule(dir: string, manifest: ManifestEntryTarget) {
+  const entry = path.resolve(dir, resolveManifestEntry(manifest))
+  return (await import(pathToFileURL(entry).href)) as Record<string, unknown>
+}
+
 export async function resolvePluginComponent(
   pluginId: string,
   opts: PluginResolverOptions,
 ): Promise<Component | undefined> {
-  const basename = packageBasename(pluginId)
-  const roots = [
-    opts.workspaceDir ?? workspacePluginsDir(),
-    path.join(opts.homeDir, "plugins"),
-  ]
-  for (const root of roots) {
-    const pluginDir = path.join(root, basename)
-    const manifestPath = path.join(pluginDir, "package.json")
-    if (!existsSync(manifestPath)) {
-      continue
-    }
-    let manifest: ManifestEntryTarget
-    try {
-      manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<
-        string,
-        unknown
-      >
-    } catch {
-      continue
-    }
-    const entryTarget = resolveManifestEntry(manifest)
-    const entryPath = path.resolve(pluginDir, entryTarget)
-    if (!existsSync(entryPath)) {
-      continue
-    }
-    const mod = (await import(pathToFileURL(entryPath).href)) as Record<
-      string,
-      unknown
-    >
-    return resolveExport(mod, pluginId)
+  const dir = resolvePluginDir(pluginId, opts)
+  if (!dir) return
+  const manifest = readManifest(dir)
+  if (!manifest) return
+  const declared = declaredHostEntry(manifest)
+  const entry = path.resolve(dir, resolveManifestEntry(manifest))
+  const hasHostFile = statSync(entry, { throwIfNoEntry: false })?.isFile()
+  if (declared !== undefined && !hasHostFile) {
+    throw new Error(
+      `plugin "${pluginId}" host entry "${declared}" does not exist on disk — build the plugin or install a published package`,
+    )
   }
-  return undefined
+  let client = resolveNativeClientEntry(dir, manifest)
+  let host: Component | undefined
+  if (hasHostFile && realpathSync(entry) !== client?.clientFile) {
+    const mod = await loadModule(dir, manifest)
+    host = resolveExport(mod, pluginId)
+    client ??= resolveNativeClientEntry(dir, manifest, host)
+  }
+  return client
+    ? withClient(pluginId, realpathSync(dir), client.clientFile, host)
+    : host
+}
+
+export interface PluginAdapter {
+  id: string
+  component: Component
+  canAdoptPlugin: (pluginDir: string) => boolean
+}
+
+export async function discoverPluginAdapters(
+  workspaceDir: string,
+): Promise<PluginAdapter[]> {
+  const adapters: PluginAdapter[] = []
+  for (const dir of packageDirs(workspaceDir)) {
+    const manifest = readManifest(dir)
+    if (manifest?.heph?.pluginAdapter !== true || !manifest.name) continue
+    try {
+      const mod = await loadModule(dir, manifest)
+      if (typeof mod.canAdoptPlugin !== "function") continue
+      adapters.push({
+        id: manifest.name,
+        component: resolveExport(mod, manifest.name),
+        canAdoptPlugin: mod.canAdoptPlugin as PluginAdapter["canAdoptPlugin"],
+      })
+    } catch (error) {
+      console.warn(`Could not load plugin adapter ${manifest.name}`, error)
+    }
+  }
+  return adapters
 }

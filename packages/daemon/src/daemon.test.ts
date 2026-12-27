@@ -4,8 +4,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import http from "node:http"
@@ -19,7 +21,12 @@ import type { Context } from "cordis"
 import { afterEach, describe, expect, it } from "vitest"
 import { WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
+import { resolveEnabledPlugins } from "./cli.js"
 import { type DaemonHandle, startDaemon } from "./index.js"
+import {
+  resolveNativeClientEntry,
+  resolvePluginComponent,
+} from "./plugin-resolver.js"
 
 const tmpDirs: string[] = []
 const handles: DaemonHandle[] = []
@@ -752,7 +759,14 @@ describe("@heph/daemon lifecycle", () => {
       const body = (await rpc.json()) as {
         result: Array<{ id: string; enabled: boolean }>
       }
-      expect(body.result).toEqual([{ id: "test/integration", enabled: true }])
+      expect(body.result).toMatchObject([
+        {
+          id: "test/integration",
+          enabled: true,
+          status: "active",
+          pendingRestart: false,
+        },
+      ])
     },
   )
 
@@ -767,40 +781,315 @@ describe("@heph/daemon lifecycle", () => {
   })
 })
 
-describe("@heph/daemon persona, template & membership RPCs", () => {
-  async function rpcCall(
-    daemon: DaemonHandle,
-    method: string,
-    params: unknown = {},
-  ): Promise<{
+async function rpcCall(
+  daemon: DaemonHandle,
+  method: string,
+  params: unknown = {},
+): Promise<{
+  result?: unknown
+  error?: { code: number; message: string }
+}> {
+  const response = await fetch(`${daemon.url}/api/rpc`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${daemon.token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ id: "1", method, params }),
+  })
+  expect(response.status).toBe(200)
+  return (await response.json()) as {
     result?: unknown
     error?: { code: number; message: string }
-  }> {
-    const response = await fetch(`${daemon.url}/api/rpc`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${daemon.token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ id: "1", method, params }),
+  }
+}
+
+async function rpc(
+  daemon: DaemonHandle,
+  method: string,
+  params: unknown = {},
+): Promise<unknown> {
+  const payload = await rpcCall(daemon, method, params)
+  expect(payload.error).toBeUndefined()
+  return payload.result
+}
+
+function pluginFixture(
+  dir: string,
+  name: string,
+  manifest: Record<string, unknown> = {},
+) {
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    path.join(dir, "package.json"),
+    JSON.stringify({ name, type: "module", version: "1.0.0", ...manifest }),
+  )
+  return dir
+}
+
+describe("daemon plugin management", () => {
+  it("resolves explicit paths before workspace packages and scans managed package names", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const workspaceDir = tmpDir("workspace-")
+    const id = "@sample/widget"
+    const dir = pluginFixture(path.join(homeDir, "plugins", "other-repo"), id)
+    writeFileSync(
+      path.join(dir, "index.js"),
+      "export default function widget() {}",
+    )
+    const opts = { homeDir, workspaceDir }
+    const component = await resolvePluginComponent(id, opts)
+    expect(component).toBeTypeOf("function")
+    const bundled = pluginFixture(path.join(workspaceDir, "widget"), id)
+    writeFileSync(
+      path.join(bundled, "index.js"),
+      "throw Error('wrong package')",
+    )
+    expect(await resolvePluginComponent(id, { ...opts, dir })).toBe(component)
+  })
+
+  it.each([
+    { main: "lib/index.js" },
+    { exports: { ".": "./lib/index.js" } },
+    { main: "lib/index.js", heph: { client: "./client/client.js" } },
+  ])(
+    "rejects missing host entries even with a browser bundle %j",
+    async (manifest) => {
+      const homeDir = tmpDir("plugin-home-")
+      const id = "unbuilt"
+      const dir = pluginFixture(path.join(homeDir, id), id, {
+        ...manifest,
+        exports: { ...manifest.exports, "./client": "./client/client.js" },
+      })
+      mkdirSync(path.join(dir, "client"))
+      writeFileSync(
+        path.join(dir, "client/client.js"),
+        "export function apply() {}",
+      )
+      await expect(
+        resolvePluginComponent(id, { homeDir, dir }),
+      ).rejects.toThrow(/unbuilt.*host entry.*lib\/index\.js.*build the plugin/)
+    },
+  )
+
+  it("ignores a client export without a native host or client declaration", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const id = "foreign"
+    const dir = pluginFixture(path.join(homeDir, id), id, {
+      exports: { "./client": "./client.js" },
     })
-    expect(response.status).toBe(200)
-    return (await response.json()) as {
-      result?: unknown
-      error?: { code: number; message: string }
+    writeFileSync(path.join(dir, "client.js"), "export function apply() {}")
+    expect(resolveNativeClientEntry(dir)).toBeUndefined()
+    expect(await resolvePluginComponent(id, { homeDir, dir })).toBeUndefined()
+  })
+
+  it.each([
+    { heph: { client: "./client.js" } },
+    { main: "./host.js", exports: { "./client": "./client.js" } },
+  ])("serves a jailed native client using %j", async (manifest) => {
+    const homeDir = tmpDir("plugin-home-")
+    const id = "@sample/browser"
+    const dir = pluginFixture(path.join(homeDir, "browser"), id, manifest)
+    const clientFile = path.join(dir, "client.js")
+    writeFileSync(clientFile, "export default 42")
+    if ("main" in manifest) {
+      writeFileSync(path.join(dir, "host.js"), "export function apply() {}")
+    } else {
+      expect(resolveNativeClientEntry(dir)).toEqual({
+        clientFile: realpathSync(clientFile),
+      })
     }
-  }
+    const component = await resolvePluginComponent(id, { homeDir, dir })
+    const daemon = await startTestDaemon({
+      homeDir,
+      extraPatches: [writeExtraPatch(id)],
+      resolvePlugin: () => component,
+    })
+    const url = `/api/client-plugins/${encodeURIComponent(id)}/client.js`
+    expect(await rpc(daemon, "plugin.clientEntries")).toContainEqual({
+      id,
+      url,
+    })
+    const headers = { authorization: `Bearer ${daemon.token}` }
+    expect(await (await fetch(daemon.url + url, { headers })).text()).toBe(
+      "export default 42",
+    )
+    expect((await fetch(daemon.url + url)).status).toBe(401)
+    writeFileSync(path.join(homeDir, "private.js"), "secret")
+    symlinkSync(path.join(homeDir, "private.js"), path.join(dir, "escape.js"))
+    expect(
+      (
+        await fetch(daemon.url + url.replace("client.js", "escape.js"), {
+          headers,
+        })
+      ).ok,
+    ).toBe(false)
+  })
 
-  async function rpc(
-    daemon: DaemonHandle,
-    method: string,
-    params: unknown = {},
-  ): Promise<unknown> {
-    const payload = await rpcCall(daemon, method, params)
-    expect(payload.error).toBeUndefined()
-    return payload.result
-  }
+  it("adopts a foreign package through a discovered workspace adapter", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const workspace = tmpDir("workspace-")
+    const dir = pluginFixture(
+      path.join(homeDir, "plugins", "other-repo"),
+      "foreign",
+    )
+    writeFileSync(path.join(dir, "index.js"), "export function apply() {}")
+    const adapter = pluginFixture(path.join(workspace, "bridge"), "bridge", {
+      heph: { pluginAdapter: true },
+    })
+    writeFileSync(
+      path.join(adapter, "index.js"),
+      `
+      export function canAdoptPlugin(dir) { return dir.endsWith("other-repo") }
+      export default function bridge(ctx, config) {
+        ctx.rpc.register({method:"bridge.list",handler:async()=>config.adoptedPlugins})
+      }
+    `,
+    )
+    const profilesDir = writeProfilesDir(
+      "headless",
+      "plugins: {foreign: {enabled: true}}",
+    )
+    const resolved = await resolveEnabledPlugins(
+      homeDir,
+      "headless",
+      profilesDir,
+      workspace,
+    )
+    const daemon = await startTestDaemon({ homeDir, profilesDir, ...resolved })
+    expect(await rpc(daemon, "bridge.list")).toEqual([{ id: "foreign", dir }])
+    expect(await rpc(daemon, "plugin.list")).toContainEqual(
+      expect.objectContaining({
+        id: "foreign",
+        status: "active",
+        adoptedBy: "bridge",
+      }),
+    )
+  })
 
+  it("reports failed fibers without losing authenticated management RPCs", async () => {
+    const daemon = await startTestDaemon({
+      extraPatches: [writeExtraPatch("broken")],
+      resolvePlugin: () => async () => {
+        throw Error("bad startup")
+      },
+      logger: () => {},
+    })
+    expect(await rpc(daemon, "plugin.list")).toMatchObject([
+      {
+        id: "broken",
+        status: "error",
+        error: expect.stringContaining("bad startup"),
+        pendingRestart: false,
+      },
+    ])
+    expect(await rpc(daemon, "daemon.restart")).toEqual({
+      ok: false,
+      restarting: false,
+      reason: "manual_restart_required",
+    })
+  })
+
+  it("persists changes and compares them with the running host until restart", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const id = "demo"
+    const dir = pluginFixture(tmpDir("local-plugin-"), id)
+    const daemon = await startTestDaemon({ homeDir })
+    const spec = `dir:${dir}`
+    const metadata = { id, dir, source: spec, version: "1.0.0" }
+    expect(
+      await rpc(daemon, "plugin.install", {
+        spec,
+        noEnable: true,
+        config: { color: "blue" },
+      }),
+    ).toEqual({ ...metadata, enabled: false, requiresRestart: true })
+    expect(await rpc(daemon, "plugin.list")).toMatchObject([
+      { ...metadata, enabled: false, pendingRestart: true },
+    ])
+    expect(
+      await rpc(daemon, "plugin.setEnabled", { id, enabled: true }),
+    ).toEqual({ id, enabled: true, requiresRestart: true })
+    await daemon.stop()
+    const next = await startTestDaemon({
+      homeDir,
+      resolvePlugin: () => integrationPlugin,
+    })
+    expect(await rpc(next, "plugin.list")).toMatchObject([
+      { ...metadata, enabled: true, status: "active", pendingRestart: false },
+    ])
+    await rpc(next, "plugin.setEnabled", { id, enabled: false })
+    expect(await rpc(next, "plugin.list")).toMatchObject([
+      { id, enabled: false, pendingRestart: true },
+    ])
+    await rpc(next, "plugin.setEnabled", { id, enabled: true })
+    expect(await rpc(next, "plugin.list")).toMatchObject([
+      { id, pendingRestart: false },
+    ])
+    expect(await rpc(next, "plugin.remove", { id })).toEqual({
+      id,
+      removed: true,
+      requiresRestart: true,
+    })
+    expect(await rpc(next, "plugin.list")).toMatchObject([
+      { id, enabled: false, pendingRestart: true },
+    ])
+    expect(existsSync(dir)).toBe(true)
+  })
+
+  it("clears pending changes when a profile default is restored", async () => {
+    const daemon = await startTestDaemon({
+      profilesDir: writeProfilesDir(
+        "headless",
+        "plugins: {demo: {enabled: true}}",
+      ),
+      resolvePlugin: () => integrationPlugin,
+    })
+    for (const enabled of [false, true]) {
+      await rpc(daemon, "plugin.setEnabled", { id: "demo", enabled })
+      expect(await rpc(daemon, "plugin.list")).toMatchObject([
+        { enabled, pendingRestart: !enabled },
+      ])
+    }
+  })
+
+  it("protects core plugins and acknowledges restart before shutdown", async () => {
+    const restarted = Promise.withResolvers<void>()
+    const daemon = await startTestDaemon({
+      onRestart: () => restarted.resolve(),
+      logger: () => {},
+    })
+    for (const id of [
+      "@core/worktree",
+      "@core/acp-runtime",
+      "@core/channel-bus",
+    ]) {
+      for (const method of [
+        "plugin.setEnabled",
+        "plugin.remove",
+        "plugin.install",
+      ]) {
+        expect(
+          (
+            await rpcCall(daemon, method, {
+              id,
+              enabled: false,
+              spec: id,
+              noEnable: true,
+            })
+          ).error?.message,
+        ).toBe("Core built-in plugins cannot be disabled or removed")
+      }
+    }
+    expect(await rpc(daemon, "daemon.restart")).toEqual({
+      ok: true,
+      restarting: true,
+    })
+    await restarted.promise
+  })
+})
+
+describe("@heph/daemon persona, template & membership RPCs", () => {
   it("promotes, renames and deletes a DM over RPC", async () => {
     const daemon = await startTestDaemon()
     const { store } = daemon

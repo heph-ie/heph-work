@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -24,6 +27,7 @@ export interface PluginManagerOptions {
   profilesDir: string
   /** User home dir; overlays are written to `<homeDir>/profiles/`. */
   homeDir: string
+  protectedIds?: string[]
 }
 
 export interface PluginChangeResult {
@@ -44,30 +48,45 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 const GIT_URL_RE = /^(https?:\/\/|git@).+/
 
-/**
- * A `plugin add` spec: `dir:<path>` (local package dir) or a git URL
- * with an optional `#<ref>` fragment (tag, branch, or commit). Anything
- * else is treated as a plain plugin id.
- */
+export interface PluginInstallResult extends PluginChangeResult {
+  id: string
+  dir?: string
+  source: string
+  version?: string
+  enabled: boolean
+}
+
 export type PluginSpec =
   | { kind: "dir"; dir: string }
   | { kind: "git"; url: string; ref: string | undefined }
+  | { kind: "npm"; pkg: string }
   | { kind: "id"; id: string }
 
 export function parsePluginSpec(spec: string): PluginSpec {
-  if (spec.startsWith("dir:")) {
-    return { kind: "dir", dir: spec.slice(4) }
-  }
-  if (GIT_URL_RE.test(spec)) {
-    const hashIndex = spec.indexOf("#")
-    if (hashIndex >= 0) {
-      return {
-        kind: "git",
-        url: spec.slice(0, hashIndex),
-        ref: spec.slice(hashIndex + 1) || undefined,
-      }
+  if (spec.startsWith("dir:") || /^(?:~|\.{1,2})?\//.test(spec)) {
+    const dir = spec.replace(/^dir:/, "")
+    if (!dir) throw new Error("Missing plugin directory")
+    return {
+      kind: "dir",
+      dir:
+        dir === "~"
+          ? os.homedir()
+          : dir.startsWith("~/")
+            ? path.join(os.homedir(), dir.slice(2))
+            : dir,
     }
-    return { kind: "git", url: spec, ref: undefined }
+  }
+  if (spec.startsWith("npm:")) return { kind: "npm", pkg: spec.slice(4) }
+  if (GIT_URL_RE.test(spec) || spec.startsWith("github:")) {
+    const [remote, ref] = spec.split("#", 2)
+    let url = remote
+    if (remote.startsWith("github:")) {
+      const slug = remote.slice(7).replace(/\.git$/, "")
+      if (!/^[\w.-]+\/[\w.-]+$/.test(slug))
+        throw new Error("Invalid GitHub repository")
+      url = `https://github.com/${slug}.git`
+    }
+    return { kind: "git", url, ref: ref || undefined }
   }
   return { kind: "id", id: spec }
 }
@@ -80,10 +99,12 @@ export function parsePluginSpec(spec: string): PluginSpec {
 export class PluginManager {
   private readonly profilesDir: string
   private readonly homeDir: string
+  private readonly protectedIds: string[]
 
   constructor(opts: PluginManagerOptions) {
+    this.protectedIds = opts.protectedIds ?? []
     this.profilesDir = opts.profilesDir
-    this.homeDir = opts.homeDir
+    this.homeDir = path.resolve(opts.homeDir)
   }
 
   overlayPath(profile: string): string {
@@ -94,63 +115,100 @@ export class PluginManager {
     return path.join(this.profilesDir, `${profile}.cordis.patch.yml`)
   }
 
-  /**
-   * Install a plugin spec into the user-home overlay. `dir:` specs use
-   * the package in place; git specs are shallow-cloned at the pinned
-   * ref into `<homeDir>/plugins/<repo>/` (reused when the recorded ref
-   * matches, re-cloned otherwise). The overlay entry is keyed by the
-   * plugin's package name and carries `enabled` plus any `--config`
-   * object.
-   */
+  private checkId(id: string): void {
+    if (!id.trim() || id === "__proto__") throw new Error("Invalid plugin id")
+    if (this.protectedIds.includes(id)) {
+      throw new Error("Core built-in plugins cannot be disabled or removed")
+    }
+  }
+
+  listOverlay(profile: string): Record<string, PluginEntry> {
+    return this.readOverlay(profile).plugins
+  }
+
   async install(
     spec: string,
     profile: string,
     options: InstallOptions = {},
-  ): Promise<PluginChangeResult> {
+  ): Promise<PluginInstallResult> {
     const parsed = parsePluginSpec(spec)
-    let pluginDir: string | undefined
-    let pluginId: string | undefined
-    if (parsed.kind === "dir") {
-      pluginDir = path.resolve(parsed.dir)
-      pluginId = this.readPackageName(pluginDir)
-      if (pluginId === undefined) {
-        throw new Error(`dir spec has no readable package.json: ${pluginDir}`)
-      }
-    } else if (parsed.kind === "git") {
-      const repoName = parsed.url
-        .replace(/\.git$/, "")
-        .split("/")
-        .at(-1)
-      if (repoName === undefined || repoName === "") {
-        throw new Error(`git spec has no repository name: ${parsed.url}`)
-      }
-      pluginDir = await this.acquireGit(parsed.url, parsed.ref, repoName)
-      pluginId = this.readPackageName(pluginDir) ?? repoName
+    let dir: string | undefined
+    let id: string
+    let version: string | undefined
+    if (parsed.kind === "id") {
+      id = parsed.id
     } else {
-      pluginId = parsed.id
+      if (parsed.kind === "dir") {
+        dir = path.resolve(parsed.dir)
+      } else if (parsed.kind === "npm") {
+        dir = await this.acquireNpm(parsed.pkg)
+      } else {
+        const repo = path.basename(parsed.url).replace(/\.git$/, "")
+        if (!/^[\w.-]+$/.test(repo) || repo === "." || repo === "..") {
+          throw new Error("Invalid git repository name")
+        }
+        dir = await this.acquireGit(parsed.url, parsed.ref, repo)
+      }
+      const manifest = JSON.parse(
+        readFileSync(path.join(dir, "package.json"), "utf8"),
+      )
+      if (typeof manifest?.name !== "string")
+        throw new Error(`Missing package name in ${dir}`)
+      id = manifest.name
+      if (typeof manifest.version === "string") version = manifest.version
     }
+    this.checkId(id)
     const tree = this.readOverlay(profile)
-    const existing = tree.plugins[pluginId]
-    tree.plugins[pluginId] = {
-      ...(isPlainObject(existing) ? existing : {}),
+    const existing = tree.plugins[id]
+    let source = spec
+    if (parsed.kind === "id") {
+      if (typeof existing?.dir === "string") dir = existing.dir
+      if (typeof existing?.version === "string") version = existing.version
+      if (typeof existing?.source === "string") source = existing.source
+    }
+    const enabled = options.noEnable !== true
+    tree.plugins[id] = {
+      ...existing,
       ...(isPlainObject(options.config) ? options.config : {}),
-      enabled: options.noEnable !== true,
+      dir,
+      source,
+      version,
+      enabled,
     }
     this.writeOverlay(profile, tree)
-    return { requiresRestart: true }
+    return { id, dir, source, version, enabled, requiresRestart: true }
   }
 
-  /** Package `name` from a plugin dir, when readable. */
-  private readPackageName(pluginDir: string): string | undefined {
+  private managedRoot(): string {
+    const root = path.join(this.homeDir, "plugins")
+    mkdirSync(root, { recursive: true })
+    if (lstatSync(root).isSymbolicLink())
+      throw new Error("Unsafe plugins directory")
+    return root
+  }
+
+  private async acquireNpm(pkg: string): Promise<string> {
+    const name = /^((?:@[\w-][\w.-]*\/)?[\w][\w.-]*)(?:@[^@/]+)?$/.exec(
+      pkg,
+    )?.[1]
+    if (!name) throw new Error("Invalid npm package spec")
+    this.checkId(name)
+    const target = mkdtempSync(
+      path.join(this.managedRoot(), `${name.replace(/[@/]/g, "_")}-`),
+    )
     try {
-      const manifest = JSON.parse(
-        readFileSync(path.join(pluginDir, "package.json"), "utf8"),
-      ) as { name?: unknown }
-      return typeof manifest.name === "string" && manifest.name !== ""
-        ? manifest.name
-        : undefined
-    } catch {
-      return undefined
+      await execFileAsync("npm", [
+        "install",
+        "--prefix",
+        target,
+        "--no-audit",
+        "--no-fund",
+        pkg,
+      ])
+      return path.join(target, "node_modules", name)
+    } catch (error) {
+      rmSync(target, { recursive: true, force: true })
+      throw error
     }
   }
 
@@ -165,8 +223,10 @@ export class PluginManager {
     ref: string | undefined,
     repoName: string,
   ): Promise<string> {
-    const pluginsDir = path.join(this.homeDir, "plugins")
+    const pluginsDir = this.managedRoot()
     const target = path.join(pluginsDir, repoName)
+    if (existsSync(target) && lstatSync(target).isSymbolicLink())
+      throw new Error("Unsafe plugin target")
     const marker = path.join(target, ".heph-ref")
     if (existsSync(marker)) {
       const recorded = readFileSync(marker, "utf8").trim()
@@ -175,29 +235,72 @@ export class PluginManager {
       }
       rmSync(target, { recursive: true, force: true })
     }
-    mkdirSync(pluginsDir, { recursive: true })
     const args = ["clone", "--depth", "1"]
     if (ref !== undefined) {
       args.push("--branch", ref)
     }
     args.push(url, target)
     await execFileAsync("git", args, { cwd: os.tmpdir() })
-    writeFileSync(marker, ref ?? "", "utf8")
+    writeFileSync(marker, ref ?? "", { flag: "wx" })
     return target
   }
 
-  remove(id: string, profile: string): PluginChangeResult {
+  setEnabled(
+    id: string,
+    enabled: boolean,
+    profile: string,
+  ): PluginChangeResult & { id: string; enabled: boolean } {
+    this.checkId(id)
     const tree = this.readOverlay(profile)
-    if (id in tree.plugins) {
-      delete tree.plugins[id]
-    }
-    const bundled = this.readBundled(profile)
-    const bundledEntry = bundled.plugins[id]
+    tree.plugins[id] = { ...tree.plugins[id], enabled }
+    this.writeOverlay(profile, tree)
+    return { id, enabled, requiresRestart: true }
+  }
+
+  remove(
+    id: string,
+    profile: string,
+  ): PluginChangeResult & { id: string; removed: boolean } {
+    this.checkId(id)
+    const tree = this.readOverlay(profile)
+    const entry = tree.plugins[id]
+    delete tree.plugins[id]
+    const bundledEntry = this.readBundled(profile).plugins[id]
     if (isPlainObject(bundledEntry) && bundledEntry.enabled !== false) {
       tree.plugins[id] = { enabled: false }
     }
     this.writeOverlay(profile, tree)
-    return { requiresRestart: true }
+    if (entry) this.removeManagedDirectory(entry)
+    return {
+      id,
+      removed: entry !== undefined || bundledEntry !== undefined,
+      requiresRestart: true,
+    }
+  }
+
+  private removeManagedDirectory({ dir, source }: PluginEntry): void {
+    if (typeof dir !== "string" || !path.isAbsolute(dir) || !existsSync(dir))
+      return
+    const root = path.join(this.homeDir, "plugins")
+    const relative = path.relative(root, dir)
+    const parts = relative.split(path.sep)
+    if (!relative || path.isAbsolute(relative) || parts[0] === "..") return
+    // Never follow a link through the managed root or any child directory.
+    if (
+      !existsSync(root) ||
+      lstatSync(root).isSymbolicLink() ||
+      realpathSync(dir) !== path.join(realpathSync(root), relative)
+    )
+      return
+    // npm installs have a private prefix containing dependencies alongside the plugin.
+    const npm =
+      typeof source === "string" &&
+      source.startsWith("npm:") &&
+      parts[1] === "node_modules"
+    rmSync(npm ? path.join(root, parts[0]) : path.resolve(dir), {
+      recursive: true,
+      force: true,
+    })
   }
 
   private readOverlay(profile: string): {

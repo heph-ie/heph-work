@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -6,16 +7,17 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import {
   defaultProfilesDir,
   dumpConfig,
+  type HostPluginMeta,
   loadPatchTree,
-  type PluginEntry,
   PluginManager,
 } from "@heph/kernel"
-import type { Component } from "cordis"
 import {
+  discoverPluginAdapters,
   resolvePluginComponent,
+  resolvePluginDir,
   workspacePluginsDir,
 } from "./plugin-resolver.js"
-import { startDaemon } from "./server.js"
+import { CORE_PLUGIN_IDS, startDaemon } from "./server.js"
 
 interface ParsedArgs {
   flags: Record<string, string | boolean>
@@ -80,19 +82,9 @@ function defaultUiDir(): string | undefined {
   return existsSync(candidate) ? candidate : undefined
 }
 
-/**
- * Core host plugin baseline (BF-1): the CLI enables the bundled core
- * plugins below every profile layer instead of shipping them inside the
- * pristine default profiles, so direct `startDaemon` callers (unit
- * tests, embedders) keep empty-profile behavior. Resolution is
- * DSH-agnostic — ids here are the same generic workspace packages any
- * overlay may enable.
- */
-const CORE_BASELINE_PLUGINS: Record<string, PluginEntry> = {
-  "@core/worktree": { enabled: true },
-  "@core/acp-runtime": { enabled: true },
-  "@core/channel-bus": { enabled: true },
-}
+const CORE_BASELINE_PLUGINS = Object.fromEntries(
+  CORE_PLUGIN_IDS.map((id) => [id, { enabled: true }]),
+)
 
 export function defaultDaemonHomeDir(
   env: NodeJS.ProcessEnv = process.env,
@@ -110,35 +102,66 @@ export function defaultDaemonHomeDir(
  * depends on plugin packages; each id goes through the generic
  * file-URL resolver.
  */
-async function resolveEnabledPlugins(
+export async function resolveEnabledPlugins(
   homeDir: string,
   profile: string,
   profilesDir: string,
   pluginsDir?: string,
-): Promise<Map<string, Component>> {
+) {
   const tree = loadPatchTree(
     path.join(profilesDir, `${profile}.cordis.patch.yml`),
     [],
     {},
     { homeDir, baselinePlugins: CORE_BASELINE_PLUGINS },
   )
-  const components = new Map<string, Component>()
+  const workspaceDir = path.resolve(pluginsDir ?? workspacePluginsDir())
+  const adapters = await discoverPluginAdapters(workspaceDir)
+  const plugins = new Map<string, HostPluginMeta>()
+  const autoPlugins: Record<
+    string,
+    { enabled: true; adoptedPlugins: Array<{ id: string; dir: string }> }
+  > = Object.create(null)
   for (const [id, entry] of Object.entries(tree.plugins)) {
-    if (entry.enabled === false) {
-      continue
+    if (entry.enabled === false) continue
+    const explicit = typeof entry.dir === "string" ? entry.dir : undefined
+    const info: HostPluginMeta = {}
+    plugins.set(id, info)
+    try {
+      const dir = resolvePluginDir(id, { homeDir, workspaceDir, dir: explicit })
+      if (!dir) continue
+      info.bundled = path.dirname(dir) === workspaceDir
+      info.dir = dir
+      // A foreign module may also export apply() and a browser entry.
+      // Let adapters identify it before importing it as a native plugin.
+      for (const adapter of info.bundled && !explicit ? [] : adapters) {
+        if (adapter.id === id) continue
+        try {
+          if (!adapter.canAdoptPlugin(dir)) continue
+        } catch (error) {
+          console.warn(`Adapter ${adapter.id} failed to inspect ${id}`, error)
+          continue
+        }
+        plugins.set(id, { dir, adoptedBy: adapter.id })
+        autoPlugins[adapter.id] ??= { enabled: true, adoptedPlugins: [] }
+        autoPlugins[adapter.id].adoptedPlugins.push({ id, dir })
+        break
+      }
+      if (plugins.get(id)?.adoptedBy) continue
+      info.component = await resolvePluginComponent(id, {
+        homeDir,
+        workspaceDir,
+        dir,
+      })
+    } catch (error) {
+      info.error = error instanceof Error ? error.message : String(error)
     }
-    const component = await resolvePluginComponent(id, {
-      homeDir,
-      workspaceDir: pluginsDir ?? workspacePluginsDir(),
-    })
-    if (!component) {
-      throw new Error(
-        `plugin "${id}" is enabled but no plugin package was found in the workspace or <homeDir>/plugins`,
-      )
-    }
-    components.set(id, component)
   }
-  return components
+  for (const adapter of adapters) {
+    if (Object.hasOwn(autoPlugins, adapter.id)) {
+      plugins.set(adapter.id, { component: adapter.component, bundled: true })
+    }
+  }
+  return { autoPlugins, resolvePluginMeta: (id: string) => plugins.get(id) }
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -184,7 +207,11 @@ export async function main(argv: string[]): Promise<number> {
         return 2
       }
     }
-    const manager = new PluginManager({ profilesDir, homeDir })
+    const manager = new PluginManager({
+      profilesDir,
+      homeDir,
+      protectedIds: CORE_PLUGIN_IDS,
+    })
     const result =
       action === "add"
         ? await manager.install(spec, profile, {
@@ -201,12 +228,13 @@ export async function main(argv: string[]): Promise<number> {
     return 2
   }
 
-  const components = await resolveEnabledPlugins(
+  const resolved = await resolveEnabledPlugins(
     homeDir,
     profile,
     profilesDir,
     pluginsDir,
   )
+  const exit = Promise.withResolvers<number>()
   const handle = await startDaemon({
     host: typeof flags.host === "string" ? flags.host : "127.0.0.1",
     port: typeof flags.port === "string" ? Number(flags.port) : 0,
@@ -219,21 +247,39 @@ export async function main(argv: string[]): Promise<number> {
     homeDir,
     profilesDir,
     baselinePlugins: CORE_BASELINE_PLUGINS,
-    resolvePlugin: (id) => components.get(id),
+    ...resolved,
+    pluginsDir,
+    async onRestart() {
+      await handle.stop()
+      const replacement = spawn(process.execPath, process.argv.slice(1), {
+        detached: true,
+        stdio: "ignore",
+      })
+      replacement.once("error", (error) => {
+        console.error("Failed to restart daemon", error)
+        exit.resolve(1)
+      })
+      replacement.once("spawn", () => {
+        replacement.unref()
+        exit.resolve(0)
+      })
+    },
     staticDir,
   })
   process.stdout.write(
     `heph-workd listening on ${handle.url} (token: ${path.join(homeDir, "daemon.token")})\n`,
   )
-  return await new Promise<number>((resolve) => {
-    const shutdown = () => {
-      void handle.stop().then(() => {
-        resolve(0)
-      })
-    }
-    process.on("SIGINT", shutdown)
-    process.on("SIGTERM", shutdown)
-  })
+  const shutdown = () => {
+    void handle.stop().then(() => exit.resolve(0), exit.reject)
+  }
+  process.on("SIGINT", shutdown)
+  process.on("SIGTERM", shutdown)
+  try {
+    return await exit.promise
+  } finally {
+    process.off("SIGINT", shutdown)
+    process.off("SIGTERM", shutdown)
+  }
 }
 
 const isDirectRun =
