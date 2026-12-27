@@ -1,8 +1,1 @@
-{
-  "name": "@core/channel-bus",
-  "version": "0.0.0",
-  "private": true,
-  "devDependencies": {
-    "@deepseek-ai/dsh-api-session-controller": "^0.1.0"
-  }
-}
+{"name":"@core/channel-bus","dependencies":{"@heph/plugin-sdk":"workspace:*"}}

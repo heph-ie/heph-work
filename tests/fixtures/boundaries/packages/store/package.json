@@ -1,8 +1,1 @@
-{
-  "name": "@heph/store",
-  "version": "0.0.0",
-  "private": true,
-  "dependencies": {
-    "@core/dsh-compat": "workspace:*"
-  }
-}
+{"name":"@heph/store","dependencies":{"@core/channel-bus":"workspace:*"}}

@@ -1,6 +1,6 @@
 export interface PackageManifest {
   name?: string
-  /** Workspace-relative package directory, e.g. "plugins/dsh-compat". */
+  /** Workspace-relative package directory, e.g. "packages/plugin-sdk". */
   path?: string
   /** Set when the manifest JSON could not be parsed. */
   error?: string
@@ -23,7 +23,7 @@ export interface CliResult {
 }
 
 /**
- * Returns violations of the DSH isolation boundary across workspace
+ * Returns violations of the native package boundaries across workspace
  * manifests, in manifest order. Format: "<consumer> -> <dep>".
  */
 export function checkDependencyBoundaries(
@@ -34,7 +34,10 @@ export function checkDependencyBoundaries(
  * Returns source-level import violations. Format:
  * "<packageName>: <filePath> imports <specifier>".
  */
-export function checkSourceImports(entries: SourceEntry[]): string[]
+export function checkSourceImports(
+  entries: SourceEntry[],
+  manifests?: PackageManifest[],
+): string[]
 
 /**
  * Reads all workspace package manifests (package.json files directly under
@@ -42,10 +45,6 @@ export function checkSourceImports(entries: SourceEntry[]): string[]
  */
 export function collectWorkspaceManifests(rootDir: string): PackageManifest[]
 
-/**
- * Collects source files of packages/* and non-compat plugins/* for
- * checkSourceImports (plugins/dsh-compat is skipped).
- */
 export function collectSourceEntries(rootDir: string): SourceEntry[]
 
 /** CLI entry returning the process exit code instead of exiting. */

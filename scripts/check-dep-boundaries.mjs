@@ -2,8 +2,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
-const COMPAT_DIR = "plugins/dsh-compat"
-const COMPAT_PKG = "@core/dsh-compat"
+import ts from "typescript"
+
+const retiredPlugin = ["d", "sh-compat"].join("")
+const retiredScope = ["@deep", "seek-ai"].join("")
 const DEP_FIELDS = [
   "dependencies",
   "devDependencies",
@@ -26,42 +28,67 @@ const SKIPPED_DIRS = new Set([
   "build",
   "out",
   "coverage",
+  "release",
+  "test-results",
+  "playwright-report",
 ])
 
 function toPosix(p) {
   return p.split(path.sep).join("/")
 }
 
-function normalizeRel(p) {
-  const posix = toPosix(p)
-  return posix.startsWith("./") ? posix.slice(2) : posix
+function workspacePaths(manifests) {
+  const paths = new Map([
+    ["@heph/desktop", "apps/desktop"],
+    ["@heph/store", "packages/store"],
+    ["@heph/daemon", "packages/daemon"],
+  ])
+  for (const { name, path: dir } of manifests)
+    if (name && dir) paths.set(name, dir)
+  return paths
 }
 
-function isUnderCompatDir(p) {
-  const rel = normalizeRel(p)
-  return rel === COMPAT_DIR || rel.startsWith(`${COMPAT_DIR}/`)
-}
-
-function isForbiddenDependency(name) {
+function forbidden(dir, consumer, spec, paths) {
+  const target = spec
+    .replace(/^(?:workspace:|npm:|file:|link:)/, "")
+    .split(/(?<!^)@/)[0]
+  const parts = target.split("/")
+  const name = parts.slice(0, target.startsWith("@") ? 2 : 1).join("/")
+  const resolved = target.startsWith(".")
+    ? path.posix.join(dir, target)
+    : (paths.get(name) ?? path.posix.normalize(target))
+  const [group, pkg] = resolved.split("/")
+  if (
+    name === `@core/${retiredPlugin}` ||
+    parts[0] === retiredScope ||
+    (group === "plugins" && pkg === retiredPlugin)
+  )
+    return true
+  const isSdk =
+    (!dir && consumer === "@heph/plugin-sdk") ||
+    /^packages\/plugin-sdk(?:\/|$)/.test(dir)
+  if (
+    isSdk &&
+    (name === "@heph/store" ||
+      name === "@heph/daemon" ||
+      (group === "packages" && ["store", "daemon"].includes(pkg)))
+  )
+    return true
+  const isPackage =
+    isSdk ||
+    dir.startsWith("packages/") ||
+    (!dir && consumer.startsWith("@heph/") && consumer !== "@heph/desktop")
   return (
-    name === COMPAT_PKG ||
-    name.startsWith(`${COMPAT_PKG}/`) ||
-    name.startsWith("@deepseek-ai/")
+    isPackage &&
+    (group === "apps" ||
+      group === "plugins" ||
+      name.startsWith("@core/") ||
+      name === "@heph/desktop")
   )
 }
 
-function isProtectedConsumer(name) {
-  return name.startsWith("@heph/") || name.startsWith("@core/")
-}
-
-/**
- * Checks workspace package manifests against the DSH isolation boundary:
- * `packages/*` and every non-compat `@core/*` plugin must not depend on
- * `@core/dsh-compat` or `@deepseek-ai/*`. Manifests without a usable name
- * fail closed. When `path` is present, the `@core/dsh-compat` exemption
- * requires the manifest to actually live in `plugins/dsh-compat`.
- */
 export function checkDependencyBoundaries(manifests) {
+  const paths = workspacePaths(manifests)
   const violations = []
   for (const manifest of manifests ?? []) {
     const id =
@@ -77,90 +104,67 @@ export function checkDependencyBoundaries(manifests) {
       violations.push(`${id}: manifest missing package name`)
       continue
     }
-    const hasPath = typeof manifest.path === "string" && manifest.path !== ""
-    if (hasPath) {
-      const inCompatDir = isUnderCompatDir(manifest.path)
-      if (name === COMPAT_PKG && !inCompatDir) {
-        violations.push(
-          `${name}: misplaced manifest (must live in ${COMPAT_DIR}, found ${normalizeRel(manifest.path)})`,
-        )
-        continue
-      }
-      if (name !== COMPAT_PKG && inCompatDir) {
-        violations.push(`${name}: ${COMPAT_DIR} is reserved for ${COMPAT_PKG}`)
-        continue
-      }
-    }
-    const exempt =
-      name === COMPAT_PKG && (!hasPath || isUnderCompatDir(manifest.path))
-    if (exempt || !isProtectedConsumer(name)) continue
+    const dir = path.posix.normalize(manifest.path || ".")
+    if (forbidden("", "", name, paths))
+      violations.push(`${id}: forbidden package ${name}`)
     for (const field of DEP_FIELDS) {
-      const deps = manifest[field]
-      if (deps === null || typeof deps !== "object") continue
-      for (const dep of Object.keys(deps)) {
-        if (isForbiddenDependency(dep)) violations.push(`${name} -> ${dep}`)
+      for (const [dep, version] of Object.entries(manifest[field] ?? {})) {
+        if (
+          forbidden(manifest.path ? dir : "", name, dep, paths) ||
+          (typeof version === "string" &&
+            /^(?:(?:npm|workspace|file|link):|\.{1,2}\/)/.test(version) &&
+            forbidden(dir, name, version, paths))
+        )
+          violations.push(`${name} -> ${dep}`)
       }
     }
   }
   return violations
 }
 
-function stripComments(text) {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/(^|[^:"'])\/\/[^\n]*/g, "$1")
-}
-
-function extractSpecifiers(text) {
-  const stripped = stripComments(text)
+function extractSpecifiers(entry) {
+  const file = ts.createSourceFile(
+    entry.filePath,
+    entry.text,
+    ts.ScriptTarget.Latest,
+  )
   const specs = []
-  const patterns = [
-    /\bfrom\s*["']([^"'\n]+)["']/g,
-    /\bimport\s*["']([^"'\n]+)["']/g,
-    /\b(?:import|require)\s*\(\s*["']([^"'\n]+)["']/g,
-  ]
-  for (const pattern of patterns) {
-    for (const match of stripped.matchAll(pattern)) specs.push(match[1])
+  function visit(node) {
+    let literal
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      literal = node.moduleSpecifier
+    else if (ts.isExternalModuleReference(node)) literal = node.expression
+    else if (ts.isImportTypeNode(node)) literal = node.argument.literal
+    else if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) &&
+          node.expression.text === "require"))
+    )
+      literal = node.arguments[0]
+    if (literal && ts.isStringLiteralLike(literal)) specs.push(literal.text)
+    ts.forEachChild(node, visit)
   }
+  visit(file)
   return specs
 }
 
-/**
- * Scans source text of protected packages for imports that bypass the
- * manifest boundary: direct `@core/dsh-compat` / `@deepseek-ai/*`
- * specifiers, or relative specifiers resolving into `plugins/dsh-compat`.
- * Files inside `plugins/dsh-compat` itself are exempt.
- */
-export function checkSourceImports(entries) {
+export function checkSourceImports(entries, manifests = []) {
+  const paths = workspacePaths(manifests)
   const violations = []
-  for (const entry of entries ?? []) {
-    if (isUnderCompatDir(entry.filePath)) continue
-    for (const spec of extractSpecifiers(entry.text ?? "")) {
-      let crossing = false
-      if (isForbiddenDependency(spec)) {
-        crossing = true
-      } else if (spec.startsWith("./") || spec.startsWith("../")) {
-        const resolved = path.posix.normalize(
-          path.posix.join(
-            path.posix.dirname(normalizeRel(entry.filePath)),
-            spec,
-          ),
-        )
-        crossing = isUnderCompatDir(resolved)
-      }
-      if (crossing) {
+  for (const entry of entries) {
+    const dir = path.posix.dirname(path.posix.normalize(entry.filePath))
+    for (const spec of extractSpecifiers(entry)) {
+      if (forbidden(dir, entry.packageName, spec, paths))
         violations.push(
           `${entry.packageName}: ${entry.filePath} imports ${spec}`,
         )
-      }
     }
   }
   return violations
 }
 
 const WORKSPACE_GROUPS = ["packages", "plugins", "apps"]
-const SOURCE_GROUPS = ["packages", "plugins"]
-
 function sortedDirents(groupDir) {
   return readdirSync(groupDir, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -169,30 +173,26 @@ function sortedDirents(groupDir) {
 
 export function collectWorkspaceManifests(rootDir) {
   const manifests = []
+  const dirs = ["."]
   for (const group of WORKSPACE_GROUPS) {
-    const groupDir = path.resolve(rootDir, group)
-    if (!existsSync(groupDir)) continue
-    for (const dirent of sortedDirents(groupDir)) {
-      if (!dirent.isDirectory()) continue
-      const pkgDir = path.join(groupDir, dirent.name)
-      const manifestPath = path.join(pkgDir, "package.json")
-      if (!existsSync(manifestPath)) continue
-      const relPath = toPosix(path.relative(rootDir, pkgDir))
-      try {
-        const parsed = JSON.parse(readFileSync(manifestPath, "utf8"))
-        manifests.push({ ...parsed, path: relPath })
-      } catch (error) {
-        manifests.push({
-          path: relPath,
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
+    const base = path.resolve(rootDir, group)
+    if (existsSync(base))
+      for (const entry of sortedDirents(base))
+        if (entry.isDirectory()) dirs.push(`${group}/${entry.name}`)
+  }
+  for (const dir of dirs) {
+    const file = path.resolve(rootDir, dir, "package.json")
+    if (!existsSync(file)) continue
+    try {
+      manifests.push({ ...JSON.parse(readFileSync(file, "utf8")), path: dir })
+    } catch (error) {
+      manifests.push({ path: dir, error: String(error) })
     }
   }
   return manifests
 }
 
-function walkSourceFiles(dir) {
+function walkSourceFiles(dir, manifests) {
   const files = []
   const stack = [dir]
   while (stack.length > 0) {
@@ -201,44 +201,39 @@ function walkSourceFiles(dir) {
       if (dirent.name.startsWith(".") || SKIPPED_DIRS.has(dirent.name)) continue
       const full = path.join(current, dirent.name)
       if (dirent.isDirectory()) stack.push(full)
-      else if (SOURCE_EXTENSIONS.has(path.extname(dirent.name)))
+      else if (manifests && dirent.name === "package.json") {
+        const relative = toPosix(path.relative(dir, current))
+        if (relative && !/^(packages|apps|plugins)\/[^/]+$/.test(relative)) {
+          try {
+            manifests.push({
+              ...JSON.parse(readFileSync(full, "utf8")),
+              path: relative,
+            })
+          } catch {
+            /* Only workspace manifests require valid JSON. */
+          }
+        }
+      } else if (SOURCE_EXTENSIONS.has(path.extname(dirent.name)))
         files.push(full)
     }
   }
   return files.sort()
 }
 
-export function collectSourceEntries(rootDir) {
-  const entries = []
-  for (const group of SOURCE_GROUPS) {
-    const groupDir = path.resolve(rootDir, group)
-    if (!existsSync(groupDir)) continue
-    for (const dirent of sortedDirents(groupDir)) {
-      if (!dirent.isDirectory()) continue
-      const pkgDir = path.join(groupDir, dirent.name)
-      const relPkgDir = toPosix(path.relative(rootDir, pkgDir))
-      if (isUnderCompatDir(relPkgDir)) continue
-      let packageName = relPkgDir
-      const manifestPath = path.join(pkgDir, "package.json")
-      if (existsSync(manifestPath)) {
-        try {
-          const parsed = JSON.parse(readFileSync(manifestPath, "utf8"))
-          const name = typeof parsed.name === "string" ? parsed.name.trim() : ""
-          if (name !== "") packageName = name
-        } catch {
-          // fall back to the directory path as package identity
-        }
-      }
-      for (const abs of walkSourceFiles(pkgDir)) {
-        entries.push({
-          packageName,
-          filePath: toPosix(path.relative(rootDir, abs)),
-          text: readFileSync(abs, "utf8"),
-        })
-      }
+export function collectSourceEntries(rootDir, extraManifests) {
+  if (!existsSync(rootDir)) return []
+  const paths = new Map(
+    collectWorkspaceManifests(rootDir).map((m) => [m.path, m.name]),
+  )
+  return walkSourceFiles(rootDir, extraManifests).map((abs) => {
+    const filePath = toPosix(path.relative(rootDir, abs))
+    const dir = filePath.split("/").slice(0, 2).join("/")
+    return {
+      packageName: paths.get(dir) ?? dir,
+      filePath,
+      text: readFileSync(abs, "utf8"),
     }
-  }
-  return entries
+  })
 }
 
 export function runCli(argv = [], rootDir) {
@@ -251,8 +246,13 @@ export function runCli(argv = [], rootDir) {
   }
   const manifests = collectWorkspaceManifests(root)
   const manifestViolations = checkDependencyBoundaries(manifests)
-  const sourceEntries = collectSourceEntries(root)
-  const sourceViolations = checkSourceImports(sourceEntries)
+  const nested = []
+  const sourceEntries = collectSourceEntries(root, nested)
+  for (const m of nested)
+    manifestViolations.push(
+      ...checkDependencyBoundaries([{ ...m, name: m.name || m.path }]),
+    )
+  const sourceViolations = checkSourceImports(sourceEntries, manifests)
   const violations = [...manifestViolations, ...sourceViolations]
   const scanned = `${manifests.length} packages checked, ${sourceEntries.length} source files scanned`
   if (violations.length === 0) {

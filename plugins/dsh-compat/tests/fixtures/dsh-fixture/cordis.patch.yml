@@ -1,5 +1,0 @@
-insert:
-  - id: test/dsh-fixture
-    config:
-      dataFile: !!js dshHomePath('fixture/data.json')
-      marker: fixture-config
