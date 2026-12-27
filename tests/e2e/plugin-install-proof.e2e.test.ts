@@ -23,7 +23,14 @@ function pid() {
 }
 
 test.use({ locale: "en-US", actionTimeout: 15000 })
+const errors: string[] = []
 test.beforeEach(async ({ page }) => {
+  errors.length = 0
+  page.on("pageerror", (e) => errors.push(e.message))
+  page.on("console", (m) => {
+    if (m.type() === "error")
+      errors.push(`${m.text()} ${m.location().url.split("?")[0]}`)
+  })
   home = tmpRoot("install")
   const daemon = await startDaemon({
     homeDir: home,
@@ -56,6 +63,10 @@ test.afterEach(async () => {
   } finally {
     rmTmp(home)
   }
+})
+
+test.afterEach(() => {
+  expect(errors).toEqual([])
 })
 
 async function settings(page: Page) {

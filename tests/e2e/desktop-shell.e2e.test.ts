@@ -92,6 +92,10 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
       },
     })
     const page = await app.firstWindow()
+    page.on("console", (m) => {
+      if (m.type() === "error")
+        errors.push(`${m.text()} ${m.location().url.split("?")[0]}`)
+    })
     page.on("pageerror", (error) => errors.push(error.message))
     const byId = (id: string) => page.getByTestId(id)
     errors.push(...(await page.pageErrors()).map((error) => error.message))

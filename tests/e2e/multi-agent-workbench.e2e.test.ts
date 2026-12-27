@@ -32,6 +32,7 @@ let root: string
 let repoPath: string
 let seed: SeedOutput
 let page: Page
+const errors: string[] = []
 
 const PRESETS = {
   "claude-code": { scenario: "default" },
@@ -70,6 +71,11 @@ test.beforeAll(async ({ browser }) => {
     ],
   })
   page = await browser.newPage()
+  page.on("pageerror", (e) => errors.push(e.message))
+  page.on("console", (m) => {
+    if (m.type() === "error")
+      errors.push(`${m.text()} ${m.location().url.split("?")[0]}`)
+  })
   await page.goto(`${daemon.url}/?token=e2e-daemon-token`)
   await expect(page.getByTestId("sidebar-settings-button")).toBeVisible()
 })
@@ -78,6 +84,7 @@ test.afterAll(async () => {
   await page?.close()
   await daemon?.stop()
   rmTmp(root)
+  expect(errors).toEqual([])
 })
 
 async function openDm(name: string): Promise<void> {
@@ -478,7 +485,7 @@ test("Channel: Lead switcher and Fork merge-back work end-to-end", async () => {
     "fork turn completed",
   )
   await page.getByTestId("merge-back-button").click()
-  await expect(page.getByTestId("merge-back-button")).toHaveText(
+  await expect(page.getByTestId("merge-back-button")).toHaveAccessibleName(
     "Merged back",
     { timeout: 15_000 },
   )

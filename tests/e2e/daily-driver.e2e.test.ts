@@ -66,7 +66,7 @@ test("Settings has five pages", async ({ page }) => {
   }
 })
 
-test("stage, commit and revert with recoverable safety snapshot", async ({
+test("review, discard and revert with recoverable safety snapshot", async ({
   page,
 }) => {
   const git = (...args: string[]) =>
@@ -81,18 +81,42 @@ test("stage, commit and revert with recoverable safety snapshot", async ({
     "aria-selected",
     "true",
   )
-  await page.getByLabel("Stage README.md", { exact: true }).click()
-  await expect(
-    page.getByLabel("Unstage README.md", { exact: true }),
-  ).toBeVisible()
-  expect(git("diff", "--cached", "--name-only")).toBe("README.md")
-  await page.getByPlaceholder("Commit message").fill("Deliver daily changes")
-  await page.getByRole("button", { name: "Commit", exact: true }).click()
-  await expect
-    .poll(() => git("log", "-1", "--format=%s"))
-    .toBe("Deliver daily changes")
+  const review = id("diff-drawer")
+  await expect(review).toContainText("README.md")
+  const addition = review.getByText("delivered", { exact: true })
+  await expect(addition).toBeVisible()
+  const diff = review.locator("pre[data-diff]")
+  for (const theme of ["dark", "light"]) {
+    await page.evaluate((mode) => {
+      document.documentElement.dataset.theme = mode
+    }, theme)
+    await expect(review.locator("diffs-container")).toHaveCSS(
+      "color-scheme",
+      theme,
+    )
+  }
+  await id("diff-layout-split").click()
+  await expect(diff).toHaveAttribute("data-diff-type", "split")
+  await id("diff-wrap-toggle").click()
+  await expect(diff).toHaveAttribute("data-overflow", "wrap")
+  await id("diff-layout-unified").click()
+  await expect(diff).toHaveAttribute("data-diff-type", "single")
+  await review
+    .locator('[data-column-number][data-line-type="change-addition"]')
+    .click()
+  const comment = review.getByPlaceholder("What should the agent change?")
+  await comment.fill("Clarify the delivery date")
+  await comment.press("Enter")
+  await expect(id("composer-input")).toContainText("Clarify the delivery date")
+  await review.getByLabel("Discard changes README.md").click()
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Discard changes" })
+    .click()
+  await expect(review).toContainText("Working tree is clean")
   expect(git("status", "--porcelain")).toBe("")
 
+  writeFileSync(file, "delivered\n")
   // Checkpoint creation is a host service, without a public RPC. Seed
   // through the built writer and artifact repository before rehydrating.
   const { writeCheckpoint } = await import(
@@ -130,18 +154,42 @@ test("stage, commit and revert with recoverable safety snapshot", async ({
 })
 
 test("filter files, preview code and mention its path", async ({ page }) => {
-  writeFileSync(join(repo, "sample.ts"), "export const uniquePreview = 42")
+  mkdirSync(join(repo, "src"))
+  writeFileSync(
+    join(repo, "src", "sample.ts"),
+    "export const uniquePreview = 42",
+  )
   await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
   await page.getByTestId("inspector-toggle-button").click()
   await page.getByTestId("inspector-rail-files").click()
   const files = page.getByTestId("inspector-files-panel")
+  await expect(files.getByTestId("files-open-in-menu")).toBeVisible()
   await expect(files.getByLabel("README.md")).toBeVisible()
+  const folder = files.getByRole("treeitem", { name: "src", exact: true })
+  const child = files.getByRole("treeitem", { name: "src/sample.ts" })
+  await expect(child).toHaveCount(0)
+  await folder.click()
+  await expect(child).toBeVisible()
   await files.getByPlaceholder("Filter files…").fill("sample")
   await expect(files.getByLabel("README.md")).toHaveCount(0)
-  await files.getByLabel("sample.ts").click()
+  await files.getByLabel("src/sample.ts", { exact: true }).click()
+  await expect(files).toContainText("uniquePreview")
+  await files.getByTestId("files-tab-tree").click()
+  await files.getByPlaceholder("Filter files…").clear()
+  await expect(child).toBeVisible()
+  await files.getByLabel("README.md").click()
+  await expect(files.getByTestId("files-tab-item")).toHaveCount(2)
+  await page.getByTestId("inspector-rail-diff").click()
+  await page.getByTestId("inspector-rail-files").click()
+  await files
+    .getByTestId("files-tab-item")
+    .filter({ hasText: "sample.ts" })
+    .click()
   await expect(files).toContainText("uniquePreview")
   await files.getByLabel("Insert path into chat").click()
-  await expect(page.getByTestId("composer-input")).toContainText(/@sample\.ts/)
+  await expect(page.getByTestId("composer-input")).toContainText(
+    /@src\/sample\.ts/,
+  )
 })
 
 test("import a local transcript and find its thread by message body", async ({
