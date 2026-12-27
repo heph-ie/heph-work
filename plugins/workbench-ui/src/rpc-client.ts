@@ -21,6 +21,131 @@ import type {
   WorkbenchEvent,
 } from "./stores.js"
 
+export interface GitFileChange {
+  path: string
+  status: string
+  added: number
+  deleted: number
+}
+
+export interface WorktreeGitStatus {
+  branch: string
+  upstream: string | null
+  ahead: number
+  behind: number
+  staged: GitFileChange[]
+  unstaged: GitFileChange[]
+  untracked: string[]
+  changedFiles: number
+  clean: boolean
+  dirty: boolean
+}
+
+export interface WorktreeStatus extends WorktreeGitStatus {
+  worktreeId: string
+  path: string
+  activeTurns: number
+  isGit: boolean
+}
+
+export interface WorktreeCommitResult {
+  branch: string
+  sha: string
+  summary: string
+}
+
+export interface WorktreePushResult {
+  ok: boolean
+  branch: string
+  remote?: string
+  error?: string
+}
+
+export interface WorktreeMergeResult {
+  ok: boolean
+  mergedBranch: string
+  targetBranch: string
+  sha?: string
+  conflicts?: string[]
+  error?: string
+}
+
+export interface RevertCheckpointResult {
+  restoredCheckpointId: string
+  safetyCheckpointId: string
+}
+
+export type WorkspaceFileContent =
+  | {
+      path: string
+      size: number
+      kind: "text"
+      language: string
+      content: string
+      truncated: boolean
+    }
+  | {
+      path: string
+      size: number
+      kind: "image"
+      mimeType: string
+      previewUrl: string
+    }
+  | {
+      path: string
+      size: number
+      kind: "binary"
+      mimeType: string
+      previewUrl: string
+    }
+
+export type ExternalAppId = "finder" | "terminal" | "zed" | "vscode" | "cursor"
+
+export interface ExternalAppInfo {
+  id: ExternalAppId
+  label: string
+  available: boolean
+}
+
+export interface MessageSearchHit {
+  messageId: string
+  channelId: string
+  threadId: string
+  workspaceId: string
+  sequence: number
+  authorLabel: string
+  channelTitle: string
+  threadTitle: string
+  snippet: string
+  createdAt: string
+}
+
+export type CliSessionSource = "claude" | "codex"
+
+export interface CliSessionSummary {
+  source: CliSessionSource
+  filePath: string
+  cwd: string
+  title: string
+  updatedAt: string
+  messageCount: number
+}
+
+export interface ImportCliSessionResult {
+  workspaceId: string
+  channelId: string
+  threadId: string
+  title: string
+  importedMessages: number
+}
+
+export interface InstalledSkill {
+  name: string
+  description: string
+  source: "workspace" | "user"
+  path: string
+}
+
 export type PluginInstallTarget =
   { spec: string } | { repo: string; ref?: string; path?: string }
 
@@ -301,6 +426,111 @@ export class DaemonRpcClient {
       url.searchParams.set("token", this.#endpoint.token)
     }
     return url.href
+  }
+
+  worktreeStatus(input: { worktreeId: string }): Promise<WorktreeStatus>
+  worktreeStatus(input: { worktreePath: string }): Promise<WorktreeGitStatus>
+  worktreeStatus(
+    input: { worktreeId: string } | { worktreePath: string },
+  ): Promise<WorktreeGitStatus> {
+    return this.call("worktree.status", input)
+  }
+
+  worktreeGitStatus(worktreePath: string): Promise<WorktreeGitStatus> {
+    return this.worktreeStatus({ worktreePath })
+  }
+
+  worktreeStage(worktreePath: string, paths?: string[]): Promise<{ ok: true }> {
+    return this.call("worktree.stage", { worktreePath, paths })
+  }
+
+  worktreeUnstage(
+    worktreePath: string,
+    paths?: string[],
+  ): Promise<{ ok: true }> {
+    return this.call("worktree.unstage", { worktreePath, paths })
+  }
+
+  worktreeDiscard(
+    worktreePath: string,
+    paths: string[],
+  ): Promise<{ ok: true }> {
+    return this.call("worktree.discard", { worktreePath, paths })
+  }
+
+  worktreeCommit(input: {
+    worktreePath: string
+    message: string
+    stageAll?: boolean
+  }): Promise<WorktreeCommitResult> {
+    return this.call("worktree.commit", input)
+  }
+
+  worktreePush(input: {
+    worktreePath: string
+    setUpstream?: boolean
+  }): Promise<WorktreePushResult> {
+    return this.call("worktree.push", input)
+  }
+
+  worktreeMerge(input: {
+    worktreePath: string
+    targetBranch?: string
+    squash?: boolean
+  }): Promise<WorktreeMergeResult> {
+    return this.call("worktree.merge", input)
+  }
+
+  worktreeRevertCheckpoint(input: {
+    worktreePath: string
+    checkpointId: string
+  }): Promise<RevertCheckpointResult> {
+    return this.call("worktree.revertCheckpoint", input)
+  }
+
+  workspaceReadFile(input: {
+    workspaceId: string
+    path: string
+  }): Promise<WorkspaceFileContent> {
+    return this.call("workspace.readFile", input)
+  }
+
+  workspaceListExternalApps(): Promise<ExternalAppInfo[]> {
+    return this.call("workspace.listExternalApps")
+  }
+
+  workspaceOpenIn(input: {
+    workspaceId: string
+    path?: string
+    app: ExternalAppId
+  }): Promise<{ ok: true }> {
+    return this.call("workspace.openIn", input)
+  }
+
+  messageSearch(input: {
+    query: string
+    workspaceId?: string
+    limit?: number
+  }): Promise<{ hits: MessageSearchHit[] }> {
+    return this.call("message.search", input)
+  }
+
+  sessionImportList(
+    input: { limit?: number } = {},
+  ): Promise<CliSessionSummary[]> {
+    return this.call("sessionImport.list", input)
+  }
+
+  sessionImport(input: {
+    source: CliSessionSource
+    filePath: string
+    workspaceId?: string
+  }): Promise<ImportCliSessionResult> {
+    return this.call("sessionImport.import", input)
+  }
+
+  skillsList(workspaceId?: string): Promise<InstalledSkill[]> {
+    return this.call("skills.list", { workspaceId })
   }
 
   listThemes() {
@@ -748,3 +978,5 @@ export class DaemonRpcClient {
     }))
   }
 }
+
+export { DaemonRpcClient as RpcClient }

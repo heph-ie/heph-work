@@ -7,10 +7,8 @@ import {
   Plus,
   Server,
   Settings,
-  Shield,
   Sun,
   Terminal,
-  User,
 } from "lucide-react"
 import {
   useCallback,
@@ -28,7 +26,7 @@ import {
   type CreateEntityMode,
 } from "../components/CreateEntityModal.js"
 import { CreateProjectModal } from "../components/CreateProjectModal.js"
-import { DaemonSwitcher } from "../components/DaemonSwitcher.js"
+import { GlobalSearchModal } from "../components/GlobalSearchModal.js"
 import { NeedsYouInbox } from "../components/NeedsYouInbox.js"
 import { CompactChrome, OverlayHost } from "../components/OverlayHost.js"
 import {
@@ -36,6 +34,7 @@ import {
   readStoredInspectorWidth,
 } from "../components/ResizableInspector.js"
 import { RightEdgeChrome } from "../components/RightEdgeChrome.js"
+import { SessionImportModal } from "../components/SessionImportModal.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { Sidebar } from "../components/Sidebar.js"
 import { SlotMount } from "../components/SlotMount.js"
@@ -48,48 +47,42 @@ import {
   mainRootThreadId,
   resolveActiveWorkspaceId,
 } from "../lib/project-helpers.js"
+import { HEPH_OPEN_WORKSPACE_FILE_EVENT } from "../lib/ui-events.js"
 import {
   type OnboardingGateState,
   onboardingGateReducer,
 } from "../lib/ui-lifecycles.js"
-import { type CommandItem, CommandMenu } from "../primitives/CommandMenu.js"
+import type { CommandItem } from "../primitives/CommandMenu.js"
 import { Toaster } from "../primitives/Toaster.js"
 import type { InspectorState } from "../routes.js"
 import { createStore } from "../stores.js"
 import { ChannelThreadView } from "./ChannelThreadView.js"
-import { DmView } from "./DmView.js"
 import { OnboardingView } from "./OnboardingView.js"
 import { SettingsAcpAgentsView } from "./SettingsAcpAgentsView.js"
-import { SettingsChatView } from "./SettingsChatView.js"
-import { SettingsDaemonView } from "./SettingsDaemonView.js"
-import { SettingsNotificationsView } from "./SettingsNotificationsView.js"
-import { SettingsPermissionsView } from "./SettingsPermissionsView.js"
+import {
+  DaemonConnectionForm,
+  SettingsDaemonView,
+} from "./SettingsDaemonView.js"
 import { SettingsPluginsView } from "./SettingsPluginsView.js"
 import {
   SettingsPage,
   SettingsPreferencesView,
 } from "./SettingsPreferencesView.js"
-import { SettingsRolesView } from "./SettingsRolesView.js"
 import { SettingsWorkspacesView } from "./SettingsWorkspacesView.js"
 import { StartPageView } from "./StartPageView.js"
-import { TasksBoardView } from "./TasksBoardView.js"
 
 function CmdIcon({ kind }: { kind: string }) {
   switch (kind) {
     case "inbox":
       return <Clock aria-hidden size={14} strokeWidth={1.75} />
-    case "tasks":
+    case "view":
       return <CheckSquare aria-hidden size={14} strokeWidth={1.75} />
-    case "agents":
-      return <User aria-hidden size={14} strokeWidth={1.75} />
     case "plus":
       return <Plus aria-hidden size={14} strokeWidth={1.75} />
     case "theme":
       return <Sun aria-hidden size={14} strokeWidth={1.75} />
     case "globe":
       return <Globe aria-hidden size={14} strokeWidth={1.75} />
-    case "shield":
-      return <Shield aria-hidden size={14} strokeWidth={1.75} />
     case "server":
       return <Server aria-hidden size={14} strokeWidth={1.75} />
     case "terminal":
@@ -145,7 +138,7 @@ interface TerminalTarget {
 /**
  * App Shell Inset (spec §4.8): 238px borderless
  * Project-First sidebar + full-width floating white sheet + on-demand
- * 380px right Inspector (Diff, Terminal, Activity, Team).
+ * 380px right Inspector (Changes, Files, Subagent).
  */
 export function WorkbenchShell() {
   return (
@@ -180,8 +173,6 @@ function ShellContent() {
     hideBottomTerminal,
     commandMenuOpen,
     setCommandMenuOpen,
-    daemonSwitcherOpen,
-    setDaemonSwitcherOpen,
     toast,
   } = useApp()
   const daemon = useStore(stores.daemon)
@@ -283,6 +274,26 @@ function ShellContent() {
     channels,
     workspaces,
   )
+  const [sessionImportOpen, setSessionImportOpen] = useState(false)
+  useEffect(() => {
+    function openFile({
+      detail: { path, line },
+    }: WindowEventMap[typeof HEPH_OPEN_WORKSPACE_FILE_EVENT]) {
+      const current = route?.kind === "channel" ? route : undefined
+      if (activeWorkspaceId && path)
+        setInspector({
+          kind: "files",
+          workspaceId: activeWorkspaceId,
+          channelId: current?.channelId,
+          threadId: current?.threadId,
+          filePath: path,
+          line,
+        })
+    }
+    window.addEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, openFile)
+    return () =>
+      window.removeEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, openFile)
+  }, [activeWorkspaceId, route, setInspector])
   // Remember the last skip across reconnects and visits to other endpoints.
   const [dismissedEndpoint, setDismissedEndpoint] = useState<string | null>(
     null,
@@ -314,9 +325,6 @@ function ShellContent() {
     )
   )
     setGate(gate)
-  useEffect(() => {
-    if (gate.phase === "unconfigured") setDaemonSwitcherOpen(true)
-  }, [gate.phase, setDaemonSwitcherOpen])
 
   const lastRouteRef = useRef<MainRoute | null>(null)
   if (
@@ -338,10 +346,8 @@ function ShellContent() {
     if (
       nextKind !== undefined &&
       prevKind !== nextKind &&
-      (nextKind === "agents" ||
-        nextKind === "sidebar-item" ||
+      (nextKind === "sidebar-item" ||
         nextKind === "start" ||
-        nextKind === "tasks" ||
         nextKind === "needs-you" ||
         nextKind.startsWith("settings-"))
     ) {
@@ -368,7 +374,7 @@ function ShellContent() {
   }, [channels, threads, workspaces])
 
   const mainViews = useUiSlots(ui, "mainView")
-  const isThreadRoute = route?.kind === "channel" || route?.kind === "dm"
+  const isThreadRoute = route?.kind === "channel"
   const inspectorTabs = useUiSlots(ui, "inspectorTab")
   const [selectedInspector, setSelectedInspector] = useState<string | null>(
     null,
@@ -388,7 +394,7 @@ function ShellContent() {
       : undefined
 
   const activeTerminalTarget = useMemo<TerminalTarget | null>(() => {
-    if (route?.kind !== "channel" && route?.kind !== "dm") {
+    if (route?.kind !== "channel") {
       return null
     }
     const channel = channels.find((ch) => ch.id === route.channelId)
@@ -399,19 +405,12 @@ function ShellContent() {
       .filter((candidate) => candidate.channelId === channel.id)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     const thread =
-      route.kind === "channel"
-        ? (channelThreads.find(
-            (candidate) => candidate.id === route.threadId,
-          ) ??
-          channelThreads
-            .filter((candidate) => !isSubagentThread(candidate))
-            .at(-1) ??
-          channelThreads.at(-1))
-        : ((route.threadId
-            ? channelThreads.find(
-                (candidate) => candidate.id === route.threadId,
-              )
-            : undefined) ?? channelThreads.at(-1))
+      channelThreads.find((candidate) => candidate.id === route.threadId) ??
+      channelThreads
+        .filter((candidate) => !isSubagentThread(candidate))
+        .at(-1) ??
+      channelThreads.at(-1)
+
     if (!thread) {
       return null
     }
@@ -424,7 +423,7 @@ function ShellContent() {
       return null
     }
     let title: string
-    if (route.kind === "dm") {
+    if (channel.kind === "dm") {
       const dmAgent = agents.find((a) => a.id === channel.leadAgentId)
       title = dmAgent?.name ?? channel.name
     } else {
@@ -491,7 +490,7 @@ function ShellContent() {
       id: `view:${view.id}`,
       label: view.title,
       group: groupNav,
-      icon: <CmdIcon kind="tasks" />,
+      icon: <CmdIcon kind="view" />,
       run: () => setSlotMainViewId(view.id),
     })),
     {
@@ -503,27 +502,11 @@ function ShellContent() {
       run: () => navigate({ kind: "needs-you" }),
     },
     {
-      id: "nav:tasks",
-      label: t.tasks,
-      group: groupNav,
-      icon: <CmdIcon kind="tasks" />,
-      shortcut: ["G", "T"],
-      run: () => navigate({ kind: "tasks" }),
-    },
-    {
       id: "nav:new-conversation",
-      label: t.newConversation,
+      label: t.newThread,
       group: groupNav,
       icon: <CmdIcon kind="plus" />,
       run: () => navigate({ kind: "start", workspaceId: activeWorkspaceId }),
-    },
-    {
-      id: "settings:roles",
-      label: t.settingsRoles,
-      group: groupNav,
-      icon: <CmdIcon kind="agents" />,
-      shortcut: ["G", "A"],
-      run: () => navigate({ kind: "settings-roles" }),
     },
     ...(activeTerminalTarget || bottomTerminal.tabs.length > 0
       ? [
@@ -595,29 +578,15 @@ function ShellContent() {
     },
     {
       id: "settings:preferences",
-      label: t.preferences,
+      label: t.generalAppearance,
       group: t.settings,
       icon: <CmdIcon kind="settings" />,
       shortcut: ["⌘", ","],
       run: () => navigate({ kind: "settings-preferences" }),
     },
     {
-      id: "settings:chat",
-      label: t.settingsChat,
-      group: t.settings,
-      icon: <CmdIcon kind="settings" />,
-      run: () => navigate({ kind: "settings-chat" }),
-    },
-    {
-      id: "settings:notifications",
-      label: t.settingsNotifications,
-      group: t.settings,
-      icon: <CmdIcon kind="settings" />,
-      run: () => navigate({ kind: "settings-notifications" }),
-    },
-    {
       id: "settings:acp-agents",
-      label: t.settingsAcpAgents,
+      label: t.agentsPermissions,
       group: t.settings,
       icon: <CmdIcon kind="settings" />,
       run: () => navigate({ kind: "settings-acp-agents" }),
@@ -630,40 +599,18 @@ function ShellContent() {
       run: () => navigate({ kind: "settings-workspaces" }),
     },
     {
-      id: "settings:permissions",
-      label: t.permissions,
-      group: t.settings,
-      icon: <CmdIcon kind="shield" />,
-      run: () => navigate({ kind: "settings-permissions" }),
-    },
-    {
       id: "settings:plugins",
-      label: t.pluginsAndMcp,
+      label: t.pluginsMcp,
       group: t.settings,
       icon: <CmdIcon kind="settings" />,
       run: () => navigate({ kind: "settings-plugins" }),
     },
     {
-      id: "settings:mcp",
-      label: t.mcpServers,
-      group: t.settings,
-      icon: <CmdIcon kind="settings" />,
-      run: () => navigate({ kind: "settings-mcp" }),
-    },
-    {
       id: "settings:daemon",
-      label: t.daemon,
+      label: t.system,
       group: t.settings,
       icon: <CmdIcon kind="server" />,
       run: () => navigate({ kind: "settings-daemon" }),
-    },
-    {
-      id: "daemon:switch",
-      label: t.daemonSwitch,
-      subtitle: daemon.endpoint?.label,
-      group: t.settings,
-      icon: <CmdIcon kind="server" />,
-      run: () => setDaemonSwitcherOpen(true),
     },
   ]
 
@@ -737,9 +684,6 @@ function ShellContent() {
             )
           }}
         />
-        {daemonSwitcherOpen ? (
-          <DaemonSwitcher onClose={() => setDaemonSwitcherOpen(false)} />
-        ) : null}
         <Toaster controller={toast} />
       </>
     )
@@ -750,6 +694,7 @@ function ShellContent() {
       <Sidebar
         collapsed={sidebarCollapsed}
         onBackToApp={() => navigate(fallbackRoute())}
+        onOpenSessionImport={() => setSessionImportOpen(true)}
         onOpenCreateProject={() => setCreateProjectOpen(true)}
       />
       <div
@@ -822,8 +767,6 @@ function ShellContent() {
               />
             ) : route?.kind === "needs-you" ? (
               <NeedsYouInbox onClose={() => navigate(fallbackRoute())} />
-            ) : route?.kind === "tasks" ? (
-              <TasksBoardView />
             ) : route?.kind === "start" ||
               (route === null && workspaces.length > 0) ? (
               <StartPageView
@@ -832,17 +775,8 @@ function ShellContent() {
                     ? route.workspaceId
                     : workspaces[0]?.id
                 }
+                onOpenSessionImport={() => setSessionImportOpen(true)}
                 onOpenCreateProject={() => setCreateProjectOpen(true)}
-              />
-            ) : route?.kind === "agents" || route?.kind === "settings-roles" ? (
-              <SettingsRolesView />
-            ) : route?.kind === "dm" ? (
-              <DmView
-                channelId={route.channelId}
-                onOpenCreateThread={(workspaceId) =>
-                  navigate({ kind: "start", workspaceId })
-                }
-                threadId={route.threadId}
               />
             ) : route?.kind === "channel" ? (
               <ChannelThreadView
@@ -856,24 +790,13 @@ function ShellContent() {
               <SettingsPreferencesView />
             ) : route?.kind === "settings-acp-agents" ? (
               <SettingsAcpAgentsView />
-            ) : route?.kind === "settings-notifications" ? (
-              <SettingsNotificationsView />
-            ) : route?.kind === "settings-chat" ? (
-              <SettingsChatView />
             ) : route?.kind === "settings-workspaces" ? (
               <SettingsWorkspacesView />
-            ) : route?.kind === "settings-permissions" ? (
-              <SettingsPermissionsView />
             ) : route?.kind === "settings-daemon" ? (
               <SettingsDaemonView />
-            ) : route?.kind === "settings-mcp" ? (
-              <SettingsPluginsView
-                key={daemon.endpoint?.url}
-                initialTab="mcp"
-              />
             ) : route?.kind === "settings-plugins" ? (
               <SettingsPluginsView
-                key={daemon.endpoint?.url}
+                key={JSON.stringify([daemon.endpoint?.url, route.initialTab])}
                 restart={route.restart}
                 initialTab={
                   route.restart?.pluginsTab ?? route.initialTab ?? "plugins"
@@ -889,7 +812,11 @@ function ShellContent() {
                   }
                 />
                 <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">
-                  {t.emptyChannel}
+                  {gate.phase === "unconfigured" ? (
+                    <DaemonConnectionForm />
+                  ) : (
+                    t.emptyChannel
+                  )}
                 </div>
               </>
             )}
@@ -972,19 +899,17 @@ function ShellContent() {
         </div>
       </div>
       <RightEdgeChrome onBackToApp={() => navigate(fallbackRoute())} />
-      <CommandMenu
-        emptyText={t.noMatches}
-        footerLeft={t.tabToJump}
-        footerRight={`⌘ K ${t.toOpen}`}
-        items={commandItems}
-        onClose={() => setCommandMenuOpen(false)}
-        open={commandMenuOpen}
-        placeholder={t.search}
-      />
+      {commandMenuOpen && (
+        <GlobalSearchModal
+          activeWorkspaceId={activeWorkspaceId}
+          items={commandItems}
+          onClose={() => setCommandMenuOpen(false)}
+        />
+      )}
+      {sessionImportOpen && (
+        <SessionImportModal onClose={() => setSessionImportOpen(false)} />
+      )}
       <Toaster controller={toast} />
-      {daemonSwitcherOpen ? (
-        <DaemonSwitcher onClose={() => setDaemonSwitcherOpen(false)} />
-      ) : null}
       {createProjectOpen ? (
         <CreateProjectModal onClose={() => setCreateProjectOpen(false)} />
       ) : null}

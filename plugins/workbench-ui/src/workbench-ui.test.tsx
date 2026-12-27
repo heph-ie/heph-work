@@ -19,7 +19,6 @@ import {
   resolveBootstrap,
 } from "./bootstrap.js"
 import { createClientKernel } from "./client-kernel.js"
-import { ActivityDrawer } from "./components/ActivityDrawer.js"
 import { AvatarPicker } from "./components/AvatarPicker.js"
 import {
   BOTTOM_TERMINAL_HEIGHT_STORAGE_KEY,
@@ -29,12 +28,10 @@ import {
 import { ChatComposer } from "./components/ChatComposer.js"
 import { CreateEntityModal } from "./components/CreateEntityModal.js"
 import { CreateProjectModal } from "./components/CreateProjectModal.js"
-import { DaemonSwitcher } from "./components/DaemonSwitcher.js"
 import { DelegatedTaskRows } from "./components/DelegatedTaskRows.js"
 import { DiffDrawer, parseDiffFiles } from "./components/DiffDrawer.js"
 import { NeedsYouInbox } from "./components/NeedsYouInbox.js"
 import { PendingApprovalDock } from "./components/PendingApprovalDock.js"
-import { ProjectTeamPanel } from "./components/ProjectTeamPanel.js"
 import {
   INSPECTOR_MAX_WIDTH,
   INSPECTOR_MIN_WIDTH,
@@ -48,16 +45,14 @@ import { en } from "./i18n/en.js"
 import { zhCN } from "./i18n/zh-CN.js"
 import { isImeCompositionKey } from "./lib/ime.js"
 import { renderMarkdown, stripMarkdown } from "./lib/markdown.js"
+import { DEFAULT_ACCESS_LEVEL_STORAGE_KEY } from "./lib/permissions.js"
 import { PREFERENCES_STORAGE_KEY, readPreferences } from "./lib/preferences.js"
 import {
   collectDescendantTasks,
   conversationDisplayTitle,
   threadSubagentSummary,
 } from "./lib/project-helpers.js"
-import {
-  summarizeActivityEvent,
-  summarizeToolTrace,
-} from "./lib/turn-event-format.js"
+import { summarizeToolTrace } from "./lib/turn-event-format.js"
 import { LayoutState, NavService } from "./nav.js"
 import { AgentAvatar, MORANDI_AVATAR_TONES } from "./primitives/AgentAvatar.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "./primitives/AgentIcon.js"
@@ -66,16 +61,15 @@ import { createToastController, Toaster } from "./primitives/Toaster.js"
 import { DaemonRpcClient } from "./rpc-client.js"
 import { createStore, createWorkbenchStores } from "./stores.js"
 import { ChannelThreadView } from "./views/ChannelThreadView.js"
-import { DmView } from "./views/DmView.js"
-import { HandoffsView } from "./views/HandoffsView.js"
-import { SettingsDaemonView } from "./views/SettingsDaemonView.js"
-import { SettingsPermissionsView } from "./views/SettingsPermissionsView.js"
+import { SettingsAcpAgentsView } from "./views/SettingsAcpAgentsView.js"
+import {
+  DaemonConnectionForm,
+  SettingsDaemonView,
+} from "./views/SettingsDaemonView.js"
 import { SettingsPluginsView } from "./views/SettingsPluginsView.js"
 import { SettingsPreferencesView } from "./views/SettingsPreferencesView.js"
-import { SettingsRolesView } from "./views/SettingsRolesView.js"
 import { SettingsWorkspacesView } from "./views/SettingsWorkspacesView.js"
 import { StartPageView } from "./views/StartPageView.js"
-import { TasksBoardView } from "./views/TasksBoardView.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
 
 afterEach(() => {
@@ -91,6 +85,7 @@ function mockClient() {
   return {
     url: "http://127.0.0.1:0",
     call: vi.fn(async () => ({})),
+    workspaceListExternalApps: vi.fn(async () => []),
     uploadAttachment: vi.fn(async () => ({})),
     uploadAvatar: vi.fn(async () => ({
       avatarId: "a".repeat(32),
@@ -392,7 +387,7 @@ describe("DM view", () => {
     render(
       <AppProvider client={client} nav={nav} stores={stores}>
         <RightEdgeChrome onBackToApp={() => {}} />
-        <DmView channelId="ch_1" />
+        <ChannelThreadView channelId="ch_1" threadId="th_1" />
       </AppProvider>,
     )
     expect(screen.getByTestId("stop-button")).toBeTruthy()
@@ -957,12 +952,12 @@ describe("bilingual i18n toggle (zh-CN / en)", () => {
       screen.getByTestId("sidebar-settings-button").getAttribute("data-active"),
     ).toBe("true")
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "Appearance",
+      "General & Appearance",
     )
     expect(screen.getByTestId("settings-preferences-view")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "外观与排版",
+      "通用与外观",
     )
     fireEvent.click(screen.getByTestId("sidebar-back-button"))
     expect(
@@ -972,7 +967,7 @@ describe("bilingual i18n toggle (zh-CN / en)", () => {
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "Appearance",
+      "General & Appearance",
     )
   })
 })
@@ -1140,11 +1135,11 @@ describe("BF-3: CommandMenu IME guard", () => {
   })
 })
 
-describe("BF-4: DaemonSwitcher IME guard", () => {
+describe("BF-4: connection form IME guard", () => {
   it("does not submit the connect form on IME-confirm Enter", () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
-    renderApp(stores, client, <DaemonSwitcher onClose={() => {}} />)
+    renderApp(stores, client, <DaemonConnectionForm />)
     const inputs = document.querySelectorAll("form input")
     expect(inputs.length).toBeGreaterThanOrEqual(2)
     fireEvent.change(inputs[0], {
@@ -1199,7 +1194,7 @@ describe("BF-6: endpoint persistence and unconfigured connect UI", () => {
     }
   })
 
-  it("auto-opens the DaemonSwitcher and shows the connect banner when unconfigured", () => {
+  it("auto-opens the connection form and shows the connect banner when unconfigured", () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
     render(
@@ -1209,7 +1204,7 @@ describe("BF-6: endpoint persistence and unconfigured connect UI", () => {
     )
     // Fresh stores: endpoint null, state idle → connect UI surfaces.
     expect(screen.getByTestId("connect-banner")).toBeTruthy()
-    expect(screen.getByText(/Switch daemon|切换守护进程/)).toBeTruthy()
+    expect(screen.getByTestId("daemon-connection-form")).toBeTruthy()
     void originalLocation
   })
 
@@ -1378,7 +1373,7 @@ describe("workbench UI regressions & interactions", () => {
     )
   })
 
-  it("shows Diff and Terminal via workspace fallback and displays agent name in DmView", () => {
+  it("shows Diff and Terminal via workspace fallback and displays agent name in ChannelThreadView", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withWorktree: false })
     stores.daemon.set(() => ({
@@ -1797,7 +1792,7 @@ describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPick
   })
 })
 
-describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPanel", () => {
+describe("Task 6: Project-First sidebar, modals, and members", () => {
   function seedProjectGraph(
     stores: ReturnType<typeof createWorkbenchStores>,
     opts: { extraWorkspaces?: number } = {},
@@ -2113,11 +2108,12 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
       agentId: "ag_peer",
     })
     await waitFor(() =>
-      expect(nav.route.getSnapshot()).toMatchObject({
-        kind: "channel",
-        channelId,
-      }),
+      expect(stack.getAllByTestId("agent-avatar")).toHaveLength(2),
     )
+    expect(nav.route.getSnapshot()).toMatchObject({
+      kind: "channel",
+      channelId,
+    })
     expect(screen.queryByTestId("quick-add-agent-popover")).toBeNull()
     expect(
       within(screen.getByTestId("conversation-team-stack")).getAllByTestId(
@@ -2132,7 +2128,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
     const client = mockClient()
     renderApp(stores, client, <WorkbenchShell />)
 
-    expect(screen.getByTestId("nav-tasks")).toBeTruthy()
+    expect(screen.queryByTestId("nav-tasks")).toBeNull()
     expect(screen.queryByTestId("nav-agents")).toBeNull()
     expect(screen.queryByRole("tab", { name: "简体中文" })).toBeNull()
     // Expanded by default (workspaces.length <= 3)
@@ -2163,13 +2159,13 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
     expect(screen.getByTestId("sidebar-back-button")).toBeTruthy()
     expect(screen.getByTestId("nav-settings-preferences")).toBeTruthy()
     expect(screen.getByTestId("nav-settings-workspaces")).toBeTruthy()
-    expect(screen.getByTestId("nav-settings-permissions")).toBeTruthy()
+    expect(screen.getByTestId("nav-settings-acp-agents")).toBeTruthy()
     expect(screen.getByTestId("nav-settings-plugins")).toBeTruthy()
     expect(screen.queryByTestId("nav-settings-mcp")).toBeNull()
     expect(screen.getByTestId("nav-settings-daemon")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "外观与排版",
+      "通用与外观",
     )
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     fireEvent.click(screen.getByTestId("sidebar-back-button"))
@@ -2272,7 +2268,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
       expect(
         screen.getByTestId("nav-new-conversation").getAttribute("data-active"),
       ).toBe("true")
-      fireEvent.click(screen.getByTestId("nav-tasks"))
+      fireEvent.click(screen.getByTestId("nav-needs-you"))
       expect(screen.queryByTestId("start-project-switcher")).toBeNull()
       expect(snapshot()).toEqual(before)
       expect(
@@ -2351,7 +2347,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
       await waitFor(() =>
         expect(screen.getByTestId("draft-route").textContent).toBe(
           JSON.stringify({
-            kind: "dm",
+            kind: "channel",
             channelId: "channel",
             threadId: "thread",
           }),
@@ -2439,7 +2435,7 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
     await waitFor(() =>
       expect(screen.getByTestId("draft-route").textContent).toBe(
         JSON.stringify({
-          kind: "dm",
+          kind: "channel",
           channelId: "channel",
           threadId: "thread",
         }),
@@ -2501,236 +2497,21 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
             channel: "binary",
             hostToolsPolicy: "auto",
           }))
-        : method === "acp.readNativeConfig"
-          ? { path: "", exists: false, content: "", format: "toml" }
-          : [],
+        : [],
     )
     renderApp(stores, client, <WorkbenchShell />)
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))
     fireEvent.click(screen.getByTestId("nav-settings-acp-agents"))
-    fireEvent.click(await screen.findByTestId("acp-agent-item-codex"))
+    const toggle = await screen.findByTestId("acp-agent-toggle-codex")
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    fireEvent.click(toggle)
     expect(screen.queryByTestId("default-agent-badge-codex")).toBeNull()
     fireEvent.click(screen.getByTestId("set-default-agent-codex"))
     expect(readPreferences().defaultAgentPresetId).toBe("codex")
-    expect(
-      screen.getAllByTestId("default-agent-badge-codex").length,
-    ).toBeGreaterThan(0)
-  })
-
-  it("creates, edits and deletes a global role and intercepts IME Enter", async () => {
-    const stores = createWorkbenchStores()
-    seedProjectGraph(stores)
-    const client = mockClient()
-    client.call.mockImplementation(async (method: string, params: unknown) => {
-      if (
-        method === "agentTemplate.create" ||
-        method === "agentTemplate.update"
-      ) {
-        return {
-          ...(params as object),
-          id: "tpl_new",
-          createdAt: NOW,
-          updatedAt: NOW,
-        }
-      }
-      return []
-    })
-    const onKeyDown = vi.fn()
-    renderApp(stores, client, <WorkbenchShell />)
-    document.addEventListener("keydown", onKeyDown)
-    fireEvent.click(screen.getByTestId("sidebar-settings-button"))
-    fireEvent.click(screen.getByTestId("nav-settings-roles"))
-    fireEvent.click(screen.getByTestId("settings-roles-create"))
-    const name = screen.getByTestId("settings-role-name-input")
-    fireEvent.change(name, { target: { value: "架构师" } })
-    fireEvent.keyDown(name, { key: "Enter", isComposing: true })
-    fireEvent.keyDown(screen.getByTestId("settings-role-prompt-input"), {
-      key: "Enter",
-      keyCode: 229,
-    })
-    document.removeEventListener("keydown", onKeyDown)
-    expect(onKeyDown).not.toHaveBeenCalled()
-    expect(client.call).not.toHaveBeenCalledWith(
-      "agentTemplate.create",
-      expect.anything(),
-    )
-    fireEvent.click(screen.getByTestId("settings-role-save"))
-    const card = await screen.findByTestId("settings-role-card-tpl_new")
-    expect(card.textContent).toContain("架构师")
-    expect(client.call).toHaveBeenCalledWith(
-      "agentTemplate.create",
-      expect.objectContaining({ name: "架构师" }),
-    )
-    fireEvent.click(card)
-    fireEvent.change(screen.getByTestId("settings-role-name-input"), {
-      target: { value: "Designer" },
-    })
-    fireEvent.click(screen.getByTestId("settings-role-save"))
-    await waitFor(() => expect(card.textContent).toContain("Designer"))
-    expect(client.call).toHaveBeenCalledWith(
-      "agentTemplate.update",
-      expect.objectContaining({ id: "tpl_new", name: "Designer" }),
-    )
-    fireEvent.click(screen.getByTestId("settings-role-delete-tpl_new"))
-    fireEvent.click(screen.getByText(en.confirmRemove))
-    await waitFor(() =>
-      expect(screen.queryByTestId("settings-role-card-tpl_new")).toBeNull(),
-    )
-    expect(client.call).toHaveBeenCalledWith("agentTemplate.delete", {
-      id: "tpl_new",
-    })
-  })
-
-  it("supports pull, edit, save-as-template, reset, and lead archive guard in ProjectTeamPanel", async () => {
-    const stores = createWorkbenchStores()
-    seedProjectGraph(stores)
-    const client = mockClient()
-    client.call.mockImplementation(async (method: string, params: unknown) => {
-      if (method === "agent.create") {
-        const p = params as { workspaceId: string; templateId?: string }
-        return {
-          id: "ag_pulled",
-          workspaceId: p.workspaceId,
-          templateId: p.templateId,
-          name: "Reviewer",
-          providerId: "codex",
-          permissionPolicy: "readonly",
-          createdAt: NOW,
-        }
-      }
-      if (method === "channel.addMember") {
-        const ch = stores.channel
-          .getSnapshot()
-          .find((c) => c.id === (params as { channelId: string }).channelId)
-        return {
-          ...ch,
-          memberAgentIds: [
-            ...(ch?.memberAgentIds ?? []),
-            (params as { agentId: string }).agentId,
-          ],
-        }
-      }
-      if (method === "agent.update") {
-        const p = params as { agentId: string } & Record<string, unknown>
-        const existing = stores.agent
-          .getSnapshot()
-          .find((a) => a.id === p.agentId)
-        const { agentId: _agentId, ...patch } = p
-        return { ...existing, ...patch, updatedAt: NOW }
-      }
-      if (method === "agentTemplate.create") {
-        return {
-          id: "tpl_saved",
-          ...(params as Record<string, unknown>),
-          createdAt: NOW,
-          updatedAt: NOW,
-        }
-      }
-      if (method === "agent.archive") {
-        const p = params as { agentId: string }
-        const existing = stores.agent
-          .getSnapshot()
-          .find((a) => a.id === p.agentId)
-        return { ...existing, archivedAt: NOW }
-      }
-      return {}
-    })
-
-    renderApp(
-      stores,
-      client,
-      <ProjectTeamPanel channelId="ch_main" workspaceId="ws_1" />,
-    )
-
-    // Archived agent hidden
-    expect(screen.queryByTestId("team-member-ag_arch")).toBeNull()
-    expect(screen.getByTestId("team-member-ag_lead").textContent).toContain(
-      "From template",
-    )
-    expect(screen.getByTestId("team-member-ag_peer").textContent).toContain(
-      "Project custom",
-    )
-
-    // Pull from global library
-    fireEvent.click(screen.getByTestId("team-pull-template"))
-    fireEvent.click(screen.getByTestId("team-pull-tpl_rev"))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("agent.create", {
-        workspaceId: "ws_1",
-        templateId: "tpl_rev",
-      })
-      expect(client.call).toHaveBeenCalledWith("channel.addMember", {
-        channelId: "ch_main",
-        agentId: "ag_pulled",
-      })
-    })
-
-    // Edit project prompt, save via agent.update (agentId param), save as template, reset from template
-    fireEvent.click(screen.getByTestId("team-member-ag_lead"))
-    const promptArea = screen.getByTestId("team-prompt-ag_lead")
-    fireEvent.change(promptArea, { target: { value: "Custom project prompt" } })
-    fireEvent.click(screen.getByTestId("team-save-ag_lead"))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith(
-        "agent.update",
-        expect.objectContaining({
-          agentId: "ag_lead",
-          systemPrompt: "Custom project prompt",
-        }),
-      )
-    })
-
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-    fireEvent.click(screen.getByRole("menuitem", { name: en.saveAsTemplate }))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith(
-        "agentTemplate.create",
-        expect.objectContaining({
-          name: "claude",
-          providerId: "claude-code",
-          systemPrompt: "Custom project prompt",
-        }),
-      )
-    })
-
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: en.resetFromTemplate }),
-    )
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith(
-        "agent.update",
-        expect.objectContaining({
-          agentId: "ag_lead",
-          name: "Architect",
-          systemPrompt: "Think before coding.",
-        }),
-      )
-    })
-
-    // Active Leads cannot be archived.
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-    expect(
-      screen
-        .getByRole("menuitem", { name: en.archiveMember })
-        .hasAttribute("disabled"),
-    ).toBe(true)
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-
-    expect(client.call).not.toHaveBeenCalledWith(
-      "agent.archive",
-      expect.anything(),
-    )
-
-    // Non-Lead archive succeeds
-    fireEvent.click(screen.getByTestId("team-member-ag_peer"))
-    fireEvent.click(screen.getByTestId("team-member-more-ag_peer"))
-    fireEvent.click(screen.getByRole("menuitem", { name: en.archiveMember }))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("agent.archive", {
-        agentId: "ag_peer",
-      })
-    })
+    expect(screen.getByTestId("default-agent-badge-codex")).toBeTruthy()
+    pickSelectOption("default-agent-select", "claude-code")
+    expect(readPreferences().defaultAgentPresetId).toBe("claude-code")
+    expect(screen.queryByTestId("default-agent-badge-codex")).toBeNull()
   })
 
   it("filters archived agents out of the ChatComposer mention menu", () => {
@@ -2786,169 +2567,9 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
       threadId: "th_main",
     })
   })
-
-  it("serializes empty strings when clearing description and systemPrompt on update and reset", async () => {
-    const stores = createWorkbenchStores()
-    seedProjectGraph(stores)
-    // Add a bare template without description/systemPrompt to verify reset clears them.
-    stores.applyEnvelope(
-      envelope("agent_template.created", {
-        agentTemplate: {
-          id: "tpl_bare",
-          name: "Minimal",
-          providerId: "pi",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-          updatedAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_bare",
-          workspaceId: "ws_1",
-          templateId: "tpl_bare",
-          name: "minimal",
-          providerId: "pi",
-          description: "old desc",
-          systemPrompt: "old prompt",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-        },
-      }),
-    )
-    const client = mockClient()
-    client.call.mockImplementation(async (method: string, params: unknown) => {
-      if (method === "agentTemplate.update") {
-        const p = params as Record<string, unknown>
-        return {
-          ...stores.agentTemplate.getSnapshot().find((tpl) => tpl.id === p.id),
-          ...p,
-          updatedAt: NOW,
-        }
-      }
-      if (method === "agent.update") {
-        const p = params as { agentId: string } & Record<string, unknown>
-        const existing = stores.agent
-          .getSnapshot()
-          .find((a) => a.id === p.agentId)
-        const { agentId: _agentId, ...patch } = p
-        return { ...existing, ...patch, updatedAt: NOW }
-      }
-      return {}
-    })
-
-    const roster = renderApp(stores, client, <SettingsRolesView />)
-    fireEvent.click(screen.getByTestId("settings-role-card-tpl_arch"))
-    fireEvent.change(screen.getByTestId("settings-role-description-input"), {
-      target: { value: "   " },
-    })
-    fireEvent.change(screen.getByTestId("settings-role-prompt-input"), {
-      target: { value: "" },
-    })
-    fireEvent.click(screen.getByTestId("settings-role-save"))
-    await waitFor(() => {
-      const call = client.call.mock.calls.find(
-        ([method]) => method === "agentTemplate.update",
-      )
-      expect(call).toBeDefined()
-      const payload = call?.[1] as Record<string, unknown>
-      expect("description" in payload).toBe(true)
-      expect(payload.description).toBe("")
-      expect("systemPrompt" in payload).toBe(true)
-      expect(payload.systemPrompt).toBe("")
-    })
-    roster.unmount()
-
-    renderApp(
-      stores,
-      client,
-      <ProjectTeamPanel channelId="ch_main" workspaceId="ws_1" />,
-    )
-    fireEvent.click(screen.getByTestId("team-member-ag_bare"))
-    fireEvent.change(screen.getByTestId("team-prompt-ag_bare"), {
-      target: { value: "" },
-    })
-    fireEvent.click(screen.getByTestId("team-save-ag_bare"))
-    await waitFor(() => {
-      const calls = client.call.mock.calls.filter(
-        ([method]) => method === "agent.update",
-      )
-      const payload = calls[0]?.[1] as Record<string, unknown>
-      expect("systemPrompt" in payload).toBe(true)
-      expect(payload.systemPrompt).toBe("")
-    })
-
-    fireEvent.click(screen.getByTestId("team-member-more-ag_bare"))
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: en.resetFromTemplate }),
-    )
-    await waitFor(() => {
-      const calls = client.call.mock.calls.filter(
-        ([method]) => method === "agent.update",
-      )
-      const payload = calls[1]?.[1] as Record<string, unknown>
-      expect("description" in payload).toBe(true)
-      expect(payload.description).toBe("")
-      expect("systemPrompt" in payload).toBe(true)
-      expect(payload.systemPrompt).toBe("")
-    })
-  })
-
-  it("resets ProjectTeamPanel local state when switching inspector workspace", () => {
-    const stores = createWorkbenchStores()
-    seedProjectGraph(stores, { extraWorkspaces: 1 })
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_main_2",
-          channelId: "ch_main_2",
-          workspaceId: "ws_2",
-          title: "Main",
-          createdAt: NOW,
-        },
-      }),
-    )
-    const kernel = createClientKernel(stores)
-    const client = mockClient()
-    render(
-      <AppProvider
-        client={client}
-        nav={kernel.nav}
-        shellLayout={kernel.shellLayout}
-        stores={stores}
-        ui={kernel.ui}
-      >
-        <WorkbenchShell />
-      </AppProvider>,
-    )
-
-    fireEvent.click(screen.getByTestId("nav-channel-ch_main"))
-    fireEvent.click(screen.getByTestId("inspector-toggle-button"))
-    fireEvent.click(screen.getByRole("tab", { name: "Team" }))
-    fireEvent.click(screen.getByTestId("team-member-ag_lead"))
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-    expect(
-      screen
-        .getByRole("menuitem", { name: en.archiveMember })
-        .hasAttribute("disabled"),
-    ).toBe(true)
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-
-    expect(screen.getByTestId("team-member-editor-ag_lead")).toBeTruthy()
-
-    // Switch to workspace 2 and open its Team panel via thread-more-menu: stale error/editor must clear.
-    fireEvent.click(screen.getByTestId("nav-channel-ch_main_2"))
-    fireEvent.click(screen.getByTestId("thread-more-menu"))
-    fireEvent.click(screen.getByRole("menuitem", { name: en.team }))
-    expect(screen.queryByTestId("team-error")).toBeNull()
-    expect(screen.queryByTestId("team-member-editor-ag_lead")).toBeNull()
-    expect(screen.getByTestId("team-member-ag_ws_2")).toBeTruthy()
-  })
 })
 
-describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", () => {
+describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
   afterEach(() => {
     window.localStorage.clear()
   })
@@ -2997,14 +2618,14 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
     expect(document.body.textContent).not.toContain('"outcome"')
     fireEvent.click(screen.getByTestId("inspector-terminal-button"))
     const tab = screen.getByTestId("terminal-drawer")
-    for (const route of ["nav-tasks", "sidebar-settings-button"]) {
+    for (const route of ["nav-needs-you", "sidebar-settings-button"]) {
       fireEvent.click(screen.getByTestId(route))
       expect(screen.getByTestId("terminal-drawer")).toBe(tab)
       expect(tab.closest(".hidden[inert]")).toBeTruthy()
     }
   })
 
-  it("switches Diff/Activity/Team tabs, mounts plugin inspectorTab, clamps drag width [320, 760], and resizes BottomTerminalDrawer [160, 520]", async () => {
+  it("switches Diff/Files tabs, mounts plugin inspectorTab, clamps drag width [320, 760], and resizes BottomTerminalDrawer [160, 520]", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, {
       channelKind: "channel",
@@ -3051,21 +2672,15 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
     expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
     expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull()
     expect(screen.getByTestId("inspector-rail-diff")).toBeTruthy()
-    expect(screen.getByTestId("inspector-rail-activity")).toBeTruthy()
-    expect(screen.getByTestId("inspector-rail-team")).toBeTruthy()
+    expect(screen.getByTestId("inspector-rail-files")).toBeTruthy()
     expect(screen.getByTestId("inspector-rail-plugin:metrics")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     await waitFor(() => {
       expect(screen.getByTestId("diff-drawer").textContent).toContain("+hello")
     })
 
-    // Switch across Activity, Team, and plugin inspectorTab via vertical icon rail.
-    fireEvent.click(screen.getByTestId("inspector-rail-activity"))
-    expect(screen.getByTestId("activity-drawer")).toBeTruthy()
-    expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
-
-    fireEvent.click(screen.getByTestId("inspector-rail-team"))
-    expect(screen.getByTestId("project-team-panel")).toBeTruthy()
+    fireEvent.click(screen.getByTestId("inspector-rail-files"))
+    expect(screen.getByTestId("inspector-files-panel")).toBeTruthy()
     expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
 
     fireEvent.click(screen.getByTestId("inspector-rail-plugin:metrics"))
@@ -3163,100 +2778,6 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
       fireEvent.click(closeButton)
     }
     expect(screen.queryByTestId("bottom-terminal-drawer")).toBeNull()
-  })
-
-  it("renders real turn_events in sequence order with duration ms and zero fake cost in ActivityDrawer", () => {
-    const stores = createWorkbenchStores()
-    seedStores(stores, { channelKind: "channel" })
-    stores.turn.set(() => [
-      {
-        id: "turn_act",
-        threadId: "th_1",
-        memberSessionId: "ms_1",
-        agentProfileId: "ag_1",
-        triggerMessageId: "msg_1",
-        triggerSequence: 1,
-        status: "completed",
-        handedOff: false,
-        durationMs: 2450,
-        createdAt: "2026-12-25T00:00:00.000Z",
-        completedAt: "2026-12-25T00:00:02.450Z",
-      },
-    ])
-    // Deliberately insert out of sequence order to prove sorting.
-    stores.turnEvent.set(() => [
-      {
-        id: "ev_err",
-        turnId: "turn_act",
-        sequence: 4,
-        kind: "error",
-        payload: { message: "lint warning" },
-        createdAt: "2026-12-25T00:00:02.450Z",
-      },
-      {
-        id: "ev_think",
-        turnId: "turn_act",
-        sequence: 0,
-        kind: "thinking",
-        payload: { summary: "Inspecting layout" },
-        createdAt: "2026-12-25T00:00:00.300Z",
-      },
-      {
-        id: "ev_diff",
-        turnId: "turn_act",
-        sequence: 3,
-        kind: "diff",
-        payload: { path: "src/app.tsx" },
-        createdAt: "2026-12-25T00:00:02.000Z",
-      },
-      {
-        id: "ev_res",
-        turnId: "turn_act",
-        sequence: 2,
-        kind: "tool_result",
-        payload: { tool: "read_file", summary: "ok", durationMs: 420 },
-        createdAt: "2026-12-25T00:00:01.200Z",
-      },
-      {
-        id: "ev_call",
-        turnId: "turn_act",
-        sequence: 1,
-        kind: "tool_call",
-        payload: { tool: "read_file", summary: "src/app.tsx" },
-        createdAt: "2026-12-25T00:00:00.780Z",
-      },
-    ])
-    const client = mockClient()
-    const onOpenDiff = vi.fn()
-    renderApp(
-      stores,
-      client,
-      <ActivityDrawer
-        embedded
-        onOpenDiff={onOpenDiff}
-        threadId="th_1"
-        title="Main"
-      />,
-    )
-
-    const drawer = screen.getByTestId("activity-drawer")
-    const items = [...drawer.querySelectorAll("[data-sequence]")].map((el) =>
-      el.getAttribute("data-kind"),
-    )
-    expect(items).toEqual([
-      "thinking",
-      "tool_call",
-      "tool_result",
-      "diff",
-      "error",
-    ])
-    expect(drawer.textContent).toContain("2.5s")
-    expect(drawer.textContent).toContain("420ms")
-    expect(drawer.textContent).not.toContain("$")
-    expect(drawer.textContent?.toLowerCase()).not.toContain("cost")
-
-    fireEvent.click(screen.getByText("src/app.tsx", { selector: "button" }))
-    expect(onOpenDiff).toHaveBeenCalledTimes(1)
   })
 
   it("renders archived agent avatar/name in TurnStream while excluding it from ChatComposer", () => {
@@ -3438,7 +2959,7 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
     })
   })
 
-  it("honors explicit threadId prop in DmView and wires context fields to Inspector", () => {
+  it("honors explicit threadId prop in ChannelThreadView and wires context fields to Inspector", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "dm", withWorktree: true })
     stores.applyEnvelope(
@@ -3476,7 +2997,7 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
     render(
       <AppProvider client={client} nav={nav} stores={stores}>
         <RightEdgeChrome onBackToApp={() => {}} />
-        <DmView channelId="ch_1" threadId="th_dm_older" />
+        <ChannelThreadView channelId="ch_1" threadId="th_dm_older" />
         <InspectorProbe />
         <BottomTerminalProbe />
       </AppProvider>,
@@ -3544,13 +3065,11 @@ describe("Settings suite (Task 9)", () => {
     expect(saved("Saved")).toBe(card)
     dismiss()
 
-    fireEvent.click(screen.getByTestId("nav-settings-chat"))
     expect(screen.queryByTestId("toaster")).toBeNull()
     tab("24-hour")
     saved("Saved")
     dismiss()
 
-    fireEvent.click(screen.getByTestId("nav-settings-notifications"))
     expect(screen.queryByTestId("toaster")).toBeNull()
     fireEvent.click(screen.getByRole("switch", { name: "Notification sound" }))
     saved("Saved")
@@ -3606,7 +3125,7 @@ describe("Settings suite (Task 9)", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(document.documentElement.lang).toBe("zh-CN")
-    expect(screen.getByText("外观与排版")).toBeTruthy()
+    expect(screen.getByText("通用与外观")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     expect(document.documentElement.lang).toBe("en")
 
@@ -3796,113 +3315,28 @@ describe("Settings suite (Task 9)", () => {
     })
   })
 
-  it("SettingsPermissionsView batch-applies accept_edits to active project agents and lists resolved gates", async () => {
+  it("changes defaults for future agents without updating existing profiles", async ({
+    onTestFinished,
+  }) => {
+    onTestFinished(() =>
+      localStorage.removeItem(DEFAULT_ACCESS_LEVEL_STORAGE_KEY),
+    )
     const stores = createWorkbenchStores()
-    seedStores(stores, { withPendingGate: true })
-    stores.applyEnvelope(
-      envelope("workspace.created", {
-        workspace: {
-          id: "ws_2",
-          name: "other",
-          rootPath: "/tmp/other",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_arch",
-          workspaceId: "ws_1",
-          name: "archived-bot",
-          providerId: "pi",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-          archivedAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_other",
-          workspaceId: "ws_2",
-          name: "other-bot",
-          providerId: "codex",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("gate.resolved", {
-        gate: {
-          id: "g_resolved",
-          workspaceId: "ws_1",
-          threadId: "th_1",
-          turnId: "turn_1",
-          kind: "permission",
-          status: "resolved",
-          title: "Run vitest",
-          payload: { command: "pnpm test" },
-          resolution: { outcome: "approved", note: "safe" },
-          resolvedBy: "human",
-          createdAt: NOW,
-          resolvedAt: NOW,
-        },
-      }),
-    )
-
+    seedStores(stores)
     const client = mockClient()
-    client.call.mockImplementation(async (method: string, params: unknown) => {
-      if (method === "agent.update") {
-        const patch = params as {
-          agentId: string
-          permissionPolicy?: "ask" | "accept_edits" | "full_access"
-          hostToolsPolicy?: "agent" | "host"
-        }
-        const existing = stores.agent
-          .getSnapshot()
-          .find((a) => a.id === patch.agentId)
-        return existing ? { ...existing, ...patch } : {}
-      }
-      return {}
-    })
-
-    renderApp(stores, client, <SettingsPermissionsView />)
-
-    expect(screen.getByTestId("audit-gate-g_resolved").textContent).toContain(
-      "Run vitest",
-    )
-    expect(screen.queryByTestId("audit-gate-g_1")).toBeNull()
-
-    fireEvent.click(screen.getByTestId("policy-preset-accept_edits"))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("agent.update", {
-        agentId: "ag_1",
-        permissionPolicy: "accept_edits",
-      })
-      expect(client.call).toHaveBeenCalledWith("agent.update", {
-        agentId: "ag_2",
-        permissionPolicy: "accept_edits",
-      })
-    })
+    client.call.mockResolvedValue([])
+    renderApp(stores, client, <SettingsAcpAgentsView />)
+    await screen.findByTestId("default-permission-policy")
+    pickSelectOption("default-permission-policy", "accept_edits")
+    expect(
+      screen
+        .getByTestId("default-permission-policy")
+        .getAttribute("data-value"),
+    ).toBe("accept_edits")
     expect(client.call).not.toHaveBeenCalledWith(
       "agent.update",
-      expect.objectContaining({ agentId: "ag_arch" }),
+      expect.anything(),
     )
-    expect(client.call).not.toHaveBeenCalledWith(
-      "agent.update",
-      expect.objectContaining({ agentId: "ag_other" }),
-    )
-
-    pickSelectOption("agent-host-tools-ag_1", "host")
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("agent.update", {
-        agentId: "ag_1",
-        hostToolsPolicy: "host",
-      })
-    })
   })
 
   it("updates plugin manager contributions, isolates failures and restores Installed on disposal", async () => {
@@ -4165,7 +3599,7 @@ describe("Settings suite (Task 9)", () => {
     })
   })
 
-  it("SettingsDaemonView renders endpoint info and opens DaemonSwitcher inline", () => {
+  it("SettingsDaemonView renders endpoint info and opens connection form inline", () => {
     const stores = createWorkbenchStores()
     stores.daemon.set(() => ({
       endpoint: { url: "http://127.0.0.1:8787", label: "local" },
@@ -4214,116 +3648,6 @@ describe("Settings suite (Task 9)", () => {
     expect(
       screen.getByTestId("nav-settings-plugins").getAttribute("data-active"),
     ).toBe("true")
-  })
-
-  it("SettingsPermissionsView upserts fulfilled profiles on partial batch failure and surfaces rejected error", async () => {
-    const stores = createWorkbenchStores()
-    seedStores(stores)
-    const client = mockClient()
-    client.call.mockImplementation(async (method: string, params: unknown) => {
-      if (method === "agent.update") {
-        const patch = params as {
-          agentId: string
-          permissionPolicy?: "ask" | "accept_edits" | "full_access"
-        }
-        if (patch.agentId === "ag_2") {
-          throw new Error("ag_2 write failed")
-        }
-        const existing = stores.agent
-          .getSnapshot()
-          .find((a) => a.id === patch.agentId)
-        return existing ? { ...existing, ...patch } : {}
-      }
-      return {}
-    })
-
-    renderApp(stores, client, <SettingsPermissionsView />)
-    fireEvent.click(screen.getByTestId("policy-preset-full_access"))
-
-    await waitFor(() => {
-      expect(screen.getByTestId("permissions-error").textContent).toContain(
-        "ag_2 write failed",
-      )
-    })
-    expect(screen.queryByTestId("permissions-feedback")).toBeNull()
-    const byId = new Map(
-      stores.agent.getSnapshot().map((agent) => [agent.id, agent]),
-    )
-    expect(byId.get("ag_1")?.permissionPolicy).toBe("full_access")
-    expect(byId.get("ag_2")?.permissionPolicy).toBe("accept_edits")
-  })
-
-  it("SettingsPermissionsView tracks concurrent per-agent locks with a Set and disables selects during batch apply", async () => {
-    const stores = createWorkbenchStores()
-    seedStores(stores)
-    const deferred = new Map<string, { resolve: (value: unknown) => void }>()
-    const client = mockClient()
-    client.call.mockImplementation((method: string, params: unknown) => {
-      if (method === "agent.update") {
-        const patch = params as { agentId: string; permissionPolicy?: string }
-        const key = `${patch.agentId}:${patch.permissionPolicy ?? ""}`
-        return new Promise((resolve) => {
-          deferred.set(key, { resolve })
-        })
-      }
-      return Promise.resolve({})
-    })
-
-    renderApp(stores, client, <SettingsPermissionsView />)
-    const policy1 = screen.getByTestId("agent-policy-ag_1") as HTMLButtonElement
-    const policy2 = screen.getByTestId("agent-policy-ag_2") as HTMLButtonElement
-    const tools1 = screen.getByTestId(
-      "agent-host-tools-ag_1",
-    ) as HTMLButtonElement
-    const tools2 = screen.getByTestId(
-      "agent-host-tools-ag_2",
-    ) as HTMLButtonElement
-    const presetAsk = screen.getByTestId(
-      "policy-preset-ask",
-    ) as HTMLButtonElement
-
-    pickSelectOption("agent-policy-ag_1", "accept_edits")
-    pickSelectOption("agent-policy-ag_2", "full_access")
-    expect(policy1.disabled).toBe(true)
-    expect(policy2.disabled).toBe(true)
-    expect(presetAsk.disabled).toBe(true)
-
-    const ag1 = stores.agent.getSnapshot().find((a) => a.id === "ag_1")
-    const ag2 = stores.agent.getSnapshot().find((a) => a.id === "ag_2")
-    deferred.get("ag_1:accept_edits")?.resolve({
-      ...ag1,
-      permissionPolicy: "accept_edits",
-    })
-    await waitFor(() => {
-      expect(policy1.disabled).toBe(false)
-    })
-    expect(policy2.disabled).toBe(true)
-    expect(presetAsk.disabled).toBe(true)
-
-    deferred.get("ag_2:full_access")?.resolve({
-      ...ag2,
-      permissionPolicy: "full_access",
-    })
-    await waitFor(() => {
-      expect(policy2.disabled).toBe(false)
-      expect(presetAsk.disabled).toBe(false)
-    })
-
-    // Batch apply disables every per-agent select until all settle.
-    fireEvent.click(presetAsk)
-    expect(policy1.disabled).toBe(true)
-    expect(policy2.disabled).toBe(true)
-    expect(tools1.disabled).toBe(true)
-    expect(tools2.disabled).toBe(true)
-
-    deferred.get("ag_1:ask")?.resolve({ ...ag1, permissionPolicy: "ask" })
-    deferred.get("ag_2:ask")?.resolve({ ...ag2, permissionPolicy: "ask" })
-    await waitFor(() => {
-      expect(policy1.disabled).toBe(false)
-      expect(policy2.disabled).toBe(false)
-      expect(tools1.disabled).toBe(false)
-      expect(tools2.disabled).toBe(false)
-    })
   })
 
   it("SettingsPluginsView reports plugin/probe errors per tab without empty copy and clears stale error on Re-probe", async () => {
@@ -4596,874 +3920,6 @@ describe("OnboardingView (Task 10)", () => {
   })
 })
 
-describe("TasksBoardView (Task 11)", () => {
-  function seedBoardStores(stores: ReturnType<typeof createWorkbenchStores>) {
-    stores.daemon.set(() => ({
-      endpoint: { url: "http://127.0.0.1:8787", label: "local" },
-      state: "online",
-      missedEvents: false,
-    }))
-
-    stores.applyEnvelope(
-      envelope("workspace.created", {
-        workspace: {
-          id: "ws_alpha",
-          name: "Alpha",
-          rootPath: "/tmp/alpha",
-          createdAt: "2026-12-24T00:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("workspace.created", {
-        workspace: {
-          id: "ws_beta",
-          name: "Beta",
-          rootPath: "/tmp/beta",
-          createdAt: "2026-12-24T00:01:00.000Z",
-        },
-      }),
-    )
-
-    // Active agent in Alpha + archived historical agent in Alpha
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_alpha_lead",
-          workspaceId: "ws_alpha",
-          name: "Claude Lead",
-          providerId: "claude-code",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_alpha_arch",
-          workspaceId: "ws_alpha",
-          name: "Legacy Codex",
-          providerId: "codex",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-          archivedAt: "2026-12-24T05:00:00.000Z",
-        },
-      }),
-    )
-    // Active agent in Beta
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_beta_lead",
-          workspaceId: "ws_beta",
-          name: "Pi Worker",
-          providerId: "pi",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-        },
-      }),
-    )
-
-    // Channels: Alpha group channel, Beta DM + group channel
-    stores.applyEnvelope(
-      envelope("channel.created", {
-        channel: {
-          id: "ch_alpha_main",
-          workspaceId: "ws_alpha",
-          kind: "channel",
-          name: "main",
-          leadAgentId: "ag_alpha_lead",
-          memberAgentIds: ["ag_alpha_lead", "ag_alpha_arch"],
-          maxAutoHops: 5,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("channel.created", {
-        channel: {
-          id: "ch_beta_dm",
-          workspaceId: "ws_beta",
-          kind: "dm",
-          name: "dm-pi",
-          leadAgentId: "ag_beta_lead",
-          memberAgentIds: ["ag_beta_lead"],
-          maxAutoHops: 5,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("channel.created", {
-        channel: {
-          id: "ch_beta_main",
-          workspaceId: "ws_beta",
-          kind: "channel",
-          name: "main",
-          leadAgentId: "ag_beta_lead",
-          memberAgentIds: ["ag_beta_lead"],
-          maxAutoHops: 5,
-        },
-      }),
-    )
-
-    // Worktree for child thread in Beta
-    stores.applyEnvelope(
-      envelope("worktree.created", {
-        worktree: {
-          id: "wt_beta_1",
-          workspaceId: "ws_beta",
-          repoPath: "/tmp/beta",
-          path: "/tmp/beta/.wt/feat-a",
-          branch: "feat/a",
-          status: "active",
-          createdAt: "2026-12-24T02:00:00.000Z",
-        },
-      }),
-    )
-
-    // 1) Alpha thread with pending gate + running turn -> Needs you ONLY
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_gate",
-          channelId: "ch_alpha_main",
-          workspaceId: "ws_alpha",
-          title: "Deploy migration",
-          createdAt: "2026-12-24T01:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("turn.started", {
-        turn: {
-          id: "tr_gate",
-          threadId: "th_gate",
-          memberSessionId: "ms_gate",
-          agentProfileId: "ag_alpha_lead",
-          triggerSequence: 1,
-          status: "running",
-          handedOff: false,
-          createdAt: "2026-12-24T01:01:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("gate.raised", {
-        gate: {
-          id: "gt_1",
-          workspaceId: "ws_alpha",
-          threadId: "th_gate",
-          turnId: "tr_gate",
-          kind: "permission",
-          title: "Run database migration",
-          payload: { command: "pnpm db:migrate" },
-          status: "pending",
-          createdAt: "2026-12-24T01:02:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("message.appended", {
-        message: {
-          id: "msg_gate",
-          threadId: "th_gate",
-          sequence: 1,
-          authorType: "agent",
-          authorLabel: "Claude Lead",
-          agentProfileId: "ag_alpha_lead",
-          body: "Ready to apply pending schema changes.",
-          hopCount: 0,
-          createdAt: "2026-12-24T01:01:30.000Z",
-        },
-      }),
-    )
-
-    // 2) Beta DM thread with running turn -> Running
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_run",
-          channelId: "ch_beta_dm",
-          workspaceId: "ws_beta",
-          title: "Fix flaky parser",
-          createdAt: "2026-12-24T02:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("turn.started", {
-        turn: {
-          id: "tr_run",
-          threadId: "th_run",
-          memberSessionId: "ms_run",
-          agentProfileId: "ag_beta_lead",
-          triggerSequence: 1,
-          status: "running",
-          handedOff: false,
-          createdAt: "2026-12-24T02:01:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("message.appended", {
-        message: {
-          id: "msg_run",
-          threadId: "th_run",
-          sequence: 1,
-          authorType: "agent",
-          authorLabel: "Pi Worker",
-          agentProfileId: "ag_beta_lead",
-          body: "Reproducing test failure in lexer.",
-          hopCount: 0,
-          createdAt: "2026-12-24T02:01:15.000Z",
-        },
-      }),
-    )
-
-    // 3) Alpha older completed thread with archived agent -> Done (older)
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_done_old",
-          channelId: "ch_alpha_main",
-          workspaceId: "ws_alpha",
-          title: "Audit dependencies",
-          createdAt: "2026-12-24T00:30:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("turn.completed", {
-        turn: {
-          id: "tr_done_old",
-          threadId: "th_done_old",
-          memberSessionId: "ms_done_old",
-          agentProfileId: "ag_alpha_arch",
-          triggerSequence: 1,
-          status: "completed",
-          completedReply: "All dependencies verified.",
-          handedOff: false,
-          createdAt: "2026-12-24T00:31:00.000Z",
-          completedAt: "2026-12-24T00:35:00.000Z",
-        },
-      }),
-    )
-
-    // 4) Beta newer child worktree thread -> Done (newest first)
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_done_child",
-          channelId: "ch_beta_main",
-          workspaceId: "ws_beta",
-          parentThreadId: "th_beta_root",
-          worktreeId: "wt_beta_1",
-          title: "Implement feature A",
-          createdAt: "2026-12-24T03:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("turn.completed", {
-        turn: {
-          id: "tr_done_child",
-          threadId: "th_done_child",
-          memberSessionId: "ms_done_child",
-          agentProfileId: "ag_beta_lead",
-          triggerSequence: 1,
-          status: "completed",
-          handedOff: false,
-          createdAt: "2026-12-24T03:01:00.000Z",
-          completedAt: "2026-12-24T03:10:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("message.appended", {
-        message: {
-          id: "msg_done_child",
-          threadId: "th_done_child",
-          sequence: 1,
-          authorType: "agent",
-          authorLabel: "Pi Worker",
-          agentProfileId: "ag_beta_lead",
-          body: "Feature A implemented and tested.",
-          hopCount: 0,
-          createdAt: "2026-12-24T03:10:00.000Z",
-        },
-      }),
-    )
-
-    // 5) Failed thread -> excluded from Needs you / Running / Done
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_failed",
-          channelId: "ch_alpha_main",
-          workspaceId: "ws_alpha",
-          title: "Broken build",
-          createdAt: "2026-12-24T04:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("turn.completed", {
-        turn: {
-          id: "tr_failed",
-          threadId: "th_failed",
-          memberSessionId: "ms_failed",
-          agentProfileId: "ag_alpha_lead",
-          triggerSequence: 1,
-          status: "failed",
-          handedOff: false,
-          createdAt: "2026-12-24T04:01:00.000Z",
-          completedAt: "2026-12-24T04:02:00.000Z",
-        },
-      }),
-    )
-  }
-
-  it("renders project-grouped collapsible list, accurate counts, newest-first Done ordering, status filter, and Project filter", () => {
-    const stores = createWorkbenchStores()
-    seedBoardStores(stores)
-    const client = mockClient()
-    const nav = new NavService(stores)
-    nav.setRoute({ kind: "tasks" })
-
-    render(
-      <AppProvider client={client} nav={nav} stores={stores}>
-        <WorkbenchShell />
-      </AppProvider>,
-    )
-
-    expect(screen.getByTestId("tasks-board-view")).toBeTruthy()
-    expect(screen.getByTestId("tasks-total-count").textContent).toBe("4")
-    expect(screen.getByTestId("tasks-summary-needs-you").textContent).toContain(
-      "1",
-    )
-    expect(screen.getByTestId("tasks-summary-running").textContent).toContain(
-      "1",
-    )
-
-    // Needs you excludes duplicate placement in Running; each card lives under its project group
-    const alphaGroup = screen.getByTestId("tasks-group-ws_alpha")
-    const betaGroup = screen.getByTestId("tasks-group-ws_beta")
-    const gateCard = screen.getByTestId("task-card-th_gate")
-    const runCard = screen.getByTestId("task-card-th_run")
-    expect(alphaGroup.contains(gateCard)).toBe(true)
-    expect(gateCard.getAttribute("data-status")).toBe("needs-you")
-    expect(screen.getAllByTestId("task-card-th_gate")).toHaveLength(1)
-    expect(betaGroup.contains(runCard)).toBe(true)
-    expect(runCard.getAttribute("data-status")).toBe("running")
-    expect(screen.queryByTestId("task-card-th_failed")).toBeNull()
-
-    // Status filter: Done shows only completed cards ordered newest first (th_done_child before th_done_old)
-    fireEvent.click(screen.getByRole("tab", { name: /^Done/ }))
-    expect(screen.queryByTestId("task-card-th_gate")).toBeNull()
-    expect(screen.queryByTestId("task-card-th_run")).toBeNull()
-    const doneCards = screen
-      .getAllByTestId(/^task-card-/)
-      .map((el) => el.getAttribute("data-testid"))
-    expect(doneCards).toEqual([
-      "task-card-th_done_child",
-      "task-card-th_done_old",
-    ])
-    for (const el of screen.getAllByTestId(/^task-card-/)) {
-      expect(el.getAttribute("data-status")).toBe("done")
-    }
-
-    // Status filter: Active shows only needs-you and running cards
-    fireEvent.click(screen.getByRole("tab", { name: /^Active/ }))
-    expect(screen.getByTestId("task-card-th_gate")).toBeTruthy()
-    expect(screen.getByTestId("task-card-th_run")).toBeTruthy()
-    expect(screen.queryByTestId("task-card-th_done_child")).toBeNull()
-    expect(screen.queryByTestId("task-card-th_done_old")).toBeNull()
-
-    // Reset status filter to All
-    fireEvent.click(screen.getByRole("tab", { name: /^All/ }))
-
-    // Project filter combobox narrows to Beta
-    expect(
-      screen.getByTestId("tasks-project-filter").getAttribute("data-value"),
-    ).toBe("all")
-    pickSelectOption("tasks-project-filter", "ws_beta")
-    expect(
-      screen.getByTestId("tasks-project-filter").getAttribute("data-value"),
-    ).toBe("ws_beta")
-    expect(screen.getByTestId("tasks-total-count").textContent).toBe("2")
-    expect(screen.queryByTestId("tasks-summary-needs-you")).toBeNull()
-    expect(screen.getByTestId("tasks-summary-running").textContent).toContain(
-      "1",
-    )
-    expect(screen.queryByTestId("tasks-group-ws_alpha")).toBeNull()
-    expect(screen.getByTestId("tasks-group-ws_beta")).toBeTruthy()
-    expect(screen.queryByTestId("task-card-th_gate")).toBeNull()
-    expect(screen.queryByTestId("task-card-th_done_old")).toBeNull()
-    expect(screen.getByTestId("task-card-th_run")).toBeTruthy()
-    expect(screen.getByTestId("task-card-th_done_child")).toBeTruthy()
-
-    // Collapsing and expanding project group hides/restores its rows
-    fireEvent.click(screen.getByTestId("tasks-group-toggle-ws_beta"))
-    expect(screen.queryByTestId("task-card-th_run")).toBeNull()
-    fireEvent.click(screen.getByTestId("tasks-group-toggle-ws_beta"))
-    expect(screen.getByTestId("task-card-th_run")).toBeTruthy()
-
-    // Reset project filter to All
-    pickSelectOption("tasks-project-filter", "all")
-    expect(screen.getByTestId("tasks-total-count").textContent).toBe("4")
-    expect(screen.getByTestId("tasks-summary-needs-you").textContent).toContain(
-      "1",
-    )
-    expect(screen.getByTestId("tasks-group-ws_alpha")).toBeTruthy()
-    expect(screen.getByTestId("tasks-group-ws_beta")).toBeTruthy()
-  })
-
-  it("opens slide-over preview, resolves gate with double-submit & error guards, and keeps archived agents visible", async () => {
-    const stores = createWorkbenchStores()
-    seedBoardStores(stores)
-    const client = mockClient()
-
-    let rejectResolve!: (err: Error) => void
-    let resolveGate!: (val: unknown) => void
-    let mode: "fail" | "deferred-fail" | "succeed" = "fail"
-    client.call.mockImplementation((method: string) => {
-      if (method === "gate.resolve") {
-        if (mode === "fail") {
-          return Promise.reject(new Error("gate conflict"))
-        }
-        if (mode === "deferred-fail") {
-          return new Promise((_, reject) => {
-            rejectResolve = reject
-          })
-        }
-        return new Promise((resolve) => {
-          resolveGate = resolve
-        })
-      }
-      return Promise.resolve({})
-    })
-
-    renderApp(stores, client, <TasksBoardView />)
-
-    // Click Needs you card -> preview opens with AgentAvatar md + snippet
-    fireEvent.click(screen.getByTestId("task-card-th_gate"))
-    const panel = screen.getByTestId("task-preview-panel")
-    expect(
-      panel
-        .querySelector('[data-testid="agent-avatar"]')
-        ?.getAttribute("data-size"),
-    ).toBe("md")
-    expect(screen.getByTestId("task-preview-snippet").textContent).toContain(
-      "Ready to apply pending schema changes.",
-    )
-    expect(screen.getByTestId("task-preview-gate").textContent).toContain(
-      "pnpm db:migrate",
-    )
-
-    // Failure keeps gate pending and renders inline error
-    fireEvent.click(screen.getByTestId("task-preview-approve"))
-    await waitFor(() => {
-      expect(screen.getByTestId("task-preview-error").textContent).toContain(
-        "gate conflict",
-      )
-    })
-    expect(stores.gate.getSnapshot().find((g) => g.id === "gt_1")?.status).toBe(
-      "pending",
-    )
-
-    // Stale selection guard: start Approve, switch to archived-agent Done card, then reject
-    mode = "deferred-fail"
-    fireEvent.click(screen.getByTestId("task-preview-approve"))
-    fireEvent.click(screen.getByTestId("task-card-th_done_old"))
-    expect(screen.getByTestId("task-preview-panel").textContent).toContain(
-      "Legacy Codex",
-    )
-    expect(screen.getByTestId("task-preview-panel").textContent).toContain(
-      en.archived,
-    )
-    expect(screen.getByTestId("task-preview-snippet").textContent).toContain(
-      "All dependencies verified.",
-    )
-
-    rejectResolve(new Error("stale failure"))
-    await waitFor(() => {
-      expect(screen.queryByTestId("task-preview-error")).toBeNull()
-    })
-
-    // Switch back to th_gate: in-flight cleared, click Approve -> disabled while in-flight, double-click ignored
-    mode = "succeed"
-    fireEvent.click(screen.getByTestId("task-card-th_gate"))
-    await waitFor(() => {
-      expect(
-        (screen.getByTestId("task-preview-approve") as HTMLButtonElement)
-          .disabled,
-      ).toBe(false)
-    })
-    const callsBefore = client.call.mock.calls.length
-    const approveBtn = screen.getByTestId(
-      "task-preview-approve",
-    ) as HTMLButtonElement
-    fireEvent.click(approveBtn)
-    expect(approveBtn.disabled).toBe(true)
-    expect(
-      (screen.getByTestId("task-preview-deny") as HTMLButtonElement).disabled,
-    ).toBe(true)
-    fireEvent.click(approveBtn)
-    expect(client.call.mock.calls.length).toBe(callsBefore + 1)
-
-    const existingGate = stores.gate.getSnapshot().find((g) => g.id === "gt_1")
-    resolveGate({
-      ...existingGate,
-      status: "resolved",
-      resolution: { outcome: "approved" },
-      resolvedBy: "human",
-      resolvedAt: NOW,
-    })
-
-    await waitFor(() => {
-      expect(
-        stores.gate.getSnapshot().find((g) => g.id === "gt_1")?.status,
-      ).toBe("resolved")
-    })
-    expect(screen.queryByTestId("tasks-summary-needs-you")).toBeNull()
-    expect(screen.getByTestId("tasks-summary-running").textContent).toContain(
-      "2",
-    )
-    const updatedGateCard = screen.getByTestId("task-card-th_gate")
-    expect(updatedGateCard.getAttribute("data-status")).toBe("running")
-    expect(
-      screen.getByTestId("tasks-group-ws_alpha").contains(updatedGateCard),
-    ).toBe(true)
-  })
-
-  it("renders a Needs you navigation action instead of Approve/Deny for question gates", () => {
-    const stores = createWorkbenchStores()
-    seedBoardStores(stores)
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_question",
-          channelId: "ch_alpha_main",
-          workspaceId: "ws_alpha",
-          title: "Pick strategy",
-          createdAt: "2026-12-24T03:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("gate.raised", {
-        gate: {
-          id: "gt_q",
-          workspaceId: "ws_alpha",
-          threadId: "th_question",
-          kind: "question",
-          title: "Choose rollout strategy",
-          payload: {
-            question: "Which strategy?",
-            options: ["Canary", "Blue/Green"],
-          },
-          status: "pending",
-          createdAt: "2026-12-24T03:01:00.000Z",
-        },
-      }),
-    )
-    const client = mockClient()
-    const nav = new NavService(stores)
-    nav.setRoute({ kind: "tasks" })
-
-    render(
-      <AppProvider client={client} nav={nav} stores={stores}>
-        <WorkbenchShell />
-      </AppProvider>,
-    )
-
-    fireEvent.click(screen.getByTestId("task-card-th_question"))
-    expect(screen.queryByTestId("task-preview-approve")).toBeNull()
-    expect(screen.queryByTestId("task-preview-deny")).toBeNull()
-    const answerBtn = screen.getByTestId("task-preview-answer")
-    expect(answerBtn.textContent).toBe(en.needsYou)
-    fireEvent.click(answerBtn)
-    expect(nav.route.getSnapshot()).toEqual({ kind: "needs-you" })
-    expect(client.call).not.toHaveBeenCalledWith(
-      "gate.resolve",
-      expect.anything(),
-    )
-  })
-
-  it("stops running thread via channels.stopThread, opens Diff inspector, and jumps to DM vs Channel threads", async () => {
-    const stores = createWorkbenchStores()
-    seedBoardStores(stores)
-    const client = mockClient()
-    let failStop = true
-    client.call.mockImplementation(async (method: string) => {
-      if (method === "channels.stopThread" && failStop) {
-        throw new Error("stop failed")
-      }
-      if (method === "worktree.diff") {
-        return "+added line"
-      }
-      return {}
-    })
-
-    const nav = new NavService(stores)
-    nav.setRoute({ kind: "tasks" })
-
-    render(
-      <AppProvider client={client} nav={nav} stores={stores}>
-        <WorkbenchShell />
-      </AppProvider>,
-    )
-
-    // Running DM card: Stop error surfaces cleanly, then succeeds
-    fireEvent.click(screen.getByTestId("task-card-th_run"))
-    fireEvent.click(screen.getByTestId("task-preview-stop"))
-    await waitFor(() => {
-      expect(screen.getByTestId("task-preview-error").textContent).toContain(
-        "stop failed",
-      )
-    })
-
-    failStop = false
-    fireEvent.click(screen.getByTestId("task-preview-stop"))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("channels.stopThread", {
-        threadId: "th_run",
-      })
-    })
-    expect(screen.queryByTestId("task-preview-error")).toBeNull()
-
-    // Child worktree Done card: Open Diff opens Diff inspector, Open thread navigates to channel
-    fireEvent.click(screen.getByTestId("task-card-th_done_child"))
-    fireEvent.click(screen.getByTestId("task-preview-open-diff"))
-    expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
-    expect(screen.getByTestId("diff-drawer").textContent).toContain("wt/feat-a")
-    expect(client.call).toHaveBeenCalledWith("worktree.diff", {
-      worktreePath: "/tmp/beta/.wt/feat-a",
-    })
-
-    fireEvent.click(screen.getByTestId("task-preview-open-thread"))
-    expect(nav.route.getSnapshot()).toEqual({
-      kind: "channel",
-      channelId: "ch_beta_main",
-      threadId: "th_done_child",
-    })
-
-    // Navigate back to Tasks, pick DM card, Open thread navigates to dm route
-    fireEvent.click(screen.getByTestId("nav-tasks"))
-    fireEvent.click(screen.getByTestId("task-card-th_run"))
-    fireEvent.click(screen.getByTestId("task-preview-open-thread"))
-    expect(nav.route.getSnapshot()).toEqual({
-      kind: "dm",
-      channelId: "ch_beta_dm",
-      threadId: "th_run",
-    })
-  })
-})
-
-describe("HandoffsView / DelegationsView (Task 12)", () => {
-  function seedDelegationStores(
-    stores: ReturnType<typeof createWorkbenchStores>,
-  ) {
-    stores.applyEnvelope(
-      envelope("workspace.created", {
-        workspace: {
-          id: "ws_1",
-          name: "alpha",
-          rootPath: "/tmp/alpha",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_1",
-          workspaceId: "ws_1",
-          name: "claude",
-          providerId: "claude-code",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_2",
-          workspaceId: "ws_1",
-          name: "codex",
-          providerId: "codex",
-          permissionPolicy: "accept_edits",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("channel.created", {
-        channel: {
-          id: "ch_1",
-          workspaceId: "ws_1",
-          kind: "channel",
-          name: "main",
-          leadAgentId: "ag_1",
-          memberAgentIds: ["ag_1", "ag_2"],
-          maxAutoHops: 5,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_parent",
-          channelId: "ch_1",
-          workspaceId: "ws_1",
-          title: "Fix retry loop",
-          createdAt: "2026-12-24T00:00:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_empty",
-          channelId: "ch_1",
-          workspaceId: "ws_1",
-          title: "Quick status check",
-          createdAt: "2026-12-24T00:01:00.000Z",
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("worktree.created", {
-        worktree: {
-          id: "wt_sub",
-          workspaceId: "ws_1",
-          repoPath: "/tmp/alpha",
-          path: "/tmp/alpha/.heph/wt-sub",
-          branch: "heph/sub-1",
-          status: "active",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("thread.created", {
-        thread: {
-          id: "th_child_1",
-          channelId: "ch_1",
-          workspaceId: "ws_1",
-          parentThreadId: "th_parent",
-          relationshipToParent: "subagent",
-          title: "Verify retry tests",
-          worktreeId: "wt_sub",
-          createdAt: "2026-12-24T00:00:02.000Z",
-        },
-      }),
-    )
-    stores.delegatedTask.set(() => [
-      {
-        id: "dt_1",
-        workspaceId: "ws_1",
-        parentThreadId: "th_parent",
-        childThreadId: "th_child_1",
-        targetAgentProfileId: "ag_2",
-        title: "Verify retry tests",
-        prompt: "Run unit tests for retry backoff",
-        isolation: "worktree",
-        mode: "async",
-        status: "waiting_question",
-        completionWake: "always",
-        permissionPolicy: "accept_edits",
-        worktreeId: "wt_sub",
-        handoffVersion: 1,
-        createdAt: "2026-12-24T00:00:02.000Z",
-        updatedAt: "2026-12-24T00:00:05.000Z",
-      },
-    ])
-    stores.delegatedQuestion.set(() => [
-      {
-        id: "dq_1",
-        workspaceId: "ws_1",
-        taskId: "dt_1",
-        parentThreadId: "th_parent",
-        childThreadId: "th_child_1",
-        question: "Should retries cap at 5s or 30s?",
-        status: "pending",
-        createdAt: "2026-12-24T00:00:05.000Z",
-      },
-    ])
-  }
-
-  it("toggles Thread | Delegations, renders task cards, worktree badge, question banner, and cancels active tasks", async () => {
-    const stores = createWorkbenchStores()
-    seedDelegationStores(stores)
-    const client = mockClient()
-    client.call.mockResolvedValue({ status: "cancelled" })
-    const nav = new NavService(stores)
-    nav.setRoute({ kind: "channel", channelId: "ch_1", threadId: "th_parent" })
-
-    const { rerender } = render(
-      <AppProvider client={client} nav={nav} stores={stores}>
-        <ChannelThreadView channelId="ch_1" threadId="th_parent" />
-      </AppProvider>,
-    )
-
-    expect(screen.queryByTestId("delegations-view")).toBeNull()
-    expect(screen.getByTestId("channel-view-toggle")).toBeTruthy()
-
-    const delegationsTab = screen.getByRole("tab", { name: /^Delegations/ })
-    expect(delegationsTab.textContent).toContain("1")
-    fireEvent.click(delegationsTab)
-    expect(screen.getByTestId("delegations-view")).toBeTruthy()
-
-    const card = screen.getByTestId("delegation-card-dt_1")
-    expect(card.textContent).toContain("Verify retry tests")
-    expect(card.textContent).toContain("codex")
-    expect(card.textContent).toContain("wt/heph/sub-1")
-    expect(
-      screen.getByTestId("delegation-question-dt_1").textContent,
-    ).toContain("Should retries cap at 5s or 30s?")
-
-    fireEvent.click(screen.getByTestId("delegation-cancel-dt_1"))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("delegation.cancel", {
-        taskId: "dt_1",
-      })
-    })
-
-    // Switching back to Thread hides delegations view; switching threads resets view mode.
-    fireEvent.click(screen.getByRole("tab", { name: en.threadLabel }))
-    expect(screen.queryByTestId("delegations-view")).toBeNull()
-
-    fireEvent.click(screen.getByRole("tab", { name: /^Delegations/ }))
-    expect(screen.getByTestId("delegations-view")).toBeTruthy()
-    rerender(
-      <AppProvider client={client} nav={nav} stores={stores}>
-        <ChannelThreadView channelId="ch_1" threadId="th_empty" />
-      </AppProvider>,
-    )
-    expect(screen.queryByTestId("delegations-view")).toBeNull()
-    expect(screen.queryByTestId("delegations-empty")).toBeNull()
-  })
-
-  it("renders clean empty state in DelegationsView when a thread has no delegated tasks", () => {
-    const stores = createWorkbenchStores()
-    seedDelegationStores(stores)
-    const client = mockClient()
-
-    renderApp(
-      stores,
-      client,
-      <HandoffsView channelId="ch_1" threadId="th_empty" />,
-    )
-
-    expect(screen.getByTestId("delegations-empty").textContent).toContain(
-      en.noDelegations,
-    )
-    expect(screen.queryByTestId("delegations-view")).toBeNull()
-  })
-})
-
 describe("Batch 2 UI & functional fixes", () => {
   it("merges ACP tool events by toolCallId and renders real names, shortened paths, and thinking text", () => {
     const events = [
@@ -5527,24 +3983,6 @@ describe("Batch 2 UI & functional fixes", () => {
       },
     ])
 
-    expect(summarizeActivityEvent(events[0])).toEqual({
-      title: "thinking",
-      detail: "Checking repository layout",
-    })
-    expect(
-      summarizeActivityEvent({
-        id: "ev_dup",
-        turnId: "turn_acp",
-        sequence: 5,
-        kind: "tool_call",
-        payload: { kind: "read", summary: "read" },
-        createdAt: NOW,
-      }),
-    ).toEqual({
-      title: "read",
-      detail: null,
-    })
-
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel" })
     stores.turnEvent.set(() => events)
@@ -5578,17 +4016,9 @@ describe("Batch 2 UI & functional fixes", () => {
     expect(row.textContent).not.toContain("tool_call")
     expect(row.textContent).not.toContain("tool_result")
     stream.unmount()
-
-    renderApp(stores, client, <ActivityDrawer threadId="th_1" />)
-    expect(screen.getByTestId("activity-event-ev_1").textContent).toContain(
-      "Checking repository layout",
-    )
-    expect(screen.getByTestId("activity-event-ev_3").textContent).toContain(
-      "src/app.ts",
-    )
   })
 
-  it("renders nested bold code, horizontal rules, nested bullets, and strips Markdown on TasksBoardView cards", () => {
+  it("renders nested bold code, horizontal rules, nested bullets, and strips Markdown", () => {
     const sample = [
       "### Summary",
       "**训练框架 `jaxtrainer/`** ready",
@@ -5613,50 +4043,6 @@ describe("Batch 2 UI & functional fixes", () => {
     expect(
       stripMarkdown("### Hi\n**bold `foo_bar`**\n---\n- item 1\n1. item 2"),
     ).toBe("Hi bold foo_bar item 1 item 2")
-
-    const stores = createWorkbenchStores()
-    seedStores(stores, { channelKind: "channel" })
-    stores.turn.set(() => [
-      {
-        id: "turn_done_md",
-        threadId: "th_1",
-        memberSessionId: "ms_1",
-        agentProfileId: "ag_1",
-        triggerMessageId: "msg_1",
-        triggerSequence: 1,
-        status: "completed",
-        handedOff: false,
-        createdAt: NOW,
-        completedAt: NOW,
-      },
-    ])
-    stores.message.set((prev) => [
-      ...prev,
-      {
-        id: "msg_md",
-        threadId: "th_1",
-        sequence: 3,
-        authorType: "agent",
-        authorLabel: "claude",
-        agentProfileId: "ag_1",
-        body: sample,
-        hopCount: 0,
-        createdAt: NOW,
-      },
-    ])
-
-    renderApp(stores, mockClient(), <TasksBoardView />)
-    const card = screen.getByTestId("task-card-th_1")
-    expect(card.textContent).not.toContain("###")
-    expect(card.textContent).not.toContain("**")
-    expect(card.textContent).toContain("jaxtrainer/")
-
-    fireEvent.click(card)
-    const preview = screen.getByTestId("task-preview-snippet")
-    expect(preview.querySelector("strong code")?.textContent).toBe(
-      "jaxtrainer/",
-    )
-    expect(preview.querySelector("hr")).toBeTruthy()
   })
 
   it("auto-closes ResizableInspector on non-thread route transitions while keeping Open Diff on Needs you", async () => {
@@ -5677,7 +4063,7 @@ describe("Batch 2 UI & functional fixes", () => {
       screen.getByTestId("inspector-close").getAttribute("aria-label"),
     ).toBe(en.close)
 
-    fireEvent.click(screen.getByTestId("nav-tasks"))
+    fireEvent.click(screen.getByTestId("nav-new-conversation"))
     await waitFor(() => {
       expect(screen.queryByTestId("resizable-inspector")).toBeNull()
     })
@@ -5686,7 +4072,7 @@ describe("Batch 2 UI & functional fixes", () => {
     fireEvent.click(screen.getByRole("button", { name: en.openDiff }))
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
 
-    fireEvent.click(screen.getByTestId("nav-tasks"))
+    fireEvent.click(screen.getByTestId("nav-new-conversation"))
     await waitFor(() => {
       expect(screen.queryByTestId("resizable-inspector")).toBeNull()
     })
@@ -5717,7 +4103,11 @@ describe("Batch 2 UI & functional fixes", () => {
       createdAt: NOW,
     })
 
-    const dm = renderApp(stores, client, <DmView channelId="ch_1" />)
+    const dm = renderApp(
+      stores,
+      client,
+      <ChannelThreadView channelId="ch_1" threadId="th_1" />,
+    )
     expect(screen.queryByTestId("composer-member-ag_1")).toBeNull()
     dm.unmount()
 
@@ -5795,137 +4185,7 @@ describe("Batch 2 UI & functional fixes", () => {
     })
   })
 
-  it("falls back from DM channelId to mainChannel and hides Reset when unmodified in ProjectTeamPanel", async () => {
-    const stores = createWorkbenchStores()
-    stores.applyEnvelope(
-      envelope("workspace.created", {
-        workspace: {
-          id: "ws_1",
-          name: "alpha",
-          rootPath: "/tmp/alpha",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_template.created", {
-        agentTemplate: {
-          id: "tpl_arch",
-          name: "Architect",
-          providerId: "claude-code",
-          description: "System architect",
-          systemPrompt: "Think before coding.",
-          permissionPolicy: "ask",
-          hostToolsPolicy: "agent",
-          createdAt: NOW,
-          updatedAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_lead",
-          workspaceId: "ws_1",
-          templateId: "tpl_arch",
-          name: "Architect",
-          providerId: "claude-code",
-          description: "System architect",
-          systemPrompt: "Think before coding.",
-          permissionPolicy: "ask",
-          hostToolsPolicy: "agent",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("agent_profile.added", {
-        agentProfile: {
-          id: "ag_peer",
-          workspaceId: "ws_1",
-          name: "codex",
-          providerId: "codex",
-          permissionPolicy: "ask",
-          createdAt: NOW,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("channel.created", {
-        channel: {
-          id: "ch_main",
-          workspaceId: "ws_1",
-          kind: "channel",
-          name: "main",
-          leadAgentId: "ag_lead",
-          memberAgentIds: ["ag_lead", "ag_peer"],
-          maxAutoHops: 5,
-        },
-      }),
-    )
-    stores.applyEnvelope(
-      envelope("channel.created", {
-        channel: {
-          id: "ch_dm_1",
-          workspaceId: "ws_1",
-          kind: "dm",
-          name: "dm-codex",
-          leadAgentId: "ag_peer",
-          memberAgentIds: ["ag_peer"],
-          maxAutoHops: 5,
-        },
-      }),
-    )
-    const client = mockClient()
-    client.call.mockImplementation(async (method: string, params: unknown) => ({
-      ...stores.channel.getSnapshot().find((c) => c.id === "ch_main"),
-      ...(params as Record<string, unknown>),
-      method,
-    }))
-
-    renderApp(
-      stores,
-      client,
-      <ProjectTeamPanel channelId="ch_dm_1" workspaceId="ws_1" />,
-    )
-
-    // Lead matches mainChannel (ag_lead), not DM lead (ag_peer).
-    expect(screen.getByTestId("team-member-ag_lead").textContent).toContain(
-      en.lead,
-    )
-    fireEvent.click(screen.getByTestId("team-member-ag_lead"))
-    expect(
-      screen.getByTestId("team-save-ag_lead").hasAttribute("disabled"),
-    ).toBe(true)
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-    expect(
-      screen.queryByRole("menuitem", { name: en.resetFromTemplate }),
-    ).toBeNull()
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-
-    // Modifying draft reveals Reset from template.
-    fireEvent.change(screen.getByTestId("team-prompt-ag_lead"), {
-      target: { value: "Modified prompt" },
-    })
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-    expect(
-      screen.getByRole("menuitem", { name: en.resetFromTemplate }),
-    ).toBeTruthy()
-    fireEvent.click(screen.getByTestId("team-member-more-ag_lead"))
-
-    // Reassigning Lead targets mainChannel, never the DM channel.
-    fireEvent.click(screen.getByTestId("team-member-ag_peer"))
-    fireEvent.click(screen.getByTestId("team-member-more-ag_peer"))
-    fireEvent.click(screen.getByRole("menuitem", { name: en.setLead }))
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("channel.reassignLead", {
-        channelId: "ch_main",
-        leadAgentId: "ag_peer",
-      })
-    })
-  })
-
-  it("opens a sidebar DM from Tasks and disables Stop when idle", async () => {
+  it("opens a sidebar DM from Needs you and disables Stop when idle", async () => {
     const stores = createWorkbenchStores()
     stores.applyEnvelope(
       envelope("workspace.created", {
@@ -6012,11 +4272,11 @@ describe("Batch 2 UI & functional fixes", () => {
     const client = mockClient()
     renderApp(stores, client, <WorkbenchShell />)
 
-    fireEvent.click(screen.getByTestId("nav-tasks"))
+    fireEvent.click(screen.getByTestId("nav-needs-you"))
     expect(screen.getByTestId("nav-channel-ch_main").textContent).toContain(
       "main",
     )
-    fireEvent.click(screen.getByTestId("nav-tasks"))
+    fireEvent.click(screen.getByTestId("nav-needs-you"))
     fireEvent.click(screen.getByTestId("nav-channel-ch_dm_peer"))
 
     // Idle DM thread -> Stop button is disabled.
@@ -6531,7 +4791,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       expect(screen.getByText("src/a.ts")).toBeTruthy()
       expect(screen.getByText("src/b.ts")).toBeTruthy()
     })
-    const fileBtn = screen.getByRole("button", { name: /src\/a\.ts/ })
+    const fileBtn = screen.getByRole("button", { name: /^src\/a\.ts/ })
     expect(fileBtn.getAttribute("aria-expanded")).toBe("true")
     fireEvent.click(fileBtn)
     expect(fileBtn.getAttribute("aria-expanded")).toBe("false")
@@ -6542,13 +4802,13 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       expect(calls).toBe(2)
       expect(
         screen
-          .getByRole("button", { name: /src\/a\.ts/ })
+          .getByRole("button", { name: /^src\/a\.ts/ })
           .getAttribute("aria-expanded"),
       ).toBe("false")
     })
   })
 
-  it("renders DmView multi-thread tabs and forks threads from ChannelThreadView", async () => {
+  it("renders ChannelThreadView multi-thread tabs and forks threads from ChannelThreadView", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel" })
     stores.applyEnvelope(
@@ -6620,12 +4880,12 @@ describe("Wave 1 & 2 polish and interactive features", () => {
 
     const dmRender = render(
       <AppProvider client={client} nav={nav} stores={stores}>
-        <DmView channelId="ch_dm" threadId="th_dm_2" />
+        <ChannelThreadView channelId="ch_dm" threadId="th_dm_2" />
       </AppProvider>,
     )
     fireEvent.click(screen.getByTestId("thread-tab-th_dm_1"))
     expect(nav.route.getSnapshot()).toEqual({
-      kind: "dm",
+      kind: "channel",
       channelId: "ch_dm",
       threadId: "th_dm_1",
     })

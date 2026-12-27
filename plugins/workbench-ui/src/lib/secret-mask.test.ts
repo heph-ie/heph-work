@@ -9,15 +9,18 @@ import {
 import { createElement } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { en } from "../i18n/en.js"
+import { createWorkbenchStores } from "../stores.js"
 import { SettingsAcpAgentsView } from "../views/SettingsAcpAgentsView.js"
 import { maskSensitiveConfig, secretMask } from "./secret-mask.js"
 
 const call = vi.fn()
 const client = { call }
+const stores = createWorkbenchStores()
 vi.mock("../components/SheetHeader.js", () => ({ SheetHeader: () => null }))
 vi.mock("../app-context.js", () => ({
   useApp: () => ({
     client,
+    stores,
     preferences: {},
     locale: "en",
     t: en,
@@ -92,6 +95,7 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
   const agents = ["codex", "claude"].map((id) => ({
     id,
     label: id,
+    nativeConfigPath: `/tmp/${id}.toml`,
     enabled: true,
     available: true,
     hostToolsPolicy: "auto",
@@ -101,18 +105,28 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
     if (method === "acp.readNativeConfig")
       return { content: `password=${params.id}-private`, exists: true }
   })
-  const { container } = render(createElement(SettingsAcpAgentsView))
+  render(createElement(SettingsAcpAgentsView))
   const preview = () => screen.findByTestId("acp-native-config-preview")
   const reveal = () =>
     fireEvent.click(screen.getByTestId("acp-native-config-reveal"))
   const editor = () =>
-    screen.getByLabelText<HTMLTextAreaElement>(en.nativeConfigFile)
+    screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: en.nativeConfigFile,
+    })
   const save = () => screen.getByTestId("save-native-config-button")
+  fireEvent.click(await screen.findByTestId("acp-agent-toggle-codex"))
+  expect(call.mock.calls.map(([method]) => method)).toEqual([
+    "acp.listAgentsConfig",
+  ])
+  fireEvent.click(screen.getByTestId("acp-native-config-toggle"))
   expect((await preview()).textContent).toBe(`password=${secretMask}`)
-  expect(container.innerHTML).not.toContain("codex-private")
-  expect(screen.queryByLabelText(en.nativeConfigFile)).toBeNull()
+  expect(call).toHaveBeenCalledWith("acp.readNativeConfig", { id: "codex" })
+  expect(document.body.innerHTML).not.toContain("codex-private")
+  expect(
+    screen.queryByRole("textbox", { name: en.nativeConfigFile }),
+  ).toBeNull()
   expect(screen.queryByTestId("save-native-config-button")).toBeNull()
-  fireEvent.click(screen.getByText(en.copy))
+  fireEvent.click(screen.getByText(en.copyMasked))
   expect(writeText).toHaveBeenCalledWith(`password=${secretMask}`)
   await waitFor(() =>
     expect(
@@ -137,8 +151,13 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
     content,
   })
   reveal()
-  fireEvent.click(screen.getByTestId("acp-agent-item-claude"))
-  expect(screen.queryByLabelText(en.nativeConfigFile)).toBeNull()
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
+  expect(screen.queryByRole("dialog")).toBeNull()
+  fireEvent.click(screen.getByTestId("acp-agent-toggle-claude"))
+  fireEvent.click(screen.getByTestId("acp-native-config-toggle"))
+  expect(
+    screen.queryByRole("textbox", { name: en.nativeConfigFile }),
+  ).toBeNull()
   await preview()
-  expect(container.innerHTML).not.toContain("-private")
+  expect(document.body.innerHTML).not.toContain("-private")
 })

@@ -15,15 +15,28 @@ export class NavService {
     this.mainView = createStore<string | null>(null)
   }
 
-  setRoute(route: MainRoute | null): void {
+  setRoute(route: MainRoute | LegacyRoute | null): void {
+    if (route?.kind === "dm") {
+      this.route.set(() => ({
+        kind: "channel",
+        channelId: route.channelId,
+        threadId: route.threadId ?? this.defaultThread(route.channelId) ?? "",
+      }))
+      return
+    }
+    if (route && isLegacySection(route)) {
+      this.route.set(() => settingsRoute(route.kind))
+      return
+    }
     this.route.set(() => route)
   }
 
-  /**
-   * Navigate to a thread. DM channels collapse to the DM route; channel
-   * routes carry the explicit thread (or its channel's first thread).
-   * Unknown channels and channels without resolvable threads are no-ops.
-   */
+  private defaultThread(channelId: string) {
+    return this.stores.thread
+      .getSnapshot()
+      .find((thread) => thread.channelId === channelId)?.id
+  }
+
   openThread(input: { channelId: string; threadId?: string }): void {
     const channel = this.stores.channel
       .getSnapshot()
@@ -31,19 +44,7 @@ export class NavService {
     if (channel === undefined) {
       return
     }
-    if (channel.kind === "dm") {
-      this.route.set(() => ({
-        kind: "dm",
-        channelId: channel.id,
-        ...(input.threadId ? { threadId: input.threadId } : {}),
-      }))
-      return
-    }
-    const threadId =
-      input.threadId ??
-      this.stores.thread
-        .getSnapshot()
-        .find((thread) => thread.channelId === channel.id)?.id
+    const threadId = input.threadId ?? this.defaultThread(channel.id)
     if (threadId === undefined) {
       return
     }
@@ -84,5 +85,95 @@ export class LayoutState {
 
   toggleSidebar(): void {
     this.sidebarCollapsed.set((prev) => !prev)
+  }
+}
+
+const settingsAliases = {
+  appearance: { kind: "settings-preferences" },
+  preferences: { kind: "settings-preferences" },
+  chat: { kind: "settings-preferences" },
+  notifications: { kind: "settings-preferences" },
+  agents: { kind: "settings-acp-agents" },
+  "acp-agents": { kind: "settings-acp-agents" },
+  roles: { kind: "settings-acp-agents" },
+  permissions: { kind: "settings-acp-agents" },
+  workspaces: { kind: "settings-workspaces" },
+  plugins: { kind: "settings-plugins" },
+  mcp: { kind: "settings-plugins", initialTab: "mcp" },
+  system: { kind: "settings-daemon" },
+  daemon: { kind: "settings-daemon" },
+} as const satisfies Record<string, MainRoute>
+
+type Section = keyof typeof settingsAliases
+type LegacyRoute =
+  { kind: "dm"; channelId: string; threadId?: string } | LegacySection
+
+type LegacySection = {
+  kind: Exclude<Section | `settings-${Section}`, MainRoute["kind"]>
+}
+
+function isLegacySection(
+  route: MainRoute | LegacySection,
+): route is LegacySection {
+  const normalized = settingsRoute(route.kind)
+  return normalized !== null && normalized.kind !== route.kind
+}
+
+function settingsRoute(id: string) {
+  const section = id.replace(/^settings-/, "")
+  return Object.hasOwn(settingsAliases, section)
+    ? settingsAliases[section as Section]
+    : null
+}
+
+export function initialRoute(
+  url: URL,
+  stored: string | null,
+): MainRoute | LegacyRoute | null {
+  const params = url.searchParams
+  const target =
+    params.get("settings") ??
+    params.get("section") ??
+    params.get("kind") ??
+    params.get("route") ??
+    (url.hash.slice(1).replace(/^\/?settings\//, "") || null)
+  if (target) {
+    const channelId = params.get("channelId")
+    if (target === "dm" && channelId)
+      return {
+        kind: "dm",
+        channelId,
+        threadId: params.get("threadId") ?? undefined,
+      }
+    return settingsRoute(target)
+  }
+  if (!stored) return null
+  try {
+    const parsed: unknown = JSON.parse(stored)
+    if (typeof parsed === "string") return settingsRoute(parsed)
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "kind" in parsed &&
+      typeof parsed.kind === "string"
+    ) {
+      if (
+        parsed.kind === "dm" &&
+        "channelId" in parsed &&
+        typeof parsed.channelId === "string"
+      )
+        return {
+          kind: "dm",
+          channelId: parsed.channelId,
+          threadId:
+            "threadId" in parsed && typeof parsed.threadId === "string"
+              ? parsed.threadId
+              : undefined,
+        }
+      return settingsRoute(parsed.kind)
+    }
+    return null
+  } catch {
+    return settingsRoute(stored)
   }
 }

@@ -1,4 +1,8 @@
-import type { AgentProfile, PermissionPolicy } from "@heph/protocol"
+import type {
+  AgentProfile,
+  HostToolsPolicy,
+  PermissionPolicy,
+} from "@heph/protocol"
 import type { Dictionary } from "../i18n/index.js"
 
 export type AccessLevel = PermissionPolicy
@@ -66,6 +70,26 @@ export function writeDefaultAccessLevel(level: AccessLevel): void {
     window.localStorage.setItem(DEFAULT_ACCESS_LEVEL_STORAGE_KEY, level)
   } catch {
     // Ignore storage restrictions.
+  }
+}
+
+const DEFAULT_HOST_TOOLS_KEY = "heph.defaultHostToolsPolicy"
+
+export function readDefaultHostToolsPolicy(): HostToolsPolicy {
+  try {
+    return window.localStorage.getItem(DEFAULT_HOST_TOOLS_KEY) === "host"
+      ? "host"
+      : "agent"
+  } catch {
+    return "agent"
+  }
+}
+
+export function writeDefaultHostToolsPolicy(policy: HostToolsPolicy): void {
+  try {
+    window.localStorage.setItem(DEFAULT_HOST_TOOLS_KEY, policy)
+  } catch {
+    // Storage may be disabled.
   }
 }
 

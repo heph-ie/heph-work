@@ -7,23 +7,30 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react"
 import type { ReactNode } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, STREAM_WIDTH_STORAGE_KEY } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
+import { en } from "../i18n/en.js"
+import {
+  readDefaultAccessLevel,
+  readDefaultHostToolsPolicy,
+  writeDefaultAccessLevel,
+} from "../lib/permissions.js"
+import { readPreferences } from "../lib/preferences.js"
 import { createToastController, Toaster } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { SettingsAcpAgentsView } from "./SettingsAcpAgentsView.js"
-import { SettingsChatView } from "./SettingsChatView.js"
+
 import { SettingsDaemonView } from "./SettingsDaemonView.js"
-import { SettingsNotificationsView } from "./SettingsNotificationsView.js"
-import { SettingsPermissionsView } from "./SettingsPermissionsView.js"
+
 import { SettingsPluginsView } from "./SettingsPluginsView.js"
 import { SettingsPreferencesView } from "./SettingsPreferencesView.js"
-import { SettingsRolesView } from "./SettingsRolesView.js"
+
 import { SettingsWorkspacesView } from "./SettingsWorkspacesView.js"
 
 afterEach(() => {
@@ -70,7 +77,7 @@ it("selects Full for full reading width", () => {
 })
 
 it("saves a shell from the custom Select and shows Saved", async () => {
-  const call = mount(<SettingsChatView />)
+  const call = mount(<SettingsPreferencesView />)
   const shell = screen.getByRole("combobox", { name: "Default terminal shell" })
   expect(document.querySelector("select")).toBeNull()
   fireEvent.click(shell)
@@ -122,11 +129,9 @@ it("shares the popover surface across mention and slash menus", () => {
 
 it.each([
   ["preferences", "form", SettingsPreferencesView],
-  ["chat", "form", SettingsChatView],
-  ["notifications", "form", SettingsNotificationsView],
-  ["permissions", "form", SettingsPermissionsView],
-  ["acp-agents", "split", SettingsAcpAgentsView],
-  ["roles", "wide", SettingsRolesView],
+
+  ["acp-agents", "form", SettingsAcpAgentsView],
+
   ["workspaces", "wide", SettingsWorkspacesView],
   ["plugins", "wide", SettingsPluginsView],
   ["daemon", "form", SettingsDaemonView],
@@ -152,6 +157,7 @@ it("keeps credentials masked while adding a custom agent in a portal", async () 
         {
           id: "codex",
           label: "Codex",
+          nativeConfigPath: "/tmp/config.toml",
           env: {},
           enabled: true,
           available: true,
@@ -163,9 +169,12 @@ it("keeps credentials masked while adding a custom agent in a portal", async () 
     return {}
   })
   mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
+  fireEvent.click(await screen.findByTestId("acp-agent-toggle-codex"))
+  fireEvent.click(screen.getByTestId("acp-native-config-toggle"))
   const preview = await screen.findByTestId("acp-native-config-preview")
   expect(preview.textContent).toContain("password=")
   expect(document.body.innerHTML).not.toContain("private-value")
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
   fireEvent.click(screen.getByTestId("add-custom-acp-agent-button"))
   const backdrop = screen.getByTestId("dialog-backdrop")
   expect(backdrop.parentElement).toBe(document.body)
@@ -176,21 +185,155 @@ it("keeps credentials masked while adding a custom agent in a portal", async () 
   expect(document.body.innerHTML).not.toContain("private-value")
 })
 
-it("opens the role editor in a drawer and dismisses it on Escape", async () => {
-  await act(async () => {
-    mount(<SettingsRolesView />)
-  })
-  fireEvent.click(screen.getByTestId("settings-roles-create"))
-  const drawer = within(screen.getByTestId("drawer-backdrop")).getByRole(
-    "dialog",
-  )
-  const name = within(drawer).getByTestId("settings-role-name-input")
-  fireEvent.keyDown(name, { key: "Escape" })
-  expect(screen.queryByRole("dialog")).toBeNull()
-})
-
 it("renders separate keyboard badges for chat shortcuts", () => {
-  mount(<SettingsChatView />)
+  mount(<SettingsPreferencesView />)
   for (const key of ["⌘", "K", "Esc"])
     expect(screen.getByText(key).tagName).toBe("KBD")
+})
+
+it("persists send and notification choices from General", () => {
+  mount(<SettingsPreferencesView />)
+  fireEvent.click(screen.getByRole("tab", { name: "⌘ / Ctrl + Enter" }))
+  fireEvent.click(
+    screen.getByRole("switch", { name: "Enable desktop notifications" }),
+  )
+  expect(readPreferences()).toMatchObject({
+    sendKey: "mod-enter",
+    notificationsEnabled: true,
+  })
+})
+
+it("saves default access without requiring a project", async () => {
+  await act(async () => {
+    mount(<SettingsAcpAgentsView />)
+  })
+  fireEvent.click(screen.getByTestId("default-permission-policy"))
+  fireEvent.click(screen.getByRole("option", { name: "Read-only" }))
+  expect(readDefaultAccessLevel()).toBe("readonly")
+  const advanced = screen.getByText(en.advancedDefaults)
+  expect(advanced.closest("details")?.open).toBe(false)
+  fireEvent.click(advanced)
+  fireEvent.click(screen.getByTestId("default-host-tools-policy"))
+  fireEvent.click(screen.getByRole("option", { name: "Host tools" }))
+  expect(readDefaultHostToolsPolicy()).toBe("host")
+  expect(screen.getByText("Saved")).toBeTruthy()
+})
+
+it("restarts the active daemon from System and reports manual recovery", async () => {
+  const stores = createWorkbenchStores()
+  stores.daemon.set(() => ({
+    endpoint: { url: "https://remote.example" },
+    state: "online",
+    missedEvents: false,
+  }))
+  const call = mount(<SettingsDaemonView />, stores)
+  fireEvent.click(screen.getByTestId("restart-daemon-button"))
+  expect(call).toHaveBeenCalledWith("daemon.restart", {})
+  expect(await screen.findByText(/restart heph-workd manually/)).toBeTruthy()
+})
+
+it.each(["readonly", "ask", "accept_edits"] as const)(
+  "requires confirmation before raising %s to full access",
+  async (level) => {
+    writeDefaultAccessLevel(level)
+    await act(async () => {
+      mount(<SettingsAcpAgentsView />)
+    })
+    const chooseFull = () => {
+      fireEvent.click(screen.getByTestId("default-permission-policy"))
+      fireEvent.click(screen.getByRole("option", { name: "Full access" }))
+    }
+    chooseFull()
+    expect(readDefaultAccessLevel()).toBe(level)
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("Cancel"))
+    expect(readDefaultAccessLevel()).toBe(level)
+    expect(screen.queryByRole("dialog")).toBeNull()
+    chooseFull()
+    fireEvent.click(screen.getByTestId("confirm-full-access"))
+    expect(readDefaultAccessLevel()).toBe("full_access")
+    expect(screen.queryByRole("dialog")).toBeNull()
+  },
+)
+
+it("masks environment variables individually, resets edits and saves a key/value map", async () => {
+  const call = vi.fn(
+    async (method: string): Promise<unknown> =>
+      method === "acp.listAgentsConfig"
+        ? [
+            {
+              id: "codex",
+              label: "Codex",
+              enabled: true,
+              available: true,
+              hostToolsPolicy: "auto",
+              env: { TOKEN: "private" },
+            },
+          ]
+        : {},
+  )
+  mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
+  fireEvent.click(await screen.findByTestId("acp-agent-toggle-codex"))
+  const button = (name: string) => screen.getByRole("button", { name })
+  const value = screen.getByPlaceholderText<HTMLInputElement>("Value")
+  expect(value.value).toBe("private")
+  expect(value.type).toBe("password")
+  fireEvent.click(button("Show value"))
+  expect(value.type).toBe("text")
+  fireEvent.click(button("Hide value"))
+  expect(value.type).toBe("password")
+  fireEvent.click(button("Remove"))
+  expect(screen.queryByDisplayValue("TOKEN")).toBeNull()
+  fireEvent.click(button("Reset"))
+  expect(screen.getByDisplayValue("TOKEN")).toBeTruthy()
+  fireEvent.click(button("Add variable"))
+  fireEvent.change(screen.getAllByPlaceholderText("Key")[1], {
+    target: { value: "OTHER" },
+  })
+  fireEvent.change(screen.getAllByPlaceholderText("Value")[1], {
+    target: { value: "x=y" },
+  })
+  fireEvent.click(button("Save"))
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "acp.updateAgentConfig",
+      expect.objectContaining({
+        id: "codex",
+        env: { TOKEN: "private", OTHER: "x=y" },
+      }),
+    ),
+  )
+})
+
+it("filters the default choices and toggles a CLI without opening its details", async () => {
+  const call = vi.fn(
+    async (method: string): Promise<unknown> =>
+      method === "acp.listAgentsConfig"
+        ? ["ready", "missing", "disabled"].map((id) => ({
+            id,
+            label: id,
+            enabled: id !== "disabled",
+            available: id !== "missing",
+            hostToolsPolicy: "auto",
+          }))
+        : {},
+  )
+  mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
+  const toggle = await screen.findByTestId("acp-agent-toggle-disabled")
+  fireEvent.click(screen.getByTestId("default-agent-select"))
+  expect(
+    screen
+      .getAllByRole("option")
+      .map((option) => option.getAttribute("data-value")),
+  ).toEqual(["ready"])
+  fireEvent.click(screen.getByRole("option"))
+  fireEvent.click(
+    within(screen.getByTestId("acp-agent-item-disabled")).getByRole("switch"),
+  )
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("acp.updateAgentConfig", {
+      id: "disabled",
+      enabled: true,
+    }),
+  )
+  expect(toggle.getAttribute("aria-expanded")).toBe("false")
 })

@@ -1,6 +1,7 @@
 import type { AgentProfile } from "@heph/protocol"
 import { type ReactNode, useEffect, useRef, useState } from "react"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { dispatchOpenWorkspaceFile } from "./ui-events.js"
 
 export interface MarkdownLabels {
   copy?: string
@@ -150,49 +151,34 @@ function parseLocalFileUrl(url: string): string | null {
   }
 }
 
+function workspaceLink(url: string) {
+  if (/^file:\/\//i.test(url)) return parseLocalFileUrl(url)
+  if (/^(?:[a-z][\w+.-]*:|\/\/|#|\?)/i.test(url) || hasControlChar(url))
+    return null
+  try {
+    return decodeURIComponent(url.replace(/^\.\//, ""))
+  } catch {
+    return null
+  }
+}
+
 function FileLinkChip({ label, path }: { label: string; path: string }) {
-  const [copied, setCopied] = useState(false)
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current)
-      }
-    }
-  }, [])
-
   return (
     <button
       className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-[5px] bg-subtle px-1.5 py-[0.5px] align-baseline font-mono text-[12px] text-accent-text shadow-[inset_0_0_0_0.5px_var(--border-hairline)] transition-colors hover:bg-hover"
       data-testid="md-file-link"
-      onClick={() => {
-        const write = navigator.clipboard?.writeText(path)
-        if (!write) {
-          return
-        }
-        void write
-          .then(() => {
-            setCopied(true)
-            if (timerRef.current !== null) {
-              clearTimeout(timerRef.current)
-            }
-            timerRef.current = setTimeout(() => {
-              setCopied(false)
-              timerRef.current = null
-            }, 1200)
-          })
-          .catch(() => {})
+      onClick={(event) => {
+        event.preventDefault()
+        const match = /(?:#L?|:)(\d+)(?:-L?\d+|:\d+)?$/i.exec(path)
+        dispatchOpenWorkspaceFile(
+          match ? path.slice(0, match.index) : path,
+          match ? Number(match[1]) : undefined,
+        )
       }}
       title={path}
       type="button"
     >
       <span className="truncate">{label}</span>
-      {copied ? (
-        <span aria-hidden className="text-[10.5px] text-status-done-fg">
-          ✓
-        </span>
-      ) : null}
     </button>
   )
 }
@@ -354,7 +340,7 @@ export function renderInline(
       const linkMatch = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/.exec(token)
       const label = linkMatch?.[1]
       const url = linkMatch?.[2]?.trim()
-      const localPath = label && url ? parseLocalFileUrl(url) : null
+      const localPath = label && url ? workspaceLink(url) : null
       if (label && localPath !== null) {
         nodes.push(<FileLinkChip key={key} label={label} path={localPath} />)
       } else if (label && url && isSafeUrl(url)) {

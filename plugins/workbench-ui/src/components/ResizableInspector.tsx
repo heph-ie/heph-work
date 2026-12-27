@@ -1,10 +1,9 @@
 import {
-  Activity,
   ChevronDown,
   FileDiff,
+  Files,
   GitBranch,
   PanelLeft,
-  Users,
   X,
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
@@ -18,10 +17,9 @@ import {
 } from "../primitives/DropdownMenu.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
-import { ActivityDrawer } from "./ActivityDrawer.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
 import { DiffDrawer } from "./DiffDrawer.js"
-import { ProjectTeamPanel } from "./ProjectTeamPanel.js"
+import { FilesDrawer } from "./FilesDrawer.js"
 import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
 
@@ -84,7 +82,14 @@ function PluginInspectorPane({ tab }: { tab: InspectorTabSpec }) {
   )
 }
 
-type BuiltInTab = "diff" | "activity" | "team" | "subagent"
+type BuiltInTab = NonNullable<InspectorState>["kind"]
+
+const tabIcons = {
+  diff: FileDiff,
+  files: Files,
+  subagent: GitBranch,
+  plugin: PanelLeft,
+}
 
 function TabIcon({
   kind,
@@ -95,48 +100,9 @@ function TabIcon({
   size?: number
   className?: string
 }) {
-  if (kind === "diff") {
-    return (
-      <FileDiff
-        aria-hidden
-        className={className}
-        size={size}
-        strokeWidth={1.75}
-      />
-    )
-  }
-  if (kind === "activity") {
-    return (
-      <Activity
-        aria-hidden
-        className={className}
-        size={size}
-        strokeWidth={1.75}
-      />
-    )
-  }
-  if (kind === "team") {
-    return (
-      <Users aria-hidden className={className} size={size} strokeWidth={1.75} />
-    )
-  }
-  if (kind === "subagent") {
-    return (
-      <GitBranch
-        aria-hidden
-        className={className}
-        size={size}
-        strokeWidth={1.75}
-      />
-    )
-  }
+  const Icon = tabIcons[kind]
   return (
-    <PanelLeft
-      aria-hidden
-      className={className}
-      size={size}
-      strokeWidth={1.75}
-    />
+    <Icon aria-hidden className={className} size={size} strokeWidth={1.75} />
   )
 }
 
@@ -221,12 +187,7 @@ export function ResizableInspector({
   // Resolve full context once so switching between tabs preserves state.
   const routeChannelId =
     route !== null && "channelId" in route ? route.channelId : undefined
-  const routeThreadId =
-    route?.kind === "channel"
-      ? route.threadId
-      : route?.kind === "dm"
-        ? route.threadId
-        : undefined
+  const routeThreadId = route?.kind === "channel" ? route.threadId : undefined
   const inspectorThreadId =
     inspector.kind === "subagent"
       ? inspector.parentThreadId
@@ -261,13 +222,7 @@ export function ResizableInspector({
     ? worktrees.find((wt) => wt.id === resolvedThread.worktreeId)
     : undefined
   const worktreePath =
-    (inspector.kind === "diff"
-      ? inspector.worktreePath
-      : inspector.kind === "terminal"
-        ? (inspector.worktreePath ?? inspector.cwd)
-        : inspector.kind === "subagent"
-          ? undefined
-          : inspector.worktreePath) ??
+    (inspector.kind === "subagent" ? undefined : inspector.worktreePath) ??
     worktree?.path ??
     resolvedThread?.repoPath ??
     workspace?.rootPath
@@ -335,23 +290,13 @@ export function ResizableInspector({
       }
       return
     }
-    if (tab === "activity") {
+    if (tab === "files" && workspaceId) {
       setInspector({
-        kind: "activity",
-        threadId: threadId ?? "",
+        kind: "files",
+        workspaceId,
         title,
-        workspaceId,
-        channelId,
-        worktreePath,
-      })
-      return
-    }
-    if (tab === "team" && workspaceId) {
-      setInspector({
-        kind: "team",
-        workspaceId,
-        channelId,
         threadId,
+        channelId,
         worktreePath,
       })
       return
@@ -442,9 +387,8 @@ export function ResizableInspector({
     (subagentTask ? isDelegatedTaskActive(subagentTask.status) : false)
 
   const railTabs: RailTabItem[] = [
-    { value: "diff", label: t.diff, iconKind: "diff" },
-    { value: "activity", label: t.activity, iconKind: "activity" },
-    { value: "team", label: t.team, iconKind: "team" },
+    { value: "diff", label: t.changes, iconKind: "diff" },
+    { value: "files", label: t.filesDrawer.tabLabel, iconKind: "files" },
     ...(hasSubagentContext
       ? [
           {
@@ -606,22 +550,24 @@ export function ResizableInspector({
                   {t.noDiffTarget}
                 </div>
               )
-            ) : inspector.kind === "activity" ? (
-              threadId ? (
-                <ActivityDrawer
-                  embedded
-                  onOpenDiff={
-                    worktreePath ? () => selectTab("diff") : undefined
-                  }
+            ) : inspector.kind === "files" ? (
+              workspaceId ? (
+                <FilesDrawer
+                  workspaceId={workspaceId}
                   threadId={threadId}
-                  title={title}
+                  initialFilePath={inspector.filePath}
+                  initialLine={inspector.line}
+                  onClose={onClose}
                 />
               ) : (
-                <div className="flex flex-1 items-center justify-center px-4 text-center text-[12.5px] text-ink-muted">
-                  {t.noActivity}
+                <div
+                  data-testid="inspector-files-panel"
+                  className="flex flex-1 items-center justify-center px-4 text-center text-[12.5px] text-ink-muted"
+                >
+                  {t.filesDrawer.noFileSelected}
                 </div>
               )
-            ) : inspector.kind === "subagent" ? (
+            ) : (
               <SubagentDrawer
                 channelId={inspector.channelId ?? channelId}
                 childThreadId={inspector.childThreadId}
@@ -647,17 +593,6 @@ export function ResizableInspector({
                 workspaceId={inspector.workspaceId ?? workspaceId}
                 worktreePath={subagentWorktreePath}
               />
-            ) : workspaceId ? (
-              <ProjectTeamPanel
-                channelId={channelId}
-                embedded
-                key={`${workspaceId}:${channelId ?? ""}`}
-                workspaceId={workspaceId}
-              />
-            ) : (
-              <div className="flex flex-1 items-center justify-center px-4 text-center text-[12.5px] text-ink-muted">
-                {t.noTeamTarget}
-              </div>
             )}
           </div>
 

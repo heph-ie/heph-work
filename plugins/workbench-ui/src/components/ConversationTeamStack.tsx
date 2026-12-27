@@ -14,10 +14,10 @@ import {
   accessLevelLabel,
   copyAgentSessionPrefs,
   readDefaultAccessLevel,
+  readDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
 import {
   isActiveAgent,
-  mainRootThreadId,
   PRESET_LABELS,
   upsertEntity,
 } from "../lib/project-helpers.js"
@@ -91,7 +91,7 @@ export function QuickAddAgentPopover({
   className?: string
   standalone?: boolean
 }) {
-  const { client, stores, t, toast, nav, route, navigate } = useApp()
+  const { client, stores, t, toast } = useApp()
   const ref = useDismiss(standalone ? onClose : undefined)
   const { busy, run } = useAction()
   const agents = useStore(stores.agent).filter(
@@ -109,21 +109,6 @@ export function QuickAddAgentPopover({
       agentId: agent.id,
     })
     stores.channel.set((prev) => upsertEntity(prev, updated))
-    const current = nav ? nav.route.getSnapshot() : route
-    if (
-      channel.kind === "dm" &&
-      updated.kind === "channel" &&
-      current?.kind === "dm" &&
-      current.channelId === channel.id
-    ) {
-      navigate({
-        kind: "channel",
-        channelId: updated.id,
-        threadId:
-          current.threadId ??
-          mainRootThreadId(stores.thread.getSnapshot(), updated.id),
-      })
-    }
     toast.show({ title: `✓ ${agent.name}` })
     onClose()
   }
@@ -141,6 +126,7 @@ export function QuickAddAgentPopover({
       name: uniqueName,
       providerId: tpl?.providerId ?? providerId,
       permissionPolicy: tpl?.permissionPolicy ?? readDefaultAccessLevel(),
+      ...(!tpl && { hostToolsPolicy: readDefaultHostToolsPolicy() }),
       ...(tpl && {
         templateId: tpl.id,
         description: tpl.description,
@@ -242,11 +228,9 @@ export function QuickAddAgentPopover({
 export function ConversationTeamStack({
   channel,
   thread,
-  onOpenTeamInspector,
 }: {
   thread?: Thread
   channel: Channel
-  onOpenTeamInspector?: () => void
 }) {
   const { client, stores, t } = useApp()
   const { busy, run } = useAction()
@@ -423,18 +407,6 @@ export function ConversationTeamStack({
                   }}
                 />
               </div>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={!onOpenTeamInspector}
-                className={row}
-                onClick={() => {
-                  close()
-                  onOpenTeamInspector?.()
-                }}
-              >
-                {t.editAgent}
-              </button>
               <button
                 type="button"
                 role="menuitem"

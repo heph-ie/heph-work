@@ -14,11 +14,9 @@ import { AppProvider } from "../app-context.js"
 import { en } from "../i18n/en.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
-import { TasksBoardView } from "../views/TasksBoardView.js"
 import { ConversationTeamStack } from "./ConversationTeamStack.js"
 import { CreateEntityModal } from "./CreateEntityModal.js"
 import { CreateProjectModal } from "./CreateProjectModal.js"
-import { DaemonSwitcher } from "./DaemonSwitcher.js"
 
 afterEach(cleanup)
 
@@ -71,10 +69,6 @@ it.each([
     (onClose: () => void) => (
       <CreateEntityModal mode="channel" onClose={onClose} />
     ),
-  ],
-  [
-    "DaemonSwitcher",
-    (onClose: () => void) => <DaemonSwitcher onClose={onClose} />,
   ],
 ] as const)("%s portals a modal dialog and handles Escape once", (_, modal) => {
   const onClose = vi.fn()
@@ -134,16 +128,4 @@ it("updates team access and quick-add preset through portalled options", async (
   expect(
     screen.getByRole("combobox", { name: en.agentPreset }).textContent,
   ).toContain("Codex")
-})
-
-it("centers the empty task heading, icon and description", () => {
-  renderApp(<TasksBoardView />)
-  const empty = screen.getByTestId("tasks-empty")
-  const title = within(empty).getByRole("heading", { name: en.noTasksInColumn })
-  const state = title.parentElement
-  expect(
-    state?.matches(".flex.flex-col.items-center.justify-center.text-center"),
-  ).toBe(true)
-  expect(state?.querySelector('[aria-hidden="true"] svg')).toBeTruthy()
-  expect(title.nextElementSibling?.textContent?.trim()).toBeTruthy()
 })

@@ -23,9 +23,9 @@ import {
 import { useApp } from "../app-context.js"
 import type { UiSlotRegistry } from "../client-kernel.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
+import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { themePreview } from "../lib/color-themes.js"
-import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
   type PluginRestartContext,
@@ -37,6 +37,7 @@ import type {
   PluginChangeResult,
   PluginInstallTarget,
 } from "../rpc-client.js"
+import { requestDaemonRestart } from "./SettingsDaemonView.js"
 import { PluginKindBadge, SettingsDiscoverTab } from "./SettingsDiscoverTab.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
@@ -346,48 +347,7 @@ export function SettingsPluginsView({
         selectedPluginId: selectedPlugin?.id ?? selectedId,
         discover: discover.current,
       })
-      const bridge = getDesktopBridge()
-      if (
-        bridge?.restartDaemon &&
-        (!endpoint || new URL(endpoint.url).origin === window.location.origin)
-      ) {
-        await bridge.restartDaemon()
-        return
-      }
-      const result = await client.call<{ restarting: boolean; pid?: number }>(
-        "daemon.restart",
-        {},
-      )
-      if (result.restarting && result.pid) {
-        const deadline = Date.now() + 60_000
-        while (Date.now() + 500 < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 500))
-          let timer: ReturnType<typeof setTimeout> | undefined
-          try {
-            const health = await Promise.race([
-              client.call<{ status?: string; pid?: number }>("daemon.health"),
-              new Promise<null>((resolve) => {
-                timer = setTimeout(
-                  () => resolve(null),
-                  Math.min(2000, deadline - Date.now()),
-                )
-              }),
-            ])
-            if (
-              health?.status === "ok" &&
-              health.pid &&
-              health.pid !== result.pid
-            ) {
-              window.location.reload()
-              return
-            }
-          } catch {
-            // The endpoint may be unavailable while heph-workd starts.
-          } finally {
-            clearTimeout(timer)
-          }
-        }
-      }
+      if (await requestDaemonRestart(client, endpoint?.url)) return
       savePluginRestart(null)
       setTabError("plugins", t.manualRestart)
     } catch (error) {
@@ -465,9 +425,15 @@ export function SettingsPluginsView({
         hostPlugins?.[0] ??
         null)
       : null
-  const settingsPanel =
+  const standalonePanels = panels.filter(
+    (panel) =>
+      !hostPlugins?.some(
+        (plugin) => plugin.id === (panel.pluginId ?? panel.namespace),
+      ),
+  )
+  const settingsPanels =
     selectedPlugin &&
-    panels.find(
+    panels.filter(
       (panel) => (panel.pluginId ?? panel.namespace) === selectedPlugin.id,
     )
   const health = selectedPlugin?.health
@@ -508,7 +474,7 @@ export function SettingsPluginsView({
     <SettingsPage
       layout="wide"
       id="settings-plugins-view"
-      title={t.pluginsAndMcp}
+      title={t.pluginsMcp}
       actions={
         tab === "plugins" ? (
           <>
@@ -552,7 +518,7 @@ export function SettingsPluginsView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedControl<ManagerTab>
           className="flex-wrap"
-          ariaLabel={t.pluginsAndMcp}
+          ariaLabel={t.pluginsMcp}
           onChange={switchTab}
           options={[
             { value: "plugins", label: t.installed },
@@ -576,6 +542,24 @@ export function SettingsPluginsView({
         ) : null}
       </div>
 
+      {tab === "plugins" && standalonePanels.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-ink-muted">
+          {t.pluginSettingsPanels}
+          {standalonePanels.map((panel) => (
+            <Button
+              key={panel.id}
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                navigate({ kind: "settings-plugin-panel", panelId: panel.id })
+              }
+            >
+              {panel.iconMount && <SlotMount inline mount={panel.iconMount} />}
+              {panel.getLabel?.() ?? panel.title}
+            </Button>
+          ))}
+        </div>
+      )}
       {tab === "mcp" && (
         <>
           <div>
@@ -986,8 +970,9 @@ export function SettingsPluginsView({
                     )}
                   </div>
                 )}
-                {settingsPanel && (
+                {settingsPanels?.map((settingsPanel) => (
                   <Button
+                    key={settingsPanel.id}
                     size="sm"
                     variant="secondary"
                     onClick={() =>
@@ -997,9 +982,11 @@ export function SettingsPluginsView({
                       })
                     }
                   >
-                    {t.pluginsOpenSettings}
+                    {settingsPanels.length === 1
+                      ? t.pluginsOpenSettings
+                      : (settingsPanel.getLabel?.() ?? settingsPanel.title)}
                   </Button>
-                )}
+                ))}
                 {sections.map((spec) => (
                   <ContributionBoundary
                     key={JSON.stringify([selectedPlugin.id, spec.id])}

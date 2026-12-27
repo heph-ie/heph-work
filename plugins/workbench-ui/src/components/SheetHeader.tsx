@@ -5,6 +5,7 @@ import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { createStore } from "../stores.js"
+import { OpenInMenu } from "./OpenInMenu.js"
 import { CompactChrome } from "./OverlayHost.js"
 
 /**
@@ -34,7 +35,6 @@ export function SheetHeader({
     navigate,
     inspector,
     setCommandMenuOpen,
-    setDaemonSwitcherOpen,
   } = useApp()
   const compact = useContext(CompactChrome)
   const daemon = useStore(stores.daemon)
@@ -47,7 +47,16 @@ export function SheetHeader({
   const mainViews = useUiSlots(ui, "mainView")
   const unconfigured = daemon.endpoint === null || daemon.state === "idle"
   const offline = daemon.state === "auth_failed" || daemon.state === "offline"
-  const isThreadRoute = route?.kind === "channel" || route?.kind === "dm"
+  const isThreadRoute = route?.kind === "channel"
+  const channels = useStore(stores.channel)
+  const workspaces = useStore(stores.workspace)
+  const channelWorkspaceId =
+    route?.kind === "channel"
+      ? channels.find((channel) => channel.id === route.channelId)?.workspaceId
+      : undefined
+  const activeWorkspaceId = workspaces.find(
+    (workspace) => workspace.id === channelWorkspaceId,
+  )?.id
   const chromeReserveWidth =
     inspector !== null ? "w-5" : isThreadRoute ? "w-[128px]" : "w-[56px]"
 
@@ -94,7 +103,7 @@ export function SheetHeader({
               <button
                 className="shrink-0 cursor-pointer rounded-[var(--r-sm)] bg-status-warn px-2 py-1 text-[12px] font-medium text-status-warn-fg"
                 data-testid="connect-banner"
-                onClick={() => setDaemonSwitcherOpen(true)}
+                onClick={() => navigate({ kind: "settings-daemon" })}
                 type="button"
               >
                 {t.connectPrompt} · {t.connect}
@@ -161,6 +170,15 @@ export function SheetHeader({
                 {t.needsYou} {pendingGates.length}
               </button>
             ) : null}
+            {activeWorkspaceId && (
+              <div className="app-no-drag">
+                <OpenInMenu
+                  workspaceId={activeWorkspaceId}
+                  compact
+                  testId="header-open-in-menu"
+                />
+              </div>
+            )}
             {actions}
           </div>
           <div

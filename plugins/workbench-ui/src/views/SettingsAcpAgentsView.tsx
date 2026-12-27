@@ -1,25 +1,35 @@
+import type { HostToolsPolicy as ProfileToolsPolicy } from "@heph/protocol"
 import {
   Button,
   Dialog,
   Field,
   Input,
-  SegmentedControl,
-  StatusBadge,
-  SurfaceCard,
+  Select,
+  SettingsCard,
+  SettingsRow,
   Switch,
-  Textarea,
 } from "@heph/ui"
+import { ChevronRight, Plus, RefreshCw } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
+import {
+  ACCESS_LEVELS,
+  accessLevelLabel,
+  readDefaultAccessLevel,
+  readDefaultHostToolsPolicy,
+  writeDefaultAccessLevel,
+  writeDefaultHostToolsPolicy,
+} from "../lib/permissions.js"
 import { resolveDefaultPresetId } from "../lib/project-helpers.js"
-import { maskSensitiveConfig, secretMask } from "../lib/secret-mask.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
+import { AgentLaunchSettings, argsOf, Policy } from "./AgentLaunchSettings.js"
+import { AgentNativeConfig } from "./AgentNativeConfig.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
-type HostToolsPolicy = "auto" | "cli_only" | "host_tools"
+export type HostToolsPolicy = "auto" | "cli_only" | "host_tools"
 
-interface Agent {
+export interface Agent {
   id: string
   label: string
   isCustom?: boolean
@@ -34,12 +44,7 @@ interface Agent {
   hostToolsPolicy: HostToolsPolicy
   canInstall: boolean
   nativeConfigPath?: string
-}
-interface NativeFile {
-  path: string
-  exists: boolean
-  content: string
-  format: string
+  nativeConfigExists?: boolean
 }
 interface Diagnosis {
   checks: {
@@ -51,16 +56,9 @@ interface Diagnosis {
   modelsCount: number
   modesCount: number
 }
-const card =
-  "rounded-xl border border-hairline bg-surface p-4 space-y-3 shadow-hairline"
-const previewStyle =
-  "block w-full mt-1 rounded-md border border-hairline bg-canvas px-3 py-2 font-mono text-[12.5px] focus:outline-accent"
 const row = "flex flex-wrap items-center gap-2"
 const muted = "text-xs text-ink-secondary"
 
-function argsOf(value: string) {
-  return value.trim().split(/\s+/).filter(Boolean)
-}
 function useAction() {
   const [busy, setBusy] = useState("")
   const [error, setError] = useState("")
@@ -77,30 +75,6 @@ function useAction() {
   }
   return { busy, error, run }
 }
-function Policy({
-  value,
-  onChange,
-}: {
-  value: HostToolsPolicy
-  onChange: (v: HostToolsPolicy) => void
-}) {
-  const { t } = useApp()
-  return (
-    <div className={row}>
-      <span>{t.hostToolsPolicy}</span>
-      <SegmentedControl<HostToolsPolicy>
-        ariaLabel={t.hostToolsPolicy}
-        value={value}
-        onChange={onChange}
-        options={[
-          { value: "auto", label: "auto" },
-          { value: "cli_only", label: t.hostToolsAgent },
-          { value: "host_tools", label: t.hostToolsHost },
-        ]}
-      />
-    </div>
-  )
-}
 function Dot({ tone }: { tone: string }) {
   return (
     <span
@@ -111,7 +85,7 @@ function Dot({ tone }: { tone: string }) {
   )
 }
 export function SettingsAcpAgentsView() {
-  const { client, t, locale, preferences } = useApp()
+  const { client, t, preferences, updatePreferences, toast } = useApp()
   const [agents, setAgents] = useState<Agent[]>([])
   const [selected, select] = useState("")
   const [adding, setAdding] = useState(false)
@@ -125,12 +99,7 @@ export function SettingsAcpAgentsView() {
         const result = await client.call<Agent[]>("acp.listAgentsConfig")
         const list = Array.isArray(result) ? result : []
         setAgents(list)
-        select(
-          (prev) =>
-            list.find((a) => a.id === (preferred ?? prev))?.id ??
-            list[0]?.id ??
-            "",
-        )
+        if (preferred) select(preferred)
       } catch (e) {
         setError(String(e))
       } finally {
@@ -142,24 +111,21 @@ export function SettingsAcpAgentsView() {
   useEffect(() => {
     void refresh()
   }, [refresh])
-  const effectiveDefaultId = resolveDefaultPresetId(
-    preferences.defaultAgentPresetId,
-    agents.filter((a) => a.enabled && a.available).map((a) => a.id),
-  )
-  const badge = (
-    <span
-      data-testid={`default-agent-badge-${effectiveDefaultId}`}
-      className="shrink-0 rounded-full bg-status-done px-2 py-0.5 text-[11px] text-status-done-fg"
-    >
-      {t.defaultAgentBadge}
-    </span>
-  )
-  const current = agents.find((a) => a.id === selected)
+  const available = agents.filter((a) => a.enabled && a.available)
+  const defaultId = available.length
+    ? resolveDefaultPresetId(
+        preferences.defaultAgentPresetId,
+        available.map((a) => a.id),
+      )
+    : ""
+  function setDefault(id: string) {
+    updatePreferences({ defaultAgentPresetId: id })
+    showSettingsSaved(toast, t.saved)
+  }
   return (
     <SettingsPage
-      layout="split"
       id="settings-acp-agents-view"
-      title={t.settingsAcpAgents}
+      title={t.agentsPermissions}
       subtitle={t.settingsAcpAgentsSubtitle}
       actions={
         <>
@@ -169,7 +135,8 @@ export function SettingsAcpAgentsView() {
             disabled={loading}
             onClick={() => refresh()}
           >
-            {t.reprobe}
+            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+            {t.refresh}
           </Button>
           <Button
             size="sm"
@@ -177,7 +144,8 @@ export function SettingsAcpAgentsView() {
             data-testid="add-custom-acp-agent-button"
             onClick={() => setAdding(true)}
           >
-            + {t.addCustomAgent}
+            <Plus size={14} />
+            {t.addCustomAgent}
           </Button>
         </>
       }
@@ -187,60 +155,54 @@ export function SettingsAcpAgentsView() {
           {error}
         </p>
       )}
-      <SurfaceCard className="flex min-w-0">
-        <aside className="w-[230px] max-w-[34%] overflow-y-auto border-r border-hairline p-2">
+      <section className="space-y-2">
+        <h2 className="font-medium text-sm">{t.defaultsSection}</h2>
+        <SettingsCard className="divide-y-[0.5px]">
+          <SettingsRow label={t.defaultAgentLabel}>
+            <Select
+              testId="default-agent-select"
+              ariaLabel={t.defaultAgentLabel}
+              value={defaultId}
+              disabled={!available.length}
+              placeholder={loading ? t.loading : t.noPresets}
+              onChange={setDefault}
+              options={available.map((a) => ({
+                value: a.id,
+                label: a.label,
+                icon: <AgentIcon agentId={a.id} size={16} />,
+              }))}
+            />
+          </SettingsRow>
+          <PermissionDefault />
+        </SettingsCard>
+      </section>
+      <section className="space-y-2">
+        <h2 className="font-medium text-sm">{t.installedAgents}</h2>
+        <SettingsCard className="divide-y-[0.5px]">
           {agents.map((a) => (
-            <button
-              type="button"
+            <AgentRow
               key={a.id}
-              data-testid={`acp-agent-item-${a.id}`}
-              aria-pressed={a === current}
-              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-hover aria-pressed:bg-canvas"
-              onClick={() => select(a.id)}
-            >
-              <AgentIcon agentId={a.id} size={18} />
-              <span className="min-w-0">
-                <span className="block truncate font-medium">
-                  {a.label}{" "}
-                  {a.isCustom && (
-                    <small className="rounded-full border border-hairline px-1.5 text-ink-secondary">
-                      {locale === "en" ? "Custom" : "自定义"}
-                    </small>
-                  )}
-                </span>
-                <span className="flex items-center gap-1.5 text-xs text-ink-secondary">
-                  <Dot
-                    tone={!a.enabled ? "idle" : a.available ? "done" : "warn"}
-                  />
-                  {!a.enabled
-                    ? t.disabled
-                    : a.available
-                      ? a.channel
-                      : t.cliMissing}
-                </span>
-              </span>
-              {a.id === effectiveDefaultId && badge}
-            </button>
+              agent={a}
+              expanded={selected === a.id}
+              select={select}
+              isDefault={defaultId === a.id}
+              setDefault={setDefault}
+              refresh={refresh}
+            />
           ))}
-        </aside>
-        {current ? (
-          <Detail
-            defaultBadge={current.id === effectiveDefaultId ? badge : null}
-            key={current.id}
-            agent={current}
-            refresh={refresh}
-          />
-        ) : (
-          <p className="m-auto text-ink-secondary">
-            {loading ? t.loading : t.noPresets}
-          </p>
-        )}
-      </SurfaceCard>
+          {!agents.length && (
+            <p className="p-4 text-ink-secondary">
+              {loading ? t.loading : t.noPresets}
+            </p>
+          )}
+        </SettingsCard>
+      </section>
+      <AdvancedDefaults />
       {adding && <AddAgent close={() => setAdding(false)} refresh={refresh} />}
     </SettingsPage>
   )
 }
-type Refresh = (id?: string) => Promise<void>
+export type Refresh = (id?: string) => Promise<void>
 function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
   const { client, t, toast } = useApp()
   const [label, setLabel] = useState("")
@@ -270,7 +232,7 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
       onClose={() => {
         if (!busy) close()
       }}
-      closeLabel={t.cancel}
+      closeLabel={t.close}
     >
       <fieldset disabled={!!busy} className="space-y-3">
         {(
@@ -311,411 +273,320 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
     </Dialog>
   )
 }
-function Detail({
+function AgentRow({
   agent: a,
+  expanded,
+  select,
+  isDefault,
+  setDefault,
   refresh,
-  defaultBadge,
 }: {
-  defaultBadge: React.ReactNode
   agent: Agent
+  expanded: boolean
+  select: (id: string) => void
+  isDefault: boolean
+  setDefault: (id: string) => void
   refresh: Refresh
 }) {
-  const { client, t, toast, preferences, updatePreferences } = useApp()
+  const { client, t, toast } = useApp()
   const { id } = a
   const { busy, error, run } = useAction()
   const [output, setOutput] = useState("")
+  const [nativeStatus, setNativeStatus] = useState<{
+    agent: Agent
+    exists: boolean
+  }>()
   const [report, setReport] = useState<Diagnosis>()
-  const initial = {
-    command: a.overrideCommand ?? (a.isCustom ? (a.command ?? "") : ""),
-    args: a.overrideArgs?.join(" ") ?? "",
-    policy: a.hostToolsPolicy,
-    env: Object.entries(a.env ?? {})
-      .map(([k, v]) => `${k}=${v}`)
-      .join("\n"),
-  }
-  const [draft, setDraft] = useState<typeof initial>()
-  const form = draft ?? initial
-  const dirty = JSON.stringify(form) !== JSON.stringify(initial)
-  const [show, setShow] = useState(false)
-  function save() {
-    void run("save", async () => {
-      const entries = form.env
-        .split("\n")
-        .filter((line) => line.trim())
-        .map((line) => {
-          const i = line.indexOf("=")
-          if (i < 1) throw new Error(t.envVarsHint)
-          return [line.slice(0, i).trim(), line.slice(i + 1)]
+
+  const installButton = a.canInstall && (
+    <Button
+      size="sm"
+      variant="secondary"
+      disabled={!!busy}
+      onClick={() =>
+        run("install", async () => {
+          select(id)
+          setOutput("")
+          const result = await client.call<{
+            command: string
+            output: string
+            exitCode: number
+          }>("acp.installAgent", { id })
+          setOutput(
+            `$ ${result.command}\n${result.output}\n(exit ${result.exitCode})`,
+          )
+          await refresh()
         })
-      await client.call("acp.updateAgentConfig", {
-        id,
-        command: form.command.trim(),
-        args: form.args === initial.args ? a.overrideArgs : argsOf(form.args),
-        env: Object.fromEntries(entries),
-        hostToolsPolicy: form.policy,
-      })
-      await refresh(id)
-      setDraft(undefined)
-      setShow(false)
-      showSettingsSaved(toast, t.saved)
-    })
-  }
+      }
+    >
+      {busy === "install"
+        ? t.installingAgent
+        : a.available
+          ? t.installAgent
+          : t.install}
+    </Button>
+  )
   return (
-    <div className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5">
-      <div className={row}>
-        <AgentIcon agentId={id} size={24} />
-        <h3 className="font-semibold text-base">{a.label}</h3>
-        {defaultBadge}
-        {a.enabled && preferences.defaultAgentPresetId !== id && (
-          <Button
-            size="sm"
-            variant="secondary"
-            data-testid={`set-default-agent-${id}`}
-            onClick={() => {
-              updatePreferences({ defaultAgentPresetId: id })
-              showSettingsSaved(toast, t.saved)
-            }}
-          >
-            {t.setAsDefaultAgent}
-          </Button>
-        )}
-        <StatusBadge
-          kind={!a.enabled ? "idle" : a.available ? "done" : "needs-you"}
-          label={
-            !a.enabled ? t.disabled : a.available ? t.cliReady : t.cliMissing
-          }
-        />
-        <Switch
-          ariaLabel={t.enabled}
-          checked={a.enabled}
-          disabled={!!busy}
-          onChange={(enabled) =>
-            run("toggle", async () => {
-              await client.call("acp.updateAgentConfig", { id, enabled })
-              showSettingsSaved(toast, t.saved)
-              await refresh(id)
-            })
-          }
-        />
-        <div className="ml-auto flex flex-wrap gap-2">
-          {a.canInstall && (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={!!busy}
-              onClick={() =>
-                run("install", async () => {
-                  setOutput("")
-                  const result = await client.call<{
-                    command: string
-                    output: string
-                    exitCode: number
-                  }>("acp.installAgent", { id })
-                  setOutput(
-                    `$ ${result.command}\n${result.output}\n(exit ${result.exitCode})`,
-                  )
-                  await refresh(id)
-                })
-              }
-            >
-              {busy === "install" ? t.installingAgent : t.installAgent}
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="secondary"
-            data-testid="diagnose-acp-agent-button"
+    <div data-testid={`acp-agent-item-${id}`}>
+      <div className="relative flex items-center gap-3 px-4 py-3 hover:bg-hover">
+        <button
+          type="button"
+          data-testid={`acp-agent-toggle-${id}`}
+          aria-expanded={expanded}
+          onClick={() => select(expanded ? "" : id)}
+          className="flex min-w-0 flex-1 items-center gap-3 text-left after:absolute after:inset-0"
+        >
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-hairline bg-canvas/60">
+            <AgentIcon agentId={id} size={20} />
+          </span>
+          <span className="min-w-0">
+            <span className="flex items-center gap-2">
+              <span className="truncate font-medium text-[13.5px]">
+                {a.label}
+              </span>
+              {isDefault && (
+                <span
+                  data-testid={`default-agent-badge-${id}`}
+                  className="rounded-full bg-subtle px-2 text-[11px] text-ink-secondary"
+                >
+                  {t.defaultAgentBadge}
+                </span>
+              )}
+              {a.isCustom && (
+                <span className="text-ink-secondary text-xs">
+                  {t.customAgentTag}
+                </span>
+              )}
+            </span>
+            <span className="flex items-center gap-1.5 text-xs text-ink-secondary">
+              <Dot tone={!a.enabled ? "idle" : a.available ? "done" : "warn"} />
+              <span className="truncate">
+                {!a.enabled
+                  ? t.disabled
+                  : a.available
+                    ? [t.cliReady, a.channel].filter(Boolean).join(" · ")
+                    : t.notInstalled}
+              </span>
+            </span>
+          </span>
+        </button>
+        <div className="relative flex items-center gap-3">
+          {!a.available && installButton}
+          <Switch
+            ariaLabel={`${a.label} · ${t.enabled}`}
+            checked={a.enabled}
             disabled={!!busy}
-            onClick={() =>
-              run("diagnose", async () => {
-                setReport(
-                  await client.call<Diagnosis>("acp.diagnoseAgent", { id }),
-                )
+            onChange={(enabled) =>
+              run("toggle", async () => {
+                await client.call("acp.updateAgentConfig", { id, enabled })
+                showSettingsSaved(toast, t.saved)
+                await refresh()
               })
             }
-          >
-            {busy === "diagnose" ? t.diagnosingAgent : t.diagnoseAgent}
-          </Button>
-          {a.isCustom && (
-            <Button
-              variant="destructive"
-              size="sm"
-              disabled={!!busy}
-              onClick={() =>
-                run("delete", async () => {
-                  await client.call("acp.deleteCustomAgent", { id })
-                  await refresh()
-                })
-              }
-            >
-              {t.deleteCustomAgent}
-            </Button>
-          )}
-        </div>
-      </div>
-      {defaultBadge && <p className={muted}>{t.defaultAgentDesc}</p>}
-      <code className="block break-all text-xs text-ink-secondary">
-        {a.resolvedPath ?? a.command}
-      </code>
-      {output && (
-        <details open className={card}>
-          <summary>{t.installAgent}</summary>
-          <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">
-            {output}
-          </pre>
-        </details>
-      )}
-      {report && (
-        <SurfaceCard className="space-y-3 p-4">
-          {report.checks.map((c) => (
-            <div key={c.id} className={row}>
-              <Dot tone={c.status === "pass" ? "done" : c.status} />
-              <span className="sr-only">{c.status}</span>
-              {c.label}
-              <span className={muted}>{c.detail}</span>
-            </div>
-          ))}
-          <p>
-            {t.model} · {report.modelsCount}　{t.mode} · {report.modesCount}
-          </p>
-        </SurfaceCard>
-      )}
-      <SurfaceCard className="p-4">
-        <fieldset className="min-w-0 space-y-3" disabled={!!busy}>
-          <h3 className="font-semibold">{t.launchAndEnv}</h3>
-          <Field label={t.commandOverride}>
-            <Input
-              className="font-mono"
-              placeholder={t.commandOverridePlaceholder}
-              value={form.command}
-              onChange={(e) => setDraft({ ...form, command: e.target.value })}
-            />
-          </Field>
-          <Field label={t.argsOverride}>
-            <Input
-              className="font-mono"
-              value={form.args}
-              onChange={(e) => setDraft({ ...form, args: e.target.value })}
-            />
-          </Field>
-          <Policy
-            value={form.policy}
-            onChange={(policy) => setDraft({ ...form, policy })}
           />
-          <div>
-            <div className="flex items-center justify-between">
-              {t.envVars}
-              <Button size="sm" variant="ghost" onClick={() => setShow(!show)}>
-                {show ? t.hideSecrets : t.showSecrets}
-              </Button>
+        </div>
+        <ChevronRight
+          aria-hidden
+          size={16}
+          className={`pointer-events-none text-ink-secondary transition-transform ${expanded ? "rotate-90" : ""}`}
+        />
+      </div>
+      {error && (
+        <p role="alert" className="px-4 pb-3 text-status-fail-fg">
+          {error}
+        </p>
+      )}
+      {expanded && (
+        <div className="grid grid-rows-[1fr] motion-safe:transition-[grid-template-rows] starting:grid-rows-[0fr]">
+          <div className="overflow-hidden">
+            <div className="space-y-4 border-hairline border-t-[0.5px] p-4">
+              <div className={row}>
+                <code className="mr-auto break-all font-mono text-xs text-ink-secondary">
+                  {a.resolvedPath ?? a.command}
+                </code>
+                {a.enabled && !isDefault && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid={`set-default-agent-${id}`}
+                    onClick={() => setDefault(id)}
+                  >
+                    {t.setAsDefaultAgent}
+                  </Button>
+                )}
+                {installButton}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="diagnose-acp-agent-button"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run("diagnose", async () => {
+                      setReport(
+                        await client.call<Diagnosis>("acp.diagnoseAgent", {
+                          id,
+                        }),
+                      )
+                    })
+                  }
+                >
+                  {busy === "diagnose" ? t.diagnosingAgent : t.diagnoseAgent}
+                </Button>
+                {a.isCustom && (
+                  <Button
+                    variant="ghost"
+                    className="text-status-fail-fg"
+                    size="sm"
+                    disabled={!!busy}
+                    onClick={() =>
+                      run("delete", async () => {
+                        await client.call("acp.deleteCustomAgent", { id })
+                        await refresh()
+                      })
+                    }
+                  >
+                    {t.deleteCustomAgent}
+                  </Button>
+                )}
+              </div>
+              {output && (
+                <details open className="text-xs">
+                  <summary>{t.installAgent}</summary>
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">
+                    {output}
+                  </pre>
+                </details>
+              )}
+              {report && (
+                <div className="space-y-2 text-xs">
+                  {report.checks.map((c) => (
+                    <div key={c.id} className={row}>
+                      <Dot tone={c.status === "pass" ? "done" : c.status} />
+                      <span className="sr-only">{c.status}</span>
+                      {c.label}
+                      <span className={muted}>{c.detail}</span>
+                    </div>
+                  ))}
+                  <p>
+                    {t.model} · {report.modelsCount}　{t.mode} ·{" "}
+                    {report.modesCount}
+                  </p>
+                </div>
+              )}
+
+              <AgentLaunchSettings
+                agent={a}
+                refresh={refresh}
+                disabled={!!busy}
+              />
+              <AgentNativeConfig
+                agent={a}
+                exists={
+                  nativeStatus?.agent === a
+                    ? nativeStatus.exists
+                    : a.nativeConfigExists
+                }
+                onExistsChange={(exists) =>
+                  setNativeStatus({ agent: a, exists })
+                }
+              />
             </div>
-            <Textarea
-              mono
-              aria-label={t.envVars}
-              spellCheck={false}
-              readOnly={!show}
-              value={
-                show
-                  ? form.env
-                  : form.env.replace(/^([^=\n]+=).*$/gm, "$1••••••")
-              }
-              onChange={(e) => setDraft({ ...form, env: e.target.value })}
-            />
-            <p className={muted}>{t.envVarsHint}</p>
           </div>
-          {error && (
-            <p role="alert" className="text-status-fail-fg">
-              {error}
-            </p>
-          )}
-          <div className="flex justify-end gap-2 border-t border-hairline pt-3">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={!dirty}
-              onClick={() => {
-                setDraft(undefined)
-                setShow(false)
-              }}
-            >
-              {t.resetDefault}
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={!dirty || (!!a.isCustom && !form.command.trim())}
-              onClick={save}
-            >
-              {t.save}
-            </Button>
-          </div>
-        </fieldset>
-      </SurfaceCard>
-      <NativeEditor id={id} path={a.nativeConfigPath} />
+        </div>
+      )}
     </div>
   )
 }
-function NativeEditor({ id, path }: { id: string; path?: string }) {
-  const { client, t, toast } = useApp()
-  const [file, setFile] = useState<NativeFile>()
-  const [rawDraft, setRawDraft] = useState<string>()
-  const editingRaw = rawDraft !== undefined
-  const preview =
-    file && !editingRaw ? maskSensitiveConfig(file.content) : undefined
-  const [request, reload] = useState({ id })
-  const [loading, setLoading] = useState(true)
-  const [readError, setReadError] = useState("")
-  const { busy, error, run } = useAction()
-  useEffect(() => {
-    let active = true
-    setLoading(true)
-    setReadError("")
-    setRawDraft(undefined)
-    async function read() {
-      try {
-        const data = await client.call<NativeFile>(
-          "acp.readNativeConfig",
-          request,
-        )
-        if (active && data) {
-          setFile(data)
-          setRawDraft(undefined)
-        }
-      } catch (e) {
-        if (active) setReadError(String(e))
-      } finally {
-        if (active) setLoading(false)
-      }
-    }
-    void read()
-    return () => {
-      active = false
-    }
-  }, [client, request])
-  const location = file?.path ?? path
+
+function PermissionDefault() {
+  const { t, toast } = useApp()
+  const [level, setLevel] = useState(readDefaultAccessLevel)
+  const [confirm, setConfirm] = useState(false)
+  function apply(next: typeof level) {
+    writeDefaultAccessLevel(next)
+    setLevel(next)
+    setConfirm(false)
+    showSettingsSaved(toast, t.saved)
+  }
   return (
-    <SurfaceCard className="space-y-3 p-4">
-      <h3 className="font-semibold">{t.nativeConfigFile}</h3>
-      <div className={row}>
-        <code className="break-all text-xs">{location}</code>
-        {file && (
-          <StatusBadge
-            kind={file.exists ? "done" : "idle"}
-            label={file.exists ? t.nativeConfigExists : t.nativeConfigMissing}
-          />
-        )}
-        {location && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() =>
-              run("copy", async () => {
-                await navigator.clipboard.writeText(location)
-                toast.show({ title: t.copied, tone: "done" })
-              })
-            }
-          >
-            {t.copyPath}
-          </Button>
-        )}
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={loading || !!busy}
-          onClick={() => reload({ id })}
+    <SettingsRow label={t.defaultPermission}>
+      <Select
+        testId="default-permission-policy"
+        ariaLabel={t.defaultPermission}
+        value={level}
+        options={ACCESS_LEVELS.map((value) => ({
+          value,
+          label: accessLevelLabel(value, {
+            accessReadonly: t.accessReadonly,
+            accessFullAccess: t.accessFullAccess,
+            accessAsk: t.permissionAsk,
+            accessAcceptEdits: t.permissionEdits,
+          }),
+        }))}
+        onChange={(next) => {
+          if (next === "full_access" && level !== next) setConfirm(true)
+          else apply(next)
+        }}
+      />
+      {confirm && (
+        <Dialog
+          open
+          title={t.fullAccessConfirmTitle}
+          closeLabel={t.close}
+          onClose={() => setConfirm(false)}
         >
-          {t.reloadNativeConfig}
-        </Button>
-      </div>
-      {file && preview && (
-        <>
-          <pre
-            data-testid="acp-native-config-preview"
-            className={`${previewStyle} min-h-[200px] max-h-96 overflow-auto whitespace-pre-wrap break-all`}
-          >
-            {preview.masked}
-          </pre>
-          <div className={row}>
-            {preview.redactedCount > 0 && (
-              <span className={muted}>{t.nativeConfigMasked}</span>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!!busy || loading}
-              onClick={() =>
-                run("copy", async () => {
-                  await navigator.clipboard.writeText(preview.masked)
-                  toast.show({ title: t.copied, tone: "done" })
-                })
-              }
-            >
-              {t.copy}
+          <p className="text-ink-secondary">{t.fullAccessConfirmBody}</p>
+          <div className="mt-5 flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setConfirm(false)}>
+              {t.cancel}
             </Button>
             <Button
-              variant="secondary"
-              size="sm"
-              data-testid="acp-native-config-reveal"
-              disabled={!!busy || loading}
-              onClick={() => setRawDraft(file.content)}
+              data-testid="confirm-full-access"
+              variant="destructive"
+              onClick={() => apply("full_access")}
             >
-              {t.nativeConfigReveal}
+              {t.fullAccessConfirmAction}
             </Button>
           </div>
-        </>
+        </Dialog>
       )}
-      {file && editingRaw && (
-        <>
-          <Textarea
-            aria-label={t.nativeConfigFile}
-            mono
-            className="min-h-[200px]"
-            spellCheck={false}
-            disabled={loading || !!busy}
-            value={rawDraft}
-            onChange={(e) => setRawDraft(e.target.value)}
+    </SettingsRow>
+  )
+}
+function AdvancedDefaults() {
+  const { t, toast } = useApp()
+  const [tools, setTools] = useState(readDefaultHostToolsPolicy)
+  const toolsOptions = [
+    { value: "agent", label: t.hostToolsAgent },
+    { value: "host", label: t.hostToolsHost },
+  ] as const
+
+  return (
+    <SettingsCard>
+      <details className="group">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 font-medium">
+          {t.advancedDefaults}
+          <ChevronRight
+            size={16}
+            className="text-ink-secondary transition-transform group-open:rotate-90"
           />
-          <p className={muted}>{t.nativeConfigBackupNotice}</p>
-          <div className={row}>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setRawDraft(undefined)}
-            >
-              {t.nativeConfigHide}
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              data-testid="save-native-config-button"
-              disabled={
-                loading ||
-                !!busy ||
-                rawDraft === file.content ||
-                rawDraft.includes(secretMask)
-              }
-              onClick={() =>
-                run("write", async () => {
-                  await client.call("acp.writeNativeConfig", {
-                    id,
-                    content: rawDraft,
-                  })
-                  setFile({ ...file, content: rawDraft, exists: true })
-                  setRawDraft(undefined)
-                  showSettingsSaved(toast, t.saved)
-                })
-              }
-            >
-              {t.saveNativeConfig}
-            </Button>
-          </div>
-        </>
-      )}
-      {(readError || error) && (
-        <p role="alert" className="text-status-fail-fg">
-          {editingRaw ? readError || error : t.failed}
-        </p>
-      )}
-    </SurfaceCard>
+        </summary>
+        <div className="border-t-[0.5px] border-hairline">
+          <SettingsRow label={t.defaultHostToolsPolicy}>
+            <Select<ProfileToolsPolicy>
+              testId="default-host-tools-policy"
+              ariaLabel={t.defaultHostToolsPolicy}
+              options={toolsOptions}
+              value={tools}
+              onChange={(next) => {
+                writeDefaultHostToolsPolicy(next)
+                setTools(next)
+                showSettingsSaved(toast, t.saved)
+              }}
+            />
+          </SettingsRow>
+        </div>
+      </details>
+    </SettingsCard>
   )
 }

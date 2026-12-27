@@ -1256,15 +1256,11 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                       if (!ch || !th) {
                         return
                       }
-                      navigate(
-                        ch.kind === "dm"
-                          ? { kind: "dm", channelId: ch.id, threadId: th.id }
-                          : {
-                              kind: "channel",
-                              channelId: ch.id,
-                              threadId: th.id,
-                            },
-                      )
+                      navigate({
+                        kind: "channel",
+                        channelId: ch.id,
+                        threadId: th.id,
+                      })
                     }}
                     type="button"
                   >

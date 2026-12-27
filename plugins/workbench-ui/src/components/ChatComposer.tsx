@@ -38,6 +38,7 @@ import {
   isActiveAgent,
   upsertEntity,
 } from "../lib/project-helpers.js"
+import { HEPH_INSERT_COMPOSER_QUOTE_EVENT } from "../lib/ui-events.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
@@ -479,6 +480,24 @@ export function ChatComposer({
   const [metaRefreshTick, setMetaRefreshTick] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const editorRef = useRef<RichComposerHandle>(null)
+  useEffect(() => {
+    if (isSubagent) return
+    function appendQuote({
+      detail: { text },
+    }: WindowEventMap[typeof HEPH_INSERT_COMPOSER_QUOTE_EVENT]) {
+      const editor = editorRef.current
+      if (!editor || !text) return
+      const draft = editor.getText()
+      editor.setText(
+        draft + (draft && !draft.endsWith("\n") ? "\n" : "") + text,
+      )
+      editor.focus()
+    }
+    window.addEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
+    return () =>
+      window.removeEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
+  }, [isSubagent])
+
   const [fileIds, setFileIds] = useState(new Set<string>())
   const uploading =
     sending || (!draftMode && attachments.some((a) => !a.artifactId))
@@ -1113,9 +1132,7 @@ export function ChatComposer({
     setInstalledSkills([])
     setMcpServers([])
     async function loadSkills() {
-      const skills = await client.call<AcpCommandInfo[]>("skills.list", {
-        workspaceId,
-      })
+      const skills = await client.skillsList(workspaceId)
       if (active && Array.isArray(skills)) setInstalledSkills(skills)
     }
     async function loadServers() {
@@ -1158,10 +1175,10 @@ export function ChatComposer({
       }
     }
     if (before.trimStart().startsWith("/") && !/\s/.test(before.trimStart())) {
-      add("plugin", t.plugins, pluginCommands)
+      add("plugin", t.skills.commandsGroupLabel, pluginCommands)
     }
     add("agent", t.slashGroupAgent, sessionMeta?.availableCommands ?? [])
-    add("skill", t.slashGroupSkills, installedSkills)
+    add("skill", t.skills.groupLabel, installedSkills)
     add(
       "mcp",
       t.slashGroupMcp,

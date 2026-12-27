@@ -12,18 +12,9 @@ import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { removeEntity, upsertEntity } from "../lib/project-helpers.js"
+import type { WorktreeStatus } from "../rpc-client.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
-
-interface WorktreeStatus {
-  worktreeId: string
-  path: string
-  branch: string
-  dirty: boolean
-  changedFiles: number
-  activeTurns: number
-  isGit: boolean
-}
 
 type StatusEntry =
   | { state: "loading" }

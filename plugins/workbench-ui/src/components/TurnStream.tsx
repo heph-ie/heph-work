@@ -7,8 +7,8 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
-import { SurfaceCard } from "@heph/ui"
-import { Shield } from "lucide-react"
+import { Dialog as Modal, SurfaceCard } from "@heph/ui"
+import { RotateCcw, Shield } from "lucide-react"
 import {
   Component,
   Fragment,
@@ -183,6 +183,21 @@ interface DiffChipItem {
   id: string
   label: string
   isDiff: boolean
+  checkpointId?: string
+}
+
+function artifactChip(artifact: ArtifactRef): DiffChipItem {
+  const lowerKind = artifact.kind.toLowerCase()
+  return {
+    id: `artifact-${artifact.id}`,
+    label: artifact.label,
+    isDiff: lowerKind.includes("diff") || lowerKind.includes("patch"),
+    // The worktree plugin stores the checkpoint ID in the label and the SHA in the URI.
+    checkpointId:
+      artifact.kind === "git-checkpoint"
+        ? firstNonEmpty(record(artifact.metadata).checkpointId, artifact.label)
+        : undefined,
+  }
 }
 
 function collectTurnChips(
@@ -207,12 +222,7 @@ function collectTurnChips(
       continue
     }
     seen.add(`artifact:${artifact.id}`)
-    const lowerKind = artifact.kind.toLowerCase()
-    chips.push({
-      id: `artifact-${artifact.id}`,
-      label: artifact.label,
-      isDiff: lowerKind.includes("diff") || lowerKind.includes("patch"),
-    })
+    chips.push(artifactChip(artifact))
   }
 
   for (const event of events) {
@@ -244,6 +254,91 @@ function collectTurnChips(
   return chips
 }
 
+function CheckpointRevert({
+  worktreePath,
+  checkpointId,
+}: {
+  worktreePath: string
+  checkpointId: string
+}) {
+  const { client, toast, t } = useApp()
+  const git = t.gitDelivery
+  const [open, setOpen] = useState(false)
+  const [pending, setPending] = useState(false)
+
+  async function revert() {
+    setPending(true)
+    try {
+      const { safetyCheckpointId } = await client.worktreeRevertCheckpoint({
+        worktreePath,
+        checkpointId,
+      })
+      toast.show({
+        tone: "done",
+        title: git.revertedWithSafety(safetyCheckpointId),
+      })
+      setOpen(false)
+    } catch (error) {
+      toast.show({
+        tone: "fail",
+        title: git.revertCheckpoint,
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <>
+      <Button
+        className="h-6 gap-1 px-1.5 text-xs"
+        data-testid="checkpoint-revert-button"
+        disabled={pending}
+        onClick={() => setOpen(true)}
+        size="sm"
+        variant="ghost"
+      >
+        <RotateCcw aria-hidden size={13} />
+        {git.revertCheckpoint}
+      </Button>
+      {open && (
+        <Modal
+          closeLabel={t.cancel}
+          description={git.revertConfirmBody}
+          footer={
+            <>
+              <Button
+                onClick={() => setOpen(false)}
+                variant="secondary"
+                disabled={pending}
+              >
+                {t.cancel}
+              </Button>
+              <Button
+                data-testid="checkpoint-revert-confirm"
+                disabled={pending}
+                onClick={revert}
+                variant="destructive"
+              >
+                {git.revertCheckpoint}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!pending) setOpen(false)
+          }}
+          open
+          size="sm"
+          title={git.revertConfirmTitle}
+        >
+          <code className="break-all text-xs">{checkpointId}</code>
+        </Modal>
+      )}
+    </>
+  )
+}
+
 function ArtifactDiffChips({
   chips,
   worktreePath,
@@ -264,21 +359,28 @@ function ArtifactDiffChips({
   return (
     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
       {chips.map((chip) => {
-        const clickable = Boolean(worktreePath)
         const baseClass =
           "inline-flex h-6 items-center gap-1.5 rounded-[6px] bg-subtle px-2 font-mono text-[11.5px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
-        if (!clickable) {
+        if (!worktreePath || chip.checkpointId) {
           return (
-            <span
-              className={baseClass}
-              data-testid={`artifact-chip-${chip.id}`}
-              key={chip.id}
-            >
-              <span aria-hidden className="text-accent-text">
-                {chip.isDiff ? "±" : "◇"}
+            <Fragment key={chip.id}>
+              <span
+                className={baseClass}
+                data-testid={`artifact-chip-${chip.id}`}
+              >
+                <span aria-hidden className="text-accent-text">
+                  {chip.isDiff ? "±" : "◇"}
+                </span>
+                <span className="max-w-[220px] truncate">{chip.label}</span>
               </span>
-              <span className="max-w-[220px] truncate">{chip.label}</span>
-            </span>
+              {worktreePath && chip.checkpointId && (
+                <CheckpointRevert
+                  key={worktreePath}
+                  worktreePath={worktreePath}
+                  checkpointId={chip.checkpointId}
+                />
+              )}
+            </Fragment>
           )
         }
         return (
@@ -289,7 +391,7 @@ function ArtifactDiffChips({
             onClick={() =>
               setInspector({
                 kind: "diff",
-                worktreePath: worktreePath as string,
+                worktreePath,
                 title: chip.label || t.diff,
                 threadId,
                 workspaceId,
@@ -1700,6 +1802,22 @@ export function TurnStream({
   ]
   streamEntries.sort((a, b) => a.sequence - b.sequence)
   const threadTurns = turns.filter((turn) => turn.threadId === threadId)
+  // Checkpoints created outside a turn are attached directly to the thread.
+  const linkedArtifacts = new Set([
+    ...threadTurns.flatMap((turn) => turn.artifactIds ?? []),
+    ...threadMessages.flatMap((message) =>
+      message.authorType === "agent" ? (message.artifactIds ?? []) : [],
+    ),
+  ])
+  const threadCheckpoints = artifacts
+    .filter(
+      (artifact) =>
+        artifact.threadId === threadId &&
+        artifact.kind === "git-checkpoint" &&
+        !artifact.turnId &&
+        !linkedArtifacts.has(artifact.id),
+    )
+    .map(artifactChip)
   const delegatedTasks = allDelegatedTasks
     .filter((task) => task.parentThreadId === threadId)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -2254,6 +2372,13 @@ export function TurnStream({
             worktrees={worktrees}
           />
         ) : null}
+        <ArtifactDiffChips
+          chips={threadCheckpoints}
+          worktreePath={worktreePath}
+          threadId={threadId}
+          workspaceId={workspaceId}
+          channelId={channelId}
+        />
         <ChildWorktreeCards cards={childCards} />
         {showJumpToBottom ? (
           <div className="pointer-events-none sticky bottom-3 z-20 -mt-9 flex justify-center">

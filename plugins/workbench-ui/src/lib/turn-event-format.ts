@@ -15,11 +15,6 @@ export interface SummarizedToolCall {
 const MAX_INPUT_PREVIEW = 2000
 const MAX_RESULT_DETAIL = 4000
 
-export interface SummarizedActivityEvent {
-  title: string
-  detail: string | null
-}
-
 const STATUS_RANK: Record<ToolEntryStatus, number> = {
   pending: 0,
   in_progress: 1,
@@ -342,76 +337,6 @@ export function summarizeToolTrace(
   }
 
   return entries
-}
-
-/**
- * Extracts concise `{ title, detail }` text from any recorded `TurnEvent`
- * without duplicating tool names like `read` as both title and detail.
- */
-export function summarizeActivityEvent(
-  event: TurnEvent,
-): SummarizedActivityEvent {
-  const payload = isRecord(event.payload) ? event.payload : {}
-  const contentObjText = isRecord(payload.content)
-    ? firstNonEmptyString(payload.content.text)
-    : null
-
-  if (event.kind === "thinking") {
-    return {
-      title: "thinking",
-      detail: firstLine(contentObjText ?? payload.text ?? payload.summary, 240),
-    }
-  }
-
-  if (event.kind === "tool_call" || event.kind === "tool_result") {
-    const title = extractToolName(payload) ?? event.kind
-    const rawDetail =
-      extractTarget(payload, false) ??
-      extractContentText(payload) ??
-      firstLine(payload.summary)
-    const detail =
-      rawDetail && rawDetail.toLowerCase() !== title.toLowerCase()
-        ? rawDetail
-        : null
-    return { title, detail }
-  }
-
-  if (event.kind === "diff") {
-    const rawFile = firstNonEmptyString(payload.path, payload.file)
-    const shortFile = rawFile ? shortenPath(rawFile) : null
-    const summary = firstLine(payload.summary ?? payload.message)
-    const detail =
-      summary && summary !== rawFile && summary !== shortFile ? summary : null
-    return { title: shortFile ?? "diff", detail }
-  }
-
-  if (event.kind === "plan_step") {
-    return {
-      title: "plan_step",
-      detail: firstLine(
-        payload.summary ??
-          payload.text ??
-          payload.title ??
-          payload.message ??
-          contentObjText,
-      ),
-    }
-  }
-
-  if (event.kind === "error") {
-    return {
-      title: "error",
-      detail: firstLine(
-        payload.message ?? payload.summary ?? payload.text ?? contentObjText,
-        240,
-      ),
-    }
-  }
-
-  return {
-    title: event.kind,
-    detail: firstLine(payload.text ?? payload.summary ?? payload.message),
-  }
 }
 
 /**

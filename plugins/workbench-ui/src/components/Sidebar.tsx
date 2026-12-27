@@ -2,27 +2,22 @@ import type { Channel, Thread, Workspace } from "@heph/protocol"
 import { Button } from "@heph/ui"
 import {
   ArrowLeft,
-  Bell,
   Blocks,
   Bot,
-  CheckSquare,
   ChevronRight,
   Clock,
   Folder,
-  MessageSquare,
+  FolderInput,
   PanelLeft,
   Pencil,
   Plus,
   Search,
   Server,
-  Shield,
   SlidersHorizontal,
   Trash2,
-  User,
   UserPlus,
-  Users,
 } from "lucide-react"
-import { type ReactNode, useContext, useEffect, useRef, useState } from "react"
+import { useContext, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   clampSidebarWidth,
@@ -53,67 +48,10 @@ import {
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
-import type { MainRoute } from "../routes.js"
 import { RpcCallError } from "../rpc-client.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
-
-function SettingsNavIcon({
-  kind,
-}: {
-  kind: Extract<MainRoute["kind"], `settings-${string}`>
-}): ReactNode {
-  switch (kind) {
-    case "settings-chat":
-      return (
-        <MessageSquare
-          aria-hidden
-          className="shrink-0"
-          size={16}
-          strokeWidth={1.75}
-        />
-      )
-    case "settings-notifications":
-      return (
-        <Bell aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-    case "settings-roles":
-      return (
-        <User aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-    case "settings-acp-agents":
-      return (
-        <Bot aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-    case "settings-preferences":
-      return (
-        <SlidersHorizontal
-          aria-hidden
-          className="shrink-0"
-          size={16}
-          strokeWidth={1.75}
-        />
-      )
-    case "settings-workspaces":
-      return (
-        <Folder aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-    case "settings-permissions":
-      return (
-        <Shield aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-    case "settings-plugins":
-    case "settings-mcp":
-      return (
-        <Blocks aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-    case "settings-daemon":
-      return (
-        <Server aria-hidden className="shrink-0" size={16} strokeWidth={1.75} />
-      )
-  }
-}
 
 function focusMenu(menu: HTMLDivElement | null) {
   menu?.focus()
@@ -124,11 +62,13 @@ function focusName(input: HTMLInputElement | null) {
 
 export function Sidebar({
   collapsed,
+  onOpenSessionImport,
   onOpenCreateProject,
 
   onBackToApp,
 }: {
   collapsed?: boolean
+  onOpenSessionImport?: () => void
   onOpenCreateProject?: () => void
 
   onBackToApp?: () => void
@@ -151,7 +91,6 @@ export function Sidebar({
   } = useApp()
   const compactChrome = useContext(CompactChrome)
   const sidebarItems = useUiSlots(ui, "sidebarItem")
-  const settingsPanels = useUiSlots(ui, "settingsPanel")
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
@@ -232,7 +171,7 @@ export function Sidebar({
   }
   function openChannel(channel: Channel) {
     navigate({
-      kind: channel.kind,
+      kind: "channel",
       channelId: channel.id,
       threadId: mainRootThreadId(visibleThreads, channel.id),
     })
@@ -341,8 +280,7 @@ export function Sidebar({
     stores.thread.set((prev) => prev.filter((th) => th.id !== thread.id))
     if (active)
       navigate({
-        kind:
-          channels.find((c) => c.id === thread.channelId)?.kind ?? "channel",
+        kind: "channel",
         channelId: thread.channelId,
         threadId: mainRootThreadId(visibleThreads, thread.channelId),
       })
@@ -374,73 +312,17 @@ export function Sidebar({
     stores.channel.set((prev) => upsertEntity(prev, updated))
   }
 
-  const settingsSections = [
+  const settingsEntries = [
     {
-      title: t.settingsGroupPreferences,
-      entries: [
-        {
-          kind: "settings-preferences" as const,
-          label: t.settingsAppearance,
-          testid: "nav-settings-preferences",
-        },
-        {
-          kind: "settings-chat" as const,
-          label: t.settingsChat,
-          testid: "nav-settings-chat",
-        },
-        {
-          kind: "settings-notifications" as const,
-          label: t.settingsNotifications,
-          testid: "nav-settings-notifications",
-        },
-      ],
+      kind: "settings-preferences",
+      label: t.generalAppearance,
+      icon: SlidersHorizontal,
     },
-    {
-      title: t.settingsGroupAgents,
-      entries: [
-        {
-          kind: "settings-acp-agents" as const,
-          label: t.settingsAcpAgents,
-          testid: "nav-settings-acp-agents",
-        },
-        {
-          kind: "settings-roles" as const,
-          label: t.settingsRoles,
-          testid: "nav-settings-roles",
-        },
-        {
-          kind: "settings-permissions" as const,
-          label: t.permissions,
-          testid: "nav-settings-permissions",
-        },
-      ],
-    },
-    {
-      title: t.settingsGroupWorkspace,
-      entries: [
-        {
-          kind: "settings-workspaces" as const,
-          label: t.workspaces,
-          testid: "nav-settings-workspaces",
-        },
-        {
-          kind: "settings-plugins" as const,
-          label: t.pluginsAndMcp,
-          testid: "nav-settings-plugins",
-        },
-      ],
-    },
-    {
-      title: t.settingsGroupSystem,
-      entries: [
-        {
-          kind: "settings-daemon" as const,
-          label: t.daemon,
-          testid: "nav-settings-daemon",
-        },
-      ],
-    },
-  ]
+    { kind: "settings-acp-agents", label: t.agentsPermissions, icon: Bot },
+    { kind: "settings-workspaces", label: t.workspaces, icon: Folder },
+    { kind: "settings-plugins", label: t.pluginsMcp, icon: Blocks },
+    { kind: "settings-daemon", label: t.system, icon: Server },
+  ] as const
   const macDesktop = isMacDesktop()
   return (
     <aside
@@ -526,89 +408,35 @@ export function Sidebar({
         </div>
 
         {sidebarMode === "settings" ? (
-          <nav className="flex flex-col gap-3 pt-1">
-            {settingsSections.map((section) => (
-              <div className="flex flex-col gap-0.5" key={section.title}>
-                <div className="px-2 pb-1 text-[12px] font-medium text-ink-muted">
-                  {section.title}
-                </div>
-                {section.entries.map((entry) => {
-                  const active =
-                    (entry.kind === "settings-roles" &&
-                      route?.kind === "agents") ||
-                    route?.kind === entry.kind ||
-                    (entry.kind === "settings-plugins" &&
-                      route?.kind === "settings-mcp")
-                  return (
-                    <button
-                      className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
-                        active
-                          ? "bg-active font-medium text-ink-primary"
-                          : "text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
-                      }`}
-                      data-active={active}
-                      data-testid={entry.testid}
-                      key={entry.kind}
-                      onClick={() => navigate({ kind: entry.kind })}
-                      type="button"
-                    >
-                      <SettingsNavIcon kind={entry.kind} />
-                      <span className="truncate">{entry.label}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            ))}
-            {settingsPanels.length > 0 && (
-              <div className="flex flex-col gap-0.5">
-                <div className="px-2 pb-1 text-[12px] font-medium text-ink-muted">
-                  {t.pluginSettingsPanels}
-                </div>
-                {settingsPanels.map((panel) => {
-                  const label = panel.getLabel?.() ?? panel.title
-                  const duplicate = settingsSections.some((section) =>
-                    section.entries.some((entry) => entry.label === label),
-                  )
-                  const active =
-                    route?.kind === "settings-plugin-panel" &&
-                    route.panelId === panel.id
-                  return (
-                    <Button
-                      key={panel.id}
-                      variant="ghost"
-                      size="lg"
-                      className="justify-start data-[active=true]:bg-active data-[active=true]:font-medium"
-                      data-active={active}
-                      aria-current={active ? "page" : undefined}
-                      data-testid={`nav-settings-panel-${panel.id}`}
-                      onClick={() =>
-                        navigate({
-                          kind: "settings-plugin-panel",
-                          panelId: panel.id,
-                        })
-                      }
-                    >
-                      {panel.iconMount ? (
-                        <SlotMount inline mount={panel.iconMount} />
-                      ) : (
-                        <Blocks
-                          aria-hidden
-                          className="shrink-0"
-                          size={16}
-                          strokeWidth={1.75}
-                        />
-                      )}
-                      <span className="truncate">{label}</span>
-                      {duplicate && (
-                        <span className="truncate font-mono text-[11px] text-ink-muted">
-                          {panel.pluginId ?? panel.namespace}
-                        </span>
-                      )}
-                    </Button>
-                  )
-                })}
-              </div>
-            )}
+          <nav className="flex flex-col gap-0.5 pt-1">
+            {settingsEntries.map((entry) => {
+              const active =
+                route?.kind === entry.kind ||
+                (entry.kind === "settings-plugins" &&
+                  route?.kind === "settings-plugin-panel")
+              return (
+                <button
+                  className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
+                    active
+                      ? "bg-active font-medium text-ink-primary"
+                      : "text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
+                  }`}
+                  data-active={active}
+                  data-testid={`nav-${entry.kind}`}
+                  key={entry.kind}
+                  onClick={() => navigate({ kind: entry.kind })}
+                  type="button"
+                >
+                  <entry.icon
+                    aria-hidden
+                    className="shrink-0"
+                    size={16}
+                    strokeWidth={1.75}
+                  />
+                  <span className="truncate">{entry.label}</span>
+                </button>
+              )
+            })}
           </nav>
         ) : (
           <>
@@ -632,7 +460,7 @@ export function Sidebar({
                   size={16}
                   strokeWidth={1.75}
                 />
-                <span className="truncate">{t.newConversation}</span>
+                <span className="truncate">{t.newThread}</span>
               </button>
 
               <button
@@ -661,56 +489,45 @@ export function Sidebar({
                   </span>
                 ) : null}
               </button>
-
-              <button
-                className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
-                  route?.kind === "tasks"
-                    ? "bg-active font-medium text-ink-primary"
-                    : "font-normal text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
-                }`}
-                data-active={route?.kind === "tasks"}
-                data-testid="nav-tasks"
-                onClick={() => navigate({ kind: "tasks" })}
-                type="button"
-              >
-                <CheckSquare
-                  aria-hidden
-                  className="shrink-0 text-ink-muted"
-                  size={16}
-                  strokeWidth={1.75}
-                />
-                <span className="truncate">{t.tasks}</span>
-              </button>
-
-              {sidebarItems.map((item) => (
-                <Button
-                  variant="ghost"
-                  size="lg"
-                  className="justify-start"
-                  data-testid={`sidebar-slot-${item.id}`}
-                  key={item.id}
-                  onClick={() => {
-                    if (item.onSelect) item.onSelect()
-                    else if (item.mainViewId) nav?.setMainView(item.mainViewId)
-                    else if (item.mount)
-                      navigate({ kind: "sidebar-item", itemId: item.id })
-                  }}
-                >
-                  {item.iconMount && (
-                    <SlotMount inline mount={item.iconMount} />
-                  )}
-                  <span className="truncate">
-                    {item.getLabel?.() ?? item.title}
-                  </span>
-                </Button>
-              ))}
             </nav>
+            {sidebarItems.map((item) => (
+              <Button
+                variant="ghost"
+                size="lg"
+                className="justify-start"
+                data-testid={`sidebar-slot-${item.id}`}
+                key={item.id}
+                onClick={() => {
+                  if (item.onSelect) item.onSelect()
+                  else if (item.mainViewId) nav?.setMainView(item.mainViewId)
+                  else if (item.mount)
+                    navigate({ kind: "sidebar-item", itemId: item.id })
+                }}
+              >
+                {item.iconMount && <SlotMount inline mount={item.iconMount} />}
+                <span className="truncate">
+                  {item.getLabel?.() ?? item.title}
+                </span>
+              </Button>
+            ))}
 
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between px-2.5 pb-[2px] pt-2 text-[12.5px] font-medium text-ink-muted">
                 <span>{t.projects}</span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <span>{workspaces.length}</span>
+                  {onOpenSessionImport && (
+                    <button
+                      type="button"
+                      className="rounded p-1 hover:bg-hover hover:text-ink-primary"
+                      title={t.sessionImport.button}
+                      aria-label={t.sessionImport.button}
+                      data-testid="sidebar-import-session"
+                      onClick={onOpenSessionImport}
+                    >
+                      <FolderInput size={15} />
+                    </button>
+                  )}
                   {onOpenCreateProject ? (
                     <button
                       aria-label={t.newProject}
@@ -730,13 +547,6 @@ export function Sidebar({
                 const expanded = isProjectExpanded(ws.id)
 
                 const peers = workspacePeerChannels(channels, ws.id)
-                const mainChannel = peers[0]
-                const manageTeam = () =>
-                  setInspector({
-                    kind: "team",
-                    workspaceId: ws.id,
-                    channelId: mainChannel?.id,
-                  })
                 return (
                   <div className="flex flex-col gap-0.5" key={ws.id}>
                     <div className="group flex h-[32px] items-center gap-1 rounded-[8px] pl-1.5 pr-1 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
@@ -789,13 +599,13 @@ export function Sidebar({
                       )}
 
                       <button
-                        aria-label={t.newConversation}
+                        aria-label={t.newThread}
                         className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100"
                         data-testid={`add-thread-${ws.id}`}
                         onClick={() =>
                           navigate({ kind: "start", workspaceId: ws.id })
                         }
-                        title={t.newConversation}
+                        title={t.newThread}
                         type="button"
                       >
                         +
@@ -804,7 +614,7 @@ export function Sidebar({
                       {more(`project-more-${ws.id}`, [
                         {
                           id: "new-thread",
-                          label: t.newConversation,
+                          label: t.newThread,
                           icon: (
                             <Plus aria-hidden size={14} strokeWidth={1.75} />
                           ),
@@ -818,14 +628,6 @@ export function Sidebar({
                             <Pencil aria-hidden size={14} strokeWidth={1.75} />
                           ),
                           onSelect: () => setRenaming(ws.id),
-                        },
-                        {
-                          id: "manage-team",
-                          label: t.manageTeam,
-                          icon: (
-                            <Users aria-hidden size={14} strokeWidth={1.75} />
-                          ),
-                          onSelect: manageTeam,
                         },
                         {
                           id: "remove",
@@ -861,7 +663,7 @@ export function Sidebar({
                             t.mainThread,
                           )
                           const active =
-                            route?.kind === channel.kind &&
+                            route?.kind === "channel" &&
                             route.channelId === id &&
                             (!route.threadId || route.threadId === rootId)
                           const activeMembers = agents.filter(
@@ -1209,7 +1011,7 @@ export function Sidebar({
                               {nestedMainThreads(visibleThreads, id).map(
                                 (thread) => {
                                   const active =
-                                    route?.kind === channel.kind &&
+                                    route?.kind === "channel" &&
                                     route.channelId === id &&
                                     route.threadId === thread.id
                                   const running = threadIsRunning(thread.id)
@@ -1230,7 +1032,7 @@ export function Sidebar({
                                         data-testid={`nav-thread-${thread.id}`}
                                         onClick={() =>
                                           navigate({
-                                            kind: channel.kind,
+                                            kind: "channel",
                                             channelId: id,
                                             threadId: thread.id,
                                           })

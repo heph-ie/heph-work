@@ -18,6 +18,8 @@ import { useStore } from "../hooks.js"
 import {
   accessLevelFromAgent,
   agentFieldsFromAccessLevel,
+  readDefaultAccessLevel,
+  readDefaultHostToolsPolicy,
   writeAgentSessionPrefs,
 } from "../lib/permissions.js"
 import {
@@ -89,9 +91,11 @@ const chevron = <ChevronDown aria-hidden size={12} strokeWidth={1.75} />
 
 export function StartPageView({
   workspaceId,
+  onOpenSessionImport,
   onOpenCreateProject,
 }: {
   workspaceId?: string
+  onOpenSessionImport?: () => void
   onOpenCreateProject?: () => void
 }) {
   const { stores, t, navigate, client } = useApp()
@@ -209,6 +213,16 @@ export function StartPageView({
             </button>
           </>
         )}
+        {onOpenSessionImport && (
+          <button
+            type="button"
+            className={`${pill} mt-3 text-ink-secondary hover:bg-hover`}
+            data-testid="start-import-session"
+            onClick={onOpenSessionImport}
+          >
+            {t.sessionImport.button}
+          </button>
+        )}
       </div>
     </div>
   )
@@ -296,7 +310,12 @@ function ProjectDraft({
               workspaceId,
               ...(candidate.kind === "template"
                 ? { templateId: candidate.templateId }
-                : { name: candidate.name, providerId: candidate.providerId }),
+                : {
+                    name: candidate.name,
+                    providerId: candidate.providerId,
+                    permissionPolicy: readDefaultAccessLevel(),
+                    hostToolsPolicy: readDefaultHostToolsPolicy(),
+                  }),
               ...(candidate === lead ? patch : {}),
             })
           }
@@ -403,7 +422,7 @@ function ProjectDraft({
         })
       progressRef.current = null
       navigate({
-        kind: channel.kind,
+        kind: "channel",
         channelId: channel.id,
         threadId: thread.id,
       })

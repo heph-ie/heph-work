@@ -187,7 +187,7 @@ export interface AppContextValue {
   sidebarCollapsed: boolean
   inspector: InspectorState
   setInspector: (inspector: InspectorState) => void
-  lastInspectorKind: "diff" | "activity" | "team"
+  lastInspectorKind: "diff" | "files"
   bottomTerminal: BottomTerminalState
   openBottomTerminal: (opts: {
     threadId: string
@@ -222,8 +222,6 @@ export interface AppContextValue {
   ) => void
   commandMenuOpen: boolean
   setCommandMenuOpen: (open: boolean) => void
-  daemonSwitcherOpen: boolean
-  setDaemonSwitcherOpen: (open: boolean) => void
   toast: ToastController
 }
 
@@ -429,12 +427,10 @@ export function AppProvider({
       activeTabId: null,
     })
   const terminalTabSeqRef = useRef(0)
-  const lastInspectorKindRef = useRef<"diff" | "activity" | "team">("diff")
-  const [lastInspectorKind, setLastInspectorKind] = useState<
-    "diff" | "activity" | "team"
-  >("diff")
+  const [lastInspectorKind, setLastInspectorKind] = useState<"diff" | "files">(
+    "diff",
+  )
   const [commandMenuOpen, setCommandMenuOpen] = useState(false)
-  const [daemonSwitcherOpen, setDaemonSwitcherOpen] = useState(false)
   // Route lives in the shared NavService when one is supplied (plugin
   //-driven navigation); otherwise a local store keeps standalone renders
   // (tests, embedded views) working unchanged.
@@ -710,31 +706,12 @@ export function AppProvider({
     [hideBottomTerminal, openBottomTerminal],
   )
 
-  const setInspector = useCallback(
-    (next: InspectorState) => {
-      if (next?.kind === "terminal") {
-        openBottomTerminal({
-          threadId: next.threadId,
-          cwd: next.cwd,
-          title: next.title,
-          workspaceId: next.workspaceId,
-          channelId: next.channelId,
-        })
-        return
-      }
-      if (
-        next &&
-        (next.kind === "diff" ||
-          next.kind === "activity" ||
-          next.kind === "team")
-      ) {
-        lastInspectorKindRef.current = next.kind
-        setLastInspectorKind(next.kind)
-      }
-      setInspectorState(next)
-    },
-    [openBottomTerminal],
-  )
+  const setInspector = useCallback((next: InspectorState) => {
+    if (next?.kind === "diff" || next?.kind === "files") {
+      setLastInspectorKind(next.kind)
+    }
+    setInspectorState(next)
+  }, [])
 
   const navigate = useCallback(
     (next: MainRoute) => {
@@ -785,8 +762,6 @@ export function AppProvider({
       setBottomTerminal,
       commandMenuOpen,
       setCommandMenuOpen,
-      daemonSwitcherOpen,
-      setDaemonSwitcherOpen,
       toast: resolvedToast,
     }),
     [
@@ -828,7 +803,6 @@ export function AppProvider({
       hideBottomTerminal,
       setBottomTerminal,
       commandMenuOpen,
-      daemonSwitcherOpen,
       resolvedToast,
     ],
   )

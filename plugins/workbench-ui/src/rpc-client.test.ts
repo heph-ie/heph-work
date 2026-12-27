@@ -557,3 +557,60 @@ describe("DaemonRpcClient against real startDaemon", () => {
     }
   })
 })
+
+it("routes Git, files, search, session import and skills through the daemon RPC contract", async () => {
+  const client = new DaemonRpcClient({
+    endpoint: { url: "http://localhost", token: "test" },
+  })
+  const call = vi.spyOn(client, "call").mockResolvedValue({ ok: true })
+  const worktreePath = "/project"
+  const paths = ["notes.md"]
+  const commit = { worktreePath, message: "Update notes", stageAll: true }
+  const push = { worktreePath, setUpstream: true }
+  const merge = { worktreePath, targetBranch: "main", squash: true }
+  const revert = { worktreePath, checkpointId: "cp" }
+  const workspaceId = "ws"
+  const file = { workspaceId, path: "notes.md" }
+  const search = { workspaceId, query: "notes", limit: 5 }
+  const session = {
+    workspaceId,
+    source: "codex",
+    filePath: "/a.jsonl",
+  } as const
+
+  await client.worktreeStatus({ worktreeId: "wt" })
+  await client.worktreeGitStatus(worktreePath)
+  await client.worktreeStage(worktreePath)
+  await client.worktreeUnstage(worktreePath, paths)
+  await client.worktreeDiscard(worktreePath, paths)
+  await client.worktreeCommit(commit)
+  await client.worktreePush(push)
+  await client.worktreeMerge(merge)
+  await client.worktreeRevertCheckpoint(revert)
+  await client.workspaceReadFile(file)
+  await client.workspaceListExternalApps()
+  await client.workspaceOpenIn({ ...file, app: "zed" })
+  await client.messageSearch(search)
+  await client.sessionImportList()
+  await client.sessionImport(session)
+  await client.skillsList(workspaceId)
+
+  expect(call.mock.calls).toEqual([
+    ["worktree.status", { worktreeId: "wt" }],
+    ["worktree.status", { worktreePath }],
+    ["worktree.stage", { worktreePath }],
+    ["worktree.unstage", { worktreePath, paths }],
+    ["worktree.discard", { worktreePath, paths }],
+    ["worktree.commit", commit],
+    ["worktree.push", push],
+    ["worktree.merge", merge],
+    ["worktree.revertCheckpoint", revert],
+    ["workspace.readFile", file],
+    ["workspace.listExternalApps"],
+    ["workspace.openIn", { ...file, app: "zed" }],
+    ["message.search", search],
+    ["sessionImport.list", {}],
+    ["sessionImport.import", session],
+    ["skills.list", { workspaceId }],
+  ])
+})

@@ -33,7 +33,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
 
-  const isThreadRoute = route?.kind === "channel" || route?.kind === "dm"
+  const isThreadRoute = route?.kind === "channel"
   const channel = isThreadRoute
     ? channels.find((ch) => ch.id === route.channelId)
     : undefined
@@ -50,13 +50,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
       ? (channelThreads.find((candidate) => candidate.id === route.threadId) ??
         visibleChannelThreads.at(-1) ??
         channelThreads.at(-1))
-      : route?.kind === "dm"
-        ? ((route.threadId
-            ? channelThreads.find(
-                (candidate) => candidate.id === route.threadId,
-              )
-            : undefined) ?? channelThreads.at(-1))
-        : undefined
+      : undefined
 
   const activeThreadId = thread?.id
   const workspace = channel
@@ -71,7 +65,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
 
   let inspectorTitle = ""
   if (channel && thread) {
-    if (route?.kind === "dm") {
+    if (channel.kind === "dm") {
       const dmAgent = agents.find((a) => a.id === channel.leadAgentId)
       inspectorTitle = dmAgent?.name ?? channel.name
     } else {
@@ -117,20 +111,9 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     if (!activeThreadId || !channelId || !workspaceId) {
       return
     }
-    if (lastInspectorKind === "activity") {
+    if (lastInspectorKind === "files" || !inspectPath) {
       setInspector({
-        kind: "activity",
-        threadId: activeThreadId,
-        title: inspectorTitle,
-        workspaceId,
-        channelId,
-        worktreePath: inspectPath,
-      })
-      return
-    }
-    if (lastInspectorKind === "team" || !inspectPath) {
-      setInspector({
-        kind: "team",
+        kind: "files",
         workspaceId,
         channelId,
         threadId: activeThreadId,

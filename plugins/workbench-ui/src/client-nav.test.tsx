@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { AppProvider } from "./app-context.js"
 import { createClientKernel } from "./client-kernel.js"
 import { mountWorkbench } from "./main.js"
-import { LayoutState, NavService } from "./nav.js"
+import { initialRoute, LayoutState, NavService } from "./nav.js"
 import type { DaemonRpcClient } from "./rpc-client.js"
 import { createWorkbenchStores } from "./stores.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
@@ -94,8 +94,9 @@ describe("NavService (generic client navigation)", () => {
     const nav = new NavService(stores)
     nav.openThread({ channelId: "ch_dm" })
     expect(nav.route.getSnapshot()).toEqual({
-      kind: "dm",
+      kind: "channel",
       channelId: "ch_dm",
+      threadId: "th_dm",
     })
     nav.openThread({ channelId: "ch_room", threadId: "th_room" })
     expect(nav.route.getSnapshot()).toEqual({
@@ -232,4 +233,46 @@ describe("production root wiring (mountWorkbench)", () => {
       container.remove()
     }
   })
+})
+
+it.each([
+  ["chat", "settings-preferences"],
+  ["notifications", "settings-preferences"],
+  ["permissions", "settings-acp-agents"],
+  ["roles", "settings-acp-agents"],
+  ["mcp", "settings-plugins"],
+])("restores %s from URLs and persisted settings", (section, kind) => {
+  const nav = new NavService(seedStores())
+  for (const route of [
+    initialRoute(new URL(`https://local/?settings=${section}`), null),
+    initialRoute(new URL("https://local/"), section),
+    initialRoute(
+      new URL("https://local/"),
+      JSON.stringify({ kind: `settings-${section}` }),
+    ),
+  ]) {
+    nav.setRoute(route)
+    expect(nav.route.getSnapshot()).toEqual(
+      section === "mcp" ? { kind, initialTab: "mcp" } : { kind },
+    )
+  }
+})
+
+it("normalizes DM links and saved routes while preserving explicit thread selection", () => {
+  const nav = new NavService(seedStores())
+  const expected = { kind: "channel", channelId: "ch_dm", threadId: "specific" }
+  nav.setRoute(
+    initialRoute(
+      new URL("https://local/?kind=dm&channelId=ch_dm&threadId=specific"),
+      null,
+    ),
+  )
+  expect(nav.route.getSnapshot()).toEqual(expected)
+  nav.setRoute(
+    initialRoute(
+      new URL("https://local/"),
+      JSON.stringify({ ...expected, kind: "dm" }),
+    ),
+  )
+  expect(nav.route.getSnapshot()).toEqual(expected)
 })

@@ -283,6 +283,7 @@ function renderShell() {
   kernel.nav.openThread({ channelId: "room" })
   const client = {
     call: vi.fn(async () => ({})),
+    workspaceListExternalApps: vi.fn(async () => []),
     retry: vi.fn(),
   } as unknown as DaemonRpcClient
   render(
@@ -402,6 +403,8 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
   expect(cleanupItem).toHaveBeenCalledOnce()
   expect(screen.getByText("Main view")).toBeTruthy()
   fireEvent.click(screen.getByTestId("sidebar-settings-button"))
+  expect(screen.getAllByTestId(/^nav-settings-/)).toHaveLength(5)
+  fireEvent.click(screen.getByTestId("nav-settings-plugins"))
   expect(screen.getByText("Icon")).toBeTruthy()
   fireEvent.click(screen.getByText("Live label"))
   expect(nav.route.getSnapshot()).toEqual({

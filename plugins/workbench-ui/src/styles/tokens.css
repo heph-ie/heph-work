@@ -79,12 +79,6 @@ body {
   animation: heph-text-shimmer 2.1s linear infinite;
 }
 
-/* Subtle dot-grid canvas utility (Agent Run / Handoffs / Tool Calls). */
-.bg-dot-grid {
-  background-image: radial-gradient(rgba(0, 0, 0, 0.08) 1px, transparent 1px);
-  background-size: 16px 16px;
-}
-
 /* Electron hiddenInset macOS window drag regions. */
 .app-drag {
   -webkit-app-region: drag;
@@ -101,22 +95,6 @@ body {
 .app-drag textarea,
 .app-drag [role="button"] {
   -webkit-app-region: no-drag;
-}
-
-[data-theme="dark"] .bg-dot-grid {
-  background-image: radial-gradient(
-    rgba(255, 255, 255, 0.08) 1px,
-    transparent 1px
-  );
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .bg-dot-grid {
-    background-image: radial-gradient(
-      rgba(255, 255, 255, 0.08) 1px,
-      transparent 1px
-    );
-  }
 }
 
 /* 3x3 pixel matrix loader pulse. */

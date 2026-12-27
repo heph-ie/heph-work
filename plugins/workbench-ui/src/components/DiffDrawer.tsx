@@ -1,8 +1,12 @@
+import { Button, Dialog as Modal, StatusBadge } from "@heph/ui"
+import { GitBranch, Minus, Plus, Undo2 } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
-import { Button } from "../primitives/Button.js"
+import { useStore } from "../hooks.js"
+import { isImeCompositionKey } from "../lib/ime.js"
+import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
 import { SegmentedControl } from "../primitives/SegmentedControl.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
+import type { WorktreeGitStatus } from "../rpc-client.js"
 
 export interface ParsedDiffFile {
   path: string
@@ -91,20 +95,17 @@ function formatPathLabel(targetPath: string): string {
   return targetPath.includes("/worktrees/") ? `wt/${base}` : base
 }
 
-/**
- * On-demand 380px right Inspector showing the unified diff of a
- * worktree or workspace root (via `worktree.diff`), with a segmented
- * `Diff / Terminal` switcher in its 46px header.
- */
-export function DiffDrawer({
-  worktreePath,
-  title,
-  threadId,
-  workspaceId,
-  channelId,
-  embedded = false,
-  onClose,
-}: {
+function focusComment(input: HTMLInputElement | null) {
+  input?.focus()
+}
+function inlineCode(value: string) {
+  const fence = "`".repeat(
+    1 + Math.max(0, ...Array.from(value.matchAll(/`+/g), (m) => m[0].length)),
+  )
+  return fence + value + fence
+}
+
+interface DrawerProps {
   worktreePath: string
   title: string
   threadId?: string
@@ -112,25 +113,62 @@ export function DiffDrawer({
   channelId?: string
   embedded?: boolean
   onClose: () => void
-}) {
-  const { client, t, setInspector } = useApp()
+}
+
+export function DiffDrawer(props: DrawerProps) {
+  return <Delivery key={props.worktreePath} {...props} />
+}
+
+function Delivery({
+  worktreePath,
+  title,
+  threadId,
+  workspaceId,
+  channelId,
+  embedded = false,
+  onClose,
+}: DrawerProps) {
+  const { client, t, toast, stores, openBottomTerminal } = useApp()
+  const g = t.gitDelivery
+  const worktrees = useStore(stores.worktree)
+  const child =
+    worktreePath.includes("/worktrees/") ||
+    worktrees.some(
+      (w) =>
+        w.status === "active" &&
+        w.path === worktreePath &&
+        w.repoPath !== w.path,
+    )
+  const [status, setStatus] = useState<WorktreeGitStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  const [discard, setDiscard] = useState<string | null>(null)
+  const [conflicts, setConflicts] = useState<string[]>([])
+  const [comment, setComment] = useState<{ key: string; index: number } | null>(
+    null,
+  )
+  const [draft, setDraft] = useState("")
   const [diff, setDiff] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
-  const prevWorktreePathRef = useRef<string | null>(null)
   const knownKeysRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     void refreshTick
-    const pathChanged = prevWorktreePathRef.current !== worktreePath
-    if (pathChanged) {
-      prevWorktreePathRef.current = worktreePath
-      knownKeysRef.current = new Set()
-      setExpandedKeys(new Set())
-    }
     let cancelled = false
-    setDiff(null)
+    async function refreshStatus() {
+      try {
+        const result = await client.worktreeGitStatus(worktreePath)
+        if (!cancelled) setStatus(result)
+      } catch {
+        if (!cancelled) setStatus(null)
+      } finally {
+        if (!cancelled) setBusy(false)
+      }
+    }
+    void refreshStatus()
+    setComment(null)
     setError(null)
     void client
       .call<string>("worktree.diff", { worktreePath })
@@ -140,23 +178,20 @@ export function DiffDrawer({
           const parsed = parseDiffFiles(result)
           const nextKeys = cardKeysForFiles(parsed)
           const defaultExpand = parsed.length <= 8
-          if (pathChanged) {
-            setExpandedKeys(defaultExpand ? new Set(nextKeys) : new Set())
-          } else {
-            setExpandedKeys((prev) => {
-              const next = new Set<string>()
-              for (const key of nextKeys) {
-                if (knownKeysRef.current.has(key)) {
-                  if (prev.has(key)) {
-                    next.add(key)
-                  }
-                } else if (defaultExpand) {
+          const known = knownKeysRef.current
+          setExpandedKeys((prev) => {
+            const next = new Set<string>()
+            for (const key of nextKeys) {
+              if (known.has(key)) {
+                if (prev.has(key)) {
                   next.add(key)
                 }
+              } else if (defaultExpand) {
+                next.add(key)
               }
-              return next
-            })
-          }
+            }
+            return next
+          })
           knownKeysRef.current = new Set(nextKeys)
         }
       })
@@ -196,6 +231,124 @@ export function DiffDrawer({
     })
   }
 
+  async function mutate(title: string, action: () => Promise<unknown>) {
+    if (busy) return
+    setBusy(true)
+    setConflicts([])
+    try {
+      await action()
+      toast.show({ title, tone: "done" })
+    } catch (error) {
+      toast.show({ title: t.failed, description: String(error), tone: "fail" })
+    } finally {
+      setRefreshTick((value) => value + 1)
+    }
+  }
+
+  async function push() {
+    const result = await client.worktreePush({
+      worktreePath,
+      setUpstream: !status?.upstream,
+    })
+    if (!result.ok) throw new Error(result.error || g.push)
+  }
+
+  const changed =
+    status &&
+    status.staged.length + status.unstaged.length + status.untracked.length > 0
+  const canCommit = !!changed && !busy && !!message.trim()
+  function commit(andPush: boolean) {
+    if (!status || !canCommit) return
+    void mutate(andPush ? g.pushed : g.committed, async () => {
+      await client.worktreeCommit({
+        worktreePath,
+        message: message.trim(),
+        stageAll: status.staged.length === 0,
+      })
+      setMessage("")
+      if (andPush) await push()
+    })
+  }
+
+  function merge() {
+    void mutate(g.merged, async () => {
+      const result = await client.worktreeMerge({ worktreePath })
+      if (!result.ok) {
+        setConflicts(result.conflicts ?? [])
+        throw new Error(result.error || g.mergeConflict)
+      }
+    })
+  }
+
+  function group(kind: "staged" | "unstaged" | "untracked") {
+    const rows = status?.[kind]
+    if (!rows?.length) return null
+    const staged = kind === "staged"
+    const Icon = staged ? Minus : Plus
+    const action = staged ? g.unstage : g.stage
+    const paths = rows.map((row) => (typeof row === "string" ? row : row.path))
+    function update(selected: string[]) {
+      void mutate(action, () =>
+        staged
+          ? client.worktreeUnstage(worktreePath, selected)
+          : client.worktreeStage(worktreePath, selected),
+      )
+    }
+    return (
+      <section className="mb-3">
+        <div className="flex items-center justify-between font-sans">
+          <h3 className="font-medium">
+            {g[kind]} · {rows.length}
+          </h3>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => update(paths)}
+          >
+            {staged ? g.unstageAll : g.stageAll}
+          </Button>
+        </div>
+        {rows.map((row) => {
+          const path = typeof row === "string" ? row : row.path
+          return (
+            <div key={path} className="flex items-center gap-1 hover:bg-hover">
+              <span title={path} className="flex-1 truncate">
+                {path}
+              </span>
+              {typeof row !== "string" && (
+                <>
+                  <span className="text-diff-add-fg">+{row.added}</span>
+                  <span className="text-diff-del-fg">-{row.deleted}</span>
+                </>
+              )}
+              {!staged && (
+                <Button
+                  disabled={busy}
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={`${g.discard} ${path}`}
+                  onClick={() => setDiscard(path)}
+                >
+                  <Undo2 size={14} />
+                </Button>
+              )}
+              <Button
+                disabled={busy}
+                size="icon-sm"
+                variant="ghost"
+                aria-label={`${action} ${path}`}
+                onClick={() => update([path])}
+              >
+                <Icon size={14} />
+              </Button>
+            </div>
+          )
+        })}
+      </section>
+    )
+  }
+
   const content = (
     <>
       <div className="flex items-center justify-between gap-2 border-b border-hairline px-3.5 py-2 text-[12px]">
@@ -207,7 +360,11 @@ export function DiffDrawer({
           <Button
             aria-label={t.refresh}
             data-testid="diff-refresh"
-            onClick={() => setRefreshTick((tick) => tick + 1)}
+            disabled={busy}
+            onClick={() => {
+              setBusy(true)
+              setRefreshTick((tick) => tick + 1)
+            }}
             size="sm"
             variant="ghost"
           >
@@ -215,7 +372,26 @@ export function DiffDrawer({
           </Button>
         </div>
       </div>
+      {status && (
+        <div className="flex items-center gap-2 border-b border-hairline px-3 py-1 font-mono text-xs">
+          <GitBranch size={14} />
+          <span className="truncate" title={status.branch}>
+            {status.branch}
+          </span>
+          {status.upstream && (
+            <span className="truncate text-ink-muted" title={status.upstream}>
+              → {status.upstream}
+            </span>
+          )}
+          <span className="ml-auto shrink-0" title={`${g.ahead} / ${g.behind}`}>
+            ↑{status.ahead} ↓{status.behind}
+          </span>
+        </div>
+      )}
       <div className="flex-1 overflow-auto p-3.5 font-mono text-[12px] leading-[1.6]">
+        {group("staged")}
+        {group("unstaged")}
+        {group("untracked")}
         {error !== null ? (
           <div className="flex items-center gap-2 text-status-fail-fg">
             <StatusBadge kind="failed" label={t.failed} />
@@ -224,7 +400,11 @@ export function DiffDrawer({
         ) : diff === null ? (
           <div className="text-ink-muted">…</div>
         ) : files.length === 0 ? (
-          <div className="text-ink-muted">{t.noChanges}</div>
+          changed ? null : (
+            <div className="text-ink-muted">
+              {status ? g.cleanWorkingTree : t.noChanges}
+            </div>
+          )
         ) : (
           <div className="flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2 px-0.5 font-sans text-[11.5px] text-ink-secondary">
@@ -238,6 +418,8 @@ export function DiffDrawer({
               const cardKey = fileKeys[fileIdx] ?? `${fileIdx}:${file.path}`
               const isOpen = expandedKeys.has(cardKey)
               let inHunk = false
+              let oldLine = 0,
+                newLine = 0
               return (
                 <div
                   className="overflow-hidden rounded-[8px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
@@ -265,8 +447,26 @@ export function DiffDrawer({
                   {isOpen ? (
                     <div className="overflow-x-auto border-t border-hairline py-1">
                       {file.lines.map((line, index) => {
-                        if (line.startsWith("@@")) {
+                        const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line)
+                        if (header) {
                           inHunk = true
+                          oldLine = Number(header[1])
+                          newLine = Number(header[2])
+                        }
+                        const number = line.startsWith("-") ? oldLine : newLine
+                        const commentable =
+                          inHunk && (header || /^[ +-]/.test(line))
+                        if (commentable && !header) {
+                          if (!line.startsWith("-")) newLine++
+                          if (!line.startsWith("+")) oldLine++
+                        }
+                        const reference = `${file.path}:${number}`
+                        function insert() {
+                          if (!draft.trim()) return
+                          dispatchInsertComposerQuote(
+                            `> ${inlineCode(reference)} (${inlineCode(line)})\n> ${draft.trim()}`,
+                          )
+                          setComment(null)
                         }
                         const added =
                           line.startsWith("+") &&
@@ -278,15 +478,56 @@ export function DiffDrawer({
                           <div
                             className={
                               added
-                                ? "min-w-max whitespace-pre bg-diff-add px-2.5 py-[1px] text-diff-add-fg"
+                                ? "group min-w-max whitespace-pre bg-diff-add px-2.5 py-[1px] text-diff-add-fg"
                                 : removed
-                                  ? "min-w-max whitespace-pre bg-diff-del px-2.5 py-[1px] text-diff-del-fg"
-                                  : "min-w-max whitespace-pre px-2.5 py-[1px] text-ink-secondary"
+                                  ? "group min-w-max whitespace-pre bg-diff-del px-2.5 py-[1px] text-diff-del-fg"
+                                  : "group min-w-max whitespace-pre px-2.5 py-[1px] text-ink-secondary"
                             }
                             // biome-ignore lint/suspicious/noArrayIndexKey: un-keyed diff lines
                             key={index}
                           >
+                            {commentable && (
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                className="sticky left-0 opacity-0 group-hover:opacity-100 focus:opacity-100"
+                                aria-label={`${g.commentOnLine} ${reference}`}
+                                onClick={() => {
+                                  setComment({ key: cardKey, index })
+                                  setDraft("")
+                                }}
+                              >
+                                <Plus size={12} />
+                              </Button>
+                            )}
                             {line === "" ? " " : line}
+                            {comment?.key === cardKey &&
+                              comment.index === index && (
+                                <div className="sticky left-0 flex w-72 gap-1 py-1 font-sans text-ink-primary">
+                                  <input
+                                    className="min-w-0 flex-1 rounded bg-surface px-2"
+                                    placeholder={g.commentPlaceholder}
+                                    value={draft}
+                                    onChange={(e) => setDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (isImeCompositionKey(e)) return
+                                      if (e.key === "Escape") setComment(null)
+                                      if (e.key === "Enter") {
+                                        e.preventDefault()
+                                        insert()
+                                      }
+                                    }}
+                                    ref={focusComment}
+                                  />
+                                  <Button
+                                    size="sm"
+                                    disabled={!draft.trim()}
+                                    onClick={insert}
+                                  >
+                                    {g.insertComment}
+                                  </Button>
+                                </div>
+                              )}
                           </div>
                         )
                       })}
@@ -298,6 +539,94 @@ export function DiffDrawer({
           </div>
         )}
       </div>
+      {status && (
+        <footer className="shrink-0 space-y-2 border-t border-hairline p-3 text-xs">
+          {!!conflicts.length && (
+            <div
+              role="alert"
+              className="max-h-24 overflow-auto break-all text-status-fail-fg"
+            >
+              <StatusBadge kind="failed" label={g.mergeConflict} />
+              {conflicts.map((path) => (
+                <div key={path}>{path}</div>
+              ))}
+            </div>
+          )}
+          <input
+            className="w-full rounded border border-hairline bg-surface px-2 py-1"
+            placeholder={g.commitPlaceholder}
+            value={message}
+            disabled={busy}
+            onChange={(e) => setMessage(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !isImeCompositionKey(e)) {
+                e.preventDefault()
+                commit(false)
+              }
+            }}
+          />
+          <div className="flex flex-wrap gap-1">
+            <Button
+              size="sm"
+              disabled={!canCommit}
+              onClick={() => commit(false)}
+            >
+              {g.commit}
+            </Button>
+            <Button
+              size="sm"
+              disabled={!canCommit}
+              onClick={() => commit(true)}
+            >
+              {g.commitAndPush}
+            </Button>
+            {(status.ahead > 0 || !status.upstream) && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => void mutate(g.pushed, push)}
+              >
+                {g.push}
+              </Button>
+            )}
+            {child && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={merge}>
+                {g.mergeBack}
+              </Button>
+            )}
+          </div>
+        </footer>
+      )}
+      <Modal
+        open={discard !== null}
+        onClose={() => setDiscard(null)}
+        title={g.discardConfirmTitle}
+        description={g.discardConfirmBody}
+        closeLabel={t.close}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDiscard(null)}>
+              {t.cancel}
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => {
+                if (!discard) return
+                setDiscard(null)
+                void mutate(g.discard, () =>
+                  client.worktreeDiscard(worktreePath, [discard]),
+                )
+              }}
+            >
+              {g.discard}
+            </Button>
+          </>
+        }
+      >
+        <div className="break-all font-mono">{discard}</div>
+      </Modal>
     </>
   )
 
@@ -323,14 +652,12 @@ export function DiffDrawer({
             ariaLabel="Inspector"
             onChange={(next) => {
               if (next === "terminal") {
-                setInspector({
-                  kind: "terminal",
+                openBottomTerminal({
                   threadId,
                   cwd: worktreePath,
                   title,
                   workspaceId,
                   channelId,
-                  worktreePath,
                 })
               }
             }}

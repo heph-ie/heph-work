@@ -139,9 +139,7 @@ export function isActiveAgent(agent: AgentProfile): boolean {
 }
 
 export function isSettingsRoute(route: MainRoute | null): boolean {
-  return (
-    route?.kind === "agents" || (route?.kind.startsWith("settings-") ?? false)
-  )
+  return route?.kind.startsWith("settings-") ?? false
 }
 
 export interface WorkspaceChannels {

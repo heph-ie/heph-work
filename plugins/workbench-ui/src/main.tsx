@@ -20,6 +20,7 @@ import {
   findWorkspaceChannels,
   mainRootThreadId,
 } from "./lib/project-helpers.js"
+import { initialRoute } from "./nav.js"
 import { consumePluginRestart } from "./plugin-restart.js"
 import { DaemonRpcClient } from "./rpc-client.js"
 import {
@@ -183,6 +184,17 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
   const stores = createWorkbenchStores()
   const hydratedStore = createStore(false)
   const kernel = createClientKernel(stores)
+  let storedRoute: string | null = null
+  try {
+    storedRoute =
+      localStorage.getItem("heph-work.route") ??
+      localStorage.getItem("heph.route") ??
+      localStorage.getItem("heph-work.settingsSection") ??
+      localStorage.getItem("heph.settingsSection")
+  } catch {
+    // Deep links also work without access to browser storage.
+  }
+  kernel.nav.setRoute(initialRoute(new URL(window.location.href), storedRoute))
   void kernel.start()
   const locale = detectLocale()
   stores.localeStore.set(() => locale)
@@ -213,7 +225,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
       hydratedStore.set(() => false)
       stores.resetEphemeral()
     },
-    // BF-6: a daemon switch (DaemonSwitcher / command palette) persists
+    // BF-6: a daemon switch (System settings) persists
     // so a refresh reconnects without re-entering the token.
     onEndpointSwitch: (endpoint) => persistEndpoint(endpoint),
   })
@@ -263,7 +275,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
             } else {
               const firstDm = channels.find((ch) => ch.kind === "dm")
               if (firstDm) {
-                kernel.nav.setRoute({ kind: "dm", channelId: firstDm.id })
+                kernel.nav.openThread({ channelId: firstDm.id })
               }
             }
           }

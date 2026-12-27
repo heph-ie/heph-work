@@ -1,5 +1,6 @@
 import {
   Button,
+  Field,
   Input,
   SegmentedControl,
   SettingsCard,
@@ -10,18 +11,30 @@ import {
 } from "@heph/ui"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
-import { DaemonSwitcher } from "../components/DaemonSwitcher.js"
 import { useStore } from "../hooks.js"
+import { getDesktopBridge } from "../lib/desktop.js"
+import { isImeCompositionKey } from "../lib/ime.js"
+import type { DaemonRpcClient } from "../rpc-client.js"
 import type { ConnectionState } from "../stores.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
-/**
- * Daemon view: connection status, endpoint URL/label (never exposes
- * credentials), and inline `Switch daemon` trigger reusing `DaemonSwitcher`.
- */
 export function SettingsDaemonView() {
-  const { stores, t, toast } = useApp()
+  const { stores, t, client } = useApp()
+  const [restarting, setRestarting] = useState(false)
+  const [error, setError] = useState("")
+  async function restart() {
+    setRestarting(true)
+    setError("")
+    try {
+      if (!(await requestDaemonRestart(client, daemon.endpoint?.url)))
+        setError(t.manualRestart)
+    } catch (cause) {
+      setError(String(cause))
+    } finally {
+      setRestarting(false)
+    }
+  }
   const daemon = useStore(stores.daemon)
   const [switcherOpen, setSwitcherOpen] = useState(false)
 
@@ -53,11 +66,12 @@ export function SettingsDaemonView() {
     <SettingsPage
       layout="form"
       id="settings-daemon-view"
-      title={t.daemon}
+      title={t.system}
       actions={
         <Button
           data-testid="settings-daemon-switch-button"
-          onClick={() => setSwitcherOpen(true)}
+          aria-expanded={switcherOpen}
+          onClick={() => setSwitcherOpen(!switcherOpen)}
           size="sm"
           variant="secondary"
         >
@@ -65,12 +79,27 @@ export function SettingsDaemonView() {
         </Button>
       }
     >
-      <SettingsCard>
+      <SettingsCard title={t.daemon}>
         <SettingsRow label={t.connectionStatus}>
           <span data-testid="daemon-status-badge">
             <StatusBadge kind={badge.kind} label={badge.label} />
           </span>
+          <Button
+            data-testid="restart-daemon-button"
+            loading={restarting}
+            disabled={restarting || daemon.state !== "online"}
+            onClick={() => void restart()}
+            size="sm"
+            variant="secondary"
+          >
+            {restarting ? t.restartingDaemon : t.restartDaemon}
+          </Button>
         </SettingsRow>
+        {error && (
+          <p role="alert" className="p-3 text-status-fail-fg">
+            {error}
+          </p>
+        )}
         {daemon.endpoint?.label ? (
           <SettingsRow label={t.daemonLabel}>
             <span className="text-[13px] font-medium text-ink-primary">
@@ -86,20 +115,17 @@ export function SettingsDaemonView() {
             {daemon.endpoint?.url ?? t.noEndpointConfigured}
           </span>
         </SettingsRow>
+        {switcherOpen && (
+          <DaemonConnectionForm onSaved={() => setSwitcherOpen(false)} />
+        )}
       </SettingsCard>
+      <Guardrails key={daemon.endpoint?.url} />
 
       <Diagnostics key={daemon.endpoint?.url} />
       {daemon.missedEvents ? (
         <div className="rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg">
           {t.missedEvents}
         </div>
-      ) : null}
-
-      {switcherOpen ? (
-        <DaemonSwitcher
-          onSaved={() => showSettingsSaved(toast, t.saved)}
-          onClose={() => setSwitcherOpen(false)}
-        />
       ) : null}
     </SettingsPage>
   )
@@ -303,5 +329,217 @@ function LogBox({ level }: { level: "all" | "warn" | "error" }) {
             </div>
           ))}
     </div>
+  )
+}
+export function DaemonConnectionForm({ onSaved }: { onSaved?: () => void }) {
+  const { client, toast, t } = useApp()
+  const [url, setUrl] = useState("")
+  const [token, setToken] = useState("")
+  const [label, setLabel] = useState("")
+
+  return (
+    <form
+      data-testid="daemon-connection-form"
+      className="space-y-3 p-4"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (url.trim() === "" || token.trim() === "") {
+          return
+        }
+        try {
+          client.switchDaemon({
+            url: url.trim(),
+            token: token.trim(),
+            label: label.trim() || undefined,
+          })
+        } catch {
+          toast.show({ title: t.requestFailed, tone: "fail" })
+          return
+        }
+        onSaved?.()
+        setToken("")
+        showSettingsSaved(toast, t.saved)
+      }}
+      onKeyDownCapture={(event) => {
+        // CJK IME guard (Red Line #6): Safari fires implicit form
+        // submit on an IME-confirm Enter — swallow it.
+        if (event.key === "Enter" && isImeCompositionKey(event)) {
+          event.preventDefault()
+        }
+      }}
+    >
+      <Field label={t.daemonUrl}>
+        <Input
+          onChange={(event) => setUrl(event.target.value)}
+          placeholder="http://127.0.0.1:8787"
+          value={url}
+        />
+      </Field>
+      <Field label={t.daemonToken}>
+        <Input
+          autoComplete="off"
+          className="font-mono"
+          onChange={(event) => setToken(event.target.value)}
+          type="password"
+          value={token}
+        />
+      </Field>
+      <Field label={t.daemonLabel}>
+        <Input
+          onChange={(event) => setLabel(event.target.value)}
+          value={label}
+        />
+      </Field>
+      <Button
+        size="sm"
+        type="submit"
+        variant="primary"
+        disabled={!url.trim() || !token.trim()}
+      >
+        {t.connect}
+      </Button>
+    </form>
+  )
+}
+export async function requestDaemonRestart(
+  client: DaemonRpcClient,
+  endpoint?: string,
+) {
+  const bridge = getDesktopBridge()
+  if (
+    bridge?.restartDaemon &&
+    (!endpoint || new URL(endpoint).origin === window.location.origin)
+  ) {
+    await bridge.restartDaemon()
+    return true
+  }
+  const result = await client.call<{ restarting: boolean; pid?: number }>(
+    "daemon.restart",
+    {},
+  )
+  if (result.restarting && result.pid) {
+    const deadline = Date.now() + 60_000
+    while (Date.now() + 500 < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const health = await Promise.race([
+          client.call<{ status?: string; pid?: number }>("daemon.health"),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(
+              () => resolve(null),
+              Math.min(2000, deadline - Date.now()),
+            )
+          }),
+        ])
+        if (
+          health?.status === "ok" &&
+          health.pid &&
+          health.pid !== result.pid
+        ) {
+          window.location.reload()
+          return true
+        }
+      } catch {
+        // The endpoint may be unavailable while heph-workd starts.
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+  }
+
+  return false
+}
+const defaults = {
+  idleTimeoutMinutes: 3,
+  maxAutoHops: 5,
+  gateTimeoutMinutes: 10,
+}
+function Guardrails() {
+  const { client, t, toast } = useApp()
+  const [values, setValues] = useState(defaults)
+  const [feedback, setFeedback] = useState("")
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    let active = true
+    void client
+      .call<typeof defaults>("settings.get")
+      .then((data) => {
+        if (active && data?.idleTimeoutMinutes != null) {
+          const { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes } = data
+          setValues({ idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [client])
+  async function save(next: typeof defaults) {
+    setBusy(true)
+    try {
+      await client.call("settings.patch", next)
+      setValues(next)
+      setFeedback(t.saved)
+      showSettingsSaved(toast, t.saved)
+    } catch (error) {
+      setFeedback(String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const fields = [
+    ["idleTimeoutMinutes", t.idleReapMinutes, 120],
+    ["maxAutoHops", t.maxAutoHopsLabel, 20],
+    ["gateTimeoutMinutes", t.gateTimeoutMinutes, 120],
+  ] as const
+  return (
+    <SettingsCard title={t.runtimeGuardrails}>
+      {fields.map(([name, label, max]) => (
+        <SettingsRow key={name} label={label}>
+          <Input
+            aria-label={label}
+            type="number"
+            min={1}
+            max={max}
+            disabled={busy}
+            className="max-w-20"
+            value={Number.isNaN(values[name]) ? "" : values[name]}
+            onChange={(e) => {
+              setFeedback("")
+              setValues({ ...values, [name]: e.target.valueAsNumber })
+            }}
+          />
+        </SettingsRow>
+      ))}
+      <div className="flex items-center gap-2 px-4 py-3">
+        <Button
+          size="sm"
+          disabled={
+            busy ||
+            fields.some(
+              ([key, , max]) =>
+                !Number.isInteger(values[key]) ||
+                values[key] < 1 ||
+                values[key] > max,
+            )
+          }
+          onClick={() => void save(values)}
+        >
+          {t.save}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => void save(defaults)}
+        >
+          {t.resetDefault}
+        </Button>
+        <span role="status" className="text-xs text-ink-muted">
+          {feedback}
+        </span>
+      </div>
+    </SettingsCard>
   )
 }

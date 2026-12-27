@@ -19,6 +19,7 @@ import {
   type AccessLevel,
   agentFieldsFromAccessLevel,
   readDefaultAccessLevel,
+  readDefaultHostToolsPolicy,
   writeAgentSessionPrefs,
 } from "../lib/permissions.js"
 import { isActiveAgent } from "../lib/project-helpers.js"
@@ -153,6 +154,7 @@ export function CreateEntityModal({
           name: trimmedName,
           providerId,
           ...agentFieldsFromAccessLevel(accessLevel),
+          hostToolsPolicy: readDefaultHostToolsPolicy(),
           ...(trimmedPrompt ? { systemPrompt: trimmedPrompt } : {}),
         })
         if (modelId !== undefined || thoughtLevel !== undefined) {
@@ -165,12 +167,12 @@ export function CreateEntityModal({
           leadAgentId: agent.id,
           memberAgentIds: [agent.id],
         })
-        await client.call<Thread>("thread.create", {
+        const thread = await client.call<Thread>("thread.create", {
           workspaceId: ws.id,
           channelId: dm.id,
           title: `DM · ${agent.name}`,
         })
-        navigate({ kind: "dm", channelId: dm.id })
+        navigate({ kind: "channel", channelId: dm.id, threadId: thread.id })
         onClose()
       } else {
         const trimmedName = channelName.trim().replace(/^#/, "")

@@ -1,9 +1,10 @@
 import type { Thread } from "@heph/protocol"
-import { Activity, FileDiff, MoreHorizontal, Plus, Users } from "lucide-react"
+import { FileDiff, MoreHorizontal, Plus } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { ConversationTeamStack } from "../components/ConversationTeamStack.js"
+import { isDelegatedTaskActive } from "../components/DelegatedTaskRows.js"
 import { PendingApprovalDock } from "../components/PendingApprovalDock.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { TurnStream } from "../components/TurnStream.js"
@@ -18,17 +19,7 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
-import { HandoffsView } from "./HandoffsView.js"
 
-/**
- * Channel + Thread view (`Agent / Thread`):
- * quiet 46px SheetHeader with breadcrumb, team stack,
- * minimal `Thread | Delegations` tabs, live `● running / ● need you` summary,
- * contextual Stop / Merge back / Fork actions, ghost inspector toggles,
- * overflow `···` menu, conditional hairline sub-thread strip, wide 820px
- * message stream, and two-tier composer.
- */
 export function ChannelThreadView({
   channelId,
   threadId,
@@ -48,7 +39,6 @@ export function ChannelThreadView({
   const gates = useStore(stores.gate)
   const delegatedTasks = useStore(stores.delegatedTask)
   const delegatedQuestions = useStore(stores.delegatedQuestion)
-  const [viewMode, setViewMode] = useState<"thread" | "handoffs">("thread")
   const [forking, setForking] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [mergingBack, setMergingBack] = useState(false)
@@ -70,12 +60,9 @@ export function ChannelThreadView({
     channelThreads.at(-1)
   const activeThreadId = thread?.id
 
-  // Reset to the conversation stream when switching channels or threads so
-  // clicking another thread tab always lands on its messages first.
   useEffect(() => {
     void channelId
     activeThreadIdRef.current = activeThreadId
-    setViewMode("thread")
     setActionError(null)
     setMergedBack(false)
   }, [activeThreadId, channelId])
@@ -150,7 +137,11 @@ export function ChannelThreadView({
   }
 
   const inspectPath = worktree?.path ?? thread?.repoPath ?? workspace?.rootPath
-  const roomLabel = channel.name.trim() || t.mainThread
+  const dmName =
+    channel.kind === "dm"
+      ? agents.find((agent) => agent.id === activeLeadId)?.name
+      : undefined
+  const roomLabel = dmName || channel.name.trim() || t.mainThread
   const isChildOrNamedTask =
     thread !== undefined &&
     (thread.parentThreadId !== undefined ||
@@ -166,12 +157,8 @@ export function ChannelThreadView({
   const childThreadIds = new Set(
     threadDelegatedTasks.map((task) => task.childThreadId),
   )
-  const activeDelegationCount = threadDelegatedTasks.filter(
-    (task) =>
-      task.status === "queued" ||
-      task.status === "starting" ||
-      task.status === "running" ||
-      task.status === "waiting_question",
+  const activeDelegationCount = threadDelegatedTasks.filter((task) =>
+    isDelegatedTaskActive(task.status),
   ).length
   const runningCount = thread
     ? turns.filter((tr) => tr.threadId === thread.id && tr.status === "running")
@@ -261,48 +248,19 @@ export function ChannelThreadView({
       onSelect: () => onOpenCreateThread(channel.workspaceId),
     })
   }
-  if (thread) {
-    if (inspectPath) {
-      moreMenuItems.push({
-        id: "diff",
-        label: t.diff,
-        icon: <FileDiff aria-hidden size={13} strokeWidth={1.75} />,
-        onSelect: () =>
-          setInspector({
-            kind: "diff",
-            worktreePath: inspectPath,
-            title: inspectorTitle,
-            threadId: thread.id,
-            workspaceId: channel.workspaceId,
-            channelId: channel.id,
-          }),
-      })
-    }
+  if (thread && inspectPath) {
     moreMenuItems.push({
-      id: "activity",
-      label: t.activity,
-      icon: <Activity aria-hidden size={13} strokeWidth={1.75} />,
+      id: "diff",
+      label: t.diff,
+      icon: <FileDiff aria-hidden size={13} strokeWidth={1.75} />,
       onSelect: () =>
         setInspector({
-          kind: "activity",
-          threadId: thread.id,
+          kind: "diff",
+          worktreePath: inspectPath,
           title: inspectorTitle,
-          workspaceId: channel.workspaceId,
-          channelId: channel.id,
-          worktreePath: inspectPath,
-        }),
-    })
-    moreMenuItems.push({
-      id: "team",
-      label: t.team,
-      icon: <Users aria-hidden size={13} strokeWidth={1.75} />,
-      onSelect: () =>
-        setInspector({
-          kind: "team",
-          workspaceId: channel.workspaceId,
-          channelId: channel.id,
           threadId: thread.id,
-          worktreePath: inspectPath,
+          workspaceId: channel.workspaceId,
+          channelId: channel.id,
         }),
     })
   }
@@ -318,24 +276,7 @@ export function ChannelThreadView({
                 data-testid="thread-status-summary"
               >
                 {runningCount > 0 ? (
-                  <button
-                    className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 transition-colors hover:bg-hover hover:text-ink-primary"
-                    onClick={() => {
-                      if (activeDelegationCount > 0) {
-                        setViewMode("handoffs")
-                      } else if (thread) {
-                        setInspector({
-                          kind: "activity",
-                          threadId: thread.id,
-                          title: inspectorTitle,
-                          workspaceId: channel.workspaceId,
-                          channelId: channel.id,
-                          worktreePath: inspectPath,
-                        })
-                      }
-                    }}
-                    type="button"
-                  >
+                  <span className="inline-flex h-6 items-center gap-1.5 px-1.5">
                     <span
                       aria-hidden
                       className="h-1.5 w-1.5 animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
@@ -344,7 +285,7 @@ export function ChannelThreadView({
                     <span className="whitespace-nowrap">
                       {runningCount} {t.runningShort}
                     </span>
-                  </button>
+                  </span>
                 ) : null}
                 {runningCount > 0 && pendingCount > 0 ? (
                   <span aria-hidden className="text-ink-muted">
@@ -466,41 +407,7 @@ export function ChannelThreadView({
               key={thread?.id ?? channel.id}
               channel={channel}
               thread={thread}
-              onOpenTeamInspector={() =>
-                setInspector({
-                  kind: "team",
-                  workspaceId: channel.workspaceId,
-                  channelId: channel.id,
-                  threadId: thread?.id,
-                })
-              }
             />
-            {thread ? (
-              <>
-                <span
-                  aria-hidden
-                  className="h-3.5 w-px shrink-0 bg-[var(--border-hairline)]"
-                />
-                <div className="shrink-0" data-testid="channel-view-toggle">
-                  <SegmentedControl
-                    ariaLabel={t.delegations}
-                    onChange={setViewMode}
-                    options={[
-                      { value: "thread", label: t.threadLabel },
-                      {
-                        value: "handoffs",
-                        label: t.delegations,
-                        ...(threadDelegatedTasks.length > 0
-                          ? { count: threadDelegatedTasks.length }
-                          : {}),
-                      },
-                    ]}
-                    value={viewMode}
-                    variant="minimal"
-                  />
-                </div>
-              </>
-            ) : null}
           </div>
         }
       />
@@ -549,41 +456,33 @@ export function ChannelThreadView({
         </div>
       ) : null}
       {thread ? (
-        viewMode === "handoffs" ? (
-          <HandoffsView
-            channelId={channel.id}
-            maxAutoHops={channel.maxAutoHops}
-            threadId={thread.id}
-          />
-        ) : (
-          <>
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <TurnStream
-                channelId={channel.id}
-                gates={gates}
-                leadAgentId={activeLeadId}
-                threadId={thread.id}
-                workspaceId={channel.workspaceId}
-                worktreePath={inspectPath}
-              />
-            </div>
-            <PendingApprovalDock
-              threadId={thread.id}
-              workspaceId={channel.workspaceId}
+        <>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <TurnStream
               channelId={channel.id}
-            />
-            <ChatComposer
-              channelId={channel.id}
-              key={thread.id}
+              gates={gates}
               leadAgentId={activeLeadId}
-              memberAgentIds={activeChannelMemberIds(channel, agents)}
               threadId={thread.id}
               workspaceId={channel.workspaceId}
-              workspacePath={workspace?.rootPath}
-              worktreePath={worktree?.path}
+              worktreePath={inspectPath}
             />
-          </>
-        )
+          </div>
+          <PendingApprovalDock
+            threadId={thread.id}
+            workspaceId={channel.workspaceId}
+            channelId={channel.id}
+          />
+          <ChatComposer
+            channelId={channel.id}
+            key={thread.id}
+            leadAgentId={activeLeadId}
+            memberAgentIds={activeChannelMemberIds(channel, agents)}
+            threadId={thread.id}
+            workspaceId={channel.workspaceId}
+            workspacePath={workspace?.rootPath}
+            worktreePath={worktree?.path}
+          />
+        </>
       ) : (
         <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">
           {t.emptyThread}

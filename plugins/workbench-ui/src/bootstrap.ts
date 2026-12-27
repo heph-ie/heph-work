@@ -6,7 +6,7 @@
  *    address bar via `history.replaceState`;
  * 3. previously persisted endpoint in `localStorage` — survives F5
  *    refresh after the URL was stripped (and daemon switches);
- * 4. `null` — the shell surfaces the DaemonSwitcher connect prompt.
+ * 4. `null` — the shell surfaces the System connect prompt.
  */
 export interface DaemonBootstrap {
   url: string
