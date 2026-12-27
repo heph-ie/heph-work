@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "nameZh": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "descriptionZh": {
+      "type": "string"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["theme", "ui", "host", "mcp", "hybrid"]
+    },
+    "author": {
+      "type": "string",
+      "minLength": 1
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1
+    },
+    "apiVersion": {
+      "type": "number",
+      "const": 1
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri"
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+    },
+    "client": {
+      "type": "string",
+      "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+    },
+    "themes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{1,63}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "labelZh": {
+            "type": "string",
+            "minLength": 1
+          },
+          "appearance": {
+            "type": "string",
+            "enum": ["light", "dark"]
+          },
+          "pairId": {
+            "type": "string",
+            "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{1,63}$"
+          },
+          "pairLabel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "pairLabelZh": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+          }
+        },
+        "required": ["id", "label", "appearance", "path"],
+        "additionalProperties": false
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "http",
+          "rpc",
+          "commands",
+          "mcp",
+          "storage",
+          "artifacts",
+          "gates",
+          "ui"
+        ]
+      }
+    }
+  },
+  "required": ["id", "name", "version", "kind", "apiVersion"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "theme"
+          }
+        }
+      },
+      "then": {
+        "required": ["themes"],
+        "properties": {
+          "themes": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["host", "mcp"]
+          }
+        }
+      },
+      "then": {
+        "required": ["host"]
+      }
+    }
+  ]
+}

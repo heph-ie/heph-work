@@ -22,3 +22,19 @@ export const McpServerSpecSchema = z.object({
   cwd: z.string().optional(),
 })
 export type McpServerSpec = z.infer<typeof McpServerSpecSchema>
+
+export interface PluginCapabilityGap {
+  side: "host" | "client"
+  capability: string
+  reason?: string
+}
+
+export interface PluginRuntimeHealth {
+  host: "pending" | "active" | "blocked" | "failed"
+  client: "absent" | "pending" | "mounted" | "failed"
+  missingServices: string[]
+  capabilityGaps: PluginCapabilityGap[]
+  contributions: string[]
+  hostOnly?: boolean
+  error?: string
+}

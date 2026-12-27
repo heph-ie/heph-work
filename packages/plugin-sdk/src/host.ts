@@ -1,0 +1,140 @@
+import type {
+  ArtifactRef,
+  PluginRuntimeHealth,
+  StoreDomainEvent,
+} from "@heph/protocol"
+import type { ZodType } from "zod"
+
+export interface PluginStorage {
+  readonly dataDir: string
+  resolvePath(...segments: string[]): string
+  readJson<T>(key: string): T | undefined
+  writeJson(key: string, value: unknown): void
+  delete(key: string): void
+}
+
+export interface HttpRequest extends AsyncIterable<Uint8Array> {
+  readonly method?: string
+  readonly url?: string
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>
+}
+export interface HttpRouteResponse {
+  status: number
+  headers?: Record<string, string>
+  body?: string | Uint8Array
+}
+export interface RpcMethodSpec {
+  method: string
+  /** Optional zod schema validated against `params` at dispatch time. */
+  inputSchema?: ZodType
+  handler: (params: unknown) => unknown | Promise<unknown>
+}
+export interface CommandExecutionInput {
+  args: string
+  channelId?: string
+  threadId?: string
+  workspaceId?: string
+}
+
+export interface CommandExecutionResult {
+  ok: boolean
+  text?: string
+  card?: { kind: "command"; name: string; payload: unknown }
+  error?: string
+}
+
+export interface CommandSpec {
+  name: string
+  description: string
+  usage?: string
+  pluginId?: string
+  handler(
+    input: CommandExecutionInput,
+  ): Promise<CommandExecutionResult> | CommandExecutionResult
+}
+export interface McpServerSpec {
+  id: string
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+  /** Unset means the spec applies to every workspace. */
+  workspaceId?: string
+}
+export interface ArtifactAttachInput {
+  workspaceId: string
+  threadId: string
+  turnId?: string
+  kind: string
+  label: string
+  uri: string
+  metadata?: unknown
+}
+export type GateHook = (event: StoreDomainEvent) => void | Promise<void>
+export interface ClientPluginEntry {
+  /** Unique entry id; duplicates throw. */
+  id: string
+  /** Absolute path or daemon-relative URL of the loadable ES module. */
+  url: string
+  /** Opaque config handed to the mounted component as plugin config. */
+  config?: unknown
+}
+
+interface Registry<T> {
+  register(spec: T): void
+}
+export interface UpgradeSocket extends AsyncIterable<Uint8Array> {
+  write(data: string | Uint8Array): boolean
+  end(): void
+  destroy(error?: Error): void
+}
+
+export interface HephHostContext {
+  http: Registry<
+    | {
+        path: string
+        method: string
+        kind?: "http"
+        match?: "exact" | "prefix"
+        handler(
+          req: HttpRequest,
+        ): HttpRouteResponse | Promise<HttpRouteResponse>
+      }
+    | {
+        kind: "ws"
+        path: string
+        handler(req: HttpRequest, socket: UpgradeSocket, head: Uint8Array): void
+      }
+  >
+  rpc: Registry<RpcMethodSpec> & {
+    dispatch(method: string, params: unknown): Promise<unknown>
+  }
+  commands: Registry<CommandSpec> & {
+    execute(
+      name: string,
+      input: CommandExecutionInput,
+    ): Promise<CommandExecutionResult>
+  }
+  mcpRegistry: Registry<McpServerSpec> & {
+    upsert(spec: McpServerSpec): void
+    remove(id: string): boolean
+    listAll(): McpServerSpec[]
+    listForWorkspace(workspaceId: string): McpServerSpec[]
+  }
+  artifacts: {
+    attach(input: ArtifactAttachInput): ArtifactRef
+    listByThread(threadId: string): ArtifactRef[]
+  }
+  gates: { registerHook(hook: GateHook): () => void }
+  clientPlugins: Registry<ClientPluginEntry>
+  storage: PluginStorage
+  logger(message: string, error?: unknown): void
+  reportHealth(update: Partial<PluginRuntimeHealth>): void
+}
+type HostApply = (
+  ctx: HephHostContext,
+  config?: unknown,
+) => void | Promise<void>
+export type HephHostPlugin = HostApply | { name?: string; apply: HostApply }
+export function defineHostPlugin<T extends HephHostPlugin>(plugin: T): T {
+  return plugin
+}
