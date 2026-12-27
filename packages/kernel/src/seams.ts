@@ -231,6 +231,72 @@ export class RpcRegistryService extends Service {
   }
 }
 
+export interface CommandExecutionInput {
+  args: string
+  channelId?: string
+  threadId?: string
+  workspaceId?: string
+}
+
+export interface CommandExecutionResult {
+  ok: boolean
+  text?: string
+  card?: { kind: "command"; name: string; payload: unknown }
+  error?: string
+}
+
+export interface CommandSpec {
+  name: string
+  description: string
+  usage?: string
+  pluginId?: string
+  handler(
+    input: CommandExecutionInput,
+  ): Promise<CommandExecutionResult> | CommandExecutionResult
+}
+
+function commandName(name: string): string {
+  return name.trim().replace(/^[\s/]+/, "")
+}
+
+export class CommandRegistryService extends Service {
+  private readonly specs = new Map<string, CommandSpec>()
+
+  constructor(ctx: Context) {
+    super(ctx, "commands")
+  }
+
+  register(spec: CommandSpec): void {
+    const name = commandName(spec.name)
+    if (!name || /\s/.test(name)) throw new Error("invalid command name")
+    if (this.specs.has(name)) throw new Error(`duplicate command "${name}"`)
+    this.ctx.effect(() => {
+      this.specs.set(name, spec)
+      return () => {
+        this.specs.delete(name)
+      }
+    }, `commands.register(${name})`)
+  }
+
+  list(): Omit<CommandSpec, "handler">[] {
+    return [...this.specs].map(([name, { description, usage, pluginId }]) => ({
+      name,
+      description,
+      usage,
+      pluginId,
+    }))
+  }
+
+  async execute(
+    name: string,
+    input: CommandExecutionInput,
+  ): Promise<CommandExecutionResult> {
+    const spec = this.specs.get(commandName(name))
+    if (!spec) return { ok: false, error: `Unknown command "${name}"` }
+    return spec.handler(input)
+  }
+}
+
 export interface McpServerSpec {
   id: string
   command: string
@@ -421,6 +487,7 @@ declare module "cordis" {
     logger: Logger
     http: HttpRouteRegistryService
     rpc: RpcRegistryService
+    commands: CommandRegistryService
     mcpRegistry: McpRegistryService
     artifacts: ArtifactService
     gates: GateRegistryService

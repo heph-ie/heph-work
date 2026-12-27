@@ -116,6 +116,16 @@ export async function resolveEnabledPlugins(
   )
   const workspaceDir = path.resolve(pluginsDir ?? workspacePluginsDir())
   const adapters = await discoverPluginAdapters(workspaceDir)
+  for (const adapter of adapters) {
+    try {
+      adapter.registerRuntimeHooks?.()
+    } catch (error) {
+      console.warn(
+        `Adapter ${adapter.id} failed to register runtime hooks`,
+        error,
+      )
+    }
+  }
   const plugins = new Map<string, HostPluginMeta>()
   const autoPlugins: Record<
     string,
@@ -161,7 +171,11 @@ export async function resolveEnabledPlugins(
       plugins.set(adapter.id, { component: adapter.component, bundled: true })
     }
   }
-  return { autoPlugins, resolvePluginMeta: (id: string) => plugins.get(id) }
+  return {
+    adapters,
+    autoPlugins,
+    resolvePluginMeta: (id: string) => plugins.get(id),
+  }
 }
 
 export async function main(argv: string[]): Promise<number> {

@@ -18,7 +18,7 @@ import { type HostContext, rootContext } from "@heph/kernel"
 import { DaemonEventEnvelopeSchema, DecisionGateSchema } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { Context } from "cordis"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
 import { resolveEnabledPlugins } from "./cli.js"
@@ -485,7 +485,7 @@ describe("@heph/daemon rpc seam dispatch", () => {
 })
 
 describe("@heph/daemon websocket auth", () => {
-  it("rejects unauthenticated upgrades with raw 401 before handshake", async () => {
+  it("returns raw 401 before an unauthenticated WebSocket upgrade", async () => {
     const daemon = await startTestDaemon()
     const response = await rawUpgrade(`${daemon.url}/api/events`)
     expect(response.status).toBe(401)
@@ -940,7 +940,16 @@ describe("daemon plugin management", () => {
     writeFileSync(
       path.join(adapter, "index.js"),
       `
-      export function canAdoptPlugin(dir) { return dir.endsWith("other-repo") }
+      let ready = false
+      export function registerRuntimeHooks() { ready = true }
+      export function canAdoptPlugin(dir) {
+        return ready && dir.endsWith("other-repo")
+      }
+      export function defaultCatalogSources() {
+        return [{ id: "bridge", name: "Bridge", url: "https://example.org/feed" }]
+      }
+      export function inspectCatalogEntry() { return { level: "partial" } }
+      export function inspectManifest() { return { level: "supported" } }
       export default function bridge(ctx, config) {
         ctx.rpc.register({method:"bridge.list",handler:async()=>config.adoptedPlugins})
       }
@@ -957,6 +966,15 @@ describe("daemon plugin management", () => {
       workspace,
     )
     const daemon = await startTestDaemon({ homeDir, profilesDir, ...resolved })
+    expect(await rpc(daemon, "plugin.sources.list")).toMatchObject([
+      { id: "bridge", bundled: true },
+    ])
+    expect(
+      resolved.adapters[0]?.inspectCatalogEntry?.({ id: "x", name: "x" }),
+    ).toEqual({ level: "partial" })
+    expect(resolved.adapters[0]?.inspectManifest?.({})).toEqual({
+      level: "supported",
+    })
     expect(await rpc(daemon, "bridge.list")).toEqual([{ id: "foreign", dir }])
     expect(await rpc(daemon, "plugin.list")).toContainEqual(
       expect.objectContaining({
@@ -1946,5 +1964,329 @@ describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
     })
     const seen = await rpc(daemon, "probe.endpoint", {})
     expect(seen).toEqual(daemon.ctx.daemonEndpoint)
+  })
+})
+
+describe("daemon commands and plugin discovery", () => {
+  it("lists command metadata and forwards arguments and room context", async () => {
+    const daemon = await startTestDaemon()
+    const metadata = {
+      name: "echo",
+      description: "Echo context",
+      usage: "/echo text",
+      pluginId: "demo",
+    }
+    daemon.ctx.commands.register({
+      ...metadata,
+      handler: (payload) => ({
+        ok: true,
+        card: { kind: "command", name: "echo", payload },
+      }),
+    })
+    expect(await rpc(daemon, "commands.list")).toEqual([metadata])
+    const input = {
+      args: "hello world",
+      channelId: "room",
+      threadId: "thread",
+      workspaceId: "work",
+    }
+    expect(
+      await rpc(daemon, "commands.execute", { name: "/echo", ...input }),
+    ).toEqual({
+      ok: true,
+      card: { kind: "command", name: "echo", payload: input },
+    })
+    expect(
+      await rpc(daemon, "commands.execute", { name: "echo" }),
+    ).toMatchObject({ card: { payload: { args: "" } } })
+  })
+
+  it("persists custom sources and protects bundled sources", async () => {
+    const homeDir = tmpDir("catalog-")
+    const bundled = {
+      id: "base",
+      name: "Base",
+      url: "https://example.org/base",
+      bundled: true,
+    }
+    const options = {
+      homeDir,
+      adapters: [
+        {
+          id: "demo",
+          component: () => {},
+          canAdoptPlugin: () => false,
+          defaultCatalogSources: () => [
+            bundled,
+            { ...bundled, id: "duplicate" },
+          ],
+        },
+      ],
+    }
+    const daemon = await startTestDaemon(options)
+    expect(await rpc(daemon, "plugin.sources.list")).toEqual([bundled])
+    expect(
+      (await rpcCall(daemon, "plugin.sources.remove", { id: "base" })).error,
+    ).toBeDefined()
+    expect(
+      (
+        await rpcCall(daemon, "plugin.sources.add", {
+          name: "bad",
+          url: "file:///tmp/catalog",
+        })
+      ).error,
+    ).toBeDefined()
+    const source = { name: "Custom", url: "https://example.org/custom" }
+    const added = (await rpc(daemon, "plugin.sources.add", source)) as {
+      id: string
+    }
+    expect(added).toMatchObject({ ...source, id: expect.any(String) })
+    await daemon.stop()
+    const next = await startTestDaemon(options)
+    expect(await rpc(next, "plugin.sources.list")).toEqual(
+      expect.arrayContaining([bundled, added]),
+    )
+    await rpc(next, "plugin.sources.remove", { id: added.id })
+    expect(await rpc(next, "plugin.sources.list")).toEqual([bundled])
+  })
+
+  it("caches catalog and manifest across restarts, with offline warnings", async ({
+    onTestFinished,
+  }) => {
+    const homeDir = tmpDir("catalog-")
+    const npm = "@sample/widget"
+    const manifest = { name: npm, version: "2.0.0", description: "Preview" }
+    const requests: string[] = []
+    const server = http.createServer((req, res) => {
+      requests.push(req.url ?? "")
+      res.setHeader("content-type", "application/json")
+      res.end(
+        JSON.stringify(
+          req.url === "/manifest"
+            ? manifest
+            : {
+                plugins: [
+                  {
+                    id: "widget",
+                    name: "Widget",
+                    package: npm,
+                    category: "Tools",
+                    tags: ["editor"],
+                  },
+                  {
+                    id: "extra",
+                    name: "Extra",
+                    npm: "extra",
+                    category: "Other",
+                  },
+                ],
+              },
+        ),
+      )
+    })
+    server.listen(0, "127.0.0.1")
+    onTestFinished(() => {
+      if (server.listening) server.close()
+    })
+    await once(server, "listening")
+    const address = server.address()
+    if (!address || typeof address === "string") throw new Error("missing port")
+    const origin = `http://127.0.0.1:${address.port}`
+    const source = { id: "local", name: "Local", url: `${origin}/catalog` }
+    const assessment = {
+      level: "partial" as const,
+      missingCapabilities: ["preview"],
+    }
+    const options: Parameters<typeof startTestDaemon>[0] = {
+      homeDir,
+      adapters: [
+        {
+          id: "demo",
+          component: () => {},
+          canAdoptPlugin: () => false,
+          defaultCatalogSources: () => [source],
+          inspectCatalogEntry: (entry) =>
+            entry.npm === npm
+              ? { level: "supported", verified: true }
+              : undefined,
+          inspectManifest: (value) =>
+            value.name === npm ? assessment : undefined,
+        },
+      ],
+      fetchImpl: (url, init) => {
+        if (String(url) === source.url) return fetch(url, init)
+        if (
+          String(url) === "https://registry.npmjs.org/%40sample%2Fwidget/latest"
+        )
+          return fetch(`${origin}/manifest`, init)
+        throw new Error(`Unexpected request to ${url}`)
+      },
+    }
+    const daemon = await startTestDaemon(options)
+    const dir = pluginFixture(tmpDir("widget-"), npm)
+    await rpc(daemon, "plugin.install", { spec: `dir:${dir}`, noEnable: true })
+    expect(await rpc(daemon, "plugin.discover")).toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          id: "widget",
+          npm,
+          sourceId: "local",
+          sourceName: "Local",
+          installed: true,
+          installedVersion: "1.0.0",
+          assessment: expect.objectContaining({
+            level: "supported",
+            verified: true,
+          }),
+        }),
+        expect.objectContaining({
+          id: "extra",
+          installed: false,
+          assessment: { level: "unverified", recommendedSpec: "npm:extra" },
+        }),
+      ]),
+      warnings: [],
+    })
+    expect(requests).toEqual(["/catalog"])
+    const inspect = { id: "widget", npm }
+    const result = await rpc(daemon, "plugin.inspectRemote", inspect)
+    expect(result).toMatchObject({
+      manifestSummary: manifest,
+      assessment: { ...assessment, recommendedSpec: `npm:${npm}@2.0.0` },
+    })
+    await daemon.stop()
+    const next = await startTestDaemon(options)
+    expect(await rpc(next, "plugin.inspectRemote", inspect)).toEqual(result)
+    expect(
+      await rpc(next, "plugin.discover", { query: "WID", category: "Tools" }),
+    ).toMatchObject({
+      entries: [{ id: "widget", assessment }],
+      warnings: [],
+    })
+    expect(
+      await rpc(next, "plugin.discover", { query: "WID", category: "Other" }),
+    ).toMatchObject({ entries: [] })
+    expect(requests).toEqual(["/catalog", "/manifest"])
+    expect(existsSync(path.join(homeDir, "cache", "plugin-catalog.json"))).toBe(
+      true,
+    )
+    expect(existsSync(path.join(homeDir, "cache", "plugin-manifests"))).toBe(
+      true,
+    )
+    await rpc(next, "plugin.inspectRemote", { ...inspect, refresh: true })
+    expect(requests).toEqual(["/catalog", "/manifest", "/manifest"])
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    expect(
+      await rpc(next, "plugin.inspectRemote", { ...inspect, refresh: true }),
+    ).toMatchObject({
+      manifestSummary: manifest,
+      assessment,
+      warnings: [expect.any(String)],
+    })
+    expect(await rpc(next, "plugin.discover", { refresh: true })).toMatchObject(
+      {
+        entries: expect.arrayContaining([
+          expect.objectContaining({ id: "widget" }),
+        ]),
+        warnings: [expect.any(String)],
+      },
+    )
+  })
+
+  it("refreshes catalogs and manifests after one hour", async ({
+    onTestFinished,
+  }) => {
+    const now = Date.now()
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now)
+    onTestFinished(() => {
+      clock.mockRestore()
+    })
+    let catalogs = 0
+    let manifests = 0
+    const url = "https://example.org/feed"
+    const daemon = await startTestDaemon({
+      fetchImpl: async (target) => {
+        if (String(target) === url) {
+          const rows = [{ package: "example", github: "org/example" }]
+          return Response.json(++catalogs === 1 ? rows : { items: rows })
+        }
+        return Response.json({
+          name: "example",
+          version: String(++manifests),
+          heph: { client: "./client.js" },
+        })
+      },
+    })
+    await rpc(daemon, "plugin.sources.add", { name: "Test", url })
+    for (const [minutes, count] of [
+      [0, 1],
+      [59, 1],
+      [60, 2],
+    ]) {
+      clock.mockReturnValue(now + minutes * 60_000)
+      expect(await rpc(daemon, "plugin.discover")).toMatchObject({
+        entries: [{ id: "example", repo: "https://github.com/org/example" }],
+      })
+      expect(
+        await rpc(daemon, "plugin.inspectRemote", { id: "example" }),
+      ).toMatchObject({
+        manifestSummary: { version: String(count) },
+        assessment: { level: "supported" },
+      })
+      expect([catalogs, manifests]).toEqual([count, count])
+    }
+  })
+
+  it("normalizes repository-only catalog rows and searches localized descriptions", async () => {
+    const repo = "https://github.com/org/demo"
+    const daemon = await startTestDaemon({
+      fetchImpl: async () =>
+        Response.json({
+          plugins: [
+            {
+              name: "demo",
+              url: repo,
+              description: { en: "Example", zh: "示例" },
+            },
+          ],
+        }),
+    })
+    await rpc(daemon, "plugin.sources.add", {
+      name: "Test",
+      url: "https://example.org/feed",
+    })
+    expect(
+      await rpc(daemon, "plugin.discover", { query: "示例" }),
+    ).toMatchObject({
+      entries: [
+        {
+          repo,
+          description: "Example",
+          descriptionZh: "示例",
+          assessment: { recommendedSpec: repo },
+        },
+      ],
+    })
+  })
+
+  it("tries both GitHub branches and checks native manifest entries", async () => {
+    const urls: string[] = []
+    const daemon = await startTestDaemon({
+      fetchImpl: async (url) => {
+        urls.push(String(url))
+        if (String(url).includes("/main/"))
+          return new Response(null, { status: 404 })
+        return Response.json({ name: "demo", exports: { ".": "./index.js" } })
+      },
+    })
+    const input = { repo: "https://github.com/example/demo" }
+    expect(await rpc(daemon, "plugin.inspectRemote", input)).toMatchObject({
+      manifestSummary: { name: "demo" },
+      assessment: { level: "supported" },
+    })
+    expect(urls).toEqual([
+      "https://raw.githubusercontent.com/example/demo/main/package.json",
+      "https://raw.githubusercontent.com/example/demo/master/package.json",
+    ])
   })
 })

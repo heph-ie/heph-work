@@ -270,6 +270,57 @@ describe("@heph/kernel host context", () => {
     await ctx.dispose()
   })
 
+  it("scopes normalized commands to their registering fiber", async () => {
+    const ctx = createHostContext({
+      store: openStore(":memory:"),
+      profile: "headless",
+      homeDir: tmpDir("heph-home-"),
+      profilesDir: writeProfilesDir("headless", "plugins: {}"),
+    })
+    const metadata = {
+      name: "echo",
+      description: "Echo input",
+      usage: "/echo text",
+      pluginId: "demo",
+    }
+    const fork = ctx.plugin((sub) => {
+      sub.commands.register({
+        ...metadata,
+        name: " /echo ",
+        handler: async (input) => ({
+          ok: true,
+          card: { kind: "command", name: "echo", payload: input },
+        }),
+      })
+    })
+    await fork
+    expect(ctx.commands.list()).toEqual([metadata])
+    const input = {
+      args: "hello",
+      channelId: "room",
+      threadId: "t",
+      workspaceId: "w",
+    }
+    expect(await ctx.commands.execute("/echo", input)).toEqual({
+      ok: true,
+      card: { kind: "command", name: "echo", payload: input },
+    })
+    const handler = () => ({ ok: true })
+    expect(() => ctx.commands.register({ ...metadata, handler })).toThrow(
+      /duplicate/,
+    )
+    expect(() =>
+      ctx.commands.register({ ...metadata, name: " / ", handler }),
+    ).toThrow(/name/)
+    await fork.dispose()
+    expect(ctx.commands.list()).toEqual([])
+    expect(await ctx.commands.execute("echo", input)).toMatchObject({
+      ok: false,
+      error: expect.any(String),
+    })
+    await ctx.dispose()
+  })
+
   it("auto-unregisters http/ws routes, rpc methods and mcp servers on fiber disposal", async () => {
     const store = openStore(":memory:")
     const profilesDir = writeProfilesDir("headless", "plugins: {}\n")
@@ -559,9 +610,9 @@ describe("@heph/kernel plugin manager", () => {
       path.join(bin, "npm"),
       `#!/bin/sh
 set -eu
-test "$1 $2 $4 $5 $6" = "install --prefix --no-audit --no-fund @scope/demo@1"
-mkdir -p "$3/node_modules/@scope/demo"
-echo '{"name":"@scope/demo","version":"1.0.0"}' > "$3/node_modules/@scope/demo/package.json"
+test "$1 $2 $3 $5 $6 $7" = "install --ignore-scripts --prefix --no-audit --no-fund @scope/demo@1"
+mkdir -p "$4/node_modules/@scope/demo"
+echo '{"name":"@scope/demo","version":"1.0.0"}' > "$4/node_modules/@scope/demo/package.json"
 `,
       { mode: 0o755 },
     )

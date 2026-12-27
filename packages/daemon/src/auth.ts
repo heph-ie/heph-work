@@ -76,7 +76,7 @@ export interface UpgradeAuthResult {
 /**
  * Verify a WS upgrade request. Accepted transports: `Authorization:
  * Bearer`, `?token=`, or `Sec-WebSocket-Protocol` entries matching the
- * token (the match is echoed in the 101 handshake).
+ * token (the match is echoed in the 101 response).
  */
 export function verifyUpgradeAuth(
   req: IncomingMessage,
@@ -97,7 +97,7 @@ export function verifyUpgradeAuth(
   return { ok: false, subprotocol: null }
 }
 
-/** Reject an upgrade before any WebSocket handshake takes place. */
+/** Reject unauthorized requests before switching protocols. */
 export function rejectUnauthorizedUpgrade(socket: Duplex): void {
   socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
   socket.destroy()

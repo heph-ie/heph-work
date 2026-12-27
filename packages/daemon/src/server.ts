@@ -66,8 +66,10 @@ import {
   normalizeMimeType,
   saveAvatar,
 } from "./avatars.js"
+import { PluginDiscovery } from "./discover.js"
 import { listDirectories, listWorkspaceFiles } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
+import type { PluginAdapter } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
 import {
   loadDaemonSettings,
@@ -101,37 +103,92 @@ function registerPluginManagement(
   // includes bundled defaults, extra patches and automatically added adapters.
   const initial = manager.listOverlay(profile)
   const boot = new Map(ctx.plugins?.map((info) => [info.id, info]))
+  function listPlugins(current = manager.listOverlay(profile)) {
+    const ids = new Set([...boot.keys(), ...Object.keys(current)])
+    return Array.from(ids, (id) => {
+      const running = boot.get(id)
+      const entry = Object.hasOwn(current, id) ? current[id] : undefined
+      const before = Object.hasOwn(initial, id) ? initial[id] : undefined
+      // Toggling back to a profile default may leave an explicit
+      // enabled flag where there was previously no overlay.
+      const changed = entry
+        ? !isDeepStrictEqual(
+            { enabled: running?.enabled, ...before },
+            { enabled: true, ...entry },
+          )
+        : before !== undefined
+      const info: HostPluginInfo = running
+        ? { ...running }
+        : { id, enabled: false, status: "disabled" }
+      if (changed || !running) {
+        info.enabled = entry !== undefined && entry.enabled !== false
+        for (const key of ["dir", "version", "source"] as const) {
+          if (typeof entry?.[key] === "string") info[key] = entry[key]
+        }
+      }
+      return { ...info, pendingRestart: !running || changed }
+    })
+  }
   ctx.rpc.register({
     method: "plugin.list",
-    handler: async () => {
+    handler: async () => listPlugins(),
+  })
+  const discovery = new PluginDiscovery({
+    homeDir,
+    adapters: opts.adapters,
+    fetchImpl: opts.fetchImpl,
+    listInstalled: () => {
       const current = manager.listOverlay(profile)
-      const ids = new Set([...boot.keys(), ...Object.keys(current)])
-      return Array.from(ids, (id) => {
-        const running = boot.get(id)
-        const entry = Object.hasOwn(current, id) ? current[id] : undefined
-        const before = Object.hasOwn(initial, id) ? initial[id] : undefined
-        // Toggling back to a profile default may leave an explicit
-        // enabled flag where there was previously no overlay.
-        const changed = entry
-          ? !isDeepStrictEqual(
-              { enabled: running?.enabled, ...before },
-              { enabled: true, ...entry },
-            )
-          : before !== undefined
-        const info: HostPluginInfo = running
-          ? { ...running }
-          : { id, enabled: false, status: "disabled" }
-        if (changed || !running) {
-          info.enabled = entry !== undefined && entry.enabled !== false
-          for (const key of ["dir", "version", "source"] as const) {
-            if (typeof entry?.[key] === "string") info[key] = entry[key]
-          }
-        }
-        return { ...info, pendingRestart: !running || changed }
-      })
+      // A removed plugin can still be running until the next restart.
+      return listPlugins(current).filter(
+        ({ id, bundled }) =>
+          bundled || !Object.hasOwn(initial, id) || Object.hasOwn(current, id),
+      )
     },
   })
   const id = z.string().trim().min(1)
+  const refresh = z.boolean().optional()
+  ctx.rpc.register({
+    method: "plugin.sources.list",
+    handler: async () => discovery.listSources(),
+  })
+  ctx.rpc.register({
+    method: "plugin.sources.add",
+    handler: async (params) =>
+      discovery.addSource(z.object({ name: id, url: id }).parse(params)),
+  })
+  ctx.rpc.register({
+    method: "plugin.sources.remove",
+    handler: async (params) =>
+      discovery.removeSource(z.object({ id }).parse(params).id),
+  })
+  ctx.rpc.register({
+    method: "plugin.discover",
+    handler: async (params) =>
+      discovery.discover(
+        z
+          .object({
+            refresh,
+            query: z.string().optional(),
+            category: z.string().optional(),
+          })
+          .parse(params ?? {}),
+      ),
+  })
+  ctx.rpc.register({
+    method: "plugin.inspectRemote",
+    handler: async (params) =>
+      discovery.inspectRemote(
+        z
+          .object({
+            id: id.optional(),
+            npm: id.optional(),
+            repo: id.optional(),
+            refresh,
+          })
+          .parse(params),
+      ),
+  })
   const install = z.object({
     spec: z.string().trim().min(1),
     config: z.record(z.string(), z.unknown()).optional(),
@@ -194,6 +251,8 @@ export interface StartDaemonOptions {
   homeDir: string
   profilesDir?: string
   pluginsDir?: string
+  adapters?: PluginAdapter[]
+  fetchImpl?: typeof fetch
   onRestart?: () => void | Promise<void>
   resolvePluginMeta?: CreateHostContextOptions["resolvePluginMeta"]
   autoPlugins?: CreateHostContextOptions["autoPlugins"]
@@ -768,6 +827,25 @@ export async function startDaemon(
     handler: async () => ctx.clientPlugins.list(),
   })
   registerPluginManagement(ctx, opts, logger)
+  ctx.rpc.register({
+    method: "commands.list",
+    handler: async () => ctx.commands.list(),
+  })
+  ctx.rpc.register({
+    method: "commands.execute",
+    handler: async (params) => {
+      const { name, ...input } = z
+        .object({
+          name: z.string().trim().min(1),
+          args: z.string().default(""),
+          channelId: z.string().optional(),
+          threadId: z.string().optional(),
+          workspaceId: z.string().optional(),
+        })
+        .parse(params)
+      return ctx.commands.execute(name, input)
+    },
+  })
   // Mutating bootstrap RPCs (BF-2): a black-box client (workbench UI,
   // E2E harness) seeds its workspace, agents, channels and threads over
   // authenticated HTTP before any collaboration flow starts. Every call

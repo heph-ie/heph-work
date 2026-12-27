@@ -89,7 +89,7 @@ function exportPath(manifest: ManifestEntryTarget, key: "." | "./client") {
   }
 }
 
-function declaredHostEntry(manifest: ManifestEntryTarget) {
+export function declaredHostEntry(manifest: ManifestEntryTarget) {
   return (
     exportPath(manifest, ".") ??
     (typeof manifest.main === "string" && manifest.main.trim()
@@ -243,7 +243,49 @@ export async function resolvePluginComponent(
     : host
 }
 
+export interface CatalogSourceSpec {
+  id: string
+  name: string
+  url: string
+  bundled?: boolean
+}
+
+export interface RawCatalogEntry {
+  id: string
+  name: string
+  description?: string
+  descriptionZh?: string
+  version?: string
+  npm?: string
+  repo?: string
+  homepage?: string
+  tags?: string[]
+  category?: string
+  stars?: number
+  downloads?: number
+  sourceId?: string
+  sourceName?: string
+  raw?: Record<string, unknown>
+}
+
+export interface PluginCompatibilityAssessment {
+  level: "supported" | "partial" | "unsupported" | "unverified"
+  verified?: boolean
+  reason?: string
+  missingCapabilities?: string[]
+  recommendedSpec?: string
+}
+
 export interface PluginAdapter {
+  defaultCatalogSources?: () => CatalogSourceSpec[]
+  inspectCatalogEntry?: (
+    entry: RawCatalogEntry,
+  ) => PluginCompatibilityAssessment | undefined
+  inspectManifest?: (
+    manifest: Record<string, unknown>,
+    context?: { dir?: string },
+  ) => PluginCompatibilityAssessment | undefined
+  registerRuntimeHooks?: () => void
   id: string
   component: Component
   canAdoptPlugin: (pluginDir: string) => boolean
@@ -259,11 +301,21 @@ export async function discoverPluginAdapters(
     try {
       const mod = await loadModule(dir, manifest)
       if (typeof mod.canAdoptPlugin !== "function") continue
-      adapters.push({
+      const adapter: PluginAdapter = {
         id: manifest.name,
         component: resolveExport(mod, manifest.name),
         canAdoptPlugin: mod.canAdoptPlugin as PluginAdapter["canAdoptPlugin"],
-      })
+      }
+      for (const key of [
+        "defaultCatalogSources",
+        "inspectCatalogEntry",
+        "inspectManifest",
+        "registerRuntimeHooks",
+      ] as const) {
+        if (typeof mod[key] === "function")
+          Object.assign(adapter, { [key]: mod[key] })
+      }
+      adapters.push(adapter)
     } catch (error) {
       console.warn(`Could not load plugin adapter ${manifest.name}`, error)
     }

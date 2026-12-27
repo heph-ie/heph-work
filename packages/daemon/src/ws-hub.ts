@@ -162,7 +162,7 @@ export class WsHub {
       clearInterval(this.heartbeat)
       this.heartbeat = undefined
     }
-    // Terminate (not close): shutdown must not wait for close handshakes,
+    // Terminate immediately to avoid waiting for close frames,
     // e.g. on sockets whose TCP peer already went away.
     for (const socket of this.sockets) {
       socket.terminate()

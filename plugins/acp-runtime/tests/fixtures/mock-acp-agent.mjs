@@ -8,9 +8,9 @@
 //   --mcp-log <path>                   (dump session/new mcpServers JSON)
 //   --prompt-log <path>                (append one JSON line per prompt text)
 //   --fork-log <path>                  (append one JSON line per session/fork)
-//   --reply-note <text>                (append one agent_message_chunk with
-//                                       this text before end_turn — E2E
-//                                       handoff/Stop scenarios; default off)
+//   --reply-note <text>                (repeatable; each adds one
+//                                       agent_message_chunk before end_turn)
+//   --reply-delay <ms>                 (pause after the default first chunk)
 //   --delay <ms>                       (slow-scenario settle delay)
 //   --ignore-cancel true|false         (ignore session/cancel notifications)
 import { appendFileSync, writeFileSync } from "node:fs"
@@ -30,7 +30,10 @@ const supportsFork = arg("supports-fork", "false") === "true"
 const mcpLog = arg("mcp-log", "")
 const promptLog = arg("prompt-log", "")
 const forkLog = arg("fork-log", "")
-const replyNote = arg("reply-note", "")
+const replyNotes = process.argv.filter(
+  (text, index, args) => args[index - 1] === "--reply-note" && text !== "",
+)
+const replyDelay = Number(arg("reply-delay", "0"))
 const delay = Number(arg("delay", "2500"))
 const ignoreCancel = arg("ignore-cancel", "false") === "true"
 
@@ -125,7 +128,7 @@ rl.on("line", (line) => {
         appendFileSync(promptLog, `${JSON.stringify(text)}\n`)
       }
       runScenario(msg).then((result) => {
-        if (replyNote !== "") {
+        for (const replyNote of replyNotes) {
           notify("session/update", {
             sessionId,
             update: {
@@ -241,6 +244,8 @@ async function runScenario(msg) {
           },
         },
       })
+      if (replyDelay > 0)
+        await new Promise((resolve) => setTimeout(resolve, replyDelay))
       return { stopReason: "end_turn" }
     }
   }

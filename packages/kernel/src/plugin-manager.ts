@@ -199,6 +199,7 @@ export class PluginManager {
     try {
       await execFileAsync("npm", [
         "install",
+        "--ignore-scripts",
         "--prefix",
         target,
         "--no-audit",

@@ -12,6 +12,7 @@ import {
 import {
   ArtifactService,
   ClientPluginRegistryService,
+  CommandRegistryService,
   defaultLogger,
   GateRegistryService,
   HttpRouteRegistryService,
@@ -151,6 +152,7 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
   ctx.provide("logger", loggerService)
   new HttpRouteRegistryService(ctx)
   new RpcRegistryService(ctx)
+  new CommandRegistryService(ctx)
   new McpRegistryService(ctx)
   new ClientPluginRegistryService(ctx)
   new ArtifactService(ctx, opts.store)
