@@ -10,5 +10,20 @@ export default defineConfig({
     // entry, `dist/web/` is what the daemon serves as static UI.
     outDir: "dist/web",
     emptyOutDir: true,
+    // Allow for the full plugin icon registry and lazy syntax grammars.
+    chunkSizeWarningLimit: 950,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "avatars", test: /@dicebear/ },
+            { name: "composer", test: /@tiptap|prosemirror/ },
+            { name: "terminal", test: /@xterm/ },
+            { name: "react", test: /node_modules\/react(-dom)?\// },
+            { name: "icons", test: /lucide-react/ },
+          ],
+        },
+      },
+    },
   },
 })

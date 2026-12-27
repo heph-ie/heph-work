@@ -213,8 +213,11 @@ it("saves default access without requiring a project", async () => {
   const advanced = screen.getByText(en.advancedDefaults)
   expect(advanced.closest("details")?.open).toBe(false)
   fireEvent.click(advanced)
-  fireEvent.click(screen.getByTestId("default-host-tools-policy"))
-  fireEvent.click(screen.getByRole("option", { name: "Host tools" }))
+  expect(screen.getByText(en.hostToolsPolicyDesc)).toBeTruthy()
+  fireEvent.click(
+    screen.getByRole("combobox", { name: "Default tool execution" }),
+  )
+  fireEvent.click(screen.getByRole("option", { name: "Host managed" }))
   expect(readDefaultHostToolsPolicy()).toBe("host")
   expect(screen.getByText("Saved")).toBeTruthy()
 })
@@ -336,4 +339,43 @@ it("filters the default choices and toggles a CLI without opening its details", 
     }),
   )
   expect(toggle.getAttribute("aria-expanded")).toBe("false")
+})
+
+it("copies an unavailable agent's manual install hint and labels its tool options", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal("navigator", { clipboard: { writeText } })
+  try {
+    const installHint = "npm install -g pi-acp"
+    const call = vi.fn(
+      async (_method: string): Promise<unknown> => [
+        {
+          id: "pi",
+          label: "Pi",
+          enabled: true,
+          available: false,
+          canInstall: false,
+          installHint,
+          hostToolsPolicy: "auto",
+        },
+      ],
+    )
+    mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
+    const toggle = await screen.findByTestId("acp-agent-toggle-pi")
+    expect(screen.queryByText(installHint)).toBeNull()
+    fireEvent.click(toggle)
+    expect(screen.getByText(installHint).tagName).toBe("CODE")
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }))
+    expect(writeText).toHaveBeenCalledWith(installHint)
+    expect(await screen.findByText("Copied")).toBeTruthy()
+    const policy = within(
+      screen.getByRole("tablist", { name: "Tool execution" }),
+    )
+    expect(
+      policy.getByRole("tab", { name: "Follow default", selected: true }),
+    ).toBeTruthy()
+    expect(policy.getByRole("tab", { name: "CLI native" })).toBeTruthy()
+    expect(policy.getByRole("tab", { name: "Host managed" })).toBeTruthy()
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

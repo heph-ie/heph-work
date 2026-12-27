@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import "./components/diff-dom.test-support.js"
 
 import type { DaemonEventEnvelope } from "@heph/protocol"
 import {
@@ -85,6 +86,7 @@ function mockClient() {
   return {
     url: "http://127.0.0.1:0",
     call: vi.fn(async () => ({})),
+    workspaceListDir: vi.fn(async () => []),
     workspaceListExternalApps: vi.fn(async () => []),
     uploadAttachment: vi.fn(async () => ({})),
     uploadAvatar: vi.fn(async () => ({
@@ -2625,7 +2627,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     }
   })
 
-  it("switches Diff/Files tabs, mounts plugin inspectorTab, clamps drag width [320, 760], and resizes BottomTerminalDrawer [160, 520]", async () => {
+  it("switches Diff/Files tabs, mounts plugin inspectorTab, clamps drag width [340, 760], and resizes BottomTerminalDrawer [160, 520]", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, {
       channelKind: "channel",
@@ -2648,7 +2650,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     const client = mockClient()
     client.call.mockImplementation(async (method: string) => {
       if (method === "worktree.diff") {
-        return "+hello\n-world\n"
+        return "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-world\n+hello\n"
       }
       return {}
     })
@@ -2676,7 +2678,12 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.getByTestId("inspector-rail-plugin:metrics")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     await waitFor(() => {
-      expect(screen.getByTestId("diff-drawer").textContent).toContain("+hello")
+      expect(
+        screen
+          .getByTestId("diff-drawer")
+          .querySelector("diffs-container")
+          ?.shadowRoot?.querySelector("pre")?.textContent,
+      ).toContain("hello")
     })
 
     fireEvent.click(screen.getByTestId("inspector-rail-files"))
@@ -2701,7 +2708,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
       String(INSPECTOR_MAX_WIDTH),
     )
 
-    // Drag right past min -> clamp to 320px and persist to localStorage.
+    // Drag right past min -> clamp to 340px and persist to localStorage.
     fireEvent.mouseDown(handle, { clientX: 500 })
     fireEvent.mouseMove(window, { clientX: 1200 })
     fireEvent.mouseUp(window)
@@ -2934,7 +2941,9 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
 
     const client = mockClient()
     client.call.mockImplementation(async (method: string) =>
-      method === "worktree.diff" ? "+const b = 2\n" : {},
+      method === "worktree.diff"
+        ? "diff --git a/b.ts b/b.ts\n@@ -0,0 +1 @@\n+const b = 2\n"
+        : {},
     )
     renderApp(stores, client, <WorkbenchShell />)
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
@@ -2953,9 +2962,12 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
     await waitFor(() => {
-      expect(screen.getByTestId("diff-drawer").textContent).toContain(
-        "+const b = 2",
-      )
+      expect(
+        screen
+          .getByTestId("diff-drawer")
+          .querySelector("diffs-container")
+          ?.shadowRoot?.querySelector("pre")?.textContent,
+      ).toContain("const b = 2")
     })
   })
 
@@ -4185,7 +4197,7 @@ describe("Batch 2 UI & functional fixes", () => {
     })
   })
 
-  it("opens a sidebar DM from Needs you and disables Stop when idle", async () => {
+  it("opens a sidebar DM from Needs you and only offers Stop during active work", async () => {
     const stores = createWorkbenchStores()
     stores.applyEnvelope(
       envelope("workspace.created", {
@@ -4279,11 +4291,9 @@ describe("Batch 2 UI & functional fixes", () => {
     fireEvent.click(screen.getByTestId("nav-needs-you"))
     fireEvent.click(screen.getByTestId("nav-channel-ch_dm_peer"))
 
-    // Idle DM thread -> Stop button is disabled.
-    const dmStop = screen.getByTestId("stop-button") as HTMLButtonElement
-    expect(dmStop.disabled).toBe(true)
+    expect(screen.queryByTestId("stop-button")).toBeNull()
+    expect(screen.queryByTestId("header-open-in-menu")).toBeNull()
 
-    // Add a running turn -> Stop button becomes enabled.
     act(() => {
       stores.applyEnvelope(
         envelope("turn.started", {
@@ -4301,10 +4311,12 @@ describe("Batch 2 UI & functional fixes", () => {
         }),
       )
     })
-    await waitFor(() => {
-      expect(
-        (screen.getByTestId("stop-button") as HTMLButtonElement).disabled,
-      ).toBe(false)
+    const stop = await screen.findByTestId("stop-button")
+    expect(stop.textContent).toBe("")
+    expect(stop.getAttribute("aria-label")).toBe(stop.title)
+    fireEvent.click(stop)
+    expect(client.call).toHaveBeenCalledWith("channels.stopThread", {
+      threadId: "th_dm_peer",
     })
 
     // Localized CommandMenu placeholder and emptyText.
@@ -4795,7 +4807,9 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     expect(fileBtn.getAttribute("aria-expanded")).toBe("true")
     fireEvent.click(fileBtn)
     expect(fileBtn.getAttribute("aria-expanded")).toBe("false")
-    expect(screen.queryByText("+extraA")).toBeNull()
+    expect(
+      fileBtn.parentElement?.parentElement?.querySelector("diffs-container"),
+    ).toBeNull()
 
     fireEvent.click(screen.getByTestId("diff-refresh"))
     await waitFor(() => {
@@ -4896,7 +4910,10 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         <ChannelThreadView channelId="ch_1" threadId="th_1" />
       </AppProvider>,
     )
-    fireEvent.click(screen.getByTestId("fork-thread-button"))
+    const fork = screen.getByTestId("fork-thread-button")
+    expect(fork.textContent).toBe("")
+    expect(fork.getAttribute("aria-label")).toBe(fork.title)
+    fireEvent.click(fork)
     await waitFor(() => {
       expect(client.call).toHaveBeenCalledWith("thread.fork", {
         threadId: "th_1",

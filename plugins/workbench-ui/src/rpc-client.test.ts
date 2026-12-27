@@ -587,6 +587,8 @@ it("routes Git, files, search, session import and skills through the daemon RPC 
   await client.worktreePush(push)
   await client.worktreeMerge(merge)
   await client.worktreeRevertCheckpoint(revert)
+  const dir = { workspaceId, threadId: "thread", path: "src" }
+  await client.workspaceListDir(dir)
   await client.workspaceReadFile(file)
   await client.workspaceListExternalApps()
   await client.workspaceOpenIn({ ...file, app: "zed" })
@@ -605,6 +607,7 @@ it("routes Git, files, search, session import and skills through the daemon RPC 
     ["worktree.push", push],
     ["worktree.merge", merge],
     ["worktree.revertCheckpoint", revert],
+    ["workspace.listDir", dir],
     ["workspace.readFile", file],
     ["workspace.listExternalApps"],
     ["workspace.openIn", { ...file, app: "zed" }],

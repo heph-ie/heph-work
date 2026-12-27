@@ -9,7 +9,7 @@ import {
   SettingsRow,
   Switch,
 } from "@heph/ui"
-import { ChevronRight, Plus, RefreshCw } from "lucide-react"
+import { ChevronRight, Copy, Plus, RefreshCw } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
@@ -43,6 +43,7 @@ export interface Agent {
   env: Record<string, string>
   hostToolsPolicy: HostToolsPolicy
   canInstall: boolean
+  installHint?: string
   nativeConfigPath?: string
   nativeConfigExists?: boolean
 }
@@ -298,11 +299,22 @@ function AgentRow({
   }>()
   const [report, setReport] = useState<Diagnosis>()
 
+  const installHint = !a.available && a.installHint
+  async function copyHint(hint: string) {
+    try {
+      await navigator.clipboard.writeText(hint)
+      toast.show({ title: t.copied, tone: "done" })
+    } catch {
+      toast.show({ title: t.failed, tone: "fail" })
+    }
+  }
+
   const installButton = a.canInstall && (
     <Button
       size="sm"
       variant="secondary"
       disabled={!!busy}
+      aria-live="polite"
       onClick={() =>
         run("install", async () => {
           select(id)
@@ -414,7 +426,7 @@ function AgentRow({
                     {t.setAsDefaultAgent}
                   </Button>
                 )}
-                {installButton}
+                {a.available && installButton}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -449,6 +461,22 @@ function AgentRow({
                   </Button>
                 )}
               </div>
+              {installHint && (
+                <div className="flex items-center gap-2 rounded-md bg-subtle px-2 py-1">
+                  <code className="overflow-x-auto whitespace-nowrap font-mono text-xs text-ink-secondary">
+                    {installHint}
+                  </code>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={t.copy}
+                    title={t.copy}
+                    onClick={() => copyHint(installHint)}
+                  >
+                    <Copy size={14} />
+                  </Button>
+                </div>
+              )}
               {output && (
                 <details open className="text-xs">
                   <summary>{t.installAgent}</summary>
@@ -572,7 +600,10 @@ function AdvancedDefaults() {
           />
         </summary>
         <div className="border-t-[0.5px] border-hairline">
-          <SettingsRow label={t.defaultHostToolsPolicy}>
+          <SettingsRow
+            label={t.defaultHostToolsPolicy}
+            description={t.hostToolsPolicyDesc}
+          >
             <Select<ProfileToolsPolicy>
               testId="default-host-tools-policy"
               ariaLabel={t.defaultHostToolsPolicy}

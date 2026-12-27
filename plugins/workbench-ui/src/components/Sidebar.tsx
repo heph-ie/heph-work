@@ -6,6 +6,7 @@ import {
   Bot,
   ChevronRight,
   Clock,
+  Ellipsis,
   Folder,
   FolderInput,
   PanelLeft,
@@ -50,6 +51,7 @@ import {
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { RpcCallError } from "../rpc-client.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
+import { useOpenInItems } from "./OpenInMenu.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
 
@@ -89,6 +91,7 @@ export function Sidebar({
     sidebarMode,
     setCommandMenuOpen,
   } = useApp()
+  const openInItems = useOpenInItems()
   const compactChrome = useContext(CompactChrome)
   const sidebarItems = useUiSlots(ui, "sidebarItem")
   const workspaces = useStore(stores.workspace)
@@ -231,7 +234,7 @@ export function Sidebar({
   function more(id: string, items: DropdownMenuItem[]) {
     return (
       <DropdownMenu
-        trigger="···"
+        trigger={<Ellipsis aria-hidden size={15} />}
         triggerTestId={id}
         align="right"
         ariaLabel={t.moreActions}
@@ -629,6 +632,7 @@ export function Sidebar({
                           ),
                           onSelect: () => setRenaming(ws.id),
                         },
+                        ...openInItems({ workspaceId: ws.id, project: true }),
                         {
                           id: "remove",
                           label: t.removeProject,

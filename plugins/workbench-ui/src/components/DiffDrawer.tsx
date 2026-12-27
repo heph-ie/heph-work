@@ -1,12 +1,25 @@
-import { Button, Dialog as Modal, StatusBadge } from "@heph/ui"
-import { GitBranch, Minus, Plus, Undo2 } from "lucide-react"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { Button, Dialog, StatusBadge } from "@heph/ui"
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Columns2,
+  Copy,
+  FileCode2,
+  FolderTree,
+  GitBranch,
+  RefreshCw,
+  Rows3,
+  Undo2,
+  WrapText,
+} from "lucide-react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
-import { useStore } from "../hooks.js"
-import { isImeCompositionKey } from "../lib/ime.js"
-import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
+import { dispatchOpenWorkspaceFile } from "../lib/ui-events.js"
 import { SegmentedControl } from "../primitives/SegmentedControl.js"
 import type { WorktreeGitStatus } from "../rpc-client.js"
+import { ChangedFilesTree } from "./ChangedFilesTree.js"
 
 export interface ParsedDiffFile {
   path: string
@@ -16,7 +29,23 @@ export interface ParsedDiffFile {
 }
 
 function unescapeGitQuotedPath(raw: string): string {
-  return raw.replace(/\\(["\\])/g, "$1")
+  // Git C-quotes non-ASCII filenames as octal UTF-8 bytes.
+  const escapes: Record<string, string> = {
+    a: "\u0007",
+    b: "\b",
+    f: "\f",
+    n: "\n",
+    r: "\r",
+    t: "\t",
+    v: "\v",
+  }
+  return raw.replace(/(?:\\[0-7]{3})+|\\(.)/g, (part, escaped) => {
+    if (escaped) return escapes[escaped] ?? escaped
+    const octets = part.slice(1).split("\\")
+    return new TextDecoder().decode(
+      Uint8Array.from(octets, (byte) => Number.parseInt(byte, 8)),
+    )
+  })
 }
 
 function parseGitDiffHeaderPath(line: string): string | null {
@@ -90,20 +119,31 @@ export function parseDiffFiles(diff: string): ParsedDiffFile[] {
   return files
 }
 
-function formatPathLabel(targetPath: string): string {
-  const base = targetPath.split("/").pop() || targetPath
-  return targetPath.includes("/worktrees/") ? `wt/${base}` : base
+function reviewFiles(diff: string, status: WorktreeGitStatus | null) {
+  const files = parseDiffFiles(diff)
+  const paths = new Set(files.map((file) => file.path))
+  // The scratch index used by worktree.diff omits oversized files.
+  for (const path of status?.untracked ?? []) {
+    if (!paths.has(path)) files.push({ path, lines: [], added: 0, removed: 0 })
+  }
+  for (const change of [
+    ...(status?.unstaged ?? []),
+    ...(status?.staged ?? []),
+  ]) {
+    if (!paths.has(change.path)) {
+      files.push({
+        path: change.path,
+        lines: [],
+        added: change.added,
+        removed: change.deleted,
+      })
+      paths.add(change.path)
+    }
+  }
+  return files
 }
 
-function focusComment(input: HTMLInputElement | null) {
-  input?.focus()
-}
-function inlineCode(value: string) {
-  const fence = "`".repeat(
-    1 + Math.max(0, ...Array.from(value.matchAll(/`+/g), (m) => m[0].length)),
-  )
-  return fence + value + fence
-}
+const RichDiff = lazy(() => import("./RichDiff.js"))
 
 interface DrawerProps {
   worktreePath: string
@@ -116,10 +156,10 @@ interface DrawerProps {
 }
 
 export function DiffDrawer(props: DrawerProps) {
-  return <Delivery key={props.worktreePath} {...props} />
+  return <Review key={props.worktreePath} {...props} />
 }
 
-function Delivery({
+function Review({
   worktreePath,
   title,
   threadId,
@@ -128,27 +168,32 @@ function Delivery({
   embedded = false,
   onClose,
 }: DrawerProps) {
-  const { client, t, toast, stores, openBottomTerminal } = useApp()
+  const { client, t, toast, openBottomTerminal } = useApp()
   const g = t.gitDelivery
-  const worktrees = useStore(stores.worktree)
-  const child =
-    worktreePath.includes("/worktrees/") ||
-    worktrees.some(
-      (w) =>
-        w.status === "active" &&
-        w.path === worktreePath &&
-        w.repoPath !== w.path,
-    )
   const [status, setStatus] = useState<WorktreeGitStatus | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState("")
+  const [busy, setBusy] = useState(true)
   const [discard, setDiscard] = useState<string | null>(null)
-  const [conflicts, setConflicts] = useState<string[]>([])
-  const [comment, setComment] = useState<{ key: string; index: number } | null>(
-    null,
+  const [diffStyle, setStyle] = useState<"split" | "unified">(() =>
+    localStorage.getItem("heph.diffStyle") === "split" ? "split" : "unified",
   )
-  const [draft, setDraft] = useState("")
-  const [diff, setDiff] = useState<string | null>(null)
+  const [wrap, setWrap] = useState(
+    () => localStorage.getItem("heph.diffWrap") === "true",
+  )
+  const [tree, setTree] = useState(false)
+  const cards = useRef(new Map<string, HTMLDivElement>())
+  const [theme, setTheme] = useState(
+    () => document.documentElement.dataset.theme,
+  )
+  useEffect(() => {
+    const root = document.documentElement
+    const observer = new MutationObserver(() => setTheme(root.dataset.theme))
+    observer.observe(root, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    })
+    return () => observer.disconnect()
+  }, [])
+  const [files, setFiles] = useState<ParsedDiffFile[]>([])
   const [error, setError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
@@ -157,25 +202,17 @@ function Delivery({
   useEffect(() => {
     void refreshTick
     let cancelled = false
-    async function refreshStatus() {
-      try {
-        const result = await client.worktreeGitStatus(worktreePath)
-        if (!cancelled) setStatus(result)
-      } catch {
-        if (!cancelled) setStatus(null)
-      } finally {
-        if (!cancelled) setBusy(false)
-      }
-    }
-    void refreshStatus()
-    setComment(null)
+    setBusy(true)
     setError(null)
-    void client
-      .call<string>("worktree.diff", { worktreePath })
-      .then((result) => {
+    void Promise.all([
+      client.worktreeGitStatus?.(worktreePath).catch(() => null) ?? null,
+      client.call<string>("worktree.diff", { worktreePath }),
+    ])
+      .then(([status, diff]) => {
         if (!cancelled) {
-          setDiff(result)
-          const parsed = parseDiffFiles(result)
+          const parsed = reviewFiles(diff, status)
+          setStatus(status)
+          setFiles(parsed)
           const nextKeys = cardKeysForFiles(parsed)
           const defaultExpand = parsed.length <= 8
           const known = knownKeysRef.current
@@ -200,14 +237,18 @@ function Delivery({
           setError(cause instanceof Error ? cause.message : String(cause))
         }
       })
+      .finally(() => {
+        if (!cancelled) setBusy(false)
+      })
     return () => {
       cancelled = true
     }
   }, [client, refreshTick, worktreePath])
 
-  const files = useMemo(
-    () => (diff !== null ? parseDiffFiles(diff) : []),
-    [diff],
+  const untracked = useMemo(() => new Set(status?.untracked), [status])
+  const unstaged = useMemo(
+    () => new Set(status?.unstaged?.map((change) => change.path)),
+    [status],
   )
   const fileKeys = useMemo(() => cardKeysForFiles(files), [files])
   const totalAdded = useMemo(
@@ -231,13 +272,13 @@ function Delivery({
     })
   }
 
-  async function mutate(title: string, action: () => Promise<unknown>) {
+  async function discardFile(path: string) {
     if (busy) return
+    setDiscard(null)
     setBusy(true)
-    setConflicts([])
     try {
-      await action()
-      toast.show({ title, tone: "done" })
+      await client.worktreeDiscard(worktreePath, [path])
+      toast.show({ title: g.discard, tone: "done" })
     } catch (error) {
       toast.show({ title: t.failed, description: String(error), tone: "fail" })
     } finally {
@@ -245,292 +286,227 @@ function Delivery({
     }
   }
 
-  async function push() {
-    const result = await client.worktreePush({
-      worktreePath,
-      setUpstream: !status?.upstream,
-    })
-    if (!result.ok) throw new Error(result.error || g.push)
-  }
-
-  const changed =
-    status &&
-    status.staged.length + status.unstaged.length + status.untracked.length > 0
-  const canCommit = !!changed && !busy && !!message.trim()
-  function commit(andPush: boolean) {
-    if (!status || !canCommit) return
-    void mutate(andPush ? g.pushed : g.committed, async () => {
-      await client.worktreeCommit({
-        worktreePath,
-        message: message.trim(),
-        stageAll: status.staged.length === 0,
-      })
-      setMessage("")
-      if (andPush) await push()
-    })
-  }
-
-  function merge() {
-    void mutate(g.merged, async () => {
-      const result = await client.worktreeMerge({ worktreePath })
-      if (!result.ok) {
-        setConflicts(result.conflicts ?? [])
-        throw new Error(result.error || g.mergeConflict)
-      }
-    })
-  }
-
-  function group(kind: "staged" | "unstaged" | "untracked") {
-    const rows = status?.[kind]
-    if (!rows?.length) return null
-    const staged = kind === "staged"
-    const Icon = staged ? Minus : Plus
-    const action = staged ? g.unstage : g.stage
-    const paths = rows.map((row) => (typeof row === "string" ? row : row.path))
-    function update(selected: string[]) {
-      void mutate(action, () =>
-        staged
-          ? client.worktreeUnstage(worktreePath, selected)
-          : client.worktreeStage(worktreePath, selected),
-      )
+  async function copyPath(path: string) {
+    try {
+      await navigator.clipboard.writeText(path)
+      toast.show({ title: t.copied, tone: "done" })
+    } catch (error) {
+      toast.show({ title: t.failed, description: String(error), tone: "fail" })
     }
-    return (
-      <section className="mb-3">
-        <div className="flex items-center justify-between font-sans">
-          <h3 className="font-medium">
-            {g[kind]} · {rows.length}
-          </h3>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => update(paths)}
+  }
+
+  const allExpanded = fileKeys.every((key) => expandedKeys.has(key))
+  const content = (
+    <>
+      <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-1.5 text-xs">
+        {status?.branch && (
+          <span
+            className="flex min-w-0 flex-1 items-center gap-1 font-mono"
+            title={status.branch}
           >
-            {staged ? g.unstageAll : g.stageAll}
-          </Button>
-        </div>
-        {rows.map((row) => {
-          const path = typeof row === "string" ? row : row.path
-          return (
-            <div key={path} className="flex items-center gap-1 hover:bg-hover">
-              <span title={path} className="flex-1 truncate">
-                {path}
-              </span>
-              {typeof row !== "string" && (
-                <>
-                  <span className="text-diff-add-fg">+{row.added}</span>
-                  <span className="text-diff-del-fg">-{row.deleted}</span>
-                </>
-              )}
-              {!staged && (
-                <Button
-                  disabled={busy}
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label={`${g.discard} ${path}`}
-                  onClick={() => setDiscard(path)}
-                >
-                  <Undo2 size={14} />
-                </Button>
-              )}
+            <GitBranch size={14} className="shrink-0" />
+            <span className="truncate">{status.branch}</span>
+          </span>
+        )}
+        <span>{t.filesChanged(files.length)}</span>
+        <span className="font-mono text-diff-add-fg">+{totalAdded}</span>
+        <span className="font-mono text-diff-del-fg">-{totalRemoved}</span>
+        <div className="ml-auto flex items-center gap-0.5">
+          {(["unified", "split"] as const).map((style) => {
+            const label = style === "split" ? g.splitView : g.unifiedView
+            const Icon = style === "split" ? Columns2 : Rows3
+            return (
               <Button
-                disabled={busy}
+                key={style}
                 size="icon-sm"
-                variant="ghost"
-                aria-label={`${action} ${path}`}
-                onClick={() => update([path])}
+                variant={style === diffStyle ? "secondary" : "ghost"}
+                title={label}
+                aria-label={label}
+                aria-pressed={style === diffStyle}
+                data-testid={`diff-layout-${style}`}
+                onClick={() => {
+                  setStyle(style)
+                  localStorage.setItem("heph.diffStyle", style)
+                }}
               >
                 <Icon size={14} />
               </Button>
-            </div>
-          )
-        })}
-      </section>
-    )
-  }
-
-  const content = (
-    <>
-      <div className="flex items-center justify-between gap-2 border-b border-hairline px-3.5 py-2 text-[12px]">
-        <span className="truncate font-medium text-ink-primary">{title}</span>
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="font-mono text-[11px] text-ink-muted">
-            {formatPathLabel(worktreePath)}
-          </span>
+            )
+          })}
           <Button
+            size="icon-sm"
+            variant={wrap ? "secondary" : "ghost"}
+            title={g.wordWrap}
+            aria-label={g.wordWrap}
+            aria-pressed={wrap}
+            data-testid="diff-wrap-toggle"
+            onClick={() => {
+              setWrap(!wrap)
+              localStorage.setItem("heph.diffWrap", String(!wrap))
+            }}
+          >
+            <WrapText size={14} />
+          </Button>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            disabled={!files.length}
+            title={allExpanded ? g.collapseAll : g.expandAll}
+            aria-label={allExpanded ? g.collapseAll : g.expandAll}
+            onClick={() =>
+              setExpandedKeys(new Set(allExpanded ? [] : fileKeys))
+            }
+          >
+            {allExpanded ? (
+              <ChevronsDownUp size={14} />
+            ) : (
+              <ChevronsUpDown size={14} />
+            )}
+          </Button>
+          <Button
+            size="icon-sm"
+            variant={tree ? "secondary" : "ghost"}
+            title={g.fileTree}
+            aria-label={g.fileTree}
+            aria-pressed={tree}
+            data-testid="diff-file-tree-toggle"
+            onClick={() => setTree(!tree)}
+          >
+            <FolderTree size={14} />
+          </Button>
+          <Button
+            size="icon-sm"
+            variant="ghost"
             aria-label={t.refresh}
+            title={t.refresh}
             data-testid="diff-refresh"
             disabled={busy}
-            onClick={() => {
-              setBusy(true)
-              setRefreshTick((tick) => tick + 1)
-            }}
-            size="sm"
-            variant="ghost"
+            onClick={() => setRefreshTick((tick) => tick + 1)}
           >
-            {t.refresh}
+            <RefreshCw size={14} />
           </Button>
         </div>
       </div>
-      {status && (
-        <div className="flex items-center gap-2 border-b border-hairline px-3 py-1 font-mono text-xs">
-          <GitBranch size={14} />
-          <span className="truncate" title={status.branch}>
-            {status.branch}
-          </span>
-          {status.upstream && (
-            <span className="truncate text-ink-muted" title={status.upstream}>
-              → {status.upstream}
-            </span>
-          )}
-          <span className="ml-auto shrink-0" title={`${g.ahead} / ${g.behind}`}>
-            ↑{status.ahead} ↓{status.behind}
-          </span>
-        </div>
+      {tree && (
+        <ChangedFilesTree
+          files={files}
+          untracked={untracked}
+          onJump={(index) => {
+            const key = fileKeys[index]
+            if (!key) return
+            setExpandedKeys((prev) => new Set(prev).add(key))
+            requestAnimationFrame(() =>
+              cards.current.get(key)?.scrollIntoView?.({ block: "start" }),
+            )
+          }}
+        />
       )}
       <div className="flex-1 overflow-auto p-3.5 font-mono text-[12px] leading-[1.6]">
-        {group("staged")}
-        {group("unstaged")}
-        {group("untracked")}
         {error !== null ? (
           <div className="flex items-center gap-2 text-status-fail-fg">
             <StatusBadge kind="failed" label={t.failed} />
             <span className="break-all">{error}</span>
           </div>
-        ) : diff === null ? (
-          <div className="text-ink-muted">…</div>
         ) : files.length === 0 ? (
-          changed ? null : (
-            <div className="text-ink-muted">
-              {status ? g.cleanWorkingTree : t.noChanges}
-            </div>
-          )
+          <div className="text-ink-muted">
+            {busy ? "…" : status ? g.cleanWorkingTree : t.noChanges}
+          </div>
         ) : (
           <div className="flex flex-col gap-2.5">
-            <div className="flex items-center justify-between gap-2 px-0.5 font-sans text-[11.5px] text-ink-secondary">
-              <span>{t.filesChanged(files.length)}</span>
-              <span className="flex items-center gap-2 font-mono tabular-nums">
-                <span className="text-diff-add-fg">+{totalAdded}</span>
-                <span className="text-diff-del-fg">-{totalRemoved}</span>
-              </span>
-            </div>
             {files.map((file, fileIdx) => {
               const cardKey = fileKeys[fileIdx] ?? `${fileIdx}:${file.path}`
               const isOpen = expandedKeys.has(cardKey)
-              let inHunk = false
-              let oldLine = 0,
-                newLine = 0
               return (
                 <div
                   className="overflow-hidden rounded-[8px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
                   key={cardKey}
+                  ref={(node) => {
+                    if (node) cards.current.set(cardKey, node)
+                    else cards.current.delete(cardKey)
+                  }}
                 >
-                  <button
-                    aria-expanded={isOpen}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2 bg-tray px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:bg-hover"
-                    onClick={() => toggleFile(cardKey)}
-                    type="button"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span aria-hidden className="shrink-0 text-ink-muted">
-                        {isOpen ? "▾" : "▸"}
+                  <div className="flex items-center gap-1 bg-tray pr-1">
+                    <button
+                      title={file.path}
+                      aria-expanded={isOpen}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 bg-tray px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:bg-hover"
+                      onClick={() => toggleFile(cardKey)}
+                      type="button"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span aria-hidden className="shrink-0 text-ink-muted">
+                          {isOpen ? (
+                            <ChevronDown size={13} />
+                          ) : (
+                            <ChevronRight size={13} />
+                          )}
+                        </span>
+                        <span className="truncate font-mono text-ink-primary">
+                          {file.path}
+                        </span>
                       </span>
-                      <span className="truncate font-mono text-ink-primary">
-                        {file.path}
+                      {untracked.has(file.path) && (
+                        <span
+                          title={g.untracked}
+                          className="rounded bg-diff-add px-1 text-diff-add-fg"
+                        >
+                          U
+                        </span>
+                      )}
+                      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-surface px-2 font-mono tabular-nums">
+                        <span className="text-diff-add-fg">+{file.added}</span>
+                        <span className="text-diff-del-fg">
+                          -{file.removed}
+                        </span>
                       </span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-                      <span className="text-diff-add-fg">+{file.added}</span>
-                      <span className="text-diff-del-fg">-{file.removed}</span>
-                    </span>
-                  </button>
+                    </button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      title={g.openInFiles}
+                      aria-label={`${g.openInFiles} ${file.path}`}
+                      onClick={() => dispatchOpenWorkspaceFile(file.path)}
+                    >
+                      <FileCode2 size={14} />
+                    </Button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      title={t.copyPath}
+                      aria-label={`${t.copyPath} ${file.path}`}
+                      onClick={() => void copyPath(file.path)}
+                    >
+                      <Copy size={14} />
+                    </Button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      title={g.discard}
+                      aria-label={`${g.discard} ${file.path}`}
+                      disabled={
+                        busy ||
+                        !(untracked.has(file.path) || unstaged.has(file.path))
+                      }
+                      onClick={() => setDiscard(file.path)}
+                    >
+                      <Undo2 size={14} />
+                    </Button>
+                  </div>
                   {isOpen ? (
                     <div className="overflow-x-auto border-t border-hairline py-1">
-                      {file.lines.map((line, index) => {
-                        const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line)
-                        if (header) {
-                          inHunk = true
-                          oldLine = Number(header[1])
-                          newLine = Number(header[2])
-                        }
-                        const number = line.startsWith("-") ? oldLine : newLine
-                        const commentable =
-                          inHunk && (header || /^[ +-]/.test(line))
-                        if (commentable && !header) {
-                          if (!line.startsWith("-")) newLine++
-                          if (!line.startsWith("+")) oldLine++
-                        }
-                        const reference = `${file.path}:${number}`
-                        function insert() {
-                          if (!draft.trim()) return
-                          dispatchInsertComposerQuote(
-                            `> ${inlineCode(reference)} (${inlineCode(line)})\n> ${draft.trim()}`,
-                          )
-                          setComment(null)
-                        }
-                        const added =
-                          line.startsWith("+") &&
-                          (inHunk || !line.startsWith("+++"))
-                        const removed =
-                          line.startsWith("-") &&
-                          (inHunk || !line.startsWith("---"))
-                        return (
-                          <div
-                            className={
-                              added
-                                ? "group min-w-max whitespace-pre bg-diff-add px-2.5 py-[1px] text-diff-add-fg"
-                                : removed
-                                  ? "group min-w-max whitespace-pre bg-diff-del px-2.5 py-[1px] text-diff-del-fg"
-                                  : "group min-w-max whitespace-pre px-2.5 py-[1px] text-ink-secondary"
-                            }
-                            // biome-ignore lint/suspicious/noArrayIndexKey: un-keyed diff lines
-                            key={index}
-                          >
-                            {commentable && (
-                              <Button
-                                size="icon-sm"
-                                variant="ghost"
-                                className="sticky left-0 opacity-0 group-hover:opacity-100 focus:opacity-100"
-                                aria-label={`${g.commentOnLine} ${reference}`}
-                                onClick={() => {
-                                  setComment({ key: cardKey, index })
-                                  setDraft("")
-                                }}
-                              >
-                                <Plus size={12} />
-                              </Button>
-                            )}
-                            {line === "" ? " " : line}
-                            {comment?.key === cardKey &&
-                              comment.index === index && (
-                                <div className="sticky left-0 flex w-72 gap-1 py-1 font-sans text-ink-primary">
-                                  <input
-                                    className="min-w-0 flex-1 rounded bg-surface px-2"
-                                    placeholder={g.commentPlaceholder}
-                                    value={draft}
-                                    onChange={(e) => setDraft(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (isImeCompositionKey(e)) return
-                                      if (e.key === "Escape") setComment(null)
-                                      if (e.key === "Enter") {
-                                        e.preventDefault()
-                                        insert()
-                                      }
-                                    }}
-                                    ref={focusComment}
-                                  />
-                                  <Button
-                                    size="sm"
-                                    disabled={!draft.trim()}
-                                    onClick={insert}
-                                  >
-                                    {g.insertComment}
-                                  </Button>
-                                </div>
-                              )}
-                          </div>
-                        )
-                      })}
+                      <Suspense fallback="…">
+                        <RichDiff
+                          key={refreshTick}
+                          file={file}
+                          diffStyle={diffStyle}
+                          wrap={wrap}
+                          themeType={
+                            theme === "dark" || theme === "light"
+                              ? theme
+                              : "system"
+                          }
+                        />
+                      </Suspense>
                     </div>
                   ) : null}
                 </div>
@@ -539,66 +515,7 @@ function Delivery({
           </div>
         )}
       </div>
-      {status && (
-        <footer className="shrink-0 space-y-2 border-t border-hairline p-3 text-xs">
-          {!!conflicts.length && (
-            <div
-              role="alert"
-              className="max-h-24 overflow-auto break-all text-status-fail-fg"
-            >
-              <StatusBadge kind="failed" label={g.mergeConflict} />
-              {conflicts.map((path) => (
-                <div key={path}>{path}</div>
-              ))}
-            </div>
-          )}
-          <input
-            className="w-full rounded border border-hairline bg-surface px-2 py-1"
-            placeholder={g.commitPlaceholder}
-            value={message}
-            disabled={busy}
-            onChange={(e) => setMessage(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !isImeCompositionKey(e)) {
-                e.preventDefault()
-                commit(false)
-              }
-            }}
-          />
-          <div className="flex flex-wrap gap-1">
-            <Button
-              size="sm"
-              disabled={!canCommit}
-              onClick={() => commit(false)}
-            >
-              {g.commit}
-            </Button>
-            <Button
-              size="sm"
-              disabled={!canCommit}
-              onClick={() => commit(true)}
-            >
-              {g.commitAndPush}
-            </Button>
-            {(status.ahead > 0 || !status.upstream) && (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => void mutate(g.pushed, push)}
-              >
-                {g.push}
-              </Button>
-            )}
-            {child && (
-              <Button size="sm" variant="ghost" disabled={busy} onClick={merge}>
-                {g.mergeBack}
-              </Button>
-            )}
-          </div>
-        </footer>
-      )}
-      <Modal
+      <Dialog
         open={discard !== null}
         onClose={() => setDiscard(null)}
         title={g.discardConfirmTitle}
@@ -612,13 +529,7 @@ function Delivery({
             </Button>
             <Button
               disabled={busy}
-              onClick={() => {
-                if (!discard) return
-                setDiscard(null)
-                void mutate(g.discard, () =>
-                  client.worktreeDiscard(worktreePath, [discard]),
-                )
-              }}
+              onClick={() => discard && void discardFile(discard)}
             >
               {g.discard}
             </Button>
@@ -626,7 +537,7 @@ function Delivery({
         }
       >
         <div className="break-all font-mono">{discard}</div>
-      </Modal>
+      </Dialog>
     </>
   )
 

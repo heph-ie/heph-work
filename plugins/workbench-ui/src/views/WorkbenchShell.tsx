@@ -138,7 +138,7 @@ interface TerminalTarget {
 /**
  * App Shell Inset (spec §4.8): 238px borderless
  * Project-First sidebar + full-width floating white sheet + on-demand
- * 380px right Inspector (Changes, Files, Subagent).
+ * resizable right Inspector (Changes, Files, Subagent).
  */
 export function WorkbenchShell() {
   return (

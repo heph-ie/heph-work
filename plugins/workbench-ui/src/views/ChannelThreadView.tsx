@@ -1,5 +1,12 @@
 import type { Thread } from "@heph/protocol"
-import { FileDiff, MoreHorizontal, Plus } from "lucide-react"
+import {
+  FileDiff,
+  GitFork,
+  GitMerge,
+  MoreHorizontal,
+  Plus,
+  Square,
+} from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
@@ -97,6 +104,11 @@ export function ChannelThreadView({
     thread !== undefined &&
     thread.relationshipToParent === "fork" &&
     thread.parentThreadId !== undefined
+  const mergeLabel = mergingBack
+    ? t.mergingBack
+    : mergedBack
+      ? t.mergedBack
+      : t.mergeBack
   const worktree = thread?.worktreeId
     ? worktrees.find((wt) => wt.id === thread.worktreeId)
     : undefined
@@ -312,44 +324,45 @@ export function ChannelThreadView({
             ) : null}
             {canMergeBack ? (
               <Button
+                aria-label={mergeLabel}
                 data-testid="merge-back-button"
                 disabled={mergedBack}
                 loading={mergingBack}
                 onClick={handleMergeBack}
-                size="sm"
-                variant={mergedBack ? "tonal-sage" : "secondary"}
+                size="icon"
+                title={mergeLabel}
+                variant={mergedBack ? "tonal-sage" : "ghost"}
               >
-                {mergingBack
-                  ? t.mergingBack
-                  : mergedBack
-                    ? t.mergedBack
-                    : t.mergeBack}
+                <GitMerge aria-hidden size={14} strokeWidth={1.75} />
               </Button>
             ) : null}
             {thread && latestCompletedTurn ? (
               <Button
+                aria-label={t.fork}
                 data-testid="fork-thread-button"
                 loading={forking}
                 onClick={handleForkThread}
-                size="sm"
+                size="icon"
+                title={t.fork}
                 variant="ghost"
               >
-                {forking ? t.forking : t.fork}
+                <GitFork aria-hidden size={15} strokeWidth={1.75} />
               </Button>
             ) : null}
-            {thread ? (
+            {thread && hasActiveWork ? (
               <Button
+                aria-label={t.stop}
                 data-testid="stop-button"
-                disabled={!hasActiveWork}
                 onClick={() => {
                   void client
                     .call("channels.stopThread", { threadId: thread.id })
                     .catch(() => {})
                 }}
-                size="sm"
-                variant={hasActiveWork ? "destructive" : "ghost"}
+                size="icon"
+                title={t.stop}
+                variant="destructive"
               >
-                {t.stop}
+                <Square aria-hidden size={14} fill="currentColor" />
               </Button>
             ) : null}
             {moreMenuItems.length > 0 ? (
@@ -360,7 +373,7 @@ export function ChannelThreadView({
                 trigger={
                   <MoreHorizontal aria-hidden size={14} strokeWidth={1.75} />
                 }
-                triggerClassName="h-6 w-6 rounded-[var(--r-sm)] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+                triggerClassName="h-8 w-8 rounded-[var(--r-sm)] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
                 triggerTestId="thread-more-menu"
               />
             ) : null}

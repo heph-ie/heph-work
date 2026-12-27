@@ -75,6 +75,12 @@ export interface RevertCheckpointResult {
   safetyCheckpointId: string
 }
 
+export type WorkspaceDirEntry = {
+  name: string
+  path: string
+  kind: "dir" | "file"
+}
+
 export type WorkspaceFileContent =
   | {
       path: string
@@ -488,8 +494,17 @@ export class DaemonRpcClient {
     return this.call("worktree.revertCheckpoint", input)
   }
 
+  workspaceListDir(input: {
+    workspaceId: string
+    threadId?: string
+    path?: string
+  }): Promise<WorkspaceDirEntry[]> {
+    return this.call("workspace.listDir", input)
+  }
+
   workspaceReadFile(input: {
     workspaceId: string
+    threadId?: string
     path: string
   }): Promise<WorkspaceFileContent> {
     return this.call("workspace.readFile", input)
@@ -501,6 +516,7 @@ export class DaemonRpcClient {
 
   workspaceOpenIn(input: {
     workspaceId: string
+    threadId?: string
     path?: string
     app: ExternalAppId
   }): Promise<{ ok: true }> {
@@ -708,6 +724,15 @@ export class DaemonRpcClient {
   /** Current seq watermark; resets to unanchored (reported as 0) on every socket open. */
   getLastSeq(): number {
     return this.#lastSeq ?? 0
+  }
+
+  /** Suspend automatic probes while the desktop shell replaces the daemon. */
+  pauseForRestart() {
+    this.#teardownRun()
+    const generation = this.#generation
+    return () => {
+      if (generation === this.#generation && !this.#closed) this.connect()
+    }
   }
 
   /** Full teardown; the client cannot be reused afterwards. */

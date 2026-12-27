@@ -23,14 +23,14 @@ export function Policy({
   const { t } = useApp()
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <span className="font-medium text-label">{t.launchToolsPolicy}</span>
+      <span className="font-medium text-label">{t.hostToolsPolicy}</span>
       <SegmentedControl<HostToolsPolicy>
-        ariaLabel={t.launchToolsPolicy}
+        ariaLabel={t.hostToolsPolicy}
         value={value}
         onChange={onChange}
         options={[
-          { value: "auto", label: "auto" },
-          { value: "cli_only", label: t.agentCli },
+          { value: "auto", label: t.hostToolsAuto },
+          { value: "cli_only", label: t.hostToolsAgent },
           { value: "host_tools", label: t.hostToolsHost },
         ]}
       />

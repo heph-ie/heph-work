@@ -58,7 +58,9 @@ async function mount(
   })
   render(
     <AppProvider
-      client={{ call } as unknown as DaemonRpcClient}
+      client={
+        { call, pauseForRestart: () => vi.fn() } as unknown as DaemonRpcClient
+      }
       stores={stores}
       toast={createToastController()}
       initialLocale="en"

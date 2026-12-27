@@ -16,8 +16,9 @@ export function SlotMount({
     if (!node) return
     const cleanup = mount(node)
     return () => {
-      cleanup?.()
-      node.replaceChildren()
+      // A plugin root may finish unmounting after React commits this effect.
+      if (cleanup) cleanup()
+      else node.replaceChildren()
     }
   }, [mount])
   const Host = inline ? "span" : "div"

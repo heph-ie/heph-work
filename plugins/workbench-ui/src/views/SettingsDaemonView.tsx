@@ -410,8 +410,14 @@ export async function requestDaemonRestart(
     bridge?.restartDaemon &&
     (!endpoint || new URL(endpoint).origin === window.location.origin)
   ) {
-    await bridge.restartDaemon()
-    return true
+    const resume = client.pauseForRestart()
+    try {
+      await bridge.restartDaemon()
+      return true
+    } catch (error) {
+      resume()
+      throw error
+    }
   }
   const result = await client.call<{ restarting: boolean; pid?: number }>(
     "daemon.restart",

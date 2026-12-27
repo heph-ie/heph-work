@@ -3,10 +3,12 @@ import {
   FileDiff,
   Files,
   GitBranch,
+  Maximize2,
+  Minimize2,
   PanelLeft,
   X,
 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { Activity, useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
@@ -24,16 +26,23 @@ import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
 
 export const INSPECTOR_WIDTH_STORAGE_KEY = "heph.inspectorWidth"
-export const INSPECTOR_MIN_WIDTH = 320
+export const INSPECTOR_MIN_WIDTH = 340
 export const INSPECTOR_MAX_WIDTH = 760
-export const INSPECTOR_DEFAULT_WIDTH = 380
+export const INSPECTOR_DEFAULT_WIDTH = 420
 
-export function clampInspectorWidth(width: number): number {
+function inspectorMaxWidth(viewport: number) {
+  return Math.max(INSPECTOR_MAX_WIDTH, Math.round(viewport * 0.65))
+}
+
+export function clampInspectorWidth(
+  width: number,
+  viewport = typeof window === "undefined" ? 0 : window.innerWidth,
+): number {
   if (!Number.isFinite(width)) {
     return INSPECTOR_DEFAULT_WIDTH
   }
   return Math.min(
-    INSPECTOR_MAX_WIDTH,
+    inspectorMaxWidth(viewport),
     Math.max(INSPECTOR_MIN_WIDTH, Math.round(width)),
   )
 }
@@ -115,7 +124,7 @@ interface RailTabItem {
 }
 
 /**
- * Right-side resizable Inspector shell (`320px–760px`, persisted under
+ * Right-side resizable Inspector shell (persisted under
  * `localStorage["heph.inspectorWidth"]`) styled as `AuxPanelTabRail`
  * (monochrome hairline × vertical icon rail): a spacious 46px active-panel header
  * with top-right chrome clearance, a full-height left content pane, and a
@@ -140,7 +149,20 @@ export function ResizableInspector({
   const worktrees = useStore(stores.worktree)
   const delegatedTasks = useStore(stores.delegatedTask)
 
-  const [width, setWidth] = useState<number>(() => readStoredInspectorWidth())
+  const [normalWidth, setNormalWidth] = useState(readStoredInspectorWidth)
+  const [expanded, setExpanded] = useState(false)
+  const [viewport, setViewport] = useState(() => window.innerWidth)
+  useEffect(() => {
+    const resize = () => setViewport(window.innerWidth)
+    window.addEventListener("resize", resize)
+    return () => window.removeEventListener("resize", resize)
+  }, [])
+  const width = clampInspectorWidth(
+    expanded ? Math.max(normalWidth, viewport * 0.56) : normalWidth,
+    viewport,
+  )
+  const ExpandIcon = expanded ? Minimize2 : Maximize2
+  const expandLabel = expanded ? t.inspectorRestore : t.inspectorExpand
   const [dragging, setDragging] = useState(false)
   const [activePluginTabId, setActivePluginTabId] = useState<string | null>(
     null,
@@ -344,7 +366,8 @@ export function ResizableInspector({
         startWidth + (startX - moveEvent.clientX),
       )
       widthRef.current = next
-      setWidth(next)
+      setExpanded(false)
+      setNormalWidth(next)
     }
     const cleanup = () => {
       window.removeEventListener("mousemove", onMove)
@@ -371,7 +394,8 @@ export function ResizableInspector({
     const delta = event.key === "ArrowLeft" ? 16 : -16
     const next = clampInspectorWidth(widthRef.current + delta)
     widthRef.current = next
-    setWidth(next)
+    setExpanded(false)
+    setNormalWidth(next)
     persistWidth(next)
   }
 
@@ -477,7 +501,7 @@ export function ResizableInspector({
         dragging={dragging}
         aria-label={t.inspectorResize}
         orientation="vertical"
-        aria-valuemax={INSPECTOR_MAX_WIDTH}
+        aria-valuemax={inspectorMaxWidth(viewport)}
         aria-valuemin={INSPECTOR_MIN_WIDTH}
         aria-valuenow={width}
         className="-left-1.5 bottom-2 top-2 z-20"
@@ -487,51 +511,71 @@ export function ResizableInspector({
         tabIndex={0}
       />
 
-      <aside className="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
-        <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span className="inline-flex shrink-0 items-center text-ink-secondary">
-              {activeTabMeta.iconMount ? (
-                <SlotMount inline mount={activeTabMeta.iconMount} />
-              ) : (
-                <TabIcon kind={activeTabMeta.iconKind} size={14} />
-              )}
-            </span>
-            <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink-primary">
-              {activeTabMeta.label}
-            </h2>
-            {currentTabValue === "subagent" &&
-            parentDelegatedTasks.length > 1 ? (
-              <DropdownMenu
-                align="left"
-                ariaLabel={t.delegations}
-                items={subagentSwitchItems}
-                trigger={
-                  <span className="inline-flex max-w-[140px] items-center gap-1 rounded-[6px] bg-subtle px-1.5 py-0.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary">
-                    <span className="truncate">
-                      {subagentTask?.title ??
-                        (inspector.kind === "subagent"
-                          ? inspector.title
-                          : t.subagent)}
-                    </span>
-                    <ChevronDown
-                      aria-hidden
-                      className="shrink-0 opacity-70"
-                      size={12}
-                      strokeWidth={1.75}
-                    />
-                  </span>
-                }
-                triggerClassName="shrink-0 rounded-[6px]"
-                triggerTestId="inspector-subagent-switcher"
-              />
-            ) : null}
-          </div>
-          <div aria-hidden="true" className="w-[116px] shrink-0" />
-        </header>
+      <aside className="flex h-full min-w-0 flex-1 overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {!(currentTabValue === "files" && workspaceId) ? (
+            <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="inline-flex shrink-0 items-center text-ink-secondary">
+                  {activeTabMeta.iconMount ? (
+                    <SlotMount inline mount={activeTabMeta.iconMount} />
+                  ) : (
+                    <TabIcon kind={activeTabMeta.iconKind} size={14} />
+                  )}
+                </span>
+                <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink-primary">
+                  {activeTabMeta.label}
+                </h2>
+                {currentTabValue === "subagent" &&
+                parentDelegatedTasks.length > 1 ? (
+                  <DropdownMenu
+                    align="left"
+                    ariaLabel={t.delegations}
+                    items={subagentSwitchItems}
+                    trigger={
+                      <span className="inline-flex max-w-[140px] items-center gap-1 rounded-[6px] bg-subtle px-1.5 py-0.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary">
+                        <span className="truncate">
+                          {subagentTask?.title ??
+                            (inspector.kind === "subagent"
+                              ? inspector.title
+                              : t.subagent)}
+                        </span>
+                        <ChevronDown
+                          aria-hidden
+                          className="shrink-0 opacity-70"
+                          size={12}
+                          strokeWidth={1.75}
+                        />
+                      </span>
+                    }
+                    triggerClassName="shrink-0 rounded-[6px]"
+                    triggerTestId="inspector-subagent-switcher"
+                  />
+                ) : null}
+              </div>
+              <div aria-hidden="true" className="w-[74px] shrink-0" />
+            </header>
+          ) : null}
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            {workspaceId && (
+              <Activity
+                mode={currentTabValue === "files" ? "visible" : "hidden"}
+              >
+                <FilesDrawer
+                  embedded
+                  workspaceId={workspaceId}
+                  threadId={threadId}
+                  initialFilePath={
+                    inspector.kind === "files" ? inspector.filePath : undefined
+                  }
+                  initialLine={
+                    inspector.kind === "files" ? inspector.line : undefined
+                  }
+                  onClose={onClose}
+                />
+              </Activity>
+            )}
             {activePluginTab ? (
               <PluginInspectorPane tab={activePluginTab} />
             ) : inspector.kind === "diff" ? (
@@ -551,15 +595,7 @@ export function ResizableInspector({
                 </div>
               )
             ) : inspector.kind === "files" ? (
-              workspaceId ? (
-                <FilesDrawer
-                  workspaceId={workspaceId}
-                  threadId={threadId}
-                  initialFilePath={inspector.filePath}
-                  initialLine={inspector.line}
-                  onClose={onClose}
-                />
-              ) : (
+              workspaceId ? null : (
                 <div
                   data-testid="inspector-files-panel"
                   className="flex flex-1 items-center justify-center px-4 text-center text-[12.5px] text-ink-muted"
@@ -595,8 +631,14 @@ export function ResizableInspector({
               />
             )}
           </div>
+        </div>
 
-          <div className="flex w-[42px] shrink-0 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
+        <div className="flex w-[42px] shrink-0 flex-col">
+          <div
+            aria-hidden="true"
+            className="h-[46px] shrink-0 border-b border-hairline bg-tray/35"
+          />
+          <div className="flex flex-1 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
             <div
               aria-label="Inspector"
               aria-orientation="vertical"
@@ -639,6 +681,17 @@ export function ResizableInspector({
             </div>
 
             <div aria-hidden className="my-1 h-px w-6 bg-hairline" />
+            <button
+              aria-label={expandLabel}
+              aria-pressed={expanded}
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+              data-testid="inspector-expand-toggle"
+              onClick={() => setExpanded((value) => !value)}
+              title={expandLabel}
+              type="button"
+            >
+              <ExpandIcon aria-hidden size={14} strokeWidth={1.75} />
+            </button>
             <button
               aria-label={t.close}
               className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"

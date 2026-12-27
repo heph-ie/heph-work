@@ -1,10 +1,27 @@
-import { AtSign, Copy, Eye, File, FileBox, Search } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import {
+  AtSign,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  File,
+  FileBox,
+  FileCode,
+  Files,
+  FileText,
+  Folder,
+  FolderOpen,
+  Image,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { renderMarkdown } from "../lib/markdown.js"
 import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
-import type { WorkspaceFileContent } from "../rpc-client.js"
+import type { WorkspaceDirEntry, WorkspaceFileContent } from "../rpc-client.js"
 import { OpenInMenu } from "./OpenInMenu.js"
 
 interface Props {
@@ -12,6 +29,7 @@ interface Props {
   threadId?: string
   initialFilePath?: string
   initialLine?: number
+  embedded?: boolean
   onClose?: () => void
 }
 
@@ -51,15 +69,66 @@ function Source({ content, line }: { content: string; line?: number }) {
 export function FilesDrawer(props: Props) {
   return (
     <BrowserPane
-      key={JSON.stringify([
-        props.workspaceId,
-        props.threadId,
-        props.initialFilePath,
-        props.initialLine,
-      ])}
+      key={JSON.stringify([props.workspaceId, props.threadId])}
       {...props}
     />
   )
+}
+
+type FileTab = { path: string; line?: number }
+
+function FileIcon({ name }: { name: string }) {
+  const Icon = /\.(png|jpe?g|gif|svg|webp|bmp|ico|avif)$/i.test(name)
+    ? Image
+    : /\.(mdx?|txt|log|csv|rst)$/i.test(name)
+      ? FileText
+      : /\.([cm]?[jt]sx?|py|rs|go|java|c|cpp|h|css|html|json|ya?ml|sh|rb|vue)$/i.test(
+            name,
+          )
+        ? FileCode
+        : File
+  return <Icon aria-hidden size={14} className="shrink-0 text-ink-muted" />
+}
+
+function useDirectoryTree(workspaceId: string, threadId?: string) {
+  const { client } = useApp()
+  const [expandedDirs, setExpandedDirs] = useState(new Set<string>())
+  const [dirCache, setDirCache] = useState<Record<string, WorkspaceDirEntry[]>>(
+    {},
+  )
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const requested = useRef(new Set<string>())
+
+  useEffect(() => {
+    const pending = requested.current
+    for (const path of ["", ...expandedDirs]) {
+      if (pending.has(path)) continue
+      pending.add(path)
+      client.workspaceListDir({ workspaceId, threadId, path }).then(
+        (entries) => {
+          if (pending === requested.current)
+            setDirCache((cache) => ({ ...cache, [path]: entries }))
+        },
+        (reason) => {
+          if (pending === requested.current)
+            setErrors((errors) => ({ ...errors, [path]: String(reason) }))
+        },
+      )
+    }
+  }, [client, workspaceId, threadId, expandedDirs])
+
+  function toggle(path: string) {
+    const next = new Set(expandedDirs)
+    if (!next.delete(path)) next.add(path)
+    setExpandedDirs(next)
+  }
+  function refresh() {
+    requested.current = new Set()
+    setDirCache({})
+    setErrors({})
+    setExpandedDirs(new Set(expandedDirs))
+  }
+  return { expandedDirs, dirCache, errors, toggle, refresh }
 }
 
 function BrowserPane({
@@ -67,42 +136,146 @@ function BrowserPane({
   threadId,
   initialFilePath,
   initialLine,
+  embedded,
 }: Props) {
   const { client, t } = useApp()
   const labels = t.filesDrawer
-  const [selected, setSelected] = useState(initialFilePath)
+  const [openTabs, setOpenTabs] = useState<FileTab[]>([])
+  const [selected, setSelected] = useState<string>()
+  const activeTab = openTabs.find((tab) => tab.path === selected)
+  const activeRef = useRef<HTMLDivElement>(null)
+
+  const openFile = useCallback((path: string, line?: number) => {
+    setOpenTabs((tabs) => {
+      const next = { path, line }
+      if (!tabs.some((tab) => tab.path === path)) return [...tabs, next]
+      return tabs.map((tab) => (tab.path === path ? next : tab))
+    })
+    setSelected(path)
+  }, [])
+
+  useEffect(() => {
+    if (initialFilePath) openFile(initialFilePath, initialLine)
+  }, [initialFilePath, initialLine, openFile])
+
+  useEffect(() => {
+    if (selected)
+      activeRef.current?.scrollIntoView?.({
+        block: "nearest",
+        inline: "nearest",
+      })
+  }, [selected])
+
+  function closeTab(index: number) {
+    if (openTabs[index]?.path === selected) {
+      setSelected((openTabs[index + 1] ?? openTabs[index - 1])?.path)
+    }
+    setOpenTabs(openTabs.filter((_, i) => i !== index))
+  }
+
+  const tree = useDirectoryTree(workspaceId, threadId)
+
+  function renderDirectory(path: string, depth: number): React.ReactNode {
+    const entries = Object.hasOwn(tree.dirCache, path)
+      ? tree.dirCache[path]
+      : undefined
+    const error = Object.hasOwn(tree.errors, path)
+      ? tree.errors[path]
+      : undefined
+    if (!entries?.length)
+      return (
+        <div
+          style={{ paddingLeft: depth * 14 + 8 }}
+          className="py-1 text-ink-muted"
+        >
+          {error || (entries ? labels.empty : labels.loading)}
+        </div>
+      )
+    return entries.map((entry) => {
+      const dir = entry.kind === "dir"
+      const expanded = tree.expandedDirs.has(entry.path)
+      const Chevron = expanded ? ChevronDown : ChevronRight
+      const FolderIcon = expanded ? FolderOpen : Folder
+      return (
+        <div key={entry.path}>
+          <button
+            type="button"
+            role="treeitem"
+            aria-level={depth + 1}
+            aria-expanded={dir ? expanded : undefined}
+            aria-label={entry.path}
+            title={entry.path}
+            className="flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left hover:bg-hover"
+            style={{ paddingLeft: depth * 14 + 8 }}
+            onClick={() =>
+              dir ? tree.toggle(entry.path) : openFile(entry.path)
+            }
+          >
+            {dir ? (
+              <>
+                <Chevron
+                  aria-hidden
+                  size={13}
+                  className="shrink-0 text-ink-muted"
+                />
+                <FolderIcon
+                  aria-hidden
+                  size={14}
+                  className="shrink-0 text-accent-text"
+                />
+              </>
+            ) : (
+              <>
+                <span className="w-[13px] shrink-0" />
+                <FileIcon name={entry.name} />
+              </>
+            )}
+            <span className="truncate">{entry.name}</span>
+          </button>
+          {dir && expanded && (
+            <div className="relative">
+              <span
+                aria-hidden
+                className="absolute inset-y-0 border-l border-hairline"
+                style={{ left: depth * 14 + 14 }}
+              />
+              {renderDirectory(entry.path, depth + 1)}
+            </div>
+          )}
+        </div>
+      )
+    })
+  }
+
   const [query, setQuery] = useState("")
   const [composing, setComposing] = useState(false)
-  const [files, setFiles] = useState<string[]>()
+  const [files, setFiles] = useState<{ path: string; name: string }[]>()
   const [error, setError] = useState("")
   useEffect(() => {
     setFiles(undefined)
     setError("")
-    if (composing) return
+    if (composing || !query.trim()) return
     let active = true
-    const timer = setTimeout(
-      () => {
-        client
-          .call<Array<{ path: string; name: string }>>("workspace.listFiles", {
-            workspaceId,
-            threadId,
-            query,
-            limit: 100,
-          })
-          .then(
-            (result) => {
-              if (active) {
-                setFiles(result.map((file) => file.path))
-                setError("")
-              }
-            },
-            (reason) => {
-              if (active) setError(String(reason))
-            },
-          )
-      },
-      query ? 200 : 0,
-    )
+    const timer = setTimeout(() => {
+      client
+        .call<Array<{ path: string; name: string }>>("workspace.listFiles", {
+          workspaceId,
+          threadId,
+          query,
+          limit: 100,
+        })
+        .then(
+          (result) => {
+            if (active) {
+              setFiles(result)
+              setError("")
+            }
+          },
+          (reason) => {
+            if (active) setError(String(reason))
+          },
+        )
+    }, 150)
     return () => {
       active = false
       clearTimeout(timer)
@@ -111,60 +284,169 @@ function BrowserPane({
   return (
     <div
       data-testid="inspector-files-panel"
-      className="flex min-h-0 flex-1 flex-col text-xs text-ink-secondary"
+      className="flex min-h-0 flex-1 flex-col text-[13px] text-ink-secondary"
     >
-      <label className="m-2 flex items-center gap-2 rounded-md bg-subtle px-2 focus-within:ring-1 focus-within:ring-accent">
-        <Search aria-hidden size={14} />
-        <input
-          type="search"
-          aria-label={labels.filterPlaceholder}
-          placeholder={labels.filterPlaceholder}
-          className="h-8 min-w-0 flex-1 bg-transparent text-ink-primary outline-none"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={() => setComposing(false)}
-          onKeyDown={(event) => {
-            if (composing || isImeCompositionKey(event)) {
-              event.stopPropagation()
-              return
-            }
-            if (event.key === "Enter" && files?.[0]) setSelected(files[0])
-          }}
-        />
-      </label>
-      <div
-        className={`overflow-auto px-2 pb-2 ${selected ? "max-h-[32%]" : "flex-1"}`}
-      >
-        {error ||
-          (!files
-            ? labels.loading
-            : files.length === 0
-              ? labels.empty
-              : files.map((path) => (
-                  <button
-                    type="button"
-                    key={path}
-                    title={path}
-                    aria-label={path}
-                    aria-pressed={selected === path}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-hover aria-pressed:bg-accent-soft aria-pressed:text-accent-text"
-                    onClick={() => setSelected(path)}
-                  >
-                    <File aria-hidden size={14} className="shrink-0" />
-                    <span className="truncate" dir="rtl">
-                      <bdi>{path}</bdi>
-                    </span>
-                  </button>
-                )))}
-      </div>
-      {selected && (
+      <header className="flex h-[46px] shrink-0 items-center gap-1 border-b border-hairline bg-tray/35 pl-2.5 pr-2">
+        <button
+          type="button"
+          data-testid="files-tab-tree"
+          aria-label={labels.tabLabel}
+          title={labels.tabLabel}
+          aria-pressed={!activeTab}
+          onClick={() => setSelected(undefined)}
+          className={`inline-flex h-[30px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[8px] text-[12.5px] leading-none transition-all duration-[var(--t-fast)] ${
+            !activeTab
+              ? "bg-surface px-2.5 font-medium text-ink-primary shadow-pill"
+              : "w-[30px] text-ink-muted hover:bg-hover hover:text-ink-primary"
+          }`}
+        >
+          <Files
+            aria-hidden
+            size={14}
+            strokeWidth={1.75}
+            className="shrink-0"
+          />
+          {!activeTab ? <span>{labels.tabLabel}</span> : null}
+        </button>
+        <div className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto px-0.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {openTabs.map(({ path }, index) => {
+            const name = path.split("/").at(-1) ?? path
+            const active = selected === path
+            return (
+              <div
+                key={path}
+                ref={active ? activeRef : null}
+                className={`group flex h-[30px] shrink-0 items-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+                  active
+                    ? "bg-surface text-ink-primary shadow-pill"
+                    : "text-ink-muted hover:bg-hover hover:text-ink-primary"
+                }`}
+              >
+                <button
+                  type="button"
+                  data-testid="files-tab-item"
+                  title={path}
+                  aria-pressed={active}
+                  onClick={() => setSelected(path)}
+                  className={`flex h-full max-w-[152px] cursor-pointer items-center gap-1.5 pl-2.5 pr-1 text-[12.5px] leading-none ${
+                    active ? "font-medium text-ink-primary" : "text-inherit"
+                  }`}
+                >
+                  <FileIcon name={name} />
+                  <span className="truncate">{name}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${labels.closeTab} ${path}`}
+                  title={labels.closeTab}
+                  className={`mr-1 grid size-5 shrink-0 cursor-pointer place-items-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary ${
+                    active
+                      ? "opacity-75 hover:opacity-100"
+                      : "opacity-55 group-hover:opacity-100"
+                  }`}
+                  onClick={() => closeTab(index)}
+                >
+                  <X aria-hidden size={12} strokeWidth={1.75} />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+        {embedded ? (
+          <div aria-hidden="true" className="w-[74px] shrink-0" />
+        ) : null}
+      </header>
+      {activeTab ? (
         <Preview
-          key={selected}
+          key={JSON.stringify([activeTab.path, activeTab.line])}
           workspaceId={workspaceId}
-          path={selected}
-          line={selected === initialFilePath ? initialLine : undefined}
+          threadId={threadId}
+          {...activeTab}
         />
+      ) : (
+        <>
+          <div className="flex shrink-0 items-center gap-1.5 px-3 pb-2 pt-3">
+            <label className="flex min-w-0 flex-1 items-center gap-2 rounded-[9px] bg-surface px-2.5 shadow-hairline transition-shadow focus-within:shadow-[0_0_0_1.5px_var(--focus-ring)]">
+              <Search
+                aria-hidden
+                size={14}
+                strokeWidth={1.75}
+                className="shrink-0 text-ink-muted"
+              />
+              <input
+                type="search"
+                data-bare-input=""
+                aria-label={labels.filterPlaceholder}
+                placeholder={labels.filterPlaceholder}
+                className="h-[34px] min-w-0 flex-1 bg-transparent text-[13px] text-ink-primary outline-none placeholder:text-ink-placeholder"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onKeyDown={(event) => {
+                  if (composing || isImeCompositionKey(event)) {
+                    event.stopPropagation()
+                    return
+                  }
+                  if (event.key === "Enter" && files?.[0])
+                    openFile(files[0].path)
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              aria-label={t.refresh}
+              title={t.refresh}
+              className={actionStyle}
+              onClick={tree.refresh}
+              hidden={!!query.trim()}
+            >
+              <RefreshCw aria-hidden size={14} />
+            </button>
+            <OpenInMenu
+              threadId={threadId}
+              workspaceId={workspaceId}
+              compact
+              testId="files-open-in-menu"
+            />
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-2.5">
+            {!query.trim() ? (
+              <div role="tree" aria-label={labels.tabLabel}>
+                {renderDirectory("", 0)}
+              </div>
+            ) : (
+              error ||
+              (!files
+                ? labels.loading
+                : files.length === 0
+                  ? labels.empty
+                  : files.map(({ path, name }) => (
+                      <button
+                        type="button"
+                        key={path}
+                        title={path}
+                        aria-label={path}
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-hover"
+                        onClick={() => openFile(path)}
+                      >
+                        <FileIcon name={name} />
+                        <span className="truncate text-ink-primary">
+                          {name}
+                        </span>
+                        {path.includes("/") && (
+                          <span
+                            className="min-w-0 truncate text-ink-muted"
+                            dir="rtl"
+                          >
+                            <bdi>{path.slice(0, path.lastIndexOf("/"))}</bdi>
+                          </span>
+                        )}
+                      </button>
+                    )))
+            )}
+          </div>
+        </>
       )}
     </div>
   )
@@ -175,10 +457,12 @@ const actionStyle =
 
 function Preview({
   workspaceId,
+  threadId,
   path,
   line,
 }: {
   workspaceId: string
+  threadId?: string
   path: string
   line?: number
 }) {
@@ -189,7 +473,7 @@ function Preview({
   const [markdown, setMarkdown] = useState(false)
   useEffect(() => {
     let active = true
-    client.workspaceReadFile({ workspaceId, path }).then(
+    client.workspaceReadFile({ workspaceId, threadId, path }).then(
       (result) => {
         if (active) setFile(result)
       },
@@ -200,7 +484,7 @@ function Preview({
     return () => {
       active = false
     }
-  }, [client, workspaceId, path])
+  }, [client, workspaceId, threadId, path])
   async function copyPath() {
     try {
       await navigator.clipboard.writeText(path)
@@ -210,10 +494,10 @@ function Preview({
     }
   }
   return (
-    <section className="flex min-h-0 flex-1 flex-col border-t border-hairline">
-      <header className="flex shrink-0 flex-wrap items-center gap-1 border-b border-hairline bg-tray/35 px-2 py-1">
+    <section className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-hairline bg-surface px-3 text-xs">
         <span
-          className="min-w-16 flex-1 truncate font-mono text-ink-primary"
+          className="min-w-0 flex-1 truncate font-mono text-ink-primary"
           title={path}
         >
           {path}
@@ -256,8 +540,13 @@ function Preview({
         >
           <Copy size={14} />
         </button>
-        <OpenInMenu workspaceId={workspaceId} path={path} compact />
-      </header>
+        <OpenInMenu
+          threadId={threadId}
+          workspaceId={workspaceId}
+          path={path}
+          compact
+        />
+      </div>
       {!file ? (
         <p className="break-words p-3">{error || labels.loading}</p>
       ) : file.kind === "image" ? (
@@ -284,7 +573,7 @@ function Preview({
             </p>
           )}
           {markdown ? (
-            <div className="overflow-auto p-3">
+            <div className="min-h-0 flex-1 overflow-auto p-3">
               {renderMarkdown(file.content, [])}
             </div>
           ) : (

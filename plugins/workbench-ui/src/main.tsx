@@ -100,7 +100,7 @@ export async function loadClientPlugins(
       const message = (
         error instanceof Error ? error.message : String(error)
       ).replace(/([?&]token=)[^&#\s]*/gi, "$1[redacted]")
-      console.error(`client plugin "${id}" failed to mount`, message)
+      console.warn(`client plugin "${id}" failed to mount`, message)
       stores.clientPluginErrors.set((prev) => ({
         ...prev,
         [id]: message,

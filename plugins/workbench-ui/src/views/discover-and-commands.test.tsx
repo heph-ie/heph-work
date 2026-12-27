@@ -320,7 +320,7 @@ it("shares compact host chrome with an active overlay and restores the toolbar o
     await fork
   })
   const controls = [
-    "stop-button",
+    "thread-more-menu",
     "inspector-terminal-button",
     "inspector-toggle-button",
   ]
@@ -345,7 +345,8 @@ it("shares compact host chrome with an active overlay and restores the toolbar o
   act(() => shellLayout.setChromeMode("shared-compact"))
   for (const id of controls) expect(screen.queryByTestId(id)).toBeNull()
   act(() => shellLayout.setChromeMode("default"))
-  expect(screen.getByTestId("stop-button")).toBeTruthy()
+  expect(screen.getByTestId("thread-more-menu")).toBeTruthy()
+  expect(screen.queryByTestId("stop-button")).toBeNull()
 })
 
 it("routes sidebar shortcuts and mounts an independent settings panel with cleanup", () => {

@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import "./diff-dom.test-support.js"
 import {
   cleanup,
   fireEvent,
@@ -54,21 +55,22 @@ const status = {
   unstaged: [{ path: "a.ts", added: 2, deleted: 1 }],
   untracked: ["new.ts"],
 }
-function setup(
-  changes: Partial<Omit<typeof status, "upstream">> & {
-    upstream?: string | null
-  } = {},
-  git = true,
-) {
+const diff = `diff --git a/a.ts b/a.ts
+index 1234567..abcdef0 100644
+--- a/a.ts
++++ b/a.ts
+@@ -8,2 +41,2 @@
+ same
+-old
++added`
+function setup(changes: Partial<typeof status> = {}, git = true, patch = diff) {
   call.mockImplementation(async (method) => {
     switch (method) {
       case "worktree.status":
         if (!git) throw new Error("no git")
         return { ...status, ...changes }
       case "worktree.diff":
-        return "diff --git a/a.ts b/a.ts\n@@ -8,2 +41,2 @@\n same\n-old\n+added"
-      case "worktree.merge":
-        return { ok: false, conflicts: ["a.ts"] }
+        return patch
       case "worktree.revertCheckpoint":
         return { safetyCheckpointId: "safe_1" }
       default:
@@ -80,7 +82,16 @@ beforeEach(() => {
   vi.clearAllMocks()
   setup()
 })
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  localStorage.removeItem("heph.diffStyle")
+  localStorage.removeItem("heph.diffWrap")
+})
+function renderedDiff(index = 0) {
+  return document
+    .querySelectorAll("diffs-container")
+    [index]?.shadowRoot?.querySelector("pre[data-diff]")
+}
 function drawer() {
   render(
     <DiffDrawer
@@ -93,27 +104,130 @@ function drawer() {
 }
 const click = (name: string) =>
   fireEvent.click(screen.getByRole("button", { name }))
-it("groups files, updates the index and confirms discard before refreshing both views", async () => {
+it("reviews changes with totals, untracked files and a single expand toggle", async () => {
+  setup(
+    { untracked: ["new.ts", "large.ts"] },
+    true,
+    `${diff}\ndiff --git a/new.ts b/new.ts\n@@ -0,0 +1,2 @@\n+first\n+second`,
+  )
   drawer()
-  await screen.findByTitle("origin/topic")
-  for (const name of ["Staged", "Unstaged", "Untracked"])
-    expect(screen.getByText(new RegExp(`^${name} · 1`))).toBeTruthy()
-  for (const [label, method, path] of [
-    ["Stage a.ts", "stage", "a.ts"],
-    ["Unstage s.ts", "unstage", "s.ts"],
-    ["Stage new.ts", "stage", "new.ts"],
-  ]) {
-    click(label)
-    expect(call).toHaveBeenCalledWith(`worktree.${method}`, {
-      worktreePath,
-      paths: [path],
-    })
-    await waitFor(() =>
-      expect(screen.getByTestId("diff-refresh").hasAttribute("disabled")).toBe(
-        false,
-      ),
-    )
+  await screen.findByText("topic")
+  expect(screen.getByText("4 files")).toBeTruthy()
+  expect(screen.getByText("+4")).toBeTruthy()
+  expect(screen.getAllByText("-1")).toHaveLength(2)
+  expect(screen.getAllByText("U")).toHaveLength(2)
+  expect(screen.getByText("new.ts")).toBeTruthy()
+  expect(screen.getByText("large.ts")).toBeTruthy()
+  expect(
+    screen.getByLabelText("Discard changes s.ts").hasAttribute("disabled"),
+  ).toBe(true)
+  expect(screen.queryByPlaceholderText("Commit message")).toBeNull()
+  expect(
+    screen.queryByRole("button", { name: /^(un)?stage|^commit|^push|^merge/i }),
+  ).toBeNull()
+  await waitFor(() => expect(renderedDiff()?.textContent).toContain("added"), {
+    timeout: 4000,
+  })
+  expect(
+    renderedDiff()
+      ?.querySelector('[data-column-number="41"] [data-line-number-content]')
+      ?.getAttribute("data-old-number"),
+  ).toBe("8")
+  expect(renderedDiff()?.textContent).not.toMatch(
+    /diff --git|index 1234567|--- a\/|\+\+\+ b\//,
+  )
+  expect(screen.queryByText(/diff --git/)).toBeNull()
+  click("Collapse all")
+  expect(document.querySelector("diffs-container")).toBeNull()
+  click("Expand all")
+  await waitFor(() => expect(renderedDiff(1)?.textContent).toContain("first"))
+  expect(renderedDiff()?.textContent).toContain("added")
+})
+it("persists the split layout and wrapping and returns to unified scrolling", async () => {
+  drawer()
+  await screen.findByText("topic")
+  fireEvent.click(screen.getByTestId("diff-layout-split"))
+  fireEvent.click(screen.getByTestId("diff-wrap-toggle"))
+  expect(localStorage.getItem("heph.diffStyle")).toBe("split")
+  expect(localStorage.getItem("heph.diffWrap")).toBe("true")
+  cleanup()
+  drawer()
+  await waitFor(() =>
+    expect(renderedDiff()?.getAttribute("data-diff-type")).toBe("split"),
+  )
+  expect(renderedDiff()?.getAttribute("data-overflow")).toBe("wrap")
+  fireEvent.click(screen.getByTestId("diff-layout-unified"))
+  fireEvent.click(screen.getByTestId("diff-wrap-toggle"))
+  await waitFor(() =>
+    expect(renderedDiff()?.getAttribute("data-diff-type")).toBe("single"),
+  )
+  expect(renderedDiff()?.getAttribute("data-overflow")).toBe("scroll")
+})
+it("jumps from a nested changed file to its collapsed card and opens it in Files", async () => {
+  setup({ untracked: ["src/lib/new.ts"] })
+  drawer()
+  await screen.findByText("topic")
+  click("Collapse all")
+  const toggle = screen.getByTestId("diff-file-tree-toggle")
+  fireEvent.click(toggle)
+  const tree = within(
+    screen.getByRole("navigation", { name: en.gitDelivery.fileTree }),
+  )
+  const folder = tree.getByText("lib").closest("details")
+  expect(
+    folder?.parentElement?.closest("details")?.querySelector("summary")
+      ?.textContent,
+  ).toBe("src")
+  fireEvent.click(tree.getByText("lib"))
+  expect(folder?.open).toBe(false)
+  fireEvent.click(tree.getByText("lib"))
+  const card = screen.getByText("src/lib/new.ts").closest("button")
+  expect(card?.getAttribute("aria-expanded")).toBe("false")
+  const scroll = vi.fn()
+  const original = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "scrollIntoView",
+  )
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    value: scroll,
+    configurable: true,
+  })
+  try {
+    fireEvent.click(tree.getByText("new.ts"))
+    await waitFor(() => expect(scroll).toHaveBeenCalled())
+    expect(card?.getAttribute("aria-expanded")).toBe("true")
+  } finally {
+    if (original)
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original)
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView")
   }
+  fireEvent.click(toggle)
+  expect(screen.queryByRole("navigation")).toBeNull()
+  const open = vi.fn()
+  window.addEventListener("heph:open-workspace-file", open, { once: true })
+  click(`${en.gitDelivery.openInFiles} src/lib/new.ts`)
+  expect(open.mock.calls[0][0].detail).toEqual({ path: "src/lib/new.ts" })
+})
+it("matches quoted UTF-8 paths against untracked files", async () => {
+  setup(
+    { staged: [], unstaged: [], untracked: ["新.ts"] },
+    true,
+    'diff --git "a/\\346\\226\\260.ts" "b/\\346\\226\\260.ts"\n@@ -0,0 +1 @@\n+hello',
+  )
+  drawer()
+  expect(await screen.findByText("新.ts")).toBeTruthy()
+  expect(screen.getByText("1 file")).toBeTruthy()
+  expect(screen.getByText("U")).toBeTruthy()
+  await waitFor(() => expect(renderedDiff()?.textContent).toContain("hello"))
+})
+it("shows a clean working tree when status and diff are empty", async () => {
+  setup({ staged: [], unstaged: [], untracked: [] }, true, "")
+  drawer()
+  expect(await screen.findByText("Working tree is clean")).toBeTruthy()
+})
+it("confirms discard before refreshing both status and diff", async () => {
+  drawer()
+  await screen.findByText("topic")
   click("Discard changes new.ts")
   expect(call).not.toHaveBeenCalledWith("worktree.discard", expect.anything())
   fireEvent.click(
@@ -126,62 +240,25 @@ it("groups files, updates the index and confirms discard before refreshing both 
   for (const method of ["worktree.status", "worktree.diff"])
     await waitFor(() =>
       expect(call.mock.calls.filter(([name]) => name === method)).toHaveLength(
-        5,
+        2,
       ),
     )
-})
-it("ignores IME Enter and commits staged changes on ordinary Enter", async () => {
-  drawer()
-  const input = await screen.findByPlaceholderText("Commit message")
-  fireEvent.change(input, { target: { value: "提交" } })
-  fireEvent.keyDown(input, { key: "Enter", isComposing: true })
-  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
-  expect(call).not.toHaveBeenCalledWith("worktree.commit", expect.anything())
-  fireEvent.keyDown(input, { key: "Enter" })
-  expect(call).toHaveBeenCalledWith("worktree.commit", {
-    worktreePath,
-    message: "提交",
-    stageAll: false,
-  })
-  await waitFor(() => expect(show).toHaveBeenCalled())
-})
-it("commits all before pushing a new branch", async () => {
-  setup({ staged: [], upstream: null })
-  drawer()
-  fireEvent.change(await screen.findByPlaceholderText("Commit message"), {
-    target: { value: "ship" },
-  })
-  click("Commit & push")
-  await waitFor(() =>
-    expect(call).toHaveBeenCalledWith("worktree.push", {
-      worktreePath,
-      setUpstream: true,
-    }),
-  )
-  expect(call).toHaveBeenCalledWith("worktree.commit", {
-    worktreePath,
-    message: "ship",
-    stageAll: true,
-  })
-  expect(call.mock.calls.slice(2, 4).map(([name]) => name)).toEqual([
-    "worktree.commit",
-    "worktree.push",
-  ])
-})
-it("lists merge conflicts inline", async () => {
-  drawer()
-  fireEvent.click(await screen.findByText("Merge back"))
-  expect(call).toHaveBeenCalledWith("worktree.merge", { worktreePath })
-  expect((await screen.findByRole("alert")).textContent).toContain("a.ts")
 })
 it("quotes the new line number even when only the diff is available", async () => {
   setup({}, false)
   drawer()
   const quote = vi.fn()
   window.addEventListener("heph:insert-composer-quote", quote, { once: true })
-  fireEvent.click(await screen.findByLabelText("Comment on line a.ts:42"))
+  const gutter = await waitFor(() => {
+    const number = renderedDiff()?.querySelector('[data-column-number="42"]')
+    if (!number) throw new Error("Missing new line 42")
+    return number
+  })
+  fireEvent.click(gutter)
   expect(screen.queryByPlaceholderText("Commit message")).toBeNull()
-  const input = screen.getByPlaceholderText(en.gitDelivery.commentPlaceholder)
+  const input = await screen.findByPlaceholderText(
+    en.gitDelivery.commentPlaceholder,
+  )
   fireEvent.change(input, { target: { value: "why?" } })
   fireEvent.keyDown(input, { key: "Enter", isComposing: true })
   expect(quote).not.toHaveBeenCalled()
@@ -221,61 +298,6 @@ it.each(["./src/a.ts#L42", "src/a.ts:42"])(
     )
   },
 )
-
-it("scopes bulk changes to the selected group", async () => {
-  setup({ untracked: ["new.ts", "other.ts"] })
-  drawer()
-  await screen.findByText("Untracked · 2")
-  fireEvent.click(screen.getAllByText("Stage all")[1])
-  expect(call).toHaveBeenCalledWith("worktree.stage", {
-    worktreePath,
-    paths: ["new.ts", "other.ts"],
-  })
-  await waitFor(() =>
-    expect(screen.getByTestId("diff-refresh").hasAttribute("disabled")).toBe(
-      false,
-    ),
-  )
-  click("Unstage all")
-  expect(call).toHaveBeenCalledWith("worktree.unstage", {
-    worktreePath,
-    paths: ["s.ts"],
-  })
-  await waitFor(() => expect(show).toHaveBeenCalledTimes(2))
-})
-
-it("allows retrying just the push after a commit succeeded", async () => {
-  drawer()
-  const input = await screen.findByPlaceholderText("Commit message")
-  fireEvent.change(input, { target: { value: "first" } })
-  call
-    .mockResolvedValueOnce({ sha: "abc" })
-    .mockResolvedValueOnce({ ok: false, error: "offline" })
-  click("Commit & push")
-  await waitFor(() =>
-    expect(show).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tone: "fail",
-        description: expect.stringContaining("offline"),
-      }),
-    ),
-  )
-  expect((input as HTMLInputElement).value).toBe("")
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Push" }).hasAttribute("disabled"),
-    ).toBe(false),
-  )
-  click("Push")
-  await waitFor(() => expect(show).toHaveBeenCalledTimes(2))
-  expect(call).toHaveBeenCalledWith("worktree.push", {
-    worktreePath,
-    setUpstream: false,
-  })
-  expect(
-    call.mock.calls.filter(([method]) => method === "worktree.commit"),
-  ).toHaveLength(1)
-})
 
 it("renders a linked checkpoint once alongside its agent reply", () => {
   stores.turn.push({
