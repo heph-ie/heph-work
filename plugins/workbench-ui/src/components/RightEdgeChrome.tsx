@@ -1,8 +1,10 @@
 import { PanelRight, Settings, Terminal } from "lucide-react"
+import { useContext } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { isSubagentThread } from "../lib/project-helpers.js"
 import { Button } from "../primitives/Button.js"
+import { CompactChrome } from "./OverlayHost.js"
 
 /**
  * Persistent top-right utility chrome (`[>_] [◫] [⚙]`) pinned to the outer
@@ -22,6 +24,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     bottomTerminal,
     toggleBottomTerminal,
   } = useApp()
+  const compact = useContext(CompactChrome)
 
   const daemon = useStore(stores.daemon)
   const workspaces = useStore(stores.workspace)
@@ -158,7 +161,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
       className="app-no-drag pointer-events-auto absolute right-[16px] top-[8px] z-30 flex h-[46px] items-center gap-1"
       data-testid="right-edge-chrome"
     >
-      {showTerminalToggle ? (
+      {!compact && showTerminalToggle ? (
         <Button
           aria-label={t.terminal}
           aria-pressed={bottomTerminal.open}
@@ -174,7 +177,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
           <Terminal aria-hidden size={16} strokeWidth={1.75} />
         </Button>
       ) : null}
-      {showInspectorToggle ? (
+      {!compact && showInspectorToggle ? (
         <Button
           aria-label={t.openInInspector}
           aria-pressed={inspector !== null}

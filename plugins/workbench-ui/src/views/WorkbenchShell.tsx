@@ -1,7 +1,9 @@
+import { Button } from "@heph/ui"
 import {
   CheckSquare,
   Clock,
   Globe,
+  PanelLeft,
   Plus,
   Server,
   Settings,
@@ -10,8 +12,16 @@ import {
   Terminal,
   User,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { type MainRoute, useApp } from "../app-context.js"
+import type { UiMount } from "../client-kernel.js"
 import { BottomTerminalDrawer } from "../components/BottomTerminalDrawer.js"
 import {
   CreateEntityModal,
@@ -20,6 +30,7 @@ import {
 import { CreateProjectModal } from "../components/CreateProjectModal.js"
 import { DaemonSwitcher } from "../components/DaemonSwitcher.js"
 import { NeedsYouInbox } from "../components/NeedsYouInbox.js"
+import { CompactChrome, OverlayHost } from "../components/OverlayHost.js"
 import {
   ResizableInspector,
   readStoredInspectorWidth,
@@ -27,7 +38,9 @@ import {
 import { RightEdgeChrome } from "../components/RightEdgeChrome.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { Sidebar } from "../components/Sidebar.js"
-import { useStore } from "../hooks.js"
+import { SlotMount } from "../components/SlotMount.js"
+import { useStore, useUiSlots } from "../hooks.js"
+import { isMacDesktop } from "../lib/desktop.js"
 import {
   findWorkspaceChannels,
   isSettingsRoute,
@@ -52,7 +65,10 @@ import { SettingsDaemonView } from "./SettingsDaemonView.js"
 import { SettingsNotificationsView } from "./SettingsNotificationsView.js"
 import { SettingsPermissionsView } from "./SettingsPermissionsView.js"
 import { SettingsPluginsView } from "./SettingsPluginsView.js"
-import { SettingsPreferencesView } from "./SettingsPreferencesView.js"
+import {
+  SettingsPage,
+  SettingsPreferencesView,
+} from "./SettingsPreferencesView.js"
 import { SettingsRolesView } from "./SettingsRolesView.js"
 import { SettingsWorkspacesView } from "./SettingsWorkspacesView.js"
 import { StartPageView } from "./StartPageView.js"
@@ -89,18 +105,9 @@ function SlotMainView({
   onBack,
 }: {
   title: string
-  // biome-ignore lint/suspicious/noConfusingVoidType: optional cleanup mirrors UiMount
-  mount: (container: HTMLElement) => void | (() => void)
+  mount: UiMount
   onBack: () => void
 }) {
-  const containerRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const container = containerRef.current
-    if (!container) {
-      return
-    }
-    return mount(container) ?? undefined
-  }, [mount])
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <SheetHeader
@@ -122,7 +129,7 @@ function SlotMainView({
           </div>
         }
       />
-      <div className="min-h-0 flex-1" ref={containerRef} />
+      <SlotMount className="min-h-0 flex-1" mount={mount} />
     </div>
   )
 }
@@ -141,10 +148,20 @@ interface TerminalTarget {
  * 380px right Inspector (Diff, Terminal, Activity, Team).
  */
 export function WorkbenchShell() {
+  return (
+    <OverlayHost>
+      <ShellContent />
+    </OverlayHost>
+  )
+}
+
+function ShellContent() {
+  const compact = useContext(CompactChrome)
   const {
     stores,
     ui,
     nav,
+    shellLayout,
     sidebarCollapsed,
     hydrated,
     t,
@@ -299,7 +316,12 @@ export function WorkbenchShell() {
   }, [gate.phase, setDaemonSwitcherOpen])
 
   const lastRouteRef = useRef<MainRoute | null>(null)
-  if (route !== null && route.kind !== "needs-you" && !isSettingsRoute(route)) {
+  if (
+    route !== null &&
+    route.kind !== "needs-you" &&
+    route.kind !== "sidebar-item" &&
+    !isSettingsRoute(route)
+  ) {
     lastRouteRef.current = route
   }
 
@@ -314,6 +336,7 @@ export function WorkbenchShell() {
       nextKind !== undefined &&
       prevKind !== nextKind &&
       (nextKind === "agents" ||
+        nextKind === "sidebar-item" ||
         nextKind === "start" ||
         nextKind === "tasks" ||
         nextKind === "needs-you" ||
@@ -341,9 +364,25 @@ export function WorkbenchShell() {
     return { kind: "start", workspaceId: firstWs?.id }
   }, [channels, threads, workspaces])
 
-  const mainViews = ui?.get("mainView") ?? []
+  const mainViews = useUiSlots(ui, "mainView")
   const isThreadRoute = route?.kind === "channel" || route?.kind === "dm"
-  const inspectorTabs = ui?.get("inspectorTab") ?? []
+  const inspectorTabs = useUiSlots(ui, "inspectorTab")
+  const [selectedInspector, setSelectedInspector] = useState<string | null>(
+    null,
+  )
+  const pluginInspector = inspectorTabs.find(
+    (tab) => tab.id === selectedInspector,
+  )
+  const sidebarItems = useUiSlots(ui, "sidebarItem")
+  const sidebarItem =
+    route?.kind === "sidebar-item"
+      ? sidebarItems.find((item) => item.id === route.itemId)
+      : undefined
+  const panels = useUiSlots(ui, "settingsPanel")
+  const settingsPanel =
+    route?.kind === "settings-plugin-panel"
+      ? panels.find((panel) => panel.id === route.panelId)
+      : undefined
 
   const activeTerminalTarget = useMemo<TerminalTarget | null>(() => {
     if (route?.kind !== "channel" && route?.kind !== "dm") {
@@ -711,15 +750,72 @@ export function WorkbenchShell() {
         onOpenCreateProject={() => setCreateProjectOpen(true)}
       />
       <div
-        className={`panel-slide-x flex min-w-0 flex-1 py-2 pr-2 ${sidebarCollapsed ? "pl-2" : "pl-0"}`}
+        className={
+          compact
+            ? "flex min-w-0 flex-1"
+            : `panel-slide-x flex min-w-0 flex-1 py-2 pr-2 ${sidebarCollapsed ? "pl-2" : "pl-0"}`
+        }
       >
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <main
+          className={
+            compact
+              ? "flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas"
+              : "flex min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet"
+          }
+        >
+          {compact ? (
+            <header
+              className={`mt-2 flex h-[46px] shrink-0 items-center border-b border-hairline bg-canvas ${
+                isMacDesktop() ? "app-drag" : ""
+              } ${isMacDesktop() && sidebarCollapsed ? "pl-[76px]" : "pl-4"}`}
+              data-testid="compact-chrome-bar"
+            >
+              {sidebarCollapsed ? (
+                <button
+                  aria-label={t.sidebarExpand}
+                  className="app-no-drag inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+                  data-testid="sidebar-toggle"
+                  onClick={() => shellLayout?.toggleSidebar()}
+                  title={t.sidebarExpand}
+                  type="button"
+                >
+                  <PanelLeft aria-hidden size={16} strokeWidth={1.75} />
+                </button>
+              ) : null}
+            </header>
+          ) : null}
+          <div
+            className={
+              compact
+                ? "hidden"
+                : "flex min-h-0 flex-1 flex-col overflow-hidden"
+            }
+          >
             {slotMainView ? (
               <SlotMainView
                 mount={slotMainView.mount}
                 onBack={() => setSlotMainViewId(null)}
                 title={slotMainView.title}
+              />
+            ) : sidebarItem?.mount ? (
+              <SlotMainView
+                key={sidebarItem.id}
+                mount={sidebarItem.mount}
+                onBack={() => navigate(fallbackRoute())}
+                title={sidebarItem.getLabel?.() ?? sidebarItem.title}
+              />
+            ) : settingsPanel ? (
+              <SettingsPage
+                layout="wide"
+                id={`settings-plugin-panel-${settingsPanel.id}`}
+                title={settingsPanel.getLabel?.() ?? settingsPanel.title}
+              >
+                <SlotMount key={settingsPanel.id} mount={settingsPanel.mount} />
+              </SettingsPage>
+            ) : route?.kind === "settings-plugin-panel" ? (
+              <SettingsPluginsView
+                key={daemon.endpoint?.url}
+                initialTab="plugins"
               />
             ) : route?.kind === "needs-you" ? (
               <NeedsYouInbox onClose={() => navigate(fallbackRoute())} />
@@ -768,9 +864,15 @@ export function WorkbenchShell() {
             ) : route?.kind === "settings-daemon" ? (
               <SettingsDaemonView />
             ) : route?.kind === "settings-mcp" ? (
-              <SettingsPluginsView initialTab="mcp" />
+              <SettingsPluginsView
+                key={daemon.endpoint?.url}
+                initialTab="mcp"
+              />
             ) : route?.kind === "settings-plugins" ? (
-              <SettingsPluginsView initialTab="plugins" />
+              <SettingsPluginsView
+                key={daemon.endpoint?.url}
+                initialTab="plugins"
+              />
             ) : (
               <>
                 <SheetHeader
@@ -799,20 +901,42 @@ export function WorkbenchShell() {
             />
           </div>
         </main>
-        {inspector === null && inspectorTabs.length > 0 ? (
-          <div className="ml-2 flex w-[52px] flex-col gap-1 pt-1">
-            {inspectorTabs.map((tab) => (
-              <button
-                className="flex h-9 cursor-pointer items-center justify-center rounded-[var(--r-md)] text-[12px] text-ink-muted hover:bg-hover hover:text-ink-primary"
-                key={tab.id}
-                onClick={() => tab.mount(document.body)}
-                title={tab.title}
-                type="button"
-              >
-                {tab.title.slice(0, 2)}
-              </button>
-            ))}
-          </div>
+        {!compact && inspector === null && inspectorTabs.length > 0 ? (
+          <>
+            {pluginInspector && (
+              <SlotMount
+                key={pluginInspector.id}
+                className="ml-2 w-[380px] overflow-auto rounded-[var(--r-sheet)] bg-surface pt-[46px] shadow-sheet"
+                mount={pluginInspector.mount}
+              />
+            )}
+            <div className="ml-2 flex w-[52px] flex-col gap-1 pt-[46px]">
+              {inspectorTabs.map((tab) => {
+                const label = tab.getLabel?.() ?? tab.title
+                return (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    key={tab.id}
+                    aria-label={label}
+                    aria-pressed={selectedInspector === tab.id}
+                    onClick={() =>
+                      setSelectedInspector((current) =>
+                        current === tab.id ? null : tab.id,
+                      )
+                    }
+                    title={label}
+                  >
+                    {tab.iconMount ? (
+                      <SlotMount inline mount={tab.iconMount} />
+                    ) : (
+                      label.slice(0, 2)
+                    )}
+                  </Button>
+                )
+              })}
+            </div>
+          </>
         ) : null}
         <div
           aria-hidden={!inspectorOpen || undefined}

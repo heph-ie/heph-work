@@ -10,7 +10,7 @@ import {
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
-import { useStore } from "../hooks.js"
+import { useStore, useUiSlots } from "../hooks.js"
 import { latestThreadId } from "../lib/project-helpers.js"
 import {
   DropdownMenu,
@@ -22,6 +22,7 @@ import { ActivityDrawer } from "./ActivityDrawer.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
 import { DiffDrawer } from "./DiffDrawer.js"
 import { ProjectTeamPanel } from "./ProjectTeamPanel.js"
+import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
 
 export const INSPECTOR_WIDTH_STORAGE_KEY = "heph.inspectorWidth"
@@ -140,6 +141,7 @@ function TabIcon({
 }
 
 interface RailTabItem {
+  iconMount?: InspectorTabSpec["iconMount"]
   value: string
   label: string
   iconKind: BuiltInTab | "plugin"
@@ -211,7 +213,7 @@ export function ResizableInspector({
     }
   }, [inspector])
 
-  const inspectorTabs = ui?.get("inspectorTab") ?? []
+  const inspectorTabs = useUiSlots(ui, "inspectorTab")
   const activePluginTab = activePluginTabId
     ? inspectorTabs.find((tab) => tab.id === activePluginTabId)
     : undefined
@@ -455,7 +457,8 @@ export function ResizableInspector({
       : []),
     ...inspectorTabs.map((tab) => ({
       value: `plugin:${tab.id}`,
-      label: tab.title,
+      label: tab.getLabel?.() ?? tab.title,
+      iconMount: tab.iconMount,
       iconKind: "plugin" as const,
     })),
   ]
@@ -544,7 +547,11 @@ export function ResizableInspector({
         <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span className="inline-flex shrink-0 items-center text-ink-secondary">
-              <TabIcon kind={activeTabMeta.iconKind} size={14} />
+              {activeTabMeta.iconMount ? (
+                <SlotMount inline mount={activeTabMeta.iconMount} />
+              ) : (
+                <TabIcon kind={activeTabMeta.iconKind} size={14} />
+              )}
             </span>
             <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink-primary">
               {activeTabMeta.label}
@@ -679,7 +686,11 @@ export function ResizableInspector({
                     title={tab.label}
                     type="button"
                   >
-                    <TabIcon kind={tab.iconKind} />
+                    {tab.iconMount ? (
+                      <SlotMount inline mount={tab.iconMount} />
+                    ) : (
+                      <TabIcon kind={tab.iconKind} />
+                    )}
                     {tab.hasRunningDot ? (
                       <span
                         aria-hidden="true"

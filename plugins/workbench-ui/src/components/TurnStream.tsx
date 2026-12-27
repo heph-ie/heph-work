@@ -7,15 +7,17 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
+import { SurfaceCard } from "@heph/ui"
 import { Shield } from "lucide-react"
-import { Fragment, useEffect, useRef, useState } from "react"
+import { Fragment, useCallback, useEffect, useRef, useState } from "react"
 import {
   STREAM_WIDTH_DEFAULT,
   STREAM_WIDTH_MAX,
   STREAM_WIDTH_MIN,
   useApp,
 } from "../app-context.js"
-import { useStore } from "../hooks.js"
+import type { MessageRendererSpec } from "../client-kernel.js"
+import { useStore, useUiSlots } from "../hooks.js"
 import { computeTurnDurationMs, formatDurationMs } from "../lib/format.js"
 import {
   MarkdownImage,
@@ -38,9 +40,11 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
+import type { CommandResultMessage, MessageCard } from "../stores.js"
 import { ChildWorktreeCards } from "./ChildWorktreeCards.js"
 import { DelegatedTaskRows } from "./DelegatedTaskRows.js"
 import { HandoffStrip } from "./HandoffStrip.js"
+import { SlotMount } from "./SlotMount.js"
 import { type ThinkingSource, ThinkingState } from "./ThinkingState.js"
 
 function statusOfTurn(turn: Turn | undefined): StatusKind | null {
@@ -730,6 +734,109 @@ function ImageLightbox({
   )
 }
 
+function matchCard(
+  renderers: readonly MessageRendererSpec[],
+  kind: MessageCard["kind"],
+  name: string,
+) {
+  return renderers.find(
+    ({ match }) =>
+      match && "kind" in match && match.kind === kind && match.name === name,
+  )
+}
+
+function RenderedMessage({
+  renderer,
+  message,
+  card,
+}: {
+  renderer: MessageRendererSpec
+  message: Message
+  card?: MessageCard
+}) {
+  const mount = useCallback(
+    (node: HTMLElement) =>
+      renderer.render(node, card ? { ...message, card } : message),
+    [renderer, message, card],
+  )
+  return <SlotMount mount={mount} />
+}
+
+function ResultCards({
+  turn,
+  message,
+  events,
+  artifacts,
+}: {
+  turn?: Turn
+  message?: Message
+  events: readonly TurnEvent[]
+  artifacts: readonly ArtifactRef[]
+}) {
+  const { ui } = useApp()
+  const renderers = useUiSlots(ui, "messageRenderer")
+  if (
+    !renderers.some(
+      ({ match }) => match && "kind" in match && match.kind !== "command",
+    )
+  )
+    return null
+  const parent =
+    message ??
+    (turn && {
+      id: turn.id,
+      threadId: turn.threadId,
+      sequence: turn.triggerSequence,
+      authorType: "agent" as const,
+      authorLabel: turn.agentProfileId,
+      agentProfileId: turn.agentProfileId,
+      body: turn.completedReply ?? "",
+      hopCount: 0,
+      createdAt: turn.createdAt,
+    })
+  if (!parent) return null
+  return (
+    <>
+      {summarizeToolTrace(events).map((tool) => {
+        const renderer = matchCard(renderers, "tool", tool.name)
+        return (
+          renderer && (
+            <RenderedMessage
+              key={tool.id}
+              renderer={renderer}
+              message={parent}
+              card={{ kind: "tool", name: tool.name, payload: tool }}
+            />
+          )
+        )
+      })}
+      {artifacts.map((artifact) => {
+        if (
+          !message?.artifactIds?.includes(artifact.id) &&
+          !turn?.artifactIds?.includes(artifact.id) &&
+          !(turn && turn.id === artifact.turnId)
+        )
+          return null
+        const renderer = matchCard(renderers, "artifact", artifact.kind)
+        return (
+          renderer && (
+            <RenderedMessage
+              key={artifact.id}
+              renderer={renderer}
+              message={parent}
+              card={{
+                kind: "artifact",
+                name: artifact.kind,
+                payload: artifact,
+              }}
+            />
+          )
+        )
+      })}
+    </>
+  )
+}
+
 function AgentMessageRow({
   gates,
   markdownOptions,
@@ -758,7 +865,21 @@ function AgentMessageRow({
   workspaceId?: string
   channelId?: string
 }) {
-  const { t, preferences } = useApp()
+  const { t, preferences, ui } = useApp()
+  const renderers = useUiSlots(ui, "messageRenderer")
+  const renderer = renderers.find(({ agentId, match }) => {
+    const id = match
+      ? "agentId" in match
+        ? match.agentId
+        : undefined
+      : agentId
+    return (
+      id &&
+      (id === "*" ||
+        id === message.agentProfileId ||
+        id === message.authorLabel)
+    )
+  })
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -861,15 +982,25 @@ function AgentMessageRow({
         />
       ) : null}
       <ToolTraceRow gates={gates} events={turnEvents} turn={turn} />
+      <ResultCards
+        events={turnEvents}
+        turn={turn}
+        message={message}
+        artifacts={artifacts}
+      />
       <div className="flex flex-col gap-2 text-ink-primary">
-        {renderContent(
-          message.body,
-          agents,
-          message.id,
-          markdownOptions,
-          artifacts,
-          message,
-          turn,
+        {renderer ? (
+          <RenderedMessage renderer={renderer} message={message} />
+        ) : (
+          renderContent(
+            message.body,
+            agents,
+            message.id,
+            markdownOptions,
+            artifacts,
+            message,
+            turn,
+          )
         )}
       </div>
       <ArtifactDiffChips
@@ -1015,6 +1146,7 @@ function LiveTurnRow({
         <ThinkingBlock events={ordered} isRunning={false} turnId={turn.id} />
       ) : null}
       <ToolTraceRow gates={gates} events={ordered} turn={turn} />
+      <ResultCards events={ordered} turn={turn} artifacts={artifacts} />
       <div className="flex flex-col gap-2 text-ink-primary empty:hidden">
         {renderContent(
           streamedText,
@@ -1361,7 +1493,11 @@ export function TurnStream({
   worktreePath?: string
   compact?: boolean
 }) {
-  const { stores, t, streamWidth, setStreamWidth } = useApp()
+  const { stores, t, streamWidth, setStreamWidth, ui } = useApp()
+  const renderers = useUiSlots(ui, "messageRenderer")
+  const commandResults = useStore(stores.commandResult).filter(
+    (m) => m.threadId === threadId,
+  )
   const storedGates = useStore(stores.gate)
   const gates = suppliedGates ?? storedGates
   const workspaces = useStore(stores.workspace)
@@ -1510,6 +1646,13 @@ export function TurnStream({
   const threadMessages = messages
     .filter((m) => m.threadId === threadId)
     .sort((a, b) => a.sequence - b.sequence)
+  // Keep command cards beside the last visible message without changing
+  // canonical sequence numbers or the trigger lookup for agent replies.
+  const streamEntries: (Message | CommandResultMessage)[] = [
+    ...threadMessages,
+    ...commandResults,
+  ]
+  streamEntries.sort((a, b) => a.sequence - b.sequence)
   const threadTurns = turns.filter((turn) => turn.threadId === threadId)
   const delegatedTasks = allDelegatedTasks
     .filter((task) => task.parentThreadId === threadId)
@@ -1747,7 +1890,7 @@ export function TurnStream({
 
   // Auto-scroll on thread switch, new human message, or streaming updates
   // ONLY when the user is still anchored at the bottom.
-  const scrollSignal = `${threadId}:${threadMessages.length}:${threadTurns.length}:${turnEvents.length}:${delegatedTasks.length}`
+  const scrollSignal = `${threadId}:${commandResults.length}:${threadMessages.length}:${threadTurns.length}:${turnEvents.length}:${delegatedTasks.length}`
   // biome-ignore lint/correctness/useExhaustiveDependencies: scrollToBottom reads refs directly
   useEffect(() => {
     void scrollSignal
@@ -1858,7 +2001,26 @@ export function TurnStream({
             close={() => setLightboxImage(null)}
           />
         )}
-        {threadMessages.map((message) => {
+        {streamEntries.map((message) => {
+          if ("card" in message) {
+            const renderer = matchCard(renderers, "command", message.card.name)
+            return (
+              <div key={message.id} data-entry-key={message.id}>
+                {renderer ? (
+                  <RenderedMessage renderer={renderer} message={message} />
+                ) : (
+                  <SurfaceCard className="space-y-2 p-3">
+                    <div className="font-mono text-xs text-ink-secondary">
+                      {message.authorLabel}
+                    </div>
+                    <pre className="whitespace-pre-wrap break-words font-mono text-sm">
+                      {message.body}
+                    </pre>
+                  </SurfaceCard>
+                )}
+              </div>
+            )
+          }
           const anchored = anchoredTurnsByMessageId.get(message.id)
           const renderAnchored = () =>
             anchored && anchored.length > 0

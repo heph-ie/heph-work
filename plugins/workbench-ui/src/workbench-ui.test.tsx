@@ -2501,7 +2501,9 @@ describe("Task 6: Project-First sidebar, modals, Role Library, and ProjectTeamPa
             channel: "binary",
             hostToolsPolicy: "auto",
           }))
-        : [],
+        : method === "acp.readNativeConfig"
+          ? { path: "", exists: false, content: "", format: "toml" }
+          : [],
     )
     renderApp(stores, client, <WorkbenchShell />)
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))

@@ -258,7 +258,11 @@ export class DaemonRpcClient {
    * The credential itself never leaves the client.
    */
   resourceUrl(path: string): string {
-    const url = new URL(path, this.#endpoint.url)
+    const endpoint = new URL(this.#endpoint.url)
+    const url = new URL(path, endpoint)
+    if (url.protocol !== endpoint.protocol || url.origin !== endpoint.origin) {
+      throw new Error("Resource URL must share the daemon origin")
+    }
     if (this.#endpoint.token !== "") {
       url.searchParams.set("token", this.#endpoint.token)
     }

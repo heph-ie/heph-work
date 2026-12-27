@@ -68,9 +68,15 @@ export class NavService {
   }
 }
 
-/** Generic layout state (sidebar collapse), shared React ↔ plugins. */
+/** Generic layout state, shared React ↔ plugins. */
 export class LayoutState {
   readonly sidebarCollapsed: Store<boolean>
+
+  readonly chromeMode = createStore<"default" | "shared-compact">("default")
+
+  setChromeMode(mode: "default" | "shared-compact"): void {
+    this.chromeMode.set(() => mode)
+  }
 
   constructor() {
     this.sidebarCollapsed = createStore(false)

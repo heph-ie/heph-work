@@ -21,7 +21,7 @@ import { AgentIcon } from "../primitives/AgentIcon.js"
 
 export interface ChipAttrs {
   kind: "agent" | "file" | "command"
-  source?: "agent" | "skill" | "mcp"
+  source?: "agent" | "skill" | "mcp" | "plugin"
   id: string
   label: string
   token: string

@@ -131,6 +131,16 @@ function readStoredThemeMode(): ThemeControl["mode"] {
   return "system"
 }
 
+function systemThemeQuery() {
+  return window.matchMedia?.("(prefers-color-scheme: dark)")
+}
+
+export function initialTheme() {
+  const mode = readStoredThemeMode()
+  if (mode !== "system") return mode
+  return systemThemeQuery()?.matches ? "dark" : "light"
+}
+
 export interface ThemeControl {
   mode: "system" | "light" | "dark"
   setMode: (mode: "system" | "light" | "dark") => void
@@ -369,23 +379,28 @@ export function AppProvider({
       : (shellLayout?.sidebarCollapsed ?? expanded),
   )
 
-  const setLocale = useCallback((next: Locale) => {
-    setLocaleState(next)
-    try {
-      window.localStorage.setItem(LOCALE_STORAGE_KEY, next)
-    } catch {
-      // Keep in-memory locale when storage is unavailable.
-    }
-    if (typeof document !== "undefined") {
-      document.documentElement.lang = next
-    }
-  }, [])
+  const setLocale = useCallback(
+    (next: Locale) => {
+      stores.localeStore.set(() => next)
+      setLocaleState(next)
+      try {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, next)
+      } catch {
+        // Keep in-memory locale when storage is unavailable.
+      }
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = next
+      }
+    },
+    [stores],
+  )
 
   useEffect(() => {
+    stores.localeStore.set(() => locale)
     if (typeof document !== "undefined") {
       document.documentElement.lang = locale
     }
-  }, [locale])
+  }, [locale, stores])
 
   // Theme: `data-theme` attribute pinned per mode; "system" removes the
   // attribute so the tokens.css media-query preference applies.
@@ -396,10 +411,16 @@ export function AppProvider({
     const root = document.documentElement
     if (themeMode === "system") {
       root.removeAttribute("data-theme")
-    } else {
-      root.setAttribute("data-theme", themeMode)
+      const media = systemThemeQuery()
+      const sync = () =>
+        stores.themeStore.set(() => (media?.matches ? "dark" : "light"))
+      sync()
+      media?.addEventListener("change", sync)
+      return () => media?.removeEventListener("change", sync)
     }
-  }, [themeMode])
+    root.setAttribute("data-theme", themeMode)
+    stores.themeStore.set(() => themeMode)
+  }, [themeMode, stores])
 
   const openBottomTerminal = useCallback(
     (opts: {

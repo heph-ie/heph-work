@@ -16,6 +16,7 @@ import type {
   Worktree,
 } from "@heph/protocol"
 import { StoreDomainEventSchema } from "@heph/protocol"
+import type { Locale } from "./i18n/index.js"
 
 /**
  * Minimal `useSyncExternalStore`-compatible reactive store. Snapshots are
@@ -61,6 +62,16 @@ export type ConnectionState =
   | "auth_failed"
   | "switching"
   | "closed"
+
+export interface MessageCard {
+  kind: "command" | "tool" | "artifact"
+  name: string
+  payload: unknown
+}
+
+export type CommandResultMessage = Message & {
+  card: MessageCard & { kind: "command" }
+}
 
 export interface DaemonEndpointInfo {
   url: string
@@ -115,6 +126,8 @@ function removeById<T extends { id: string }>(
  * `DaemonRpcClient`.
  */
 export interface WorkbenchStores {
+  localeStore: Store<Locale>
+  themeStore: Store<"light" | "dark">
   clientPluginErrors: Store<Record<string, string>>
   daemon: Store<DaemonSnapshot>
   workspace: Store<readonly Workspace[]>
@@ -123,6 +136,7 @@ export interface WorkbenchStores {
   channel: Store<readonly Channel[]>
   thread: Store<readonly Thread[]>
   memberSession: Store<readonly MemberSession[]>
+  commandResult: Store<readonly CommandResultMessage[]>
   message: Store<readonly Message[]>
   turn: Store<readonly Turn[]>
   turnEvent: Store<readonly TurnEvent[]>
@@ -145,6 +159,8 @@ export function createWorkbenchStores(): WorkbenchStores {
   const channel = createStore<readonly Channel[]>(EMPTY_ENTITIES)
   const thread = createStore<readonly Thread[]>(EMPTY_ENTITIES)
   const memberSession = createStore<readonly MemberSession[]>(EMPTY_ENTITIES)
+  const commandResult =
+    createStore<readonly CommandResultMessage[]>(EMPTY_ENTITIES)
   const message = createStore<readonly Message[]>(EMPTY_ENTITIES)
   const turn = createStore<readonly Turn[]>(EMPTY_ENTITIES)
   const turnEvent = createStore<readonly TurnEvent[]>(EMPTY_ENTITIES)
@@ -169,6 +185,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     removeWhere(turnEvent, (e) => turnIds.has(e.turnId))
     removeWhere(turn, (t) => ids.has(t.threadId))
     removeWhere(memberSession, (s) => ids.has(s.threadId))
+    removeWhere(commandResult, (m) => ids.has(m.threadId))
     removeWhere(message, (m) => ids.has(m.threadId))
     removeWhere(
       gate,
@@ -383,6 +400,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     channel.set(() => EMPTY_ENTITIES)
     thread.set(() => EMPTY_ENTITIES)
     memberSession.set(() => EMPTY_ENTITIES)
+    commandResult.set(() => EMPTY_ENTITIES)
     message.set(() => EMPTY_ENTITIES)
     turn.set(() => EMPTY_ENTITIES)
     turnEvent.set(() => EMPTY_ENTITIES)
@@ -394,6 +412,8 @@ export function createWorkbenchStores(): WorkbenchStores {
   }
 
   return {
+    localeStore: createStore<Locale>("en"),
+    themeStore: createStore<"light" | "dark">("light"),
     clientPluginErrors,
     daemon: createStore<DaemonSnapshot>({
       endpoint: null,
@@ -406,6 +426,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     channel,
     thread,
     memberSession,
+    commandResult,
     message,
     turn,
     turnEvent,

@@ -1,7 +1,32 @@
-import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import * as ui from "@heph/ui"
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  CircleHelp,
+  Code,
+  Copy,
+  Download,
+  FolderOpen,
+  Link,
+  LoaderCircle,
+  Maximize,
+  Puzzle,
+  RefreshCw,
+  Search,
+  Sparkle,
+  TriangleAlert,
+  X,
+} from "lucide-react"
+import * as react from "react"
+import * as jsxRuntime from "react/jsx-runtime"
+import * as reactDOM from "react-dom"
+import * as reactDOMClient from "react-dom/client"
+
 import "./styles/tokens.css"
-import { AppProvider } from "./app-context.js"
+import { AppProvider, initialTheme } from "./app-context.js"
 import {
   type DaemonBootstrap,
   persistEndpoint,
@@ -18,14 +43,59 @@ import { DaemonRpcClient } from "./rpc-client.js"
 import {
   createStore,
   createWorkbenchStores,
+  type Store,
   type WorkbenchStores,
 } from "./stores.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
+
+const icons = Object.freeze({
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  CircleHelp,
+  Code,
+  Copy,
+  Download,
+  FolderOpen,
+  Link,
+  LoaderCircle,
+  Maximize,
+  Puzzle,
+  RefreshCw,
+  Search,
+  Sparkle,
+  TriangleAlert,
+  X,
+})
+
+export interface ClientFrontendRuntime {
+  readonly icons: typeof icons
+  readonly react: typeof import("react")
+  readonly jsxRuntime: typeof import("react/jsx-runtime")
+  readonly reactDOM: typeof import("react-dom")
+  readonly reactDOMClient: typeof import("react-dom/client")
+  readonly ui: typeof import("@heph/ui")
+}
+
+const frontendRuntime: ClientFrontendRuntime = Object.freeze({
+  react,
+  jsxRuntime,
+  reactDOM,
+  reactDOMClient,
+  icons,
+  ui,
+})
 
 interface ClientPluginEntryDto {
   id: string
   url: string
   config?: unknown
+}
+
+function readonlyStore<T>({ getSnapshot, subscribe }: Store<T>) {
+  return Object.freeze({ getSnapshot, subscribe })
 }
 
 /**
@@ -51,17 +121,21 @@ export async function loadClientPlugins(
   }
   const { endpoint } = stores.daemon.getSnapshot()
   if (!isCurrent() || endpoint === null) return
+  const localeStore = readonlyStore(stores.localeStore)
+  const themeStore = readonlyStore(stores.themeStore)
+  const pluginStores = { ...stores, localeStore, themeStore }
   for (const entry of entries) {
-    function report(error: unknown) {
+    if (!isCurrent()) return
+    function report(error: unknown, id = entry.id) {
       if (!isCurrent()) return
       // Browser import errors can include the authenticated module URL.
       const message = (
         error instanceof Error ? error.message : String(error)
       ).replace(/([?&]token=)[^&#\s]*/gi, "$1[redacted]")
-      console.error(`client plugin "${entry.id}" failed to mount`, message)
+      console.error(`client plugin "${id}" failed to mount`, message)
       stores.clientPluginErrors.set((prev) => ({
         ...prev,
-        [entry.id]: message,
+        [id]: message,
       }))
     }
     try {
@@ -88,7 +162,12 @@ export async function loadClientPlugins(
           ? entry.config
           : {}),
         client,
-        stores,
+        reportPluginError: (id: string, error: unknown) => report(error, id),
+        stores: pluginStores,
+        frontendRuntime,
+        localeStore,
+        themeStore,
+        resourceUrl: (url: string) => client.resourceUrl(url),
         nav: kernel.nav,
         shellLayout: kernel.shellLayout,
       }
@@ -120,11 +199,14 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
   const kernel = createClientKernel(stores)
   void kernel.start()
   const locale = detectLocale()
+  stores.localeStore.set(() => locale)
+  stores.themeStore.set(initialTheme)
   const bootstrap: DaemonBootstrap | null = resolveBootstrap()
 
   // Hydrate once per endpoint as soon as the event stream is online.
   let hydratedUrl: string | null = null
   let hydrating = false
+  let disposing = Promise.resolve()
   let hydrateGen = 0
   let lastState: string | null = null
 
@@ -134,6 +216,11 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
     onEnvelope: (envelope) => stores.applyEnvelope(envelope),
     onSwitch: () => {
       hydrateGen += 1
+      const cleanup = kernel.dispose().catch((error) => {
+        console.error("Failed to dispose client plugins", error)
+      })
+      disposing = Promise.all([disposing, cleanup]).then(() => {})
+      kernel.shellLayout.setChromeMode("default")
       hydratedUrl = null
       hydrating = false
       lastState = null
@@ -158,7 +245,10 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
       hydratedUrl = endpoint.url
       hydrating = true
       hydratedStore.set(() => false)
-      void hydrateStores(client, stores, () => gen === hydrateGen)
+      void Promise.all([
+        disposing,
+        hydrateStores(client, stores, () => gen === hydrateGen),
+      ])
         .then(() => {
           if (gen !== hydrateGen) return
           hydratedStore.set(() => true)
@@ -208,8 +298,8 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
     client.connect()
   }
 
-  createRoot(target).render(
-    <StrictMode>
+  reactDOMClient.createRoot(target).render(
+    <react.StrictMode>
       <AppProvider
         client={client}
         hydratedStore={hydratedStore}
@@ -221,7 +311,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
       >
         <WorkbenchShell />
       </AppProvider>
-    </StrictMode>,
+    </react.StrictMode>,
   )
   return kernel
 }

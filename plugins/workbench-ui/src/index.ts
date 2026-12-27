@@ -4,6 +4,8 @@ export type {
   InspectorTabSpec,
   MainViewSpec,
   MessageRendererSpec,
+  OverlaySpec,
+  SettingsPanelSpec,
   SidebarItemSpec,
   TopbarPillSpec,
   UiMount,
@@ -11,6 +13,7 @@ export type {
   UiSlotRegistry,
 } from "./client-kernel.js"
 export { createClientKernel, UiService } from "./client-kernel.js"
+export type { ClientFrontendRuntime } from "./main.js"
 export { LayoutState, NavService } from "./nav.js"
 export type { InspectorState, MainRoute } from "./routes.js"
 export type {
@@ -30,9 +33,11 @@ export {
   TransportError,
 } from "./rpc-client.js"
 export type {
+  CommandResultMessage,
   ConnectionState,
   DaemonEndpointInfo,
   DaemonSnapshot,
+  MessageCard,
   Store,
   WorkbenchStores,
 } from "./stores.js"

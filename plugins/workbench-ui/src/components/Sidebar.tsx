@@ -1,4 +1,5 @@
 import type { Channel, Thread, Workspace } from "@heph/protocol"
+import { Button } from "@heph/ui"
 import {
   ArrowLeft,
   Bell,
@@ -21,7 +22,7 @@ import {
   UserPlus,
   Users,
 } from "lucide-react"
-import { type ReactNode, useEffect, useRef, useState } from "react"
+import { type ReactNode, useContext, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   clampSidebarWidth,
@@ -31,7 +32,7 @@ import {
   SIDEBAR_WIDTH_MIN,
   useApp,
 } from "../app-context.js"
-import { useStore } from "../hooks.js"
+import { useStore, useUiSlots } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
@@ -55,6 +56,8 @@ import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { MainRoute } from "../routes.js"
 import { RpcCallError } from "../rpc-client.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
+import { CompactChrome } from "./OverlayHost.js"
+import { SlotMount } from "./SlotMount.js"
 
 function SettingsNavIcon({
   kind,
@@ -136,6 +139,7 @@ export function Sidebar({
     client,
     stores,
     ui,
+    nav,
     shellLayout,
     t,
     setInspector,
@@ -145,7 +149,9 @@ export function Sidebar({
     sidebarMode,
     setCommandMenuOpen,
   } = useApp()
-  const sidebarItems = ui?.get("sidebarItem") ?? []
+  const compactChrome = useContext(CompactChrome)
+  const sidebarItems = useUiSlots(ui, "sidebarItem")
+  const settingsPanels = useUiSlots(ui, "settingsPanel")
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
@@ -463,14 +469,24 @@ export function Sidebar({
         onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
         className="inset-y-0 right-0 z-10"
       />
-      <div className="flex h-full w-full flex-col gap-2 overflow-x-hidden overflow-y-auto pb-3.5 pt-2">
+      <div
+        className={`flex h-full w-full flex-col gap-2 overflow-x-hidden pb-3.5 pt-2 ${
+          compactChrome ? "overflow-y-hidden" : "overflow-y-auto"
+        }`}
+      >
         <div
           className={`flex h-[46px] shrink-0 items-center justify-between ${
-            macDesktop ? "app-drag pl-[74px] pr-1.5" : "px-1.5"
+            compactChrome
+              ? `-mx-2.5 border-b border-hairline ${
+                  macDesktop ? "app-drag pl-[84px] pr-2.5" : "px-4"
+                }`
+              : macDesktop
+                ? "app-drag pl-[74px] pr-1.5"
+                : "px-1.5"
           }`}
           data-testid="sidebar-header"
         >
-          {sidebarMode === "settings" ? (
+          {sidebarMode === "settings" && !compactChrome ? (
             <button
               aria-label={t.backToApp}
               className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
@@ -493,16 +509,18 @@ export function Sidebar({
               >
                 <PanelLeft aria-hidden size={16} strokeWidth={1.75} />
               </button>
-              <button
-                aria-label={t.search}
-                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
-                data-testid="header-search-button"
-                onClick={() => setCommandMenuOpen(true)}
-                title={`${t.search} (⌘K)`}
-                type="button"
-              >
-                <Search aria-hidden size={16} strokeWidth={1.75} />
-              </button>
+              {!compactChrome && (
+                <button
+                  aria-label={t.search}
+                  className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-primary/80 transition-colors hover:bg-hover hover:text-ink-primary"
+                  data-testid="header-search-button"
+                  onClick={() => setCommandMenuOpen(true)}
+                  title={`${t.search} (⌘K)`}
+                  type="button"
+                >
+                  <Search aria-hidden size={16} strokeWidth={1.75} />
+                </button>
+              )}
             </div>
           ) : null}
         </div>
@@ -541,6 +559,49 @@ export function Sidebar({
                 })}
               </div>
             ))}
+            {settingsPanels.length > 0 && (
+              <div className="flex flex-col gap-0.5">
+                <div className="px-2 pb-1 text-[12px] font-medium text-ink-muted">
+                  {t.pluginSettingsPanels}
+                </div>
+                {settingsPanels.map((panel) => {
+                  const active =
+                    route?.kind === "settings-plugin-panel" &&
+                    route.panelId === panel.id
+                  return (
+                    <Button
+                      key={panel.id}
+                      variant="ghost"
+                      size="lg"
+                      className="justify-start data-[active=true]:bg-active data-[active=true]:font-medium"
+                      data-active={active}
+                      aria-current={active ? "page" : undefined}
+                      data-testid={`nav-settings-panel-${panel.id}`}
+                      onClick={() =>
+                        navigate({
+                          kind: "settings-plugin-panel",
+                          panelId: panel.id,
+                        })
+                      }
+                    >
+                      {panel.iconMount ? (
+                        <SlotMount inline mount={panel.iconMount} />
+                      ) : (
+                        <Blocks
+                          aria-hidden
+                          className="shrink-0"
+                          size={16}
+                          strokeWidth={1.75}
+                        />
+                      )}
+                      <span className="truncate">
+                        {panel.getLabel?.() ?? panel.title}
+                      </span>
+                    </Button>
+                  )
+                })}
+              </div>
+            )}
           </nav>
         ) : (
           <>
@@ -615,15 +676,26 @@ export function Sidebar({
               </button>
 
               {sidebarItems.map((item) => (
-                <button
-                  className="flex h-[34px] cursor-pointer items-center rounded-[8px] px-2.5 text-[14px] hover:bg-hover hover:text-ink-primary"
+                <Button
+                  variant="ghost"
+                  size="lg"
+                  className="justify-start"
                   data-testid={`sidebar-slot-${item.id}`}
                   key={item.id}
-                  onClick={() => item.mount(document.body)}
-                  type="button"
+                  onClick={() => {
+                    if (item.onSelect) item.onSelect()
+                    else if (item.mainViewId) nav?.setMainView(item.mainViewId)
+                    else if (item.mount)
+                      navigate({ kind: "sidebar-item", itemId: item.id })
+                  }}
                 >
-                  {item.title}
-                </button>
+                  {item.iconMount && (
+                    <SlotMount inline mount={item.iconMount} />
+                  )}
+                  <span className="truncate">
+                    {item.getLabel?.() ?? item.title}
+                  </span>
+                </Button>
               ))}
             </nav>
 

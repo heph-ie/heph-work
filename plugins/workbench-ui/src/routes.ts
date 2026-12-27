@@ -1,7 +1,7 @@
 /**
  * Main-area route state, deliberately defined in a React-free module so
- * both the React shell and framework-agnostic client plugins (DSH client
- * shims) can share it without pulling a renderer into their graph.
+ * both the React shell and framework-agnostic client plugins
+ * can share it without pulling a renderer into their graph.
  */
 export type MainRoute =
   | { kind: "start"; workspaceId?: string }
@@ -13,6 +13,8 @@ export type MainRoute =
   | { kind: "settings-preferences" }
   | { kind: "settings-workspaces" }
   | { kind: "settings-permissions" }
+  | { kind: "sidebar-item"; itemId: string }
+  | { kind: "settings-plugin-panel"; panelId: string }
   | { kind: "settings-plugins" }
   | { kind: "settings-mcp" }
   | { kind: "settings-daemon" }

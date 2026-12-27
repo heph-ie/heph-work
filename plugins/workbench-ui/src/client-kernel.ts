@@ -2,7 +2,12 @@ import type { Message } from "@heph/protocol"
 import type { Component, Context, Fiber } from "cordis"
 import { Context as CordisContext, Service } from "cordis"
 import { LayoutState, NavService } from "./nav.js"
-import { createWorkbenchStores, type WorkbenchStores } from "./stores.js"
+import type { MessageCard } from "./stores.js"
+import {
+  createWorkbenchStores,
+  type Store,
+  type WorkbenchStores,
+} from "./stores.js"
 
 /**
  * Mounts into a layout slot; returns an optional unmount cleanup. The
@@ -19,11 +24,24 @@ export interface UiSlotBase {
   order?: number
 }
 
-export interface SidebarItemSpec extends UiSlotBase {
-  title: string
-  icon?: string
+interface LabeledSlot extends UiSlotBase {
+  iconMount?: UiMount
+  getLabel?: () => string
+}
+
+export interface OverlaySpec extends UiSlotBase {
+  chromeMode?: "shared-compact" | "full-bleed"
+  active?: Store<boolean>
   mount: UiMount
 }
+
+export type SidebarItemSpec = LabeledSlot & {
+  title: string
+  icon?: string
+  onSelect?: () => void
+  mainViewId?: string
+  mount?: UiMount
+} & ({ mount: UiMount } | { mainViewId: string } | { onSelect: () => void })
 
 export interface TopbarPillSpec extends UiSlotBase {
   label: string
@@ -36,7 +54,7 @@ export interface MainViewSpec extends UiSlotBase {
   mount: UiMount
 }
 
-export interface InspectorTabSpec extends UiSlotBase {
+export interface InspectorTabSpec extends LabeledSlot {
   title: string
   mount: UiMount
 }
@@ -51,22 +69,24 @@ export interface ComposerActionSpec extends UiSlotBase {
 }
 
 /**
- * Renders one agent turn body inside the `TurnStream`; returns a node
- * to fill and an optional cleanup. When none is registered the built-in
- * Markdown-ish renderer is used.
+ * Renders an agent body or a result card in the thread. A card carries
+ * the command payload, summarized tool call, or artifact reference.
  */
 export interface MessageRendererSpec extends UiSlotBase {
   /** Matches `Message.authorLabel`-scoped agents or `"*"` for any. */
-  agentId: string
-  // biome-ignore lint/suspicious/noConfusingVoidType: optional cleanup mirrors UiMount
-  render(container: HTMLElement, message: Message): void | (() => void)
+  agentId?: string
+  match?: Pick<MessageCard, "kind" | "name"> | { agentId: string }
+  render(
+    container: HTMLElement,
+    message: Message & { card?: MessageCard },
+  ): ReturnType<UiMount>
 }
 
 /**
  * Plugin-owned settings panel mounted inside Settings -> Plugins & MCP.
  * Plugins provide a namespace to key their settings.
  */
-export interface SettingsPanelSpec extends UiSlotBase {
+export interface SettingsPanelSpec extends LabeledSlot {
   namespace: string
   title: string
   description?: string
@@ -75,10 +95,11 @@ export interface SettingsPanelSpec extends UiSlotBase {
 
 /**
  * Slot-kind registry. Plugins that need new surfaces (T12
- * `composerAction` / `messageRenderer`, DSH client shims) extend this
+ * `composerAction` / `messageRenderer`) extend this
  * interface via module augmentation instead of changing the service.
  */
 export interface UiSlotRegistry {
+  overlay: OverlaySpec
   settingsPanel: SettingsPanelSpec
   sidebarItem: SidebarItemSpec
   topbarPill: TopbarPillSpec
@@ -164,8 +185,6 @@ declare module "cordis" {
   interface Context {
     ui: UiService
     nav: NavService
-    /** Generic shell layout state; the DSH alias `layout` is a distinct
-     * service owned by @core/dsh-compat's client shims. */
     shellLayout: LayoutState
   }
 }

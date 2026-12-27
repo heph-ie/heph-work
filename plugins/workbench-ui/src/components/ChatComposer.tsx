@@ -21,7 +21,7 @@ import {
   useState,
 } from "react"
 import { useApp } from "../app-context.js"
-import { useStore } from "../hooks.js"
+import { useStore, useUiSlots } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
   type AccessLevel,
@@ -43,12 +43,14 @@ import { AgentIcon } from "../primitives/AgentIcon.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
 import { RpcCallError } from "../rpc-client.js"
+import type { CommandResultMessage } from "../stores.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
 import {
   RichComposerEditor,
   type RichComposerHandle,
 } from "./RichComposerEditor.js"
+import { SlotMount } from "./SlotMount.js"
 
 const menuSurface =
   "absolute bottom-full left-0 right-0 z-30 mb-2 rounded-[10px] border border-hairline bg-surface p-1 shadow-popover max-h-[260px] overflow-y-auto"
@@ -237,13 +239,15 @@ interface AcpModeInfo {
   name?: string
 }
 
+let commandResultId = 0
+
 interface AcpCommandInfo {
   name: string
   description?: string
 }
 
 interface SlashCandidate extends AcpCommandInfo {
-  source: "agent" | "skill" | "mcp" | "workbench"
+  source: "agent" | "skill" | "mcp" | "workbench" | "plugin"
   group: string
 }
 
@@ -441,8 +445,17 @@ export function ChatComposer({
   placeholder?: string
   compact?: boolean
 }) {
-  const { client, stores, preferences, t, setInspector, toggleBottomTerminal } =
-    useApp()
+  const {
+    client,
+    stores,
+    ui,
+    toast,
+    preferences,
+    t,
+    setInspector,
+    toggleBottomTerminal,
+  } = useApp()
+  const actions = useUiSlots(ui, "composerAction")
   const agents = useStore(stores.agent)
   const memberSessions = useStore(stores.memberSession)
   const gates = useStore(stores.gate)
@@ -1063,6 +1076,36 @@ export function ChatComposer({
     return [...agentMentions, ...fileMentions]
   }, [agentMentions, dismissedQuery, fileMentions, mentionQuery])
 
+  const [pluginCommands, setPluginCommands] = useState<AcpCommandInfo[]>([])
+  const commandRequest = useRef<Promise<AcpCommandInfo[]> | null>(null)
+  const endpoint = daemon.endpoint?.url
+  // biome-ignore lint/correctness/useExhaustiveDependencies: switchDaemon reuses the client
+  useEffect(() => {
+    async function loadCommands() {
+      try {
+        const commands = await client.call<AcpCommandInfo[]>("commands.list")
+        return Array.isArray(commands) ? commands : []
+      } catch (error) {
+        // Older daemons have no plugin commands. Other failures leave routing
+        // unknown, so a slash submission must not fall through to the agent.
+        if (error instanceof RpcCallError && error.code === -32601) return []
+        throw error
+      }
+    }
+    setPluginCommands([])
+    if (daemon.state !== "online" && daemon.state !== "idle") return
+    const request = loadCommands()
+    commandRequest.current = request
+    void request
+      .then((commands) => {
+        if (commandRequest.current === request) setPluginCommands(commands)
+      })
+      .catch(() => {})
+    return () => {
+      commandRequest.current = null
+    }
+  }, [client, endpoint, daemon.state])
+
   const [installedSkills, setInstalledSkills] = useState<AcpCommandInfo[]>([])
   const [mcpServers, setMcpServers] = useState<McpServer[]>([])
   useEffect(() => {
@@ -1114,6 +1157,9 @@ export function ChatComposer({
         }
       }
     }
+    if (before.trimStart().startsWith("/") && !/\s/.test(before.trimStart())) {
+      add("plugin", t.plugins, pluginCommands)
+    }
     add("agent", t.slashGroupAgent, sessionMeta?.availableCommands ?? [])
     add("skill", t.slashGroupSkills, installedSkills)
     add(
@@ -1132,6 +1178,8 @@ export function ChatComposer({
     return candidates
   }, [
     slashQuery,
+    before,
+    pluginCommands,
     dismissedSlashQuery,
     sessionMeta?.availableCommands,
     installedSkills,
@@ -1375,7 +1423,15 @@ export function ChatComposer({
       leadAgent?.id,
     )
     try {
-      if (draftMode) {
+      const name = /^\/(\S+)/.exec(trimmed)?.[1]
+      // Wait for discovery before routing even a pasted, immediately sent command.
+      const request = commandRequest.current
+      if (name && !request) throw new Error(t.connectPrompt)
+      const commands = name && request ? await request : []
+      if (request !== commandRequest.current) return
+      if (name && (editorRef.current?.getText() ?? body) !== rawBody) return
+      const command = commands.find((entry) => entry.name === name)
+      if (draftMode && !command) {
         if (!onSubmitDraft) throw new Error(t.requestFailed)
         await onSubmitDraft({
           body: trimmed,
@@ -1399,6 +1455,55 @@ export function ChatComposer({
       setAttachments((current) =>
         current.filter((a) => !sentAttachments.includes(a)),
       )
+      if (command) {
+        const result = await client.call<{
+          ok: boolean
+          text?: string
+          card?: CommandResultMessage["card"]
+          error?: string
+        }>("commands.execute", {
+          name: command.name,
+          args: trimmed.slice(command.name.length + 1).trim(),
+          channelId,
+          threadId: threadId || undefined,
+          workspaceId,
+        })
+        if (stores.daemon.getSnapshot().endpoint?.url !== endpoint) return
+        if (result.ok === false || result.error) {
+          toast.show({ title: result.error || t.requestFailed, tone: "fail" })
+          return
+        }
+        const body =
+          result.text || JSON.stringify(result.card?.payload, null, 2) || t.done
+        if (!threadId) {
+          toast.show({ title: body, tone: "done" })
+          return
+        }
+        const sequence = stores.message
+          .getSnapshot()
+          .reduce(
+            (last, m) =>
+              m.threadId === threadId ? Math.max(last, m.sequence) : last,
+            0,
+          )
+        const message: CommandResultMessage = {
+          id: `local-command-${++commandResultId}`,
+          threadId,
+          sequence,
+          authorType: "system",
+          authorLabel: `/${command.name}`,
+          body,
+          hopCount: 0,
+          createdAt: new Date().toISOString(),
+          card: result.card ?? {
+            kind: "command",
+            name: command.name,
+            payload: result.text,
+          },
+        }
+        stores.commandResult.set((items) => [...items, message])
+        return
+      }
       if (draftMode) return
       await client.call("channels.postHumanMessage", {
         threadId,
@@ -1872,6 +1977,9 @@ export function ChatComposer({
                 ) : pending && !running ? (
                   <StatusBadge kind="needs-you" label={t.waitingGate} />
                 ) : null}
+                {actions.map((action) => (
+                  <SlotMount inline key={action.id} mount={action.mount} />
+                ))}
               </div>
 
               <div className="flex min-w-0 items-center justify-end gap-1.5">
