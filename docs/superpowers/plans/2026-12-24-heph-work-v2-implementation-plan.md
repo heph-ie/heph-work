@@ -2,19 +2,19 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Archive the legacy codeg-based `heph-work` and build **Heph Work v2** from scratch as an ACP-First, Cordis plugin-microkernel multi-agent workbench with 1v1 DM, Slack-style Channel+Thread collaboration, Electron thin shell, and `@core/dsh-compat` running `liangmianya/dsh-synapse` end-to-end.
+**Goal:** Archive the legacy `heph-work` and build **Heph Work v2** from scratch as an ACP-First, Cordis plugin-microkernel multi-agent workbench with 1v1 DM, Slack-style Channel+Thread collaboration, Electron thin shell, and native plugins.
 
-**Architecture:** TypeScript `pnpm` monorepo split into 4 core runtime packages (`@heph/protocol`, `@heph/store`, `@heph/kernel`, `@heph/daemon`), 5 first-party Cordis plugins (`@core/acp-runtime`, `@core/worktree`, `@core/channel-bus`, `@core/workbench-ui`, `@core/dsh-compat`), and 1 Electron thin shell (`apps/desktop`). The Core Daemon owns SQLite event sourcing (`Orchestrator -> EventSink -> EffectWorker`), ACP CLI processes, Shell PTYs, and Git Worktrees; Web/Electron clients connect over authenticated HTTP/WS RPC and run a parallel browser Cordis runtime.
+**Architecture:** TypeScript `pnpm` monorepo split into 4 core runtime packages (`@heph/protocol`, `@heph/store`, `@heph/kernel`, `@heph/daemon`), 4 first-party Cordis plugins (`@core/acp-runtime`, `@core/worktree`, `@core/channel-bus`, `@core/workbench-ui`), and 1 Electron thin shell (`apps/desktop`). The Core Daemon owns SQLite event sourcing (`Orchestrator -> EventSink -> EffectWorker`), ACP CLI processes, Shell PTYs, and Git Worktrees; Web/Electron clients connect over authenticated HTTP/WS RPC and run a parallel browser Cordis runtime.
 
 **Tech Stack:** Node.js `>= 22.19.0` (built-in `node:sqlite`), TypeScript (strict, ESM `NodeNext`), `pnpm` workspace, `cordis`, `@agentclientprotocol/sdk`, `yaml`, `zod`, `ws`, `node-pty`, React 19, Vite, Tailwind CSS v4, `@xterm/xterm`, Electron, Vitest, Playwright, Biome.
 
-**Spec:** [2026-12-24-heph-work-v2-design.md](file:///Users/terenceliu/Downloads/development/codeg/docs/superpowers/specs/2026-12-24-heph-work-v2-design.md)
+**Spec:** [2026-12-24-heph-work-v2-design.md](../specs/2026-12-24-heph-work-v2-design.md)
 
 ## Global Constraints
 
 - Node.js runtime floor is `>= 22.19.0`; database uses built-in `node:sqlite` (`DatabaseSync`) with WAL mode and foreign keys enabled.
-- Zero backward-compatibility shims for legacy codeg/Tauri data; archive legacy codeg codebase cleanly before writing v2 source.
-- Core packages (`packages/*`) and core plugins (`@core/acp-runtime`, `@core/worktree`, `@core/channel-bus`, `@core/workbench-ui`) MUST have zero imports from `@core/dsh-compat` or `@deepseek-ai/*`.
+- Zero backward-compatibility shims for legacy Tauri data; archive legacy codebase cleanly before writing v2 source.
+- Packages under `packages/*` must never depend on or import plugins or apps.
 - Single-user local-first model with Bearer Token auth; single-window single-Daemon switching; optional remote Daemon via URL + Token direct connect (no SSH auto-bootstrap in v1).
 - Every `Channel` has a non-null `leadAgentId` enforced in SQLite and command validation; no Lead-less Channel may exist.
 - Multiple `writer` agents MUST NEVER share a writable working directory concurrently; non-Git workspaces use a strict single-writer lock.
@@ -29,7 +29,7 @@
 2. **Code-block `@Name`, hop runaway, and Stop race**: `@Agent` inside Markdown fenced code blocks or inline backticks MUST NOT trigger handoffs; duplicate replay MUST respect `handedOff`; cycles MUST halt at `maxAutoHops = 5`; an in-flight turn completing after Stop MUST NOT trigger downstream handoffs past `stoppedThroughSequence` (pinned in Task 9).
 3. **Concurrent multi-writer collision & non-Git directory lock**: Mentioning two `writer` agents in one message in a Git workspace MUST auto-spawn isolated child Threads + Worktrees instead of sharing a Worktree; in a non-Git workspace, concurrent write turns MUST serialize or block on the per-directory write lock (pinned in Task 5 & Task 8).
 4. **Large files & `.gitignore` in Git Checkpoints**: Creating a checkpoint in a repo containing `.gitignore`d outputs and a `> 5MB` dataset file MUST ignore `.gitignore`d paths and skip files `> 5MB`, recording skipped paths in checkpoint metadata without failing (pinned in Task 5).
-5. **Incompatible DSH plugin & non-native ACP Fork**: Loading a DSH plugin declaring LLM-internal hooks MUST fail fast with a structured `IncompatibleDshPluginError` without crashing the daemon; invoking `sessions.fork()` from `dsh-synapse` on an ACP CLI with `supportsNativeFork: false` MUST execute a lazy Logical Fork and expose accurate `inheritedEventCount` (pinned in Task 7, Task 13 & Task 15).
+5. **Non-native ACP Fork**: An ACP CLI with `supportsNativeFork: false` must support lazy Logical Fork with accurate `inheritedEventCount` (Task 7).
 
 ---
 
@@ -46,7 +46,6 @@ plugins/
   acp-runtime/src/  presets.ts, acp-client.ts, session-pool.ts, logical-fork.ts, pty-host.ts, index.ts
   channel-bus/src/  mention-parser.ts, quoted-history.ts, channel-service.ts, handoff-engine.ts, collab-mcp.ts, gate-service.ts, index.ts
   workbench-ui/src/ client-kernel.ts, rpc-client.ts, stores.ts, components/*, views/*, main.tsx, index.ts
-  dsh-compat/src/   incompat-check.ts, manifest-loader.ts, host-webserver-shim.ts, host-sessions-shim.ts, client-shims.ts, index.ts
 apps/
   desktop/src/      daemon-launcher.ts, preload.ts, main.ts
 profiles/
@@ -57,7 +56,7 @@ profiles/
 
 ## Phase 0: Repository Archive & Monorepo Bootstrap
 
-### Task 1: Archive Legacy Codeg-Based `heph-work` & Bootstrap Clean Monorepo
+### Task 1: Archive Legacy `heph-work` & Bootstrap Clean Monorepo
 
 **Files:**
 - Create: `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `vitest.config.ts`, `biome.json`, `.gitignore`
@@ -79,15 +78,12 @@ import { describe, expect, it } from "vitest"
 import { checkDependencyBoundaries } from "../scripts/check-dep-boundaries.mjs"
 
 describe("monorepo dependency boundaries", () => {
-  it("forbids core packages and non-compat plugins from depending on dsh-compat or @deepseek-ai/*", () => {
+  it("forbids core packages from depending on plugins", () => {
     const violations = checkDependencyBoundaries([
-      { name: "@heph/kernel", dependencies: { "@core/dsh-compat": "workspace:*" } },
-      { name: "@core/channel-bus", dependencies: { "@deepseek-ai/dsh-api-session-controller": "^0.1.0" } },
-      { name: "@core/dsh-compat", dependencies: { "@deepseek-ai/dsh-api-session-controller": "^0.1.0" } },
+      { name: "@heph/kernel", dependencies: { "@core/channel-bus": "workspace:*" } },
     ])
     expect(violations).toEqual([
-      "@heph/kernel -> @core/dsh-compat",
-      "@core/channel-bus -> @deepseek-ai/dsh-api-session-controller",
+      "@heph/kernel -> @core/channel-bus",
     ])
   })
 })
@@ -281,7 +277,7 @@ git commit -m "feat(store): implement node:sqlite event-sourced store and laned 
     - `ctx.artifacts: ArtifactService` (`attach(ref)`, `listByThread(threadId)`)
     - `ctx.gates: GateRegistryService` (`registerHook(hook)`)
     - `ctx.http: HttpRouteRegistryService` (`register({ method, path, handler })` with Cordis `ctx.effect` auto-unregister on dispose)
-  - `loadPatchTree(profilePath: string, extraPatches: string[], helpers?: Record<string, unknown>): ResolvedPluginTree` (supports `--dump-config` and `dshHomePath` helper hook injection).
+  - `loadPatchTree(profilePath: string, extraPatches: string[], helpers?: Record<string, unknown>): ResolvedPluginTree` (supports `--dump-config` and `homePath` helper hook injection).
   - `PluginManager.install(spec, profile)` / `remove(id, profile)` (writes profile patch YAML, marks `requiresRestart: true`).
 - Produces (`@heph/daemon`):
   - `startDaemon(opts: { host?: string; port?: number; token?: string; dbPath: string; profile: string }): Promise<DaemonHandle>`
@@ -795,11 +791,11 @@ describe("@core/workbench-ui client Cordis kernel", () => {
   it("registers and cleanly disposes topbar toggles and main view projections", async () => {
     const ctx = createClientKernel()
     const fork = ctx.plugin((sub) => {
-      sub.ui.registerTopbarToggle({ id: "synapse-toggle", label: "Map", onToggle: () => {} })
-      sub.ui.registerMainView({ id: "synapse-map", render: () => null })
+      sub.ui.registerTopbarToggle({ id: "thread-toggle", label: "Map", onToggle: () => {} })
+      sub.ui.registerMainView({ id: "thread-map", render: () => null })
     })
     await ctx.start()
-    expect(ctx.ui.getTopbarToggles().map((t) => t.id)).toEqual(["synapse-toggle"])
+    expect(ctx.ui.getTopbarToggles().map((t) => t.id)).toEqual(["thread-toggle"])
     await fork.dispose()
     expect(ctx.ui.getTopbarToggles()).toEqual([])
   })
@@ -817,7 +813,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement `client-kernel.ts`, `rpc-client.ts`, and reactive state stores**
 
-Keep UI slot registry framework-agnostic (`useSyncExternalStore`-compatible snapshot API) so both React views and DSH client shims can mount cleanly.
+Keep UI slot registry framework-agnostic (`useSyncExternalStore`-compatible snapshot API) so both React views and native client plugins can mount cleanly.
 
 - [ ] **Step 4: Run tests**
 
@@ -884,7 +880,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement Workbench UI views and Electron thin shell**
 
-Follow minimalist UI constraint (no feature-description paragraphs). Wire `@xterm/xterm` to `openShellPty` WS channel inside `TerminalDrawer`, unified diff viewer inside `DiffDrawer`, and `ctx.ui` slot rendering in `WorkbenchShell` (so topbar toggles and main-view projections like `dsh-synapse` drop in natively). Implement Electron `main.ts` loading the Daemon's Web UI URL with injected local token via `preload.ts`.
+Follow minimalist UI constraint (no feature-description paragraphs). Wire `@xterm/xterm` to `openShellPty` WS channel inside `TerminalDrawer`, unified diff viewer inside `DiffDrawer`, and `ctx.ui` slot rendering in `WorkbenchShell` (so topbar toggles and main-view projections drop in natively). Implement Electron `main.ts` loading the Daemon's Web UI URL with injected local token via `preload.ts`.
 
 - [ ] **Step 4: Run tests and production Web UI build**
 
@@ -900,143 +896,16 @@ git commit -m "feat(workbench-ui,desktop): build DM/Channel/NeedsYou workbench U
 
 ---
 
-## Phase 5: DSH Compatibility Shim (`@core/dsh-compat`) & `dsh-synapse` Golden E2E
+## Phase 5: Multi-agent workbench E2E
 
-### Task 13: DSH Manifest/Patch Loader & Incompatibility Guard (`@core/dsh-compat`)
-
-**Files:**
-- Create: `plugins/dsh-compat/package.json`, `plugins/dsh-compat/tsconfig.json`
-- Create: `plugins/dsh-compat/src/{incompat-check,manifest-loader}.ts`
-- Test: `plugins/dsh-compat/src/manifest-loader.test.ts`
-
-**Interfaces:**
-- Consumes: `@heph/kernel`, `yaml`.
-- Produces:
-  - `checkDshPluginCompatibility(pkgJson: DshPackageManifest): { compatible: true } | { compatible: false; error: IncompatibleDshPluginError }`
-  - `loadDshPluginManifest(pluginDir: string, homeDir: string): LoadedDshPlugin` — parses `dsh.bundle.patch` (`cordis.patch.yml`), injects `dshHomePath(...)` helper, resolves host entry & `dsh.client.inject` client bundle/token declarations.
-
-- [ ] **Step 1: Write failing tests for manifest parsing, `dshHomePath`, and LLM-internal hook rejection (Review Focus #5)**
-
-```ts
-// plugins/dsh-compat/src/manifest-loader.test.ts
-import { describe, expect, it } from "vitest"
-import { checkDshPluginCompatibility, loadDshPluginManifest } from "./manifest-loader.js"
-
-describe("@core/dsh-compat manifest loader", () => {
-  it("resolves dsh.bundle.patch with dshHomePath(...) and extracts dsh.client.inject tokens", () => {
-    // Fixture package.json matching dsh-synapse shape
-    // assert resolved patch evaluates dshHomePath("synapse") -> path.join(homeDir, "synapse")
-    // assert clientInject lists expected DSH client tokens
-  })
-
-  it("fails fast with IncompatibleDshPluginError when plugin requires unsupported LLM-internal DSH services", () => {
-    const res = checkDshPluginCompatibility({
-      name: "dsh-llm-compactor",
-      dsh: { inject: ["llmHttpInterceptor", "tokenCompactor"] },
-    })
-    expect(res.compatible).toBe(false)
-    if (!res.compatible) {
-      expect(res.error.name).toBe("IncompatibleDshPluginError")
-      expect(res.error.unsupportedServices).toEqual(["llmHttpInterceptor", "tokenCompactor"])
-    }
-  })
-})
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `pnpm --filter @core/dsh-compat test`
-Expected: FAIL.
-
-- [ ] **Step 3: Implement `incompat-check.ts` and `manifest-loader.ts`**
-
-Maintain an explicit allowlist of supported DSH host/client services (`webServer`, `sessions`, `dsh-api-session-controller`, `dsh-api-workspace-controller`, `dsh-client-ui-*`) and denylist of LLM-internal hooks (`llmHttpInterceptor`, `tokenCompactor`, `systemPromptAssembler`, `modelDriver`), throwing `IncompatibleDshPluginError` with a clear list of unsupported hooks before evaluating plugin code.
-
-- [ ] **Step 4: Run tests**
-
-Run: `pnpm --filter @core/dsh-compat test`
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add plugins/dsh-compat
-git commit -m "feat(dsh-compat): add DSH manifest/patch loader with dshHomePath and incompatibility guard"
-```
-
----
-
-### Task 14: DSH Host (`webServer`, `sessions`) & Client (`session-controller`, `workspace-controller`, `client-ui-*`) Shims
+### Task 15: Multi-agent workbench acceptance
 
 **Files:**
-- Create: `plugins/dsh-compat/src/{host-webserver-shim,host-sessions-shim,client-shims,index}.ts`
-- Test: `plugins/dsh-compat/src/compat-shims.test.ts`
-
-**Interfaces:**
-- Consumes: `@heph/kernel` (`ctx.http`, `ctx.store`), `@core/acp-runtime` (`forkThread`), `@core/workbench-ui` (`ctx.ui`, `DaemonRpcClient`).
-- Produces (registered ONLY when `@core/dsh-compat` plugin is enabled):
-  - Host Cordis services:
-    - `ctx.webServer.register({ kind, path, handler })` → delegates to `ctx.http.register` with Bearer auth & Host validation.
-    - `ctx.sessions` → `list()`, `get(id)`, `session.snapshotEvents()`, `session.inheritedEventCount`, `session.header.cwd`, and Cordis events `session/created` & `session/event` translating `Thread` + `TurnEvent` into DSH `CompatSession` & `SessionEvent`.
-  - Client Cordis service tokens:
-    - `@deepseek-ai/dsh-api-session-controller`: `list`, `binding`, `create`, `fork` (calls Unified Logical Fork), `retain`, `release`.
-    - `@deepseek-ai/dsh-api-workspace-controller`: active workspace path & list.
-    - `@deepseek-ai/dsh-client-ui-workspace` (`openSession`), `@deepseek-ai/dsh-client-ui-conversation` (`binding(id).target("chat")`), `@deepseek-ai/dsh-client-ui-layout` (topbar toggle & main view slot).
-
-- [ ] **Step 1: Write failing contract tests for Host and Client DSH shims**
-
-```ts
-// plugins/dsh-compat/src/compat-shims.test.ts
-import { describe, expect, it } from "vitest"
-
-describe("@core/dsh-compat Host & Client shims", () => {
-  it("projects Threads and TurnEvents into CompatSession, emits session/created & session/event, and maps forkFromTurnId to inheritedEventCount", async () => {
-    // Create Thread with 2 turns -> assert ctx.sessions.list() returns CompatSession with header.cwd
-    // Fork at turn 1 -> assert child CompatSession has inheritedEventCount matching turn 1 event count
-    // Stream new TurnEvent -> assert session/event emitted with translated DSH SessionEvent
-  })
-
-  it("bridges client session-controller fork/retain/release and UI layout/openSession slots cleanly", async () => {
-    // Mount mock DSH client plugin consuming all 5 client tokens
-    // Trigger sessions.fork(id, { atSeq }) -> calls Daemon Logical Fork RPC and emits new session
-    // Trigger uiWorkspace.openSession(childId) -> updates active Thread in Workbench UI
-    // Dispose plugin -> all registered topbar toggles and routes disappear
-  })
-})
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `pnpm --filter @core/dsh-compat test src/compat-shims.test.ts`
-Expected: FAIL.
-
-- [ ] **Step 3: Implement Host and Client shims and Cordis plugin entry**
-
-Implement strict one-way translation from Heph canonical models to DSH shim interfaces inside `plugins/dsh-compat/src/`. Verify `pnpm check:boundaries` stays green (zero leaks into core packages).
-
-- [ ] **Step 4: Run tests and boundary check**
-
-Run: `pnpm --filter @core/dsh-compat test && pnpm check:boundaries`
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add plugins/dsh-compat
-git commit -m "feat(dsh-compat): implement DSH Host webServer/sessions and Client UI/controller shims"
-```
-
----
-
-### Task 15: Golden Acceptance E2E — Native Load & Full Run of `liangmianya/dsh-synapse`
-
-**Files:**
-- Create: `tests/e2e/dsh-synapse.e2e.test.ts`
 - Create: `tests/e2e/multi-agent-workbench.e2e.test.ts`
 - Create: `tests/e2e/playwright.config.ts`
 
 **Interfaces:**
-- Consumes: Full built `@heph/daemon`, `@core/workbench-ui`, `@core/dsh-compat`, `@core/acp-runtime` (with `mock-acp-agent.mjs`), and real `liangmianya/dsh-synapse` plugin package.
+- Consumes: Built `@heph/daemon`, `@core/workbench-ui`, and `@core/acp-runtime` with `mock-acp-agent.mjs`.
 
 - [ ] **Step 1: Write the E2E acceptance test suites**
 
@@ -1045,16 +914,11 @@ git commit -m "feat(dsh-compat): implement DSH Host webServer/sessions and Clien
    - Verifies 1v1 DM flow (tool card, Diff drawer, permission gate in `Needs you`, Shell PTY).
    - Verifies Channel+Thread flow (Lead default route, `@reviewer` + `@claude` + `@codex` multi-writer child Thread + Worktree auto-branch, `@Name` handoff + Stop chain cutoff).
    - Reloads browser page mid-task and asserts daemon-hosted Turn and PTY scrollback survive intact.
-2. `tests/e2e/dsh-synapse.e2e.test.ts` (v1 Golden Acceptance Bar):
-   - Installs real `liangmianya/dsh-synapse` via `heph-work plugin add` (or pinned local clone in CI cache), restarts Daemon, opens Web UI in Playwright.
-   - Verifies `dsh-synapse` topbar toggle renders cleanly in Workbench UI.
-   - Switches to Synapse mind-map view; verifies multi-turn Thread nodes render with accurate titles and hierarchy.
-   - Clicks a historical node to inspect details, triggers in-place **Fork** on a non-native-fork ACP agent, verifies Logical Fork creates a child branch in the mind-map with correct `inheritedEventCount`, and switches back to Chat view via `openSession`.
 
 - [ ] **Step 2: Run E2E tests against built Daemon + UI**
 
 Run: `pnpm build && pnpm test:e2e`
-Expected: All multi-agent workbench E2E assertions and all `dsh-synapse` golden acceptance assertions PASS.
+Expected: All multi-agent workbench E2E assertions pass.
 
 - [ ] **Step 3: Run full repository verification gate**
 
@@ -1065,5 +929,5 @@ Expected: All checks exit 0 with zero warnings/errors.
 
 ```bash
 git add tests/e2e
-git commit -m "test(e2e): add multi-agent workbench and dsh-synapse golden acceptance E2E suites"
+git commit -m "test(e2e): add multi-agent workbench acceptance suite"
 ```

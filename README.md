@@ -44,7 +44,7 @@ Heph Work orchestrates external CLI coding agents (Claude Code, Codex, OpenCode,
 - **Background Core Daemon (`heph-workd`)**: Hosts all ACP sessions, SQLite WAL event-sourced storage (`node:sqlite`), laned `EffectWorkerPool`, and HTTP/WS RPC behind Bearer token auth. Refreshing or closing the browser or Electron window never interrupts running turns.
 - **Typed Lifecycle Reducers**: Core execution lifecycles (`DelegatedTask`, `AcpConnection`, `Outbox`, and UI state machines) use exhaustive pure TypeScript reducers with generation-based stale-callback rejection.
 - **Dual-Side `cordis` Microkernel**: Layered `cordis.patch.yml` profiles (`desktop`, `web`, `headless`) and 5 standard extension seams let domain plugins mount cleanly without touching the core.
-- **Isolated DSH Compatibility (`@core/dsh-compat`)**: Pluggable compatibility shim for running DSH ecosystem plugins (verified end-to-end against `liangmianya/dsh-synapse`) with zero core dependency leakage enforced by `pnpm check:boundaries`.
+- **Native plugins** extend the workbench through public interfaces. Official plugins are maintained separately.
 
 ### Clean Monochrome & Morandi Workbench
 
@@ -132,9 +132,10 @@ Core Daemon (heph-workd: @heph/daemon + @heph/kernel Host Cordis)
   ├── @heph/store        node:sqlite (WAL) event-sourced store + laned EffectWorkerPool
   ├── @core/acp-runtime  Universal ACP client, presets, logical fork, Shell PTY
   ├── @core/worktree     Git Worktrees, PathWriteLock, 5MB checkpoints, Unified Diff
-  ├── @core/channel-bus  Routing, subagent delegation, heph-collab MCP, DecisionGates
-  └── @core/dsh-compat   Strictly isolated DSH Host/Client plugin compatibility shim
+  └── @core/channel-bus  Routing, subagent delegation, heph-collab MCP, DecisionGates
 ```
+
+Native plugins currently use `package.json#heph`. The planned `@heph/plugin-sdk` will define Host and Client contracts and a standalone `heph-plugin.json` manifest. Official plugins and their catalog live in `heph-ie/heph-plugins`. Core packages cannot import plugins or apps. The SDK also excludes store and daemon dependencies.
 
 ### Monorepo Layout
 
@@ -149,11 +150,10 @@ plugins/
   acp-runtime/    # @core/acp-runtime  — generic ACP client, CLI presets, logical fork, Shell PTY
   channel-bus/    # @core/channel-bus  — DM & Channel+Thread routing, delegation, collab MCP, Needs you
   workbench-ui/   # @core/workbench-ui — React 19 + Client Cordis monochrome × Morandi workbench UI
-  dsh-compat/     # @core/dsh-compat   — isolated DSH compatibility shim (verified with dsh-synapse)
 apps/
   desktop/        # @heph/desktop      — Electron thin shell attaching to the detached Core Daemon
 profiles/         # Built-in desktop / web / headless cordis.patch.yml profiles
-tests/e2e/        # Playwright end-to-end acceptance suite (including dsh-synapse)
+tests/e2e/        # Playwright end-to-end acceptance suite
 ```
 
 ---
@@ -167,7 +167,7 @@ pnpm lint
 # Strict TypeScript type-check across all workspaces
 pnpm typecheck
 
-# Verify zero architectural boundary leakage (@core/dsh-compat isolation)
+# Check core package and plugin SDK boundaries
 pnpm check:boundaries
 
 # Run full Vitest unit & integration test suite
@@ -179,7 +179,7 @@ pnpm build
 # Package macOS desktop app (.app & .dmg, Bundle ID: ie.heph.heph-work)
 pnpm package:mac
 
-# Run Playwright end-to-end tests (includes dsh-synapse golden acceptance)
+# Run Playwright end-to-end tests
 pnpm test:e2e
 ```
 

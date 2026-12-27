@@ -37,7 +37,6 @@ plugins/
   acp-runtime/    # @core/acp-runtime  — 通用 ACP 客户端、预设、统一逻辑 Fork、辅助 Shell PTY
   channel-bus/    # @core/channel-bus  — DM & Channel+Thread 账本、路由、@接力、协同 MCP、Needs you
   workbench-ui/   # @core/workbench-ui — 浏览器 Cordis、纯净黑白灰 × 18 色莫兰迪工作台 UI
-  dsh-compat/     # @core/dsh-compat   — 独立隔离的 DSH Host/Client 兼容垫片（验收标杆 dsh-synapse）
 apps/
   desktop/        # Electron 薄桌面壳
 profiles/         # desktop / web / headless cordis.patch.yml
@@ -51,17 +50,17 @@ assets/reference/ # 从旧版保留的官方 Agent 品牌 SVG 图标参考（Tas
 ```bash
 pnpm lint                 # Biome 格式化与静态检查
 pnpm typecheck            # 全 workspace 严格 TypeScript 检查
-pnpm check:boundaries     # 校验核心包与非兼容插件零依赖 @core/dsh-compat / @deepseek-ai/*
+pnpm check:boundaries     # 校验核心包与插件 SDK 的依赖和导入边界
 pnpm test                 # Vitest 全量单测与集成测试
 pnpm build                # 构建全部包与 Web UI 静态资源
-pnpm test:e2e             # Playwright 端到端测试（含 dsh-synapse 黄金验收用例）
+pnpm test:e2e             # Playwright 端到端测试
 ```
 
 ---
 
 ## 架构红线（违反即视为失败）
 
-1. **DSH 兼容层严格隔离**：`packages/*` 以及 `@core/acp-runtime`、`@core/worktree`、`@core/channel-bus`、`@core/workbench-ui` 绝不允许直接引用 `@core/dsh-compat` 或 `@deepseek-ai/*`；所有 DSH 适配必须隔离在可拔插的 `@core/dsh-compat` 内。
+1. **原生插件边界**：`packages/*` 禁止依赖或导入 `plugins/*`、`apps/*`，`packages/plugin-sdk` 还禁止依赖或导入 `@heph/store` 和 `@heph/daemon`。原生插件目前使用 `package.json#heph`。规划中的 `@heph/plugin-sdk` 将提供 Host 和 Client 契约与独立的 `heph-plugin.json` 清单，官方插件与目录由 `heph-ie/heph-plugins` 独立维护。
 2. **Channel Lead 非空不变量**：每个 `Channel` 必须拥有非空 `leadAgentId`（SQLite `NOT NULL` + 命令校验）；无 `@Name` 消息一律默认路由给该 Channel 的 Lead Agent。
 3. **多 Writer 严格写隔离**：
    - 同条消息同时 `@多名 writer` 时，必须自动为每位并发 writer 派生独立子 Thread + 独立 Git Worktree，绝不允许共享可写工作目录；
@@ -70,7 +69,7 @@ pnpm test:e2e             # Playwright 端到端测试（含 dsh-synapse 黄金�
 4. **防注入与防死循环护栏**：
    - 房间增量上下文必须包裹在 `<quoted_room_history>` 栅栏内并转义正文中的闭合标签，绝不允许 Agent 发言伪装人类指令或解决 `DecisionGate`；
    - `@Name` 自动接力前必须先剥离 Markdown 代码块与行内代码，强制执行 `handedOff` 幂等标记、`maxAutoHops = 5`、Peer Handoff 去重，以及人类 Stop 推进 `stoppedThroughSequence` 链式截断。
-5. **ACP 与 Worktree 生产护栏（吸收自旧版 `codeg`）**：
+5. **ACP 与 Worktree 生产护栏**：
    - `TurnComplete` 后存在活跃后台子任务时走 Turn-End Hold，不立即杀 CLI 连接；
    - 空闲 ACP 进程默认 3 分钟自动回收（无待决 Gate 且前端无 keepalive）；
    - 保留 `hostToolsPolicy` 配置项，避免强行接管 `fs`/`terminal` 绕过 CLI 自带沙箱；
@@ -94,9 +93,9 @@ pnpm test:e2e             # Playwright 端到端测试（含 dsh-synapse 黄金�
 
 ## 工程原则
 
-1. **不保留向后兼容**：不写旧版 `codeg`/Tauri 迁移脚本和回退方案，过时代码直接删。
+1. **不保留向后兼容**：不写旧版 Tauri 迁移脚本和回退方案，过时代码直接删。
 2. **极简主义**：选满足当前需求的最简清晰实现，绝不搞“预防性抽象”；UI 上只保留必要信息与控件，不要在界面上写大段功能说明。
 3. **别造轮子**：优先用成熟的、有人维护的第三方库（`cordis`、`@agentclientprotocol/sdk`、`zod`、`@xterm/xterm` 等）。
 4. **架构要有远见**：绝不接受“先凑合，以后再说”的临时屎山；科研与算力业务（Next-Hephaestus Compute、Zotero、实验追踪等）一律作为二期插件挂载到 5 个标准扩展缝上，绝不硬编码进底座。
-5. **抄作业**：沿用已被 `orca`、`t3code`、`dsh` 与 `codeg` 验证过的模式，别从零发明。
+5. **复用成熟模式**：优先沿用已验证的工程实践。
 6. **并行推进**：多用 subagent 和 worktree 并行完成可独立拆分的包与任务。

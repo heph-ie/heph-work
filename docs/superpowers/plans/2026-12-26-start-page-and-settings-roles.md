@@ -2,7 +2,7 @@
 
 > **For agentic workers:** Executed via parallel `@Codex CLI` workers with strictly disjoint file ownership across 3 waves, followed by independent code review and full verification.
 
-**Goal:** Replace modal-first thread/project creation with a draft-first, single-default-agent **Start Page** (clean monochrome × T3code extreme minimalism) and relocate the global role library into `Settings → Role Library`.
+**Goal:** Replace modal-first thread/project creation with a draft-first, single-default-agent **Start Page** (clean monochrome × extreme minimalism) and relocate the global role library into `Settings → Role Library`.
 
 **Architecture:**
 - Add `{ kind: "start"; workspaceId?: string }` and `{ kind: "settings-roles" }` routes and `defaultAgentPresetId` preference.
@@ -14,7 +14,7 @@
 **Spec:** `docs/superpowers/specs/2026-12-26-start-page-and-settings-roles-design.md`
 
 ## Global Constraints
-- Strictly follow `AGENTS.md` red lines (zero `@core/dsh-compat` imports, `Channel.leadAgentId NOT NULL`, CJK IME Enter guards on every text input, monochrome × 18-color Morandi tokens, bilingual `zh-CN` / `en` only).
+- Strictly follow `AGENTS.md` red lines (native package boundaries, `Channel.leadAgentId NOT NULL`, CJK IME Enter guards on every text input, monochrome × 18-color Morandi tokens, bilingual `zh-CN` / `en` only).
 - NEVER touch `/Users/terenceliu/.heph-work`, legacy `:3090`, or merge/push `main`.
 - Biome: 2-space indent, no semicolons, 80-char width; TypeScript `strict`, `noUnusedLocals`, `noUnusedParameters`.
 

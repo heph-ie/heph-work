@@ -4,24 +4,24 @@
 
 **Goal:** Deliver Heph Work v2's Project-First collaboration workbench, global `agent_templates` library with independent per-project prompts, dual-layer Notion-style avatars (`@dicebear/notionists` + `faces.notion.com` uploads + ACP corner badges), and all 9 monochrome Morandi workbench screens across Milestones M1–M3.
 
-**Architecture:** Retain the existing event-sourced `Workspace → Channel → Thread → Turn` engine (`Channel.leadAgentId NOT NULL`) and `@core/dsh-compat` isolation untouched; extend SQLite via migration v2 (`agent_templates`, `agent_profiles` extension + partial unique index for archived agents, `member_sessions` persona/reset columns), expose the matching daemon RPCs and sandboxed `/api/avatars` endpoints, and rebuild `@core/workbench-ui` into a Project-First expandable sidebar (`App Shell Inset` + `< Settings` secondary sidebar) covering all 9 workbench screen patterns.
+**Architecture:** Retain the existing event-sourced `Workspace → Channel → Thread → Turn` engine (`Channel.leadAgentId NOT NULL`); extend SQLite via migration v2 (`agent_templates`, `agent_profiles` extension + partial unique index for archived agents, `member_sessions` persona/reset columns), expose the matching daemon RPCs and sandboxed `/api/avatars` endpoints, and rebuild `@core/workbench-ui` into a Project-First expandable sidebar (`App Shell Inset` + `< Settings` secondary sidebar) covering all 9 workbench screen patterns.
 
 **Tech Stack:** TypeScript (`strict`, ESM `NodeNext`), Node.js `>= 22.19.0` (`node:sqlite` WAL + foreign_keys), `cordis`, `zod`, `@agentclientprotocol/sdk`, React 19, Vite, Tailwind CSS v4, `@xterm/xterm`, `@dicebear/core` + `@dicebear/collection` (`notionists` CC0), Vitest, Playwright, Biome.
 
-**Spec:** [docs/superpowers/specs/2026-12-25-heph-work-screens-and-personas-design.md](file:///Users/terenceliu/Downloads/development/codeg/docs/superpowers/specs/2026-12-25-heph-work-screens-and-personas-design.md)
+**Spec:** [docs/superpowers/specs/2026-12-25-heph-work-screens-and-personas-design.md](../specs/2026-12-25-heph-work-screens-and-personas-design.md)
 
 ## Global Constraints
 
 - Node.js `>= 22.19.0`; SQLite persistence via `node:sqlite` (`WAL`, `foreign_keys = ON`); zero external DB drivers.
 - Biome: 2-space indent, no semicolons, 80-char line width; TypeScript: `strict: true`, `noUnusedLocals: true`, `noUnusedParameters: true`.
-- Red Line #1: `packages/*`, `@core/acp-runtime`, `@core/worktree`, `@core/channel-bus`, `@core/workbench-ui` must NEVER import `@core/dsh-compat` or `@deepseek-ai/*`.
+- Red Line #1: Packages under `packages/*` must never depend on or import plugins or apps.
 - Red Line #2: Every `Channel` keeps non-null `leadAgentId` inside `memberAgentIds`; archiving an active non-DM lead is rejected until lead is reassigned.
 - Red Line #3: Concurrent `@multiple writers` continue spawning isolated child Threads + Git Worktrees; non-Git folders fall back to `PathWriteLock`.
 - Red Line #4: `<quoted_room_history>` escaping, `<agent_persona>` closing-tag escaping, `maxAutoHops = 5`, `handedOff` idempotency, human-only `DecisionGate` resolution, and Stop `stoppedThroughSequence` cutoff remain strictly enforced.
 - Red Line #6: 90% pure neutral + `0.5px` hairline shadows + 18-color Morandi tokens; `Inter` + `JetBrains Mono`; `zh-CN` and `en` ONLY; every `<input>` and `<textarea>` guards CJK IME Enter via `isImeCompositionKey` (`isComposing || keyCode === 229 || key === "Process"`).
 - Red Line #7: Single-user local-first + Bearer Token auth; never expose MCP `env` values or `daemon.token` to UI; never reflect `Access-Control-Allow-Origin: *`.
 - Never execute DB external I/O inside SQLite transactions; keep control lane (`Stop`/gates) isolated from slow ACP/Worktree lanes.
-- Local testing isolation: always run `heph-workd` with `--home /Users/terenceliu/.heph-work-v2 --port 8787` so legacy `~/.heph-work` / `app.codeg` (`:3090`) stays untouched.
+- Local testing isolation: always run `heph-workd` with `--home /Users/terenceliu/.heph-work-v2 --port 8787` so legacy `~/.heph-work` / legacy app (`:3090`) stays untouched.
 
 ## Review Focus
 
@@ -168,7 +168,7 @@
   - Expected: FAIL on new tests.
 
 - [ ] **Step 3: Implement changes across the three plugins**
-  - Keep `plugins/channel-bus` free of any runtime dependency on `@core/dsh-compat` or `@core/acp-runtime` implementation internals; reuse `formatAgentPersonaBlock` and `personaConfigHash` from `@heph/protocol`.
+  - Keep `plugins/channel-bus` free of any runtime dependency on `@core/acp-runtime` implementation internals; reuse `formatAgentPersonaBlock` and `personaConfigHash` from `@heph/protocol`.
 
 - [ ] **Step 4: Run plugin builds, tests & typechecks**
   - Run: `pnpm --filter @core/acp-runtime build && pnpm --filter @core/worktree build && pnpm --filter @core/channel-bus build && pnpm --filter @core/acp-runtime test && pnpm --filter @core/worktree test && pnpm --filter @core/channel-bus test`

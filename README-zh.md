@@ -44,7 +44,7 @@ Heph Work 通过解耦的 **Core Daemon ↔ Web / Electron** 架构编排外部 
 - **后台常驻守护进程（`heph-workd`）**：统一托管 ACP 会话、`node:sqlite`（WAL）事件溯源存储、分车道 `EffectWorkerPool` 及 Bearer Token 鉴权的 HTTP/WS 服务；刷新或关闭浏览器/桌面窗口绝不中断正在运行的任务。
 - **类型化 Lifecycle Reducer**：核心执行状态机（`DelegatedTask`、`AcpConnection`、`Outbox` 及前端关键状态机）采用穷尽式纯 TypeScript Reducer 与代际归属校验，避免竞态与幽灵状态。
 - **双端 `cordis` 微内核**：内置 `desktop` / `web` / `headless` 三套分层 `cordis.patch.yml` Profile 与 5 个标准扩展缝，科研/算力等二期业务以插件挂载而不侵入底座。
-- **严格隔离的 DSH 兼容层（`@core/dsh-compat`）**：可拔插运行 DSH 生态插件（以 `liangmianya/dsh-synapse` 为 E2E 验收标杆），通过 `pnpm check:boundaries` 保证核心包零依赖泄漏。
+- **原生插件**：通过公共接口扩展工作台，官方插件在独立仓库维护。
 
 ### 纯净莫兰迪工作台体验
 
@@ -132,9 +132,10 @@ Core Daemon（heph-workd：@heph/daemon + @heph/kernel Host Cordis）
   ├── @heph/store        node:sqlite (WAL) 事件溯源存储 + 分车道 EffectWorkerPool
   ├── @core/acp-runtime  通用 ACP 客户端、CLI 预设、逻辑 Fork、辅助 Shell PTY
   ├── @core/worktree     Git Worktree、路径写锁、5MB Checkpoint、Unified Diff
-  ├── @core/channel-bus  消息路由、子 Agent 委派、heph-collab MCP、审批门控
-  └── @core/dsh-compat   严格隔离的 DSH Host/Client 插件兼容垫片
+  └── @core/channel-bus  消息路由、子 Agent 委派、heph-collab MCP、审批门控
 ```
+
+原生插件通过 `heph-plugin.json` 声明入口与能力。规划中的 `@heph/plugin-sdk` 提供 Host 和 Client 契约，官方插件与目录由 `heph-ie/heph-plugins` 独立维护。核心包不得导入插件或应用，SDK 也不得依赖存储或守护进程。
 
 ### Monorepo 目录结构
 
@@ -149,11 +150,10 @@ plugins/
   acp-runtime/    # @core/acp-runtime  — 通用 ACP 客户端、CLI 预设、逻辑 Fork、辅助 Shell PTY
   channel-bus/    # @core/channel-bus  — DM & Channel+Thread 路由、委派、协同 MCP、Needs you
   workbench-ui/   # @core/workbench-ui — React 19 + 浏览器端 Cordis 纯净莫兰迪工作台 UI
-  dsh-compat/     # @core/dsh-compat   — 隔离的 DSH 兼容垫片（验收标杆 dsh-synapse）
 apps/
   desktop/        # @heph/desktop      — 附着后台常驻 Core Daemon 的 Electron 薄壳
 profiles/         # 内置 desktop / web / headless cordis.patch.yml Profile
-tests/e2e/        # Playwright 端到端验收测试套件（含 dsh-synapse）
+tests/e2e/        # Playwright 端到端验收测试套件
 ```
 
 ---
@@ -167,7 +167,7 @@ pnpm lint
 # 全 workspace 严格 TypeScript 类型检查
 pnpm typecheck
 
-# 架构边界红线校验（@core/dsh-compat 零反向依赖）
+# 校验核心包与插件 SDK 的依赖和导入边界
 pnpm check:boundaries
 
 # 运行全量 Vitest 单元与集成测试
@@ -179,7 +179,7 @@ pnpm build
 # 打包 macOS 桌面应用（.app 与 .dmg，Bundle ID: ie.heph.heph-work）
 pnpm package:mac
 
-# 运行 Playwright 端到端测试（含 dsh-synapse 黄金验收）
+# 运行 Playwright 端到端测试
 pnpm test:e2e
 ```
 

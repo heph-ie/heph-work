@@ -17,7 +17,7 @@ At the same time, agent configuration is split across three surfaces: a top-leve
 ## 2. Goals, Non-Goals & Anti-Goals
 
 ### Goals
-- **Draft-first Start Page** (`{ kind: "start"; workspaceId?: string }`): clicking `+ New conversation` (global or per-project) lands directly on a centered, zero-modal start canvas styled with **clean monochrome hairline** craft and **T3code-level extreme minimalism**.
+- **Draft-first Start Page** (`{ kind: "start"; workspaceId?: string }`): clicking `+ New conversation` (global or per-project) lands directly on a centered, zero-modal start canvas styled with **clean monochrome hairline** craft and **extreme minimalism**.
 - **Single default agent out of the box**: every Start Page auto-selects one default Lead agent (from the user's preferred default CLI in `Settings → ACP Agents`, or the project's existing lead / first probed available CLI). Users can switch agents, pick a global role template, add teammates (`+`), or toggle Git Worktree isolation inline before sending.
 - **Lazy persistence on first send**: no empty "ghost" channels or threads are created until the user actually sends their first message.
 - **One-step New Project**: importing/creating a project asks only for a folder path (and editable project name), then lands directly on that project's Start Page.
@@ -43,7 +43,7 @@ At the same time, agent configuration is split across three surfaces: a top-leve
 
 ---
 
-## 4. Visual Layout (Monochrome Hairline × T3code Minimalism)
+## 4. Visual Layout (Monochrome Hairline × Minimalism)
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -76,19 +76,19 @@ At the same time, agent configuration is split across three surfaces: a top-leve
 ## 5. Detailed Behavior & Architecture
 
 ### 5.1 Routes & Navigation
-- Add to `MainRoute` ([routes.ts](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/routes.ts)):
+- Add to `MainRoute` ([routes.ts](../../../plugins/workbench-ui/src/routes.ts)):
   - `{ kind: "start"; workspaceId?: string }`
   - `{ kind: "settings-roles" }`
 - Keep `{ kind: "agents" }` accepted only as a compatibility alias that renders/redirects to `settings-roles` (so any external plugin or shortcut never breaks), while removing `nav-agents` from the main sidebar.
-- Update `isSettingsRoute` in [project-helpers.ts](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/lib/project-helpers.ts) to include `"settings-roles"`.
+- Update `isSettingsRoute` in [project-helpers.ts](../../../plugins/workbench-ui/src/lib/project-helpers.ts) to include `"settings-roles"`.
 - Main Sidebar top section:
   - Compact `+ New conversation` button (`data-testid="nav-new-conversation"`) → navigates to `{ kind: "start", workspaceId: activeWorkspaceId }`.
   - `Needs you` + `Tasks`.
   - `Projects` tree: each project's `+` action navigates directly to `{ kind: "start", workspaceId: ws.id }` (removing `CreateThreadModal.tsx`).
 
 ### 5.2 Default Single Agent Resolution
-- Add `defaultAgentPresetId: string` (default `""`, meaning auto-select first available probed CLI in order `claude-code`, `codex`, `antigravity`, `opencode`, `pi`) to `DevicePreferences` ([preferences.ts](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/lib/preferences.ts)).
-- In [SettingsAcpAgentsView.tsx](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/views/SettingsAcpAgentsView.tsx), allow marking any enabled ACP agent as the default single agent (`设为默认` / `Default`).
+- Add `defaultAgentPresetId: string` (default `""`, meaning auto-select first available probed CLI in order `claude-code`, `codex`, `antigravity`, `opencode`, `pi`) to `DevicePreferences` ([preferences.ts](../../../plugins/workbench-ui/src/lib/preferences.ts)).
+- In [SettingsAcpAgentsView.tsx](../../../plugins/workbench-ui/src/views/SettingsAcpAgentsView.tsx), allow marking any enabled ACP agent as the default single agent (`设为默认` / `Default`).
 - On the Start Page for `workspaceId`:
   1. If the workspace already has active `AgentProfile`s: default to the one matching `defaultAgentPresetId`, otherwise the workspace's lead or first active agent.
   2. If the workspace has no active `AgentProfile`s yet (newly imported project): pre-select a virtual starter agent backed by `defaultAgentPresetId` (or first available probed CLI, fallback `"claude-code"`).
@@ -106,11 +106,11 @@ When the user submits their first message on the Start Page:
 6. **Failure resilience**: store in-progress created entities in a ref so retrying after a transient failure never creates duplicate agents/channels/threads, and restore the user's draft text/attachments on error.
 
 ### 5.4 One-Step New Project & Simplified Onboarding
-- **New Project ([CreateProjectModal.tsx](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/components/CreateProjectModal.tsx))**: remove template checkboxes and starter-agent fields. Show only `DirectoryPicker` + auto-filled `Project name` (editable) + `Create`. Submitting calls `workspace.create` and immediately navigates to `{ kind: "start", workspaceId: ws.id }`.
-- **Onboarding ([OnboardingView.tsx](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/views/OnboardingView.tsx))**: simplify to choosing the first project folder + confirming the auto-detected default ACP CLI (saves `defaultAgentPresetId` and creates `Workspace`), then lands directly on `{ kind: "start", workspaceId: ws.id }`.
+- **New Project ([CreateProjectModal.tsx](../../../plugins/workbench-ui/src/components/CreateProjectModal.tsx))**: remove template checkboxes and starter-agent fields. Show only `DirectoryPicker` + auto-filled `Project name` (editable) + `Create`. Submitting calls `workspace.create` and immediately navigates to `{ kind: "start", workspaceId: ws.id }`.
+- **Onboarding ([OnboardingView.tsx](../../../plugins/workbench-ui/src/views/OnboardingView.tsx))**: simplify to choosing the first project folder + confirming the auto-detected default ACP CLI (saves `defaultAgentPresetId` and creates `Workspace`), then lands directly on `{ kind: "start", workspaceId: ws.id }`.
 
 ### 5.5 Settings → Role Library (`settings-roles`)
-- Add `Role Library` / `角色库` (`data-testid="nav-settings-roles"`) under `Settings → Agents` in [Sidebar.tsx](file:///Users/terenceliu/Downloads/development/codeg/.worktrees/screens-and-personas/plugins/workbench-ui/src/components/Sidebar.tsx), directly between `ACP Agents` and `Permissions`.
+- Add `Role Library` / `角色库` (`data-testid="nav-settings-roles"`) under `Settings → Agents` in [Sidebar.tsx](../../../plugins/workbench-ui/src/components/Sidebar.tsx), directly between `ACP Agents` and `Permissions`.
 - Render a clean `SettingsRolesView` (refactored from global template CRUD in `AgentsRosterView.tsx`) supporting creating, editing, and deleting global `AgentTemplate` personas (name, avatar, system prompt, bound ACP CLI, default permission level, CLI options probe).
 - Core `agent_templates` remains in `@heph/store`; future plugins can register read-only/cloneable domain persona packs into this library without duplicating UI or storage.
 

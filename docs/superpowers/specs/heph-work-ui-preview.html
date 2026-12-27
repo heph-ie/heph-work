@@ -955,7 +955,7 @@
   </style>
 </head>
 <body>
-  <!-- Official Heph Work Agent Brand SVG Marks (from src/components/agent-icon.tsx) -->
+  <!-- Official Heph Work Agent Brand SVG Marks (from assets/reference/agent-icon.tsx) -->
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <defs>
       <linearGradient id="codex-grad" gradientUnits="userSpaceOnUse" x1="12" x2="12" y1="3" y2="21">
@@ -1027,7 +1027,7 @@
           <span class="hw-dot hw-dot--live" style="background: var(--status-run-dot)"></span>
         </button>
         <button class="nav-item" data-active="false" type="button">
-          <span class="nav-item__left"><span style="color:var(--ink-muted)">#</span><span class="nav-item__name">dsh-compat</span></span>
+          <span class="nav-item__left"><span style="color:var(--ink-muted)">#</span><span class="nav-item__name">plugin-sdk</span></span>
         </button>
         <button class="nav-item" data-active="false" type="button">
           <span class="nav-item__left"><span style="color:var(--ink-muted)">#</span><span class="nav-item__name">experiments</span></span>
@@ -1078,7 +1078,7 @@
           <div class="sheet-header__right">
             <div class="hw-seg" role="group" aria-label="Projection View">
               <button class="hw-seg__item" id="tab-thread" aria-pressed="true" type="button">Thread</button>
-              <button class="hw-seg__item" id="tab-synapse" aria-pressed="false" type="button">Synapse Map</button>
+              <button class="hw-seg__item" id="tab-thread" aria-pressed="false" type="button">Thread Map</button>
             </div>
             <button class="hw-btn hw-btn--destructive hw-btn--sm" type="button">Stop chain</button>
             <button class="hw-btn hw-btn--secondary hw-btn--sm" id="btn-inspector" type="button">Diff &amp; Terminal</button>
@@ -1102,7 +1102,7 @@
                   <span class="mention-chip" style="background: var(--status-ok-bg); color: var(--status-ok-fg);">
                     <svg width="12" height="12"><use href="#ico-opencode"/></svg>opencode
                   </span>
-                  audit the <code>inheritedEventCount</code> contract for <code>dsh-synapse</code>.
+                  audit the <code>inheritedEventCount</code> contract for <code>thread-map</code>.
                 </div>
               </div>
 
@@ -1122,7 +1122,7 @@
                 </button>
 
                 <p class="agent-prose">
-                  Split the two concurrent writer requests into isolated Git Worktrees so edits stay cleanly separated. Added lazy hydration on child <code>MemberSession</code> rows and exact ancestor <code>TurnEvent</code> counting so <code>dsh-synapse</code> displays the split point accurately. Passing the diff snapshot to
+                  Split the two concurrent writer requests into isolated Git Worktrees so edits stay cleanly separated. Added lazy hydration on child <code>MemberSession</code> rows and exact ancestor <code>TurnEvent</code> counting so <code>thread-map</code> displays the split point accurately. Passing the diff snapshot to
                   <span class="mention-chip" style="background: var(--status-ok-bg); color: var(--status-ok-fg);">
                     <svg width="12" height="12"><use href="#ico-opencode"/></svg>opencode
                   </span>.
@@ -1285,7 +1285,7 @@
               <span>Codex · wt/fork-codex · 4 minutes ago</span>
             </div>
             <h2>Approve checkpoint commit &amp; E2E run?</h2>
-            <p class="agent-prose" style="color:var(--ink-secondary)">Codex finished updating the checkpoint filter to skip files larger than 5MB and wants to verify against the <code>dsh-synapse</code> fixture.</p>
+            <p class="agent-prose" style="color:var(--ink-secondary)">Codex finished updating the checkpoint filter to skip files larger than 5MB and wants to verify against the <code>thread-map</code> fixture.</p>
             <div class="choice-card" data-selected="true">
               <div style="display:flex;align-items:center;gap:8px;font-weight:500;">
                 <span>Approve &amp; run in wt/fork-codex</span>
@@ -1310,7 +1310,7 @@
             <div style="border-top:0.5px solid var(--border-hairline);padding-top:10px;display:flex;flex-direction:column;gap:6px;">
               <span style="color:var(--ink-muted)">Artifacts</span>
               <span class="source-pill">checkpoint.ts</span>
-              <span class="source-pill">dsh-synapse.e2e.test.ts</span>
+              <span class="source-pill">multi-agent-workbench.e2e.test.ts</span>
             </div>
           </div>
         </div>

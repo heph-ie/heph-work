@@ -5,7 +5,7 @@ Branch: `feat/screens-and-personas`
 
 ## 1. Intent & Why
 
-Remove the redundant separation between a hardcoded `✦ Main` channel row, separate 1v1 DM rows, and a project-level agent list. Each Project supports multiple peer conversations (threads/rooms), where every conversation is represented directly by its participating **1 or N agents** (overlapping Avatar Stack) + title, `Fork` branches nest cleanly beneath their parent conversation (aligned with `dsh-synapse` DAG semantics), and `+` directly opens a lightweight Add Agent flow without detouring through the right-side Team panel.
+Remove the redundant separation between a hardcoded `✦ Main` channel row, separate 1v1 DM rows, and a project-level agent list. Each Project supports multiple peer conversations (threads/rooms), where every conversation is represented directly by its participating **1 or N agents** (overlapping Avatar Stack) + title, `Fork` branches nest cleanly beneath their parent conversation (aligned with thread DAG semantics), and `+` directly opens a lightweight Add Agent flow without detouring through the right-side Team panel.
 
 ## 2. Core Decisions (User-Approved Direction)
 
@@ -33,11 +33,11 @@ Remove the redundant separation between a hardcoded `✦ Main` channel row, sepa
 
 ## 3. Approaches Considered
 
-- **Approach A (Chosen)**: Unify `Channel` rows as peer conversations with adaptive Avatar Stacks, resizable left sidebar (`200–420px`, default `260px`, `< 236px` collapses to `···`), nested `Fork` rows, and direct `+` Add Agent popover in the header + sidebar menu. Zero schema rewrite; preserves `dsh-synapse` DAG & `Channel.leadAgentId NOT NULL` red line.
+- **Approach A (Chosen)**: Unify `Channel` rows as peer conversations with adaptive Avatar Stacks, resizable left sidebar (`200–420px`, default `260px`, `< 236px` collapses to `···`), nested `Fork` rows, and direct `+` Add Agent popover in the header + sidebar menu. Zero schema rewrite; preserves thread DAG & `Channel.leadAgentId NOT NULL` red line.
 - **Approach B (Rejected)**: Replace `✦ Main` with a single project-level `[avatars][+]` row. Rejected because it breaks multi-thread projects and creates click-target ambiguity between opening the group thread vs opening a 1v1 DM.
 
 ## 4. Non-Goals & Guardrails
 
 - Keep `Channel.leadAgentId NOT NULL` and `memberAgentIds.length >= 1` invariants intact (every conversation always has a Lead; removing a Lead requires reassigning first or auto-reassignment).
 - Add `channel.removeMember` / `channel.rename` / `channel.delete` RPCs only if missing on daemon/store; keep single-transaction SQLite event sourcing intact.
-- Preserve all 7 `AGENTS.md` red lines (strict `@core/dsh-compat` isolation, multi-writer worktree isolation, monochrome × 18-color Morandi, `zh-CN`/`en` bilingual, CJK IME guard).
+- Preserve all 7 `AGENTS.md` red lines (native package boundaries, multi-writer worktree isolation, monochrome × 18-color Morandi, `zh-CN`/`en` bilingual, CJK IME guard).

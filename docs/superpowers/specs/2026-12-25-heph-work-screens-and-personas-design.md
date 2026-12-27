@@ -2,7 +2,7 @@
 
 > **状态**：已完成独立 builder check 复核并收口，待用户批准后制定分阶段实施计划
 > **日期**：2026-12-25
-> **关联基线**：[2026-12-24-heph-work-v2-design.md](file:///Users/terenceliu/Downloads/development/codeg/docs/superpowers/specs/2026-12-24-heph-work-v2-design.md)
+> **关联基线**：[2026-12-24-heph-work-v2-design.md](2026-12-24-heph-work-v2-design.md)
 
 ---
 
@@ -11,10 +11,10 @@
 在上一版 workbench 完成纯净黑白灰基础壳体与回合生命周期修复后，本轮设计解决**产品信息架构与视觉完整度**两个根本问题：
 
 1. **回归真实工作心智：`1 Project = 1 Folder (Workspace)`**
-   - 用户不是围绕抽象的 CLI 引擎列表或手动建 `#channel` 工作，而是像在 `codeg` 里打开一个个 `Folder`（项目目录）一样干活。
+   - 用户不是围绕抽象的 CLI 引擎列表或手动建 `#channel` 工作，而是按项目目录组织工作。
    - **单击 Project**：直接进入该项目的团队主协作流（`✦ Main`），随时 `@不同角色` 协同。
    - **展开 Project**：直观看到该项目下的全部会话（Threads）——包括并发 `@多名 writer` 自动派生的独立 Worktree 子任务、手动新开/Logical Fork 的专题 Thread，以及和某位角色的 1v1 会话。
-   - **底层零破坏**：继续保留 `Workspace → Channel → Thread → Turn` 事件溯源模型与 `Channel.leadAgentId NOT NULL` 不变量，仅在 UI 层消除强制用户管理 `#channel` 的心智负担，确保 `dsh-synapse` 兼容层顺利延续；仅在侧栏树选择器变更处同步更新对应 UI/E2E 断言。
+   - **底层零破坏**：继续保留 `Workspace → Channel → Thread → Turn` 事件溯源模型与 `Channel.leadAgentId NOT NULL` 不变量，仅在 UI 层消除强制用户管理 `#channel` 的心智负担；仅在侧栏树选择器变更处同步更新对应 UI/E2E 断言。
 
 2. **全局角色库 + 项目级独立 Prompt + Notion 双层头像**
    - 同一个 Project 里可以有多个底层跑同一 ACP 引擎的角色（例如两个都是 `claude-code`，分别是 `Architect` 与 `Reviewer`），每个人都有**独特的名字、职责描述、项目专属 `systemPrompt`、权限策略与 Notion 手绘风头像**。
@@ -40,10 +40,10 @@
 - 不引入 `CRM`、`Analytics`、`Billing`、`Teams/SSO`、`Mail`、`Schedule`、`Memory`、`Evals`、`Agent / HQ` 里的虚假费用/收益/Token 折线图。
 - 不做假“技能市场”或伪造插件商店；`Plugins & MCP & ACP CLIs` 仅展示真实加载状态与本机 CLI 探测结果。
 - 不把科研与算力业务（Zotero、实验追踪、Next-Hephaestus Compute 等）硬编码进底座，继续留给二期插件挂载 5 个标准扩展缝。
-- 不删除底层 `channels` 表，不破坏 `Channel.leadAgentId NOT NULL` 与 `@core/dsh-compat` 契约。
+- 不删除底层 `channels` 表，不破坏 `Channel.leadAgentId NOT NULL`。
 
 ### Anti-Goals（红线，沿用 `AGENTS.md`）
-- 核心包与非兼容插件绝不引用 `@core/dsh-compat` 或 `@deepseek-ai/*`。
+- `packages/*` 禁止依赖或导入 `plugins/*`、`apps/*`，`packages/plugin-sdk` 还禁止依赖或导入 `@heph/store` 和 `@heph/daemon`。
 - 多 `writer` 并发写入必须自动派生独立子 Thread + 独立 Git Worktree，绝不共享可写目录。
 - `<quoted_room_history>` 栅栏、`maxAutoHops = 5`、`handedOff` 幂等、人类 Stop 截断链、`systemPrompt` 边界转义全部严格保持。
 - 严格遵循 **90% 纯净黑白灰 + `0.5px` 发丝影 + 18 色莫兰迪语义色板 + `Inter`/`JetBrains Mono` + 仅 `zh-CN`/`en` 双语 + 所有 `<input>`/`<textarea>` 守卫 CJK IME 回车（`isImeCompositionKey`）**。
@@ -55,9 +55,9 @@
 
 | 方案 | 概述 | 权衡 | 结论 |
 | :--- | :--- | :--- | :---: |
-| **方案 1（已拍板）：SQLite v2 扩展（全局 `agent_templates` + 项目独立 `agent_profiles`）+ Project-First UI** | 保留 `Workspace → Channel → Thread` 引擎；新增 `agent_templates` 表并扩展 `agent_profiles` 承载 `templateId`、`avatar`、`systemPrompt`、`archivedAt`；UI 以 Project（Folder）为一级导航，展开显示全部 Thread。 | 一次干净的 schema v2 迁移与侧栏/路由重构，支持远程 Daemon 与事件溯源同步，完全保留既有协作护栏与 `dsh-synapse` 兼容层。 | **采用** |
+| **方案 1（已拍板）：SQLite v2 扩展（全局 `agent_templates` + 项目独立 `agent_profiles`）+ Project-First UI** | 保留 `Workspace → Channel → Thread` 引擎；新增 `agent_templates` 表并扩展 `agent_profiles` 承载 `templateId`、`avatar`、`systemPrompt`、`archivedAt`；UI 以 Project（Folder）为一级导航，展开显示全部 Thread。 | 一次干净的 schema v2 迁移与侧栏/路由重构，支持远程 Daemon 与事件溯源同步，完全保留既有协作护栏。 | **采用** |
 | 方案 2：全局角色库存本地 JSON 文件 | 不建表，写 `~/.heph-work/templates.json`，项目侧仍只改 `agent_profiles`。 | 少一张表，但在远程 Daemon 模式与多端同步下裂成两套真相源，违背事件溯源纪律。 | 放弃 |
-| 方案 3：删除 `channels` 表，强绑定 `1 Project = 1 Thread` | 重写 `packages/store`、`channel-bus`、`dsh-compat`。 | 改动面放大 5 倍，且失去未来多专题房扩展弹性。 | 放弃 |
+| 方案 3：删除 `channels` 表，强绑定 `1 Project = 1 Thread` | 重写 `packages/store`、`channel-bus`。 | 改动面放大 5 倍，且失去未来多专题房扩展弹性。 | 放弃 |
 
 ---
 
