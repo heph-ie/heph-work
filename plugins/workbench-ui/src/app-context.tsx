@@ -646,9 +646,10 @@ export function AppProvider({
 
   const navigate = useCallback(
     (next: MainRoute) => {
+      nav?.closeMainView()
       routeStore.set(() => next)
     },
-    [routeStore],
+    [nav, routeStore],
   )
 
   const value = useMemo<AppContextValue>(

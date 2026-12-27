@@ -1,4 +1,5 @@
-interface DesktopBridge {
+export interface HephDesktopBridge {
+  restartDaemon?: () => Promise<{ url: string; token: string }>
   platform?: string
   isDesktop?: boolean
 }
@@ -9,11 +10,15 @@ interface DesktopBridge {
  * Checks the preload bridge first and falls back to the Electron macOS UA string.
  */
 export function isMacDesktop(): boolean {
-  const bridge = (globalThis as { __HEPH_DESKTOP__?: DesktopBridge })
-    .__HEPH_DESKTOP__
+  const bridge = getDesktopBridge()
   if (bridge !== undefined) {
     return bridge.isDesktop === true && bridge.platform === "darwin"
   }
   const ua = typeof navigator !== "undefined" ? (navigator.userAgent ?? "") : ""
   return ua.includes("Electron/") && ua.includes("Macintosh")
+}
+
+export function getDesktopBridge(): HephDesktopBridge | undefined {
+  return (globalThis as { __HEPH_DESKTOP__?: HephDesktopBridge })
+    .__HEPH_DESKTOP__
 }

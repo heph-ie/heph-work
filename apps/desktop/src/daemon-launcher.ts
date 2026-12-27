@@ -199,7 +199,6 @@ export class DaemonLauncher {
   > &
     Pick<DaemonLauncherOptions, "profilesDir" | "daemonEntry">
   readonly #fetch: typeof fetch
-  #recordedPid: number | null = null
 
   constructor(opts: DaemonLauncherOptions) {
     this.#opts = {
@@ -264,15 +263,11 @@ export class DaemonLauncher {
 
     if (token !== "" && (await this.probeHealth(token))) {
       // Adopt the running daemon; do NOT own its lifecycle.
-      if (state !== null && state.url === this.url) {
-        this.#recordedPid = state.pid
-      }
-      this.#writeState({
-        url: this.url,
-        pid: state?.pid ?? null,
-        port: this.#opts.port,
-      })
-      return { url: this.url, token, pid: state?.pid ?? null, reattached: true }
+      const pid =
+        state?.url === this.url && state.port === this.#opts.port
+          ? state.pid
+          : null
+      return { url: this.url, token, pid, reattached: true }
     }
 
     if (token === "") {
@@ -294,15 +289,22 @@ export class DaemonLauncher {
     return { url: this.url, token, pid, reattached: false }
   }
 
-  /**
-   * Explicit lifecycle teardown (tests / tray quit). The detached
-   * daemon survives window close/refresh because nothing else calls
-   * this.
-   */
+  async restartDaemon(): Promise<DaemonAttachResult> {
+    await this.stopDaemon()
+    return await this.ensureDaemon()
+  }
+
   async stopDaemon(): Promise<void> {
     const state = this.#readState()
-    const pid = state?.pid ?? this.#recordedPid
-    if (pid === null || pid === undefined) {
+    const pid = state?.pid
+    if (
+      state?.url !== this.url ||
+      state.port !== this.#opts.port ||
+      typeof pid !== "number" ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 1 ||
+      pid === process.pid
+    ) {
       return
     }
     try {
@@ -357,7 +359,6 @@ export class DaemonLauncher {
         env: buildDaemonEnv(process.env),
       })
       child.unref()
-      this.#recordedPid = child.pid ?? null
       this.#writeState({
         url: this.url,
         pid: child.pid ?? null,

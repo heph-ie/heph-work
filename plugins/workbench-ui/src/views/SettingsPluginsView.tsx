@@ -1,5 +1,6 @@
 import {
   Button,
+  Dialog,
   EmptyState,
   Field,
   Input,
@@ -7,6 +8,7 @@ import {
   StatusBadge,
   type StatusKind,
   SurfaceCard,
+  Switch,
   Textarea,
 } from "@heph/ui"
 import {
@@ -18,6 +20,9 @@ import {
 } from "react"
 import { useApp } from "../app-context.js"
 import type { SettingsPanelSpec } from "../client-kernel.js"
+import { DirectoryPicker } from "../components/DirectoryPicker.js"
+import { useStore } from "../hooks.js"
+import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
@@ -28,6 +33,14 @@ export type PluginsViewTab = "plugins" | "mcp" | "clis"
 interface HostPluginEntry {
   id: string
   enabled: boolean
+  bundled?: boolean
+  status?: "active" | "disabled" | "error"
+  error?: string
+  dir?: string
+  source?: string
+  version?: string
+  adoptedBy?: string
+  pendingRestart?: boolean
 }
 
 interface McpServerEntry {
@@ -50,14 +63,17 @@ interface PresetProbeResult {
 /**
  * Plugins, MCP Servers & ACP CLIs view: segmented tabs over `plugin.list`,
  * `mcp.list` (env secrets explicitly stripped), and `acp.probePresets` with
- * a `Re-probe` button and read-only right detail panel.
+ * a `Re-probe` button.
  */
 export function SettingsPluginsView({
   initialTab = "plugins",
 }: {
   initialTab?: PluginsViewTab
 }) {
-  const { client, t, toast } = useApp()
+  const { client, stores, t, toast } = useApp()
+  const clientErrors = new Map(
+    Object.entries(useStore(stores.clientPluginErrors)),
+  )
   const [tab, setTab] = useState<PluginsViewTab>(initialTab)
   const [hostPlugins, setHostPlugins] = useState<HostPluginEntry[] | null>(null)
   const [mcpServers, setMcpServers] = useState<McpServerEntry[] | null>(null)
@@ -219,6 +235,107 @@ export function SettingsPluginsView({
       env,
     })
   }
+  const [installOpen, setInstallOpen] = useState(false)
+  const [spec, setSpec] = useState("")
+  const [installError, setInstallError] = useState("")
+  const picker = useRef<HTMLDivElement>(null)
+  const [pluginBusy, setPluginBusy] = useState(false)
+  const [pendingRestartBanner, setPendingRestartBanner] = useState(false)
+  const [restarting, setRestarting] = useState(false)
+  const blocked = pluginBusy || restarting
+
+  async function changePlugin(
+    method: "plugin.install" | "plugin.setEnabled" | "plugin.remove",
+    params: { spec: string } | { id: string; enabled?: boolean },
+  ) {
+    if (blocked) return
+    setPluginBusy(true)
+    setTabError("plugins", null)
+    setInstallError("")
+    try {
+      const result = await client.call<{ id: string; requiresRestart: true }>(
+        method,
+        params,
+      )
+      setPendingRestartBanner(true)
+      if (method === "plugin.install") {
+        setInstallOpen(false)
+        setSelectedId(result.id)
+      }
+      showSettingsSaved(toast, t.saved)
+      try {
+        setHostPlugins(await client.call<HostPluginEntry[]>("plugin.list"))
+      } catch (error) {
+        setTabError("plugins", String(error))
+      }
+    } catch (error) {
+      if (method === "plugin.install") setInstallError(String(error))
+      else setTabError("plugins", String(error))
+    } finally {
+      setPluginBusy(false)
+    }
+  }
+
+  async function restartDaemon() {
+    setRestarting(true)
+    setTabError("plugins", null)
+    try {
+      const bridge = getDesktopBridge()
+      if (bridge?.restartDaemon) {
+        await bridge.restartDaemon()
+        return
+      }
+      const result = await client.call<{ restarting: boolean }>(
+        "daemon.restart",
+        {},
+      )
+      if (result.restarting) {
+        const deadline = Date.now() + 15000
+        while (Date.now() + 500 < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 500))
+          let timer: ReturnType<typeof setTimeout> | undefined
+          try {
+            const health = await Promise.race([
+              client.call<{ status?: string; ok?: boolean }>("daemon.health"),
+              new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), deadline - Date.now())
+              }),
+            ])
+            if (health?.status === "ok" || health?.ok) {
+              window.location.reload()
+              return
+            }
+          } catch {
+            // The socket may be unavailable while heph-workd starts.
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+      }
+      setTabError("plugins", t.manualRestart)
+    } catch (error) {
+      setTabError("plugins", String(error))
+    } finally {
+      setRestarting(false)
+    }
+  }
+
+  function pluginBadge(plugin: HostPluginEntry) {
+    if (
+      plugin.status === "error" ||
+      (plugin.enabled !== false && clientErrors.has(plugin.id))
+    )
+      return <StatusBadge kind="failed" label={t.pluginError} />
+    if (plugin.pendingRestart)
+      return <StatusBadge kind="needs-you" label={t.restartRequired} />
+    return (
+      <StatusBadge
+        kind={plugin.enabled ? "done" : "idle"}
+        label={plugin.enabled ? t.enabled : t.disabled}
+      />
+    )
+  }
+
   function switchTab(next: PluginsViewTab) {
     setTab(next)
     setSelectedId(null)
@@ -246,6 +363,8 @@ export function SettingsPluginsView({
         hostPlugins?.[0] ??
         null)
       : null
+  const selectedClientError =
+    selectedPlugin && clientErrors.get(selectedPlugin.id)
   const selectedMcp =
     tab === "mcp"
       ? (mcpServers?.find(
@@ -267,7 +386,21 @@ export function SettingsPluginsView({
       id="settings-plugins-view"
       title={t.pluginsAndMcp}
       actions={
-        tab === "clis" ? (
+        tab === "plugins" ? (
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={blocked || hostPlugins === null}
+            data-testid="install-plugin-button"
+            onClick={() => {
+              setSpec("")
+              setInstallError("")
+              setInstallOpen(true)
+            }}
+          >
+            + {t.installPlugin}
+          </Button>
+        ) : tab === "clis" ? (
           <Button
             data-testid="acp-reprobe-button"
             loading={probing}
@@ -353,66 +486,128 @@ export function SettingsPluginsView({
           )}
         </>
       )}
+      {installOpen && (
+        <Dialog
+          open
+          size="md"
+          title={t.installPlugin}
+          closeLabel={t.close}
+          onClose={() => {
+            if (!pluginBusy) setInstallOpen(false)
+          }}
+          footer={
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pluginBusy}
+                onClick={() => setInstallOpen(false)}
+              >
+                {t.cancel}
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                data-testid="install-plugin-submit"
+                disabled={!spec.trim()}
+                loading={pluginBusy}
+                onClick={() =>
+                  void changePlugin("plugin.install", { spec: spec.trim() })
+                }
+              >
+                {t.install}
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-3">
+            <Field label={t.pluginSource} description={t.pluginSourceHint}>
+              <Input
+                data-testid="install-plugin-spec"
+                placeholder="https://github.com/owner/repo.git, npm:pkg, or /path/to/plugin"
+                value={spec}
+                disabled={pluginBusy}
+                onChange={(event) => setSpec(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter") return
+                  event.preventDefault()
+                  if (!isImeCompositionKey(event) && spec.trim())
+                    void changePlugin("plugin.install", { spec: spec.trim() })
+                }}
+              />
+            </Field>
+            {/* DirectoryPicker owns navigation and exposes only its internal trigger. */}
+            <Button
+              className="self-start"
+              size="sm"
+              variant="secondary"
+              disabled={pluginBusy}
+              data-testid="install-plugin-browse"
+              onClick={() =>
+                picker.current
+                  ?.querySelector<HTMLButtonElement>(
+                    '[data-testid="dir-picker-browse"]',
+                  )
+                  ?.click()
+              }
+            >
+              {t.browseFolder}
+            </Button>
+            <div ref={picker} className="[&>div>div:first-child]:hidden">
+              <DirectoryPicker
+                inputClassName="hidden"
+                inputTestId="dir-picker-path"
+                value={/^(https?:|npm:)/.test(spec) ? "" : spec}
+                onChange={setSpec}
+                disabled={pluginBusy}
+              />
+            </div>
+            {installError && (
+              <div
+                role="alert"
+                className="break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-status-fail-fg"
+              >
+                {installError}
+              </div>
+            )}
+          </div>
+        </Dialog>
+      )}
+      {tab === "plugins" &&
+        (pendingRestartBanner ||
+          hostPlugins?.some((plugin) => plugin.pendingRestart)) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[13px] text-status-warn-fg">
+            {t.pluginRestartBanner}
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="restart-daemon-button"
+              loading={restarting}
+              disabled={blocked}
+              onClick={() => void restartDaemon()}
+            >
+              {restarting ? t.restartingDaemon : t.restartDaemon}
+            </Button>
+          </div>
+        )}
+      {tab === "plugins" &&
+        hostPlugins &&
+        Array.from(clientErrors, ([id, message]) =>
+          hostPlugins.some((plugin) => plugin.id === id) ? null : (
+            <div
+              key={id}
+              role="alert"
+              className="break-words rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-xs text-status-fail-fg"
+            >
+              {id} · {t.pluginClientError} · {message}
+            </div>
+          ),
+        )}
       {activeError ? (
         <div
           className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
           data-testid="plugins-tab-error"
         >
-          {tab === "mcp" && (
-            <>
-              <div>
-                <Button
-                  size="sm"
-                  data-testid="add-mcp-server-button"
-                  onClick={() => setAdding(!adding)}
-                >
-                  {adding ? t.cancel : `+ ${t.addMcpServer}`}
-                </Button>
-              </div>
-              {adding && (
-                <form
-                  autoComplete="off"
-                  className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline"
-                  onKeyDownCapture={(e) => {
-                    if (isImeCompositionKey(e)) {
-                      e.stopPropagation()
-                      if (e.key === "Enter") e.preventDefault()
-                    }
-                  }}
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    add(e.currentTarget)
-                  }}
-                >
-                  {[
-                    ["id", t.mcpServerId],
-                    ["command", t.mcpServerCommand],
-                    ["args", t.mcpServerArgs],
-                  ].map(([name, label]) => (
-                    <Field key={name} label={label}>
-                      <Input
-                        className="mt-1 font-mono"
-                        name={name}
-                        required={name !== "args"}
-                      />
-                    </Field>
-                  ))}
-                  <Field label={t.mcpServerEnv}>
-                    <Textarea
-                      className="mt-1 font-mono"
-                      spellCheck={false}
-                      name="env"
-                    />
-                  </Field>
-                  <div>
-                    <Button size="sm" loading={busy} type="submit">
-                      {t.save}
-                    </Button>
-                  </div>
-                </form>
-              )}
-            </>
-          )}
           {activeError}
         </div>
       ) : null}
@@ -444,10 +639,12 @@ export function SettingsPluginsView({
                     <span className="truncate font-mono text-[13px] font-medium text-ink-primary">
                       {plugin.id}
                     </span>
-                    <StatusBadge
-                      kind={plugin.enabled ? "done" : "idle"}
-                      label={plugin.enabled ? t.enabled : t.disabled}
-                    />
+                    {plugin.version && (
+                      <span className="mx-2 mr-auto text-[12px] text-ink-muted">
+                        {plugin.version}
+                      </span>
+                    )}
+                    {pluginBadge(plugin)}
                   </button>
                 )
               })
@@ -564,11 +761,73 @@ export function SettingsPluginsView({
               </div>
               <div className="flex items-center justify-between text-[12px]">
                 <span className="text-ink-muted">{t.statusLabel}</span>
-                <StatusBadge
-                  kind={selectedPlugin.enabled ? "done" : "idle"}
-                  label={selectedPlugin.enabled ? t.enabled : t.disabled}
-                />
+                {pluginBadge(selectedPlugin)}
               </div>
+              <dl className="space-y-2 text-[12px]">
+                {[
+                  [t.pluginVersionLabel, selectedPlugin.version],
+                  [t.pluginSourceLabel, selectedPlugin.source],
+                  [t.pluginPathLabel, selectedPlugin.dir],
+                  [t.pluginAdapterLabel, selectedPlugin.adoptedBy],
+                ].map(
+                  ([label, value]) =>
+                    value && (
+                      <div key={label}>
+                        <dt className="text-ink-muted">{label}</dt>
+                        <dd className="break-all font-mono">{value}</dd>
+                      </div>
+                    ),
+                )}
+              </dl>
+              {(selectedPlugin.error || selectedClientError != null) && (
+                <div
+                  data-testid="plugin-error-detail"
+                  role="alert"
+                  className="whitespace-pre-wrap break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-[12px] text-status-fail-fg"
+                >
+                  {selectedPlugin.error}
+                  {selectedClientError != null && (
+                    <div>
+                      {t.pluginClientError} · {selectedClientError}
+                    </div>
+                  )}
+                </div>
+              )}
+              {selectedPlugin.bundled ? (
+                <StatusBadge kind="idle" label={t.pluginBuiltIn} />
+              ) : (
+                <>
+                  <div className="flex items-center justify-between text-[13px]">
+                    {t.enabled}
+                    <Switch
+                      testId={`plugin-toggle-${selectedPlugin.id}`}
+                      ariaLabel={t.enabled}
+                      checked={selectedPlugin.enabled}
+                      disabled={blocked}
+                      onChange={(enabled) =>
+                        void changePlugin("plugin.setEnabled", {
+                          id: selectedPlugin.id,
+                          enabled,
+                        })
+                      }
+                    />
+                  </div>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={restarting}
+                    loading={pluginBusy}
+                    data-testid={`plugin-remove-${selectedPlugin.id}`}
+                    onClick={() =>
+                      void changePlugin("plugin.remove", {
+                        id: selectedPlugin.id,
+                      })
+                    }
+                  >
+                    {t.removePlugin}
+                  </Button>
+                </>
+              )}
             </div>
           ) : tab === "mcp" && selectedMcp ? (
             <div className="flex flex-col gap-3">

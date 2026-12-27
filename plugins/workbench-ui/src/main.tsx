@@ -34,13 +34,15 @@ interface ClientPluginEntryDto {
  * authenticated URL and mounted as a Cordis component on the shared
  * client kernel, receiving the workbench client/stores/nav/layout via
  * its plugin config. Failures isolate per entry and never break the
- * shell. DSH-agnostic: ids and URLs are opaque here.
+ * shell. Plugin ids and URLs are opaque here.
  */
-async function loadClientPlugins(
+export async function loadClientPlugins(
   kernel: ClientKernel,
   client: DaemonRpcClient,
   stores: WorkbenchStores,
+  isCurrent: () => boolean,
 ): Promise<void> {
+  stores.clientPluginErrors.set(() => ({}))
   let entries: ClientPluginEntryDto[]
   try {
     entries = await client.call<ClientPluginEntryDto[]>("plugin.clientEntries")
@@ -48,8 +50,20 @@ async function loadClientPlugins(
     return
   }
   const { endpoint } = stores.daemon.getSnapshot()
-  if (endpoint === null) return
+  if (!isCurrent() || endpoint === null) return
   for (const entry of entries) {
+    function report(error: unknown) {
+      if (!isCurrent()) return
+      // Browser import errors can include the authenticated module URL.
+      const message = (
+        error instanceof Error ? error.message : String(error)
+      ).replace(/([?&]token=)[^&#\s]*/gi, "$1[redacted]")
+      console.error(`client plugin "${entry.id}" failed to mount`, message)
+      stores.clientPluginErrors.set((prev) => ({
+        ...prev,
+        [entry.id]: message,
+      }))
+    }
     try {
       // Fully dynamic: the daemon decides what loads; Vite must leave
       // the specifier untouched.
@@ -60,8 +74,12 @@ async function loadClientPlugins(
         default?: unknown
         apply?: unknown
       }
+      if (!isCurrent()) return
       const apply =
-        (mod.default as { apply?: unknown } | undefined)?.apply ?? mod.apply
+        typeof mod.default === "function"
+          ? mod.default
+          : ((mod.default as { apply?: unknown } | undefined)?.apply ??
+            mod.apply)
       if (typeof apply !== "function") {
         throw new Error(`client plugin "${entry.id}" exposes no apply()`)
       }
@@ -74,15 +92,16 @@ async function loadClientPlugins(
         nav: kernel.nav,
         shellLayout: kernel.shellLayout,
       }
-      kernel.ctx.plugin(
+      const fiber = kernel.ctx.plugin(
         {
           name: entry.id,
           apply: apply as (ctx: unknown, config: unknown) => unknown,
         },
-        [config] as never[],
+        config,
       )
+      void Promise.resolve(fiber).catch(report)
     } catch (error) {
-      console.error(`client plugin "${entry.id}" failed to mount`, error)
+      report(error)
     }
   }
 }
@@ -166,7 +185,12 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
               }
             }
           }
-          return loadClientPlugins(kernel, client, stores)
+          return loadClientPlugins(
+            kernel,
+            client,
+            stores,
+            () => gen === hydrateGen,
+          )
         })
         .catch(() => {
           if (gen !== hydrateGen) return

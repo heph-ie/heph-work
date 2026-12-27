@@ -1,0 +1,208 @@
+/** @vitest-environment jsdom */
+
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
+import { afterEach, expect, it, vi } from "vitest"
+import { AppProvider } from "../app-context.js"
+import { createToastController } from "../primitives/Toaster.js"
+import type { DaemonRpcClient } from "../rpc-client.js"
+import { createWorkbenchStores } from "../stores.js"
+import { SettingsPluginsView } from "./SettingsPluginsView.js"
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  localStorage.clear()
+})
+
+const core = { id: "core", enabled: true, bundled: true }
+const user = { id: "sample", enabled: true }
+async function mount(
+  entries: (typeof user & Record<string, unknown>)[] = [core],
+  stores = createWorkbenchStores(),
+) {
+  let plugins = entries
+  const call = vi.fn(async (method: string, params?: { enabled: boolean }) => {
+    switch (method) {
+      case "plugin.list":
+        return plugins
+      case "plugin.install":
+        plugins = [...plugins, user]
+        return { ...user, requiresRestart: true }
+      case "plugin.setEnabled":
+        plugins = [core, { ...user, enabled: Boolean(params?.enabled) }]
+        return { ...plugins[1], requiresRestart: true }
+      case "plugin.remove":
+        plugins = [core]
+        return { id: user.id, removed: true, requiresRestart: true }
+      case "daemon.restart":
+        return { ok: false, restarting: false }
+      case "fs.listDirs":
+        return {
+          currentPath: "/",
+          parentPath: null,
+          dirs: [{ name: "sample", path: "/sample", isGit: false }],
+        }
+      default:
+        return []
+    }
+  })
+  render(
+    <AppProvider
+      client={{ call } as unknown as DaemonRpcClient}
+      stores={stores}
+      toast={createToastController()}
+      initialLocale="en"
+    >
+      <SettingsPluginsView />
+    </AppProvider>,
+  )
+  await screen.findByTestId("plugin-row-core")
+  return call
+}
+
+const click = (id: string) => fireEvent.click(screen.getByTestId(id))
+
+it("installs a spec, refreshes the list and selects the new plugin", async () => {
+  const call = await mount()
+  click("install-plugin-button")
+  const input = screen.getByTestId("install-plugin-spec")
+  fireEvent.change(input, { target: { value: " npm:sample " } })
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
+  expect(call).not.toHaveBeenCalledWith("plugin.install", expect.anything())
+  click("install-plugin-submit")
+  await screen.findByTestId("plugin-toggle-sample")
+  expect(call).toHaveBeenCalledWith("plugin.install", { spec: "npm:sample" })
+  expect(
+    call.mock.calls.filter(([method]) => method === "plugin.list"),
+  ).toHaveLength(2)
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(screen.getByTestId("restart-daemon-button")).toBeTruthy()
+})
+
+it("browses daemon folders and keeps the chosen path on install failure", async () => {
+  const call = await mount()
+  click("install-plugin-button")
+  click("install-plugin-browse")
+  fireEvent.click(await screen.findByTestId("dir-entry-sample"))
+  call.mockRejectedValueOnce(new Error("Missing manifest"))
+  click("install-plugin-submit")
+  expect(await screen.findByText(/Missing manifest/)).toBeTruthy()
+  expect(call).toHaveBeenCalledWith("plugin.install", { spec: "/sample" })
+  expect(screen.getByTestId("install-plugin-spec").getAttribute("value")).toBe(
+    "/sample",
+  )
+})
+
+it("protects core plugins and refreshes after toggling and removing user plugins", async () => {
+  const call = await mount([core, user])
+  expect(screen.getByText("Built-in")).toBeTruthy()
+  expect(screen.queryByTestId("plugin-toggle-core")).toBeNull()
+  expect(screen.queryByTestId("plugin-remove-core")).toBeNull()
+  click("plugin-row-sample")
+  click("plugin-toggle-sample")
+  expect(call).toHaveBeenCalledWith("plugin.setEnabled", {
+    id: "sample",
+    enabled: false,
+  })
+  await waitFor(() =>
+    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe(
+      "false",
+    ),
+  )
+  click("plugin-remove-sample")
+  expect(call).toHaveBeenCalledWith("plugin.remove", { id: "sample" })
+  await waitFor(() =>
+    expect(screen.queryByTestId("plugin-row-sample")).toBeNull(),
+  )
+})
+
+it("shows the load failure and plugin metadata in the detail panel", async () => {
+  await mount([
+    core,
+    {
+      ...user,
+      status: "error",
+      error: "Invalid entry",
+      version: "1.2",
+      dir: "/local",
+      source: "npm:sample",
+      adoptedBy: "adapter",
+    },
+  ])
+  click("plugin-row-sample")
+  const panel = within(screen.getByTestId("plugins-detail-panel"))
+  expect(panel.getByTestId("plugin-error-detail").textContent).toBe(
+    "Invalid entry",
+  )
+  for (const value of ["1.2", "/local", "npm:sample", "adapter"])
+    expect(panel.getByText(value)).toBeTruthy()
+})
+
+it("uses the desktop restart bridge", async () => {
+  const restartDaemon = vi.fn(async () => ({ url: "local", token: "fresh" }))
+  vi.stubGlobal("__HEPH_DESKTOP__", { restartDaemon })
+  const call = await mount([{ ...core, pendingRestart: true }])
+  click("restart-daemon-button")
+  await waitFor(() => expect(restartDaemon).toHaveBeenCalledOnce())
+  expect(call).not.toHaveBeenCalledWith("daemon.restart", {})
+})
+
+it("requests web restart and explains manual recovery when unavailable", async () => {
+  const call = await mount([{ ...core, pendingRestart: true }])
+  click("restart-daemon-button")
+  expect(call).toHaveBeenCalledWith("daemon.restart", {})
+  expect(await screen.findByText(/restart heph-workd manually/)).toBeTruthy()
+})
+
+it("reacts to browser failures and clears them on daemon switch", async () => {
+  const stores = createWorkbenchStores()
+  await mount([core, { ...user, status: "active" }], stores)
+  click("plugin-row-sample")
+  const row = within(screen.getByTestId("plugin-row-sample"))
+  expect(row.getByText("Enabled")).toBeTruthy()
+  act(() =>
+    stores.clientPluginErrors.set(() => ({
+      sample: "Mount rejected",
+      extra: "Import failed",
+    })),
+  )
+  expect(row.getByText("Error")).toBeTruthy()
+  expect(row.queryByText("Enabled")).toBeNull()
+  expect(screen.getByTestId("plugin-error-detail").textContent).toContain(
+    "Mount rejected",
+  )
+  expect(screen.getByText(/extra.*Import failed/)).toBeTruthy()
+  act(() => stores.resetEphemeral())
+  expect(row.getByText("Enabled")).toBeTruthy()
+  expect(screen.queryByTestId("plugin-error-detail")).toBeNull()
+  expect(screen.queryByText(/Import failed/)).toBeNull()
+})
+
+it("keeps daemon failures and disabled badges when clients fail", async () => {
+  const stores = createWorkbenchStores()
+  stores.clientPluginErrors.set(() => ({
+    core: "Client failed",
+    sample: "Stale failure",
+  }))
+  await mount(
+    [
+      { ...core, status: "error", error: "Host failed" },
+      { ...user, enabled: false },
+    ],
+    stores,
+  )
+  const detail = screen.getByTestId("plugin-error-detail").textContent
+  expect(detail).toContain("Host failed")
+  expect(detail).toContain("Client failed")
+  expect(
+    within(screen.getByTestId("plugin-row-sample")).getByText("Disabled"),
+  ).toBeTruthy()
+})

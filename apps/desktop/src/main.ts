@@ -1,6 +1,6 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { app, BrowserWindow, dialog, Menu, shell } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
 import { DaemonLauncher, defaultDaemonHomeDir } from "./daemon-launcher.js"
 import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
 
@@ -9,8 +9,7 @@ import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
  * refreshing or restarting it must never interrupt daemon-hosted turns,
  * PTYs or CLI processes. The daemon is detached and adopted, never
  * owned. Red Line #5: window close and normal quit keep the daemon
- * alive on ALL platforms; only the explicit "Quit & Stop Daemon" menu
- * action tears it down.
+ * alive on ALL platforms. Stopping or restarting requires explicit action.
  */
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -32,7 +31,6 @@ function buildMenu(): void {
         { role: "about" },
         { type: "separator" },
         {
-          // The only daemon-stopping path: an explicit user action.
           label: "Quit & Stop Daemon",
           click: () => {
             void quitAndStopDaemon(launcher, app)
@@ -93,6 +91,37 @@ async function createWindow(): Promise<void> {
 }
 
 app.whenReady().then(() => {
+  let restarting: Promise<{ url: string; token: string }> | undefined
+  ipcMain.handle("heph:restart-daemon", async (event) => {
+    const win = mainWindow
+    if (
+      !win ||
+      win.isDestroyed() ||
+      event.sender !== win.webContents ||
+      event.senderFrame !== win.webContents.mainFrame ||
+      new URL(win.webContents.getURL()).origin !== launcher.url
+    ) {
+      throw new Error("Unexpected daemon restart caller")
+    }
+    restarting ??= launcher
+      .restartDaemon()
+      .then(({ url, token }) => {
+        setTimeout(() => {
+          restarting = undefined
+          if (!win.isDestroyed() && win === mainWindow) {
+            void win
+              .loadURL(`${url}/?token=${encodeURIComponent(token)}`)
+              .catch(console.error)
+          }
+        }, 50)
+        return { url, token }
+      })
+      .catch((error) => {
+        restarting = undefined
+        throw error
+      })
+    return restarting
+  })
   buildMenu()
   void createWindow()
   app.on("activate", () => {

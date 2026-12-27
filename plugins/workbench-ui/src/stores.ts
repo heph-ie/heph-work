@@ -115,6 +115,7 @@ function removeById<T extends { id: string }>(
  * `DaemonRpcClient`.
  */
 export interface WorkbenchStores {
+  clientPluginErrors: Store<Record<string, string>>
   daemon: Store<DaemonSnapshot>
   workspace: Store<readonly Workspace[]>
   agentTemplate: Store<readonly AgentTemplate[]>
@@ -137,6 +138,7 @@ export interface WorkbenchStores {
 const EMPTY_ENTITIES: readonly never[] = Object.freeze([])
 
 export function createWorkbenchStores(): WorkbenchStores {
+  const clientPluginErrors = createStore<Record<string, string>>({})
   const workspace = createStore<readonly Workspace[]>(EMPTY_ENTITIES)
   const agentTemplate = createStore<readonly AgentTemplate[]>(EMPTY_ENTITIES)
   const agent = createStore<readonly AgentProfile[]>(EMPTY_ENTITIES)
@@ -374,6 +376,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   }
 
   function resetEphemeral(): void {
+    clientPluginErrors.set(() => ({}))
     workspace.set(() => EMPTY_ENTITIES)
     agentTemplate.set(() => EMPTY_ENTITIES)
     agent.set(() => EMPTY_ENTITIES)
@@ -391,6 +394,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   }
 
   return {
+    clientPluginErrors,
     daemon: createStore<DaemonSnapshot>({
       endpoint: null,
       state: "idle",

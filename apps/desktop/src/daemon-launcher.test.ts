@@ -62,6 +62,26 @@ describe("Electron thin shell DaemonLauncher", () => {
     expect(entry.endsWith(path.join("dist", "cli.js"))).toBe(true)
   })
 
+  it("restarts the recorded daemon on a new healthy PID", {
+    timeout: 130_000,
+  }, async () => {
+    const launcher = new DaemonLauncher({
+      homeDir: tmpHome(),
+      port: 41_000 + Math.floor(Math.random() * 2_000),
+    })
+    launchers.push(launcher)
+    const first = await launcher.ensureDaemon()
+    expect(first.pid).toBeGreaterThan(1)
+    const next = await launcher.restartDaemon()
+    expect(next.reattached).toBe(false)
+    expect(next.pid).toBeGreaterThan(1)
+    expect(next.pid).not.toBe(first.pid)
+    expect(() => process.kill(first.pid as number, 0)).toThrow(
+      expect.objectContaining({ code: "ESRCH" }),
+    )
+    expect(await launcher.probeHealth(next.token)).toBe(true)
+  })
+
   it("spawns one detached daemon, reattaches instead of double-spawning, and survives window close", {
     timeout: 120_000,
   }, async () => {
