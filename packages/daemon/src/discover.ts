@@ -33,8 +33,16 @@ interface Remote {
 }
 
 type Manifest = Record<string, unknown>
+interface ManifestCache {
+  schemaVersion: 2
+  time: number
+  manifest: Manifest
+  companionFiles: Record<string, string>
+}
+
 type Catalog = Record<string, { time: number; entries: RawCatalogEntry[] }>
 
+const packageVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/
 const ttl = 60 * 60 * 1000
 const sourceSchema = z.object({
   id: z.string().trim().min(1),
@@ -146,6 +154,37 @@ function manifestUrls({ npm, repo }: Remote) {
     (branch) =>
       `https://raw.githubusercontent.com${slug}/${branch}/package.json`,
   )
+}
+
+function companionBase(remote: Remote, url: string, manifest: Manifest) {
+  if (remote.npm) {
+    const version = field(manifest.version)
+    if (!version || !packageVersion.test(version)) return
+    if (!/^(?:@[\w-][\w.-]*\/)?[\w-][\w.-]*$/.test(remote.npm)) return
+    return `https://unpkg.com/${remote.npm}@${version}/`
+  }
+  if (new URL(url).origin === "https://raw.githubusercontent.com")
+    return new URL(".", url).href
+}
+
+async function readCompanion(response: Response) {
+  if (!response.ok || !response.body) return
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done)
+      return new TextDecoder("utf-8", { fatal: true }).decode(
+        Buffer.concat(chunks),
+      )
+    size += value.byteLength
+    if (size > 64 * 1024) {
+      await reader.cancel()
+      return
+    }
+    chunks.push(value)
+  }
 }
 
 function nativeAssessment(manifest: Manifest): PluginCompatibilityAssessment {
@@ -270,21 +309,71 @@ export class PluginDiscovery {
     )
   }
 
+  private async fetchCompanions(
+    remote: Remote,
+    url: string,
+    manifest: Manifest,
+    warnings: string[],
+  ) {
+    const files: Record<string, string> = Object.create(null)
+    const base = companionBase(remote, url, manifest)
+    if (!base) return files
+    const paths = new Set<string>()
+    for (const adapter of this.adapters) {
+      try {
+        for (const file of adapter.remoteCompanionFiles?.(manifest) ?? [])
+          paths.add(file)
+      } catch (error) {
+        warnings.push(`${adapter.id}: ${error}`)
+      }
+    }
+    await Promise.all(
+      [...paths].map(async (file) => {
+        if (typeof file !== "string") return
+        const parts = file.replace(/^\.\//, "").split("/")
+        if (
+          parts.some(
+            (part) =>
+              !/^[\w.@+-]+$/.test(part) || part === "." || part === "..",
+          )
+        )
+          return
+        try {
+          const response = await (this.options.fetchImpl ?? fetch)(
+            base + parts.join("/"),
+            {
+              signal: AbortSignal.timeout(3000),
+              redirect: "error",
+            },
+          )
+          const text = await readCompanion(response)
+          if (text !== undefined) files[file] = text
+        } catch {
+          // Optional files may be absent from the published package.
+        }
+      }),
+    )
+    return files
+  }
+
   private cachedManifest(remote: Remote) {
     if (!remote.npm && !remote.repo) return
-    const cached = readCache<{ time: number; manifest: Manifest }>(
-      this.manifestFile(remote),
+    const cached = readCache<ManifestCache>(this.manifestFile(remote))
+    if (
+      cached?.schemaVersion === 2 &&
+      record(cached.manifest) &&
+      record(cached.companionFiles)
     )
-    if (cached && record(cached.manifest)) return cached
+      return cached
   }
 
   private assessManifest(
-    manifest: Manifest,
+    { manifest, companionFiles }: ManifestCache,
     remote: Remote,
     warnings: string[],
   ) {
     const adapted = this.inspect(
-      (adapter) => adapter.inspectManifest?.(manifest),
+      (adapter) => adapter.inspectManifest?.(manifest, { companionFiles }),
       warnings,
     )
     const assessment =
@@ -302,12 +391,7 @@ export class PluginDiscovery {
     const pkg =
       remote.npm ??
       (assessment.recommendedSpec === `npm:${name}` ? name : undefined)
-    if (
-      pkg &&
-      name === pkg &&
-      version &&
-      /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version)
-    ) {
+    if (pkg && name === pkg && version && packageVersion.test(version)) {
       return { ...assessment, recommendedSpec: `npm:${pkg}@${version}` }
     }
     return assessment
@@ -327,11 +411,11 @@ export class PluginDiscovery {
     }
     const warnings: string[] = []
     const cached = this.cachedManifest(remote)
-    let manifest =
+    let snapshot =
       !input.refresh && cached && Date.now() - cached.time < ttl
-        ? cached.manifest
+        ? cached
         : undefined
-    if (!manifest) {
+    if (!snapshot) {
       const urls = manifestUrls(remote)
       for (const url of urls) {
         try {
@@ -339,26 +423,37 @@ export class PluginDiscovery {
           if (!record(data)) throw new Error("Invalid package manifest")
           if (remote.npm && data.name !== remote.npm)
             throw new Error("Unexpected package name")
-          manifest = data
+          const companionFiles = await this.fetchCompanions(
+            remote,
+            url,
+            data,
+            warnings,
+          )
+          snapshot = {
+            schemaVersion: 2,
+            time: Date.now(),
+            manifest: data,
+            companionFiles,
+          }
           break
         } catch (error) {
           if (url !== urls.at(-1)) continue
           if (!cached) throw error
-          manifest = cached.manifest
+          snapshot = cached
           warnings.push(`Using cached manifest: ${error}`)
         }
       }
-      if (!manifest) throw new Error("Missing package manifest")
-      if (manifest !== cached?.manifest)
-        save(this.manifestFile(remote), { time: Date.now(), manifest })
+      if (!snapshot) throw new Error("Missing package manifest")
+      if (snapshot !== cached) save(this.manifestFile(remote), snapshot)
     }
+    const { manifest } = snapshot
     return {
       manifestSummary: {
         name: field(manifest.name),
         version: field(manifest.version),
         description: field(manifest.description),
       },
-      assessment: this.assessManifest(manifest, remote, warnings),
+      assessment: this.assessManifest(snapshot, remote, warnings),
       ...(warnings.length ? { warnings } : {}),
     }
   }
@@ -427,10 +522,8 @@ export class PluginDiscovery {
           files.size && files.has(path.basename(this.manifestFile(entry)))
             ? this.cachedManifest(entry)
             : undefined
-        const manifest =
-          cached && Date.now() - cached.time < ttl ? cached.manifest : undefined
-        const assessment = manifest
-          ? this.assessManifest(manifest, entry, warnings)
+        const assessment = cached
+          ? this.assessManifest(cached, entry, warnings)
           : !entry.npm && entry.repo
             ? { ...initial, recommendedSpec: entry.repo }
             : initial
@@ -438,7 +531,7 @@ export class PluginDiscovery {
           ({ id, source }) =>
             id === entry.id ||
             id === entry.npm ||
-            id === manifest?.name ||
+            id === cached?.manifest.name ||
             (source &&
               (source === entry.repo || source === assessment.recommendedSpec)),
         )

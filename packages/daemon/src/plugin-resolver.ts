@@ -281,9 +281,10 @@ export interface PluginAdapter {
   inspectCatalogEntry?: (
     entry: RawCatalogEntry,
   ) => PluginCompatibilityAssessment | undefined
+  remoteCompanionFiles?: (manifest: Record<string, unknown>) => string[]
   inspectManifest?: (
     manifest: Record<string, unknown>,
-    context?: { dir?: string },
+    context?: { dir?: string; companionFiles?: Record<string, string> },
   ) => PluginCompatibilityAssessment | undefined
   registerRuntimeHooks?: () => void
   id: string
@@ -315,6 +316,13 @@ export async function discoverPluginAdapters(
         if (typeof mod[key] === "function")
           Object.assign(adapter, { [key]: mod[key] })
       }
+      const companionHook =
+        mod.remoteCompanionFiles ??
+        (typeof mod.inspectManifest === "function"
+          ? Reflect.get(mod.inspectManifest, "remoteCompanionFiles")
+          : undefined)
+      if (typeof companionHook === "function")
+        adapter.remoteCompanionFiles = companionHook
       adapters.push(adapter)
     } catch (error) {
       console.warn(`Could not load plugin adapter ${manifest.name}`, error)

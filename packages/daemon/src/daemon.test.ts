@@ -4,6 +4,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -950,6 +952,7 @@ describe("daemon plugin management", () => {
       }
       export function inspectCatalogEntry() { return { level: "partial" } }
       export function inspectManifest() { return { level: "supported" } }
+      inspectManifest.remoteCompanionFiles = () => ["./services.yml"]
       export default function bridge(ctx, config) {
         ctx.rpc.register({method:"bridge.list",handler:async()=>config.adoptedPlugins})
       }
@@ -975,6 +978,9 @@ describe("daemon plugin management", () => {
     expect(resolved.adapters[0]?.inspectManifest?.({})).toEqual({
       level: "supported",
     })
+    expect(resolved.adapters[0]?.remoteCompanionFiles?.({})).toEqual([
+      "./services.yml",
+    ])
     expect(await rpc(daemon, "bridge.list")).toEqual([{ id: "foreign", dir }])
     expect(await rpc(daemon, "plugin.list")).toContainEqual(
       expect.objectContaining({
@@ -2267,6 +2273,137 @@ describe("daemon commands and plugin discovery", () => {
         },
       ],
     })
+  })
+
+  it("refreshes old manifest caches and re-evaluates cached companion data", async () => {
+    const homeDir = tmpDir("companions-")
+    const npm = "@sample/widget"
+    const manifest = {
+      name: npm,
+      version: "1.2.3",
+      file: "./meta/services.yml",
+    }
+    const requests: string[] = []
+    let level: "supported" | "unsupported" = "unsupported"
+    const daemon = await startTestDaemon({
+      homeDir,
+      adapters: [
+        {
+          id: "sample",
+          component: () => {},
+          canAdoptPlugin: () => false,
+          defaultCatalogSources: () => [
+            { id: "demo", name: "Demo", url: "https://example.org/feed" },
+          ],
+          remoteCompanionFiles: (value) => [String(value.file)],
+          inspectManifest: (_, context) => ({
+            level:
+              context?.companionFiles?.[manifest.file] === "demo"
+                ? level
+                : "unverified",
+          }),
+        },
+      ],
+      fetchImpl: async (url) => {
+        requests.push(String(url))
+        if (String(url).endsWith("/feed")) return Response.json([{ npm }])
+        if (String(url).endsWith("/latest")) return Response.json(manifest)
+        return new Response("demo")
+      },
+    })
+    await rpc(daemon, "plugin.discover")
+    const inspect = () => rpc(daemon, "plugin.inspectRemote", { npm })
+    expect(await inspect()).toMatchObject({
+      assessment: { level: "unsupported" },
+    })
+    const dir = path.join(homeDir, "cache", "plugin-manifests")
+    const file = path.join(dir, readdirSync(dir)[0])
+    const snapshot = () => JSON.parse(readFileSync(file, "utf8"))
+    expect(snapshot()).toEqual({
+      schemaVersion: 2,
+      time: expect.any(Number),
+      manifest,
+      companionFiles: { [manifest.file]: "demo" },
+    })
+    level = "supported"
+    expect(await inspect()).toMatchObject({ assessment: { level } })
+    expect(await rpc(daemon, "plugin.discover")).toMatchObject({
+      entries: [{ assessment: { level } }],
+    })
+    expect(requests).toEqual([
+      "https://example.org/feed",
+      "https://registry.npmjs.org/%40sample%2Fwidget/latest",
+      "https://unpkg.com/@sample/widget@1.2.3/meta/services.yml",
+    ])
+    writeFileSync(file, JSON.stringify({ time: Date.now(), manifest }))
+    expect(await inspect()).toMatchObject({ assessment: { level } })
+    expect(requests.slice(3)).toEqual(requests.slice(1, 3))
+    expect(snapshot().schemaVersion).toBe(2)
+  })
+
+  it("limits companion paths and byte counts on the matching GitHub branch", async () => {
+    const requests: string[] = []
+    const base = "https://raw.githubusercontent.com/example/demo/"
+    const valid = "é".repeat(32768)
+    let files: Record<string, string> | undefined
+    const daemon = await startTestDaemon({
+      adapters: [
+        {
+          id: "sample",
+          component: () => {},
+          canAdoptPlugin: () => false,
+          remoteCompanionFiles: () => [
+            "../other",
+            "a/../b",
+            "/absolute",
+            "https://other.test/file",
+            "C:\\file",
+            "%2e%2e/out",
+            "..\\out",
+            "./ok",
+            "./ok",
+            "large",
+            "missing",
+            "offline",
+          ],
+          inspectManifest: (_, context) => {
+            files = context?.companionFiles
+            return { level: "partial" }
+          },
+        },
+      ],
+      fetchImpl: async (url) => {
+        requests.push(String(url))
+        switch (String(url).slice(base.length)) {
+          case "master/package.json":
+            return Response.json({ name: "demo" })
+          case "master/ok":
+            return new Response(valid)
+          case "master/large":
+            return new Response(`${valid}x`)
+          case "master/offline":
+            throw new Error("offline")
+          default:
+            return new Response(null, { status: 404 })
+        }
+      },
+    })
+    expect(
+      await rpc(daemon, "plugin.inspectRemote", {
+        repo: "https://github.com/example/demo",
+      }),
+    ).toMatchObject({ assessment: { level: "partial" } })
+    expect(files).toEqual({ "./ok": valid })
+    expect(requests).toEqual(
+      [
+        "main/package.json",
+        "master/package.json",
+        "master/ok",
+        "master/large",
+        "master/missing",
+        "master/offline",
+      ].map((file) => base + file),
+    )
   })
 
   it("tries both GitHub branches and checks native manifest entries", async () => {
