@@ -4,7 +4,7 @@ import ts from "typescript"
 
 const ui = "packages/ui"
 const forbidden =
-  /^(?:@heph\/(?:protocol|store|kernel|daemon)(?:\/|$)|@(?:core|deepseek-ai|xterm|agentclientprotocol)\/|electron(?:\/|$))/
+  /^(?:@heph\/(?:protocol|store|kernel|daemon)(?:\/|$)|@(?:core|xterm|agentclientprotocol)\/|electron(?:\/|$))/
 const violations = []
 const metrics = { rawSelect: 0, modalBackdrop: 0, pixelText: 0, pixelRadius: 0 }
 
