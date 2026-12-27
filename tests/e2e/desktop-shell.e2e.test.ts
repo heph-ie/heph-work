@@ -208,9 +208,9 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
         .toBeLessThanOrEqual(1)
     }
     await search.click()
-    await expect(byId("command-menu-backdrop")).toBeVisible()
+    await expect(byId("global-search-modal")).toBeVisible()
     await page.keyboard.press("Escape")
-    await expect(byId("command-menu-backdrop")).toBeHidden()
+    await expect(byId("global-search-modal")).toBeHidden()
     for (const [button, panel] of [
       [inspector, byId("inspector-resize-handle")],
       [terminal, byId("bottom-terminal-drawer")],

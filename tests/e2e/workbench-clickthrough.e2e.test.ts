@@ -60,8 +60,12 @@ async function auditDrawers(page: Page) {
   const inspector = id("resizable-inspector")
   await id("inspector-toggle-button").click()
   await expect(inspector).toBeVisible()
-  for (const name of ["activity", "team", "diff"]) {
+  for (const [name, label] of [
+    ["files", "Files"],
+    ["diff", "Changes"],
+  ] as const) {
     const tab = id(`inspector-rail-${name}`)
+    await expect(tab).toHaveAccessibleName(label)
     await tab.click()
     await expect(tab).toHaveAttribute("aria-selected", "true")
   }
@@ -126,13 +130,11 @@ async function auditSettings(page: Page) {
   await expect(html).toHaveAttribute("lang", "en")
   await expect(html).not.toHaveAttribute("data-theme")
 
-  await visit("chat")
   const chat = ["⌘ / Ctrl + Enter", "Expanded", "24-hour"]
   for (const name of chat) await tab(name).click()
-  await reload("chat")
+  await reload("preferences")
   await selected(chat)
 
-  await visit("notifications")
   const master = page.getByRole("switch", {
     name: "Enable desktop notifications",
   })
@@ -147,52 +149,32 @@ async function auditSettings(page: Page) {
   await expect(cards).toHaveCount(1)
   await expect(cards).toHaveAttribute("data-toast-id", "settings-saved")
   await expect(cards).toHaveText(["Saved"])
-  await reload("notifications")
+  await reload("preferences")
   await expect(master).toBeChecked()
   await expect(sound).not.toBeChecked()
 
   await visit("acp-agents")
   const codex = id("acp-agent-item-codex")
-  await codex.click()
+  await id("acp-agent-toggle-codex").click()
   const setDefault = id("set-default-agent-codex")
   await setDefault.click()
   await expect(setDefault).toHaveCount(0)
   await reload("acp-agents")
   await expect(codex.getByTestId("default-agent-badge-codex")).toBeVisible()
-  await codex.click()
+  await id("acp-agent-toggle-codex").click()
   await expect(setDefault).toHaveCount(0)
 
-  await visit("roles")
-  await id("settings-roles-create").click()
-  const name = id("settings-role-name-input")
-  const save = id("settings-role-save")
-  await name.fill("Audit reviewer")
-  await id("settings-role-prompt-input").fill("Review the proposed changes.")
-  await save.click()
-  const card = page
-    .getByTestId(/^settings-role-card-/)
-    .filter({ hasText: "Audit reviewer" })
-  await card.click()
-  await name.fill("Audit reviewer revised")
-  await save.click()
-  await expect(card).toContainText("Audit reviewer revised")
-  const cardId = await card.getAttribute("data-testid")
-  if (!cardId) throw new Error("Missing role card ID")
-  await id(cardId.replace("role-card-", "role-delete-")).click()
-  await page.getByRole("button", { name: "Confirm remove" }).click()
-  await expect(id(cardId)).toHaveCount(0)
+  const permission = id("default-permission-policy")
+  await permission.click()
+  await page.getByRole("option", { name: "Read-only" }).click()
+  await permission.click()
+  await page.getByRole("option", { name: "Full access" }).click()
+  await page.getByRole("dialog").getByText("Cancel", { exact: true }).click()
+  await reload("acp-agents")
+  await expect(permission).toHaveAttribute("data-value", "readonly")
 
   await visit("workspaces")
   await expect(page.getByTestId(/^workspace-row-/).first()).toBeVisible()
-  await visit("permissions")
-  const readonly = id("policy-preset-readonly")
-  const preset =
-    (await readonly.getAttribute("aria-pressed")) === "true"
-      ? id("policy-preset-ask")
-      : readonly
-  await preset.click()
-  await expect(preset).toHaveAttribute("aria-pressed", "true")
-  await expect(id("permissions-feedback")).toBeVisible()
   await visit("plugins")
   await tab("MCP Servers").click()
   await selected(["MCP Servers"])
@@ -206,6 +188,8 @@ async function auditSettings(page: Page) {
 
 async function auditConversation(page: Page) {
   const id = (name: string) => page.getByTestId(name)
+  await expect(id("nav-new-conversation")).toHaveText("New thread")
+  await expect(id("nav-needs-you")).toContainText("Needs you")
   await id("nav-new-conversation").click()
   const worktree = id("start-worktree-toggle")
   for (const pressed of ["true", "false"]) {
@@ -247,12 +231,11 @@ async function auditConversation(page: Page) {
   const row = id(channel)
   await id("nav-needs-you").click()
   await expect(id("needs-you-inbox")).toBeVisible()
-  await id("nav-tasks").click()
-  await expect(id("tasks-board-view")).toBeVisible()
+  await expect(id("nav-tasks")).toHaveCount(0)
   await row.click()
   await expect(reply).toBeVisible()
 
-  const palette = id("command-menu-backdrop")
+  const palette = id("global-search-modal")
   for (const open of [
     () => id("header-search-button").click(),
     () => page.keyboard.press("ControlOrMeta+k"),

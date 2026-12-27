@@ -354,6 +354,11 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   await page.getByTestId(`delegated-task-open-${codexTask.taskId}`).click()
   const drawer = page.getByTestId("subagent-drawer")
   await expect(drawer).toBeVisible()
+  const inspectorTabs = page.getByTestId("resizable-inspector").getByRole("tab")
+  await expect(inspectorTabs).toHaveCount(3)
+  for (const tab of ["diff", "files", "subagent"]) {
+    await expect(page.getByTestId(`inspector-rail-${tab}`)).toBeVisible()
+  }
   await expect(drawer.getByText("permission:allow")).toBeVisible({
     timeout: 30_000,
   })
@@ -394,21 +399,12 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   )
   await page.getByTestId("inspector-close").click()
 
-  // Delegations tab renders both delegated task cards.
-  await page
-    .getByTestId("channel-view-toggle")
-    .getByRole("tab", { name: /^Delegations/ })
-    .click()
-  await expect(
-    page.getByTestId(`delegation-card-${codexTask.taskId}`),
-  ).toBeVisible()
-  await expect(
-    page.getByTestId(`delegation-card-${runnerTask.taskId}`),
-  ).toBeVisible()
-  await page
-    .getByTestId("channel-view-toggle")
-    .getByRole("tab", { name: "Thread" })
-    .click()
+  await expect(page.getByTestId("channel-view-toggle")).toHaveCount(0)
+  for (const task of [codexTask, runnerTask]) {
+    await expect(
+      page.getByTestId(`delegated-task-row-${task.taskId}`),
+    ).toBeVisible()
+  }
 
   // Settle runner child cleanly before stopping the coordinator turn and restoring Lead.
   await waitFor(
