@@ -1,9 +1,11 @@
+import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
   createContext,
   type ReactNode,
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,6 +19,12 @@ import {
   type Locale,
   readStoredLocale,
 } from "./i18n/index.js"
+import {
+  applyColorTheme,
+  fixedAppearance,
+  pairId,
+  themeId,
+} from "./lib/color-themes.js"
 import {
   DEFAULT_PREFERENCES,
   type DevicePreferences,
@@ -163,6 +171,11 @@ export interface AppContextValue {
   preferences: DevicePreferences
   updatePreferences: (patch: Partial<DevicePreferences>) => void
   resetPreference: <K extends keyof DevicePreferences>(key: K) => void
+  availableColorThemes: readonly ResolvedPluginTheme[]
+  colorTheme: string
+  setColorTheme: (selection: string) => void
+  refreshColorThemes: () => Promise<void>
+  activeTerminalTheme: ResolvedPluginTheme["terminal"]
   theme: ThemeControl
   sidebarWidth: number
   setSidebarWidth: (next: number) => void
@@ -331,6 +344,64 @@ export function AppProvider({
       // Keep in-memory theme when storage is unavailable.
     }
   }, [])
+  const [availableColorThemes, setThemes] = useState<ResolvedPluginTheme[]>([])
+  const revision = useStore(stores.themeRevision)
+  const request = useRef(0)
+  const refreshColorThemes = useCallback(async () => {
+    const current = ++request.current
+    try {
+      const { themes } = await client.listThemes()
+      if (current !== request.current || !Array.isArray(themes)) return
+      setThemes(themes)
+      setPreferences((prev) =>
+        prev.colorTheme === "default" ||
+        themes.some(
+          (t) =>
+            themeId(t) === prev.colorTheme || pairId(t) === prev.colorTheme,
+        )
+          ? prev
+          : { ...prev, colorTheme: "default" },
+      )
+    } catch {
+      // Keep the last successful palette during a transport interruption.
+    }
+  }, [client])
+  useEffect(() => {
+    void revision
+    if (hydrated) void refreshColorThemes()
+    return () => {
+      request.current++
+    }
+  }, [revision, hydrated, refreshColorThemes])
+  const colorTheme = preferences.colorTheme
+  const setColorTheme = useCallback(
+    (selection: string) => {
+      const pinned = fixedAppearance(selection, availableColorThemes)
+      if (pinned) setThemeMode(pinned)
+      updatePreferences({ colorTheme: selection })
+    },
+    [availableColorThemes, setThemeMode, updatePreferences],
+  )
+  const resolved = useStore(stores.themeStore)
+  const appearance = themeMode === "system" ? resolved : themeMode
+  const [activeTerminalTheme, setTerminalTheme] =
+    useState<ResolvedPluginTheme["terminal"]>()
+  useLayoutEffect(() => {
+    const fixed = fixedAppearance(colorTheme, availableColorThemes)
+    if (fixed && fixed !== appearance)
+      updatePreferences({ colorTheme: "default" })
+    stores.colorThemeStore.set(() => colorTheme)
+    setTerminalTheme(
+      applyColorTheme(colorTheme, appearance, availableColorThemes)
+        .terminalTheme,
+    )
+  }, [colorTheme, appearance, availableColorThemes, stores, updatePreferences])
+  useLayoutEffect(
+    () => () => {
+      document.getElementById("heph-plugin-theme")?.remove()
+    },
+    [],
+  )
   const [sidebarWidth, updateSidebarWidth] = useState(readSidebarWidth)
   const setSidebarWidth = useCallback((next: number) => {
     const width = clampSidebarWidth(next)
@@ -404,7 +475,7 @@ export function AppProvider({
 
   // Theme: `data-theme` attribute pinned per mode; "system" removes the
   // attribute so the tokens.css media-query preference applies.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (typeof document === "undefined") {
       return
     }
@@ -685,6 +756,11 @@ export function AppProvider({
       locale,
       setLocale,
       theme: { mode: themeMode, setMode: setThemeMode },
+      availableColorThemes,
+      colorTheme,
+      setColorTheme,
+      refreshColorThemes,
+      activeTerminalTheme,
       preferences,
       updatePreferences,
       resetPreference,
@@ -724,6 +800,11 @@ export function AppProvider({
       setLocale,
       themeMode,
       setThemeMode,
+      availableColorThemes,
+      colorTheme,
+      setColorTheme,
+      refreshColorThemes,
+      activeTerminalTheme,
       preferences,
       updatePreferences,
       resetPreference,

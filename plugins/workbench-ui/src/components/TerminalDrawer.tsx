@@ -1,23 +1,11 @@
-import { resolveTerminalTheme, resolveTheme } from "@heph/ui/theme"
+import { resolveTerminalTheme } from "@heph/ui/theme"
 import type { FitAddon } from "@xterm/addon-fit"
 import type { IDisposable, Terminal } from "@xterm/xterm"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef } from "react"
 import { useApp } from "../app-context.js"
+import { useStore } from "../hooks.js"
 import { Button } from "../primitives/Button.js"
 import { SegmentedControl } from "../primitives/SegmentedControl.js"
-
-function resolveDarkAppearance(): boolean {
-  if (typeof document === "undefined") {
-    return false
-  }
-  const attr = document.documentElement.getAttribute("data-theme")
-  return (
-    resolveTheme(
-      attr === "dark" || attr === "light" ? attr : "system",
-      window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
-    ) === "dark"
-  )
-}
 
 /**
  * On-demand right Inspector or embedded bottom-drawer tab hosting the
@@ -46,7 +34,8 @@ export function TerminalDrawer({
   visible?: boolean
   onClose: () => void
 }) {
-  const { client, preferences, t, theme, setInspector } = useApp()
+  const { client, preferences, t, stores, activeTerminalTheme, setInspector } =
+    useApp()
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
@@ -63,41 +52,16 @@ export function TerminalDrawer({
   const cleanupRef = useRef<(() => void) | null>(null)
   const activeVisibleRef = useRef(active && visible)
   activeVisibleRef.current = active && visible
-  const [isDark, setIsDark] = useState<boolean>(() => resolveDarkAppearance())
-  const isDarkRef = useRef(isDark)
-  isDarkRef.current = isDark
-
-  // Keep terminal theme synced with Light / Dark / System mode changes.
+  const appearance = useStore(stores.themeStore)
+  const palette = useMemo(
+    () => ({ ...resolveTerminalTheme(appearance), ...activeTerminalTheme }),
+    [appearance, activeTerminalTheme],
+  )
+  const paletteRef = useRef(palette)
   useEffect(() => {
-    void theme.mode
-    const sync = () => {
-      const dark = resolveDarkAppearance()
-      setIsDark(dark)
-      if (terminalRef.current) {
-        terminalRef.current.options.theme = resolveTerminalTheme(
-          dark ? "dark" : "light",
-        )
-      }
-    }
-    sync()
-    const observer =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver(sync)
-        : null
-    observer?.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    })
-    const mql =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-color-scheme: dark)")
-        : null
-    mql?.addEventListener?.("change", sync)
-    return () => {
-      observer?.disconnect()
-      mql?.removeEventListener?.("change", sync)
-    }
-  }, [theme.mode])
+    paletteRef.current = palette
+    if (terminalRef.current) terminalRef.current.options.theme = palette
+  }, [palette])
 
   useEffect(() => {
     let cancelled = false
@@ -129,7 +93,7 @@ export function TerminalDrawer({
         const terminal = new XTerm({
           fontSize: preferencesRef.current.monoFontSize,
           fontFamily: "JetBrains Mono, monospace",
-          theme: resolveTerminalTheme(isDarkRef.current ? "dark" : "light"),
+          theme: paletteRef.current,
         })
         const fit = new XTermFitAddon()
         terminal.loadAddon(fit)
@@ -250,11 +214,10 @@ export function TerminalDrawer({
       ) : null}
       <div
         className="min-h-0 flex-1 overflow-hidden px-2 py-1.5"
-        data-terminal-theme={isDark ? "dark" : "light"}
+        data-terminal-theme={appearance}
         ref={containerRef}
         style={{
-          backgroundColor: resolveTerminalTheme(isDark ? "dark" : "light")
-            .background,
+          backgroundColor: palette.background,
         }}
       />
     </>

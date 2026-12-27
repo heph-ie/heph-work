@@ -1,5 +1,5 @@
 export interface HephDesktopBridge {
-  restartDaemon?: () => Promise<{ url: string; token: string }>
+  restartDaemon?: () => Promise<void>
   platform?: string
   isDesktop?: boolean
 }

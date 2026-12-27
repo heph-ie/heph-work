@@ -296,7 +296,10 @@ function ShellContent() {
       daemon.state === "idle" ? null : (daemon.endpoint?.url ?? null),
     workspaceCount:
       daemon.state === "online" && hydrated ? workspaces.length : null,
-    dismissedEndpoint,
+    dismissedEndpoint:
+      route?.kind === "settings-plugins" && route.restart
+        ? route.restart.endpoint
+        : dismissedEndpoint,
   })
   // Project the current snapshot before rendering so a live update cannot
   // briefly replace the wizard or show it on the wrong endpoint.
@@ -795,7 +798,7 @@ function ShellContent() {
               <SlotMainView
                 mount={slotMainView.mount}
                 onBack={() => setSlotMainViewId(null)}
-                title={slotMainView.title}
+                title={slotMainView.getLabel?.() ?? slotMainView.title}
               />
             ) : sidebarItem?.mount ? (
               <SlotMainView
@@ -871,7 +874,10 @@ function ShellContent() {
             ) : route?.kind === "settings-plugins" ? (
               <SettingsPluginsView
                 key={daemon.endpoint?.url}
-                initialTab="plugins"
+                restart={route.restart}
+                initialTab={
+                  route.restart?.pluginsTab ?? route.initialTab ?? "plugins"
+                }
               />
             ) : (
               <>

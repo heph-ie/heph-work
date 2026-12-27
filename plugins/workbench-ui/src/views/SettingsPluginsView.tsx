@@ -11,32 +11,65 @@ import {
   Switch,
   Textarea,
 } from "@heph/ui"
-import { useCallback, useEffect, useRef, useState } from "react"
+import {
+  Component,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
 import { useApp } from "../app-context.js"
-import type { SettingsPanelSpec } from "../client-kernel.js"
+import type { UiSlotRegistry } from "../client-kernel.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
-import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { themePreview } from "../lib/color-themes.js"
 import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
+import {
+  type PluginRestartContext,
+  savePluginRestart,
+} from "../plugin-restart.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import { SettingsDiscoverTab } from "./SettingsDiscoverTab.js"
+import type {
+  HostPluginEntry,
+  PluginChangeResult,
+  PluginInstallTarget,
+} from "../rpc-client.js"
+import { PluginKindBadge, SettingsDiscoverTab } from "./SettingsDiscoverTab.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
 export type PluginsViewTab = "plugins" | "discover" | "mcp" | "clis"
 
-interface HostPluginEntry {
-  id: string
-  enabled: boolean
-  bundled?: boolean
-  status?: "active" | "disabled" | "error"
-  error?: string
-  dir?: string
-  source?: string
-  version?: string
-  adoptedBy?: string
-  pendingRestart?: boolean
+type ManagerTab = PluginsViewTab | `extension:${string}`
+
+class ContributionBoundary extends Component<{
+  children: ReactNode
+  fallback?: ReactNode
+}> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    return this.state.failed
+      ? (this.props.fallback ?? null)
+      : this.props.children
+  }
+}
+
+function Contribution({ render }: { render: () => ReactNode }) {
+  return render()
+}
+
+function tabLabel(spec: UiSlotRegistry["pluginManagerTab"]) {
+  try {
+    return spec.getLabel?.() ?? spec.label
+  } catch {
+    return spec.label
+  }
 }
 
 interface McpServerEntry {
@@ -63,18 +96,47 @@ interface PresetProbeResult {
  */
 export function SettingsPluginsView({
   initialTab = "plugins",
+  restart,
 }: {
+  restart?: PluginRestartContext
   initialTab?: PluginsViewTab
 }) {
-  const { client, stores, t, toast } = useApp()
+  const {
+    client,
+    stores,
+    t,
+    toast,
+    ui,
+    navigate,
+    refreshColorThemes,
+    availableColorThemes,
+  } = useApp()
+  const panels = useUiSlots(ui, "settingsPanel")
+  const discover = useRef(restart?.discover)
+  const tabs = useUiSlots(ui, "pluginManagerTab")
+  const actions = useUiSlots(ui, "pluginManagerAction")
+  const sections = useUiSlots(ui, "pluginManagerDetailSection")
+  const mountedClientPlugins = useSyncExternalStore(
+    useCallback(
+      (notify: () => void) => ui?.subscribe(notify) ?? (() => {}),
+      [ui],
+    ),
+    () => ui?.getMountedClientPlugins(),
+  )
   const clientErrors = new Map(
     Object.entries(useStore(stores.clientPluginErrors)),
   )
-  const [tab, setTab] = useState<PluginsViewTab>(initialTab)
+  const [tab, setTab] = useState<ManagerTab>(initialTab)
+  const activeTab = tabs.find((spec) => tab === `extension:${spec.id}`)
+  useEffect(() => {
+    if (tab.startsWith("extension:") && !activeTab) setTab("plugins")
+  }, [tab, activeTab])
   const [hostPlugins, setHostPlugins] = useState<HostPluginEntry[] | null>(null)
   const [mcpServers, setMcpServers] = useState<McpServerEntry[] | null>(null)
   const [probes, setProbes] = useState<PresetProbeResult[] | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(
+    restart?.selectedPluginId ?? null,
+  )
   const [probing, setProbing] = useState(false)
   const [errors, setErrors] = useState<Partial<Record<PluginsViewTab, string>>>(
     {},
@@ -82,8 +144,8 @@ export function SettingsPluginsView({
 
   useEffect(() => {
     setTab(initialTab)
-    setSelectedId(null)
-  }, [initialTab])
+    setSelectedId(restart?.selectedPluginId ?? null)
+  }, [initialTab, restart])
 
   const setTabError = useCallback(
     (target: PluginsViewTab, message: string | null) => {
@@ -242,29 +304,30 @@ export function SettingsPluginsView({
 
   async function changePlugin(
     method: "plugin.install" | "plugin.setEnabled" | "plugin.remove",
-    params: { spec: string } | { id: string; enabled?: boolean },
+    params: PluginInstallTarget | { id: string; enabled?: boolean },
   ) {
     if (blocked) return
     setPluginBusy(true)
     setTabError("plugins", null)
     setInstallError("")
     try {
-      const result = await client.call<{ id: string; requiresRestart: true }>(
-        method,
-        params,
-      )
-      setPendingRestartBanner(true)
+      const result = await client.call<PluginChangeResult>(method, params)
+      if (result.requiresRestart !== false) setPendingRestartBanner(true)
       if (method === "plugin.install") {
         setInstallOpen(false)
         setSelectedId(result.id)
       }
       showSettingsSaved(toast, t.saved)
       try {
-        setHostPlugins(await client.call<HostPluginEntry[]>("plugin.list"))
+        await Promise.all([
+          client.call<HostPluginEntry[]>("plugin.list").then(setHostPlugins),
+          result.requiresRestart === false && refreshColorThemes(),
+        ])
       } catch (error) {
         setTabError("plugins", String(error))
       }
     } catch (error) {
+      if (method === "plugin.install" && tab === "discover") throw error
       if (method === "plugin.install") setInstallError(String(error))
       else setTabError("plugins", String(error))
     } finally {
@@ -276,63 +339,105 @@ export function SettingsPluginsView({
     setRestarting(true)
     setTabError("plugins", null)
     try {
+      const endpoint = stores.daemon.getSnapshot().endpoint
+      savePluginRestart({
+        endpoint: endpoint?.url,
+        pluginsTab: tab === "discover" && !selectedId ? "discover" : "plugins",
+        selectedPluginId: selectedPlugin?.id ?? selectedId,
+        discover: discover.current,
+      })
       const bridge = getDesktopBridge()
-      if (bridge?.restartDaemon) {
+      if (
+        bridge?.restartDaemon &&
+        (!endpoint || new URL(endpoint.url).origin === window.location.origin)
+      ) {
         await bridge.restartDaemon()
         return
       }
-      const result = await client.call<{ restarting: boolean }>(
+      const result = await client.call<{ restarting: boolean; pid?: number }>(
         "daemon.restart",
         {},
       )
-      if (result.restarting) {
-        const deadline = Date.now() + 15000
+      if (result.restarting && result.pid) {
+        const deadline = Date.now() + 60_000
         while (Date.now() + 500 < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 500))
           let timer: ReturnType<typeof setTimeout> | undefined
           try {
             const health = await Promise.race([
-              client.call<{ status?: string; ok?: boolean }>("daemon.health"),
+              client.call<{ status?: string; pid?: number }>("daemon.health"),
               new Promise<null>((resolve) => {
-                timer = setTimeout(() => resolve(null), deadline - Date.now())
+                timer = setTimeout(
+                  () => resolve(null),
+                  Math.min(2000, deadline - Date.now()),
+                )
               }),
             ])
-            if (health?.status === "ok" || health?.ok) {
+            if (
+              health?.status === "ok" &&
+              health.pid &&
+              health.pid !== result.pid
+            ) {
               window.location.reload()
               return
             }
           } catch {
-            // The socket may be unavailable while heph-workd starts.
+            // The endpoint may be unavailable while heph-workd starts.
           } finally {
             clearTimeout(timer)
           }
         }
       }
+      savePluginRestart(null)
       setTabError("plugins", t.manualRestart)
     } catch (error) {
+      savePluginRestart(null)
       setTabError("plugins", String(error))
     } finally {
       setRestarting(false)
     }
   }
 
+  function clientError(plugin: HostPluginEntry) {
+    const direct = clientErrors.get(plugin.id)
+    if (direct != null) return direct
+    if (plugin.health && plugin.health.client !== "absent" && plugin.adoptedBy)
+      return clientErrors.get(`${plugin.adoptedBy}/client`)
+  }
+
   function pluginBadge(plugin: HostPluginEntry) {
+    const { health } = plugin
+    if (health?.host === "failed" || plugin.status === "error")
+      return <StatusBadge kind="failed" label={t.pluginHostFailed} />
     if (
-      plugin.status === "error" ||
-      (plugin.enabled !== false && clientErrors.has(plugin.id))
+      plugin.enabled &&
+      (health?.host === "blocked" || plugin.status === "blocked")
     )
-      return <StatusBadge kind="failed" label={t.pluginError} />
+      return <StatusBadge kind="needs-you" label={t.pluginBlocked} />
+    if (
+      plugin.enabled &&
+      (health?.client === "failed" || clientError(plugin) != null)
+    )
+      return (
+        <StatusBadge
+          kind="failed"
+          label={health ? t.pluginClientError : t.pluginError}
+        />
+      )
     if (plugin.pendingRestart)
       return <StatusBadge kind="needs-you" label={t.restartRequired} />
+    if (!plugin.enabled || plugin.status === "disabled")
+      return <StatusBadge kind="idle" label={t.disabled} />
+    if (health?.host === "pending")
+      return <StatusBadge kind="idle" label={t.loading} />
+    if (health?.missingServices.length || health?.capabilityGaps.length)
+      return <StatusBadge kind="needs-you" label={t.pluginDegraded} />
     return (
-      <StatusBadge
-        kind={plugin.enabled ? "done" : "idle"}
-        label={plugin.enabled ? t.enabled : t.disabled}
-      />
+      <StatusBadge kind="done" label={health ? t.pluginActive : t.enabled} />
     )
   }
 
-  function switchTab(next: PluginsViewTab) {
+  function switchTab(next: ManagerTab) {
     setInstallError("")
     setTab(next)
     setSelectedId(null)
@@ -360,8 +465,25 @@ export function SettingsPluginsView({
         hostPlugins?.[0] ??
         null)
       : null
-  const selectedClientError =
-    selectedPlugin && clientErrors.get(selectedPlugin.id)
+  const settingsPanel =
+    selectedPlugin &&
+    panels.find(
+      (panel) => (panel.pluginId ?? panel.namespace) === selectedPlugin.id,
+    )
+  const health = selectedPlugin?.health
+  const selectedClientError = selectedPlugin && clientError(selectedPlugin)
+  function clientStatus() {
+    if (!selectedPlugin) return
+    if (selectedClientError != null || health?.client === "failed")
+      return t.pluginClientError
+    if (
+      health?.client === "mounted" ||
+      mountedClientPlugins?.includes(selectedPlugin.id)
+    )
+      return t.pluginsMounted
+    if (health?.client === "pending") return t.pending
+  }
+  const selectedError = health?.error ?? selectedPlugin?.error
   const selectedMcp =
     tab === "mcp"
       ? (mcpServers?.find(
@@ -376,7 +498,11 @@ export function SettingsPluginsView({
       : null
 
   const activeError =
-    tab === "discover" ? installError || errors.plugins : errors[tab]
+    tab === "discover"
+      ? installError || errors.plugins
+      : tab === "plugins" || tab === "mcp" || tab === "clis"
+        ? errors[tab]
+        : undefined
 
   return (
     <SettingsPage
@@ -385,19 +511,29 @@ export function SettingsPluginsView({
       title={t.pluginsAndMcp}
       actions={
         tab === "plugins" ? (
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={blocked || hostPlugins === null}
-            data-testid="install-plugin-button"
-            onClick={() => {
-              setSpec("")
-              setInstallError("")
-              setInstallOpen(true)
-            }}
-          >
-            + {t.installPlugin}
-          </Button>
+          <>
+            {actions.map((spec) => (
+              <ContributionBoundary
+                key={spec.id}
+                fallback={t.pluginClientError}
+              >
+                <Contribution render={spec.render} />
+              </ContributionBoundary>
+            ))}
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={blocked || hostPlugins === null}
+              data-testid="install-plugin-button"
+              onClick={() => {
+                setSpec("")
+                setInstallError("")
+                setInstallOpen(true)
+              }}
+            >
+              + {t.installPlugin}
+            </Button>
+          </>
         ) : tab === "clis" ? (
           <Button
             data-testid="acp-reprobe-button"
@@ -414,7 +550,8 @@ export function SettingsPluginsView({
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <SegmentedControl
+        <SegmentedControl<ManagerTab>
+          className="flex-wrap"
           ariaLabel={t.pluginsAndMcp}
           onChange={switchTab}
           options={[
@@ -422,10 +559,19 @@ export function SettingsPluginsView({
             { value: "discover", label: t.discover },
             { value: "mcp", label: t.mcpServers },
             { value: "clis", label: t.acpClis },
+            ...tabs.map((spec) => ({
+              value: `extension:${spec.id}` as const,
+              label: tabLabel(spec),
+              icon: spec.icon != null && (
+                <ContributionBoundary>{spec.icon}</ContributionBoundary>
+              ),
+            })),
           ]}
           value={tab}
         />
-        {tab !== "clis" ? (
+        {tab === "mcp" ||
+        pendingRestartBanner ||
+        hostPlugins?.some((plugin) => plugin.pendingRestart) ? (
           <span className="text-[12px] text-ink-muted">{t.restartToApply}</span>
         ) : null}
       </div>
@@ -611,11 +757,19 @@ export function SettingsPluginsView({
         </div>
       ) : null}
 
-      {tab === "discover" ? (
+      {activeTab ? (
+        <ContributionBoundary key={activeTab.id} fallback={t.pluginClientError}>
+          <Contribution render={activeTab.render} />
+        </ContributionBoundary>
+      ) : tab === "discover" ? (
         <SettingsDiscoverTab
+          initialState={discover.current}
+          onStateChange={(state) => {
+            discover.current = state
+          }}
           installed={hostPlugins ?? []}
           blocked={blocked || hostPlugins === null}
-          onInstall={(spec) => changePlugin("plugin.install", { spec })}
+          onInstall={(target) => changePlugin("plugin.install", target)}
         />
       ) : (
         <div className="grid gap-4 md:grid-cols-[1fr_280px]">
@@ -632,6 +786,9 @@ export function SettingsPluginsView({
               ) : (
                 hostPlugins.map((plugin) => {
                   const active = selectedPlugin?.id === plugin.id
+                  const theme = availableColorThemes.find(
+                    (entry) => entry.pluginId === plugin.id,
+                  )
                   return (
                     <button
                       className={`flex w-full cursor-pointer items-center justify-between border-b border-hairline px-4 py-2.5 text-left transition-colors last:border-b-0 ${
@@ -650,7 +807,16 @@ export function SettingsPluginsView({
                           {plugin.version}
                         </span>
                       )}
-                      {pluginBadge(plugin)}
+                      <span className="flex items-center gap-2">
+                        <PluginKindBadge
+                          kind={plugin.kind ?? (theme ? "theme" : undefined)}
+                          previewColors={
+                            plugin.previewColors ??
+                            (theme && themePreview(theme))
+                          }
+                        />
+                        {pluginBadge(plugin)}
+                      </span>
                     </button>
                   )
                 })
@@ -775,23 +941,44 @@ export function SettingsPluginsView({
                     [t.pluginSourceLabel, selectedPlugin.source],
                     [t.pluginPathLabel, selectedPlugin.dir],
                     [t.pluginAdapterLabel, selectedPlugin.adoptedBy],
+                    [
+                      t.pluginMissingServices,
+                      health?.missingServices.join(", "),
+                    ],
+                    [
+                      t.pluginGaps,
+                      health?.capabilityGaps
+                        .map((gap) =>
+                          [
+                            gap.side === "host" ? t.pluginHost : t.pluginClient,
+                            gap.capability,
+                            gap.reason,
+                          ]
+                            .filter(Boolean)
+                            .join(" · "),
+                        )
+                        .join("\n"),
+                    ],
+                    [t.pluginClient, clientStatus()],
                   ].map(
                     ([label, value]) =>
                       value && (
                         <div key={label}>
                           <dt className="text-ink-muted">{label}</dt>
-                          <dd className="break-all font-mono">{value}</dd>
+                          <dd className="whitespace-pre-wrap break-all font-mono">
+                            {value}
+                          </dd>
                         </div>
                       ),
                   )}
                 </dl>
-                {(selectedPlugin.error || selectedClientError != null) && (
+                {(selectedError || selectedClientError != null) && (
                   <div
                     data-testid="plugin-error-detail"
                     role="alert"
                     className="whitespace-pre-wrap break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-[12px] text-status-fail-fg"
                   >
-                    {selectedPlugin.error}
+                    {selectedError}
                     {selectedClientError != null && (
                       <div>
                         {t.pluginClientError} · {selectedClientError}
@@ -799,6 +986,28 @@ export function SettingsPluginsView({
                     )}
                   </div>
                 )}
+                {settingsPanel && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      navigate({
+                        kind: "settings-plugin-panel",
+                        panelId: settingsPanel.id,
+                      })
+                    }
+                  >
+                    {t.pluginsOpenSettings}
+                  </Button>
+                )}
+                {sections.map((spec) => (
+                  <ContributionBoundary
+                    key={JSON.stringify([selectedPlugin.id, spec.id])}
+                    fallback={t.pluginClientError}
+                  >
+                    <Contribution render={() => spec.render(selectedPlugin)} />
+                  </ContributionBoundary>
+                ))}
                 {selectedPlugin.bundled ? (
                   <StatusBadge kind="idle" label={t.pluginBuiltIn} />
                 ) : (
@@ -903,7 +1112,6 @@ export function SettingsPluginsView({
           </SurfaceCard>
         </div>
       )}
-      {tab === "plugins" && <Panels />}
     </SettingsPage>
   )
 }
@@ -919,33 +1127,4 @@ function publicServers(rows: McpServerEntry[]) {
         envKeys,
       }))
     : []
-}
-function Panels() {
-  const { ui, t } = useApp()
-  const panels = useUiSlots(ui, "settingsPanel")
-  return (
-    <section className="grid gap-3 text-[13px]">
-      <h2 className="font-semibold">{t.pluginSettingsPanels}</h2>
-      {panels.length ? (
-        panels.map((spec) => <Panel key={spec.id} spec={spec} />)
-      ) : (
-        <EmptyState title={t.pluginSettingsPanelsEmpty} />
-      )}
-    </section>
-  )
-}
-function Panel({ spec }: { spec: SettingsPanelSpec }) {
-  return (
-    <article className="grid gap-2 rounded-xl bg-surface p-4 shadow-hairline">
-      <h3 className="flex items-center gap-2">
-        {spec.iconMount && <SlotMount inline mount={spec.iconMount} />}
-        {spec.getLabel?.() ?? spec.title}
-        <code className="rounded-full bg-subtle px-2 text-xs">
-          {spec.namespace}
-        </code>
-      </h3>
-      {spec.description && <p className="text-ink-muted">{spec.description}</p>}
-      <SlotMount mount={spec.mount} />
-    </article>
-  )
 }

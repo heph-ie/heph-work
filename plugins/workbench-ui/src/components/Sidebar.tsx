@@ -565,6 +565,10 @@ export function Sidebar({
                   {t.pluginSettingsPanels}
                 </div>
                 {settingsPanels.map((panel) => {
+                  const label = panel.getLabel?.() ?? panel.title
+                  const duplicate = settingsSections.some((section) =>
+                    section.entries.some((entry) => entry.label === label),
+                  )
                   const active =
                     route?.kind === "settings-plugin-panel" &&
                     route.panelId === panel.id
@@ -594,9 +598,12 @@ export function Sidebar({
                           strokeWidth={1.75}
                         />
                       )}
-                      <span className="truncate">
-                        {panel.getLabel?.() ?? panel.title}
-                      </span>
+                      <span className="truncate">{label}</span>
+                      {duplicate && (
+                        <span className="truncate font-mono text-[11px] text-ink-muted">
+                          {panel.pluginId ?? panel.namespace}
+                        </span>
+                      )}
                     </Button>
                   )
                 })}

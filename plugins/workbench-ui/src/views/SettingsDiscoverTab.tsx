@@ -1,28 +1,61 @@
+import type { HephCatalogEntry } from "@heph/plugin-sdk/schema"
 import {
   Button,
   Dialog,
   EmptyState,
   Field,
   Input,
+  Select,
   StatusBadge,
   SurfaceCard,
-  Switch,
 } from "@heph/ui"
 import { type KeyboardEvent, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
+import type { DiscoverState } from "../plugin-restart.js"
+import type { PluginInstallTarget } from "../rpc-client.js"
+import { ColorSwatches } from "./ColorSwatches.js"
+
+export function PluginKindBadge({
+  kind,
+  previewColors,
+}: {
+  kind?: HephCatalogEntry["kind"]
+  previewColors?: string[]
+}) {
+  const { t } = useApp()
+  if (!kind) return null
+  const labels = {
+    theme: t.theme,
+    ui: "UI",
+    host: t.pluginHost,
+    mcp: "MCP",
+    hybrid: t.pluginHybrid,
+  }
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1">
+      <StatusBadge kind="idle" label={labels[kind]} />
+      {kind === "theme" && <ColorSwatches colors={previewColors} />}
+    </span>
+  )
+}
 
 const pageSize = 48
 
 interface Assessment {
   level: "supported" | "partial" | "unsupported" | "unverified"
   verified?: boolean
+  availableCapabilities?: string[]
   missingCapabilities?: string[]
   reason?: string
   recommendedSpec?: string
 }
 
-interface CatalogEntry {
+interface CatalogEntry
+  extends Partial<
+    Pick<HephCatalogEntry, "kind" | "nameZh" | "previewColors" | "ref" | "path">
+  > {
+  spec?: string
   id: string
   name: string
   version?: string
@@ -36,7 +69,7 @@ interface CatalogEntry {
   npm?: string
   repo?: string
   installed: boolean
-  assessment: Assessment
+  assessment?: Assessment
   inspection?: Inspection
 }
 
@@ -57,10 +90,23 @@ interface Inspection {
   assessment: Assessment
 }
 
+function matchesFilter(
+  level: Assessment["level"],
+  filter: DiscoverState["filter"],
+) {
+  if (filter === "all") return true
+  if (filter === "available") return level !== "unsupported"
+  if (filter === "compatible")
+    return level === "supported" || level === "partial"
+  return level === filter
+}
+
 interface DiscoverProps {
-  installed: { id: string; source?: string }[]
+  initialState?: DiscoverState
+  onStateChange?: (state: DiscoverState) => void
+  installed: { id: string; source?: string; pendingRestart?: boolean }[]
   blocked: boolean
-  onInstall: (spec: string) => Promise<void>
+  onInstall: (target: PluginInstallTarget) => Promise<void>
 }
 
 function guardIme(event: KeyboardEvent<HTMLInputElement>) {
@@ -72,14 +118,30 @@ function guardIme(event: KeyboardEvent<HTMLInputElement>) {
 export function SettingsDiscoverTab(props: DiscoverProps) {
   const { client, t } = useApp()
   const [limit, setLimit] = useState(pageSize)
-  const [query, setQuery] = useState("")
-  const [category, setCategory] = useState("")
-  const [onlyCompatible, setOnlyCompatible] = useState(true)
+  const [state, setState] = useState<DiscoverState>(
+    props.initialState ?? {
+      query: "",
+      category: "",
+      filter: "available",
+      sort: "recommended",
+    },
+  )
+  const { query, category, filter, sort } = state
+  function update(changes: Partial<DiscoverState>) {
+    const next = { ...state, ...changes }
+    setState(next)
+    props.onStateChange?.(next)
+    setLimit(pageSize)
+    setInspected(undefined)
+  }
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [inspected, setInspected] = useState<Inspection>()
   const [catalog, setCatalog] = useState<Catalog>()
   const [error, setError] = useState("")
-  const [request, setRequest] = useState({ query: "", refresh: false })
+  const [request, setRequest] = useState({
+    query: query.trim(),
+    refresh: false,
+  })
   function refresh() {
     setRequest({ query: query.trim(), refresh: true })
   }
@@ -132,11 +194,17 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
   const visible = entries.filter(
     (entry) =>
       (!selectedCategory || entry.category === selectedCategory) &&
-      (!onlyCompatible ||
-        (inspected && inspected === entry.inspection) ||
-        (entry.inspection?.assessment ?? entry.assessment).level !==
-          "unsupported"),
+      ((inspected && inspected === entry.inspection) ||
+        matchesFilter(
+          entry.inspection?.assessment.level ??
+            entry.assessment?.level ??
+            "unverified",
+          filter,
+        )),
   )
+  if (sort !== "recommended") {
+    visible.sort((a, b) => (b[sort] ?? 0) - (a[sort] ?? 0))
+  }
   return (
     <>
       <div className="flex flex-wrap items-center gap-3 text-[13px]">
@@ -146,24 +214,34 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
           aria-label={t.searchPlugins}
           placeholder={t.searchPlugins}
           value={query}
-          onChange={(event) => {
-            setQuery(event.target.value)
-            setCategory("")
-          }}
+          onChange={(event) =>
+            update({ query: event.target.value, category: "" })
+          }
           onKeyDownCapture={guardIme}
         />
-        <span className="flex items-center gap-2">
-          <Switch
-            ariaLabel={t.onlyCompatible}
-            checked={onlyCompatible}
-            onChange={(checked) => {
-              setInspected(undefined)
-              setLimit(pageSize)
-              setOnlyCompatible(checked)
-            }}
-          />
-          {t.onlyCompatible}
-        </span>
+        <Select<DiscoverState["filter"]>
+          ariaLabel={t.catalogCompatibility}
+          value={filter}
+          options={[
+            { value: "all", label: t.all },
+            { value: "available", label: t.catalogAvailable },
+            { value: "compatible", label: t.catalogCompatible },
+            { value: "supported", label: t.catalogSupportedOnly },
+            { value: "unverified", label: t.pluginUnverified },
+            { value: "unsupported", label: t.catalogIncompatible },
+          ]}
+          onChange={(filter) => update({ filter })}
+        />
+        <Select<DiscoverState["sort"]>
+          ariaLabel={t.catalogSort}
+          value={sort}
+          options={[
+            { value: "recommended", label: t.catalogRecommended },
+            { value: "downloads", label: t.catalogDownloads },
+            { value: "stars", label: t.catalogStars },
+          ]}
+          onChange={(sort) => update({ sort })}
+        />
         <Button size="sm" variant="secondary" onClick={refresh}>
           {t.refresh}
         </Button>
@@ -183,10 +261,7 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
               size="sm"
               variant={selectedCategory === value ? "secondary" : "ghost"}
               aria-pressed={selectedCategory === value}
-              onClick={() => {
-                setLimit(pageSize)
-                setCategory(value)
-              }}
+              onClick={() => update({ category: value })}
             >
               {value || t.all}
             </Button>
@@ -198,18 +273,37 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
           {error}
         </p>
       )}
-      {!!catalog?.warnings?.length && (
-        <p
-          role="status"
-          className="whitespace-pre-wrap break-words text-xs text-status-warn-fg"
-        >
-          {catalog.warnings.join("\n")}
-        </p>
-      )}
       {!error && !catalog && (
         <p className="text-xs text-ink-muted">{t.loading}</p>
       )}
-      {catalog && !visible.length && <EmptyState title={t.noCatalogResults} />}
+      {catalog && !catalog.entries.length && catalog.warnings.length > 0 ? (
+        <div className="flex flex-col items-center gap-1.5">
+          <EmptyState
+            title={t.catalogUnavailable}
+            description={t.catalogUnavailableHint}
+          />
+          <p
+            role="status"
+            className="whitespace-pre-wrap break-words text-xs text-status-warn-fg"
+          >
+            {catalog.warnings.join("\n")}
+          </p>
+        </div>
+      ) : (
+        <>
+          {!!catalog?.warnings?.length && (
+            <p
+              role="status"
+              className="whitespace-pre-wrap break-words text-xs text-status-warn-fg"
+            >
+              {catalog.warnings.join("\n")}
+            </p>
+          )}
+          {catalog && !visible.length && (
+            <EmptyState title={t.noCatalogResults} />
+          )}
+        </>
+      )}
       {visible.slice(0, limit).map((entry) => (
         <PluginCard
           key={JSON.stringify([
@@ -236,7 +330,7 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
         <SourcesDialog
           onClose={() => setSourcesOpen(false)}
           onChange={() => {
-            setCategory("")
+            update({ category: "" })
             refresh()
           }}
         />
@@ -259,11 +353,19 @@ function PluginCard({
   const { inspection } = entry
   const [expanded, setExpanded] = useState(false)
   const [error, setError] = useState("")
-  const [busy, setBusy] = useState(false)
+  const [phase, setPhase] = useState<"checking" | "installing">()
+  const busy = !!phase
   const { id, npm, repo } = entry
   const summary = inspection?.manifestSummary
-  const assessment = inspection?.assessment ?? entry.assessment
-  const { level, reason, verified, missingCapabilities } = assessment
+  const assessment: Assessment = inspection?.assessment ??
+    entry.assessment ?? { level: "unverified" }
+  const {
+    level,
+    reason,
+    verified,
+    availableCapabilities,
+    missingCapabilities,
+  } = assessment
   const description =
     (locale === "zh-CN" ? entry.descriptionZh : undefined) ??
     summary?.description ??
@@ -282,46 +384,61 @@ function PluginCard({
     unverified: "idle",
   } as const
   const spec =
+    entry.spec ??
     assessment.recommendedSpec ??
-    entry.assessment.recommendedSpec ??
+    entry.assessment?.recommendedSpec ??
     (npm ? `npm:${npm}` : repo)
-  const isInstalled =
-    entry.installed ||
-    installed.some(
-      (plugin) =>
-        plugin.id === id ||
-        plugin.id === npm ||
-        plugin.id === summary?.name ||
-        (spec && plugin.source === spec),
-    )
+  const plugin = installed.find(
+    (plugin) =>
+      plugin.id === id ||
+      plugin.id === npm ||
+      plugin.id === summary?.name ||
+      (!entry.path && spec && plugin.source === spec),
+  )
   async function inspect(install = false) {
-    setBusy(true)
+    setPhase("checking")
     setError("")
     try {
+      const { ref, path } = entry
+      if (install && level === "supported" && (entry.spec || repo)) {
+        setPhase("installing")
+        if (entry.spec) await onInstall({ spec: entry.spec })
+        else if (repo) await onInstall({ repo, ref, path })
+        return
+      }
       const result =
         inspection ??
         (await client.call<Inspection>("plugin.inspectRemote", {
           id,
           npm,
           repo,
+          ref,
+          path,
         }))
       setExpanded(true)
       onInspect(result)
       if (install && result.assessment.level !== "unsupported") {
         const target = result.assessment.recommendedSpec
         if (!target) throw new Error(t.requestFailed)
-        await onInstall(target)
+        setPhase("installing")
+        await onInstall({ spec: target })
       }
     } catch (cause) {
       setError(String(cause))
     } finally {
-      setBusy(false)
+      setPhase(undefined)
     }
   }
   return (
     <SurfaceCard className="grid gap-2 p-4 text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="font-semibold">{entry.name}</h3>
+        <h3 className="font-semibold">
+          {locale === "zh-CN" ? (entry.nameZh ?? entry.name) : entry.name}
+        </h3>
+        <PluginKindBadge
+          kind={entry.kind}
+          previewColors={entry.previewColors}
+        />
         <span className="text-xs text-ink-muted">
           {[
             summary?.version ?? entry.version,
@@ -338,13 +455,17 @@ function PluginCard({
           <Button
             size="sm"
             variant="ghost"
-            loading={busy}
+            disabled={busy}
             aria-expanded={expanded}
             onClick={() => (expanded ? setExpanded(false) : void inspect())}
           >
-            {t.pluginDetails}
+            {busy && (plugin || entry.installed)
+              ? t.pluginChecking
+              : t.pluginDetails}
           </Button>
-          {isInstalled ? (
+          {plugin?.pendingRestart ? (
+            <StatusBadge kind="needs-you" label={t.restartRequired} />
+          ) : plugin || entry.installed ? (
             <StatusBadge kind="done" label={t.installed} />
           ) : (
             <Button
@@ -353,7 +474,13 @@ function PluginCard({
               disabled={blocked || busy || !spec || level === "unsupported"}
               onClick={() => void inspect(true)}
             >
-              {t.install}
+              <span aria-live="polite">
+                {phase === "checking"
+                  ? t.pluginChecking
+                  : phase === "installing"
+                    ? t.pluginInstalling
+                    : t.install}
+              </span>
             </Button>
           )}
         </div>
@@ -366,6 +493,26 @@ function PluginCard({
         >
           <code>{summary?.name ?? id}</code>
           {repo && <p className="break-all">{repo}</p>}
+          {!!availableCapabilities?.length && (
+            <div>
+              <p className="text-ink-secondary">{t.availableCapabilities}</p>
+              <ul className="list-disc pl-5">
+                {availableCapabilities.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!!missingCapabilities?.length && (
+            <div className="text-status-warn-fg">
+              <p>{t.missingCapabilities}</p>
+              <ul className="list-disc pl-5">
+                {missingCapabilities.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           {inspection.warnings?.map((warning) => (
             <p key={warning} role="status" className="text-status-warn-fg">
               {warning}
@@ -383,11 +530,6 @@ function PluginCard({
           }
         >
           {reason}
-        </p>
-      )}
-      {!!missingCapabilities?.length && (
-        <p className="text-status-warn-fg">
-          {t.missingCapabilities} · {missingCapabilities.join(", ")}
         </p>
       )}
       {error && (

@@ -9,7 +9,15 @@ import type {
 } from "@heph/protocol"
 import { SurfaceCard } from "@heph/ui"
 import { Shield } from "lucide-react"
-import { Fragment, useCallback, useEffect, useRef, useState } from "react"
+import {
+  Component,
+  Fragment,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react"
 import {
   STREAM_WIDTH_DEFAULT,
   STREAM_WIDTH_MAX,
@@ -376,6 +384,44 @@ function ThinkingBlock({
       ) : null}
     </div>
   )
+}
+
+class TailBoundary extends Component<{ children: ReactNode }> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    return this.state.failed ? null : this.props.children
+  }
+}
+
+function TurnTails({
+  turn,
+  events,
+}: {
+  turn: Turn
+  events: readonly TurnEvent[]
+}) {
+  const { ui } = useApp()
+  const tails = useUiSlots(ui, "turnTail")
+  if (!tails.length) return null
+  const { id, threadId, status, triggerSequence, agentProfileId } = turn
+  const snapshot = Object.freeze({
+    id,
+    threadId,
+    status,
+    triggerSequence,
+    agentProfileId,
+  })
+  const ordered = events
+    .filter((event) => event.turnId === id)
+    .sort((a, b) => a.sequence - b.sequence)
+  return tails.map(({ id, component: Tail }) => (
+    <TailBoundary key={id}>
+      <Tail turn={snapshot} events={structuredClone(ordered)} />
+    </TailBoundary>
+  ))
 }
 
 function TokenUsageChip({ turn }: { turn: Turn | undefined }) {
@@ -2048,6 +2094,7 @@ export function TurnStream({
                         workspaceId={workspaceId}
                         worktreePath={worktreePath}
                       />
+                      <TurnTails turn={anchoredTurn} events={turnEvents} />
                       {anchoredTasks && anchoredTasks.length > 0 ? (
                         <DelegatedTaskRows
                           agents={agents}
@@ -2135,6 +2182,7 @@ export function TurnStream({
                 workspaceId={workspaceId}
                 worktreePath={worktreePath}
               />
+              {turn && <TurnTails turn={turn} events={events} />}
               {turnTasks && turnTasks.length > 0 ? (
                 <DelegatedTaskRows
                   agents={agents}
@@ -2184,6 +2232,7 @@ export function TurnStream({
                 workspaceId={workspaceId}
                 worktreePath={worktreePath}
               />
+              <TurnTails turn={turn} events={turnEvents} />
               {turnTasks && turnTasks.length > 0 ? (
                 <DelegatedTaskRows
                   agents={agents}

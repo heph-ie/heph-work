@@ -47,7 +47,11 @@ it("isolates import, validation and mount failures and clears stale errors", asy
         async: "async failed",
       })
     })
+    await vi.waitFor(() =>
+      expect(kernel.ui.getMountedClientPlugins()).toEqual(["adapter"]),
+    )
     await load()
+    expect(kernel.ui.getMountedClientPlugins()).toEqual([])
     expect(stores.clientPluginErrors.getSnapshot()).toEqual({})
   } finally {
     log.mockRestore()
@@ -64,7 +68,7 @@ it("shares the host runtime, resource resolver and live display preferences", as
   const kernel = createClientKernel(stores)
   const capture = vi.fn()
   const source =
-    "export function apply(ctx, config) { config.client.capture(config) }"
+    "export function apply(ctx, config) { config.client.capture(config, ctx.workbench, ctx.runtime, ctx.rpc) }"
   const url = `data:text/javascript,${encodeURIComponent(source)}`
   const client = {
     call: vi.fn().mockResolvedValue([{ id: "probe", url }]),
@@ -92,6 +96,17 @@ it("shares the host runtime, resource resolver and live display preferences", as
       resourceUrl: (path: string) => string
     } = capture.mock.calls[0]?.[0]
     expect(config.frontendRuntime.react).toBe(React)
+    const [, reader, runtime, rpc] = capture.mock.calls[0] ?? []
+    expect(reader.getSnapshot()).toMatchObject({
+      locale: "en",
+      appearance: "dark",
+    })
+    expect(runtime).toBe(config.frontendRuntime)
+    expect(Reflect.get(globalThis, "__HEPH_RUNTIME__")).toBe(runtime)
+    expect(runtime.icons.Moon).toBeDefined()
+    expect(runtime.sdk.defineClientPlugin).toBeTypeOf("function")
+    await rpc.call("test.probe")
+    expect(client.call).toHaveBeenCalledWith("test.probe")
     expect(window).not.toHaveProperty("frontendRuntime")
     expect(config.localeStore).not.toHaveProperty("set")
     expect(config.themeStore).not.toHaveProperty("set")
@@ -127,4 +142,44 @@ it("only authenticates resources on the configured daemon origin", () => {
   )
   expect(() => client.resourceUrl("//other.example/entry.js")).toThrow()
   expect(() => client.resourceUrl("data:text/javascript,")).toThrow()
+})
+
+it("confirms async mounts only after success and releases them on disposal", async () => {
+  const stores = createWorkbenchStores()
+  stores.daemon.set((state) => ({
+    ...state,
+    endpoint: { url: "http://localhost" },
+  }))
+  const kernel = createClientKernel(stores)
+  const gate = Promise.withResolvers<void>()
+  const source = `
+    export async function apply(ctx, config) {
+      ctx.effect(() => config.markClientPluginMounted("nested"))
+      await config.client.ready
+    }
+  `
+  const url = `data:text/javascript,${encodeURIComponent(source)}`
+  const client = {
+    call: vi.fn().mockResolvedValue([{ id: "parent", url }]),
+    ready: gate.promise,
+    resourceUrl: (path: string) => path,
+  } as unknown as DaemonRpcClient
+  const snapshots: (readonly string[])[] = []
+  const off = kernel.ui.subscribe(() => {
+    snapshots.push(kernel.ui.getMountedClientPlugins())
+  })
+  try {
+    await loadClientPlugins(kernel, client, stores, () => true)
+    await vi.waitFor(() => expect(snapshots).toEqual([["nested"]]))
+    gate.resolve()
+    await kernel.start()
+    await vi.waitFor(() =>
+      expect(kernel.ui.getMountedClientPlugins()).toEqual(["nested", "parent"]),
+    )
+  } finally {
+    gate.resolve()
+    await kernel.dispose()
+    off()
+  }
+  expect(snapshots.at(-1)).toEqual([])
 })

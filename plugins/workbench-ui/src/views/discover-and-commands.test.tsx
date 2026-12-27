@@ -27,6 +27,106 @@ afterEach(() => {
   localStorage.clear()
 })
 
+function selectOption(name: string, option: string) {
+  fireEvent.click(screen.getByRole("combobox", { name }))
+  fireEvent.click(screen.getByRole("option", { name: option }))
+}
+
+it("keeps unverified entries available by default and sorts filtered results", async () => {
+  const entries = ["unverified", "unsupported", "supported", "partial"].map(
+    (level, index) => ({
+      id: level,
+      name: level,
+      assessment: { level },
+      downloads: index,
+      stars: index === 2 ? 1 : 0,
+    }),
+  )
+  const call = vi.fn().mockResolvedValue({ entries })
+  const onStateChange = vi.fn()
+  render(
+    <AppProvider
+      client={{ call } as unknown as DaemonRpcClient}
+      stores={createWorkbenchStores()}
+      initialLocale="en"
+    >
+      <SettingsDiscoverTab
+        installed={[]}
+        blocked={false}
+        onInstall={vi.fn()}
+        onStateChange={onStateChange}
+      />
+    </AppProvider>,
+  )
+  await screen.findByRole("heading", { name: "unverified" })
+  const names = () =>
+    screen.getAllByRole("heading").map((node) => node.textContent)
+  expect(names()).toEqual(["unverified", "supported", "partial"])
+  selectOption("Compatibility", "Compatible & Partial")
+  expect(names()).toEqual(["supported", "partial"])
+  selectOption("Sort by", "Downloads")
+  expect(names()).toEqual(["partial", "supported"])
+  selectOption("Sort by", "Stars")
+  expect(names()).toEqual(["supported", "partial"])
+  expect(onStateChange).toHaveBeenLastCalledWith({
+    query: "",
+    category: "",
+    filter: "compatible",
+    sort: "stars",
+  })
+  selectOption("Compatibility", "Supported only")
+  expect(names()).toEqual(["supported"])
+  selectOption("Compatibility", "Unverified")
+  expect(names()).toEqual(["unverified"])
+  selectOption("Compatibility", "Incompatible")
+  expect(names()).toEqual(["unsupported"])
+  expect(call).toHaveBeenCalledTimes(1)
+})
+
+it("installs a catalog theme from its repository subdirectory without a restart", async () => {
+  const source = { repo: "org/themes", ref: "v1", path: "plugins/paper" }
+  const entry = {
+    ...source,
+    id: "paper",
+    kind: "theme",
+    name: "Paper",
+    previewColors: ["#abc", "url(unsafe)"],
+    assessment: { level: "supported" },
+  }
+  let installed = false
+  const call = vi.fn(async (method: string) => {
+    if (method === "plugin.discover") return { entries: [entry] }
+    if (method === "plugin.install") {
+      installed = true
+      return { id: entry.id, requiresRestart: false }
+    }
+    if (method === "plugin.list" && installed)
+      return [{ ...entry, enabled: true }]
+    return []
+  })
+  const listThemes = vi.fn().mockResolvedValue({ themes: [] })
+  const { container } = render(
+    <AppProvider
+      client={{ call, listThemes } as unknown as DaemonRpcClient}
+      stores={createWorkbenchStores()}
+      toast={createToastController()}
+      initialLocale="en"
+    >
+      <SettingsPluginsView initialTab="discover" />
+    </AppProvider>,
+  )
+  await screen.findByText("Theme")
+  expect(
+    container.querySelectorAll("span[style*='background-color']"),
+  ).toHaveLength(1)
+  listThemes.mockClear()
+  fireEvent.click(screen.getByRole("button", { name: "Install" }))
+  await screen.findByText("Installed")
+  expect(call).toHaveBeenCalledWith("plugin.install", source)
+  expect(listThemes).toHaveBeenCalled()
+  expect(screen.queryByTestId("restart-daemon-button")).toBeNull()
+})
+
 it("filters the catalog, inspects manifests on demand and installs the recommended spec", async () => {
   const entries = [
     {
@@ -42,6 +142,7 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
       assessment: { level: "unsupported", reason: "Requires newer host" },
     },
   ]
+  const installation = Promise.withResolvers<void>()
   let installed = false
   let sources: { id: string; name: string; url: string }[] = []
   const url = "https://example.org/catalog.json"
@@ -60,15 +161,19 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
           assessment: {
             level: "partial",
             verified: true,
+            availableCapabilities: ["commands"],
             missingCapabilities: ["widgets"],
             recommendedSpec: "npm:sample-package",
           },
         }
       case "plugin.install":
+        await installation.promise
         installed = true
         return { id: "sample", requiresRestart: true }
       case "plugin.list":
-        return installed ? [{ id: "sample", enabled: true }] : []
+        return installed
+          ? [{ id: "sample", enabled: true, pendingRestart: true }]
+          : []
       case "plugin.sources.list":
         return sources
       case "plugin.sources.add":
@@ -94,7 +199,7 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
   fireEvent.click(screen.getByRole("tab", { name: "Discover" }))
   await screen.findByText("Sample")
   expect(screen.queryByText("Legacy")).toBeNull()
-  fireEvent.click(screen.getByRole("switch", { name: "Only compatible" }))
+  selectOption("Compatibility", "All")
   expect(screen.getByText("Requires newer host")).toBeTruthy()
   fireEvent.click(screen.getByText("Tools"))
   expect(screen.queryByText("Legacy")).toBeNull()
@@ -118,18 +223,23 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
     call.mock.calls.some(([method]) => method === "plugin.inspectRemote"),
   ).toBe(false)
   fireEvent.click(await screen.findByText("Details"))
-  await screen.findByText(/widgets/)
+  await screen.findByText("widgets")
+  expect(screen.getByText("commands")).toBeTruthy()
+  expect(screen.getByText("Available ✓")).toBeTruthy()
+  expect(screen.getByText("Missing ×")).toBeTruthy()
   expect(screen.getByText("Verified")).toBeTruthy()
   expect(call).toHaveBeenCalledWith(
     "plugin.inspectRemote",
     expect.objectContaining({ id: "sample" }),
   )
   fireEvent.click(screen.getByText("Install"))
+  await screen.findByText("Installing")
+  installation.resolve()
   await screen.findByTestId("restart-daemon-button")
   expect(call).toHaveBeenCalledWith("plugin.install", {
     spec: "npm:sample-package",
   })
-  expect(screen.getAllByText("Installed")).toHaveLength(2)
+  await screen.findByText("Restart required")
   fireEvent.click(screen.getByText("Sources"))
   const dialog = within(await screen.findByRole("dialog"))
   const input = dialog.getByLabelText("Catalog URL")
@@ -411,10 +521,11 @@ it("preflights direct installs and fails closed on errors and unsupported manife
   )
   const install = await screen.findByRole("button", { name: "Install" })
   fireEvent.click(install)
+  expect(screen.getByText("Checking")).toBeTruthy()
   await screen.findByText(/Manifest unavailable/)
   expect(onInstall).not.toHaveBeenCalled()
   fireEvent.click(install)
-  await screen.findByText("Unsupported")
+  await screen.findByText("Incompatible")
   expect(onInstall).not.toHaveBeenCalled()
   expect(install.hasAttribute("disabled")).toBe(true)
 })

@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
+import { consumePluginRestart, savePluginRestart } from "../plugin-restart.js"
 import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
@@ -20,6 +21,7 @@ afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
   localStorage.clear()
+  sessionStorage.clear()
 })
 
 const core = { id: "core", enabled: true, bundled: true }
@@ -124,6 +126,51 @@ it("protects core plugins and refreshes after toggling and removing user plugins
   )
 })
 
+it("refreshes themes when disabling, enabling and removing a theme", async () => {
+  let enabled = true
+  let removed = false
+  const call = vi.fn(async (method: string, params?: { enabled: boolean }) => {
+    if (method === "plugin.list")
+      return removed
+        ? []
+        : [{ ...user, enabled, kind: "theme", previewColors: ["#fff"] }]
+    if (method === "plugin.setEnabled") enabled = Boolean(params?.enabled)
+    else if (method === "plugin.remove") removed = true
+    else return []
+    return { id: user.id, requiresRestart: false }
+  })
+  const listThemes = vi.fn().mockResolvedValue({ themes: [] })
+  render(
+    <AppProvider
+      client={{ call, listThemes } as unknown as DaemonRpcClient}
+      stores={createWorkbenchStores()}
+      toast={createToastController()}
+      initialLocale="en"
+    >
+      <SettingsPluginsView />
+    </AppProvider>,
+  )
+  const row = await screen.findByTestId("plugin-row-sample")
+  expect(within(row).getByText("Theme")).toBeTruthy()
+  expect(row.querySelector("span[style*='background-color']")).toBeTruthy()
+  listThemes.mockClear()
+  for (const checked of ["false", "true"]) {
+    click("plugin-toggle-sample")
+    await waitFor(() =>
+      expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe(
+        checked,
+      ),
+    )
+    expect(screen.queryByTestId("restart-daemon-button")).toBeNull()
+  }
+  click("plugin-remove-sample")
+  await waitFor(() =>
+    expect(screen.queryByTestId("plugin-row-sample")).toBeNull(),
+  )
+  expect(listThemes).toHaveBeenCalledTimes(3)
+  expect(screen.queryByTestId("restart-daemon-button")).toBeNull()
+})
+
 it("shows the load failure and plugin metadata in the detail panel", async () => {
   await mount([
     core,
@@ -147,7 +194,7 @@ it("shows the load failure and plugin metadata in the detail panel", async () =>
 })
 
 it("uses the desktop restart bridge", async () => {
-  const restartDaemon = vi.fn(async () => ({ url: "local", token: "fresh" }))
+  const restartDaemon = vi.fn(async () => {})
   vi.stubGlobal("__HEPH_DESKTOP__", { restartDaemon })
   const call = await mount([{ ...core, pendingRestart: true }])
   click("restart-daemon-button")
@@ -160,6 +207,7 @@ it("requests web restart and explains manual recovery when unavailable", async (
   click("restart-daemon-button")
   expect(call).toHaveBeenCalledWith("daemon.restart", {})
   expect(await screen.findByText(/restart heph-workd manually/)).toBeTruthy()
+  expect(sessionStorage.getItem("heph.pendingPluginRestartContext")).toBeNull()
 })
 
 it("reacts to browser failures and clears them on daemon switch", async () => {
@@ -205,4 +253,24 @@ it("keeps daemon failures and disabled badges when clients fail", async () => {
   expect(
     within(screen.getByTestId("plugin-row-sample")).getByText("Disabled"),
   ).toBeTruthy()
+})
+
+it("restores Discover filters once and only for the restarting daemon", () => {
+  const context = {
+    endpoint: "http://localhost:8080",
+    pluginsTab: "discover",
+    selectedPluginId: null,
+    discover: {
+      query: "chat",
+      category: "tools",
+      filter: "compatible",
+      sort: "stars",
+    },
+  } as const
+  savePluginRestart(context)
+  expect(consumePluginRestart(context.endpoint)).toEqual(context)
+  expect(consumePluginRestart(context.endpoint)).toBeUndefined()
+  savePluginRestart(context)
+  expect(consumePluginRestart("http://other")).toBeUndefined()
+  expect(consumePluginRestart(context.endpoint)).toBeUndefined()
 })

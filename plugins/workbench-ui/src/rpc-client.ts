@@ -1,6 +1,11 @@
 import type {
+  HephCatalogEntry,
+  ResolvedPluginTheme,
+} from "@heph/plugin-sdk/schema"
+import type {
   ArtifactRef,
   DaemonEventEnvelope,
+  PluginRuntimeHealth,
   RpcResponse,
 } from "@heph/protocol"
 import {
@@ -9,7 +14,36 @@ import {
   RpcRequestSchema,
   RpcResponseSchema,
 } from "@heph/protocol"
-import type { ConnectionState, DaemonSnapshot, Store } from "./stores.js"
+import type {
+  ConnectionState,
+  DaemonSnapshot,
+  Store,
+  WorkbenchEvent,
+} from "./stores.js"
+
+export type PluginInstallTarget =
+  { spec: string } | { repo: string; ref?: string; path?: string }
+
+export interface PluginChangeResult {
+  id: string
+  requiresRestart?: boolean
+}
+
+export interface HostPluginEntry {
+  kind?: HephCatalogEntry["kind"]
+  previewColors?: string[]
+  id: string
+  enabled: boolean
+  bundled?: boolean
+  status?: "active" | "blocked" | "disabled" | "error"
+  health?: PluginRuntimeHealth
+  error?: string
+  dir?: string
+  source?: string
+  version?: string
+  adoptedBy?: string
+  pendingRestart?: boolean
+}
 
 /**
  * Generates a unique RPC request id, falling back to `getRandomValues`
@@ -62,7 +96,7 @@ export interface RpcClientOptions {
   /** Receives connection state + `missedEvents`; credentials stay here. */
   daemonStore?: Store<DaemonSnapshot>
   /** Authenticated envelopes that passed the seq watermark rule. */
-  onEnvelope?: (envelope: DaemonEventEnvelope) => void
+  onEnvelope?: (envelope: WorkbenchEvent) => void
   /** Runs during `switchDaemon` before reconnecting (clear ephemeral caches). */
   onSwitch?: () => void
   /** Notified whenever `switchDaemon` adopts a new endpoint (persistence hook). */
@@ -182,7 +216,7 @@ function delay(ms: number): Promise<void> {
 export class DaemonRpcClient {
   #endpoint: DaemonEndpoint
   readonly #daemonStore: Store<DaemonSnapshot> | undefined
-  readonly #onEnvelope: ((envelope: DaemonEventEnvelope) => void) | undefined
+  readonly #onEnvelope: ((envelope: WorkbenchEvent) => void) | undefined
   readonly #onSwitch: (() => void) | undefined
   readonly #onEndpointSwitch: ((endpoint: DaemonEndpoint) => void) | undefined
   readonly #keepalive: KeepaliveOptions | undefined
@@ -267,6 +301,10 @@ export class DaemonRpcClient {
       url.searchParams.set("token", this.#endpoint.token)
     }
     return url.href
+  }
+
+  listThemes() {
+    return this.call<{ themes: ResolvedPluginTheme[] }>("theme.list")
   }
 
   /** Typed RPC call; errors surface as `RpcCallError`/`TransportError`/`DaemonAuthError`. */
@@ -617,6 +655,17 @@ export class DaemonRpcClient {
     try {
       parsed = JSON.parse(data)
     } catch {
+      return
+    }
+    // Theme invalidations are outside the sequenced domain event stream.
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "type" in parsed &&
+      parsed.type === "plugins.themesChanged" &&
+      !("seq" in parsed)
+    ) {
+      this.#onEnvelope?.({ type: "plugins.themesChanged" })
       return
     }
     let envelope: DaemonEventEnvelope

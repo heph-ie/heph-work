@@ -1,6 +1,7 @@
 import {
   Button,
   SegmentedControl,
+  Select,
   SettingsCard,
   type SettingsPageProps,
   SettingsRow,
@@ -10,7 +11,9 @@ import { Monitor, Moon, Sun } from "lucide-react"
 import type { ReactNode } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
 import { dictionaryFor } from "../i18n/index.js"
+import { pairId, themeId, themePreview } from "../lib/color-themes.js"
 import { DEFAULT_PREFERENCES } from "../lib/preferences.js"
+import { ColorSwatches } from "./ColorSwatches.js"
 import { showSettingsSaved, useSettingsPreferences } from "./settings-saved.js"
 
 export { SettingsCard }
@@ -61,6 +64,77 @@ export function PreferenceRow({
       }
     >
       {children}
+    </SettingsRow>
+  )
+}
+
+function ColorThemeRow() {
+  const {
+    availableColorThemes: themes,
+    colorTheme,
+    setColorTheme,
+    t,
+    locale,
+    toast,
+    navigate,
+  } = useApp()
+  const zh = locale === "zh-CN"
+  const pairs = themes.flatMap((theme) => {
+    const value = pairId(theme)
+    if (!value || theme.appearance !== "light") return []
+    const dark = themes.find(
+      (other) => pairId(other) === value && other.appearance === "dark",
+    )
+    if (!dark) return []
+    return [
+      {
+        value,
+        label:
+          ((zh && theme.pairLabelZh) || theme.pairLabel || theme.pairId) +
+          t.appearanceAutoSuffix,
+        icon: (
+          <ColorSwatches
+            colors={[
+              theme.tokens["--bg-canvas"] ?? "#fff",
+              dark.tokens["--bg-canvas"] ?? "#000",
+            ]}
+          />
+        ),
+      },
+    ]
+  })
+  const variants = themes.map((theme) => ({
+    value: themeId(theme),
+    label: (zh && theme.labelZh) || theme.label,
+    icon: <ColorSwatches colors={themePreview(theme)} />,
+  }))
+  return (
+    <SettingsRow label={t.appearanceColorTheme}>
+      {themes.length === 0 && (
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() =>
+            navigate({ kind: "settings-plugins", initialTab: "discover" })
+          }
+        >
+          {t.discover}
+        </Button>
+      )}
+      <Select
+        testId="color-theme"
+        ariaLabel={t.appearanceColorTheme}
+        value={colorTheme}
+        options={[
+          { value: "default", label: t.appearanceDefaultTheme },
+          ...pairs,
+          ...variants,
+        ]}
+        onChange={(next) => {
+          setColorTheme(next)
+          showSettingsSaved(toast, t.saved)
+        }}
+      />
     </SettingsRow>
   )
 }
@@ -149,6 +223,7 @@ export function SettingsPreferencesView() {
             value={theme.mode}
           />
         </PreferenceRow>
+        <ColorThemeRow />
       </SettingsCard>
       <SettingsCard>
         <PreferenceRow

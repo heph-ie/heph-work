@@ -23,6 +23,7 @@
     "@dicebear/notionists": "^9.4.3",
     "@fontsource-variable/inter": "^5.2.8",
     "@fontsource/jetbrains-mono": "^5.2.8",
+    "@heph/plugin-sdk": "workspace:*",
     "@heph/protocol": "workspace:*",
     "@heph/ui": "workspace:*",
     "@tiptap/core": "^3.35.3",

@@ -18,6 +18,9 @@ import type {
 import { StoreDomainEventSchema } from "@heph/protocol"
 import type { Locale } from "./i18n/index.js"
 
+export type WorkbenchEvent =
+  DaemonEventEnvelope | { type: "plugins.themesChanged" }
+
 /**
  * Minimal `useSyncExternalStore`-compatible reactive store. Snapshots are
  * replaced (never mutated) so React subscribers re-render only on real
@@ -128,6 +131,8 @@ function removeById<T extends { id: string }>(
 export interface WorkbenchStores {
   localeStore: Store<Locale>
   themeStore: Store<"light" | "dark">
+  colorThemeStore: Store<string>
+  themeRevision: Store<number>
   clientPluginErrors: Store<Record<string, string>>
   daemon: Store<DaemonSnapshot>
   workspace: Store<readonly Workspace[]>
@@ -145,7 +150,7 @@ export interface WorkbenchStores {
   artifact: Store<readonly ArtifactRef[]>
   delegatedTask: Store<readonly DelegatedTask[]>
   delegatedQuestion: Store<readonly DelegatedQuestion[]>
-  applyEnvelope(envelope: DaemonEventEnvelope): void
+  applyEnvelope(envelope: WorkbenchEvent): void
   resetEphemeral(): void
 }
 
@@ -153,6 +158,7 @@ const EMPTY_ENTITIES: readonly never[] = Object.freeze([])
 
 export function createWorkbenchStores(): WorkbenchStores {
   const clientPluginErrors = createStore<Record<string, string>>({})
+  const themeRevision = createStore(0)
   const workspace = createStore<readonly Workspace[]>(EMPTY_ENTITIES)
   const agentTemplate = createStore<readonly AgentTemplate[]>(EMPTY_ENTITIES)
   const agent = createStore<readonly AgentProfile[]>(EMPTY_ENTITIES)
@@ -200,7 +206,11 @@ export function createWorkbenchStores(): WorkbenchStores {
     removeWhere(thread, (t) => ids.has(t.id))
   }
 
-  function applyEnvelope(envelope: DaemonEventEnvelope): void {
+  function applyEnvelope(envelope: WorkbenchEvent): void {
+    if (!("seq" in envelope) || envelope.type === "plugins.themesChanged") {
+      themeRevision.set((revision) => revision + 1)
+      return
+    }
     // Runtime-validated by the protocol schema; unknown future event
     // types are ignored for forward compatibility. (The protocol union's
     // discriminator is string-typed, so narrowing happens via these
@@ -414,6 +424,8 @@ export function createWorkbenchStores(): WorkbenchStores {
   return {
     localeStore: createStore<Locale>("en"),
     themeStore: createStore<"light" | "dark">("light"),
+    colorThemeStore: createStore<string>("default"),
+    themeRevision,
     clientPluginErrors,
     daemon: createStore<DaemonSnapshot>({
       endpoint: null,

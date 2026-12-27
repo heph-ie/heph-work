@@ -3047,7 +3047,7 @@ describe("Task 7: ResizableInspector, ActivityDrawer, and upgraded TurnStream", 
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
     fireEvent.click(screen.getByTestId("inspector-toggle-button"))
 
-    // Single unified close button and Codeg vertical icon rail; Terminal lives in bottom drawer.
+    // Single unified close button and vertical icon rail; Terminal lives in bottom drawer.
     expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
     expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull()
     expect(screen.getByTestId("inspector-rail-diff")).toBeTruthy()
@@ -3556,6 +3556,44 @@ describe("Settings suite (Task 9)", () => {
     saved("Saved")
   })
 
+  it("syncs fixed theme mode, respects Light and refreshes after uninstall", async () => {
+    const stores = createWorkbenchStores()
+    const client = mockClient()
+    const listThemes = vi.fn().mockResolvedValue({
+      themes: [
+        {
+          pluginId: "sample",
+          id: "night",
+          label: "Night",
+          appearance: "dark",
+          tokens: { "--bg-canvas": "#123" },
+        },
+      ],
+    })
+    client.listThemes = listThemes
+    renderApp(stores, client, <SettingsPreferencesView />)
+    const selectNight = () =>
+      pickSelectOption("color-theme", "theme:sample:night")
+    await waitFor(() => expect(screen.queryByText("Discover")).toBeNull())
+    selectNight()
+    expect(window.localStorage.getItem("heph.theme")).toBe("dark")
+    expect(document.getElementById("heph-plugin-theme")?.textContent).toContain(
+      "#123",
+    )
+    fireEvent.click(screen.getByRole("tab", { name: "Light" }))
+    expect(screen.getByText("Heph Default")).toBeTruthy()
+    expect(document.getElementById("heph-plugin-theme")).toBeNull()
+    selectNight()
+    listThemes.mockResolvedValue({ themes: [] })
+    act(() =>
+      stores.applyEnvelope({
+        type: "plugins.themesChanged",
+      }),
+    )
+    await screen.findByText("Heph Default")
+    expect(document.getElementById("heph-plugin-theme")).toBeNull()
+  })
+
   it("SettingsPreferencesView toggles zh-CN/en and theme mode", () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
@@ -3866,6 +3904,195 @@ describe("Settings suite (Task 9)", () => {
       })
     })
   })
+
+  it("updates plugin manager contributions, isolates failures and restores Installed on disposal", async () => {
+    const stores = createWorkbenchStores()
+    const { ui } = createClientKernel(stores)
+    const client = mockClient()
+    client.call.mockImplementation(async (method: string) =>
+      method === "plugin.list"
+        ? [
+            { id: "first", enabled: true },
+            { id: "second", enabled: true },
+          ]
+        : [],
+    )
+    render(
+      <AppProvider client={client} stores={stores} ui={ui} initialLocale="en">
+        <SettingsPluginsView />
+      </AppProvider>,
+    )
+    await screen.findByTestId("plugin-row-first")
+    const pluginId = "tools"
+    const dispose: (() => void)[] = []
+    act(() => {
+      dispose.push(
+        ui.registerPluginManagerAction({
+          id: "add",
+          pluginId,
+          render: () => <button type="button">Import package</button>,
+        }),
+        ui.registerPluginManagerDetailSection({
+          id: "metadata",
+          pluginId,
+          render: (plugin) => <span>Info for {plugin.id}</span>,
+        }),
+        ui.registerPluginManagerTab({
+          id: "plugins",
+          pluginId,
+          label: "Catalog",
+          icon: <span>★</span>,
+          render: () => <p>Package catalog</p>,
+        }),
+      )
+    })
+    expect(screen.getByText("Import package")).toBeTruthy()
+    const panel = within(screen.getByTestId("plugins-detail-panel"))
+    expect(panel.getByText("Info for first")).toBeTruthy()
+    fireEvent.click(screen.getByTestId("plugin-row-second"))
+    expect(panel.getByText("Info for second")).toBeTruthy()
+    const broken = {
+      id: "broken",
+      pluginId,
+      render: () => {
+        throw new Error("render failed")
+      },
+    }
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      act(() => {
+        dispose.push(
+          ui.registerPluginManagerAction(broken),
+          ui.registerPluginManagerDetailSection(broken),
+          ui.registerPluginManagerTab({ ...broken, label: "Broken tab" }),
+        )
+      })
+      expect(screen.getAllByText(en.pluginClientError)).toHaveLength(2)
+      expect(screen.getByText("Import package")).toBeTruthy()
+      expect(panel.getByText("Info for second")).toBeTruthy()
+      fireEvent.click(screen.getByText("Broken tab"))
+      expect(screen.getByText(en.pluginClientError)).toBeTruthy()
+      fireEvent.click(screen.getByText("Catalog"))
+      expect(screen.getByText("Package catalog")).toBeTruthy()
+      expect(screen.getByText("★")).toBeTruthy()
+      act(() => {
+        for (const remove of dispose) remove()
+      })
+      expect(screen.getByTestId("plugin-row-first")).toBeTruthy()
+      expect(screen.queryByText("Import package")).toBeNull()
+      expect(screen.queryByText("Info for first")).toBeNull()
+      expect(screen.queryByText("Catalog")).toBeNull()
+    } finally {
+      errorLog.mockRestore()
+    }
+  })
+
+  it.each([
+    ["en", "Active", "Blocked", "Degraded", "Host failed", "Client failed"],
+    [
+      "zh-CN",
+      "已启用",
+      "等待依赖",
+      "部分功能不可用",
+      "主机加载失败",
+      "客户端加载失败",
+    ],
+  ] as const)(
+    "shows plugin health and live client failures in %s",
+    async (locale, active, blocked, degraded, hostFailed, clientFailed) => {
+      const stores = createWorkbenchStores()
+      const { ui } = createClientKernel(stores)
+      const client = mockClient()
+      const base = {
+        host: "active",
+        client: "absent",
+        missingServices: [],
+        capabilityGaps: [],
+        contributions: [],
+      }
+      const gap = { side: "host", capability: "sync", reason: "offline" }
+      const plugins = [
+        {
+          id: "local",
+          health: { ...base, hostOnly: true },
+          adoptedBy: "adapter",
+        },
+        {
+          id: "waiting",
+          health: {
+            ...base,
+            host: "blocked",
+            missingServices: ["credentials", "connection"],
+          },
+        },
+        { id: "partial", health: { ...base, capabilityGaps: [gap] } },
+        {
+          id: "broken",
+          health: { ...base, host: "failed", error: "Invalid entry" },
+        },
+        {
+          id: "browser",
+          health: { ...base, client: "pending" },
+          adoptedBy: "adapter",
+        },
+        { id: "failed", health: { ...base, client: "failed" } },
+      ]
+      client.call.mockImplementation(async (method: string) =>
+        method === "plugin.list"
+          ? plugins.map((plugin) => ({
+              ...plugin,
+              enabled: true,
+              status: "active",
+            }))
+          : [],
+      )
+      render(
+        <AppProvider
+          client={client}
+          stores={stores}
+          ui={ui}
+          initialLocale={locale}
+        >
+          <SettingsPluginsView />
+        </AppProvider>,
+      )
+      await screen.findByTestId("plugin-row-local")
+      const row = (name: string) => screen.getByTestId(`plugin-row-${name}`)
+      const detail = () =>
+        screen.getByTestId("plugins-detail-panel").textContent
+      expect(row("waiting").textContent).toContain(blocked)
+      fireEvent.click(row("waiting"))
+      expect(detail()).toContain("credentials, connection")
+      expect(row("partial").textContent).toContain(degraded)
+      fireEvent.click(row("partial"))
+      expect(detail()).toContain("sync · offline")
+      expect(row("broken").textContent).toContain(hostFailed)
+      fireEvent.click(row("broken"))
+      expect(detail()).toContain("Invalid entry")
+      expect(row("failed").textContent).toContain(clientFailed)
+      fireEvent.click(row("browser"))
+      const mounted = locale === "en" ? "Mounted" : "已挂载"
+      expect(detail()).toContain(locale === "en" ? en.pending : zhCN.pending)
+      act(() => {
+        ui.markClientPluginMounted("browser")
+      })
+      expect(detail()).toContain(mounted)
+      act(() =>
+        stores.clientPluginErrors.set(() => ({
+          "adapter/client": "Adapter unavailable",
+        })),
+      )
+      expect(row("local").textContent).toContain(active)
+      expect(row("browser").textContent).toContain(clientFailed)
+      expect(detail()).toContain("Adapter unavailable")
+      expect(detail()).not.toContain(mounted)
+      act(() => stores.clientPluginErrors.set(() => ({ browser: "Rejected" })))
+      expect(row("browser").textContent).toContain(clientFailed)
+      expect(detail()).toContain("Rejected")
+      act(() => stores.clientPluginErrors.set(() => ({})))
+      expect(row("browser").textContent).toContain(active)
+    },
+  )
 
   it("SettingsPluginsView switches tabs, renders binary/npx/missing badges, re-probes, and omits env secrets", async () => {
     const stores = createWorkbenchStores()

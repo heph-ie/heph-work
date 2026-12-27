@@ -1,41 +1,38 @@
 import { describe, expect, it, vi } from "vitest"
 import { createClientKernel } from "./client-kernel.js"
+import { createWorkbenchStores } from "./stores.js"
 
 describe("@core/workbench-ui client Cordis kernel", () => {
   it("registers and cleanly disposes UI slots when the plugin fork disposes", async () => {
     const { ctx, start } = createClientKernel()
     const fork = ctx.plugin((sub) => {
       sub.ui.register("topbarPill", {
-        id: "synapse-toggle",
+        id: "sample-toggle",
         label: "Map",
         onToggle: () => {},
       })
       sub.ui.register("mainView", {
-        id: "synapse-map",
+        id: "sample-map",
         title: "Map",
         mount: () => {},
       })
       sub.ui.register("sidebarItem", {
-        id: "synapse-nav",
-        title: "Synapse",
+        id: "sample-nav",
+        title: "Sample",
         mount: () => {},
       })
       sub.ui.register("inspectorTab", {
-        id: "synapse-diff",
+        id: "sample-diff",
         title: "Diff",
         mount: () => {},
       })
     })
     await start()
 
-    expect(ctx.ui.get("topbarPill").map((t) => t.id)).toEqual([
-      "synapse-toggle",
-    ])
-    expect(ctx.ui.get("mainView").map((v) => v.id)).toEqual(["synapse-map"])
-    expect(ctx.ui.get("sidebarItem").map((s) => s.id)).toEqual(["synapse-nav"])
-    expect(ctx.ui.get("inspectorTab").map((t) => t.id)).toEqual([
-      "synapse-diff",
-    ])
+    expect(ctx.ui.get("topbarPill").map((t) => t.id)).toEqual(["sample-toggle"])
+    expect(ctx.ui.get("mainView").map((v) => v.id)).toEqual(["sample-map"])
+    expect(ctx.ui.get("sidebarItem").map((s) => s.id)).toEqual(["sample-nav"])
+    expect(ctx.ui.get("inspectorTab").map((t) => t.id)).toEqual(["sample-diff"])
 
     await fork.dispose()
     expect(ctx.ui.get("topbarPill")).toEqual([])
@@ -138,4 +135,65 @@ describe("@core/workbench-ui client Cordis kernel", () => {
     await fork.dispose()
     expect(ctx.ui.get("mainView")).toEqual([])
   })
+})
+
+it("publishes stable frozen workbench snapshots to client plugins", async () => {
+  const stores = createWorkbenchStores()
+  const { ctx, nav, start, dispose } = createClientKernel(stores)
+  const changed = vi.fn()
+  ctx.plugin((plugin) => {
+    plugin.effect(() => plugin.workbench.subscribe(changed))
+  })
+  await start()
+  const { getSnapshot } = ctx.workbench
+  const initial = getSnapshot()
+  expect(getSnapshot()).toBe(initial)
+  const members = ["agent"]
+  stores.channel.set(() => [
+    {
+      id: "room",
+      name: "room",
+      workspaceId: "ws",
+      kind: "channel",
+      leadAgentId: "agent",
+      memberAgentIds: members,
+      maxAutoHops: 5,
+    },
+  ])
+  nav.openThread({ channelId: "room", threadId: "thread" })
+  stores.themeStore.set(() => "dark")
+  stores.colorThemeStore.set(() => "theme:plugin:night")
+  stores.localeStore.set(() => "zh-CN")
+  const turn = {
+    id: "turn",
+    threadId: "thread",
+    memberSessionId: "session",
+    agentProfileId: "agent",
+    triggerSequence: 1,
+    handedOff: false,
+    createdAt: "now",
+  }
+  stores.turn.set(() => [
+    { ...turn, status: "waiting_gate" },
+    { ...turn, id: "done", status: "completed" },
+  ])
+  const next = getSnapshot()
+  expect(changed).toHaveBeenCalledTimes(6)
+  expect(next).toMatchObject({
+    activeChannelId: "room",
+    activeWorkspaceId: "ws",
+    activeThreadId: "thread",
+    appearance: "dark",
+    colorThemeId: "theme:plugin:night",
+    locale: "zh-CN",
+    activeTurns: [{ id: "turn" }],
+  })
+  expect(initial.channels).toHaveLength(0)
+  expect(Object.isFrozen(next)).toBe(true)
+  expect(Object.isFrozen(next.channels)).toBe(true)
+  expect(Object.isFrozen(next.channels[0]?.memberAgentIds)).toBe(true)
+  expect(Object.isFrozen(members)).toBe(false)
+  await dispose()
+  nav.openNeedsYou()
+  expect(changed).toHaveBeenCalledTimes(6)
 })

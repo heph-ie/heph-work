@@ -181,6 +181,45 @@ describe("DaemonRpcClient against real startDaemon", () => {
     await badAuth.close()
   })
 
+  it("delivers unsequenced theme invalidations without advancing the event cursor", async () => {
+    const daemon = await startTestDaemon()
+    const stores = createWorkbenchStores()
+    const sockets: WebSocket[] = []
+    vi.stubGlobal(
+      "WebSocket",
+      class extends WebSocket {
+        constructor(url: string, protocols: string[]) {
+          super(url, protocols)
+          sockets.push(this)
+        }
+      },
+    )
+    const client = new DaemonRpcClient({
+      endpoint: endpointOf(daemon),
+      daemonStore: stores.daemon,
+      onEnvelope: stores.applyEnvelope,
+    })
+    try {
+      client.connect()
+      await waitFor(
+        () => (stores.daemon.getSnapshot().state === "online" ? true : null),
+        4000,
+        "online state",
+      )
+      const seq = client.getLastSeq()
+      sockets[0]?.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "plugins.themesChanged" }),
+        }),
+      )
+      expect(stores.themeRevision.getSnapshot()).toBe(1)
+      expect(client.getLastSeq()).toBe(seq)
+    } finally {
+      vi.unstubAllGlobals()
+      await client.close()
+    }
+  })
+
   it("opens the event socket with the echoed token subprotocol and streams envelopes", async () => {
     const daemon = await startTestDaemon()
     const stores = createWorkbenchStores()

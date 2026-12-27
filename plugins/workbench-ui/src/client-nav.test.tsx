@@ -114,8 +114,8 @@ describe("NavService (generic client navigation)", () => {
 
   it("tracks main view targets and closes back to chat", () => {
     const nav = new NavService(createWorkbenchStores())
-    nav.setMainView("synapse-map")
-    expect(nav.mainView.getSnapshot()).toBe("synapse-map")
+    nav.setMainView("sample-map")
+    expect(nav.mainView.getSnapshot()).toBe("sample-map")
     nav.closeMainView()
     expect(nav.mainView.getSnapshot()).toBeNull()
     nav.openNeedsYou()
@@ -181,7 +181,7 @@ describe("React wiring (AppProvider + WorkbenchShell)", () => {
     const kernel = createClientKernel()
     const fiber = kernel.ctx.plugin((sub) => {
       sub.ui.register("mainView", {
-        id: "synapse-map",
+        id: "sample-map",
         title: "Map",
         mount: () => {},
       })
@@ -199,7 +199,7 @@ describe("React wiring (AppProvider + WorkbenchShell)", () => {
       </AppProvider>,
     )
     act(() => {
-      kernel.nav.setMainView("synapse-map")
+      kernel.nav.setMainView("sample-map")
     })
     expect(screen.getByTestId("slot-main-view-title").textContent).toBe("Map")
   })

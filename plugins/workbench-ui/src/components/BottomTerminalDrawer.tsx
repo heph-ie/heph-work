@@ -172,7 +172,7 @@ export function BottomTerminalDrawer({
             tabIndex={0}
           />
 
-          {/* Compact 34px Codeg-style TerminalTabBar header. */}
+          {/* Compact 34px TerminalTabBar header. */}
           <div className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/40 px-2">
             <div className="flex min-w-0 flex-1 items-center gap-1">
               <div

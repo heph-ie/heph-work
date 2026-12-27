@@ -15,7 +15,11 @@ export type MainRoute =
   | { kind: "settings-permissions" }
   | { kind: "sidebar-item"; itemId: string }
   | { kind: "settings-plugin-panel"; panelId: string }
-  | { kind: "settings-plugins" }
+  | {
+      kind: "settings-plugins"
+      initialTab?: "discover"
+      restart?: import("./plugin-restart.js").PluginRestartContext
+    }
   | { kind: "settings-mcp" }
   | { kind: "settings-daemon" }
   | { kind: "settings-chat" }

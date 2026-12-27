@@ -691,7 +691,7 @@ export function TasksBoardView() {
     }
   }
 
-  function openDiffForCard(card: TaskCardModel) {
+  function openCardDiff(card: TaskCardModel) {
     if (!card.diffTargetPath) {
       return
     }
@@ -1166,7 +1166,7 @@ export function TasksBoardView() {
                     {selectedCard.worktree ? (
                       <button
                         className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] bg-tray px-2 py-1 font-mono text-[11.5px] text-ink-primary shadow-hairline transition-colors hover:bg-hover"
-                        onClick={() => openDiffForCard(selectedCard)}
+                        onClick={() => openCardDiff(selectedCard)}
                         type="button"
                       >
                         <ArtifactDocIcon />
@@ -1235,7 +1235,7 @@ export function TasksBoardView() {
               {selectedCard.diffTargetPath ? (
                 <Button
                   data-testid="task-preview-open-diff"
-                  onClick={() => openDiffForCard(selectedCard)}
+                  onClick={() => openCardDiff(selectedCard)}
                   size="sm"
                   variant="secondary"
                 >

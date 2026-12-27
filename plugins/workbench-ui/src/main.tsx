@@ -1,25 +1,6 @@
+import * as sdk from "@heph/plugin-sdk/client"
 import * as ui from "@heph/ui"
-import {
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  CircleHelp,
-  Code,
-  Copy,
-  Download,
-  FolderOpen,
-  Link,
-  LoaderCircle,
-  Maximize,
-  Puzzle,
-  RefreshCw,
-  Search,
-  Sparkle,
-  TriangleAlert,
-  X,
-} from "lucide-react"
+import * as icons from "lucide-react"
 import * as react from "react"
 import * as jsxRuntime from "react/jsx-runtime"
 import * as reactDOM from "react-dom"
@@ -39,6 +20,7 @@ import {
   findWorkspaceChannels,
   mainRootThreadId,
 } from "./lib/project-helpers.js"
+import { consumePluginRestart } from "./plugin-restart.js"
 import { DaemonRpcClient } from "./rpc-client.js"
 import {
   createStore,
@@ -48,29 +30,8 @@ import {
 } from "./stores.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
 
-const icons = Object.freeze({
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  CircleHelp,
-  Code,
-  Copy,
-  Download,
-  FolderOpen,
-  Link,
-  LoaderCircle,
-  Maximize,
-  Puzzle,
-  RefreshCw,
-  Search,
-  Sparkle,
-  TriangleAlert,
-  X,
-})
-
 export interface ClientFrontendRuntime {
+  readonly sdk: typeof sdk
   readonly icons: typeof icons
   readonly react: typeof import("react")
   readonly jsxRuntime: typeof import("react/jsx-runtime")
@@ -86,7 +47,10 @@ const frontendRuntime: ClientFrontendRuntime = Object.freeze({
   reactDOMClient,
   icons,
   ui,
+  sdk,
 })
+
+Object.assign(globalThis, { __HEPH_RUNTIME__: frontendRuntime })
 
 interface ClientPluginEntryDto {
   id: string
@@ -112,6 +76,9 @@ export async function loadClientPlugins(
   stores: WorkbenchStores,
   isCurrent: () => boolean,
 ): Promise<void> {
+  if (!isCurrent()) return
+  const rpc = Object.freeze({ call: client.call.bind(client) })
+  kernel.ui.clearMountedClientPlugins()
   stores.clientPluginErrors.set(() => ({}))
   let entries: ClientPluginEntryDto[]
   try {
@@ -162,6 +129,8 @@ export async function loadClientPlugins(
           ? entry.config
           : {}),
         client,
+        markClientPluginMounted: (id: string) =>
+          isCurrent() ? kernel.ui.markClientPluginMounted(id) : () => {},
         reportPluginError: (id: string, error: unknown) => report(error, id),
         stores: pluginStores,
         frontendRuntime,
@@ -174,11 +143,28 @@ export async function loadClientPlugins(
       const fiber = kernel.ctx.plugin(
         {
           name: entry.id,
-          apply: apply as (ctx: unknown, config: unknown) => unknown,
+          apply(ctx: object, options: unknown) {
+            // Cordis reserves ctx.runtime for the fiber. Expose the SDK
+            // runtime only at the plugin boundary, preserving scoped effects.
+            const context = new Proxy(ctx, {
+              get(target, key) {
+                if (key === "runtime") return frontendRuntime
+                if (key === "rpc") return rpc
+                return Reflect.get(target, key)
+              },
+            })
+            return apply(context, options)
+          },
         },
         config,
       )
-      void Promise.resolve(fiber).catch(report)
+      void Promise.resolve(fiber)
+        .then(() => {
+          if (isCurrent() && fiber.isLive) {
+            fiber.effect(() => kernel.ui.markClientPluginMounted(entry.id))
+          }
+        })
+        .catch(report)
     } catch (error) {
       report(error)
     }
@@ -234,6 +220,9 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
 
   stores.daemon.subscribe(() => {
     const { endpoint, state } = stores.daemon.getSnapshot()
+    if (state === "online" && lastState !== "online") {
+      stores.themeRevision.set((revision) => revision + 1)
+    }
     if (
       state === "online" &&
       endpoint !== null &&
@@ -251,6 +240,9 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
       ])
         .then(() => {
           if (gen !== hydrateGen) return
+          const restart = consumePluginRestart(endpoint.url)
+          if (restart)
+            kernel.nav.setRoute({ kind: "settings-plugins", restart })
           hydratedStore.set(() => true)
           // Auto-land on `✦ Main` of the first workspace after initial
           // hydration so the workbench never opens to a blank sheet.

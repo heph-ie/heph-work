@@ -150,7 +150,7 @@ interface RailTabItem {
 
 /**
  * Right-side resizable Inspector shell (`320px–760px`, persisted under
- * `localStorage["heph.inspectorWidth"]`) styled as Codeg's `AuxPanelTabRail`
+ * `localStorage["heph.inspectorWidth"]`) styled as `AuxPanelTabRail`
  * (monochrome hairline × vertical icon rail): a spacious 46px active-panel header
  * with top-right chrome clearance, a full-height left content pane, and a
  * 42px right vertical icon rail with reselect-to-collapse behavior.

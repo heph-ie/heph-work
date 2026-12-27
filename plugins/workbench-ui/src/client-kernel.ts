@@ -1,7 +1,16 @@
-import type { Message } from "@heph/protocol"
+import type {
+  ReadonlyWorkbenchReader,
+  ReadonlyWorkbenchSnapshot,
+} from "@heph/plugin-sdk/client"
+import type { Message, Turn, TurnEvent } from "@heph/protocol"
 import type { Component, Context, Fiber } from "cordis"
 import { Context as CordisContext, Service } from "cordis"
+import {
+  isSubagentThread,
+  resolveActiveWorkspaceId,
+} from "./lib/project-helpers.js"
 import { LayoutState, NavService } from "./nav.js"
+import type { HostPluginEntry } from "./rpc-client.js"
 import type { MessageCard } from "./stores.js"
 import {
   createWorkbenchStores,
@@ -49,7 +58,7 @@ export interface TopbarPillSpec extends UiSlotBase {
   onToggle?: () => void
 }
 
-export interface MainViewSpec extends UiSlotBase {
+export interface MainViewSpec extends LabeledSlot {
   title: string
   mount: UiMount
 }
@@ -83,14 +92,34 @@ export interface MessageRendererSpec extends UiSlotBase {
 }
 
 /**
- * Plugin-owned settings panel mounted inside Settings -> Plugins & MCP.
+ * Plugin-owned settings panel mounted on a dedicated Settings page.
  * Plugins provide a namespace to key their settings.
  */
 export interface SettingsPanelSpec extends LabeledSlot {
+  pluginId?: string
   namespace: string
   title: string
   description?: string
   mount: UiMount
+}
+
+interface PluginManagerContribution extends UiSlotBase {
+  pluginId: string
+}
+
+interface PluginManagerAction extends PluginManagerContribution {
+  label?: string
+  getLabel?: () => string
+  render(): React.ReactNode
+}
+
+interface PluginManagerTab extends PluginManagerAction {
+  label: string
+  icon?: React.ReactNode
+}
+
+interface PluginManagerDetailSection extends PluginManagerContribution {
+  render(plugin: HostPluginEntry): React.ReactNode
 }
 
 /**
@@ -99,6 +128,9 @@ export interface SettingsPanelSpec extends LabeledSlot {
  * interface via module augmentation instead of changing the service.
  */
 export interface UiSlotRegistry {
+  pluginManagerTab: PluginManagerTab
+  pluginManagerDetailSection: PluginManagerDetailSection
+  pluginManagerAction: PluginManagerAction
   overlay: OverlaySpec
   settingsPanel: SettingsPanelSpec
   sidebarItem: SidebarItemSpec
@@ -106,6 +138,17 @@ export interface UiSlotRegistry {
   mainView: MainViewSpec
   inspectorTab: InspectorTabSpec
   composerAction: ComposerActionSpec
+  turnTail: UiSlotBase & {
+    component: (props: {
+      turn: Readonly<
+        Pick<
+          Turn,
+          "id" | "threadId" | "status" | "triggerSequence" | "agentProfileId"
+        >
+      >
+      events: readonly Readonly<TurnEvent>[]
+    }) => React.ReactNode
+  }
   messageRenderer: MessageRendererSpec
 }
 
@@ -129,6 +172,24 @@ export class UiService extends Service {
   }
 
   register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void {
+    this.registerSlot(kind, spec)
+  }
+
+  registerPluginManagerTab(spec: PluginManagerTab): () => void {
+    return this.registerSlot("pluginManagerTab", spec)
+  }
+
+  registerPluginManagerDetailSection(
+    spec: PluginManagerDetailSection,
+  ): () => void {
+    return this.registerSlot("pluginManagerDetailSection", spec)
+  }
+
+  registerPluginManagerAction(spec: PluginManagerAction): () => void {
+    return this.registerSlot("pluginManagerAction", spec)
+  }
+
+  private registerSlot<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]) {
     let byId = this.slots.get(kind)
     if (!byId) {
       byId = new Map()
@@ -139,7 +200,7 @@ export class UiService extends Service {
     }
     byId.set(spec.id, spec)
     this.invalidate(kind)
-    this.ctx.effect(
+    return this.ctx.effect(
       () => () => {
         const current = this.slots.get(kind)
         if (current?.get(spec.id) !== spec) {
@@ -175,14 +236,143 @@ export class UiService extends Service {
       (a, b) => ((a as UiSlotBase).order ?? 0) - ((b as UiSlotBase).order ?? 0),
     )
     this.snapshots.set(kind, Object.freeze(specs))
+    this.notify()
+  }
+
+  private readonly mounts = new Map<string, Set<symbol>>()
+  private mountedClientPlugins: readonly string[] = Object.freeze([])
+
+  getMountedClientPlugins(): readonly string[] {
+    return this.mountedClientPlugins
+  }
+
+  markClientPluginMounted(pluginId: string): () => void {
+    const token = Symbol()
+    const owners = this.mounts.get(pluginId) ?? new Set<symbol>()
+    owners.add(token)
+    if (owners.size === 1) {
+      this.mounts.set(pluginId, owners)
+      this.publishMounts()
+    }
+    return () => {
+      if (
+        !owners.delete(token) ||
+        owners.size ||
+        this.mounts.get(pluginId) !== owners
+      )
+        return
+      this.mounts.delete(pluginId)
+      this.publishMounts()
+    }
+  }
+
+  clearMountedClientPlugins(): void {
+    if (!this.mounts.size) return
+    this.mounts.clear()
+    this.publishMounts()
+  }
+
+  private publishMounts(): void {
+    this.mountedClientPlugins = Object.freeze([...this.mounts.keys()])
+    this.notify()
+  }
+
+  private notify(): void {
     for (const listener of [...this.listeners]) {
       listener()
     }
   }
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
+function createWorkbenchReader(
+  stores: WorkbenchStores,
+  nav: NavService,
+): ReadonlyWorkbenchReader {
+  let snapshot: ReadonlyWorkbenchSnapshot | undefined
+  const listeners = new Set<() => void>()
+  function invalidate() {
+    snapshot = undefined
+    for (const listener of [...listeners]) listener()
+  }
+  for (const source of [
+    nav.route,
+    stores.localeStore,
+    stores.themeStore,
+    stores.colorThemeStore,
+    stores.workspace,
+    stores.channel,
+    stores.thread,
+    stores.turn,
+  ])
+    source.subscribe(invalidate)
+
+  function getSnapshot(): ReadonlyWorkbenchSnapshot {
+    if (snapshot) return snapshot
+    const route = nav.route.getSnapshot()
+    const workspaces = stores.workspace.getSnapshot()
+    const channels = stores.channel.getSnapshot()
+    const activeChannelId =
+      route && "channelId" in route ? route.channelId : null
+    const threads = activeChannelId
+      ? stores.thread
+          .getSnapshot()
+          .filter((thread) => thread.channelId === activeChannelId)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      : []
+    const requested = route && "threadId" in route ? route.threadId : undefined
+    const selected =
+      threads.find((thread) => thread.id === requested) ??
+      (route?.kind === "channel"
+        ? threads.findLast((thread) => !isSubagentThread(thread))
+        : undefined) ??
+      threads.at(-1)
+    const activeTurns = stores.turn
+      .getSnapshot()
+      .filter(
+        (turn) =>
+          turn.status === "queued" ||
+          turn.status === "running" ||
+          turn.status === "waiting_gate",
+      )
+    // Freeze copies so that even nested arrays stay private to the host.
+    snapshot = deepFreeze(
+      structuredClone({
+        locale: stores.localeStore.getSnapshot(),
+        appearance: stores.themeStore.getSnapshot(),
+        colorThemeId: stores.colorThemeStore.getSnapshot(),
+        activeWorkspaceId:
+          resolveActiveWorkspaceId(route, channels, workspaces) ?? null,
+        activeChannelId,
+        activeThreadId: selected?.id ?? requested ?? null,
+        channels,
+        workspaces,
+        activeTurns,
+      }),
+    )
+    return snapshot
+  }
+  return Object.freeze({
+    getSnapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  })
+}
+
 declare module "cordis" {
   interface Context {
+    workbench: ReadonlyWorkbenchReader
     ui: UiService
     nav: NavService
     shellLayout: LayoutState
@@ -215,10 +405,13 @@ export interface ClientKernel {
  * services installed, tracking applied plugin fibers so
  * `start()`/`dispose()` mirror the host kernel's lifecycle helpers.
  */
-export function createClientKernel(stores?: WorkbenchStores): ClientKernel {
+export function createClientKernel(
+  stores = createWorkbenchStores(),
+): ClientKernel {
   const ctx = new CordisContext() as ClientContext
   const ui = new UiService(ctx)
-  const nav = new NavService(stores ?? createWorkbenchStores())
+  const nav = new NavService(stores)
+  ctx.provide("workbench", createWorkbenchReader(stores, nav))
   const layout = new LayoutState()
   ctx.provide("nav", nav)
   ctx.provide("shellLayout", layout)

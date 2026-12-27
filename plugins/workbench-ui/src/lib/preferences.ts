@@ -7,6 +7,7 @@ export type ToolTraceDefault = "collapsed" | "expanded"
 export type TimeFormat = "12h" | "24h"
 
 export interface DevicePreferences {
+  colorTheme: string
   density: UiDensity
   monoFontSize: MonoFontSize
   sendKey: SendKeyBehavior
@@ -22,6 +23,7 @@ export interface DevicePreferences {
 }
 
 export const DEFAULT_PREFERENCES: DevicePreferences = {
+  colorTheme: "default",
   density: "default",
   monoFontSize: 13,
   sendKey: "enter",
