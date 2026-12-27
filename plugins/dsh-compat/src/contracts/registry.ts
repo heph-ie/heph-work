@@ -34,9 +34,10 @@ function client(
   suffix: string,
   status: ContractStatus,
   notes?: string,
+  aliases: string[] = [],
 ) {
   return contract("client", "service", id, status, {
-    aliases: [`@deepseek-ai/dsh-${suffix}`],
+    aliases: [`@deepseek-ai/dsh-${suffix}`, ...aliases],
     notes,
   })
 }
@@ -61,12 +62,72 @@ export const CONTRACT_REGISTRY: readonly ContractDescriptor[] = [
   client("theme", "client-ui-theme", "partial", "Read only, no setTheme"),
   client("slots", "client-ui-slots", "partial", "Declared slots only"),
   client("remotes", "api-remotes", "unsupported"),
-  client("connection", "client-connection", "unsupported"),
+  client("gateway", "api-gateway", "unsupported"),
   client("runtime", "client-runtime", "unsupported"),
-  client("renderer", "client-ui-renderer", "unsupported"),
-  client("sidebar", "client-ui-sidebar", "unsupported"),
-  client("sidebarRight", "client-ui-sidebar-right", "unsupported"),
-  client("settings", "client-ui-settings", "unsupported"),
+  client(
+    "connection",
+    "client-connection",
+    "partial",
+    "Daemon state, generation id and same-origin fetch only. No private RPC, sockets or recovery control.",
+  ),
+  client(
+    "renderer",
+    "client-ui-renderer",
+    "partial",
+    "Scoped slot composition only. Application root remains with Workbench.",
+    ["uiRenderer"],
+  ),
+  client(
+    "sidebar",
+    "client-ui-sidebar",
+    "partial",
+    "Panel selection, registration and session-local pins.",
+  ),
+  client(
+    "sidebarRight",
+    "client-ui-sidebar-right",
+    "partial",
+    "Tab selection within the adapter. No DockKit or host inspector control.",
+  ),
+  contract("client", "service", "sidebarRightTabs", "partial", {
+    notes: "Scoped right-pane tab definitions.",
+  }),
+  client(
+    "settings",
+    "client-ui-settings",
+    "partial",
+    "Settings section slots and plugin configuration forms.",
+    ["configForms"],
+  ),
+  contract("client", "service", "settingsSchema", "partial", {
+    notes: "Plugin settings schema projection only.",
+  }),
+  client(
+    "toolUi",
+    "client-ui-tool",
+    "partial",
+    "Keyed tool.call.toolview contributions.",
+  ),
+  client(
+    "commandUi",
+    "client-ui-commands",
+    "partial",
+    "Slash action registration, decoration, directory and execution. No popup or composer takeover.",
+  ),
+  contract(
+    "client",
+    "module",
+    "@deepseek-ai/dsh-client-ui-commands",
+    "partial",
+    { notes: "CommandDirectory only." },
+  ),
+  contract(
+    "client",
+    "module",
+    "@deepseek-ai/dsh-client-connection",
+    "partial",
+    { notes: "Browser protocol values only. No transport installation." },
+  ),
   ...["react", "react/jsx-runtime", "react-dom", "react-dom/client"].map((id) =>
     contract("client", "module", id, "supported"),
   ),
@@ -78,11 +139,9 @@ export const CONTRACT_REGISTRY: readonly ContractDescriptor[] = [
     "@deepseek-ai/dsh-client-ui-slots",
     "@deepseek-ai/dsh-client-ui-primitives",
   ].map((id) => contract("client", "module", id, "partial")),
-  contract(
-    "client",
-    "module",
-    "@deepseek-ai/dsh-client-ui-dockkit",
-    "unsupported",
+  ...["api-remotes", "api-gateway", "client-runtime", "client-ui-dockkit"].map(
+    (suffix) =>
+      contract("client", "module", `@deepseek-ai/dsh-${suffix}`, "unsupported"),
   ),
   ...[
     "settings.section",
@@ -96,6 +155,14 @@ export const CONTRACT_REGISTRY: readonly ContractDescriptor[] = [
     "conversation.input.dock",
     "conversation.chat.node",
   ].map((id) => contract("client", "slot", id, "supported")),
+  contract("host", "service", "homePaths", "partial", {
+    aliases: ["@deepseek-ai/dsh-home-paths"],
+    notes:
+      "Plugin-local category, cache, display and watch paths under Heph home.",
+  }),
+  contract("host", "module", "@deepseek-ai/dsh-home-paths", "partial", {
+    notes: "Plugin-scoped home helpers. External roots rejected.",
+  }),
   ...["webServer", "sessions", "settings"].map((id) =>
     contract("host", "service", id, "partial"),
   ),
@@ -115,6 +182,8 @@ export const CONTRACT_REGISTRY: readonly ContractDescriptor[] = [
     "hotTree",
     "systemPrompt",
     "llm",
+    "dsh-llm",
+    "dsh-credentials",
     "compaction",
     "agentLoop",
     "subprocess",

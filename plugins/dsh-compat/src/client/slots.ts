@@ -4,9 +4,12 @@ import type {
   UiService,
 } from "@core/workbench-ui"
 import { supportedClientSlotNames } from "../contracts/registry.js"
+import { ownerState } from "../suites/owners/state.js"
+import { toolProps } from "../suites/owners/tool.js"
 import type { FrameAdapter } from "../suites/shell/index.js"
+import { unsupported } from "../suites/unsupported.js"
 import type { LocaleRuntime } from "./locale.js"
-import type { Scope as PluginScope } from "./module-loader.js"
+import { createScope, type Scope as PluginScope } from "./module-loader.js"
 import type { FrontendRuntime } from "./module-registry.js"
 
 const supported = new Set(supportedClientSlotNames())
@@ -15,7 +18,12 @@ type Dispose = () => void
 type Props = Record<string, unknown>
 type Element = ReturnType<FrontendRuntime["react"]["createElement"]>
 type Component = (props: Props) => Element | null
-interface Options {
+export interface RenderOpts {
+  entryKey?: string
+  only?: string
+  fallback?: Element | string | null
+}
+export interface Options {
   name: string
   id?: string
   key?: string
@@ -30,7 +38,10 @@ interface Options {
   store?: unknown
   children?: Props
 }
-interface Entry extends Options {
+export interface Entry extends Options {
+  registry: {
+    renderSlot(name: string, owner: Props, opts?: RenderOpts): Element
+  }
   options: Options
   component: Component
   id: string
@@ -75,9 +86,44 @@ export function createSlots(
     }
   }
 
+  const state = ownerState(entries)
+  const versions = new Map<string, number>()
+  const getVersion = (name: string) => versions.get(name) ?? 0
+  let previousPins: readonly string[] = []
+  state.unpinned.subscribe(() => {
+    const next = state.unpinned.getSnapshot()
+    for (const panel of entriesOfSlot("sidebar.panellist")) {
+      if (previousPins.includes(panel.id) !== next.includes(panel.id))
+        update(panel)
+    }
+    previousPins = next
+  })
+  function useDisclosure() {
+    const [expanded, setExpanded] = react.useState(false)
+    return {
+      expanded,
+      setExpanded,
+      toggle: () => setExpanded((value) => !value),
+    }
+  }
+
   function Content({ entry, owner }: { entry: Entry; owner: Props }) {
     react.useSyncExternalStore(locale.subscribe, locale.getSnapshot)
     return h(entry.component, {
+      ...(entry.name === "tool.call.toolview" ? { useDisclosure } : undefined),
+      ...(entry.children
+        ? {
+            renderSlot(name: string, props: Props, opts?: RenderOpts) {
+              if (
+                !registrations.has(entry) ||
+                !entry.children ||
+                !Object.hasOwn(entry.children, name)
+              )
+                unsupported(`renderer.renderSlot.${name}`)
+              return entry.registry.renderSlot(name, props, opts)
+            },
+          }
+        : undefined),
       t: locale.bind(entry.locale ?? entry.id),
       ...entry.ownerProps,
       ...owner,
@@ -125,10 +171,13 @@ export function createSlots(
           surface.remove()
           queueMicrotask(() => root.unmount())
           release?.()
+          if (item.name === "sidebar.right.pane.tab" && state.activeId === id)
+            state.expanded = false
         }
         unmounts.add(unmount)
         try {
           container.append(surface)
+          if (item.name === "sidebar.right.pane.tab") state.open(id)
           if (
             item.name === "shell.overlay" &&
             item.chromeMode === "shared-compact"
@@ -158,7 +207,14 @@ export function createSlots(
     const mount = mountFor(entry)
     const render: MessageRendererSpec["render"] = (container, message) => {
       const node = message.card?.payload ?? message
-      return mountFor(entry, { node, message, call: node })(container)
+      return mountFor(entry, {
+        node,
+        message,
+        call: node,
+        ...(entry.name === "tool.call.toolview"
+          ? toolProps(message)
+          : undefined),
+      })(container)
     }
     let undo: unknown
     try {
@@ -247,7 +303,12 @@ export function createSlots(
     const slot = name === "settings.section.icon" ? "settings.section" : name
     const key = `${slot}:${id}`
     const previous = projections.get(key)
-    const winner = entriesOfSlot(slot).find((item) => item.id === id)
+    versions.set(name, getVersion(name) + 1)
+    const winner =
+      slot === "sidebar.panellist" && state.unpinned.getSnapshot().includes(id)
+        ? undefined
+        : entriesOfSlot(slot).find((item) => item.id === id)
+    if (slot === "sidebar.right.pane.tab" && !winner) state.close(id)
     const icon =
       slot === "settings.section"
         ? entriesOfSlot("settings.section.icon").find((item) => item.id === id)
@@ -274,25 +335,79 @@ export function createSlots(
   }
 
   return (scope: PluginScope) => {
+    function SlotContent({
+      name,
+      owner,
+      opts,
+    }: {
+      name: string
+      owner: Props
+      opts?: RenderOpts
+    }) {
+      react.useSyncExternalStore(
+        (fn) => subscribe(name, fn),
+        () => getVersion(name),
+      )
+      const id = opts?.entryKey ?? opts?.only
+      const items = entriesOfSlot(name).filter(
+        (entry) => id === undefined || entry.id === id,
+      )
+      return items.length
+        ? h(
+            react.Fragment,
+            null,
+            ...items.map((entry) =>
+              h(Content, { entry, owner, key: entry.id }),
+            ),
+          )
+        : (opts?.fallback ?? null)
+    }
+    function renderSlot(name: string, owner: Props, opts?: RenderOpts) {
+      if (scope.disposed || !supported.has(name))
+        unsupported(`renderer.renderSlot.${name}`)
+      return h(SlotContent, { name, owner, opts })
+    }
+    function subscribe(nameOrNotify: string | Dispose, notify?: Dispose) {
+      const listener =
+        typeof nameOrNotify === "string"
+          ? { scope, name: nameOrNotify, notify: notify ?? (() => {}) }
+          : { scope, notify: nameOrNotify }
+      listeners.add(listener)
+      return scope.track(() => listeners.delete(listener))
+    }
     return {
+      getVersion,
+      renderSlot,
       entries,
       entriesOfSlot,
-      subscribe(nameOrNotify: string | Dispose, notify?: Dispose) {
-        const listener =
-          typeof nameOrNotify === "string"
-            ? { scope, name: nameOrNotify, notify: notify ?? (() => {}) }
-            : { scope, notify: nameOrNotify }
-        listeners.add(listener)
-        return scope.track(() => listeners.delete(listener))
-      },
+      subscribe,
       inject(name: string, callback: () => unknown) {
         if (scope.disposed || !supported.has(name)) return
-        return scope.own(callback())
+        const result = callback()
+        if (
+          !result ||
+          typeof result !== "object" ||
+          !("next" in result) ||
+          !(Symbol.iterator in result)
+        )
+          return scope.own(result)
+        // A DSH owner can yield several registrations as one reversible effect.
+        const group = createScope()
+        const off = scope.track(group.dispose)
+        try {
+          for (const cleanup of result as Iterable<unknown>) group.own(cleanup)
+          return off
+        } catch (error) {
+          off()
+          throw error
+        }
       },
       register(options: Options, component: Component) {
+        if (options.name === "root") unsupported("renderer.register.root")
         if (scope.disposed || !supported.has(options.name)) return
         const entry = {
           ...options,
+          registry: { renderSlot },
           options,
           component,
           id: options.key ?? options.id ?? `dsh-${++nextId}`,

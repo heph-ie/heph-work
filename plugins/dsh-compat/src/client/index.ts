@@ -1,7 +1,14 @@
-import { lookupContract } from "../contracts/registry.js"
+import {
+  lookupContract,
+  supportedClientModuleIds,
+} from "../contracts/registry.js"
 import type { DshSessionController } from "../dsh-types.js"
 import { createUiConversation } from "../suites/conversation/index.js"
+import { createCommands } from "../suites/foundation/commands.js"
+import { createConnection } from "../suites/foundation/connection.js"
+import { createOwners } from "../suites/owners/index.js"
 import { SessionRegistry } from "../suites/sessions/index.js"
+import { createSettings } from "../suites/settings/index.js"
 import { createFrameAdapter } from "../suites/shell/index.js"
 import { createWorkspaceSuite } from "../suites/workspace/index.js"
 import { LocaleRuntime } from "./locale.js"
@@ -35,6 +42,11 @@ function moduleContext(
   locale: LocaleRuntime,
   theme: ReturnType<typeof createTheme>["theme"],
   slotsFor: ReturnType<typeof createSlots> | undefined,
+  scoped: (
+    scope: Scope,
+    slots?: ReturnType<ReturnType<typeof createSlots>>,
+  ) => Record<string, unknown>,
+  modules: Record<string, unknown>,
 ) {
   const slots = slotsFor?.(scope)
   const scopedLocale = {
@@ -53,10 +65,16 @@ function moduleContext(
   })
   const available = clientServiceBindings({
     ...services,
+    ...scoped(scope, slots),
     locale: scopedLocale,
     theme: scopedTheme,
     slots,
   })
+  for (const [id, value] of Object.entries(modules)) {
+    available[id] ??= value
+    if (!Object.hasOwn(modules, `${id}/client`))
+      available[`${id}/client`] ??= value
+  }
   return {
     ...available,
     effect(setup: () => unknown) {
@@ -95,7 +113,15 @@ function moduleContext(
       const off = scope.track(child.dispose)
       try {
         const result = callback(
-          moduleContext(child, services, locale, theme, slotsFor),
+          moduleContext(
+            child,
+            services,
+            locale,
+            theme,
+            slotsFor,
+            scoped,
+            modules,
+          ),
         )
         child.own(result)
         return off
@@ -167,6 +193,10 @@ export const clientRuntimeComponent = {
     document.body.append(portal)
     lifecycle.track(() => portal.remove())
     const require = createRequire(runtime, portal)
+    const commandsFor = createCommands(config, lifecycle)
+    const modules: Record<string, unknown> = {}
+    if (runtime)
+      for (const id of supportedClientModuleIds()) modules[id] = require(id)
     for (const spec of config.plugins ?? []) {
       if (lifecycle.disposed) return
       const scope = createScope()
@@ -178,8 +208,35 @@ export const clientRuntimeComponent = {
         const existing = new Set(
           Array.from(document.querySelectorAll("iframe")),
         )
+        const scoped = (
+          scope: Scope,
+          slots?: ReturnType<ReturnType<typeof createSlots>>,
+        ) => ({
+          ...(slots &&
+            createOwners({ slots, layout: frame.layout, scope, locale })),
+          ...createSettings({
+            client: config.client,
+            scope,
+            slots,
+            pluginId: spec.id,
+          }),
+          connection: createConnection(
+            scope,
+            config.stores.daemon,
+            config.resourceUrl,
+          ),
+          commandUi: commandsFor(scope),
+        })
         const pending = apply(
-          moduleContext(scope, services, locale, theme, slotsFor),
+          moduleContext(
+            scope,
+            services,
+            locale,
+            theme,
+            slotsFor,
+            scoped,
+            modules,
+          ),
         )
         scope.track(frame.observeMountedFrames(spec.id, existing))
         const result = await pending

@@ -2,6 +2,8 @@ import type { ClientFrontendRuntime } from "@core/workbench-ui"
 import { Context, Service } from "cordis"
 import * as zod from "zod"
 import { resolveClientModule } from "../contracts/registry.js"
+import { CommandDirectory } from "../suites/foundation/commands.js"
+import { unsupported } from "../suites/unsupported.js"
 import { createPrimitives } from "./primitives.js"
 import type { Listenable } from "./types.js"
 
@@ -117,6 +119,30 @@ export function createRequire(
   const modules = new Map<string, unknown>([
     ["@deepseek-ai/cordis", { Context, Service }],
     ["zod", zod],
+    [
+      "@deepseek-ai/dsh-client-ui-commands",
+      { CommandDirectory, apply: () => unsupported("commandUi.apply") },
+    ],
+    [
+      "@deepseek-ai/dsh-client-connection",
+      {
+        RpcId(id: string) {
+          if (typeof id !== "string") throw new TypeError("Expected RPC id")
+          return id
+        },
+        transportError(error: unknown) {
+          return {
+            ok: false,
+            error: {
+              code: "gateway/internal",
+              message: error instanceof Error ? error.message : String(error),
+              details: {},
+            },
+          }
+        },
+        installConnection: () => unsupported("connection.installConnection"),
+      },
+    ],
     ["@deepseek-ai/dsh-client-ui-slots", { defineSlot: <T>(meta: T) => meta }],
   ])
   if (runtime) {

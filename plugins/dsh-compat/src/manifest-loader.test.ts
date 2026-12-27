@@ -2,7 +2,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { extractPatchConfig } from "./host-plugin.js"
+import { assessCapabilities } from "./capabilities/compatibility.js"
+import {
+  extractPatchConfig,
+  inspectManifest as inspect,
+} from "./host-plugin.js"
 import {
   collectRequiredServices,
   IncompatibleDshPluginError,
@@ -359,5 +363,151 @@ describe("@core/dsh-compat manifest loader", () => {
     expect(() =>
       loadDshPluginManifest(missingEntry, tmpDir("dsh-home-")),
     ).toThrow(/host entry/)
+  })
+})
+
+describe("community manifest inspection", () => {
+  const patch = "./cordis.patch.yml"
+  const dsh = { bundle: { patch } }
+  const remote = (source: string) => ({ companionFiles: { [patch]: source } })
+  const peerDependencies = {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/schemastery": "*",
+  }
+
+  it.each([
+    "dsh-whale-widget",
+    "dsh-windows-mcp",
+    "@deepseek-ai/dsh-whale-widget",
+  ])("requires patch evidence for %s", (name) => {
+    const manifest = { name, dsh, peerDependencies }
+    const source = `- insert:\n    - name: "${name}" # @deepseek-ai/dsh-llm\n`
+    expect(inspect.remoteCompanionFiles(manifest)).toEqual([patch])
+    expect(inspect(manifest).level).toBe("unverified")
+    for (const invalid of ["", "insert: [", "plain text"])
+      expect(inspect(manifest, remote(invalid)).level).toBe("unverified")
+    expect(inspect(manifest, remote(source)).level).toBe("partial")
+    expect(
+      inspect(manifest, { dir: writePlugin({ [patch]: source }) }).level,
+    ).toBe("partial")
+  })
+
+  it.each(["../patch", "/patch", "a/../patch", "C:\\patch", "%2e%2e/patch"])(
+    "ignores unsafe %s",
+    (path) => {
+      expect(
+        inspect.remoteCompanionFiles({ dsh: { bundle: { patch: path } } }),
+      ).toEqual([])
+    },
+  )
+
+  it("checks notify-me client outputs and missing patch evidence", () => {
+    const manifest = {
+      name: "dsh-notify-me",
+      dsh: { client: {} },
+      exports: { "./client": { browser: "./client.js" } },
+    }
+    expect(inspect(manifest).level).toBe("partial")
+    expect(inspect({ ...manifest, dsh: { ...dsh, client: {} } }).level).toBe(
+      "unverified",
+    )
+    expect(inspect(manifest, { dir: writePlugin({}) })).toMatchObject({
+      level: "unsupported",
+      missingCapabilities: ["./client.js"],
+    })
+    expect(
+      inspect(manifest, { dir: writePlugin({ "client.js": "" }) }).level,
+    ).toBe("partial")
+    for (const entry of [
+      { main: 42 },
+      { exports: { ".": { types: "./types.d.ts" } } },
+      { exports: { "./client": null } },
+    ])
+      expect(inspect({ ...manifest, ...entry }).level).toBe("unsupported")
+    for (const main of ["../escape.js", "/abs.js", "missing.js"])
+      expect(
+        inspect({ ...manifest, main }, { dir: writePlugin({}) }).level,
+      ).toBe("unsupported")
+  })
+
+  it("combines cost-meter peers, inject and patch keys and values", () => {
+    const credentials = "@deepseek-ai/dsh-credentials"
+    const model = "@deepseek-ai/dsh-agent-default-model"
+    const manifest = {
+      name: "dsh-cost-meter",
+      dsh: { ...dsh, inject: ["settings"] },
+      peerDependencies: {
+        [credentials]: "*",
+        "@deepseek-ai/dsh-settings": "*",
+      },
+    }
+    const source = `insert: [{"${credentials}": "${model}"}]`
+    for (const context of [
+      remote(source),
+      { dir: writePlugin({ [patch]: source }) },
+    ]) {
+      const result = inspect(manifest, context)
+      expect(result).toMatchObject({
+        level: "unsupported",
+        missingCapabilities: [credentials, model],
+      })
+      expect(result.reason).toMatch(/不支持.*Unsupported/i)
+    }
+  })
+
+  it("maps pet host peers and deduplicates missing services", () => {
+    expect(
+      inspect(
+        {
+          name: "dsh-pet",
+          dsh: { ...dsh, host: { inject: ["llm"] } },
+          peerDependencies: { "@deepseek-ai/dsh-llm": "*" },
+        },
+        remote('name: "@deepseek-ai/dsh-llm"'),
+      ),
+    ).toMatchObject({ level: "unsupported", missingCapabilities: ["llm"] })
+    expect(
+      inspect({
+        name: "dsh-pet",
+        dsh,
+        peerDependencies: { "@deepseek-ai/dsh-llm": "*" },
+      }).missingCapabilities,
+    ).toEqual(["llm"])
+  })
+
+  it.each([
+    ["home-paths", "homePaths"],
+    ["settings", "settings"],
+    ["host-webserver", "webServer"],
+    ["session", "sessions"],
+    ["commands", "commands"],
+    ["tools", "tools"],
+  ])("delegates %s to its host contract", (suffix, token) => {
+    expect(
+      inspect({
+        dsh,
+        peerDependencies: { [`@deepseek-ai/dsh-${suffix}`]: "*" },
+      }),
+    ).toEqual(assessCapabilities([token], [], []))
+  })
+
+  it("routes synapse API and UI services to client contracts", () => {
+    const session = "@deepseek-ai/dsh-api-session-controller"
+    expect(inspect({ dsh, peerDependencies: { [session]: "*" } }).level).toBe(
+      "supported",
+    )
+    expect(
+      inspect({
+        ...SYNAPSE_MANIFEST,
+        peerDependencies: {
+          [session]: "*",
+          "@deepseek-ai/dsh-client-ui-layout": "*",
+        },
+      }).level,
+    ).toBe("partial")
+    expect(
+      inspect(SYNAPSE_MANIFEST, remote('name: "@deepseek-ai/dsh-api-remotes"'))
+        .missingCapabilities,
+    ).toEqual(["@deepseek-ai/dsh-api-remotes"])
   })
 })

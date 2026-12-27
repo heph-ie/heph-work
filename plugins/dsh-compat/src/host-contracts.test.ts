@@ -143,7 +143,7 @@ it("serves a nested browser export for a scoped client-only package", async () =
   expect(ctx.http.has("GET", scriptUrl)).toBe(false)
 })
 
-it("mounts a patchless host with all nine services and attributes its commands", async () => {
+it("mounts a patchless host with all declared services and attributes its commands", async () => {
   const { dir, manifest } = fixture()
   manifest({ main: "host.js" })
   writeFileSync(
@@ -152,6 +152,9 @@ it("mounts a patchless host with all nine services and attributes its commands",
  export const inject = ${JSON.stringify(catalog.hostServices)}
  export function apply(ctx) {
    for(const service of inject) if(!ctx[service]) throw new Error(service)
+   const root = ctx.homePaths.dshHomePath()
+   if (root !== ${JSON.stringify(join(dir, "plugin-data", encodeURIComponent("@demo/sample")))}) throw new Error(root)
+   if (ctx["@deepseek-ai/dsh-home-paths"].resolveDshHome() !== root) throw new Error("alias mismatch")
    ctx.commands.register({name:"hello",description:"hello",handler:()=>({ok:true})})
  }`,
   )

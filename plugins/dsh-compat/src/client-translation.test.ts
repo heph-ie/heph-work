@@ -56,7 +56,10 @@ interface PluginContext {
     resolveText(value: unknown): string
   }
   theme: { getSnapshot(): unknown }
-  inject(keys: string[], cb: (ctx: PluginContext) => void): void
+  inject(
+    keys: string[],
+    cb: (ctx: PluginContext) => void,
+  ): (() => void) | undefined
   on(event: string, cb: () => void): void
   layout: {
     selectPanel(id: string | null): void
@@ -272,7 +275,7 @@ it("removes factory styles, scoped tokens and macOS chrome when disposed", async
   expect(document.querySelector("[data-compat-portal]")).toBeNull()
 })
 
-it("withholds arbitrary RPC, unsupported services and module-only imports", async () => {
+it("withholds arbitrary RPC and unsupported services", async () => {
   const { ctx } = await mount()
   const available = vi.fn()
   for (const token of supportedClientServiceTokens()) {
@@ -286,27 +289,27 @@ it("withholds arbitrary RPC, unsupported services and module-only imports", asyn
   for (const token of [
     "client",
     "call",
-    "connection",
     "remotes",
     "runtime",
-    "renderer",
-    "sidebar",
-    "sidebarRight",
-    "settings",
-    "@deepseek-ai/dsh-client-connection",
+    "gateway",
     "@deepseek-ai/dsh-api-remotes",
     "@deepseek-ai/dsh-client-runtime",
-    "@deepseek-ai/dsh-client-ui-renderer",
-    "@deepseek-ai/dsh-client-ui-sidebar",
-    "@deepseek-ai/dsh-client-ui-sidebar-right",
-    "@deepseek-ai/dsh-client-ui-settings",
-    "@deepseek-ai/dsh-client-store",
-    "@deepseek-ai/dsh-client-ui-primitives",
+    "@deepseek-ai/dsh-client-ui-dockkit",
   ]) {
     expect(Object.hasOwn(ctx, token), token).toBe(false)
     ctx.inject([token], blocked)
   }
   expect(blocked).not.toHaveBeenCalled()
+  const loaded = vi.fn()
+  ctx.inject(
+    [
+      "@deepseek-ai/dsh-client-store",
+      "@deepseek-ai/dsh-client-ui-primitives",
+      "@deepseek-ai/dsh-client-ui-slots",
+    ],
+    loaded,
+  )
+  expect(loaded).toHaveBeenCalledOnce()
 })
 
 it("reflects host locale, theme and navigation and gates nested service injection", async () => {
@@ -699,4 +702,33 @@ it("owns asynchronous cleanups and observes rejected plugin effects", async () =
   await Promise.resolve()
   expect(error).toHaveBeenCalledWith("DSH effect failed", failure)
   expect(cleanup).toHaveBeenCalledTimes(2)
+})
+
+it("shares the command catalog across module scopes and withdraws failed plugins", async () => {
+  const action = {
+    name: "help-local",
+    available: () => true,
+    ui: { kind: "action" as const, run: vi.fn() },
+  }
+  type Commands = ReturnType<
+    ReturnType<typeof import("./suites/foundation/commands.js").createCommands>
+  >
+  const { ctx, reportPluginError } = await mount({
+    broken: () => ({
+      apply({ commandUi }: { commandUi: Commands }) {
+        commandUi.register(action)
+        throw new Error("fixture failed")
+      },
+    }),
+  })
+  expect(reportPluginError).toHaveBeenCalledWith("broken", expect.any(Error))
+  const commands = Reflect.get(ctx, "commandUi") as Commands
+  expect(await commands.list("t")).toEqual([])
+  const off = ctx.inject(["commandUi"], (child) => {
+    Reflect.get(child, "commandUi").register(action)
+  })
+  await commands.execute("t", "/help-local")
+  expect(action.ui.run).toHaveBeenCalledWith({ sessionId: "t" })
+  off?.()
+  expect(await commands.list("t")).toEqual([])
 })

@@ -2,6 +2,7 @@
 
 import type { UiService } from "@core/workbench-ui"
 import type { ConversationStores } from "../suites/conversation/index.js"
+import type { DaemonStatus } from "../suites/foundation/connection.js"
 import type {
   Listenable,
   SessionRegistryConfig,
@@ -33,7 +34,9 @@ export interface ClientRuntimePluginSpec {
 
 export interface ClientRuntimeConfig {
   client: SessionRegistryConfig["client"]
-  stores: SessionRegistryConfig["stores"] & ConversationStores & WorkspaceStores
+  stores: SessionRegistryConfig["stores"] &
+    ConversationStores &
+    WorkspaceStores & { daemon?: Listenable<DaemonStatus> }
   nav?: RuntimeNav & WorkspaceNav & SessionRegistryConfig["nav"]
   shellLayout?: RuntimeShellLayout
   frontendRuntime?: FrontendRuntime

@@ -4,10 +4,15 @@ import { resolve } from "node:path"
 import { MessageChannel, type MessagePort } from "node:worker_threads"
 
 let updates: MessagePort | undefined
-const registered = new Map<string, number>()
+interface PeerScope {
+  pluginId: string
+  homeDir?: string
+}
+const registered = new Map<string, { count: number; scope?: PeerScope }>()
 
 export function registerDshEsmPeerHook(
   allowedRoots: readonly string[] = [],
+  scope?: PeerScope,
 ): () => void {
   if (!updates) {
     const { port1, port2 } = new MessageChannel()
@@ -28,16 +33,30 @@ export function registerDshEsmPeerHook(
     } catch {
       // Discovery may register a directory before installation creates it.
     }
-    if (roots.has(root)) continue
+    const current = registered.get(root)
+    if (
+      current &&
+      (current.scope?.pluginId !== scope?.pluginId ||
+        current.scope?.homeDir !== scope?.homeDir)
+    ) {
+      throw new Error(
+        "Conflicting DSH plugin data roots for one plugin directory",
+      )
+    }
     roots.add(root)
-    const count = registered.get(root) ?? 0
-    if (!count) updates.postMessage({ root, enabled: true })
-    registered.set(root, count + 1)
+  }
+  for (const root of roots) {
+    const current = registered.get(root)
+    if (current) current.count++
+    else {
+      updates.postMessage({ root, enabled: true, scope })
+      registered.set(root, { count: 1, scope })
+    }
   }
   return () => {
     for (const root of roots) {
-      const count = registered.get(root) ?? 0
-      if (count > 1) registered.set(root, count - 1)
+      const current = registered.get(root)
+      if (current && current.count > 1) current.count--
       else {
         registered.delete(root)
         updates?.postMessage({ root, enabled: false })

@@ -1,18 +1,13 @@
-import { statSync } from "node:fs"
-import { isAbsolute, relative, resolve, sep } from "node:path"
-import { z } from "zod"
+import { readFileSync, statSync } from "node:fs"
+import { resolve } from "node:path"
+import { lookupContract } from "../contracts/registry.js"
+import { DshManifestSchema } from "../incompat-check.js"
+import { patchPackages, pluginFile } from "../manifest-loader.js"
 import {
   assessCapabilities,
   assessMetadata,
   type PluginCompatibilityAssessment,
 } from "./compatibility.js"
-
-const tokens = z.array(z.string()).default([])
-const declaration = z.object({
-  inject: tokens,
-  host: z.object({ inject: tokens }).optional(),
-  client: z.object({ inject: tokens, external: tokens }).optional(),
-})
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -84,18 +79,6 @@ export function inspectDshCatalogEntry(
   }
 }
 
-function built(dir: string, target: string) {
-  const path = resolve(dir, target)
-  const local = relative(dir, path)
-  if (isAbsolute(local) || local === ".." || local.startsWith(`..${sep}`))
-    return false
-  try {
-    return statSync(path).isFile()
-  } catch {
-    return false
-  }
-}
-
 function rootTarget(exports: unknown): string | undefined {
   if (typeof exports === "string") return exports
   const root = record(exports)["."] ?? exports
@@ -106,17 +89,57 @@ function rootTarget(exports: unknown): string | undefined {
   )
 }
 
-export function inspectDshManifest(
+interface InspectionContext {
+  dir?: string
+  companionFiles?: Record<string, string>
+}
+
+function safeTarget(path: string) {
+  return path
+    .replace(/^\.\//, "")
+    .split("/")
+    .every((part) => /^[\w.@+-]+$/.test(part) && part !== "." && part !== "..")
+}
+
+export function remoteCompanionFiles(manifest: Record<string, unknown>) {
+  const patch = record(record(manifest.dsh).bundle).patch
+  return typeof patch === "string" && safeTarget(patch) ? [patch] : []
+}
+
+function readPatch(path: string, context?: InspectionContext) {
+  try {
+    let source = context?.companionFiles?.[path]
+    if (context?.dir) {
+      const file = pluginFile(resolve(context.dir), path)
+      if (!file || statSync(file).size > 65536) return
+      source = readFileSync(file, "utf8")
+    }
+    if (typeof source === "string" && Buffer.byteLength(source) <= 65536)
+      return patchPackages(source)
+  } catch {
+    // Missing or malformed evidence cannot establish compatibility.
+  }
+}
+
+function hostToken(pkg: string) {
+  const suffix = pkg.slice("@deepseek-ai/dsh-".length)
+  if (suffix === "host-webserver") return "webServer"
+  if (suffix === "session") return "sessions"
+  const token = suffix.replace(/-([a-z])/g, (_, letter: string) =>
+    letter.toUpperCase(),
+  )
+  return lookupContract("host", "service", token)?.id ?? pkg
+}
+
+function inspect(
   manifest: Record<string, unknown>,
-  context?: { dir?: string },
+  context?: InspectionContext,
 ): PluginCompatibilityAssessment {
   const name = typeof manifest.name === "string" ? manifest.name : ""
   const spec = manifest.private === true ? {} : recommend(name)
-  const main = typeof manifest.main === "string" ? manifest.main : undefined
-  const root = rootTarget(manifest.exports)
-  const parsed = declaration.safeParse(manifest.dsh)
-  const dsh = parsed.data
-  if (manifest.dsh === undefined) return { ...spec, level: "unverified" }
+  const dsh = DshManifestSchema.safeParse(
+    manifest.dsh === undefined ? {} : manifest.dsh,
+  ).data
   if (!dsh) {
     return {
       ...spec,
@@ -124,24 +147,81 @@ export function inspectDshManifest(
       reason: "无效的 DSH 声明 / Invalid DSH declaration",
     }
   }
-  if (context?.dir) {
-    for (const target of new Set([main, root])) {
-      if (target && !built(context.dir, target)) {
-        return {
-          ...spec,
-          level: "unsupported",
-          reason: `缺少构建产物 / Missing main or exports entry ${target}. Build the source package first.`,
-          missingCapabilities: [target],
-        }
+
+  const [patch] = remoteCompanionFiles(manifest)
+  const packages = patch ? readPatch(patch, context) : undefined
+  packages?.delete(name)
+  const host = new Set([...(dsh.inject ?? []), ...(dsh.host?.inject ?? [])])
+  const client = new Set(dsh.client?.inject)
+  const external = new Set(dsh.client?.external)
+  for (const pkg of [
+    ...Object.keys(record(manifest.peerDependencies)),
+    ...(packages ?? []),
+  ]) {
+    if (!pkg.startsWith("@deepseek-ai/dsh-")) continue
+    if (/^@deepseek-ai\/dsh-(client|api)-/.test(pkg)) client.add(pkg)
+    else host.add(hostToken(pkg))
+  }
+  const assessment = assessCapabilities([...host], [...client], [...external])
+  if (assessment.level === "unsupported") return { ...spec, ...assessment }
+  if (
+    manifest.dsh === undefined &&
+    !host.size &&
+    !client.size &&
+    !external.size
+  )
+    return { ...spec, level: "unverified" }
+
+  const main = typeof manifest.main === "string" ? manifest.main : undefined
+  const root = rootTarget(manifest.exports)
+  const exported = record(manifest.exports)["./client"]
+  const browser = record(exported).browser
+  const clientEntry =
+    (typeof browser === "string" ? browser : rootTarget(exported)) ??
+    dsh.client?.entry
+  if (
+    (manifest.main !== undefined && main === undefined) ||
+    (manifest.exports !== undefined &&
+      typeof manifest.exports !== "string" &&
+      (manifest.exports === null ||
+        typeof manifest.exports !== "object" ||
+        Array.isArray(manifest.exports))) ||
+    (Object.hasOwn(record(manifest.exports), ".") && root === undefined) ||
+    (exported !== undefined &&
+      typeof browser !== "string" &&
+      rootTarget(exported) === undefined)
+  ) {
+    return {
+      ...spec,
+      level: "unsupported",
+      reason: "无效的构建入口 / Invalid main or exports entry",
+    }
+  }
+  for (const target of new Set([main, root, clientEntry])) {
+    if (
+      target !== undefined &&
+      (!safeTarget(target) ||
+        (context?.dir && !pluginFile(resolve(context.dir), target)))
+    ) {
+      return {
+        ...spec,
+        level: "unsupported",
+        reason: `缺少构建产物 / Missing or invalid build entry ${target}. Build the source package first.`,
+        missingCapabilities: [target],
       }
     }
   }
-  return {
-    ...spec,
-    ...assessCapabilities(
-      [...dsh.inject, ...(dsh.host?.inject ?? [])],
-      dsh.client?.inject ?? [],
-      dsh.client?.external ?? [],
-    ),
-  }
+  if (
+    assessment.level === "unverified" &&
+    (packages ||
+      (dsh.bundle?.patch === undefined &&
+        dsh.client &&
+        (main || root || clientEntry)))
+  )
+    return { ...spec, level: "partial" }
+  return { ...spec, ...assessment }
 }
+
+export const inspectDshManifest = Object.assign(inspect, {
+  remoteCompanionFiles,
+})

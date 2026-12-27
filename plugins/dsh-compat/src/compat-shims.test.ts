@@ -1123,7 +1123,7 @@ it("assesses published, client-only, unbuilt and incompatible DSH packages", () 
     dsh: {
       client: {
         entry: "./client.js",
-        inject: ["slots", "@deepseek-ai/dsh-client-locale"],
+        inject: ["slots", "settings", "@deepseek-ai/dsh-client-locale"],
       },
     },
   }
@@ -1134,7 +1134,7 @@ it("assesses published, client-only, unbuilt and incompatible DSH packages", () 
   for (const dsh of [
     { client: { external: ["@deepseek-ai/dsh-client-ui-dockkit"] } },
     { client: { inject: ["missing"] } },
-    { client: { inject: ["settings"] } },
+    { client: { inject: ["gateway"] } },
     { host: { inject: ["pluginManager"] } },
   ]) {
     expect(inspectDshManifest({ name, dsh }).level).toBe("unsupported")

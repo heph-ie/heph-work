@@ -26,7 +26,9 @@ export function assessCapabilities(
     })),
     ...client.map((token) => ({
       token,
-      contract: lookupContract("client", "service", token),
+      contract:
+        lookupContract("client", "service", token) ??
+        resolveClientModule(token),
     })),
     ...external.map((token) => ({
       token,

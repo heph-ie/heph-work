@@ -9,7 +9,10 @@ const peers = new Map([
   ["@deepseek-ai/dsh-settings", "dsh-settings"],
   ["@deepseek-ai/dsh-home-paths", "dsh-home-paths"],
 ])
-const roots = new Set<string>()
+const roots = new Map<
+  string,
+  { pluginId: string; homeDir?: string } | undefined
+>()
 let updates: MessagePort
 
 export function initialize(port: MessagePort) {
@@ -27,17 +30,25 @@ export const resolve: ResolveHook = async (specifier, context, nextResolve) => {
   let update = receiveMessageOnPort(updates)
   while (update) {
     const { root, enabled } = update.message
-    if (enabled) roots.add(root)
+    if (enabled) roots.set(root, update.message.scope)
     else roots.delete(root)
     update = receiveMessageOnPort(updates)
   }
 
   const parent = fileURLToPath(context.parentURL)
-  if (![...roots].some((root) => parent.startsWith(root + sep))) {
+  const root = [...roots.keys()]
+    .filter((root) => parent.startsWith(root + sep))
+    .sort((a, b) => b.length - a.length)[0]
+  if (!root) {
     return nextResolve(specifier, context)
   }
 
   const ext = import.meta.url.endsWith(".ts") ? "ts" : "js"
   const url = new URL(`./peers/${name}.${ext}`, import.meta.url)
+  const scope = roots.get(root)
+  if (name === "dsh-home-paths" && scope) {
+    url.searchParams.set("pluginId", scope.pluginId)
+    if (scope.homeDir) url.searchParams.set("homeDir", scope.homeDir)
+  }
   return { url: url.href, shortCircuit: true }
 }

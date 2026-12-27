@@ -23,10 +23,18 @@ import { commandsShim } from "./host/commands-shim.js"
 import { registerDshEsmPeerHook } from "./host/esm-peer-hook.js"
 import { readonlyLoader } from "./host/loader-readonly.js"
 import { DshMcpManager } from "./host/mcp-shim.js"
+import { createHomePaths } from "./host/peers/dsh-home-paths.js"
 import { DshSettings } from "./host/settings-shim.js"
 import { DshSkills } from "./host/skills-shim.js"
 import { DshTools } from "./host/tools-shim.js"
 import { loadDshPluginManifest, pluginFile } from "./manifest-loader.js"
+
+declare module "cordis" {
+  interface Context {
+    homePaths: ReturnType<typeof createHomePaths>
+    "@deepseek-ai/dsh-home-paths": ReturnType<typeof createHomePaths>
+  }
+}
 
 export function defaultCatalogSources() {
   return DEFAULT_DSH_CATALOG_SOURCES
@@ -161,8 +169,17 @@ export function normalizeDshComponent(
     // Report delayed activation failures here and let Cordis unwind the child.
     async apply(ctx: Context, config: unknown) {
       try {
+        const homePaths = createHomePaths(
+          pluginId,
+          (ctx as HostContext).homeDir,
+        )
         return await apply(
-          ctx.extend({ commands: commandsShim(ctx, pluginId) }),
+          ctx.extend({
+            commands: commandsShim(ctx, pluginId),
+            dshPluginId: pluginId,
+            homePaths,
+            "@deepseek-ai/dsh-home-paths": homePaths,
+          }),
           config,
         )
       } catch (error) {
@@ -324,6 +341,9 @@ export const DshCompatPlugin: Component.Object<DshCompatPluginConfig> = {
     const host = ctx as HostContext
     const store = host.store
 
+    const homePaths = createHomePaths(undefined, host.homeDir)
+    ctx.provide("homePaths", homePaths)
+    ctx.provide("@deepseek-ai/dsh-home-paths", homePaths)
     new DshSettings(ctx, host.homeDir ?? process.cwd())
     new DshSkills(ctx)
     new DshTools(ctx)
@@ -361,7 +381,12 @@ export const DshCompatPlugin: Component.Object<DshCompatPluginConfig> = {
           )
         }
         if (loaded.hostEntry !== undefined) {
-          ctx.effect(() => registerDshEsmPeerHook([loaded.pluginDir]))
+          ctx.effect(() =>
+            registerDshEsmPeerHook([loaded.pluginDir], {
+              pluginId: loaded.pluginId,
+              homeDir: host.homeDir,
+            }),
+          )
           // Dynamic import stays strictly inside @core/dsh-compat.
           const mod = (await import(
             pathToFileURL(loaded.hostEntry).href

@@ -26,7 +26,7 @@ it("grades declarations independently of package identity", () => {
       [{ inject: ["sessions"], external: ["react-dom/client"] }, "supported"],
       [{ inject: ["sessions", "workspaces"] }, "partial"],
       [{ external: ["zod/client"] }, "partial"],
-      [{ inject: ["settings", "layout"] }, "unsupported"],
+      [{ inject: ["settings", "layout"] }, "partial"],
     ] as const)
       expect(inspectDshManifest({ name, dsh: { client } }).level).toBe(level)
   }
@@ -87,18 +87,13 @@ it("projects every registry inventory without drift", () => {
   )
 })
 
-it.each([
-  "remotes",
-  "connection",
-  "runtime",
-  "renderer",
-  "sidebar",
-  "sidebarRight",
-  "settings",
-])("rejects both spellings of %s", (id) => {
-  const service = lookupContract("client", "service", id)
-  expect(service?.status).toBe("unsupported")
-  expect(service?.aliases).toHaveLength(1)
-  const tokens = [id, ...(service?.aliases ?? [])]
-  expect(missingCapabilities([], tokens, [])).toEqual(tokens)
-})
+it.each(["remotes", "gateway", "runtime"])(
+  "rejects both spellings of %s",
+  (id) => {
+    const service = lookupContract("client", "service", id)
+    expect(service?.status).toBe("unsupported")
+    expect(service?.aliases).toHaveLength(1)
+    const tokens = [id, ...(service?.aliases ?? [])]
+    expect(missingCapabilities([], tokens, [])).toEqual(tokens)
+  },
+)

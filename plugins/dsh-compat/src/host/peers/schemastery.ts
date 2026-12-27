@@ -1,6 +1,6 @@
 import { z as validator } from "zod"
 
-interface Field {
+export interface Field {
   (input: unknown): unknown
   type: string
   meta: Record<string, unknown>
@@ -8,6 +8,7 @@ interface Field {
   default(value: unknown): Field
   description(value: unknown): Field
   role(value: string): Field
+  required(value?: boolean): Field
   hidden(value?: boolean): Field
   deprecated(value?: boolean): Field
   loose(value?: boolean): Field
@@ -17,6 +18,8 @@ interface Field {
 function schema(type: string, rule: validator.ZodType, fields = {}): Field {
   const meta: Record<string, unknown> = {}
   const parse = (input: unknown) => {
+    if (input === undefined && meta.required)
+      throw new TypeError("Missing required value")
     if (input === undefined) input = meta.default
     if (input === undefined && type !== "object") return undefined
     const result = rule.safeParse(input === undefined ? {} : input)
@@ -39,6 +42,9 @@ function schema(type: string, rule: validator.ZodType, fields = {}): Field {
     },
     role(value: string) {
       return this.extra("role", value)
+    },
+    required(value = true) {
+      return this.extra("required", value)
     },
     hidden(value = true) {
       return this.extra("hidden", value)

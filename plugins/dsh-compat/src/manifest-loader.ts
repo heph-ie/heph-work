@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
-import { parseDocument } from "yaml"
+import { isCollection, parseDocument, visit } from "yaml"
 import {
   checkDshPluginCompatibility,
   DshPackageManifestSchema,
@@ -73,7 +73,7 @@ function resolveDshJsValues(value: unknown, homeDir: string): unknown {
   return resolved
 }
 
-function parseDshPatch(source: string, homeDir: string): unknown {
+function patchDocument(source: string) {
   const doc = parseDocument(source, {
     customTags: [
       {
@@ -94,7 +94,29 @@ function parseDshPatch(source: string, homeDir: string): unknown {
       )
     }
   }
-  return resolveDshJsValues(doc.toJS(), homeDir)
+  return doc
+}
+
+export function patchPackages(source: string) {
+  const doc = patchDocument(source)
+  if (!isCollection(doc.contents))
+    throw new Error("Expected a patch collection")
+  const packages = new Set<string>()
+  // Walk scalar keys and values without evaluating helpers or expanding aliases.
+  visit(doc, {
+    Scalar(_, node) {
+      if (typeof node.value !== "string") return
+      for (const [name] of node.value.matchAll(
+        /@deepseek-ai\/dsh-[a-z0-9._-]+/gi,
+      ))
+        packages.add(name)
+    },
+  })
+  return packages
+}
+
+function parseDshPatch(source: string, homeDir: string): unknown {
+  return resolveDshJsValues(patchDocument(source).toJS(), homeDir)
 }
 
 function target(
