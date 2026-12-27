@@ -98,7 +98,9 @@ import {
 import { listInstalledSkills } from "./skills-scan.js"
 import { collectThemes } from "./theme-loader.js"
 import {
+  listWorkspaceDir,
   readWorkspaceFile,
+  resolveWorkspaceRoot,
   serveWorkspaceFile,
   workspaceTarget,
 } from "./workspace-files.js"
@@ -673,8 +675,11 @@ export async function startDaemon(
       return listInstalledSkills({ workspaceRoot })
     },
   })
-  const workspaceFile = z.object({
+  const workspaceScope = z.object({
     workspaceId: z.string().min(1),
+    threadId: z.string().min(1).optional(),
+  })
+  const workspaceFile = workspaceScope.extend({
     path: z.string().min(1),
   })
   const openIn = workspaceFile.extend({
@@ -691,7 +696,7 @@ export async function startDaemon(
     inputSchema: workspaceFile,
     handler: async (params) => {
       const input = params as z.infer<typeof workspaceFile>
-      return readWorkspaceFile(store, input.workspaceId, input.path)
+      return readWorkspaceFile(store, input, input.path)
     },
   })
   ctx.rpc.register({
@@ -703,12 +708,7 @@ export async function startDaemon(
     inputSchema: openIn,
     handler: async (params) => {
       const input = params as z.infer<typeof openIn>
-      const { target } = workspaceTarget(
-        store,
-        input.workspaceId,
-        input.path ?? ".",
-        true,
-      )
+      const { target } = workspaceTarget(store, input, input.path ?? ".", true)
       await (opts.launchExternalApp ?? launchExternal)(input.app, target)
       return { ok: true }
     },
@@ -732,48 +732,34 @@ export async function startDaemon(
     handler: async (params) =>
       importSession(store, params as z.infer<typeof importSchema>),
   })
+  const listDir = workspaceScope.extend({ path: z.string().optional() })
+  ctx.rpc.register({
+    method: "workspace.listDir",
+    inputSchema: listDir,
+    handler: async (params) => {
+      const { workspaceId, threadId, path } = params as z.infer<typeof listDir>
+      return listWorkspaceDir(
+        resolveWorkspaceRoot(store, workspaceId, threadId),
+        path,
+      )
+    },
+  })
+  const listFiles = workspaceScope.extend({
+    query: z.string().optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  })
   ctx.rpc.register({
     method: "workspace.listFiles",
-    inputSchema: z.object({
-      workspaceId: z.string().min(1),
-      threadId: z.string().min(1).optional(),
-      query: z.string().optional(),
-      limit: z.number().int().min(1).max(100).optional(),
-    }),
-    handler: async (params: unknown) => {
-      const { workspaceId, threadId, query, limit } = params as {
-        workspaceId: string
-        threadId?: string
-        query?: string
-        limit?: number
-      }
-      const workspace = store.workspaces.get(workspaceId)
-      if (!workspace) {
-        throw new Error(`workspace ${workspaceId} not found`)
-      }
-      let rootDir = workspace.rootPath
-      if (threadId) {
-        const thread = store.threads.get(threadId)
-        if (!thread || thread.workspaceId !== workspaceId) {
-          throw new Error(
-            `thread ${threadId} not found in workspace ${workspaceId}`,
-          )
-        }
-        if (thread.worktreeId) {
-          const worktree = store.worktrees.get(thread.worktreeId)
-          if (
-            worktree?.status === "active" &&
-            worktree.workspaceId === workspaceId
-          ) {
-            rootDir = worktree.path
-          } else if (thread.repoPath) {
-            rootDir = thread.repoPath
-          }
-        } else if (thread.repoPath) {
-          rootDir = thread.repoPath
-        }
-      }
-      return listWorkspaceFiles(rootDir, query, limit)
+    inputSchema: listFiles,
+    handler: async (params) => {
+      const { workspaceId, threadId, query, limit } = params as z.infer<
+        typeof listFiles
+      >
+      return listWorkspaceFiles(
+        resolveWorkspaceRoot(store, workspaceId, threadId),
+        query,
+        limit,
+      )
     },
   })
   ctx.rpc.register({

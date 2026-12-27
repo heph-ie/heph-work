@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { copyFile, lstat, rm, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { requireRoot } from "./git-actions.js"
@@ -26,6 +26,22 @@ export interface CheckpointOutcome {
   skippedFiles: SkippedFile[]
 }
 
+async function resolveScratchDir(): Promise<string> {
+  const candidates = [
+    tmpdir(),
+    ...(process.platform === "win32" ? [] : ["/tmp"]),
+  ]
+  for (const dir of candidates) {
+    try {
+      await mkdir(dir, { recursive: true })
+      return dir
+    } catch {
+      // Fall back if the inherited TMPDIR cannot be recreated.
+    }
+  }
+  return tmpdir()
+}
+
 /**
  * Copies the worktree's live index into a scratch file under the OS temp
  * dir. Copying (rather than `read-tree` from a tree) preserves per-entry
@@ -35,7 +51,8 @@ export interface CheckpointOutcome {
 async function copyLiveIndex(top: string): Promise<string> {
   const { stdout } = await runGit(top, ["rev-parse", "--git-path", "index"])
   const indexPath = resolve(top, stdout.trim())
-  const scratchPath = resolve(tmpdir(), `heph-scratch-${randomUUID()}`)
+  const scratchDir = await resolveScratchDir()
+  const scratchPath = resolve(scratchDir, `heph-scratch-${randomUUID()}`)
   try {
     await copyFile(indexPath, scratchPath)
   } catch {

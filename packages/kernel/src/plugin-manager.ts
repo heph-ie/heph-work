@@ -268,7 +268,7 @@ export class PluginManager {
       const clone = path.join(temp, "repo")
       const args = ["clone", "--depth", "1"]
       if (ref) args.push("--branch", ref)
-      await execFileAsync("git", [...args, url, clone], { cwd: os.tmpdir() })
+      await execFileAsync("git", [...args, url, clone], { cwd: temp })
       const src = path.join(clone, subdir ?? "")
       if (realpathSync(src) !== path.join(realpathSync(clone), subdir ?? ""))
         throw new Error("Unsafe plugin subdirectory")

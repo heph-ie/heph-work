@@ -1768,6 +1768,47 @@ describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
     return payload.result
   }
 
+  it("workspace.listDir lists one level in natural order and contains symlinks", async () => {
+    const root = tmpDir("workspace-tree-")
+    for (const dir of ["src", "docs", ".git", "node_modules", "dist"]) {
+      mkdirSync(path.join(root, dir))
+    }
+    for (const file of [
+      "src/index.ts",
+      "A10.ts",
+      "a2.ts",
+      ".DS_Store",
+      "Thumbs.db",
+    ]) {
+      writeFileSync(path.join(root, file), "")
+    }
+    symlinkSync("src", path.join(root, "alias"), "dir")
+    symlinkSync("missing", path.join(root, "broken"), "dir")
+    symlinkSync(tmpDir("outside-"), path.join(root, "outside"), "dir")
+    const daemon = await startTestDaemon()
+    const { workspaceId } = createGraph(daemon.store, root)
+    const list = (path?: string) =>
+      rpc(daemon, "workspace.listDir", { workspaceId, path })
+    expect(await list()).toEqual([
+      { name: "alias", path: "alias", kind: "dir" },
+      { name: "docs", path: "docs", kind: "dir" },
+      { name: "src", path: "src", kind: "dir" },
+      { name: "a2.ts", path: "a2.ts", kind: "file" },
+      { name: "A10.ts", path: "A10.ts", kind: "file" },
+    ])
+    for (const dir of ["alias", "src"]) {
+      expect(await list(dir)).toEqual([
+        { name: "index.ts", path: `${dir}/index.ts`, kind: "file" },
+      ])
+    }
+    for (const path of ["..", "src/..", "outside"]) {
+      expect(
+        (await rpcCall(daemon, "workspace.listDir", { workspaceId, path }))
+          .error,
+      ).toBeDefined()
+    }
+  })
+
   it("lists git files, ranks basename prefix matches first, honors thread repoPath, falls back on non-git dirs, and requires auth", async () => {
     const repoDir = tmpDir("heph-git-files-")
     execFileSync("git", ["init"], { cwd: repoDir })
@@ -1849,6 +1890,25 @@ describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
       threadId: thread.id,
     })) as Array<{ path: string; name: string }>
     expect(threadFiles).toEqual([{ path: "src/main.ts", name: "main.ts" }])
+    const scope = { workspaceId: workspace.id, threadId: thread.id }
+    expect(
+      await rpc(daemon, "workspace.listDir", { ...scope, path: "" }),
+    ).toEqual([{ name: "src", path: "src", kind: "dir" }])
+    expect(
+      await rpc(daemon, "workspace.readFile", {
+        ...scope,
+        path: "src/main.ts",
+      }),
+    ).toMatchObject({ kind: "text", content: "" })
+    writeFileSync(path.join(nonGitDir, "image.png"), "thread-image")
+    const image = (await rpc(daemon, "workspace.readFile", {
+      ...scope,
+      path: "image.png",
+    })) as { previewUrl: string }
+    const response = await fetch(daemon.url + image.previewUrl, {
+      headers: { authorization: `Bearer ${daemon.token}` },
+    })
+    expect(await response.text()).toBe("thread-image")
   })
 
   it("lists subdirectories with git detection, prefix filtering, parentPath, home expansion, and auth", async () => {

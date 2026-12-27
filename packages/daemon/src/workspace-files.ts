@@ -1,9 +1,16 @@
-import { constants, realpathSync, statSync } from "node:fs"
-import { open } from "node:fs/promises"
+import {
+  constants,
+  type Dirent,
+  realpathSync,
+  type Stats,
+  statSync,
+} from "node:fs"
+import { open, readdir, stat } from "node:fs/promises"
 import type { ServerResponse } from "node:http"
 import path from "node:path"
 import { pipeline } from "node:stream/promises"
 import type { HephStore } from "@heph/store"
+import { IGNORED_DIRS } from "./fs-browse.js"
 
 const images: Record<string, string> = {
   ".png": "image/png",
@@ -54,15 +61,81 @@ export function containedPath(root: string, input: string, allowRoot = false) {
   return real
 }
 
+export function resolveWorkspaceRoot(
+  store: HephStore,
+  workspaceId: string,
+  threadId?: string,
+) {
+  const workspace = store.workspaces.get(workspaceId)
+  if (!workspace) throw new Error(`workspace ${workspaceId} not found`)
+  if (!threadId) return workspace.rootPath
+  const thread = store.threads.get(threadId)
+  if (!thread || thread.workspaceId !== workspaceId) {
+    throw new Error(`thread ${threadId} not found in workspace ${workspaceId}`)
+  }
+  const worktree = thread.worktreeId && store.worktrees.get(thread.worktreeId)
+  if (
+    worktree &&
+    worktree.status === "active" &&
+    worktree.workspaceId === workspaceId
+  ) {
+    return worktree.path
+  }
+  return thread.repoPath || workspace.rootPath
+}
+
+export async function listWorkspaceDir(rootDir: string, relPath?: string) {
+  const input = relPath?.trim() ? relPath : "."
+  const targetDir = containedPath(rootDir, input, true)
+  // Preserve the visible path when navigating through an in-root symlink.
+  const parent = path.relative(rootDir, path.resolve(rootDir, input))
+  const entries = await readdir(targetDir, { withFileTypes: true })
+  const result: Array<{ name: string; path: string; kind: "dir" | "file" }> = []
+  for (const entry of entries) {
+    const { name } = entry
+    if (name === ".git" || name === ".DS_Store" || name === "Thumbs.db")
+      continue
+    const child = path.join(parent, name)
+    let info: Dirent | Stats = entry
+    if (entry.isSymbolicLink()) {
+      try {
+        info = await stat(containedPath(rootDir, child))
+      } catch {
+        continue
+      }
+    }
+    if (info.isDirectory() ? IGNORED_DIRS.has(name) : !info.isFile()) continue
+    result.push({
+      name,
+      path: child.split(path.sep).join("/"),
+      kind: info.isDirectory() ? "dir" : "file",
+    })
+  }
+  const collator = new Intl.Collator(undefined, {
+    sensitivity: "base",
+    numeric: true,
+  })
+  return result.sort((a, b) =>
+    a.kind === b.kind
+      ? collator.compare(a.name, b.name)
+      : a.kind === "dir"
+        ? -1
+        : 1,
+  )
+}
+
+interface WorkspaceScope {
+  workspaceId: string
+  threadId?: string
+}
+
 export function workspaceTarget(
   store: HephStore,
-  id: string,
+  { workspaceId, threadId }: WorkspaceScope,
   input: string,
   allowRoot = false,
 ) {
-  const workspace = store.workspaces.get(id)
-  if (!workspace) throw new Error("Workspace not found")
-  const root = workspace.rootPath
+  const root = resolveWorkspaceRoot(store, workspaceId, threadId)
   const target = containedPath(root, input, allowRoot)
   return {
     target,
@@ -97,18 +170,21 @@ export async function openRegularFile(target: string) {
 
 export async function readWorkspaceFile(
   store: HephStore,
-  workspaceId: string,
+  scope: WorkspaceScope,
   input: string,
 ) {
-  const { target, relPath } = workspaceTarget(store, workspaceId, input)
+  const { target, relPath } = workspaceTarget(store, scope, input)
   const { file, size } = await openRegularFile(target)
   try {
     const ext = path.extname(relPath).toLowerCase()
     const meta = { path: relPath, size }
     const mimeType = images[ext] ?? binaries[ext] ?? "application/octet-stream"
-    const previewUrl =
-      "/api/workspace-file?" +
-      new URLSearchParams({ workspaceId, path: relPath })
+    const query = new URLSearchParams({
+      workspaceId: scope.workspaceId,
+      path: relPath,
+    })
+    if (scope.threadId) query.set("threadId", scope.threadId)
+    const previewUrl = `/api/workspace-file?${query}`
     if (images[ext]) return { ...meta, kind: "image", mimeType, previewUrl }
     const binary = { ...meta, kind: "binary", mimeType, previewUrl }
     if (binaries[ext]) return binary
@@ -147,7 +223,10 @@ export async function serveWorkspaceFile(
 ) {
   const { target, relPath } = workspaceTarget(
     store,
-    query.get("workspaceId") ?? "",
+    {
+      workspaceId: query.get("workspaceId") ?? "",
+      threadId: query.get("threadId") ?? undefined,
+    },
     query.get("path") ?? "",
   )
   const ext = path.extname(relPath).toLowerCase()

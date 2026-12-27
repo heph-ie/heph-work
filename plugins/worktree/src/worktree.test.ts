@@ -742,4 +742,18 @@ describe("Git delivery", () => {
     ).rejects.toThrow()
     expect(readFileSync(path.join(repo, "src/app.ts"), "utf8")).toBe("hidden")
   })
+  it("computes unified diff even when inherited TMPDIR no longer exists", async () => {
+    const { repo, root, call } = await delivery()
+    tmpFile(repo, "src/app.ts", "updated\n")
+    const missingTmp = path.join(root, "deleted-parent", "ephemeral-tmp")
+    const prevTmp = process.env.TMPDIR
+    process.env.TMPDIR = missingTmp
+    try {
+      const diff = (await call("diff")) as string
+      expect(diff).toContain("+updated")
+    } finally {
+      if (prevTmp === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = prevTmp
+    }
+  })
 })

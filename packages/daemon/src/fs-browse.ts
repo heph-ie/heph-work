@@ -12,7 +12,7 @@ const MAX_WALK_DEPTH = 6
 const MAX_WALK_FILES = 2000
 const MAX_DIR_RESULTS = 100
 
-const IGNORED_DIRS = new Set([
+export const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
   "dist",
