@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
@@ -69,6 +70,71 @@ function writeProfilesDir(profile: string, patch: string): string {
   return dir
 }
 
+describe("native plugin storage", () => {
+  it("isolates fiber storage and persists private JSON after disposal", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const ctx = createHostContext({
+      homeDir,
+      profile: "test",
+      profilesDir: writeProfilesDir(
+        "test",
+        "plugins: { first: {}, second: {} }",
+      ),
+      store: openStore(":memory:"),
+      resolvePlugin: (id) => (fiber) => {
+        fiber.storage.writeJson("cfg", { id })
+        fiber.rpc.register({
+          method: id,
+          handler: () => fiber.storage.readJson("cfg"),
+        })
+      },
+    })
+    await ctx.start()
+    for (const id of ["first", "second"]) {
+      expect(await ctx.rpc.dispatch(id, {})).toEqual({ id })
+      const file = path.join(homeDir, "plugin-data", id, "cfg.json")
+      expect(statSync(file).mode & 0o777).toBe(0o600)
+    }
+    await ctx.dispose()
+    const storage = ctx.storageFor("first")
+    expect(storage.readJson("cfg")).toEqual({ id: "first" })
+    expect(() => storage.writeJson("cfg", 1n)).toThrow()
+    expect(storage.readJson("cfg")).toEqual({ id: "first" })
+    storage.writeJson("cfg", { updated: true })
+    expect(ctx.storageFor("first").readJson("cfg")).toEqual({ updated: true })
+    storage.delete("cfg")
+    expect(storage.readJson("cfg")).toBeUndefined()
+    expect(ctx.storageFor("second").readJson("cfg")).toEqual({ id: "second" })
+  })
+
+  it("rejects traversal, unsafe keys and symlink escapes", () => {
+    const ctx = createHostContext({
+      homeDir: tmpDir("heph-home-"),
+      profile: "test",
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+      store: openStore(":memory:"),
+    })
+    const storage = ctx.storageFor("@scope/pkg")
+    expect(storage.dataDir).not.toBe(ctx.storageFor("_scope_pkg").dataDir)
+    for (const bad of [
+      "../escape",
+      "sub/../escape",
+      "/tmp",
+      "C:\\temp",
+      "..",
+    ]) {
+      expect(() => storage.resolvePath("sub", bad)).toThrow()
+    }
+    for (const bad of ["", ".", "..", "sub/file", "../escape"]) {
+      expect(() => storage.writeJson(bad, {})).toThrow()
+      expect(() => storage.readJson(bad)).toThrow()
+      expect(() => storage.delete(bad)).toThrow()
+    }
+    symlinkSync(os.tmpdir(), storage.resolvePath("link"))
+    expect(() => storage.resolvePath("link", "outside")).toThrow()
+  })
+})
+
 describe("@heph/kernel patch loader", () => {
   it("merges bundled → overlay → extra layers deterministically with helper injection", () => {
     const profilesDir = writeProfilesDir(
@@ -91,7 +157,7 @@ describe("@heph/kernel patch loader", () => {
         "    backlog: 42",
         '  "extra/plugin":',
         "    enabled: true",
-        `    dataDir: !helper [homePath, synapse]`,
+        `    dataDir: !helper [homePath, sample]`,
       ].join("\n"),
       "utf8",
     )
@@ -114,7 +180,7 @@ describe("@heph/kernel patch loader", () => {
     })
     expect(tree.plugins["extra/plugin"]).toEqual({
       enabled: true,
-      dataDir: "/data/synapse",
+      dataDir: "/data/sample",
       workers: 2,
     })
 
@@ -201,28 +267,50 @@ describe("@heph/kernel host context", () => {
     await ctx.dispose()
   })
 
-  it("lets an adapter report a mount failure for an adopted plugin", async () => {
+  it("keeps missing services and plugin health reports visible after startup", async () => {
     const ctx = createHostContext({
       store: openStore(":memory:"),
       profile: "test",
       homeDir: tmpDir("heph-home-"),
-      profilesDir: writeProfilesDir("test", "plugins: { adopted: {} }"),
-      autoPlugins: { adapter: { enabled: true } },
-      logger: () => {},
+      profilesDir: writeProfilesDir(
+        "test",
+        "plugins: { native: {}, reporting: {} }",
+      ),
       resolvePluginMeta(id) {
-        if (id === "adopted") return { adoptedBy: "adapter" }
+        if (id === "native")
+          return { component: { inject: ["indexer"], apply() {} } }
         return {
           component(context) {
             const host = context as HostContext
-            host.reportPluginError?.("adopted", new Error("mount failed"))
+            host.reportHealth({
+              host: "blocked",
+              missingServices: ["search"],
+            })
+            host.reportHealth({ client: "pending" })
           },
         }
       },
     })
     await ctx.start()
     expect(ctx.plugins).toMatchObject([
-      { id: "adopted", status: "error", error: "mount failed" },
-      { id: "adapter", status: "active" },
+      {
+        id: "native",
+        status: "blocked",
+        health: {
+          host: "blocked",
+          missingServices: ["indexer"],
+          capabilityGaps: [{ side: "host", capability: "indexer" }],
+        },
+      },
+      {
+        id: "reporting",
+        status: "blocked",
+        health: {
+          host: "blocked",
+          missingServices: ["search"],
+          client: "pending",
+        },
+      },
     ])
     await ctx.dispose()
   })
@@ -548,6 +636,141 @@ describe("@heph/kernel plugin manager", () => {
     })
   })
 
+  it("installs only a GitHub subdirectory and applies data themes immediately", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const manager = new PluginManager({
+      homeDir,
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    const bin = tmpDir("heph-bin-")
+    const manifest = {
+      apiVersion: 1,
+      id: "ocean",
+      name: "Ocean",
+      version: "1",
+      kind: "theme",
+      themes: [
+        {
+          id: "blue",
+          label: "Blue",
+          appearance: "dark",
+          path: "themes/blue.json",
+        },
+      ],
+    }
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+set -eu
+test "$1 $2 $3 $4 $5 $6" = "clone --depth 1 --branch main https://github.com/org/example.git"
+mkdir -p "$7/plugins/demo"
+echo '${JSON.stringify(manifest)}' > "$7/plugins/demo/heph-plugin.json"
+echo '{"dependencies":{"test":"1"}}' > "$7/plugins/demo/package.json"
+touch "$7/unrelated"
+ln -s demo "$7/plugins/link"
+`,
+      { mode: 0o755 },
+    )
+    writeFileSync(path.join(bin, "npm"), "#!/bin/sh\nexit 1", { mode: 0o755 })
+    const previous = process.env.PATH
+    process.env.PATH = bin + path.delimiter + previous
+    try {
+      const source = "github:org/example/plugins/demo@main"
+      const dir = path.join(homeDir, "plugins", "ocean")
+      expect(await manager.install(source, "test")).toMatchObject({
+        id: "ocean",
+        dir,
+        requiresRestart: false,
+      })
+      expect(existsSync(path.join(dir, "unrelated"))).toBe(false)
+      for (const enabled of [false, true])
+        expect(
+          manager.setEnabled("ocean", enabled, "test").requiresRestart,
+        ).toBe(false)
+      expect(manager.remove("ocean", "test").requiresRestart).toBe(false)
+      expect(existsSync(dir)).toBe(false)
+      const repo = "https://github.com/org/example"
+      for (const subdir of [
+        "../demo",
+        "/absolute",
+        "plugins/../demo",
+        "plugins/link",
+        "C:\\demo",
+      ])
+        await expect(
+          manager.install(repo, "test", { repo, ref: "main", path: subdir }),
+        ).rejects.toThrow()
+      expect(() => parsePluginSpec("github:org/example/../demo@main")).toThrow()
+      expect(
+        await manager.install(repo, "test", {
+          repo,
+          ref: "main",
+          path: "plugins/demo",
+        }),
+      ).toMatchObject({ dir, requiresRestart: false })
+      writeFileSync(
+        path.join(dir, "heph-plugin.json"),
+        JSON.stringify({ ...manifest, client: "index.js" }),
+      )
+      expect(manager.setEnabled("ocean", false, "test").requiresRestart).toBe(
+        true,
+      )
+    } finally {
+      if (previous === undefined) delete process.env.PATH
+      else process.env.PATH = previous
+    }
+  })
+
+  it("installs git host dependencies only when declared and disables scripts", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const manager = new PluginManager({
+      homeDir,
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    const bin = tmpDir("heph-bin-")
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+set -eu
+mkdir -p "$5"
+echo '{"heph":{"id":"demo","apiVersion":1,"version":"1.0","kind":"host","name":"Demo","host":"entry.js"}}' > "$5/package.json"
+case "$4" in
+  */deps.git) echo '{"dependencies":{"lib":"1"},"heph":{"id":"demo","apiVersion":1,"version":"2.0","kind":"host","name":"Demo","host":"entry.js"}}' > "$5/package.json";;
+esac
+`,
+      { mode: 0o755 },
+    )
+    writeFileSync(
+      path.join(bin, "npm"),
+      `#!/bin/sh
+set -eu
+test "$1 $2" = "install --ignore-scripts"
+touch npm-ran
+`,
+      { mode: 0o755 },
+    )
+    const previous = process.env.PATH
+    process.env.PATH = bin + path.delimiter + previous
+    try {
+      const marker = path.join(homeDir, "plugins", "demo", "npm-ran")
+      expect(await manager.install("github:org/empty", "test")).toMatchObject({
+        id: "demo",
+        version: "1.0",
+        requiresRestart: true,
+      })
+      expect(existsSync(marker)).toBe(false)
+      expect(await manager.install("github:org/deps", "test")).toMatchObject({
+        id: "demo",
+        version: "2.0",
+        requiresRestart: true,
+      })
+      expect(existsSync(marker)).toBe(true)
+    } finally {
+      if (previous === undefined) delete process.env.PATH
+      else process.env.PATH = previous
+    }
+  })
+
   it("preserves metadata and configuration on toggles and only cleans managed paths", async () => {
     const homeDir = tmpDir("heph-home-")
     const manager = new PluginManager({
@@ -555,7 +778,18 @@ describe("@heph/kernel plugin manager", () => {
       profilesDir: writeProfilesDir("test", "plugins: {}"),
     })
     const dir = tmpDir("heph-local-")
-    const manifest = JSON.stringify({ name: "demo", version: "1.2.3" })
+    const manifest = JSON.stringify({
+      name: "demo",
+      version: "1.2.3",
+      heph: {
+        apiVersion: 1,
+        id: "demo",
+        name: "Demo",
+        kind: "host",
+        host: "index.js",
+        version: "1.2.3",
+      },
+    })
     writeFileSync(path.join(dir, "package.json"), manifest)
     const source = `dir:${dir}`
     expect(
@@ -612,7 +846,7 @@ describe("@heph/kernel plugin manager", () => {
 set -eu
 test "$1 $2 $3 $5 $6 $7" = "install --ignore-scripts --prefix --no-audit --no-fund @scope/demo@1"
 mkdir -p "$4/node_modules/@scope/demo"
-echo '{"name":"@scope/demo","version":"1.0.0"}' > "$4/node_modules/@scope/demo/package.json"
+echo '{"name":"@scope/demo","version":"1.0.0","heph":{"apiVersion":1,"name":"demo","id":"scope.demo","kind":"host","host":"index.js","version":"1.0.0"}}' > "$4/node_modules/@scope/demo/package.json"
 `,
       { mode: 0o755 },
     )
@@ -621,7 +855,7 @@ echo '{"name":"@scope/demo","version":"1.0.0"}' > "$4/node_modules/@scope/demo/p
       process.env.PATH = `${bin}${path.delimiter}${previous}`
       const result = await manager.install("npm:@scope/demo@1", "test")
       expect(result).toMatchObject({
-        id: "@scope/demo",
+        id: "scope.demo",
         version: "1.0.0",
         source: "npm:@scope/demo@1",
       })

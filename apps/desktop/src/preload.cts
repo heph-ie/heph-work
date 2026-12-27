@@ -18,8 +18,5 @@ electron.contextBridge.exposeInMainWorld("__HEPH_DESKTOP__", {
   platform: process.platform,
   isDesktop: true,
   restartDaemon: () =>
-    electron.ipcRenderer.invoke("heph:restart-daemon") as Promise<{
-      url: string
-      token: string
-    }>,
+    electron.ipcRenderer.invoke("heph:restart-daemon") as Promise<void>,
 })

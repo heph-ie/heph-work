@@ -31,8 +31,12 @@ import {
   createHostContext,
   defaultLogger,
   defaultProfilesDir,
+  initialPluginHealth,
+  loadPatchTree,
   PluginManager,
+  readNativeManifest,
 } from "@heph/kernel"
+import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
   type AgentAvatar,
   AgentAvatarSchema,
@@ -69,7 +73,7 @@ import {
 import { PluginDiscovery } from "./discover.js"
 import { listDirectories, listWorkspaceFiles } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
-import type { PluginAdapter } from "./plugin-resolver.js"
+import { packageDirs, resolvePluginTree } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
 import {
   loadDaemonSettings,
@@ -80,6 +84,7 @@ import {
   saveDaemonSettings,
 } from "./settings-store.js"
 import { listInstalledSkills } from "./skills-scan.js"
+import { collectThemes } from "./theme-loader.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
 export const CORE_PLUGIN_IDS = [
@@ -92,6 +97,7 @@ function registerPluginManagement(
   ctx: HostContext,
   opts: StartDaemonOptions,
   logger: Logger,
+  hub: WsHub,
 ) {
   const { profile, homeDir, onRestart } = opts
   const manager = new PluginManager({
@@ -100,11 +106,40 @@ function registerPluginManagement(
     protectedIds: CORE_PLUGIN_IDS,
   })
   // Keep the original overlay separate from the effective tree, which also
-  // includes bundled defaults, extra patches and automatically added adapters.
+  // includes bundled defaults and extra patches.
   const initial = manager.listOverlay(profile)
   const boot = new Map(ctx.plugins?.map((info) => [info.id, info]))
-  function listPlugins(current = manager.listOverlay(profile)) {
+  const managed = path.join(homeDir, "plugins")
+  const known = new Set(
+    [...boot.values(), ...Object.values(initial)].flatMap(({ dir }) =>
+      typeof dir === "string"
+        ? [path.relative(managed, dir).split(path.sep)[0]]
+        : [],
+    ),
+  )
+  for (const dir of packageDirs(managed)) {
+    const id = path.basename(dir)
+    if (known.has(id) || boot.has(id)) continue
+    try {
+      readNativeManifest(dir)
+    } catch (cause) {
+      const error = `Invalid native plugin manifest: ${cause}`
+      boot.set(id, {
+        id,
+        dir,
+        enabled: false,
+        status: "error",
+        error,
+        health: { ...initialPluginHealth(), host: "failed", error },
+      })
+    }
+  }
+  function listPlugins(
+    current = manager.listOverlay(profile),
+    themes: ResolvedPluginTheme[] = [],
+  ) {
     const ids = new Set([...boot.keys(), ...Object.keys(current)])
+    const clients = new Set(ctx.clientPlugins.list().map((entry) => entry.id))
     return Array.from(ids, (id) => {
       const running = boot.get(id)
       const entry = Object.hasOwn(current, id) ? current[id] : undefined
@@ -119,23 +154,43 @@ function registerPluginManagement(
         : before !== undefined
       const info: HostPluginInfo = running
         ? { ...running }
-        : { id, enabled: false, status: "disabled" }
+        : {
+            id,
+            enabled: false,
+            status: "disabled",
+            health: initialPluginHealth(),
+          }
+      if (info.health.hostOnly === undefined && info.enabled) {
+        const client =
+          clients.has(id) && info.health.client === "absent"
+            ? "pending"
+            : info.health.client
+        info.health = { ...info.health, client, hostOnly: client === "absent" }
+      }
       if (changed || !running) {
         info.enabled = entry !== undefined && entry.enabled !== false
         for (const key of ["dir", "version", "source"] as const) {
           if (typeof entry?.[key] === "string") info[key] = entry[key]
         }
       }
-      return { ...info, pendingRestart: !running || changed }
+      const pendingRestart = collectThemes(info, !running || changed, themes)
+      return { ...info, pendingRestart }
     })
   }
   ctx.rpc.register({
     method: "plugin.list",
     handler: async () => listPlugins(),
   })
+  ctx.rpc.register({
+    method: "theme.list",
+    handler: async () => {
+      const themes: ResolvedPluginTheme[] = []
+      listPlugins(manager.listOverlay(profile), themes)
+      return { themes }
+    },
+  })
   const discovery = new PluginDiscovery({
     homeDir,
-    adapters: opts.adapters,
     fetchImpl: opts.fetchImpl,
     listInstalled: () => {
       const current = manager.listOverlay(profile)
@@ -184,34 +239,50 @@ function registerPluginManagement(
             id: id.optional(),
             npm: id.optional(),
             repo: id.optional(),
+            ref: id.optional(),
+            path: id.optional(),
             refresh,
           })
           .parse(params),
       ),
   })
   const install = z.object({
-    spec: z.string().trim().min(1),
+    spec: id.optional(),
+    repo: id.optional(),
+    ref: id.optional(),
+    path: id.optional(),
     config: z.record(z.string(), z.unknown()).optional(),
     noEnable: z.boolean().optional(),
   })
+  function changed<T extends { id: string; requiresRestart: boolean }>(
+    result: T,
+  ) {
+    if (!result.requiresRestart) {
+      if ("removed" in result) boot.delete(result.id)
+      hub.publish({ type: "plugins.themesChanged" })
+    }
+    return result
+  }
   ctx.rpc.register({
     method: "plugin.install",
     handler: async (params) => {
       const { spec, ...options } = install.parse(params)
-      return manager.install(spec, profile, options)
+      return changed(
+        await manager.install(id.parse(spec ?? options.repo), profile, options),
+      )
     },
   })
   ctx.rpc.register({
     method: "plugin.setEnabled",
     handler: async (params) => {
       const input = z.object({ id, enabled: z.boolean() }).parse(params)
-      return manager.setEnabled(input.id, input.enabled, profile)
+      return changed(manager.setEnabled(input.id, input.enabled, profile))
     },
   })
   ctx.rpc.register({
     method: "plugin.remove",
     handler: async (params) =>
-      manager.remove(z.object({ id }).parse(params).id, profile),
+      changed(manager.remove(z.object({ id }).parse(params).id, profile)),
   })
   let restarting = false
   ctx.rpc.register({
@@ -234,7 +305,7 @@ function registerPluginManagement(
             })
         }, 50)
       }
-      return { ok: true, restarting: true }
+      return { ok: true, restarting: true, pid: process.pid }
     },
   })
 }
@@ -251,11 +322,9 @@ export interface StartDaemonOptions {
   homeDir: string
   profilesDir?: string
   pluginsDir?: string
-  adapters?: PluginAdapter[]
   fetchImpl?: typeof fetch
   onRestart?: () => void | Promise<void>
   resolvePluginMeta?: CreateHostContextOptions["resolvePluginMeta"]
-  autoPlugins?: CreateHostContextOptions["autoPlugins"]
   extraPatches?: string[]
   helpers?: PatchHelpers
   /** Programmatic base plugin layer; see `LoadPatchTreeOptions`. */
@@ -491,6 +560,21 @@ export async function startDaemon(
   await mkdir(opts.homeDir, { recursive: true })
   const token = await resolveToken(opts)
 
+  let resolvePluginMeta = opts.resolvePluginMeta
+  if (!resolvePluginMeta && !opts.resolvePlugin) {
+    const tree = loadPatchTree(
+      path.join(
+        opts.profilesDir ?? defaultProfilesDir(),
+        `${opts.profile}.cordis.patch.yml`,
+      ),
+      opts.extraPatches ?? [],
+      opts.helpers ?? {},
+      opts,
+    )
+    resolvePluginMeta = (
+      await resolvePluginTree(tree.plugins, opts.homeDir, opts.pluginsDir)
+    ).resolvePluginMeta
+  }
   const workerPool = opts.workerPool ?? new EffectWorkerPool()
   const store = openStore(opts.dbPath, {
     workerPool,
@@ -516,7 +600,9 @@ export async function startDaemon(
     )
     .run()
 
+  const authenticatedRequests = new WeakSet<object>()
   const ctx = createHostContext({
+    isAuthenticatedRequest: (request) => authenticatedRequests.has(request),
     store,
     profile: opts.profile,
     homeDir: opts.homeDir,
@@ -525,8 +611,7 @@ export async function startDaemon(
     helpers: opts.helpers,
     baselinePlugins: opts.baselinePlugins,
     resolvePlugin: opts.resolvePlugin,
-    resolvePluginMeta: opts.resolvePluginMeta,
-    autoPlugins: opts.autoPlugins,
+    resolvePluginMeta,
     logger,
   })
   // Preserve explicit plugin levels before Cordis flattens them to Logger.
@@ -542,7 +627,11 @@ export async function startDaemon(
   for (const spec of settings.mcpServers) ctx.mcpRegistry.upsert(spec)
   ctx.rpc.register({
     method: "daemon.health",
-    handler: async () => ({ status: "ok", profile: opts.profile }),
+    handler: async () => ({
+      status: "ok",
+      profile: opts.profile,
+      pid: process.pid,
+    }),
   })
   // Read-only hydration RPCs (BF-1): the workbench UI seeds its entity
   // projections from these on connect/reload, then applies live deltas
@@ -826,7 +915,8 @@ export async function startDaemon(
     method: "plugin.clientEntries",
     handler: async () => ctx.clientPlugins.list(),
   })
-  registerPluginManagement(ctx, opts, logger)
+  const hub = new WsHub(logger)
+  registerPluginManagement(ctx, opts, logger, hub)
   ctx.rpc.register({
     method: "commands.list",
     handler: async () => ctx.commands.list(),
@@ -1089,7 +1179,6 @@ export async function startDaemon(
     handler: async (params: unknown) => store.threads.create(params as never),
   })
 
-  const hub = new WsHub(logger)
   const unsubscribeEvents = store.events.subscribe((event) => {
     hub.publish(toEnvelope(event))
   })
@@ -1257,9 +1346,14 @@ export async function startDaemon(
     }
     const handler = ctx.http.lookup(req.method ?? "GET", url.pathname)
     if (handler !== undefined) {
-      const response = await handler(req)
-      res.writeHead(response.status, response.headers)
-      res.end(response.body)
+      authenticatedRequests.add(req)
+      try {
+        const response = await handler(req)
+        res.writeHead(response.status, response.headers)
+        res.end(response.body)
+      } finally {
+        authenticatedRequests.delete(req)
+      }
       return
     }
     if (req.method === "GET") {

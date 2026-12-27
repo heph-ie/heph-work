@@ -62,25 +62,67 @@ describe("Electron thin shell DaemonLauncher", () => {
     expect(entry.endsWith(path.join("dist", "cli.js"))).toBe(true)
   })
 
-  it("restarts the recorded daemon on a new healthy PID", {
-    timeout: 130_000,
-  }, async () => {
+  it("ignores the old healthy process and transient outages after restart", async () => {
+    const homeDir = tmpHome()
+    writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+    const results = [
+      { restarting: true, pid: 10 },
+      { status: "ok", pid: 10 },
+      null,
+      { status: "ok", pid: 11 },
+    ]
+    const methods: string[] = []
     const launcher = new DaemonLauncher({
-      homeDir: tmpHome(),
-      port: 41_000 + Math.floor(Math.random() * 2_000),
+      homeDir,
+      fetchImpl: async (url, init) => {
+        expect(String(url)).not.toContain("test-key")
+        expect(new Headers(init?.headers).get("authorization")).toBe(
+          "Bearer test-key",
+        )
+        methods.push(JSON.parse(String(init?.body)).method)
+        const result = results.shift()
+        if (!result) throw new Error("offline")
+        return Response.json({ result })
+      },
     })
-    launchers.push(launcher)
-    const first = await launcher.ensureDaemon()
-    expect(first.pid).toBeGreaterThan(1)
-    const next = await launcher.restartDaemon()
-    expect(next.reattached).toBe(false)
-    expect(next.pid).toBeGreaterThan(1)
-    expect(next.pid).not.toBe(first.pid)
-    expect(() => process.kill(first.pid as number, 0)).toThrow(
-      expect.objectContaining({ code: "ESRCH" }),
-    )
-    expect(await launcher.probeHealth(next.token)).toBe(true)
+    expect((await launcher.restartDaemon()).pid).toBe(11)
+    expect(methods).toEqual([
+      "daemon.restart",
+      "daemon.health",
+      "daemon.health",
+      "daemon.health",
+    ])
   })
+
+  it.each(["managed", "attached"])(
+    "restarts a %s daemon on a new healthy PID",
+    {
+      timeout: 130_000,
+    },
+    async (mode) => {
+      const homeDir = tmpHome()
+      const port = 41_000 + Math.floor(Math.random() * 2_000)
+      const launcher = new DaemonLauncher({ homeDir, port })
+      launchers.push(launcher)
+      const first = await launcher.ensureDaemon()
+      expect(first.pid).toBeGreaterThan(1)
+      const state = path.join(homeDir, "daemon.json")
+      const controller =
+        mode === "attached" ? new DaemonLauncher({ homeDir, port }) : launcher
+      if (mode === "attached") {
+        rmSync(state)
+        expect((await controller.ensureDaemon()).pid).toBeNull()
+      }
+      const next = await controller.restartDaemon()
+      expect(next.reattached).toBe(false)
+      expect(next.pid).toBeGreaterThan(1)
+      expect(next.pid).not.toBe(first.pid)
+      expect(() => process.kill(first.pid as number, 0)).toThrow(
+        expect.objectContaining({ code: "ESRCH" }),
+      )
+      expect(await launcher.probeHealth(next.token)).toBe(true)
+    },
+  )
 
   it("spawns one detached daemon, reattaches instead of double-spawning, and survives window close", {
     timeout: 120_000,

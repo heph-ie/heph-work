@@ -216,32 +216,26 @@ export class DaemonLauncher {
     return `http://${this.#opts.host}:${this.#opts.port}`
   }
 
-  /**
-   * `POST /api/rpc daemon.health` with query-token auth (the daemon's
-   * own auth seam accepts `?token=` for tooling).
-   */
+  async #rpc(token: string, method: "daemon.health" | "daemon.restart") {
+    const response = await this.#fetch(`${this.url}/api/rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ id: method, method, params: {} }),
+      signal: AbortSignal.timeout(2000),
+    })
+    if (!response.ok) throw new Error(`${method} failed (${response.status})`)
+    const payload = (await response.json()) as {
+      result?: { status?: string; restarting?: boolean; pid?: number }
+    }
+    return payload.result
+  }
+
   async probeHealth(token: string): Promise<boolean> {
     try {
-      const response = await this.#fetch(
-        `${this.url}/api/rpc?token=${encodeURIComponent(token)}`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            id: "health",
-            method: "daemon.health",
-            params: {},
-          }),
-          signal: AbortSignal.timeout(2000),
-        },
-      )
-      if (response.status !== 200) {
-        return false
-      }
-      const payload = (await response.json()) as {
-        result?: { status?: string }
-      }
-      return payload.result?.status === "ok"
+      return (await this.#rpc(token, "daemon.health"))?.status === "ok"
     } catch {
       return false
     }
@@ -290,8 +284,31 @@ export class DaemonLauncher {
   }
 
   async restartDaemon(): Promise<DaemonAttachResult> {
-    await this.stopDaemon()
-    return await this.ensureDaemon()
+    // The launcher file can be absent or stale after an external restart.
+    const token = readFileSync(tokenPath(this.#opts.homeDir), "utf8").trim()
+    const previous = await this.#rpc(token, "daemon.restart")
+    if (!previous?.restarting || !previous.pid) {
+      throw new Error("Daemon did not confirm restart")
+    }
+    const deadline = Date.now() + BOOT_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      await delay(POLL_INTERVAL_MS)
+      const health = await this.#rpc(token, "daemon.health").catch(
+        () => undefined,
+      )
+      const pid = health?.pid
+      if (
+        health?.status === "ok" &&
+        pid &&
+        Number.isSafeInteger(pid) &&
+        pid > 1 &&
+        pid !== previous.pid
+      ) {
+        this.#writeState({ url: this.url, port: this.#opts.port, pid })
+        return { url: this.url, token, pid, reattached: false }
+      }
+    }
+    throw new Error("Timed out waiting for a new healthy daemon")
   }
 
   async stopDaemon(): Promise<void> {

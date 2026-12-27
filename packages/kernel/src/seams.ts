@@ -1,6 +1,11 @@
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
-import type { ArtifactRef, StoreDomainEvent } from "@heph/protocol"
+import type { PluginStorage } from "@heph/plugin-sdk/host"
+import type {
+  ArtifactRef,
+  PluginRuntimeHealth,
+  StoreDomainEvent,
+} from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import { Context, Service } from "cordis"
 import type { ZodType } from "zod"
@@ -483,6 +488,8 @@ export function rootContext(ctx: Context): Context {
 
 declare module "cordis" {
   interface Context {
+    readonly storage: PluginStorage
+    reportHealth(update: Partial<PluginRuntimeHealth>): void
     store: HephStore
     logger: Logger
     http: HttpRouteRegistryService

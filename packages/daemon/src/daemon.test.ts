@@ -4,8 +4,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
-  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -17,7 +15,11 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { type HostContext, rootContext } from "@heph/kernel"
-import { DaemonEventEnvelopeSchema, DecisionGateSchema } from "@heph/protocol"
+import {
+  DaemonEventEnvelopeSchema,
+  DecisionGateSchema,
+  type PluginRuntimeHealth,
+} from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { Context } from "cordis"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -824,7 +826,20 @@ function pluginFixture(
   mkdirSync(dir, { recursive: true })
   writeFileSync(
     path.join(dir, "package.json"),
-    JSON.stringify({ name, type: "module", version: "1.0.0", ...manifest }),
+    JSON.stringify({
+      name,
+      type: "module",
+      version: "1.0.0",
+      heph: {
+        id: name,
+        name,
+        apiVersion: 1,
+        version: "1.0.0",
+        kind: "host",
+        host: "index.js",
+        ...manifest,
+      },
+    }),
   )
   return dir
 }
@@ -833,7 +848,7 @@ describe("daemon plugin management", () => {
   it("resolves explicit paths before workspace packages and scans managed package names", async () => {
     const homeDir = tmpDir("plugin-home-")
     const workspaceDir = tmpDir("workspace-")
-    const id = "@sample/widget"
+    const id = "widget"
     const dir = pluginFixture(path.join(homeDir, "plugins", "other-repo"), id)
     writeFileSync(
       path.join(dir, "index.js"),
@@ -850,145 +865,106 @@ describe("daemon plugin management", () => {
     expect(await resolvePluginComponent(id, { ...opts, dir })).toBe(component)
   })
 
-  it.each([
-    { main: "lib/index.js" },
-    { exports: { ".": "./lib/index.js" } },
-    { main: "lib/index.js", heph: { client: "./client/client.js" } },
-  ])(
-    "rejects missing host entries even with a browser bundle %j",
-    async (manifest) => {
+  it("rejects missing host entries even with a browser bundle", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const dir = pluginFixture(homeDir, "unbuilt", {
+      host: "lib/index.js",
+      client: "client.js",
+    })
+    writeFileSync(path.join(dir, "client.js"), "export default 1")
+    await expect(
+      resolvePluginComponent("unbuilt", { homeDir, dir }),
+    ).rejects.toThrow(/unbuilt.*host entry.*lib\/index\.js.*build the plugin/)
+  })
+
+  it.each([true, false])(
+    "serves a jailed native client with standalone manifest %s",
+    async (standalone) => {
       const homeDir = tmpDir("plugin-home-")
-      const id = "unbuilt"
-      const dir = pluginFixture(path.join(homeDir, id), id, {
-        ...manifest,
-        exports: { ...manifest.exports, "./client": "./client/client.js" },
+      const id = "browser"
+      const dir = pluginFixture(path.join(homeDir, "browser"), id, {
+        kind: "ui",
+        host: undefined,
+        client: "client.js",
       })
-      mkdirSync(path.join(dir, "client"))
-      writeFileSync(
-        path.join(dir, "client/client.js"),
-        "export function apply() {}",
+      if (standalone)
+        writeFileSync(
+          path.join(dir, "heph-plugin.json"),
+          JSON.stringify({
+            apiVersion: 1,
+            id,
+            name: id,
+            version: "1",
+            kind: "hybrid",
+            host: "host.js",
+            client: "client.js",
+          }),
+        )
+      const clientFile = path.join(dir, "client.js")
+      writeFileSync(clientFile, "export default 42")
+      if (standalone) {
+        writeFileSync(path.join(dir, "host.js"), "export function apply() {}")
+      } else {
+        expect(resolveNativeClientEntry(dir)).toEqual({
+          clientFile: realpathSync(clientFile),
+        })
+      }
+      const component = await resolvePluginComponent(id, { homeDir, dir })
+      const daemon = await startTestDaemon({
+        homeDir,
+        extraPatches: [writeExtraPatch(id)],
+        resolvePlugin: () => component,
+      })
+      const url = `/api/client-plugins/${encodeURIComponent(id)}/client.js`
+      expect(await rpc(daemon, "plugin.clientEntries")).toContainEqual({
+        id,
+        url,
+      })
+      const headers = { authorization: `Bearer ${daemon.token}` }
+      expect(await (await fetch(daemon.url + url, { headers })).text()).toBe(
+        "export default 42",
       )
-      await expect(
-        resolvePluginComponent(id, { homeDir, dir }),
-      ).rejects.toThrow(/unbuilt.*host entry.*lib\/index\.js.*build the plugin/)
+      expect((await fetch(daemon.url + url)).status).toBe(401)
+      writeFileSync(path.join(homeDir, "private.js"), "secret")
+      symlinkSync(path.join(homeDir, "private.js"), path.join(dir, "escape.js"))
+      expect(
+        (
+          await fetch(daemon.url + url.replace("client.js", "escape.js"), {
+            headers,
+          })
+        ).ok,
+      ).toBe(false)
     },
   )
 
-  it("ignores a client export without a native host or client declaration", async () => {
-    const homeDir = tmpDir("plugin-home-")
-    const id = "foreign"
-    const dir = pluginFixture(path.join(homeDir, id), id, {
-      exports: { "./client": "./client.js" },
-    })
-    writeFileSync(path.join(dir, "client.js"), "export function apply() {}")
-    expect(resolveNativeClientEntry(dir)).toBeUndefined()
-    expect(await resolvePluginComponent(id, { homeDir, dir })).toBeUndefined()
-  })
-
-  it.each([
-    { heph: { client: "./client.js" } },
-    { main: "./host.js", exports: { "./client": "./client.js" } },
-  ])("serves a jailed native client using %j", async (manifest) => {
-    const homeDir = tmpDir("plugin-home-")
-    const id = "@sample/browser"
-    const dir = pluginFixture(path.join(homeDir, "browser"), id, manifest)
-    const clientFile = path.join(dir, "client.js")
-    writeFileSync(clientFile, "export default 42")
-    if ("main" in manifest) {
-      writeFileSync(path.join(dir, "host.js"), "export function apply() {}")
-    } else {
-      expect(resolveNativeClientEntry(dir)).toEqual({
-        clientFile: realpathSync(clientFile),
-      })
-    }
-    const component = await resolvePluginComponent(id, { homeDir, dir })
+  it("exposes live dependency reports and healthy host-only plugins", async () => {
     const daemon = await startTestDaemon({
-      homeDir,
-      extraPatches: [writeExtraPatch(id)],
-      resolvePlugin: () => component,
+      extraPatches: [writeExtraPatch("extension")],
+      resolvePlugin: () => () => {},
     })
-    const url = `/api/client-plugins/${encodeURIComponent(id)}/client.js`
-    expect(await rpc(daemon, "plugin.clientEntries")).toContainEqual({
-      id,
-      url,
-    })
-    const headers = { authorization: `Bearer ${daemon.token}` }
-    expect(await (await fetch(daemon.url + url, { headers })).text()).toBe(
-      "export default 42",
-    )
-    expect((await fetch(daemon.url + url)).status).toBe(401)
-    writeFileSync(path.join(homeDir, "private.js"), "secret")
-    symlinkSync(path.join(homeDir, "private.js"), path.join(dir, "escape.js"))
-    expect(
-      (
-        await fetch(daemon.url + url.replace("client.js", "escape.js"), {
-          headers,
-        })
-      ).ok,
-    ).toBe(false)
-  })
-
-  it("adopts a foreign package through a discovered workspace adapter", async () => {
-    const homeDir = tmpDir("plugin-home-")
-    const workspace = tmpDir("workspace-")
-    const dir = pluginFixture(
-      path.join(homeDir, "plugins", "other-repo"),
-      "foreign",
-    )
-    writeFileSync(path.join(dir, "index.js"), "export function apply() {}")
-    const adapter = pluginFixture(path.join(workspace, "bridge"), "bridge", {
-      heph: { pluginAdapter: true },
-    })
-    writeFileSync(
-      path.join(adapter, "index.js"),
-      `
-      let ready = false
-      export function registerRuntimeHooks() { ready = true }
-      export function canAdoptPlugin(dir) {
-        return ready && dir.endsWith("other-repo")
-      }
-      export function defaultCatalogSources() {
-        return [{ id: "bridge", name: "Bridge", url: "https://example.org/feed" }]
-      }
-      export function inspectCatalogEntry() { return { level: "partial" } }
-      export function inspectManifest() { return { level: "supported" } }
-      inspectManifest.remoteCompanionFiles = () => ["./services.yml"]
-      export default function bridge(ctx, config) {
-        ctx.rpc.register({method:"bridge.list",handler:async()=>config.adoptedPlugins})
-      }
-    `,
-    )
-    const profilesDir = writeProfilesDir(
-      "headless",
-      "plugins: {foreign: {enabled: true}}",
-    )
-    const resolved = await resolveEnabledPlugins(
-      homeDir,
-      "headless",
-      profilesDir,
-      workspace,
-    )
-    const daemon = await startTestDaemon({ homeDir, profilesDir, ...resolved })
-    expect(await rpc(daemon, "plugin.sources.list")).toMatchObject([
-      { id: "bridge", bundled: true },
-    ])
-    expect(
-      resolved.adapters[0]?.inspectCatalogEntry?.({ id: "x", name: "x" }),
-    ).toEqual({ level: "partial" })
-    expect(resolved.adapters[0]?.inspectManifest?.({})).toEqual({
-      level: "supported",
-    })
-    expect(resolved.adapters[0]?.remoteCompanionFiles?.({})).toEqual([
-      "./services.yml",
-    ])
-    expect(await rpc(daemon, "bridge.list")).toEqual([{ id: "foreign", dir }])
-    expect(await rpc(daemon, "plugin.list")).toContainEqual(
-      expect.objectContaining({
-        id: "foreign",
+    expect(await rpc(daemon, "plugin.list")).toMatchObject([
+      {
+        id: "extension",
         status: "active",
-        adoptedBy: "bridge",
-      }),
-    )
+        health: {
+          host: "active",
+          client: "absent",
+          hostOnly: true,
+          missingServices: [],
+          capabilityGaps: [],
+          contributions: [],
+        },
+      },
+    ])
+    const health: Partial<PluginRuntimeHealth> = {
+      host: "blocked",
+      missingServices: ["search"],
+      capabilityGaps: [{ side: "host", capability: "search" }],
+    }
+    daemon.ctx.reportPluginHealth("extension", health)
+    expect(await rpc(daemon, "plugin.list")).toMatchObject([
+      { id: "extension", status: "blocked", health },
+    ])
   })
 
   it("reports failed fibers without losing authenticated management RPCs", async () => {
@@ -1004,6 +980,10 @@ describe("daemon plugin management", () => {
         id: "broken",
         status: "error",
         error: expect.stringContaining("bad startup"),
+        health: {
+          host: "failed",
+          error: expect.stringContaining("bad startup"),
+        },
         pendingRestart: false,
       },
     ])
@@ -1108,6 +1088,7 @@ describe("daemon plugin management", () => {
     expect(await rpc(daemon, "daemon.restart")).toEqual({
       ok: true,
       restarting: true,
+      pid: process.pid,
     })
     await restarted.promise
   })
@@ -2007,32 +1988,37 @@ describe("daemon commands and plugin discovery", () => {
     ).toMatchObject({ card: { payload: { args: "" } } })
   })
 
+  const bundled = {
+    id: "heph-official",
+    name: "Heph Official Plugins",
+    url: "https://raw.githubusercontent.com/heph-ie/heph-plugins/main/heph-catalog.json",
+    bundled: true,
+  }
+  const entry = {
+    id: "sample.palette",
+    name: "Palette",
+    nameZh: "调色板",
+    descriptionZh: "示例主题",
+    kind: "theme",
+    version: "1.0.0",
+    repo: "https://github.com/org/components",
+    path: "plugins/palette",
+    ref: "v1",
+    license: "MIT",
+    author: "Author",
+    tags: ["theme"],
+    permissions: ["ui"],
+    previewColors: ["#ffffff"],
+  }
+
   it("persists custom sources and protects bundled sources", async () => {
     const homeDir = tmpDir("catalog-")
-    const bundled = {
-      id: "base",
-      name: "Base",
-      url: "https://example.org/base",
-      bundled: true,
-    }
-    const options = {
-      homeDir,
-      adapters: [
-        {
-          id: "demo",
-          component: () => {},
-          canAdoptPlugin: () => false,
-          defaultCatalogSources: () => [
-            bundled,
-            { ...bundled, id: "duplicate" },
-          ],
-        },
-      ],
-    }
+    const options = { homeDir }
     const daemon = await startTestDaemon(options)
     expect(await rpc(daemon, "plugin.sources.list")).toEqual([bundled])
     expect(
-      (await rpcCall(daemon, "plugin.sources.remove", { id: "base" })).error,
+      (await rpcCall(daemon, "plugin.sources.remove", { id: bundled.id }))
+        .error,
     ).toBeDefined()
     expect(
       (
@@ -2056,374 +2042,385 @@ describe("daemon commands and plugin discovery", () => {
     expect(await rpc(next, "plugin.sources.list")).toEqual([bundled])
   })
 
-  it("caches catalog and manifest across restarts, with offline warnings", async ({
-    onTestFinished,
-  }) => {
-    const homeDir = tmpDir("catalog-")
-    const npm = "@sample/widget"
-    const manifest = { name: npm, version: "2.0.0", description: "Preview" }
+  it("preserves v1 catalog metadata and checks each repository subdirectory independently", async () => {
     const requests: string[] = []
-    const server = http.createServer((req, res) => {
-      requests.push(req.url ?? "")
-      res.setHeader("content-type", "application/json")
-      res.end(
-        JSON.stringify(
-          req.url === "/manifest"
-            ? manifest
-            : {
-                plugins: [
-                  {
-                    id: "widget",
-                    name: "Widget",
-                    package: npm,
-                    category: "Tools",
-                    tags: ["editor"],
-                  },
-                  {
-                    id: "extra",
-                    name: "Extra",
-                    npm: "extra",
-                    category: "Other",
-                  },
-                ],
-              },
-        ),
-      )
-    })
-    server.listen(0, "127.0.0.1")
-    onTestFinished(() => {
-      if (server.listening) server.close()
-    })
-    await once(server, "listening")
-    const address = server.address()
-    if (!address || typeof address === "string") throw new Error("missing port")
-    const origin = `http://127.0.0.1:${address.port}`
-    const source = { id: "local", name: "Local", url: `${origin}/catalog` }
-    const assessment = {
-      level: "partial" as const,
-      missingCapabilities: ["preview"],
-    }
-    const options: Parameters<typeof startTestDaemon>[0] = {
-      homeDir,
-      adapters: [
-        {
-          id: "demo",
-          component: () => {},
-          canAdoptPlugin: () => false,
-          defaultCatalogSources: () => [source],
-          inspectCatalogEntry: (entry) =>
-            entry.npm === npm
-              ? { level: "supported", verified: true }
-              : undefined,
-          inspectManifest: (value) =>
-            value.name === npm ? assessment : undefined,
-        },
-      ],
-      fetchImpl: (url, init) => {
-        if (String(url) === source.url) return fetch(url, init)
-        if (
-          String(url) === "https://registry.npmjs.org/%40sample%2Fwidget/latest"
-        )
-          return fetch(`${origin}/manifest`, init)
-        throw new Error(`Unexpected request to ${url}`)
+    const other = { ...entry, id: "sample.other", path: "plugins/other" }
+    const future = { ...entry, id: "sample.future", apiVersion: 2 }
+    const daemon = await startTestDaemon({
+      fetchImpl: async (url) => {
+        requests.push(String(url))
+        if (String(url) === bundled.url)
+          return Response.json({ version: 1, plugins: [entry, other, future] })
+        const first = String(url).includes("/palette/")
+        return Response.json({
+          apiVersion: first ? 1 : 2,
+          id: first ? entry.id : other.id,
+          name: entry.name,
+          version: entry.version,
+          kind: "theme",
+          themes: [
+            {
+              id: "night",
+              label: "Night",
+              appearance: "dark",
+              path: "themes/night.json",
+            },
+          ],
+        })
       },
+    })
+    const assessment = {
+      level: "supported",
+      recommendedSpec: "github:org/components/plugins/palette@v1",
     }
-    const daemon = await startTestDaemon(options)
-    const dir = pluginFixture(tmpDir("widget-"), npm)
-    await rpc(daemon, "plugin.install", { spec: `dir:${dir}`, noEnable: true })
-    expect(await rpc(daemon, "plugin.discover")).toMatchObject({
+    expect(
+      await rpc(daemon, "plugin.discover", { query: "调色板" }),
+    ).toMatchObject({
       entries: expect.arrayContaining([
+        expect.objectContaining({ ...entry, sourceId: bundled.id, assessment }),
         expect.objectContaining({
-          id: "widget",
-          npm,
-          sourceId: "local",
-          sourceName: "Local",
-          installed: true,
-          installedVersion: "1.0.0",
-          assessment: expect.objectContaining({
-            level: "supported",
-            verified: true,
-          }),
-        }),
-        expect.objectContaining({
-          id: "extra",
-          installed: false,
-          assessment: { level: "unverified", recommendedSpec: "npm:extra" },
+          id: future.id,
+          assessment: { level: "unsupported" },
         }),
       ]),
       warnings: [],
     })
-    expect(requests).toEqual(["/catalog"])
-    const inspect = { id: "widget", npm }
-    const result = await rpc(daemon, "plugin.inspectRemote", inspect)
-    expect(result).toMatchObject({
-      manifestSummary: manifest,
-      assessment: { ...assessment, recommendedSpec: `npm:${npm}@2.0.0` },
-    })
-    await daemon.stop()
-    const next = await startTestDaemon(options)
-    expect(await rpc(next, "plugin.inspectRemote", inspect)).toEqual(result)
     expect(
-      await rpc(next, "plugin.discover", { query: "WID", category: "Tools" }),
-    ).toMatchObject({
-      entries: [{ id: "widget", assessment }],
-      warnings: [],
-    })
+      await rpc(daemon, "plugin.inspectRemote", {
+        id: entry.id,
+        repo: entry.repo,
+      }),
+    ).toMatchObject({ assessment })
     expect(
-      await rpc(next, "plugin.discover", { query: "WID", category: "Other" }),
-    ).toMatchObject({ entries: [] })
-    expect(requests).toEqual(["/catalog", "/manifest"])
-    expect(existsSync(path.join(homeDir, "cache", "plugin-catalog.json"))).toBe(
-      true,
-    )
-    expect(existsSync(path.join(homeDir, "cache", "plugin-manifests"))).toBe(
-      true,
-    )
-    await rpc(next, "plugin.inspectRemote", { ...inspect, refresh: true })
-    expect(requests).toEqual(["/catalog", "/manifest", "/manifest"])
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+      await rpc(daemon, "plugin.inspectRemote", { id: other.id }),
+    ).toMatchObject({ assessment: { level: "unsupported" } })
     expect(
-      await rpc(next, "plugin.inspectRemote", { ...inspect, refresh: true }),
-    ).toMatchObject({
-      manifestSummary: manifest,
-      assessment,
-      warnings: [expect.any(String)],
-    })
-    expect(await rpc(next, "plugin.discover", { refresh: true })).toMatchObject(
-      {
-        entries: expect.arrayContaining([
-          expect.objectContaining({ id: "widget" }),
-        ]),
-        warnings: [expect.any(String)],
-      },
-    )
+      await rpc(daemon, "plugin.discover", { query: other.id }),
+    ).toMatchObject({ entries: [{ assessment: { level: "unsupported" } }] })
+    expect(requests).toEqual([
+      bundled.url,
+      "https://raw.githubusercontent.com/org/components/v1/plugins/palette/heph-plugin.json",
+      "https://raw.githubusercontent.com/org/components/v1/plugins/other/heph-plugin.json",
+    ])
   })
 
-  it("refreshes catalogs and manifests after one hour", async ({
+  it("caches catalogs and npm manifests across restarts, refreshes hourly and warns when offline", async ({
     onTestFinished,
   }) => {
+    const homeDir = tmpDir("catalog-")
     const now = Date.now()
     const clock = vi.spyOn(Date, "now").mockReturnValue(now)
     onTestFinished(() => {
       clock.mockRestore()
     })
-    let catalogs = 0
-    let manifests = 0
-    const url = "https://example.org/feed"
-    const daemon = await startTestDaemon({
-      fetchImpl: async (target) => {
-        if (String(target) === url) {
-          const rows = [{ package: "example", github: "org/example" }]
-          return Response.json(++catalogs === 1 ? rows : { items: rows })
-        }
+    const npm = "@sample/widget"
+    const metadata = {
+      id: "sample.widget",
+      name: "Widget",
+      version: "2.0.0",
+      kind: "host",
+    }
+    const requests: string[] = []
+    let offline = false
+    const options = {
+      homeDir,
+      fetchImpl: async (url: Parameters<typeof fetch>[0]) => {
+        requests.push(String(url))
+        if (offline) throw new Error("offline")
+        if (String(url) === bundled.url)
+          return Response.json({ version: 1, plugins: [{ ...metadata, npm }] })
         return Response.json({
-          name: "example",
-          version: String(++manifests),
-          heph: { client: "./client.js" },
+          name: npm,
+          version: metadata.version,
+          heph: { ...metadata, apiVersion: 1, host: "./index.js" },
         })
       },
-    })
-    await rpc(daemon, "plugin.sources.add", { name: "Test", url })
+    }
     for (const [minutes, count] of [
       [0, 1],
       [59, 1],
       [60, 2],
+      [61, 3],
     ]) {
-      clock.mockReturnValue(now + minutes * 60_000)
-      expect(await rpc(daemon, "plugin.discover")).toMatchObject({
-        entries: [{ id: "example", repo: "https://github.com/org/example" }],
+      clock.mockReturnValue(now + minutes * 60000)
+      offline = minutes === 61
+      const daemon = await startTestDaemon(options)
+      const warnings = offline ? [expect.any(String)] : []
+      expect(
+        await rpc(daemon, "plugin.discover", {
+          query: "WID",
+          category: "host",
+          refresh: offline,
+        }),
+      ).toMatchObject({
+        entries: [{ ...metadata, npm }],
+        warnings,
       })
       expect(
-        await rpc(daemon, "plugin.inspectRemote", { id: "example" }),
+        await rpc(daemon, "plugin.discover", { category: "theme" }),
+      ).toMatchObject({ entries: [] })
+      expect(
+        await rpc(daemon, "plugin.inspectRemote", {
+          id: metadata.id,
+          refresh: offline,
+        }),
       ).toMatchObject({
-        manifestSummary: { version: String(count) },
-        assessment: { level: "supported" },
+        manifestSummary: { name: npm, version: metadata.version },
+        assessment: {
+          level: "supported",
+          recommendedSpec: "npm:@sample/widget@2.0.0",
+        },
+        ...(offline ? { warnings } : {}),
       })
-      expect([catalogs, manifests]).toEqual([count, count])
+      expect(requests).toHaveLength(count * 2)
+      expect(requests.at(-1)).toBe(
+        "https://registry.npmjs.org/%40sample%2Fwidget/latest",
+      )
+      await daemon.stop()
     }
   })
 
-  it("normalizes repository-only catalog rows and searches localized descriptions", async () => {
-    const repo = "https://github.com/org/demo"
+  it("keeps a valid custom catalog searchable when a source has an invalid version", async () => {
     const daemon = await startTestDaemon({
-      fetchImpl: async () =>
+      fetchImpl: async (url) =>
         Response.json({
-          plugins: [
-            {
-              name: "demo",
-              url: repo,
-              description: { en: "Example", zh: "示例" },
-            },
-          ],
+          version: String(url) === bundled.url ? 2 : 1,
+          plugins: [entry],
         }),
     })
     await rpc(daemon, "plugin.sources.add", {
-      name: "Test",
+      name: "Custom",
       url: "https://example.org/feed",
     })
     expect(
       await rpc(daemon, "plugin.discover", { query: "示例" }),
     ).toMatchObject({
-      entries: [
-        {
-          repo,
-          description: "Example",
-          descriptionZh: "示例",
-          assessment: { recommendedSpec: repo },
-        },
-      ],
+      entries: [{ ...entry, sourceName: "Custom" }],
+      warnings: [expect.stringContaining(bundled.name)],
     })
   })
 
-  it("refreshes old manifest caches and re-evaluates cached companion data", async () => {
-    const homeDir = tmpDir("companions-")
-    const npm = "@sample/widget"
-    const manifest = {
-      name: npm,
-      version: "1.2.3",
-      file: "./meta/services.yml",
-    }
-    const requests: string[] = []
-    let level: "supported" | "unsupported" = "unsupported"
+  it("checks both GitHub branches and refuses a package without native metadata", async () => {
+    const urls: string[] = []
     const daemon = await startTestDaemon({
-      homeDir,
-      adapters: [
-        {
-          id: "sample",
-          component: () => {},
-          canAdoptPlugin: () => false,
-          defaultCatalogSources: () => [
-            { id: "demo", name: "Demo", url: "https://example.org/feed" },
-          ],
-          remoteCompanionFiles: (value) => [String(value.file)],
-          inspectManifest: (_, context) => ({
-            level:
-              context?.companionFiles?.[manifest.file] === "demo"
-                ? level
-                : "unverified",
-          }),
-        },
-      ],
       fetchImpl: async (url) => {
-        requests.push(String(url))
-        if (String(url).endsWith("/feed")) return Response.json([{ npm }])
-        if (String(url).endsWith("/latest")) return Response.json(manifest)
-        return new Response("demo")
-      },
-    })
-    await rpc(daemon, "plugin.discover")
-    const inspect = () => rpc(daemon, "plugin.inspectRemote", { npm })
-    expect(await inspect()).toMatchObject({
-      assessment: { level: "unsupported" },
-    })
-    const dir = path.join(homeDir, "cache", "plugin-manifests")
-    const file = path.join(dir, readdirSync(dir)[0])
-    const snapshot = () => JSON.parse(readFileSync(file, "utf8"))
-    expect(snapshot()).toEqual({
-      schemaVersion: 2,
-      time: expect.any(Number),
-      manifest,
-      companionFiles: { [manifest.file]: "demo" },
-    })
-    level = "supported"
-    expect(await inspect()).toMatchObject({ assessment: { level } })
-    expect(await rpc(daemon, "plugin.discover")).toMatchObject({
-      entries: [{ assessment: { level } }],
-    })
-    expect(requests).toEqual([
-      "https://example.org/feed",
-      "https://registry.npmjs.org/%40sample%2Fwidget/latest",
-      "https://unpkg.com/@sample/widget@1.2.3/meta/services.yml",
-    ])
-    writeFileSync(file, JSON.stringify({ time: Date.now(), manifest }))
-    expect(await inspect()).toMatchObject({ assessment: { level } })
-    expect(requests.slice(3)).toEqual(requests.slice(1, 3))
-    expect(snapshot().schemaVersion).toBe(2)
-  })
-
-  it("limits companion paths and byte counts on the matching GitHub branch", async () => {
-    const requests: string[] = []
-    const base = "https://raw.githubusercontent.com/example/demo/"
-    const valid = "é".repeat(32768)
-    let files: Record<string, string> | undefined
-    const daemon = await startTestDaemon({
-      adapters: [
-        {
-          id: "sample",
-          component: () => {},
-          canAdoptPlugin: () => false,
-          remoteCompanionFiles: () => [
-            "../other",
-            "a/../b",
-            "/absolute",
-            "https://other.test/file",
-            "C:\\file",
-            "%2e%2e/out",
-            "..\\out",
-            "./ok",
-            "./ok",
-            "large",
-            "missing",
-            "offline",
-          ],
-          inspectManifest: (_, context) => {
-            files = context?.companionFiles
-            return { level: "partial" }
-          },
-        },
-      ],
-      fetchImpl: async (url) => {
-        requests.push(String(url))
-        switch (String(url).slice(base.length)) {
-          case "master/package.json":
-            return Response.json({ name: "demo" })
-          case "master/ok":
-            return new Response(valid)
-          case "master/large":
-            return new Response(`${valid}x`)
-          case "master/offline":
-            throw new Error("offline")
-          default:
-            return new Response(null, { status: 404 })
-        }
+        urls.push(String(url))
+        if (String(url).endsWith("/master/package.json"))
+          return Response.json({ name: "demo", exports: { ".": "./index.js" } })
+        return new Response(null, { status: 404 })
       },
     })
     expect(
       await rpc(daemon, "plugin.inspectRemote", {
         repo: "https://github.com/example/demo",
       }),
-    ).toMatchObject({ assessment: { level: "partial" } })
-    expect(files).toEqual({ "./ok": valid })
-    expect(requests).toEqual(
+    ).toMatchObject({
+      manifestSummary: { name: "demo" },
+      assessment: { level: "unsupported" },
+    })
+    expect(urls).toEqual(
       [
+        "main/heph-plugin.json",
         "main/package.json",
+        "master/heph-plugin.json",
         "master/package.json",
-        "master/ok",
-        "master/large",
-        "master/missing",
-        "master/offline",
-      ].map((file) => base + file),
+      ].map((file) => `https://raw.githubusercontent.com/example/demo/${file}`),
     )
   })
+})
 
-  it("tries both GitHub branches and checks native manifest entries", async () => {
-    const urls: string[] = []
+describe("native plugin runtime", () => {
+  const declaration = {
+    id: "night",
+    appearance: "dark",
+    label: "Night",
+    path: "themes/night.json",
+  }
+  function themeFixture() {
+    const dir = tmpDir("theme-")
+    mkdirSync(path.join(dir, "themes"))
+    writeFileSync(
+      path.join(dir, "heph-plugin.json"),
+      JSON.stringify({
+        apiVersion: 1,
+        id: "palette",
+        name: "Palette",
+        version: "1",
+        kind: "theme",
+        themes: [declaration],
+      }),
+    )
+    const file = path.join(dir, declaration.path)
+    const data = {
+      schemaVersion: 1,
+      id: "night",
+      appearance: "dark",
+      tokens: { "--bg-canvas": "#111" },
+    }
+    writeFileSync(file, JSON.stringify(data))
+    return { dir, file, data }
+  }
+  it("broadcasts each theme change and updates both lists immediately", async () => {
+    const { dir, data } = themeFixture()
+    const daemon = await startTestDaemon()
+    const ws = new WebSocket(`${daemon.url}/api/events`, {
+      headers: { authorization: "Bearer secret-tok" },
+    })
+    await once(ws, "open")
+    const id = "palette"
+    for (const [method, params, active] of [
+      ["plugin.install", { spec: `dir:${dir}` }, true],
+      ["plugin.setEnabled", { id, enabled: false }, false],
+      ["plugin.setEnabled", { id, enabled: true }, true],
+      ["plugin.remove", { id }, false],
+    ] as const) {
+      const message = once(ws, "message")
+      expect(await rpc(daemon, method, params)).toMatchObject({
+        requiresRestart: false,
+      })
+      expect(JSON.parse(String((await message)[0]))).toEqual({
+        type: "plugins.themesChanged",
+      })
+      expect(await rpc(daemon, "theme.list")).toEqual({
+        themes: active
+          ? [
+              {
+                id: "night",
+                pluginId: id,
+                appearance: "dark",
+                label: "Night",
+                tokens: data.tokens,
+              },
+            ]
+          : [],
+      })
+      expect(await rpc(daemon, "plugin.list")).toMatchObject(
+        method === "plugin.remove"
+          ? []
+          : [
+              {
+                id,
+                status: active ? "active" : "disabled",
+                pendingRestart: false,
+                health: { contributions: active ? ["theme:night"] : [] },
+              },
+            ],
+      )
+    }
+    ws.close()
+  })
+  it("installs a catalog subdirectory over RPC and rejects traversal before cloning", async () => {
+    const { dir } = themeFixture()
+    const bin = tmpDir("catalog-bin-")
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+set -eu
+test "$1 $2 $3 $4 $5 $6" = "clone --depth 1 --branch main https://github.com/org/themes.git"
+mkdir -p "$7/plugins"
+cp -R "$TEST_THEME_DIR" "$7/plugins/palette"
+`,
+      { mode: 0o755 },
+    )
+    vi.stubEnv("PATH", bin + path.delimiter + process.env.PATH)
+    vi.stubEnv("TEST_THEME_DIR", dir)
+    try {
+      const daemon = await startTestDaemon()
+      const input = { spec: "palette", repo: "org/themes", ref: "main" }
+      expect(
+        (
+          await rpcCall(daemon, "plugin.install", {
+            ...input,
+            path: "../escape",
+          })
+        ).error,
+      ).toBeDefined()
+      expect(
+        await rpc(daemon, "plugin.install", {
+          ...input,
+          path: "plugins/palette",
+        }),
+      ).toMatchObject({ id: "palette", requiresRestart: false })
+      expect(await rpc(daemon, "theme.list")).toMatchObject({
+        themes: [{ id: "night" }],
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+  it("restores installed themes on boot and removes them without stale entries", async () => {
+    const { dir } = themeFixture()
+    const homeDir = tmpDir("reboot-")
+    const first = await startTestDaemon({ homeDir })
+    await rpc(first, "plugin.install", { spec: dir })
+    await first.stop()
+    const next = await startTestDaemon({ homeDir })
+    expect(await rpc(next, "theme.list")).toMatchObject({
+      themes: [{ id: "night" }],
+    })
+    expect(await rpc(next, "plugin.remove", { id: "palette" })).toMatchObject({
+      requiresRestart: false,
+    })
+    expect(await rpc(next, "plugin.list")).toEqual([])
+    expect(await rpc(next, "theme.list")).toEqual({ themes: [] })
+  })
+  it("isolates unsafe, oversized and escaping theme files", async () => {
+    const { dir, file, data } = themeFixture()
+    const daemon = await startTestDaemon()
+    await rpc(daemon, "plugin.install", { spec: `dir:${dir}` })
+    for (const content of [
+      JSON.stringify({
+        ...data,
+        tokens: { "--bg-canvas": "#fff; background:url(x)" },
+      }),
+      JSON.stringify({ ...data, tokens: { "--other": "#fff" } }),
+      JSON.stringify(data) + " ".repeat(128 * 1024),
+      null,
+    ]) {
+      if (content === null) {
+        const outside = path.join(tmpDir("external-"), "night.json")
+        writeFileSync(outside, JSON.stringify(data))
+        rmSync(file)
+        symlinkSync(outside, file)
+      } else writeFileSync(file, content)
+      expect(await rpc(daemon, "theme.list")).toEqual({ themes: [] })
+      expect(await rpc(daemon, "plugin.list")).toMatchObject([
+        { status: "error", health: { host: "failed" } },
+      ])
+    }
+  })
+  it("loads external SDK imports and reports invalid leftover folders", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const profilesDir = writeProfilesDir(
+      "headless",
+      `plugins: {sample: {dir: "${homeDir}/plugins/prefix/node_modules/sample"}, broken: {}}`,
+    )
+    const dir = pluginFixture(
+      path.join(homeDir, "plugins", "prefix", "node_modules", "sample"),
+      "sample",
+    )
+    writeFileSync(
+      path.join(dir, "index.js"),
+      `import {defineHostPlugin} from "@heph/plugin-sdk/host"
+    export default defineHostPlugin(ctx=>{ctx.rpc.register({method:"sample.dir",handler:async()=>ctx.storage.dataDir})})`,
+    )
+    mkdirSync(path.join(homeDir, "plugins", "broken"))
+    mkdirSync(path.join(homeDir, "plugins", "orphan"))
     const daemon = await startTestDaemon({
-      fetchImpl: async (url) => {
-        urls.push(String(url))
-        if (String(url).includes("/main/"))
-          return new Response(null, { status: 404 })
-        return Response.json({ name: "demo", exports: { ".": "./index.js" } })
-      },
+      homeDir,
+      profilesDir,
+      ...(await resolveEnabledPlugins(homeDir, "headless", profilesDir)),
     })
-    const input = { repo: "https://github.com/example/demo" }
-    expect(await rpc(daemon, "plugin.inspectRemote", input)).toMatchObject({
-      manifestSummary: { name: "demo" },
-      assessment: { level: "supported" },
-    })
-    expect(urls).toEqual([
-      "https://raw.githubusercontent.com/example/demo/main/package.json",
-      "https://raw.githubusercontent.com/example/demo/master/package.json",
-    ])
+    expect(await rpc(daemon, "sample.dir")).toBe(
+      path.join(homeDir, "plugin-data", "sample"),
+    )
+    for (const id of ["broken", "orphan"])
+      expect(await rpc(daemon, "plugin.list")).toContainEqual(
+        expect.objectContaining({
+          id,
+          status: "error",
+          error: expect.stringMatching(/manifest/i),
+        }),
+      )
   })
 })

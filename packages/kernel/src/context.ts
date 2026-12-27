@@ -1,5 +1,7 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import type { PluginStorage } from "@heph/plugin-sdk/host"
+import type { PluginRuntimeHealth } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { Component, Fiber } from "cordis"
 import { Context } from "cordis"
@@ -20,28 +22,38 @@ import {
   McpRegistryService,
   RpcRegistryService,
 } from "./seams.js"
+import { createPluginStorage } from "./storage.js"
 
 export interface DaemonEndpointInfo {
   readonly daemonUrl: string
   readonly daemonToken: string
 }
 
+export function initialPluginHealth(): PluginRuntimeHealth {
+  return {
+    host: "pending",
+    client: "absent",
+    missingServices: [],
+    capabilityGaps: [],
+    contributions: [],
+  }
+}
+
 export interface HostPluginInfo {
   id: string
   enabled: boolean
   bundled?: boolean
-  status: "active" | "disabled" | "error"
+  status: "active" | "disabled" | "error" | "blocked"
+  health: PluginRuntimeHealth
   error?: string
   dir?: string
   source?: string
   version?: string
-  adoptedBy?: string
 }
 
 export interface HostPluginMeta {
   component?: Component
   error?: string
-  adoptedBy?: string
   bundled?: boolean
   dir?: string
   config?: Record<string, unknown>
@@ -54,16 +66,21 @@ export interface HostContext extends Context {
    * (e.g. `<homeDir>/attachments`) without touching `process.env`.
    */
   readonly homeDir?: string
+  storageFor(pluginId: string): PluginStorage
   /**
    * Local loopback URL and bearer token populated by `startDaemon()` once
    * the HTTP server binds, before plugin fibers start. Read lazily by
    * plugins that spawn stdio MCP bridges back into this daemon.
    */
   daemonEndpoint?: DaemonEndpointInfo
+  /** True only during dispatch of the exact request admitted by the daemon. */
+  readonly isAuthenticatedRequest: (request: object) => boolean
   /** Resolved host plugins from the layered patch tree. */
   readonly plugins?: readonly HostPluginInfo[]
-  /** Report an individual plugin's failure without failing its adapter. */
-  reportPluginError?(pluginId: string, error: unknown): void
+  reportPluginHealth(
+    pluginId: string,
+    update: Partial<PluginRuntimeHealth>,
+  ): void
   /**
    * cordis 4 rc auto-loads plugin fibers, so there is nothing to start;
    * this documented helper awaits readiness of the fibers applied from
@@ -76,6 +93,7 @@ export interface HostContext extends Context {
 }
 
 export interface CreateHostContextOptions {
+  isAuthenticatedRequest?: HostContext["isAuthenticatedRequest"]
   store: HephStore
   profile: string
   homeDir: string
@@ -90,8 +108,6 @@ export interface CreateHostContextOptions {
   /** Resolves enabled plugin ids from the patch tree to components. */
   resolvePlugin?: (id: string) => Component | undefined
   resolvePluginMeta?: (id: string) => HostPluginMeta | undefined
-  /** Adapters required by enabled plugins, outside the core baseline. */
-  autoPlugins?: Record<string, PluginEntry>
   logger?: Logger
 }
 
@@ -116,6 +132,10 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
     enumerable: true,
     writable: false,
   })
+  Object.defineProperty(ctx, "isAuthenticatedRequest", {
+    value: opts.isAuthenticatedRequest ?? (() => false),
+  })
+  ctx.storageFor = (id) => createPluginStorage(opts.homeDir, id)
   ctx.provide("store", opts.store)
   // Generic `logger` service: plugins — including
   // third-party host entries — read `ctx.logger` as a base service; a
@@ -165,9 +185,6 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
     opts.helpers ?? {},
     { homeDir: opts.homeDir, baselinePlugins: opts.baselinePlugins },
   )
-  for (const [id, entry] of Object.entries(opts.autoPlugins ?? {})) {
-    tree.plugins[id] = { ...tree.plugins[id], ...entry }
-  }
   const baseline = new Set(Object.keys(opts.baselinePlugins ?? {}))
   const pluginList: HostPluginInfo[] = Object.entries(tree.plugins).map(
     ([id, entry]) => {
@@ -175,6 +192,7 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
       const info: HostPluginInfo = {
         id,
         enabled,
+        health: initialPluginHealth(),
         status: enabled ? "active" : "disabled",
       }
       if (baseline.has(id)) info.bundled = true
@@ -193,16 +211,21 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
     if (baseline.has(info.id)) throw error
     info.status = "error"
     info.error = error instanceof Error ? error.message : String(error)
+    info.health = { ...info.health, host: "failed", error: info.error }
     logger(`plugin "${info.id}" failed to start`, error)
   }
 
-  ctx.reportPluginError = (pluginId, error) => {
+  const reportedHosts = new Set<string>()
+  ctx.reportPluginHealth = (pluginId, update) => {
     const info = pluginList.find((item) => item.id === pluginId)
-    if (!info || baseline.has(pluginId)) {
-      logger(`Ignoring error report for plugin "${pluginId}"`, error)
-      return
+    if (!info?.enabled || info.status === "error") return
+    if (update.host) reportedHosts.add(pluginId)
+    info.health = { ...info.health, ...update }
+    if (info.health.host === "failed") {
+      fail(info, info.health.error ?? "Host failed to start")
+    } else {
+      info.status = info.health.host === "blocked" ? "blocked" : "active"
     }
-    fail(info, error)
   }
 
   const fibers: Array<{ info: HostPluginInfo; fiber: Fiber }> = []
@@ -214,10 +237,6 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
       if (meta?.bundled) info.bundled = true
       if (meta?.dir) info.dir = meta.dir
       if (meta?.error !== undefined) throw new Error(meta.error)
-      if (meta?.adoptedBy && !baseline.has(id)) {
-        info.adoptedBy = meta.adoptedBy
-        continue
-      }
       const component = meta?.component ?? opts.resolvePlugin?.(id)
       if (!component) {
         throw new Error(
@@ -231,7 +250,12 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
         version: _version,
         ...config
       } = { ...tree.plugins[id], ...meta?.config }
-      fibers.push({ info, fiber: ctx.plugin(component, config) })
+      const scope = ctx.extend({
+        storage: ctx.storageFor(id),
+        reportHealth: (update: Partial<PluginRuntimeHealth>) =>
+          ctx.reportPluginHealth(id, update),
+      })
+      fibers.push({ info, fiber: scope.plugin(component, config) })
     } catch (error) {
       fail(info, error)
     }
@@ -240,22 +264,34 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
     await Promise.all(
       fibers.map(async ({ info, fiber }) => {
         try {
-          await fiber
+          const result = await fiber.settle()
+          if (result.state === "FAILED") throw result.reason
+          if (result.state === "DISPOSED")
+            throw new Error("Plugin disposed during startup")
+          if (result.state === "PENDING") {
+            if (baseline.has(info.id))
+              throw new Error(`Missing services: ${result.missing.join(", ")}`)
+            ctx.reportPluginHealth(info.id, {
+              host: "blocked",
+              missingServices: result.missing,
+              capabilityGaps: result.missing.map((capability) => ({
+                side: "host",
+                capability,
+              })),
+            })
+          }
         } catch (error) {
           fail(info, error)
         }
       }),
     )
     for (const info of pluginList) {
-      if (!info.adoptedBy) continue
-      const adapter = pluginList.find((item) => item.id === info.adoptedBy)
-      if (adapter?.status !== "active") {
-        fail(
-          info,
-          new Error(
-            adapter?.error ?? `Adapter "${info.adoptedBy}" unavailable`,
-          ),
-        )
+      if (
+        info.enabled &&
+        !reportedHosts.has(info.id) &&
+        info.health.host === "pending"
+      ) {
+        info.health.host = "active"
       }
     }
   }

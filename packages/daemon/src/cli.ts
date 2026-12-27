@@ -7,16 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import {
   defaultProfilesDir,
   dumpConfig,
-  type HostPluginMeta,
   loadPatchTree,
   PluginManager,
 } from "@heph/kernel"
-import {
-  discoverPluginAdapters,
-  resolvePluginComponent,
-  resolvePluginDir,
-  workspacePluginsDir,
-} from "./plugin-resolver.js"
+import { resolvePluginTree } from "./plugin-resolver.js"
 import { CORE_PLUGIN_IDS, startDaemon } from "./server.js"
 
 interface ParsedArgs {
@@ -114,68 +108,7 @@ export async function resolveEnabledPlugins(
     {},
     { homeDir, baselinePlugins: CORE_BASELINE_PLUGINS },
   )
-  const workspaceDir = path.resolve(pluginsDir ?? workspacePluginsDir())
-  const adapters = await discoverPluginAdapters(workspaceDir)
-  for (const adapter of adapters) {
-    try {
-      adapter.registerRuntimeHooks?.()
-    } catch (error) {
-      console.warn(
-        `Adapter ${adapter.id} failed to register runtime hooks`,
-        error,
-      )
-    }
-  }
-  const plugins = new Map<string, HostPluginMeta>()
-  const autoPlugins: Record<
-    string,
-    { enabled: true; adoptedPlugins: Array<{ id: string; dir: string }> }
-  > = Object.create(null)
-  for (const [id, entry] of Object.entries(tree.plugins)) {
-    if (entry.enabled === false) continue
-    const explicit = typeof entry.dir === "string" ? entry.dir : undefined
-    const info: HostPluginMeta = {}
-    plugins.set(id, info)
-    try {
-      const dir = resolvePluginDir(id, { homeDir, workspaceDir, dir: explicit })
-      if (!dir) continue
-      info.bundled = path.dirname(dir) === workspaceDir
-      info.dir = dir
-      // A foreign module may also export apply() and a browser entry.
-      // Let adapters identify it before importing it as a native plugin.
-      for (const adapter of info.bundled && !explicit ? [] : adapters) {
-        if (adapter.id === id) continue
-        try {
-          if (!adapter.canAdoptPlugin(dir)) continue
-        } catch (error) {
-          console.warn(`Adapter ${adapter.id} failed to inspect ${id}`, error)
-          continue
-        }
-        plugins.set(id, { dir, adoptedBy: adapter.id })
-        autoPlugins[adapter.id] ??= { enabled: true, adoptedPlugins: [] }
-        autoPlugins[adapter.id].adoptedPlugins.push({ id, dir })
-        break
-      }
-      if (plugins.get(id)?.adoptedBy) continue
-      info.component = await resolvePluginComponent(id, {
-        homeDir,
-        workspaceDir,
-        dir,
-      })
-    } catch (error) {
-      info.error = error instanceof Error ? error.message : String(error)
-    }
-  }
-  for (const adapter of adapters) {
-    if (Object.hasOwn(autoPlugins, adapter.id)) {
-      plugins.set(adapter.id, { component: adapter.component, bundled: true })
-    }
-  }
-  return {
-    adapters,
-    autoPlugins,
-    resolvePluginMeta: (id: string) => plugins.get(id),
-  }
+  return resolvePluginTree(tree.plugins, homeDir, pluginsDir)
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -265,7 +198,10 @@ export async function main(argv: string[]): Promise<number> {
     pluginsDir,
     async onRestart() {
       await handle.stop()
-      const replacement = spawn(process.execPath, process.argv.slice(1), {
+      // Keep the renderer on the same origin even after an ephemeral bind.
+      const args = process.argv.slice(1)
+      if (!Number(flags.port)) args.push("--port", new URL(handle.url).port)
+      const replacement = spawn(process.execPath, args, {
         detached: true,
         stdio: "ignore",
       })

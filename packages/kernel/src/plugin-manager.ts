@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -14,6 +15,7 @@ import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
 import { stringify } from "yaml"
+import { isPureTheme, readNativeManifest } from "./native-manifest.js"
 import {
   normalizeTree,
   type PluginEntry,
@@ -31,11 +33,13 @@ export interface PluginManagerOptions {
 }
 
 export interface PluginChangeResult {
-  /** Host Cordis loads plugins at startup; changes need a daemon restart. */
-  requiresRestart: true
+  requiresRestart: boolean
 }
 
 export interface InstallOptions {
+  repo?: string
+  ref?: string
+  path?: string
   /** JSON object merged into the plugin's overlay entry. */
   config?: unknown
   /** Acquire the plugin without enabling it (record-only install). */
@@ -58,9 +62,29 @@ export interface PluginInstallResult extends PluginChangeResult {
 
 export type PluginSpec =
   | { kind: "dir"; dir: string }
-  | { kind: "git"; url: string; ref: string | undefined }
+  | { kind: "git"; url: string; ref: string | undefined; path?: string }
   | { kind: "npm"; pkg: string }
   | { kind: "id"; id: string }
+
+function validateSubdir(subdir: string): string {
+  if (
+    !/^[\w.-]+(?:\/[\w.-]+)*$/.test(subdir) ||
+    subdir.split("/").some((part) => part === ".." || part === ".")
+  )
+    throw new Error("Invalid plugin subdirectory")
+  return subdir
+}
+
+function requiresRestart(dir: unknown): boolean {
+  if (typeof dir === "string") {
+    try {
+      return !isPureTheme(readNativeManifest(dir))
+    } catch {
+      /* Invalid or missing installations can still be removed. */
+    }
+  }
+  return true
+}
 
 export function parsePluginSpec(spec: string): PluginSpec {
   if (spec.startsWith("dir:") || /^(?:~|\.{1,2})?\//.test(spec)) {
@@ -77,15 +101,21 @@ export function parsePluginSpec(spec: string): PluginSpec {
     }
   }
   if (spec.startsWith("npm:")) return { kind: "npm", pkg: spec.slice(4) }
-  if (GIT_URL_RE.test(spec) || spec.startsWith("github:")) {
-    const [remote, ref] = spec.split("#", 2)
-    let url = remote
-    if (remote.startsWith("github:")) {
-      const slug = remote.slice(7).replace(/\.git$/, "")
-      if (!/^[\w.-]+\/[\w.-]+$/.test(slug))
-        throw new Error("Invalid GitHub repository")
-      url = `https://github.com/${slug}.git`
+  if (spec.startsWith("github:")) {
+    const match =
+      /^github:([\w-]+)\/([\w.-]+)(?:\/([^@#]+))?(?:[@#]([^@#]+))?$/.exec(spec)
+    if (!match || !/[\w-]/.test(match[2]))
+      throw new Error("Invalid GitHub repository")
+    const [, owner, repo, subdir, ref] = match
+    return {
+      kind: "git",
+      url: `https://github.com/${owner}/${repo.replace(/\.git$/, "")}.git`,
+      ref,
+      ...(subdir ? { path: validateSubdir(subdir) } : {}),
     }
+  }
+  if (GIT_URL_RE.test(spec)) {
+    const [url, ref] = spec.split("#", 2)
     return { kind: "git", url, ref: ref || undefined }
   }
   return { kind: "id", id: spec }
@@ -94,7 +124,7 @@ export function parsePluginSpec(spec: string): PluginSpec {
 /**
  * Installs/removes plugin entries in the user-home overlay patch file
  * `<homeDir>/profiles/<profile>.cordis.patch.yml`, keeping the bundled
- * default profiles pristine. Changes take effect on daemon restart.
+ * default profiles pristine.
  */
 export class PluginManager {
   private readonly profilesDir: string
@@ -131,41 +161,30 @@ export class PluginManager {
     profile: string,
     options: InstallOptions = {},
   ): Promise<PluginInstallResult> {
-    const parsed = parsePluginSpec(spec)
-    let dir: string | undefined
-    let id: string
-    let version: string | undefined
-    if (parsed.kind === "id") {
-      id = parsed.id
-    } else {
-      if (parsed.kind === "dir") {
-        dir = path.resolve(parsed.dir)
-      } else if (parsed.kind === "npm") {
-        dir = await this.acquireNpm(parsed.pkg)
-      } else {
-        const repo = path.basename(parsed.url).replace(/\.git$/, "")
-        if (!/^[\w.-]+$/.test(repo) || repo === "." || repo === "..") {
-          throw new Error("Invalid git repository name")
-        }
-        dir = await this.acquireGit(parsed.url, parsed.ref, repo)
-      }
-      const manifest = JSON.parse(
-        readFileSync(path.join(dir, "package.json"), "utf8"),
-      )
-      if (typeof manifest?.name !== "string")
-        throw new Error(`Missing package name in ${dir}`)
-      id = manifest.name
-      if (typeof manifest.version === "string") version = manifest.version
-    }
+    const parsed = parsePluginSpec(
+      options.repo
+        ? "github:" +
+            options.repo
+              .replace(/^(?:https:\/\/github\.com\/|github:)/, "")
+              .replace(/\/$/, "")
+        : spec,
+    )
+    if (options.path !== undefined && parsed.kind !== "git")
+      throw new Error("Plugin subdirectory requires a git repository")
+    const acquired =
+      parsed.kind === "id" ? undefined : await this.acquire(parsed, options)
+    const id = acquired?.manifest.id ?? spec
     this.checkId(id)
     const tree = this.readOverlay(profile)
     const existing = tree.plugins[id]
-    let source = spec
-    if (parsed.kind === "id") {
-      if (typeof existing?.dir === "string") dir = existing.dir
-      if (typeof existing?.version === "string") version = existing.version
-      if (typeof existing?.source === "string") source = existing.source
-    }
+    const dir =
+      acquired?.dir ??
+      (typeof existing?.dir === "string" ? existing.dir : undefined)
+    const version =
+      acquired?.manifest.version ??
+      (typeof existing?.version === "string" ? existing.version : undefined)
+    const source =
+      !acquired && typeof existing?.source === "string" ? existing.source : spec
     const enabled = options.noEnable !== true
     tree.plugins[id] = {
       ...existing,
@@ -176,7 +195,33 @@ export class PluginManager {
       enabled,
     }
     this.writeOverlay(profile, tree)
-    return { id, dir, source, version, enabled, requiresRestart: true }
+    return {
+      id,
+      dir,
+      source,
+      version,
+      enabled,
+      requiresRestart: acquired
+        ? !isPureTheme(acquired.manifest)
+        : requiresRestart(dir),
+    }
+  }
+
+  private async acquire(
+    parsed: Exclude<PluginSpec, { kind: "id" }>,
+    options: InstallOptions,
+  ) {
+    if (parsed.kind === "dir") {
+      const dir = path.resolve(parsed.dir)
+      return { dir, manifest: readNativeManifest(dir) }
+    }
+    if (parsed.kind === "npm") return this.acquireNpm(parsed.pkg)
+    const subdir = options.path ?? parsed.path
+    return this.acquireGit(
+      parsed.url,
+      options.ref ?? parsed.ref,
+      subdir === undefined ? undefined : validateSubdir(subdir),
+    )
   }
 
   private managedRoot(): string {
@@ -187,7 +232,7 @@ export class PluginManager {
     return root
   }
 
-  private async acquireNpm(pkg: string): Promise<string> {
+  private async acquireNpm(pkg: string) {
     const name = /^((?:@[\w-][\w.-]*\/)?[\w][\w.-]*)(?:@[^@/]+)?$/.exec(
       pkg,
     )?.[1]
@@ -206,44 +251,69 @@ export class PluginManager {
         "--no-fund",
         pkg,
       ])
-      return path.join(target, "node_modules", name)
+      const dir = path.join(target, "node_modules", name)
+      const manifest = readNativeManifest(dir)
+      this.checkId(manifest.id)
+      return { dir, manifest }
     } catch (error) {
       rmSync(target, { recursive: true, force: true })
       throw error
     }
   }
 
-  /**
-   * Shallow-clone a git plugin at a pinned ref into
-   * `<homeDir>/plugins/<repo>/`. An existing clone whose `.heph-ref`
-   * marker matches is reused as-is (offline cache); any other state is
-   * replaced with a fresh clone.
-   */
-  private async acquireGit(
-    url: string,
-    ref: string | undefined,
-    repoName: string,
-  ): Promise<string> {
-    const pluginsDir = this.managedRoot()
-    const target = path.join(pluginsDir, repoName)
-    if (existsSync(target) && lstatSync(target).isSymbolicLink())
-      throw new Error("Unsafe plugin target")
-    const marker = path.join(target, ".heph-ref")
-    if (existsSync(marker)) {
-      const recorded = readFileSync(marker, "utf8").trim()
-      if (recorded === (ref ?? "")) {
-        return target
+  private async acquireGit(url: string, ref?: string, subdir?: string) {
+    const root = this.managedRoot()
+    const temp = mkdtempSync(path.join(root, ".install-"))
+    try {
+      const clone = path.join(temp, "repo")
+      const args = ["clone", "--depth", "1"]
+      if (ref) args.push("--branch", ref)
+      await execFileAsync("git", [...args, url, clone], { cwd: os.tmpdir() })
+      const src = path.join(clone, subdir ?? "")
+      if (realpathSync(src) !== path.join(realpathSync(clone), subdir ?? ""))
+        throw new Error("Unsafe plugin subdirectory")
+      const manifest = readNativeManifest(src)
+      this.checkId(manifest.id)
+      const target = path.join(root, manifest.id)
+      const stage = path.join(temp, "plugin")
+      cpSync(src, stage, {
+        recursive: true,
+        filter(file) {
+          if (path.basename(file) === ".git") return false
+          if (lstatSync(file).isSymbolicLink())
+            throw new Error("Unsafe symbolic link in plugin")
+          return true
+        },
+      })
+      const pkg = path.join(stage, "package.json")
+      if (manifest.kind !== "theme" && existsSync(pkg)) {
+        const { dependencies } = JSON.parse(readFileSync(pkg, "utf8"))
+        if (isPlainObject(dependencies) && Object.keys(dependencies).length)
+          await execFileAsync(
+            "npm",
+            ["install", "--ignore-scripts", "--no-audit", "--no-fund"],
+            { cwd: stage },
+          )
       }
-      rmSync(target, { recursive: true, force: true })
+      const backup = path.join(temp, "previous")
+      if (lstatSync(target, { throwIfNoEntry: false })) {
+        if (
+          !lstatSync(target).isDirectory() ||
+          readNativeManifest(target).id !== manifest.id
+        )
+          throw new Error("Unsafe plugin target")
+        renameSync(target, backup)
+      }
+      try {
+        renameSync(stage, target)
+      } catch (error) {
+        if (existsSync(backup)) renameSync(backup, target)
+        throw error
+      }
+      return { dir: target, manifest }
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
     }
-    const args = ["clone", "--depth", "1"]
-    if (ref !== undefined) {
-      args.push("--branch", ref)
-    }
-    args.push(url, target)
-    await execFileAsync("git", args, { cwd: os.tmpdir() })
-    writeFileSync(marker, ref ?? "", { flag: "wx" })
-    return target
   }
 
   setEnabled(
@@ -255,7 +325,13 @@ export class PluginManager {
     const tree = this.readOverlay(profile)
     tree.plugins[id] = { ...tree.plugins[id], enabled }
     this.writeOverlay(profile, tree)
-    return { id, enabled, requiresRestart: true }
+    return {
+      id,
+      enabled,
+      requiresRestart: requiresRestart(
+        tree.plugins[id].dir ?? this.readBundled(profile).plugins[id]?.dir,
+      ),
+    }
   }
 
   remove(
@@ -271,11 +347,12 @@ export class PluginManager {
       tree.plugins[id] = { enabled: false }
     }
     this.writeOverlay(profile, tree)
+    const restart = requiresRestart(entry?.dir ?? bundledEntry?.dir)
     if (entry) this.removeManagedDirectory(entry)
     return {
       id,
       removed: entry !== undefined || bundledEntry !== undefined,
-      requiresRestart: true,
+      requiresRestart: restart,
     }
   }
 

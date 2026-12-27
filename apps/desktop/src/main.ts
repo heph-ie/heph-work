@@ -91,7 +91,7 @@ async function createWindow(): Promise<void> {
 }
 
 app.whenReady().then(() => {
-  let restarting: Promise<{ url: string; token: string }> | undefined
+  let restarting: Promise<void> | undefined
   ipcMain.handle("heph:restart-daemon", async (event) => {
     const win = mainWindow
     if (
@@ -114,7 +114,6 @@ app.whenReady().then(() => {
               .catch(console.error)
           }
         }, 50)
-        return { url, token }
       })
       .catch((error) => {
         restarting = undefined

@@ -148,7 +148,9 @@ export class WsHub {
     }
   }
 
-  publish(envelope: DaemonEventEnvelope): void {
+  publish(
+    envelope: DaemonEventEnvelope | { type: "plugins.themesChanged" },
+  ): void {
     const raw = JSON.stringify(envelope)
     for (const socket of this.sockets) {
       if (socket.readyState === WebSocket.OPEN) {
