@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-27T00:00:00Z",
+  "plugins": [
+    {
+      "id": "heph.github-vscode-theme",
+      "name": "GitHub Themes",
+      "nameZh": "GitHub 主题包",
+      "description": "GitHub Primer themes in Light Default, Dark Default and Dark Dimmed.",
+      "descriptionZh": "包含浅色默认、深色默认和柔暗三款 GitHub Primer 主题。",
+      "version": "1.0.0",
+      "kind": "theme",
+      "author": "Heph",
+      "license": "MIT",
+      "repo": "https://github.com/heph-ie/heph-plugins",
+      "ref": "main",
+      "path": "plugins/github-vscode-theme",
+      "tags": ["theme", "github", "primer"],
+      "previewColors": ["#ffffff", "#0969da", "#0d1117", "#2f81f7"]
+    }
+  ]
+}

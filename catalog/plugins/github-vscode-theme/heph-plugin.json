@@ -1,0 +1,42 @@
+{
+  "apiVersion": 1,
+  "id": "heph.github-vscode-theme",
+  "name": "GitHub Themes",
+  "nameZh": "GitHub 主题包",
+  "description": "GitHub Primer themes in Light Default, Dark Default and Dark Dimmed.",
+  "descriptionZh": "包含浅色默认、深色默认和柔暗三款 GitHub Primer 主题。",
+  "version": "1.0.0",
+  "kind": "theme",
+  "author": "Heph",
+  "license": "MIT",
+  "homepage": "https://github.com/heph-ie/heph-plugins",
+  "themes": [
+    {
+      "id": "github-light-default",
+      "label": "GitHub Light Default",
+      "labelZh": "GitHub 浅色默认",
+      "appearance": "light",
+      "pairId": "github-default",
+      "pairLabel": "GitHub Default",
+      "pairLabelZh": "GitHub 默认",
+      "path": "./themes/github-light-default.json"
+    },
+    {
+      "id": "github-dark-default",
+      "label": "GitHub Dark Default",
+      "labelZh": "GitHub 深色默认",
+      "appearance": "dark",
+      "pairId": "github-default",
+      "pairLabel": "GitHub Default",
+      "pairLabelZh": "GitHub 默认",
+      "path": "./themes/github-dark-default.json"
+    },
+    {
+      "id": "github-dark-dimmed",
+      "label": "GitHub Dark Dimmed",
+      "labelZh": "GitHub 柔暗",
+      "appearance": "dark",
+      "path": "./themes/github-dark-dimmed.json"
+    }
+  ]
+}

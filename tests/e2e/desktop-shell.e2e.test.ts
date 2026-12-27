@@ -20,13 +20,14 @@ import {
 const desktop = path.join(REPO_ROOT, "apps/desktop")
 const bundle = path.join(desktop, "release/Heph Work.app/Contents")
 const packaged = path.join(bundle, "MacOS/Heph Work")
-const executablePath = existsSync(packaged)
+const useBundle = process.env.HEPH_E2E_PACKAGED === "1"
+const executablePath = useBundle
   ? packaged
   : path.join(
       desktop,
       "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
     )
-const entry = existsSync(packaged)
+const entry = useBundle
   ? path.join(bundle, "Resources/app")
   : path.join(desktop, "dist/main.js")
 
@@ -229,6 +230,29 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
     await expect(settings).toBeVisible()
     await expect(html).toHaveAttribute("lang", "zh-CN")
     await expect(html).toHaveAttribute("data-theme", "dark")
+
+    const daemonPid = () =>
+      JSON.parse(readFileSync(path.join(home, "daemon.json"), "utf8")).pid
+    const before = daemonPid()
+    await settings.click()
+    await byId("nav-settings-plugins").click()
+    await byId("install-plugin-button").click()
+    await byId("install-plugin-spec").fill(
+      path.join(REPO_ROOT, "tests/e2e/fixtures/sample-native-plugin"),
+    )
+    await byId("install-plugin-submit").click()
+    await expect(byId("plugin-row-heph.sample-native")).toBeVisible()
+    await Promise.all([
+      page.waitForEvent("load"),
+      byId("restart-daemon-button").click(),
+    ])
+    expect(daemonPid()).not.toBe(before)
+    await expect(byId("plugins-detail-panel")).toContainText(
+      "heph.sample-native",
+    )
+    await expect(byId("restart-daemon-button")).toHaveCount(0)
+    await byId("sidebar-back-button").click()
+    await expect(byId("sidebar-slot-sample-native")).toBeVisible()
   } finally {
     try {
       await app?.close()

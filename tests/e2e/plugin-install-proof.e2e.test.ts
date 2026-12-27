@@ -11,7 +11,6 @@ import {
   tmpRoot,
   waitFor,
 } from "./fixtures/daemon-harness.js"
-import { ensureSynapse } from "./fixtures/synapse.js"
 
 const fixtures = path.join(REPO_ROOT, "tests/e2e/fixtures")
 let home: string
@@ -76,8 +75,12 @@ async function restart(page: Page) {
   ])
   expect(new URL(page.url()).origin).toBe(origin)
   expect(pid()).not.toBe(before)
-  await page.getByTestId("onboarding-skip").click()
-  await expect(page.getByTestId("sidebar-settings-button")).toBeVisible()
+  await expect(page.getByTestId("settings-plugins-view")).toBeVisible()
+  expect(
+    await page.evaluate(() =>
+      sessionStorage.getItem("heph.pendingPluginRestartContext"),
+    ),
+  ).toBeNull()
 }
 
 async function install(page: Page, id: string, dir: string) {
@@ -87,6 +90,8 @@ async function install(page: Page, id: string, dir: string) {
   await page.getByTestId("install-plugin-submit").click()
   await expect(page.getByTestId(`plugin-row-${id}`)).toBeVisible()
   await restart(page)
+  await expect(page.getByTestId("plugins-detail-panel")).toContainText(id)
+  await expect(page.getByTestId(`plugin-remove-${id}`)).toBeVisible()
 }
 
 async function remove(page: Page, id: string, control?: Locator) {
@@ -95,59 +100,182 @@ async function remove(page: Page, id: string, control?: Locator) {
   await page.getByTestId(`plugin-remove-${id}`).click()
   await restart(page)
   if (control) await expect(control).toHaveCount(0)
-  await settings(page)
   await expect(row).toHaveCount(0)
   await expect(page.getByTestId("restart-daemon-button")).toHaveCount(0)
 }
 
-test("native plugin calls its host RPC and uninstalls", async ({ page }) => {
-  const id = "heph-sample-hello"
-  await install(page, id, path.join(fixtures, "sample-native-plugin"))
-  const pill = page.getByTestId("topbar-pill-sample-hello-pill")
-  await expect(pill).toBeVisible()
-  await pill.click()
-  await expect(page.getByTestId("sample-hello-greeting")).toHaveText(
-    "hello from native plugin",
-  )
+function rpcResponse(page: Page, method: string) {
+  return page
+    .waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/rpc") &&
+        response.request().postDataJSON()?.method === method,
+    )
+    .then(async (response) => (await response.json()).result)
+}
+
+test("GitHub themes apply and uninstall live", async ({ page }) => {
+  const id = "heph.github-vscode-theme"
+  const before = pid()
   await settings(page)
-  await remove(page, id, pill)
+  const row = page.getByTestId(`plugin-row-${id}`)
+  const restartButton = page.getByTestId("restart-daemon-button")
+  const appearance = page.getByTestId("nav-settings-preferences")
+  const theme = page.getByTestId("color-theme")
+  const style = page.locator("style#heph-plugin-theme")
+  const choose = async (name: string) => {
+    await theme.click()
+    await page.getByRole("option", { name, exact: true }).click()
+    await expect(theme).toContainText(name)
+  }
+  const colors = async (canvas: string, surface: string) => {
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const css = getComputedStyle(document.documentElement)
+          return ["--bg-canvas", "--bg-surface"].map((key) =>
+            css.getPropertyValue(key).trim(),
+          )
+        }),
+      )
+      .toEqual([canvas, surface])
+  }
+  await page.getByTestId("install-plugin-button").click()
+  await page
+    .getByTestId("install-plugin-spec")
+    .fill(path.join(REPO_ROOT, "catalog/plugins/github-vscode-theme"))
+  const installed = rpcResponse(page, "plugin.install")
+  const listed = rpcResponse(page, "plugin.list")
+  await page.getByTestId("install-plugin-submit").click()
+  expect(await installed).toMatchObject({ id, requiresRestart: false })
+  expect(await listed).toContainEqual(
+    expect.objectContaining({ id, pendingRestart: false }),
+  )
+  await expect(row).toBeVisible()
+  await expect(restartButton).toHaveCount(0)
+  await appearance.click()
+  await choose("GitHub Dark Default")
+  await colors("#010409", "#0d1117")
+  await choose("GitHub Default (Auto)")
+  const light = page.getByRole("tab", { name: "Light", exact: true })
+  const dark = page.getByRole("tab", { name: "Dark", exact: true })
+  await light.click()
+  await colors("#f6f8fa", "#ffffff")
+  await dark.click()
+  await colors("#010409", "#0d1117")
+  await choose("GitHub Dark Dimmed")
+  await light.click()
+  await expect(theme).toContainText("Heph Default")
+  await expect(style).toHaveCount(0)
+  await choose("GitHub Dark Default")
+  await colors("#010409", "#0d1117")
+  await page.getByTestId("nav-settings-plugins").click()
+  await row.click()
+  await expect(style).toHaveCount(1)
+  const removed = rpcResponse(page, "plugin.remove")
+  await page.getByTestId(`plugin-remove-${id}`).click()
+  expect(await removed).toMatchObject({ id, requiresRestart: false })
+  await expect(row).toHaveCount(0)
+  await expect(style).toHaveCount(0)
+  await expect(restartButton).toHaveCount(0)
+  await appearance.click()
+  await expect(theme).toContainText("Heph Default")
+  expect(pid()).toBe(before)
 })
 
-test("Synapse installs from its directory alone", async ({ page }) => {
-  await install(page, "dsh-synapse", await ensureSynapse())
-  const toggle = page.locator(".dsh-synapse-switch")
-  await expect(toggle).toBeVisible()
-  await toggle.locator('[data-view="map"]').click()
-  await expect(page.locator(".dsh-synapse-overlay iframe")).toBeVisible()
-  await toggle.locator('[data-view="dialog"]').click()
+test("native hybrid plugin shares the workbench and persists command results", async ({
+  page,
+}) => {
+  const id = "heph.sample-native"
+  await install(page, id, path.join(fixtures, "sample-native-plugin"))
+  await page.getByTestId("sidebar-back-button").click()
+  const item = page.getByTestId("sidebar-slot-sample-native")
+  await item.click()
+  const snapshot = page.getByTestId("sample-snapshot")
+  await expect(snapshot).toHaveText("en light")
+  await page.emulateMedia({ colorScheme: "dark" })
+  await expect(snapshot).toHaveText("en dark")
+  const count = page.getByTestId("sample-count")
+  await expect(count).toHaveText("0")
+  await page.getByRole("button", { name: "Run /sample" }).click()
+  await expect(count).toHaveText("1")
+  await page.reload()
+  await page.getByTestId("onboarding-skip").click()
+  await item.click()
+  await expect(count).toHaveText("1")
   await settings(page)
-  await expect(page.getByTestId("plugin-row-@core/dsh-compat")).toBeVisible()
-  await remove(page, "dsh-synapse", toggle)
-  await expect(page.getByTestId("plugin-row-@core/dsh-compat")).toHaveCount(0)
+  await remove(page, id, item)
+  await page.getByTestId("sidebar-back-button").click()
+  await expect(item).toHaveCount(0)
+})
+
+function writePlugin(id: string, source: string, client?: string) {
+  const dir = path.join(home, id)
+  mkdirSync(dir)
+  writeFileSync(
+    path.join(dir, "heph-plugin.json"),
+    JSON.stringify({
+      apiVersion: 1,
+      id,
+      name: id,
+      kind: client ? "hybrid" : "host",
+      host: "./index.js",
+      version: "1.0.0",
+      client: client ? "./client.js" : undefined,
+    }),
+  )
+  writeFileSync(path.join(dir, "index.js"), source)
+  if (client) writeFileSync(path.join(dir, "client.js"), client)
+  return dir
+}
+
+test("client failure is distinguished from host failure after restart", async ({
+  page,
+}) => {
+  const id = "heph-sample-client-error"
+  const dir = writePlugin(
+    id,
+    "export default function apply() {}",
+    'export default function apply() { throw new Error("client initialization failed") }',
+  )
+  await install(page, id, dir)
+  await expect(
+    page
+      .getByTestId(`plugin-row-${id}`)
+      .getByText("Client failed", { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByTestId("plugin-error-detail")).toContainText(
+    "client initialization failed",
+  )
+})
+
+test("restart preserves the selected blocked plugin and names the missing service", async ({
+  page,
+}) => {
+  const id = "heph-sample-blocked"
+  const dir = writePlugin(
+    id,
+    'export default { inject: ["sampleStorage"], apply() {} }',
+  )
+  await install(page, id, dir)
+  await expect(
+    page.getByTestId(`plugin-row-${id}`).getByText("Blocked", { exact: true }),
+  ).toBeVisible()
+  await expect(page.getByTestId("plugins-detail-panel")).toContainText(
+    "sampleStorage",
+  )
 })
 
 test("broken plugin reports its error and can be removed", async ({ page }) => {
   const id = "heph-sample-broken"
-  const dir = path.join(home, id)
-  mkdirSync(dir)
-  writeFileSync(
-    path.join(dir, "package.json"),
-    JSON.stringify({
-      name: id,
-      type: "module",
-      main: "./index.js",
-      version: "1.0.0",
-    }),
-  )
   const message = "intentional broken plugin boom"
-  writeFileSync(
-    path.join(dir, "index.js"),
+  const dir = writePlugin(
+    id,
     `export default function apply() { throw new Error("${message}") }`,
   )
   await install(page, id, dir)
-  await settings(page)
   const row = page.getByTestId(`plugin-row-${id}`)
-  await expect(row.getByText("Error", { exact: true })).toBeVisible()
+  await expect(row.getByText("Host failed", { exact: true })).toBeVisible()
   await row.click()
   await expect(page.getByTestId("plugin-error-detail")).toContainText(message)
   await remove(page, id)

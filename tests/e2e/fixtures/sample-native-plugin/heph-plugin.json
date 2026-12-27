@@ -1,0 +1,10 @@
+{
+  "apiVersion": 1,
+  "id": "heph.sample-native",
+  "name": "Sample Native Plugin",
+  "version": "1.0.0",
+  "kind": "hybrid",
+  "host": "./host.js",
+  "client": "./client.js",
+  "permissions": ["rpc", "commands", "storage", "ui"]
+}
