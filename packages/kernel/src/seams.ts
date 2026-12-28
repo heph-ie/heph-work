@@ -13,6 +13,7 @@ import type {
 import type { HephStore } from "@heph/store"
 import { Context, Service } from "cordis"
 import type { ZodType } from "zod"
+import type { PathWriteLock } from "./write-lock.js"
 
 export type Logger = (message: string, error?: unknown) => void
 
@@ -486,6 +487,7 @@ declare module "cordis" {
   interface Context {
     readonly storage: PluginStorage
     reportHealth(update: Partial<PluginRuntimeHealth>): void
+    locks: PathWriteLock
     store: HephStore
     logger: Logger
     http: HttpRouteRegistryService

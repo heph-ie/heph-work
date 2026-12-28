@@ -129,6 +129,13 @@ export interface HephHostContext {
   }
   gates: { registerHook(hook: GateHook): () => void }
   clientPlugins: Registry<ClientPluginEntry>
+  locks: {
+    withWriteLock<T>(
+      targetPath: string,
+      ownerId: string,
+      fn: () => Promise<T> | T,
+    ): Promise<T>
+  }
   storage: PluginStorage
   logger(message: string, error?: unknown): void
   reportHealth(update: Partial<PluginRuntimeHealth>): void

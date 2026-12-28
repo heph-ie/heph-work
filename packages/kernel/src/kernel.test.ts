@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -18,6 +19,7 @@ import {
   dumpConfig,
   type HostContext,
   loadPatchTree,
+  PathWriteLock,
   type PluginEntry,
   PluginManager,
   parsePluginSpec,
@@ -1036,6 +1038,7 @@ describe("sandboxed host context", () => {
       ["artifacts", () => ctx.artifacts.listByThread("demo")],
       ["gates", () => ctx.gates.registerHook(() => {})],
       ["ui", () => ctx.clientPlugins.register(client)],
+      ["locks", () => ctx.locks.withWriteLock(".", "demo", () => 1)],
       ["storage", () => ctx.storage.dataDir],
       ["storage", () => ctx.storage.resolvePath("demo")],
       ["storage", () => ctx.storage.readJson("demo")],
@@ -1049,6 +1052,62 @@ describe("sandboxed host context", () => {
     }
     sandbox("ui").clientPlugins.register(client)
     expect(scope.clientPlugins.list()).toEqual([client])
+    await scope.dispose()
+  })
+
+  it("serializes symlink and physical workspace writers in FIFO order", async () => {
+    const root = tmpDir("heph-lock-")
+    const real = realpathSync(tmpDir("heph-workspace-"))
+    const alias = path.join(root, "workspace")
+    symlinkSync(real, alias, "dir")
+    const lock = new PathWriteLock()
+    const release = await lock.acquire(alias, "first")
+    const order: string[] = []
+    const second = lock.withWriteLock(real, "second", async () => {
+      order.push("started")
+      await Promise.resolve()
+      order.push("finished")
+    })
+    const third = lock.withWriteLock(alias, "third", () => order.push("third"))
+    await new Promise<void>((done) => setImmediate(done))
+    expect(order).toEqual([])
+    expect(lock.describe(real)).toBe("first")
+    release()
+    await Promise.all([second, third])
+    expect(order).toEqual(["started", "finished", "third"])
+  })
+
+  it("queues sandbox writes between native holders and releases on rejection", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const scope = createHostContext({
+      homeDir,
+      store: openStore(":memory:"),
+      profile: "test",
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    const ctx = createSandboxedHostContext(scope, {
+      pluginId: "demo",
+      permissions: new Set(["locks"]),
+    })
+    const release = await scope.locks.acquire(homeDir, "first")
+    const order: string[] = []
+    const write = ctx.locks.withWriteLock(`${homeDir}/.`, "demo", async () => {
+      order.push("demo")
+      await Promise.resolve()
+      expect(scope.locks.describe(homeDir)).toBe("demo")
+      throw new Error("write failed")
+    })
+    const last = scope.locks.acquire(homeDir, "last").then((unlock) => {
+      order.push("last")
+      unlock()
+    })
+    await Promise.resolve()
+    expect(order).toEqual([])
+    release()
+    await expect(write).rejects.toThrow("write failed")
+    await last
+    expect(order).toEqual(["demo", "last"])
+    expect(scope.locks.describe(homeDir)).toBeUndefined()
     await scope.dispose()
   })
 

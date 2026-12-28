@@ -4,7 +4,6 @@ import { dirname, resolve, sep } from "node:path"
 import type { Worktree } from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
-import { getUnifiedDiffForTop } from "./diff.js"
 import { status } from "./git-actions.js"
 import { GitError, runGit } from "./git-exec.js"
 import { PathWriteLock } from "./write-lock.js"
@@ -69,14 +68,13 @@ async function excludeManagedDir(top: string): Promise<void> {
 }
 
 export class WorktreeManager {
-  private readonly lock: PathWriteLock
-
-  constructor(readonly store: HephStore) {
-    this.lock = new PathWriteLock()
-  }
+  constructor(
+    readonly store: HephStore,
+    private readonly locks: PathWriteLock = new PathWriteLock(),
+  ) {}
 
   acquireWriteLock(targetPath: string, ownerId: string): Promise<() => void> {
-    return this.lock.acquire(targetPath, ownerId)
+    return this.locks.acquire(targetPath, ownerId)
   }
 
   /**
@@ -174,15 +172,6 @@ export class WorktreeManager {
       ...outcome,
       worktreeId: this.worktreeIdForTop(top),
     }
-  }
-
-  async getUnifiedDiff(
-    worktreePath: string,
-    baseRef?: string,
-  ): Promise<string> {
-    const top = await this.toplevelOf(worktreePath)
-    const base = baseRef ?? this.activeWorktreeForTop(top)?.baseRef ?? "HEAD"
-    return getUnifiedDiffForTop(top, base)
   }
 
   async getWorktreeStatus(worktreeId: string): Promise<WorktreeStatus> {

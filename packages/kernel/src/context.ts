@@ -23,6 +23,7 @@ import {
   RpcRegistryService,
 } from "./seams.js"
 import { createPluginStorage } from "./storage.js"
+import { PathWriteLock } from "./write-lock.js"
 
 export interface DaemonEndpointInfo {
   readonly daemonUrl: string
@@ -137,6 +138,7 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
   })
   ctx.storageFor = (id) => createPluginStorage(opts.homeDir, id)
   ctx.provide("store", opts.store)
+  ctx.provide("locks", new PathWriteLock())
   // Generic `logger` service: plugins — including
   // third-party host entries — read `ctx.logger` as a base service; a
   // missing provision throws across fibers and can escape as an
@@ -406,6 +408,12 @@ export function createSandboxedHostContext(
       register(entry) {
         if (!hasClient) check("ui")
         scope.clientPlugins.register({ ...entry })
+      },
+    },
+    locks: {
+      withWriteLock(targetPath, ownerId, fn) {
+        check("locks")
+        return scope.locks.withWriteLock(targetPath, ownerId, fn)
       },
     },
     storage: {

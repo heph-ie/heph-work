@@ -171,6 +171,12 @@ it("preserves typed plugin entry points without executing them", () => {
   const host = defineHostPlugin({
     name: "test",
     apply(ctx) {
+      expectTypeOf(ctx.locks.withWriteLock(".", "test", () => 1)).toEqualTypeOf<
+        Promise<number>
+      >()
+      expectTypeOf(
+        ctx.locks.withWriteLock(".", "test", async () => "ok"),
+      ).toEqualTypeOf<Promise<string>>()
       ctx.storage.writeJson("state", {})
     },
   })
@@ -189,7 +195,7 @@ it("preserves stylesheet order and accepts ws with other permissions", () => {
   const value = {
     ...hybrid,
     styles: ["dist/client.css", "./themes/base.css"],
-    permissions: ["rpc", "ws", "ui"],
+    permissions: ["rpc", "ws", "ui", "locks"],
   }
   expect(manifest.parse(value)).toEqual(value)
   expect(

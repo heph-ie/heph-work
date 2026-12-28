@@ -112,6 +112,7 @@
           "commands",
           "mcp",
           "storage",
+          "locks",
           "artifacts",
           "gates",
           "ui"

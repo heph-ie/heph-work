@@ -141,6 +141,7 @@ export const HephPluginPermissionSchema = z.enum([
   "commands",
   "mcp",
   "storage",
+  "locks",
   "artifacts",
   "gates",
   "ui",
