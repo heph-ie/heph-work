@@ -9,6 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "yaml": "^2.9.1",
     "@heph/plugin-sdk": "workspace:*",
     "zod": "^3.24.2"
   },

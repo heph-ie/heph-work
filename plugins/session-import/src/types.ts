@@ -1,6 +1,12 @@
 export type SessionSource = "claude" | "codex" | "opencode" | "antigravity"
 export type Message = { role: "user" | "assistant"; body: string }
+export type TranscriptCoverage = {
+  status: "ok" | "partial" | "unavailable"
+  skippedCount: number
+}
+export type ScanProgress = { available: boolean; skippedCount: number }
 export type Transcript = {
+  coverage: TranscriptCoverage
   source: SessionSource
   locator: string
   externalSessionId: string

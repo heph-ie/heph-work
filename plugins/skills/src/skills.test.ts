@@ -58,9 +58,13 @@ it("lists user and thread skills through the RPC sandbox", async ({
   const params = { workspaceId: "w", threadId: "t" }
   expect(await list(params)).toEqual([user, override])
   expect(dispatch).toHaveBeenCalledWith("workspace.resolveRoot", params)
-  dispatch.mockRejectedValueOnce(new Error("workspace w not found"))
+  dispatch.mockRejectedValueOnce(new Error("missing")).mockResolvedValueOnce([])
   expect(await list({ workspaceId: "w" })).toEqual([user, shared])
-  dispatch.mockRejectedValueOnce(new Error("invalid thread"))
+  dispatch.mockRejectedValueOnce({ code: "WORKSPACE_NOT_FOUND" })
+  expect(await list(params)).toEqual([user, shared])
+  dispatch
+    .mockRejectedValueOnce(new Error("invalid thread"))
+    .mockResolvedValueOnce([{ id: "w" }])
   await expect(list(params)).rejects.toThrow("invalid thread")
 })
 

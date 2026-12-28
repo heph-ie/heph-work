@@ -921,3 +921,18 @@ it("uses the first request line for untitled Antigravity full transcript chunks"
   })
   expect(sessions).toMatchObject([{ title: "x".repeat(100), messageCount: 1 }])
 })
+
+it("reports per-provider availability and malformed transcript coverage", async () => {
+  const { scan, claude, input } = fixture()
+  claude("recoverable")
+  mkdirSync(input.codexDir, { recursive: true })
+  await expect(scan()).resolves.toMatchObject({
+    providers: [
+      { source: "claude", status: "partial", skippedCount: 1 },
+      { source: "codex", status: "ok", skippedCount: 0 },
+      { source: "opencode", status: "unavailable" },
+      { source: "antigravity", status: "unavailable" },
+    ],
+    sessions: [{ coverage: { status: "partial", skippedCount: 1 } }],
+  })
+})

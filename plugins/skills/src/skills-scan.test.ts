@@ -25,42 +25,61 @@ function install(dir: string, fields: string) {
   return path
 }
 
-it("reads quoted fields and sorts by skill name", () => {
+it("reads quoted fields and sorts by skill name", async () => {
   const path = install(
     join(homeDir, ".gemini/config/skills/tool"),
     `name: 'Alpha'
 description: "  Run: checks  "`,
   )
   install(join(homeDir, ".gemini/antigravity-cli/skills/a"), "name: Zebra")
-  expect(listInstalledSkills({ homeDir })).toEqual([
+  expect(await listInstalledSkills({ homeDir })).toEqual([
     { name: "Alpha", description: "Run: checks", source: "user", path },
     expect.objectContaining({ name: "Zebra" }),
   ])
 })
 
-it("prefers workspace skills across case differences", () => {
+it("prefers workspace skills across case differences", async () => {
   const workspaceRoot = join(homeDir, "project")
   install(join(homeDir, ".agents/skills/a"), "name: test")
   const path = install(join(workspaceRoot, ".claude/skills/b"), "name: Test")
-  expect(listInstalledSkills({ workspaceRoot, homeDir })).toEqual([
+  expect(await listInstalledSkills({ workspaceRoot, homeDir })).toEqual([
     { name: "Test", description: "", source: "workspace", path },
   ])
 })
 
-it("uses the linked folder name and limits descriptions", () => {
+it("uses the linked folder name and limits descriptions", async () => {
   const target = join(homeDir, "target")
   install(target, `description: ${"a".repeat(200)}`)
   const dir = join(homeDir, "extra")
   mkdirSync(dir)
   symlinkSync(target, join(dir, "alias"), "junction")
   expect(
-    listInstalledSkills({ homeDir, extraRoots: [{ dir, source: "user" }] }),
+    await listInstalledSkills({
+      homeDir,
+      extraRoots: [{ dir, source: "user" }],
+    }),
   ).toEqual([
     expect.objectContaining({ name: "alias", description: "a".repeat(160) }),
   ])
 })
 
-it("skips missing roots and directories without a direct SKILL.md", () => {
+it("skips missing roots and directories without a direct SKILL.md", async () => {
   install(join(homeDir, ".claude/skills/empty/nested"), "name: nested")
-  expect(listInstalledSkills({ homeDir })).toEqual([])
+  expect(await listInstalledSkills({ homeDir })).toEqual([])
+})
+
+it("scans asynchronously and parses bounded YAML blocks and escapes", async () => {
+  const root = join(homeDir, ".agents/skills")
+  install(join(root, "a"), "description: >\n  one\n  two")
+  install(join(root, "b"), "description: |\n  one\n  two")
+  install(join(root, "c"), String.raw`description: "a \"quote\""`)
+  install(join(root, "d"), `name: hidden\ndescription: ${"x".repeat(8192)}`)
+  const scan = listInstalledSkills({ homeDir })
+  expect(scan).toBeInstanceOf(Promise)
+  expect((await scan).map((s) => [s.name, s.description])).toEqual([
+    ["a", "one two"],
+    ["b", "one\ntwo"],
+    ["c", 'a "quote"'],
+    ["d", ""],
+  ])
 })

@@ -1,6 +1,8 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs"
+import { open, readdir, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { parse } from "yaml"
+import { z } from "zod/v4"
 
 export interface InstalledSkill {
   name: string
@@ -16,39 +18,39 @@ export interface ListSkillsOptions {
   extraRoots?: Array<{ dir: string; source: "workspace" | "user" }>
 }
 
-function readHeader(path: string): string {
-  const fd = openSync(path, "r")
+async function readHeader(path: string) {
+  const file = await open(path, "r")
   try {
     const buffer = Buffer.allocUnsafe(8192)
-    const length = readSync(fd, buffer, 0, buffer.length, 0)
-    return buffer.toString("utf8", 0, length)
+    const { bytesRead } = await file.read(buffer)
+    return buffer.toString("utf8", 0, bytesRead)
   } finally {
-    closeSync(fd)
+    await file.close()
   }
 }
+
+const frontmatter = z.object({
+  name: z.string().trim().catch(""),
+  description: z.string().trim().catch(""),
+})
 
 function metadata(header: string) {
-  const fields = { name: "", description: "" }
-  const lines = header.split(/\r?\n/)
-  if (lines[0]?.trim() !== "---") return fields
-  for (const line of lines.slice(1)) {
-    if (line.trim() === "---") return fields
-    const match = /^(name|description):\s*(.*)$/.exec(line)
-    if (!match) continue
-    const [, key, value] = match
-    if (key === "name" || key === "description") {
-      fields[key] = (value ?? "")
-        .trim()
-        .replace(/^(["'])(.*)\1$/, "$2")
-        .trim()
-    }
+  const empty = { name: "", description: "" }
+  const block = /^---[ \t]*\r?\n([\s\S]*?)\n---[ \t]*(?:\r?\n|$)/.exec(header)
+  if (!block) return empty
+  try {
+    const fields = frontmatter.safeParse(
+      parse(block[1], { maxAliasCount: 0, logLevel: "error" }),
+    )
+    return fields.success ? fields.data : empty
+  } catch {
+    return empty
   }
-  return { name: "", description: "" }
 }
 
-export function listInstalledSkills(
+export async function listInstalledSkills(
   opts: ListSkillsOptions = {},
-): InstalledSkill[] {
+): Promise<InstalledSkill[]> {
   const home = opts.homeDir ?? homedir()
   const roots: NonNullable<ListSkillsOptions["extraRoots"]> = []
   if (opts.workspaceRoot) {
@@ -72,20 +74,23 @@ export function listInstalledSkills(
   for (const { dir, source } of roots) {
     let children: string[]
     try {
-      children = readdirSync(dir)
+      children = await readdir(dir)
     } catch {
       continue
     }
     for (const folder of children) {
       try {
         const child = join(dir, folder)
-        if (!statSync(child).isDirectory()) continue
         const path = join(child, "SKILL.md")
-        if (!statSync(path).isFile()) continue
-        const fields = metadata(readHeader(path))
+        if (!(await stat(path)).isFile()) continue
+        const fields = metadata(await readHeader(path))
         const name = fields.name || folder
         const key = name.toLowerCase()
-        if (skills.has(key)) continue
+        if (
+          skills.has(key) &&
+          (source === "user" || skills.get(key)?.source === "workspace")
+        )
+          continue
         skills.set(key, {
           name,
           description: Array.from(fields.description).slice(0, 160).join(""),

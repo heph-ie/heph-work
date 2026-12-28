@@ -2,21 +2,31 @@ import { readdir } from "node:fs/promises"
 import path from "node:path"
 import * as zlib from "node:zlib"
 import { containedUnder } from "../scope.js"
-import type { Message } from "../types.js"
+import type { Message, ScanProgress, TranscriptCoverage } from "../types.js"
 
 export async function* files(
   root: string,
   pattern: RegExp,
   depth: number,
   preferred = new Set<string>(),
+  progress?: ScanProgress,
 ): AsyncGenerator<string> {
-  const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
+  const entries = await readdir(root, { withFileTypes: true }).catch(
+    (error) => {
+      if (progress && (progress.available || error.code !== "ENOENT"))
+        progress.skippedCount++
+      return undefined
+    },
+  )
+  if (!entries) return
+  if (progress) progress.available = true
   entries.sort(
     (a, b) => Number(preferred.has(b.name)) - Number(preferred.has(a.name)),
   )
   for (const entry of entries) {
     const name = path.join(root, entry.name)
-    if (entry.isDirectory() && depth > 0) yield* files(name, pattern, depth - 1)
+    if (entry.isDirectory() && depth > 0)
+      yield* files(name, pattern, depth - 1, undefined, progress)
     else if (entry.isFile() && pattern.test(name)) yield name
   }
 }
@@ -42,14 +52,17 @@ export async function* lines(
   root: string,
   name: string,
   mode: "scan" | "import" | "validate" | { remaining: number; mtimeMs: number },
+  turns?: Turns,
 ) {
   const compressed = name.endsWith(".zst")
-  if (compressed && !zlib.createZstdDecompress) return
+  if (compressed && !zlib.createZstdDecompress)
+    throw new Error("Unsupported compression")
   const file = await containedUnder(root, name)
   try {
     const budget = typeof mode === "object" ? mode : undefined
     if (budget) {
       const stat = await file.stat()
+      if (stat.size > budget.remaining) turns?.skip()
       budget.mtimeMs = Math.max(budget.mtimeMs, stat.mtimeMs)
     }
     const input = file.createReadStream({
@@ -66,13 +79,21 @@ export async function* lines(
       stream.setEncoding("utf8")
       for await (const chunk of stream) {
         if (budget) budget.remaining -= Buffer.byteLength(chunk)
-        const parts = String(chunk).split("\n")
+        const length = Buffer.byteLength(chunk)
+        // Limit decompressed bytes before parsing. At EOF exactly on the
+        // boundary, an unterminated final record is still complete.
+        const text =
+          length > remaining
+            ? Buffer.from(chunk).subarray(0, remaining).toString()
+            : String(chunk)
+        const parts = text.split("\n")
         for (const [i, part] of parts.entries()) {
           if (!oversized) partial += part
           bytes += Buffer.byteLength(part)
-          if (bytes > 1024 * 1024) {
+          if (!oversized && bytes > 1024 * 1024) {
             if (mode === "validate")
               throw new Error("Cannot verify oversized record")
+            turns?.skip()
             oversized = true
           }
           if (i === parts.length - 1) break
@@ -80,21 +101,24 @@ export async function* lines(
             try {
               yield record(JSON.parse(partial))
             } catch {
-              /* Ignore corrupt lines. */
+              turns?.skip()
             }
           }
           bytes = 0
           partial = ""
           oversized = false
         }
-        remaining -= Buffer.byteLength(chunk)
-        if (remaining <= 0) return
+        remaining -= length
+        if (remaining < 0) {
+          turns?.skip()
+          return
+        }
       }
       if (!oversized && partial.trim()) {
         try {
           yield record(JSON.parse(partial))
         } catch {
-          /* Incomplete final line. */
+          turns?.skip()
         }
       }
     } finally {
@@ -109,6 +133,17 @@ export async function* lines(
 export class Turns {
   messages: Message[] = []
   private bytes = 0
+  private window: { size: number; role: Message["role"] }[] = []
+  private skipped = 0
+  skip() {
+    this.skipped++
+  }
+  get coverage(): TranscriptCoverage {
+    return {
+      status: this.skipped ? "partial" : "ok",
+      skippedCount: this.skipped,
+    }
+  }
   count = 0
   firstUser = ""
   constructor(private scan: boolean) {}
@@ -117,18 +152,24 @@ export class Turns {
     if (role === "user" && !this.firstUser)
       this.firstUser = body.split("\n", 1)[0].slice(0, 100)
     this.count++
-    if (this.scan) return
-    this.messages.push({ role, body })
-    this.bytes += Buffer.byteLength(body)
-    while (
-      this.messages.length > 500 ||
-      (this.messages.length > 2 && this.bytes > 16 * 1024 * 1024)
+    const size = Buffer.byteLength(body)
+    const limit = 16 * 1024 * 1024
+    if (
+      size > limit ||
+      (this.window[0]?.role === "user" && size + this.window[0].size > limit)
     ) {
-      const [removed] = this.messages.splice(
-        this.messages[0].role === "user" ? 1 : 0,
-        1,
-      )
-      this.bytes -= Buffer.byteLength(removed.body)
+      this.skip()
+      return
+    }
+    this.window.push({ size, role })
+    if (!this.scan) this.messages.push({ role, body })
+    this.bytes += size
+    while (this.window.length > 500 || this.bytes > limit) {
+      const index =
+        this.window.length > 1 && this.window[0].role === "user" ? 1 : 0
+      this.bytes -= this.window.splice(index, 1)[0].size
+      if (!this.scan) this.messages.splice(index, 1)
+      this.skip()
     }
   }
 }

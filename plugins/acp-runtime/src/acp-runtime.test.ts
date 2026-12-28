@@ -36,7 +36,7 @@ import {
   probePresets,
   resolveExecutablePath,
 } from "./index.js"
-import { extraBinaryDirs } from "./presets.js"
+import { enrichedPath, extraBinaryDirs } from "./presets.js"
 
 const FIXTURE = fileURLToPath(
   new URL("../tests/fixtures/mock-acp-agent.mjs", import.meta.url),
@@ -3039,4 +3039,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await slowSvc.dispose()
     await svc.dispose()
   })
+})
+
+it("excludes relative PATH entries from ACP child processes", () => {
+  const base = [".", "bin", os.tmpdir()].join(path.delimiter)
+  const dirs = enrichedPath("agent", [], base).split(path.delimiter)
+  expect(dirs[0]).toBe(os.tmpdir())
+  expect(dirs.every((dir) => path.isAbsolute(dir))).toBe(true)
 })

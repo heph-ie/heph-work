@@ -1,11 +1,5 @@
-import { execFile } from "node:child_process"
-import { constants, readdirSync, statSync } from "node:fs"
-import { access, stat } from "node:fs/promises"
-import os from "node:os"
 import path from "node:path"
-import { promisify } from "node:util"
-
-const execFileAsync = promisify(execFile)
+import { buildEnrichedPath, resolveExecutable } from "@heph/node-kit/exec"
 
 /**
  * Launch presets for the mainstream ACP-capable CLI agents. Each preset
@@ -112,104 +106,41 @@ export function managedToolsBinDir(homeDir: string) {
   return path.join(managedToolsDir(homeDir), "node_modules", ".bin")
 }
 
-function latestNvmBin(home: string) {
-  const root = path.join(home, ".nvm", "versions", "node")
-  try {
-    return readdirSync(root)
-      .filter((version) => /^v?\d+\.\d+\.\d+$/.test(version))
-      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))
-      .map((version) => path.join(root, version, "bin"))
-      .find((bin) => statSync(bin, { throwIfNoEntry: false })?.isDirectory())
-  } catch {
-    return undefined
-  }
-}
-
 export function extraBinaryDirs(homeDir?: string): string[] {
-  const dirs: string[] = []
-  if (process.platform !== "win32") {
-    const home = os.homedir()
-    dirs.push(
-      path.join(home, ".local/bin"),
-      path.join(home, ".opencode/bin"),
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      path.join(home, ".npm-global/bin"),
-      path.join(home, ".bun/bin"),
-      path.join(home, ".cargo/bin"),
-      path.join(home, ".volta/bin"),
-      path.join(home, ".fnm/current/bin"),
-      path.join(home, ".local/share/fnm/aliases/default/bin"),
-      path.join(home, ".local/share/mise/shims"),
-      path.join(home, ".asdf/shims"),
-    )
-    const nvm = latestNvmBin(home)
-    if (nvm) dirs.push(nvm)
-  }
+  const dirs = buildEnrichedPath({ ...process.env, PATH: "" })
+    .split(path.delimiter)
+    .filter(Boolean)
   if (homeDir) dirs.push(managedToolsBinDir(homeDir))
   return dirs
 }
 
 export function enrichedPath(
   command: string,
-  extraDirs = extraBinaryDirs(),
+  extraDirs: string[] = [],
   base = process.env.PATH ?? "",
 ) {
-  const dirs = new Set(base.split(path.delimiter).filter(Boolean))
-  if (path.isAbsolute(command) && !extraDirs.includes(path.dirname(command)))
-    dirs.add(path.dirname(command))
-  for (const dir of extraDirs) dirs.add(dir)
-  return [...dirs].join(path.delimiter)
+  const dirs =
+    path.isAbsolute(command) && !extraDirs.includes(path.dirname(command))
+      ? [path.dirname(command), ...extraDirs]
+      : extraDirs
+  return buildEnrichedPath({ ...process.env, PATH: base }, dirs)
 }
 
-async function isExecutableFile(p: string): Promise<boolean> {
-  try {
-    const info = await stat(p)
-    if (!info.isFile()) return false
-    await access(p, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Resolves a command name or explicit path to an executable file, skipping
- * directories. On POSIX, searches `process.env.PATH` first and falls back to
- * `extraBinaryDirs()`.
- */
 export async function resolveExecutablePath(
   command: string,
   extraDirs?: string[],
 ): Promise<string | null> {
-  if (command.length === 0) return null
-  if (command.includes("/") || command.includes("\\")) {
-    return (await isExecutableFile(command)) ? path.resolve(command) : null
-  }
-  if (process.platform === "win32") {
-    try {
-      const { stdout } = await execFileAsync("where", [command], {
-        env: { ...process.env, PATH: enrichedPath(command, extraDirs) },
-      })
-      const first = stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0)
-      return first ?? null
-    } catch {
-      return null
-    }
-  }
-  const searchDirs = enrichedPath(command, extraDirs)
-    .split(path.delimiter)
-    .filter(Boolean)
-  for (const dir of searchDirs) {
-    const candidate = path.resolve(dir, command)
-    if (await isExecutableFile(candidate)) {
-      return candidate
-    }
-  }
-  return null
+  const file = await resolveExecutable(command, { extraDirs })
+  // Explicit search directories replace the default fallback set. In
+  // particular, extraDirs: [] limits a bare-command probe to PATH.
+  if (!file || !extraDirs || /[\\/]/.test(command)) return file
+  const dirs = [...(process.env.PATH ?? "").split(path.delimiter), ...extraDirs]
+  return dirs.some(
+    (dir) =>
+      path.isAbsolute(dir) && path.relative(dir, path.dirname(file)) === "",
+  )
+    ? file
+    : null
 }
 
 type Overrides = Record<

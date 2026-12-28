@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { matchesScope, type ScopeEntry } from "../scope.js"
-import type { Transcript } from "../types.js"
+import type { ScanProgress, Transcript } from "../types.js"
 import { Turns } from "./jsonl.js"
 
 function columns(db: DatabaseSync, table: string) {
@@ -105,6 +105,7 @@ function readSessions(
       updatedAt: Number.isFinite(updated.getTime())
         ? updated.toISOString()
         : new Date(0).toISOString(),
+      coverage: turns.coverage,
       messageCount: turns.count,
       messages: turns.messages,
     })
@@ -115,6 +116,7 @@ export function openCode(
   dbPath = join(homedir(), ".local/share/opencode/opencode.db"),
   scopePaths: ScopeEntry[],
   locator?: string,
+  progress?: ScanProgress,
 ): Transcript[] {
   if (locator !== undefined && !/^opencode:[^/\\\0\s:]+$/.test(locator))
     return []
@@ -141,15 +143,21 @@ export function openCode(
       const required = v2
         ? ["session_v2", "session_message", "session_part"]
         : ["session", "message", "part"]
-      if (!required.every((name) => tables.has(name))) continue
+      if (!required.every((name) => tables.has(name))) {
+        if (progress && tables.has(required[0])) progress.skippedCount++
+        continue
+      }
       try {
         readSessions(db, v2, scopePaths, id, results, v2Ids)
+        if (progress) progress.available = true
       } catch {
-        // A partially migrated schema should not hide the other version.
+        if (progress) progress.skippedCount++
       }
     }
     db.exec("COMMIT")
-  } catch {
+  } catch (error) {
+    if (progress && (error as NodeJS.ErrnoException).code !== "ENOENT")
+      progress.skippedCount++
     return []
   } finally {
     db?.close()

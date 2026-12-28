@@ -15,9 +15,9 @@ import {
   type HostContext,
   PathWriteLock,
 } from "@heph/kernel"
+import { runGit } from "@heph/node-kit/git"
 import type { RpcMethodSpec } from "@heph/plugin-sdk/host"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { runGit } from "./git-exec.js"
 import register from "./host.js"
 
 const tmpDirs: string[] = []
@@ -137,7 +137,7 @@ describe("Git delivery", () => {
     tmpFile(repo, "notes/new.ts", "export const fresh = true\n")
     tmpFile(repo, ".gitignore", "dist/\n")
     tmpFile(repo, "dist/bundle.js", "ignored")
-    tmpFile(repo, "big.bin", Buffer.alloc(6 * 1024 * 1024, 7))
+    tmpFile(repo, "big.bin", Buffer.alloc(5 * 1024 * 1024, 7))
     const diff = await call("diff")
     expect(diff).toContain("@@")
     expect(diff).toContain("b/src/app.ts")

@@ -416,7 +416,7 @@ describe("@core/worktree", () => {
     })
   })
 
-  it("skips .gitignore files and files > 5MB when creating checkpoints and records skippedFiles", async () => {
+  it("skips .gitignore files and files >= 5 MiB when creating checkpoints and records skippedFiles", async () => {
     const h = await setup()
     const wt = await h.ctx.worktree.createForThread({
       workspaceId: h.workspaceId,
@@ -427,7 +427,7 @@ describe("@core/worktree", () => {
     writeFileSync(path.join(wt.path, ".gitignore"), "dist/\n")
     writeFileSync(path.join(wt.path, "src", "app.ts"), "export const v = 2\n")
     tmpFile(wt.path, "small.txt", "a".repeat(100))
-    tmpFile(wt.path, "big-dataset.bin", Buffer.alloc(6 * 1024 * 1024, 7))
+    tmpFile(wt.path, "big-dataset.bin", Buffer.alloc(5 * 1024 * 1024, 7))
     tmpFile(wt.path, "dist/bundle.js", "console.log(1)\n")
 
     const gitPath = (
@@ -460,6 +460,8 @@ describe("@core/worktree", () => {
     ])
     expect(tree).toContain("small.txt")
     expect(tree).toContain("src/app.ts")
+    const oid = (await git(wt.path, ["hash-object", "big-dataset.bin"])).trim()
+    await expect(git(wt.path, ["cat-file", "-e", oid])).rejects.toThrow()
     expect(tree).not.toContain("big-dataset.bin")
     expect(tree).not.toContain("dist/bundle.js")
 

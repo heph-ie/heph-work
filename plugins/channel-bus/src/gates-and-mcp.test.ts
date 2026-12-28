@@ -21,6 +21,7 @@ import {
 import { createCollabBridgeServer } from "./collab-bridge.js"
 import {
   COLLAB_MCP_SERVER_ID,
+  COLLAB_TOOL_INPUT_SCHEMAS,
   COLLAB_TOOLS,
   type CollabMcpDeps,
   CollabMcpRuntime,
@@ -1229,3 +1230,20 @@ it.each(["question", "gate"])(
     )
   },
 )
+
+it("advertises and enforces nonblank MCP parameters", async () => {
+  expect(Object.keys(COLLAB_TOOL_INPUT_SCHEMAS).sort()).toEqual(
+    [...COLLAB_TOOLS].sort(),
+  )
+  expect(COLLAB_TOOL_INPUT_SCHEMAS.delegate_task).toMatchObject({
+    properties: { task: { pattern: "\\S" } },
+    required: ["targetAgent", "task"],
+  })
+  const handlers = createCollabMcpHandlers({} as CollabMcpDeps)
+  await expect(
+    handlers.delegate_task(
+      { isSubagent: false, turnId: "turn" } as CollabSessionContext,
+      { targetAgent: "agent", task: "  " },
+    ),
+  ).rejects.toThrow(/task/)
+})

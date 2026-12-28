@@ -81,3 +81,11 @@ it("rejects unknown app ids, traversal, absolute and escaping symlink paths", as
     await expect(open({ path })).rejects.toThrow()
   expect(launch).not.toHaveBeenCalled()
 })
+
+it("rejects a null byte with a stable path error", async () => {
+  const { open, launch } = fixture()
+  await expect(open({ path: "file.txt\0" })).rejects.toMatchObject({
+    code: "EACCES",
+  })
+  expect(launch).not.toHaveBeenCalled()
+})

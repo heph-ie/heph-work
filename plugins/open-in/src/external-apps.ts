@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process"
-import { accessSync, constants, existsSync, statSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
+import { buildEnrichedPath, resolveExecutableSync } from "@heph/node-kit/exec"
 import { z } from "zod"
 
 export const externalApp = z.enum([
@@ -44,9 +45,7 @@ function detect(app: App) {
       .find(existsSync)
     if (bundle) return { command: "/usr/bin/open", args: ["-a", bundle] }
   }
-  const dirs = (process.env.PATH ?? "")
-    .split(path.delimiter)
-    .filter((dir) => path.isAbsolute(dir))
+  const extraDirs: string[] = []
   if (windows) {
     const folder = {
       vscode: "Microsoft VS Code",
@@ -61,18 +60,15 @@ function detect(app: App) {
           path.join(process.env.LOCALAPPDATA, "Programs"),
         process.env.ProgramFiles,
       ])
-        if (base) dirs.push(path.join(base, folder))
+        if (base) extraDirs.push(path.join(base, folder))
   }
-  for (const name of commands[app])
-    for (const dir of dirs) {
-      const command = path.join(dir, name + (windows ? ".exe" : ""))
-      try {
-        accessSync(command, constants.X_OK)
-        if (statSync(command).isFile()) return { command, args: [] }
-      } catch {
-        /* Continue searching PATH. */
-      }
-    }
+  for (const name of commands[app]) {
+    // execFile uses shell:false, so only native programs can run on Windows.
+    const command = resolveExecutableSync(windows ? `${name}.exe` : name, {
+      extraDirs,
+    })
+    if (command) return { command, args: [] }
+  }
 }
 
 export function listExternalApps() {
@@ -102,6 +98,7 @@ export const launchExternal: Launcher = async (app, target) => {
     const child = execFile(found.command, args, {
       cwd: app === "terminal" ? cwd : undefined,
       shell: false,
+      env: { ...process.env, PATH: buildEnrichedPath() },
     })
     child.once("error", reject)
     child.once("spawn", () => {

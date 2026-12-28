@@ -1,5 +1,5 @@
-import { realpath } from "node:fs/promises"
 import path from "node:path"
+import { resolveContainedPath } from "@heph/node-kit/fs"
 import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
 import { z } from "zod"
 import {
@@ -16,15 +16,10 @@ const input = z.object({
   app: externalApp,
 })
 
-async function resolveTarget(root: string, value: string) {
-  if (path.isAbsolute(value) || value.split(/[\\/]/).includes(".."))
+function resolveTarget(root: string, value: string) {
+  if (path.win32.isAbsolute(value) || /^[a-z]:/i.test(value))
     throw new Error("Invalid path")
-  const base = await realpath(root)
-  const target = await realpath(path.resolve(base, value))
-  const relative = path.relative(base, target)
-  if (path.isAbsolute(relative) || relative.split(path.sep)[0] === "..")
-    throw new Error("Path outside root")
-  return target
+  return resolveContainedPath(root, value, "workspace_existing_target")
 }
 
 export function createOpenIn(launch: Launcher = launchExternal) {
@@ -41,7 +36,7 @@ export function createOpenIn(launch: Launcher = launchExternal) {
           workspaceId,
           threadId,
         })) as { rootPath: string }
-        await launch(app, await resolveTarget(rootPath, path ?? "."))
+        await launch(app, resolveTarget(rootPath, path ?? "."))
         return { ok: true }
       },
     })
