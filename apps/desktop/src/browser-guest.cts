@@ -1,4 +1,4 @@
-import type { PickElementOptions } from "./browser-service.js"
+import type { PickElementOptions, PickerToken } from "./browser-service.js"
 
 import electron = require("electron")
 
@@ -178,6 +178,7 @@ function reactMetadata(path: string[]): ReturnType<typeof readFiber> {
 }
 
 interface Picker {
+  token: PickerToken
   host: HTMLElement
   root: ShadowRoot
   listeners: AbortController
@@ -279,7 +280,14 @@ function div(className: string, text = "") {
   return node
 }
 
-function start({ locale, theme, canSend = true }: PickElementOptions = {}) {
+function start({
+  locale,
+  theme,
+  canSend = true,
+  requestId,
+  navigationGeneration,
+}: PickElementOptions & PickerToken) {
+  const token = { requestId, navigationGeneration }
   finish()
   const zh = locale === "zh-CN"
   const dark = theme
@@ -417,7 +425,7 @@ function start({ locale, theme, canSend = true }: PickElementOptions = {}) {
   root.append(picker)
   document.documentElement.append(host)
   const listeners = new AbortController()
-  active = { host, root, listeners, onKeyDown, resizeInput }
+  active = { token, host, root, listeners, onKeyDown, resizeInput }
   const options = { capture: true, signal: listeners.signal }
   const selected = new Map<Element, ReturnType<typeof describe>>()
   let hover: ReturnType<typeof describe> | undefined
@@ -425,8 +433,9 @@ function start({ locale, theme, canSend = true }: PickElementOptions = {}) {
   listeners.signal.onabort = () => cancelAnimationFrame(frame)
 
   function cancel() {
+    if (active?.token !== token) return
     finish()
-    ipcRenderer.send("heph:browser-picked", null)
+    ipcRenderer.send("heph:browser-picked", { ...token, cancelled: true })
   }
 
   function submit(action: "attach" | "copy" | "send") {
@@ -440,6 +449,7 @@ function start({ locale, theme, canSend = true }: PickElementOptions = {}) {
         styles: styles(node),
       }))
       ipcRenderer.send("heph:browser-picked", {
+        ...token,
         ...elements[0],
         elements,
         action,
@@ -733,18 +743,35 @@ function start({ locale, theme, canSend = true }: PickElementOptions = {}) {
 }
 
 ipcRenderer.on("heph:browser-pick-start", (_event, options) => start(options))
-ipcRenderer.on("heph:browser-pick-cancel", finish)
-ipcRenderer.on("heph:browser-pick-hide-overlay", () => {
-  const picking = active
-  if (!picking) return
-  picking.host.style.setProperty("display", "none", "important")
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => {
-      if (active === picking) ipcRenderer.send("heph:browser-hidden")
-    }),
+function matches(token: PickerToken) {
+  return (
+    active &&
+    active.token.requestId === token.requestId &&
+    active.token.navigationGeneration === token.navigationGeneration
   )
+}
+ipcRenderer.on("heph:browser-pick-cancel", (_event, token: PickerToken) => {
+  if (matches(token)) finish()
 })
-ipcRenderer.on("heph:browser-pick-restore-overlay", () => {
-  active?.host.style.removeProperty("display")
-  finish()
-})
+ipcRenderer.on(
+  "heph:browser-pick-hide-overlay",
+  (_event, token: PickerToken) => {
+    if (!matches(token)) return
+    const picking = active
+    if (!picking) return
+    picking.host.style.setProperty("display", "none", "important")
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (active === picking) ipcRenderer.send("heph:browser-hidden", token)
+      }),
+    )
+  },
+)
+ipcRenderer.on(
+  "heph:browser-pick-restore-overlay",
+  (_event, token: PickerToken) => {
+    if (!matches(token)) return
+    active?.host.style.removeProperty("display")
+    finish()
+  },
+)

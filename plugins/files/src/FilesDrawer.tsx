@@ -1,4 +1,7 @@
-import type { HephClientContext } from "@heph/plugin-sdk/client"
+import {
+  decodeWorkspaceFileUri,
+  type HephClientContext,
+} from "@heph/plugin-sdk/client"
 import { isImeCompositionKey } from "@heph/ui"
 import {
   AtSign,
@@ -63,6 +66,7 @@ const messages = {
     tabLabel: "Files",
     filterPlaceholder: "Filter files…",
     empty: "No files",
+    retry: "Retry",
     loading: "Loading files…",
     truncatedNotice: "Preview truncated. Open the file to see all content.",
     binaryNotice: "Preview unavailable for binary files.",
@@ -78,6 +82,7 @@ const messages = {
     tabLabel: "文件",
     filterPlaceholder: "筛选文件…",
     empty: "暂无文件",
+    retry: "重试",
     loading: "正在加载文件…",
     truncatedNotice: "预览已截断，打开文件可查看完整内容。",
     binaryNotice: "无法预览二进制文件。",
@@ -176,17 +181,20 @@ export function FilesDrawer({
   ) : null
 }
 
-function resourcePath(uri: unknown) {
-  const prefix = "heph://file/"
-  if (typeof uri !== "string" || !uri.startsWith(prefix)) return
-  const [path] = uri.slice(prefix.length).split(/[?#]/, 1)
-  if (!path) return
-  try {
-    return decodeURIComponent(path).replace(/^\/+/, "")
-  } catch {
-    // Ignore malformed percent escapes from external resource links.
-    return
-  }
+function resourceTarget(uri: unknown, workspaceId: string, threadId?: string) {
+  if (typeof uri !== "string") return
+  // Inspector links can be relative to the active workspace.
+  const url = uri.split("#", 1)[0]
+  const [path, query] = url.split("?", 2)
+  const scoped = new URLSearchParams(query).has("workspaceId")
+  const target = decodeWorkspaceFileUri(
+    scoped ? uri : `${path}?workspaceId=${encodeURIComponent(workspaceId)}`,
+  )
+  if (
+    target?.workspaceId === workspaceId &&
+    (!target.threadId || target.threadId === threadId)
+  )
+    return { ...target, path: target.path.replace(/^\/+/, "") }
 }
 
 type FileTab = { path: string; line?: number }
@@ -210,17 +218,26 @@ function useDirectoryTree(
   threadId?: string,
 ) {
   const [expandedDirs, setExpandedDirs] = useState(new Set<string>())
-  const [dirCache, setDirCache] = useState<Record<string, WorkspaceDirEntry[]>>(
-    {},
-  )
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const requested = useRef(new Set<string>())
-
+  type Directory = {
+    phase: "idle" | "loading" | "ready" | "failed"
+    entries?: WorkspaceDirEntry[]
+    error?: string
+  }
+  const [directories, setDirectories] = useState(new Map<string, Directory>())
   useEffect(() => {
-    const pending = requested.current
     for (const path of ["", ...expandedDirs]) {
-      if (pending.has(path)) continue
-      pending.add(path)
+      const resource = directories.get(path)
+      if (resource && resource.phase !== "idle") continue
+      const loading: Directory = { phase: "loading" }
+      setDirectories((current) => new Map(current).set(path, loading))
+      function settle(result: Directory) {
+        // A refresh replaces the map and invalidates outstanding responses.
+        setDirectories((current) =>
+          current.get(path) === loading
+            ? new Map(current).set(path, result)
+            : current,
+        )
+      }
       client
         .call<WorkspaceDirEntry[]>("workspace.listDir", {
           workspaceId,
@@ -228,30 +245,29 @@ function useDirectoryTree(
           path,
         })
         .then(
-          (entries) => {
-            if (pending === requested.current)
-              setDirCache((cache) => ({ ...cache, [path]: entries }))
-          },
-          (reason) => {
-            if (pending === requested.current)
-              setErrors((errors) => ({ ...errors, [path]: String(reason) }))
-          },
+          (entries) => settle({ phase: "ready", entries }),
+          (reason) => settle({ phase: "failed", error: String(reason) }),
         )
     }
-  }, [client, workspaceId, threadId, expandedDirs])
-
+  }, [directories, expandedDirs, client, workspaceId, threadId])
+  function retry(path: string) {
+    setDirectories((current) => new Map(current).set(path, { phase: "idle" }))
+  }
   function toggle(path: string) {
     const next = new Set(expandedDirs)
-    if (!next.delete(path)) next.add(path)
+    if (!next.delete(path)) {
+      next.add(path)
+      if (directories.get(path)?.phase === "failed") retry(path)
+    }
     setExpandedDirs(next)
   }
-  function refresh() {
-    requested.current = new Set()
-    setDirCache({})
-    setErrors({})
-    setExpandedDirs(new Set(expandedDirs))
+  return {
+    expandedDirs,
+    directories,
+    toggle,
+    retry,
+    refresh: () => setDirectories(new Map()),
   }
-  return { expandedDirs, dirCache, errors, toggle, refresh }
 }
 
 function BrowserPane({
@@ -294,10 +310,14 @@ function BrowserPane({
     )
       return
     const target = selection?.params ?? (first ? params : undefined)
-    const path = target?.path ?? target?.filePath ?? resourcePath(target?.uri)
+    const resource = resourceTarget(target?.uri, workspaceId, threadId)
+    const path = target?.path ?? target?.filePath ?? resource?.path
     if (typeof path === "string" && path)
-      openFile(path, typeof target?.line === "number" ? target.line : undefined)
-  }, [selection, consumed, params, openFile])
+      openFile(
+        path,
+        typeof target?.line === "number" ? target.line : resource?.line,
+      )
+  }, [selection, consumed, params, openFile, workspaceId, threadId])
 
   useEffect(() => {
     if (selected)
@@ -317,19 +337,29 @@ function BrowserPane({
   const tree = useDirectoryTree(client, workspaceId, threadId)
 
   function renderDirectory(path: string, depth: number): React.ReactNode {
-    const entries = Object.hasOwn(tree.dirCache, path)
-      ? tree.dirCache[path]
-      : undefined
-    const error = Object.hasOwn(tree.errors, path)
-      ? tree.errors[path]
-      : undefined
+    const { entries, error, phase } = tree.directories.get(path) ?? {}
     if (!entries?.length)
       return (
         <div
           style={{ paddingLeft: depth * 14 + 8 }}
           className="py-1 text-ink-muted"
         >
-          {error || (entries ? labels.empty : labels.loading)}
+          {phase === "failed" ? (
+            <>
+              {error}{" "}
+              <button
+                type="button"
+                className="underline"
+                onClick={() => tree.retry(path)}
+              >
+                {labels.retry}
+              </button>
+            </>
+          ) : entries ? (
+            labels.empty
+          ) : (
+            labels.loading
+          )}
         </div>
       )
     return entries.map((entry) => {
@@ -504,7 +534,7 @@ function BrowserPane({
         <Preview
           ctx={ctx}
           locale={locale}
-          key={JSON.stringify([activeTab.path, activeTab.line])}
+          key={activeTab.path}
           workspaceId={workspaceId}
           threadId={threadId}
           {...activeTab}

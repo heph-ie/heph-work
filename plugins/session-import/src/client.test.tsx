@@ -245,3 +245,50 @@ it.each([
   fireEvent.click(screen.getAllByTestId("session-import-action")[0])
   expect((await screen.findByRole("alert")).textContent).toBe(expected)
 })
+
+it("retries only hydration after a committed import", async () => {
+  const { call, invoke, openThread } = await fixture()
+  invoke.mockRejectedValueOnce(new Error("offline"))
+  fireEvent.click(screen.getAllByTestId("session-import-action")[0])
+  const alert = await screen.findByRole("alert")
+  expect(alert.textContent).toContain("refresh")
+  expect(screen.queryByLabelText("First")).toBeNull()
+  expect(openThread).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
+  await waitFor(() => expect(openThread).toHaveBeenCalledWith("a", "first"))
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(invoke).toHaveBeenCalledTimes(2)
+})
+
+it("preserves failed selections while a partial import awaits refresh", async () => {
+  const { call, invoke, openThread } = await fixture()
+  invoke.mockRejectedValueOnce(new Error("offline"))
+  call
+    .mockResolvedValueOnce({
+      imported: [{ channelId: "a", threadId: "first" }],
+      skipped: 0,
+      failed: [{ source: "codex", locator: "file-1", reason: "import_failed" }],
+    })
+    .mockResolvedValueOnce({
+      workspaceName: "Example",
+      rootPath: "/project",
+      sessions: [{ ...sessions[0], status: "imported" }, sessions[1]],
+    })
+  fireEvent.click(screen.getByLabelText("First"))
+  fireEvent.click(screen.getByLabelText("Second"))
+  fireEvent.click(screen.getByTestId("session-import-batch"))
+  const refresh = await screen.findByRole("button", { name: "Refresh" })
+  expect(screen.queryByTestId("session-import-batch")).toBeNull()
+  expect(screen.getByLabelText("Second")).toHaveProperty("disabled", true)
+  fireEvent.click(refresh)
+  await screen.findByTestId("session-import-batch")
+  await waitFor(() =>
+    expect(screen.getByLabelText("Second")).toHaveProperty("disabled", false),
+  )
+  expect(screen.getByLabelText("Second")).toHaveProperty("checked", true)
+  expect(call).toHaveBeenCalledTimes(3)
+  expect(call).toHaveBeenLastCalledWith("sessionImport.scanProject", {
+    workspaceId: "target",
+  })
+  expect(openThread).not.toHaveBeenCalled()
+})

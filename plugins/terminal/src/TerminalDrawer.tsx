@@ -2,9 +2,28 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
+import { Button } from "@heph/ui"
 import type { FitAddon } from "@xterm/addon-fit"
-import type { IDisposable, Terminal } from "@xterm/xterm"
-import { useEffect, useRef } from "react"
+import type { Terminal } from "@xterm/xterm"
+import { useEffect, useRef, useState } from "react"
+
+type Phase = "opening" | "connecting" | "ready" | "disconnected" | "failed"
+const status = {
+  en: {
+    opening: "Opening terminal…",
+    connecting: "Connecting…",
+    disconnected: "Disconnected",
+    failed: "Connection failed",
+    reconnect: "Reconnect",
+  },
+  "zh-CN": {
+    opening: "正在打开终端…",
+    connecting: "正在连接…",
+    disconnected: "已断开连接",
+    failed: "连接失败",
+    reconnect: "重新连接",
+  },
+}
 
 export function TerminalDrawer({
   ctx,
@@ -35,7 +54,22 @@ export function TerminalDrawer({
     term.options.fontSize = preferences.monoFontSize
     fitAddonRef.current?.fit()
   }, [preferences.monoFontSize])
-  const cleanupRef = useRef<(() => void) | null>(null)
+  const [phase, setPhase] = useState<Phase>("opening")
+  const [attempt, retry] = useState(0)
+  const shellRef = useRef<{
+    ptyId: string
+    cwd: string
+    threadId: string
+  } | null>(null)
+  const t = status[snapshot.locale]
+  // A socket attempt owns the xterm renderer. Only tab teardown owns the shell.
+  useEffect(() => {
+    return () => {
+      const ptyId = shellRef.current?.ptyId
+      shellRef.current = null
+      if (ptyId) void ctx.rpc.call("pty.close", { ptyId }).catch(() => {})
+    }
+  }, [ctx])
   const activeVisibleRef = useRef(active && visible)
   activeVisibleRef.current = active && visible
   const paletteRef = useRef(palette)
@@ -46,99 +80,110 @@ export function TerminalDrawer({
 
   useEffect(() => {
     let cancelled = false
+    let socket: WebSocket | undefined
     async function mount() {
+      setPhase(attempt && shellRef.current ? "connecting" : "opening")
       const container = containerRef.current
-      if (!container) {
-        return
-      }
+      if (!container) return
       const [{ Terminal: XTerm }, { FitAddon: XTermFitAddon }] =
         await Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")])
-      if (cancelled) {
-        return
+      if (cancelled) return
+      const shell = shellRef.current
+      if (shell && (shell.threadId !== threadId || shell.cwd !== cwd)) {
+        shellRef.current = null
+        void ctx.rpc.call("pty.close", { ptyId: shell.ptyId }).catch(() => {})
       }
-      const cols = Math.max(20, Math.floor(container.clientWidth / 8))
-      const rows = Math.max(8, Math.floor(container.clientHeight / 16))
-      const { terminalShell } = preferencesRef.current
-      const handle = await ctx.rpc.call<{ ptyId: string }>("pty.open", {
-        threadId,
-        ...(terminalShell ? { shell: terminalShell } : {}),
-        cwd,
-        cols,
-        rows,
-      })
-      if (cancelled) {
-        void ctx.rpc.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
-        return
+      let ptyId = shellRef.current?.ptyId
+      if (ptyId) {
+        const live = await ctx.rpc.call<{ ptyId: string }[]>("pty.list", {})
+        if (cancelled) return
+        if (!live.some((handle) => handle.ptyId === ptyId)) {
+          shellRef.current = null
+          ptyId = undefined
+        }
       }
-      try {
-        const terminal = new XTerm({
-          fontSize: preferencesRef.current.monoFontSize,
-          fontFamily: "JetBrains Mono, monospace",
-          theme: paletteRef.current,
+      if (!ptyId) {
+        const { terminalShell } = preferencesRef.current
+        const handle = await ctx.rpc.call<{ ptyId: string }>("pty.open", {
+          threadId,
+          ...(terminalShell ? { shell: terminalShell } : {}),
+          cwd,
+          cols: Math.max(20, Math.floor(container.clientWidth / 8)),
+          rows: Math.max(8, Math.floor(container.clientHeight / 16)),
         })
-        terminalRef.current = terminal
-        const fit = new XTermFitAddon()
-        terminal.loadAddon(fit)
-        terminal.open(container)
-        fitAddonRef.current = fit
-        fit.fit()
-        if (activeVisibleRef.current) {
-          terminal.focus()
-        }
-        const socket = ctx.ws.open("/api/pty", { ptyId: handle.ptyId })
-        cleanupRef.current = () => socket.close()
-        socket.onmessage = (event) => {
-          terminal.write(String(event.data))
-        }
-        const dataDisposable: IDisposable = terminal.onData((data) => {
-          if (socket.readyState === WebSocket.OPEN) {
-            socket.send(data)
-          }
-        })
-        const sendResize = () => {
-          if (socket.readyState === WebSocket.OPEN) {
-            socket.send(
-              JSON.stringify({
-                type: "resize",
-                cols: terminal.cols,
-                rows: terminal.rows,
-              }),
-            )
-          }
-        }
-        const resizeDisposable: IDisposable = terminal.onResize(sendResize)
-        socket.onopen = sendResize
-        cleanupRef.current = () => {
-          dataDisposable.dispose()
-          resizeDisposable.dispose()
-          socket.close()
-          terminal.dispose()
-          if (terminalRef.current === terminal) {
-            terminalRef.current = null
-          }
-          if (fitAddonRef.current === fit) {
-            fitAddonRef.current = null
-          }
+        if (cancelled) {
           void ctx.rpc
             .call("pty.close", { ptyId: handle.ptyId })
             .catch(() => {})
+          return
         }
-      } catch {
-        cleanupRef.current?.()
-        cleanupRef.current = null
-        terminalRef.current?.dispose()
-        terminalRef.current = null
-        fitAddonRef.current = null
-        void ctx.rpc.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
+        ptyId = handle.ptyId
+        shellRef.current = { ptyId, threadId, cwd }
       }
+      setPhase("connecting")
+      const terminal = new XTerm({
+        disableStdin: true,
+        fontSize: preferencesRef.current.monoFontSize,
+        fontFamily: "JetBrains Mono, monospace",
+        theme: paletteRef.current,
+      })
+      terminalRef.current = terminal
+      const fit = new XTermFitAddon()
+      terminal.loadAddon(fit)
+      terminal.open(container)
+      fitAddonRef.current = fit
+      fit.fit()
+      const ws = ctx.ws.open("/api/pty", { ptyId })
+      socket = ws
+      const disconnect = () => {
+        if (cancelled) return
+        terminal.options.disableStdin = true
+        setPhase("disconnected")
+      }
+      const send = (data: string) => {
+        if (cancelled) return
+        if (ws.readyState !== WebSocket.OPEN) return disconnect()
+        try {
+          ws.send(data)
+        } catch {
+          disconnect()
+        }
+      }
+      const resize = () =>
+        send(
+          JSON.stringify({
+            type: "resize",
+            cols: terminal.cols,
+            rows: terminal.rows,
+          }),
+        )
+      ws.onmessage = (event) => {
+        if (!cancelled) terminal.write(String(event.data))
+      }
+      ws.onerror = ws.onclose = disconnect
+      ws.onopen = () => {
+        if (cancelled) return
+        terminal.options.disableStdin = false
+        setPhase("ready")
+        resize()
+        if (activeVisibleRef.current) terminal.focus()
+      }
+      terminal.onData(send)
+      terminal.onResize(() => {
+        if (!terminal.options.disableStdin) resize()
+      })
     }
-    void mount().catch(() => {})
+    void mount().catch(() => {
+      if (!cancelled) setPhase("failed")
+    })
     return () => {
       cancelled = true
-      cleanupRef.current?.()
-      cleanupRef.current = null
+      socket?.close()
+      terminalRef.current?.dispose()
+      terminalRef.current = null
+      fitAddonRef.current = null
     }
-  }, [ctx, cwd, threadId])
+  }, [ctx, cwd, threadId, attempt])
 
   useEffect(() => {
     if (!(active && visible)) {
@@ -199,8 +244,19 @@ export function TerminalDrawer({
       hidden={!active}
       aria-hidden={!active || undefined}
       data-testid="terminal-drawer"
+      data-phase={phase}
       style={{ backgroundColor: palette.background }}
     >
+      {phase !== "ready" && (
+        <div className="ht-status" role="status">
+          {t[phase]}
+          {(phase === "disconnected" || phase === "failed") && (
+            <Button size="sm" onClick={() => retry((n) => n + 1)}>
+              {t.reconnect}
+            </Button>
+          )}
+        </div>
+      )}
       <div
         className="ht-screen"
         data-terminal-theme={appearance}

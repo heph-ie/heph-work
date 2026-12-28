@@ -4,6 +4,8 @@ import type {
   HephClientContext,
   UiMount,
 } from "@heph/plugin-sdk/client"
+import { mountReactSlot } from "@heph/plugin-sdk/react-slot"
+import { Files } from "lucide-react"
 import {
   type ReactNode,
   useLayoutEffect,
@@ -50,8 +52,11 @@ function Slot<T>({
       return
     }
     return () => {
-      dispose?.()
-      container.remove()
+      try {
+        dispose?.()
+      } finally {
+        container.remove()
+      }
     }
   }, [spec, target, className])
   if (failed?.spec === spec && failed.target === target) return fallback
@@ -100,5 +105,13 @@ export function FilePreview({
     />
   ) : (
     children
+  )
+}
+
+export function mountFilesIcon(ctx: HephClientContext, container: HTMLElement) {
+  return mountReactSlot(
+    ctx.runtime,
+    container,
+    <Files size={15} strokeWidth={1.75} />,
   )
 }

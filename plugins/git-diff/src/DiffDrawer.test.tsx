@@ -12,7 +12,7 @@ import {
 } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import register from "./client.js"
-import { DiffDrawer } from "./DiffDrawer.js"
+import { DiffDrawer, parseDiffFiles } from "./DiffDrawer.js"
 
 const worktreePath = "/repo/worktrees/topic"
 const show = vi.fn()
@@ -347,3 +347,31 @@ it.each([undefined, "/pinned"])(
     }
   },
 )
+
+it("resolves embedded b/ separators against status paths", () => {
+  const path = "new b/f.ts"
+  expect(
+    parseDiffFiles(
+      `diff --git a/old b/f.ts b/${path}`,
+      new Set([path, "f.ts"]),
+    )[0].path,
+  ).toBe(path)
+})
+it("keeps layout controls usable with restricted storage", async () => {
+  const denied = () => {
+    throw Error("denied")
+  }
+  const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied)
+  const write = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(denied)
+  try {
+    drawer()
+    fireEvent.click(await screen.findByTestId("diff-layout-split"))
+    fireEvent.click(screen.getByTestId("diff-wrap-toggle"))
+    expect(write).toHaveBeenCalledTimes(2)
+  } finally {
+    read.mockRestore()
+    write.mockRestore()
+  }
+})

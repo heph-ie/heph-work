@@ -55,6 +55,18 @@ interface Project {
   sessions: Session[]
 }
 
+type Stage =
+  | { phase: "scanning" | "selecting" | "importing" }
+  | {
+      phase:
+        | "imported"
+        | "partial"
+        | "refreshing"
+        | "complete"
+        | "refresh_failed"
+      result: ImportResult
+    }
+
 export function SessionImportModal({
   ctx,
   workspaceId,
@@ -74,8 +86,12 @@ export function SessionImportModal({
     reason: unknown
     fallback: "scan_failed" | "import_failed"
   }>()
-  const [failedCount, setFailedCount] = useState(0)
-  const [busy, setBusy] = useState(false)
+  const [stage, setStage] = useState<Stage>({ phase: "scanning" })
+  const failedCount = "result" in stage ? stage.result.failed.length : 0
+  const busy = ["importing", "imported", "partial", "refreshing"].includes(
+    stage.phase,
+  )
+  const locked = busy || stage.phase === "refresh_failed"
   const [source, setSource] = useState("all")
   const [query, setQuery] = useState("")
   const [onlyNew, setOnlyNew] = useState(false)
@@ -84,7 +100,10 @@ export function SessionImportModal({
     let current = true
     ctx.rpc.call<Project>("sessionImport.scanProject", { workspaceId }).then(
       (result) => {
-        if (current) setProject(result)
+        if (current) {
+          setProject(result)
+          setStage({ phase: "selecting" })
+        }
       },
       (reason) => {
         if (current) setError({ reason, fallback: "scan_failed" })
@@ -96,67 +115,77 @@ export function SessionImportModal({
   }, [ctx, workspaceId])
 
   async function importSessions(rows: Session[]) {
-    setBusy(true)
+    setStage({ phase: "importing" })
     setError(undefined)
-    setFailedCount(0)
+    let result: ImportResult
     try {
       const items = rows.map(({ source, locator, externalSessionId }) => ({
         source,
         locator,
         externalSessionId,
       }))
-      const { imported, failed } = await ctx.rpc.call<ImportResult>(
+      result = await ctx.rpc.call<ImportResult>(
         "sessionImport.importSelected",
         { workspaceId, items },
       )
-      const first = imported[0]
-      setFailedCount(failed.length)
-      const completed = new Set(
-        rows
-          .filter(
-            (row) =>
-              !failed.some(
-                (item) =>
-                  item.source === row.source && item.locator === row.locator,
-              ),
-          )
-          .map((row) => row.id),
-      )
-      setSelected((ids) => ids.filter((id) => !completed.has(id)))
-      if (first) {
-        try {
-          await ctx.actions.invoke("workbench.hydrate")
-        } catch (reason) {
-          setError({ reason, fallback: "import_failed" })
-          if (!failed.length) return
-        }
-      }
-      if (failed.length || !first) {
-        try {
-          setProject(
-            await ctx.rpc.call<Project>("sessionImport.scanProject", {
-              workspaceId,
-            }),
-          )
-        } catch (reason) {
-          setError({ reason, fallback: "scan_failed" })
-        }
-        if (failed.length) return
-      }
-      ctx.toast.show({
-        tone: first ? "done" : "info",
-        title: zh
-          ? `已导入 ${imported.length} 个会话`
-          : `Imported ${imported.length} session${imported.length === 1 ? "" : "s"}`,
-      })
-      if (first) {
-        close()
-        ctx.nav.openThread(first.channelId, first.threadId)
-      }
     } catch (reason) {
       setError({ reason, fallback: "import_failed" })
-    } finally {
-      setBusy(false)
+      setStage({ phase: "selecting" })
+      return
+    }
+    setStage({ phase: result.failed.length ? "partial" : "imported", result })
+    const completed = new Set(
+      rows
+        .filter(
+          (row) =>
+            !result.failed.some(
+              (item) =>
+                item.source === row.source && item.locator === row.locator,
+            ),
+        )
+        .map((row) => row.id),
+    )
+    setSelected((ids) => ids.filter((id) => !completed.has(id)))
+    setProject(
+      (current) =>
+        current && {
+          ...current,
+          sessions: current.sessions.map((row) =>
+            completed.has(row.id) ? { ...row, status: "imported" } : row,
+          ),
+        },
+    )
+    await refresh(result)
+  }
+
+  async function refresh(result: ImportResult) {
+    setStage({ phase: "refreshing", result })
+    const { imported, failed } = result
+    const first = imported[0]
+    try {
+      if (first) await ctx.actions.invoke("workbench.hydrate")
+      if (failed.length || !first) {
+        setProject(
+          await ctx.rpc.call<Project>("sessionImport.scanProject", {
+            workspaceId,
+          }),
+        )
+      }
+    } catch {
+      setStage({ phase: "refresh_failed", result })
+      return
+    }
+    setStage({ phase: "complete", result })
+    if (failed.length) return
+    ctx.toast.show({
+      tone: first ? "done" : "info",
+      title: zh
+        ? `已导入 ${imported.length} 个会话`
+        : `Imported ${imported.length} session${imported.length === 1 ? "" : "s"}`,
+    })
+    if (first) {
+      close()
+      ctx.nav.openThread(first.channelId, first.threadId)
     }
   }
 
@@ -194,6 +223,7 @@ export function SessionImportModal({
         )
       }
       footer={
+        stage.phase !== "refresh_failed" &&
         batch.length > 0 && (
           <Button
             variant="ink"
@@ -209,6 +239,7 @@ export function SessionImportModal({
       <div
         className="session-import"
         data-testid="session-import-modal"
+        data-phase={stage.phase}
         aria-busy={busy || (!project && !error)}
       >
         <div className="session-import-filters">
@@ -245,12 +276,22 @@ export function SessionImportModal({
             {zh ? "仅看未导入" : "Only new"}
           </label>
         </div>
-        {(error || failedCount > 0) && (
+        {(error || failedCount > 0 || stage.phase === "refresh_failed") && (
           <div role="alert">
             {failedCount > 0 &&
               (zh
                 ? `有 ${failedCount} 个会话导入失败。`
                 : `Failed to import ${failedCount} session${failedCount === 1 ? "" : "s"}.`)}
+            {stage.phase === "refresh_failed" && (
+              <>
+                {zh
+                  ? `已导入 ${stage.result.imported.length} 个会话，刷新失败。`
+                  : `Imported ${stage.result.imported.length}. Couldn’t refresh sessions.`}
+                <Button size="sm" onClick={() => refresh(stage.result)}>
+                  {zh ? "刷新" : "Refresh"}
+                </Button>
+              </>
+            )}
             {error && errorCopy(error.reason, error.fallback, zh)}
           </div>
         )}
@@ -264,7 +305,7 @@ export function SessionImportModal({
               <input
                 type="checkbox"
                 aria-label={row.title}
-                disabled={busy}
+                disabled={locked}
                 checked={selected.includes(row.id)}
                 onChange={() =>
                   setSelected((ids) =>
@@ -298,7 +339,7 @@ export function SessionImportModal({
               <Button
                 data-testid="session-import-action"
                 size="sm"
-                disabled={busy}
+                disabled={locked}
                 onClick={() => importSessions([row])}
               >
                 {zh ? "导入" : "Import"}
