@@ -3,6 +3,7 @@ import type {
   AgentTemplate,
   ArtifactRef,
   Channel,
+  ContextHandoff,
   DaemonEventEnvelope,
   DecisionGate,
   DelegatedQuestion,
@@ -53,6 +54,29 @@ export function createStore<T>(initial: T): Store<T> {
       for (const listener of [...listeners]) {
         listener()
       }
+    },
+  }
+}
+
+type TimelineIndex<T> = Pick<
+  Store<ReadonlyMap<string, readonly T[]>>,
+  "getSnapshot" | "subscribe"
+>
+
+function indexBy<T>(
+  source: Store<readonly T[]>,
+  key: (item: T) => string,
+): TimelineIndex<T> {
+  let groups: ReadonlyMap<string, readonly T[]> | undefined
+  // Invalidate before React subscribers read the slice, including on reset.
+  source.subscribe(() => {
+    groups = undefined
+  })
+  return {
+    subscribe: source.subscribe,
+    getSnapshot() {
+      groups ??= Map.groupBy(source.getSnapshot(), key)
+      return groups
     },
   }
 }
@@ -141,6 +165,10 @@ export interface WorkbenchStores {
   channel: Store<readonly Channel[]>
   thread: Store<readonly Thread[]>
   memberSession: Store<readonly MemberSession[]>
+  contextHandoff: Store<readonly ContextHandoff[]>
+  messagesByThreadId: TimelineIndex<Message>
+  turnsByThreadId: TimelineIndex<Turn>
+  turnEventsByTurnId: TimelineIndex<TurnEvent>
   commandResult: Store<readonly CommandResultMessage[]>
   message: Store<readonly Message[]>
   turn: Store<readonly Turn[]>
@@ -150,6 +178,10 @@ export interface WorkbenchStores {
   artifact: Store<readonly ArtifactRef[]>
   delegatedTask: Store<readonly DelegatedTask[]>
   delegatedQuestion: Store<readonly DelegatedQuestion[]>
+  beginHydration(newSocket?: boolean): {
+    current(): boolean
+    finish(seq?: number): void
+  }
   applyEnvelope(envelope: WorkbenchEvent): void
   resetEphemeral(): void
 }
@@ -165,6 +197,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   const channel = createStore<readonly Channel[]>(EMPTY_ENTITIES)
   const thread = createStore<readonly Thread[]>(EMPTY_ENTITIES)
   const memberSession = createStore<readonly MemberSession[]>(EMPTY_ENTITIES)
+  const contextHandoff = createStore<readonly ContextHandoff[]>(EMPTY_ENTITIES)
   const commandResult =
     createStore<readonly CommandResultMessage[]>(EMPTY_ENTITIES)
   const message = createStore<readonly Message[]>(EMPTY_ENTITIES)
@@ -191,6 +224,10 @@ export function createWorkbenchStores(): WorkbenchStores {
     removeWhere(turnEvent, (e) => turnIds.has(e.turnId))
     removeWhere(turn, (t) => ids.has(t.threadId))
     removeWhere(memberSession, (s) => ids.has(s.threadId))
+    removeWhere(
+      contextHandoff,
+      (h) => ids.has(h.threadId) || h.workspaceId === workspaceId,
+    )
     removeWhere(commandResult, (m) => ids.has(m.threadId))
     removeWhere(message, (m) => ids.has(m.threadId))
     removeWhere(
@@ -206,9 +243,31 @@ export function createWorkbenchStores(): WorkbenchStores {
     removeWhere(thread, (t) => ids.has(t.id))
   }
 
+  let generation = 0
+  let buffered: DaemonEventEnvelope[] | undefined
+  function beginHydration(newSocket?: boolean) {
+    const owner = ++generation
+    if (newSocket || !buffered) buffered = []
+    const current = () => generation === owner
+    return {
+      current,
+      finish(seq = -1) {
+        if (!current()) return
+        const events = buffered
+        buffered = undefined
+        for (const event of events ?? [])
+          if (event.seq > seq) applyEnvelope(event)
+      },
+    }
+  }
+
   function applyEnvelope(envelope: WorkbenchEvent): void {
     if (!("seq" in envelope) || envelope.type === "plugins.themesChanged") {
       themeRevision.set((revision) => revision + 1)
+      return
+    }
+    if (buffered) {
+      buffered.push(envelope)
       return
     }
     // Runtime-validated by the protocol schema; unknown future event
@@ -317,6 +376,13 @@ export function createWorkbenchStores(): WorkbenchStores {
         memberSession.set((prev) => removeById(prev, removedId))
         return
       }
+      case "context_handoff.recorded":
+      case "context_handoff.updated": {
+        const current = (payload as { contextHandoff: ContextHandoff })
+          .contextHandoff
+        contextHandoff.set((prev) => upsertById(prev, current))
+        return
+      }
       case "message.appended": {
         const appended = (payload as { message: Message }).message
         message.set((prev) => upsertById(prev, appended))
@@ -403,6 +469,8 @@ export function createWorkbenchStores(): WorkbenchStores {
   }
 
   function resetEphemeral(): void {
+    generation++
+    buffered = undefined
     clientPluginErrors.set(() => ({}))
     workspace.set(() => EMPTY_ENTITIES)
     agentTemplate.set(() => EMPTY_ENTITIES)
@@ -410,6 +478,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     channel.set(() => EMPTY_ENTITIES)
     thread.set(() => EMPTY_ENTITIES)
     memberSession.set(() => EMPTY_ENTITIES)
+    contextHandoff.set(() => EMPTY_ENTITIES)
     commandResult.set(() => EMPTY_ENTITIES)
     message.set(() => EMPTY_ENTITIES)
     turn.set(() => EMPTY_ENTITIES)
@@ -438,6 +507,10 @@ export function createWorkbenchStores(): WorkbenchStores {
     channel,
     thread,
     memberSession,
+    contextHandoff,
+    messagesByThreadId: indexBy(message, (m) => m.threadId),
+    turnsByThreadId: indexBy(turn, (t) => t.threadId),
+    turnEventsByTurnId: indexBy(turnEvent, (e) => e.turnId),
     commandResult,
     message,
     turn,
@@ -447,6 +520,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     artifact,
     delegatedTask,
     delegatedQuestion,
+    beginHydration,
     applyEnvelope,
     resetEphemeral,
   }

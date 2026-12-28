@@ -1,3 +1,4 @@
+import type { ContextHandoff, Message, Thread } from "@heph/protocol"
 import { FileDiff, GitMerge, MoreHorizontal, Plus, Square } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
@@ -18,6 +19,57 @@ import {
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
 
+function forkDeltaMerged(
+  latest: Message,
+  parentId: string,
+  parentMessages: readonly Message[],
+  handoffs: readonly ContextHandoff[],
+  threads: readonly Thread[],
+) {
+  const deltas = new Map(
+    handoffs
+      .filter((h) => h.threadId === parentId && h.strategy === "fork_delta")
+      .map((h) => [h.id, h]),
+  )
+  for (const message of parentMessages) {
+    const notice = message.notice
+    if (notice?.kind !== "fork_merged" || notice.targetThreadId !== parentId)
+      continue
+    const handoff = notice.handoffId ? deltas.get(notice.handoffId) : undefined
+    if (handoff) deltas.delete(handoff.id)
+    if (notice.sourceThreadId !== latest.threadId || !notice.hasDelta) continue
+    // Parent and child message sequences are independent.
+    if (
+      handoff
+        ? handoff.coveredToSeq >= latest.sequence
+        : message.createdAt >= latest.createdAt
+    )
+      return true
+  }
+
+  // Older handoffs have no source field. Match the generated header when
+  // available and never attribute ambiguous coverage across sibling forks.
+  const onlyFork = !threads.some(
+    (t) =>
+      t.id !== latest.threadId &&
+      t.parentThreadId === parentId &&
+      t.relationshipToParent === "fork",
+  )
+  const prefix = "Merge-back context from forked thread "
+  for (const h of deltas.values()) {
+    if (h.coveredToSeq < latest.sequence) continue
+    if (
+      h.renderedText.startsWith(prefix)
+        ? h.renderedText.startsWith(
+            `${prefix}${latest.threadId} into ${parentId}.`,
+          )
+        : onlyFork
+    )
+      return true
+  }
+  return false
+}
+
 export function ChannelThreadView({
   channelId,
   threadId,
@@ -32,8 +84,9 @@ export function ChannelThreadView({
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
-  const messages = useStore(stores.message)
-  const turns = useStore(stores.turn)
+  const messages = useStore(stores.messagesByThreadId)
+  const handoffs = useStore(stores.contextHandoff)
+  const turnsByThread = useStore(stores.turnsByThreadId)
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
@@ -41,7 +94,6 @@ export function ChannelThreadView({
   const delegatedQuestions = useStore(stores.delegatedQuestion)
   const [actionError, setActionError] = useState<string | null>(null)
   const [mergingBack, setMergingBack] = useState(false)
-  const [mergedBack, setMergedBack] = useState(false)
   const mergingBackRef = useRef(false)
   const activeThreadIdRef = useRef<string | undefined>(undefined)
 
@@ -62,7 +114,6 @@ export function ChannelThreadView({
     void channelId
     activeThreadIdRef.current = activeThreadId
     setActionError(null)
-    setMergedBack(false)
   }, [activeThreadId, channelId])
 
   if (!channel) {
@@ -95,16 +146,32 @@ export function ChannelThreadView({
     thread !== undefined &&
     thread.relationshipToParent === "fork" &&
     thread.parentThreadId !== undefined
+  const turns = thread ? (turnsByThread.get(thread.id) ?? []) : []
+  const latestDelta = canMergeBack
+    ? messages
+        .get(thread.id)
+        ?.reduce<Message | undefined>(
+          (latest, m) =>
+            m.authorType !== "system" &&
+            (!latest || latest.sequence < m.sequence)
+              ? m
+              : latest,
+          undefined,
+        )
+    : undefined
   const forkHasDelta =
     canMergeBack &&
-    (messages.some(
-      (m) =>
-        m.threadId === thread.id &&
-        (m.authorType === "human" || m.authorType === "agent"),
-    ) ||
-      turns.some(
-        (tr) => tr.threadId === thread.id && tr.status === "completed",
-      ))
+    (latestDelta !== undefined || turns.some((tr) => tr.status === "completed"))
+  const mergedBack =
+    !!latestDelta &&
+    !!thread?.parentThreadId &&
+    forkDeltaMerged(
+      latestDelta,
+      thread.parentThreadId,
+      messages.get(thread.parentThreadId) ?? [],
+      handoffs,
+      channelThreads,
+    )
   const mergeLabel = mergingBack
     ? t.mergingBack
     : mergedBack
@@ -117,7 +184,12 @@ export function ChannelThreadView({
     : undefined
 
   function handleMergeBack() {
-    if (!thread?.parentThreadId || !forkHasDelta || mergingBackRef.current) {
+    if (
+      !thread?.parentThreadId ||
+      !forkHasDelta ||
+      mergedBack ||
+      mergingBackRef.current
+    ) {
       return
     }
     const reqThreadId = thread.id
@@ -132,7 +204,6 @@ export function ChannelThreadView({
       })
       .then(() => {
         if (activeThreadIdRef.current === reqThreadId) {
-          setMergedBack(true)
           toast.show({ title: t.mergedBack, tone: "done" })
         }
       })
@@ -190,10 +261,9 @@ export function ChannelThreadView({
   const hasActiveWork = thread
     ? turns.some(
         (tr) =>
-          tr.threadId === thread.id &&
-          (tr.status === "running" ||
-            tr.status === "queued" ||
-            tr.status === "waiting_gate"),
+          tr.status === "running" ||
+          tr.status === "queued" ||
+          tr.status === "waiting_gate",
       ) ||
       activeDelegationCount > 0 ||
       pendingCount > 0

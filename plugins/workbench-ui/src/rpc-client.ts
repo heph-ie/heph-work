@@ -325,6 +325,7 @@ export class DaemonRpcClient {
   /** Live + draining sockets, keyed by the endpoint URL they target. */
   readonly #sockets = new Map<WebSocket, string>()
   readonly #probeLog: string[] = []
+  #daemonInstanceId?: string
   #lastSeq: number | null = null
   #missedEvents = false
   #keepaliveTimer: ReturnType<typeof setInterval> | undefined
@@ -372,6 +373,7 @@ export class DaemonRpcClient {
    */
   switchDaemon(endpoint: DaemonEndpoint): void {
     this.#endpoint = endpoint
+    this.#daemonInstanceId = undefined
     this.#lastSeq = null
     this.#missedEvents = false
     this.#onEndpointSwitch?.(endpoint)
@@ -681,7 +683,22 @@ export class DaemonRpcClient {
     return [...this.#probeLog]
   }
 
-  /** Current seq watermark; resets to unanchored (reported as 0) on every socket open. */
+  /** Return false when buffered events belong to a superseded daemon. */
+  acceptSnapshot(instanceId: string, seq: number) {
+    if (this.#daemonInstanceId && this.#daemonInstanceId !== instanceId) {
+      this.#lastSeq = seq
+      this.connect()
+      return false
+    }
+    this.#daemonInstanceId = instanceId
+    this.#lastSeq = Math.max(this.#lastSeq ?? 0, seq)
+    if (this.#missedEvents) {
+      this.#missedEvents = false
+      this.#setState(this.#state)
+    }
+    return true
+  }
+
   getLastSeq(): number {
     return this.#lastSeq ?? 0
   }
@@ -838,6 +855,7 @@ export class DaemonRpcClient {
         // The daemon's seq may already be > 0 (e.g. pre-seeded history or
         // page reload) or restarted at 1: unanchor on EVERY open so the
         // first live event establishes this socket's watermark cleanly.
+        this.#daemonInstanceId = undefined
         this.#lastSeq = null
         this.#missedEvents = false
         this.#setState("online")
@@ -850,8 +868,8 @@ export class DaemonRpcClient {
         this.#handleMessage(event.data)
       }
       ws.onclose = () => {
-        this.#stopKeepalive()
-        if (this.#generation === gen) {
+        if (this.#generation === gen && this.#ws === ws) {
+          this.#stopKeepalive()
           this.#ws = null
           resolve()
         }
@@ -917,7 +935,18 @@ export class DaemonRpcClient {
     const callback =
       this.#keepalive?.callback ??
       (() => {
-        void this.call("daemon.health").catch(() => {})
+        const socket = this.#ws
+        void this.call<{ daemonInstanceId: string }>("daemon.health")
+          .then(({ daemonInstanceId }) => {
+            if (
+              socket === this.#ws &&
+              this.#daemonInstanceId &&
+              daemonInstanceId &&
+              daemonInstanceId !== this.#daemonInstanceId
+            )
+              this.connect()
+          })
+          .catch(() => {})
       })
     this.#keepaliveTimer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) {

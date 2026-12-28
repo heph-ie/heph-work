@@ -275,6 +275,88 @@ describe("BF-1: all 19 StoreDomainEvent variants project into entity stores", ()
     expect(stores.memberSession.getSnapshot()).toHaveLength(0)
   })
 
+  it("upserts handoff delivery and drops handoffs on thread deletion or reset", () => {
+    const stores = freshStores()
+    const contextHandoff = {
+      id: "h_1",
+      workspaceId: "ws_1",
+      threadId: "th_1",
+      targetAgentProfileId: "ag_1",
+      strategy: "fork_delta",
+      version: 1,
+      coveredFromSeq: 1,
+      coveredToSeq: 4,
+      omittedMessageIds: [],
+      renderedText: "summary",
+      deliveryStatus: "pending",
+      createdAt: THREAD.createdAt,
+    }
+    const recorded = envelope("context_handoff.recorded", { contextHandoff })
+    stores.applyEnvelope(recorded)
+    expect(stores.contextHandoff.getSnapshot()).toEqual([contextHandoff])
+    const delivered = { ...contextHandoff, deliveryStatus: "delivered" }
+    stores.applyEnvelope(
+      envelope("context_handoff.updated", { contextHandoff: delivered }),
+    )
+    expect(stores.contextHandoff.getSnapshot()).toEqual([delivered])
+    stores.applyEnvelope(
+      envelope("thread.deleted", {
+        threadId: THREAD.id,
+        channelId: THREAD.channelId,
+      }),
+    )
+    expect(stores.contextHandoff.getSnapshot()).toEqual([])
+    stores.applyEnvelope(recorded)
+    stores.resetEphemeral()
+    expect(stores.contextHandoff.getSnapshot()).toEqual([])
+  })
+
+  it("indexes timeline slices independently through hydration, streaming and reset", () => {
+    const stores = freshStores()
+    const message = {
+      id: "msg_1",
+      threadId: THREAD.id,
+      sequence: 1,
+      authorType: "human" as const,
+      authorLabel: "human",
+      body: "hi",
+      hopCount: 0,
+      createdAt: THREAD.createdAt,
+    }
+    stores.message.set(() => [
+      message,
+      { ...message, id: "msg_2", threadId: "th_2" },
+    ])
+    stores.applyEnvelope(envelope("turn.started", { turn: TURN }))
+    const messages = stores.messagesByThreadId.getSnapshot()
+    const turns = stores.turnsByThreadId.getSnapshot()
+    expect(messages.get(THREAD.id)).toEqual([message])
+    expect(turns.get(THREAD.id)).toEqual(stores.turn.getSnapshot())
+    const before = stores.turnEventsByTurnId.getSnapshot()
+    stores.applyEnvelope(
+      envelope("turn_event.appended", {
+        turnEvent: {
+          id: "te_1",
+          turnId: TURN.id,
+          sequence: 0,
+          kind: "text_delta",
+          payload: { text: "hello" },
+          createdAt: THREAD.createdAt,
+        },
+      }),
+    )
+    expect(stores.turnEventsByTurnId.getSnapshot().get(TURN.id)).toEqual(
+      stores.turnEvent.getSnapshot(),
+    )
+    expect(before.size).toBe(0)
+    expect(stores.messagesByThreadId.getSnapshot()).toBe(messages)
+    expect(stores.turnsByThreadId.getSnapshot()).toBe(turns)
+    stores.resetEphemeral()
+    expect(stores.messagesByThreadId.getSnapshot().size).toBe(0)
+    expect(stores.turnsByThreadId.getSnapshot().size).toBe(0)
+    expect(stores.turnEventsByTurnId.getSnapshot().size).toBe(0)
+  })
+
   it("projects message.appended, turn.started/completed and turn_event.appended", () => {
     const stores = freshStores()
     stores.applyEnvelope(

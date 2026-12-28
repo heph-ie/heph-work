@@ -614,3 +614,54 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
     ["skills.list", { workspaceId }],
   ])
 })
+
+it("keeps B pinging when A closes late", async () => {
+  const daemon = await startTestDaemon()
+  const sockets: WebSocket[] = []
+  vi.stubGlobal(
+    "WebSocket",
+    class extends WebSocket {
+      constructor(url: string, protocols: string[]) {
+        super(url, protocols)
+        sockets.push(this)
+      }
+    },
+  )
+  const ping = vi.fn()
+  const client = new DaemonRpcClient({
+    endpoint: endpointOf(daemon),
+    keepalive: { intervalMs: 15, callback: ping },
+  })
+  try {
+    client.connect()
+    await waitFor(() => ping.mock.calls.length > 0)
+    const first = sockets[0]
+    if (!first?.onclose) throw new Error("Missing first socket")
+    const late = first.onclose
+    client.connect()
+    await waitFor(() => sockets[1]?.readyState === WebSocket.OPEN)
+    late.call(first, new CloseEvent("close"))
+    ping.mockClear()
+    await delay(80)
+    expect(ping).toHaveBeenCalled()
+  } finally {
+    vi.unstubAllGlobals()
+    await client.close()
+  }
+})
+
+it("resets the cursor and reconnects when a snapshot detects a changed daemon on the same socket", async () => {
+  const daemon = await startTestDaemon()
+  const client = new DaemonRpcClient({ endpoint: endpointOf(daemon) })
+  try {
+    client.connect()
+    await waitFor(() => client.describeConnection().socketState === "open")
+    const gen = client.describeConnection().generation
+    client.acceptSnapshot("old", 100)
+    client.acceptSnapshot("new", 1)
+    expect(client.getLastSeq()).toBe(1)
+    expect(client.describeConnection().generation).toBeGreaterThan(gen)
+  } finally {
+    await client.close()
+  }
+})

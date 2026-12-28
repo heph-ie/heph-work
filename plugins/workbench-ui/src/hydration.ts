@@ -3,9 +3,11 @@ import type {
   AgentTemplate,
   ArtifactRef,
   Channel,
+  ContextHandoff,
   DecisionGate,
   DelegatedQuestion,
   DelegatedTask,
+  MemberSession,
   Message,
   Thread,
   Turn,
@@ -16,17 +18,89 @@ import type {
 import type { DaemonRpcClient } from "./rpc-client.js"
 import type { WorkbenchStores } from "./stores.js"
 
-/**
- * Hydration-first seeding (BF-1): populate every entity store from the
- * daemon's read-only RPCs so a reload against a daemon with
- * pre-existing workspaces/channels/threads/messages/turns/gates renders
- * immediately; live deltas then flow through the event stream.
- *
- * `/api/events` performs no replay, so anything the event stream will
- * not re-emit (notably pending DecisionGates) MUST be fetched here —
- * otherwise the Needs-you inbox dies on every refresh.
- */
+interface Snapshot {
+  daemonInstanceId: string
+  snapshotSeq: number
+  workspaces: Workspace[]
+  agentTemplates: AgentTemplate[]
+  agentProfiles: AgentProfile[]
+  channels: Channel[]
+  threads: Thread[]
+  memberSessions: MemberSession[]
+  messages: Message[]
+  turns: Turn[]
+  turnEvents: TurnEvent[]
+  artifacts: ArtifactRef[]
+  gates: DecisionGate[]
+  worktrees: Worktree[]
+  delegatedTasks: DelegatedTask[]
+  delegatedQuestions: DelegatedQuestion[]
+  contextHandoffs: ContextHandoff[]
+}
+
+// The event socket has no replay. Start buffering before dispatching HTTP.
 export async function hydrateStores(
+  client: DaemonRpcClient,
+  stores: WorkbenchStores,
+  isCurrent: () => boolean = () => true,
+  newSocket = false,
+): Promise<void> {
+  const fence = stores.beginHydration(newSocket)
+  const current = () => fence.current() && isCurrent()
+  let seq: number | undefined
+  try {
+    let snapshot: Snapshot | undefined
+    try {
+      snapshot = await client.call<Snapshot>("workbench.snapshot", {})
+    } catch (error) {
+      if (
+        !(
+          error instanceof Error &&
+          /not registered|unknown method|method not found|unhandled.*workbench\.snapshot/i.test(
+            error.message,
+          )
+        )
+      )
+        throw error
+    }
+    if (!current()) return
+    // Minimal RPC fixtures return [] or undefined for unimplemented methods.
+    if (snapshot === undefined || Array.isArray(snapshot)) {
+      await hydrateLegacy(client, stores, current)
+      return
+    }
+    if (
+      !Number.isSafeInteger(snapshot.snapshotSeq) ||
+      !snapshot.daemonInstanceId
+    )
+      throw new Error("Invalid workbench snapshot")
+    stores.workspace.set(() => Object.freeze(snapshot.workspaces))
+    stores.agentTemplate.set(() => Object.freeze(snapshot.agentTemplates))
+    stores.agent.set(() => Object.freeze(snapshot.agentProfiles))
+    stores.channel.set(() => Object.freeze(snapshot.channels))
+    stores.thread.set(() => Object.freeze(snapshot.threads))
+    stores.memberSession.set(() => Object.freeze(snapshot.memberSessions))
+    stores.message.set(() => Object.freeze(snapshot.messages))
+    stores.turn.set(() => Object.freeze(snapshot.turns))
+    stores.turnEvent.set(() => Object.freeze(snapshot.turnEvents))
+    stores.artifact.set(() => Object.freeze(snapshot.artifacts))
+    stores.gate.set(() => Object.freeze(snapshot.gates))
+    stores.worktree.set(() => Object.freeze(snapshot.worktrees))
+    stores.delegatedTask.set(() => Object.freeze(snapshot.delegatedTasks))
+    stores.delegatedQuestion.set(() =>
+      Object.freeze(snapshot.delegatedQuestions),
+    )
+    stores.contextHandoff.set(() => Object.freeze(snapshot.contextHandoffs))
+
+    seq = snapshot.snapshotSeq
+    if (client.acceptSnapshot?.(snapshot.daemonInstanceId, seq) === false)
+      seq = Number.POSITIVE_INFINITY
+  } finally {
+    fence.finish(seq)
+  }
+}
+
+async function hydrateLegacy(
   client: DaemonRpcClient,
   stores: WorkbenchStores,
   isCurrent: () => boolean = () => true,
@@ -167,4 +241,18 @@ export async function hydrateStores(
   stores.delegatedQuestion.set(() =>
     Object.freeze(delegatedQuestionLists.flat()),
   )
+}
+
+export function watchSynchronization(
+  stores: WorkbenchStores,
+  refresh: (url: string, newSocket: boolean) => void,
+) {
+  let online = false
+  return stores.daemon.subscribe(() => {
+    const { endpoint, state, missedEvents } = stores.daemon.getSnapshot()
+    const opened = !online && state === "online"
+    online = state === "online"
+    if (online && endpoint && (opened || missedEvents))
+      refresh(endpoint.url, opened)
+  })
 }

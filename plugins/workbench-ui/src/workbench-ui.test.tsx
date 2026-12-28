@@ -1472,6 +1472,7 @@ describe("BF-1: pending gates hydrate on reload", () => {
 
     let current = true
     const pending = hydrateStores(client, stores, () => current)
+    await Promise.resolve() // snapshot unsupported, workspace.list pending
     current = false
     resolveWorkspaces([
       { id: "ws_stale", name: "stale", rootPath: "/tmp/stale", createdAt: NOW },
@@ -7106,6 +7107,110 @@ describe("TurnStream fork, merge-back, token usage, and human attachment layout"
     expect(deltaMerge.textContent).toContain("fix logo sizing")
     expect(deltaMerge.textContent).not.toContain("quoted_room_history")
     expect(deltaMerge.textContent).not.toContain("Historical material")
+  })
+
+  it("restores merge-back coverage per fork and enables new deltas", () => {
+    const stores = createWorkbenchStores()
+    seedStores(stores)
+    for (const id of ["fork", "sibling"]) {
+      stores.thread.set((prev) => [
+        ...prev,
+        {
+          id,
+          channelId: "ch_1",
+          workspaceId: "ws_1",
+          parentThreadId: "th_1",
+          relationshipToParent: "fork",
+          createdAt: NOW,
+        },
+      ])
+    }
+    const delta = {
+      id: "delta",
+      threadId: "fork",
+      sequence: 1,
+      authorType: "human" as const,
+      authorLabel: "User",
+      body: "first",
+      hopCount: 0,
+      createdAt: NOW,
+    }
+    stores.message.set(() => [
+      delta,
+      ...["fork", "sibling"].map((sourceThreadId, i) => ({
+        ...delta,
+        threadId: "th_1",
+        id: `notice-${i}`,
+        sequence: i + 1,
+        authorType: "system" as const,
+        notice: {
+          kind: "fork_merged" as const,
+          sourceThreadId,
+          targetThreadId: "th_1",
+          hasDelta: true,
+          handoffId: `handoff-${i}`,
+        },
+      })),
+    ])
+    const client = mockClient()
+    const nav = new NavService(stores)
+    const view = (id: string) => (
+      <AppProvider client={client} nav={nav} stores={stores}>
+        <ChannelThreadView channelId="ch_1" threadId={id} />
+      </AppProvider>
+    )
+    const { rerender } = render(view("fork"))
+    const button = () => screen.getByTestId("merge-back-button")
+    expect(button().getAttribute("aria-label")).toBe(en.mergedBack)
+    act(() =>
+      stores.contextHandoff.set(() =>
+        [1, 20].map((coveredToSeq, i) => ({
+          id: `handoff-${i}`,
+          workspaceId: "ws_1",
+          threadId: "th_1",
+          targetAgentProfileId: "ag_1",
+          strategy: "fork_delta",
+          version: i + 1,
+          coveredFromSeq: 1,
+          coveredToSeq,
+          omittedMessageIds: [],
+          renderedText: "summary",
+          deliveryStatus: "pending",
+          createdAt: NOW,
+        })),
+      ),
+    )
+    rerender(view("th_1"))
+    rerender(view("fork"))
+    expect(button().hasAttribute("disabled")).toBe(true)
+    act(() =>
+      stores.message.set((prev) => [
+        ...prev,
+        { ...delta, id: "new", sequence: 2 },
+      ]),
+    )
+    expect(button().hasAttribute("disabled")).toBe(false)
+    // A legacy merge has no notice linking the handoff to its source.
+    act(() => {
+      stores.message.set((prev) => prev.filter((m) => m.threadId === "fork"))
+      stores.contextHandoff.set((prev) =>
+        prev.map((h) => ({
+          ...h,
+          renderedText:
+            "Merge-back context from forked thread sibling into th_1.",
+        })),
+      )
+    })
+    expect(button().hasAttribute("disabled")).toBe(false)
+    act(() =>
+      stores.contextHandoff.set((prev) =>
+        prev.map((h) => ({
+          ...h,
+          renderedText: "Merge-back context from forked thread fork into th_1.",
+        })),
+      ),
+    )
+    expect(button().getAttribute("aria-label")).toBe(en.mergedBack)
   })
 
   it("disables merge-back on an empty fork thread and offers a parent back-link", () => {

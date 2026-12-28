@@ -15,7 +15,7 @@ import {
   resolveBootstrap,
 } from "./bootstrap.js"
 import { type ClientKernel, createClientKernel } from "./client-kernel.js"
-import { hydrateStores } from "./hydration.js"
+import { hydrateStores, watchSynchronization } from "./hydration.js"
 import { detectLocale } from "./i18n/index.js"
 import {
   findWorkspaceChannels,
@@ -286,12 +286,10 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
   stores.themeStore.set(initialTheme)
   const bootstrap: DaemonBootstrap | null = resolveBootstrap()
 
-  // Hydrate once per endpoint as soon as the event stream is online.
+  // Initialize plugins once per endpoint and refresh projections on reconnect.
   let hydratedUrl: string | null = null
-  let hydrating = false
   let disposing = Promise.resolve()
   let hydrateGen = 0
-  let lastState: string | null = null
 
   const client = new DaemonRpcClient({
     endpoint: bootstrap ?? { url: "http://127.0.0.1:0", token: "" },
@@ -305,8 +303,6 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
       disposing = Promise.all([disposing, cleanup]).then(() => {})
       kernel.shellLayout.setChromeMode("default")
       hydratedUrl = null
-      hydrating = false
-      lastState = null
       hydratedStore.set(() => false)
       stores.resetEphemeral()
     },
@@ -315,73 +311,67 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
     onEndpointSwitch: (endpoint) => persistEndpoint(endpoint),
   })
 
-  stores.daemon.subscribe(() => {
-    const { endpoint, state } = stores.daemon.getSnapshot()
-    if (state === "online" && lastState !== "online") {
-      stores.themeRevision.set((revision) => revision + 1)
+  watchSynchronization(stores, (url, newSocket) => {
+    if (newSocket) stores.themeRevision.set((revision) => revision + 1)
+    // Keep plugin registrations, navigation and drafts alive on resync.
+    if (hydratedUrl === url) {
+      const gen = hydrateGen
+      void hydrateStores(
+        client,
+        stores,
+        () => gen === hydrateGen,
+        newSocket,
+      ).catch((error) => console.error("Workbench resync failed", error))
+      return
     }
-    if (
-      state === "online" &&
-      endpoint !== null &&
-      lastState !== "online" &&
-      hydratedUrl !== endpoint.url &&
-      !hydrating
-    ) {
-      const gen = ++hydrateGen
-      hydratedUrl = endpoint.url
-      hydrating = true
-      hydratedStore.set(() => false)
-      void Promise.all([
-        disposing,
-        hydrateStores(client, stores, () => gen === hydrateGen),
-      ])
-        .then(() => {
-          if (gen !== hydrateGen) return
-          const restart = consumePluginRestart(endpoint.url)
-          if (restart)
-            kernel.nav.setRoute({ kind: "settings-plugins", restart })
-          // Auto-land on `✦ Main` of the first workspace after initial
-          // hydration so the workbench never opens to a blank sheet.
-          if (kernel.nav.route.getSnapshot() === null) {
-            const workspaces = stores.workspace.getSnapshot()
-            const channels = stores.channel.getSnapshot()
-            const threads = stores.thread.getSnapshot()
-            const firstWorkspace = workspaces[0]
-            const mainChannel = firstWorkspace
-              ? findWorkspaceChannels(channels, firstWorkspace.id).mainChannel
-              : channels.find((ch) => ch.kind === "channel")
-            if (mainChannel) {
-              kernel.nav.setRoute({
-                kind: "channel",
-                channelId: mainChannel.id,
-                threadId: mainRootThreadId(threads, mainChannel.id),
-              })
-            } else {
-              const firstDm = channels.find((ch) => ch.kind === "dm")
-              if (firstDm) {
-                kernel.nav.openThread({ channelId: firstDm.id })
-              }
+    const gen = ++hydrateGen
+    hydratedStore.set(() => false)
+    void Promise.all([
+      disposing,
+      hydrateStores(client, stores, () => gen === hydrateGen, newSocket),
+    ])
+      .then(() => {
+        if (gen !== hydrateGen) return
+        hydratedUrl = url
+        const restart = consumePluginRestart(url)
+        if (restart) kernel.nav.setRoute({ kind: "settings-plugins", restart })
+        // Auto-land on `✦ Main` of the first workspace after initial
+        // hydration so the workbench never opens to a blank sheet.
+        if (kernel.nav.route.getSnapshot() === null) {
+          const workspaces = stores.workspace.getSnapshot()
+          const channels = stores.channel.getSnapshot()
+          const threads = stores.thread.getSnapshot()
+          const firstWorkspace = workspaces[0]
+          const mainChannel = firstWorkspace
+            ? findWorkspaceChannels(channels, firstWorkspace.id).mainChannel
+            : channels.find((ch) => ch.kind === "channel")
+          if (mainChannel) {
+            kernel.nav.setRoute({
+              kind: "channel",
+              channelId: mainChannel.id,
+              threadId: mainRootThreadId(threads, mainChannel.id),
+            })
+          } else {
+            const firstDm = channels.find((ch) => ch.kind === "dm")
+            if (firstDm) {
+              kernel.nav.openThread({ channelId: firstDm.id })
             }
           }
-          return loadClientPlugins(
-            kernel,
-            client,
-            stores,
-            () => gen === hydrateGen,
-          ).finally(() => {
-            if (gen === hydrateGen) hydratedStore.set(() => true)
-          })
+        }
+        return loadClientPlugins(
+          kernel,
+          client,
+          stores,
+          () => gen === hydrateGen,
+        ).finally(() => {
+          if (gen === hydrateGen) hydratedStore.set(() => true)
         })
-        .catch(() => {
-          if (gen !== hydrateGen) return
-          hydratedUrl = null
-        })
-        .finally(() => {
-          if (gen !== hydrateGen) return
-          hydrating = false
-        })
-    }
-    lastState = state
+      })
+      .catch((error) => {
+        if (gen !== hydrateGen) return
+        hydratedUrl = null
+        console.error("Workbench initialization failed", error)
+      })
   })
 
   if (bootstrap) {

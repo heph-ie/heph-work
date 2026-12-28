@@ -25,6 +25,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react"
@@ -60,6 +61,7 @@ import { ChildWorktreeCards } from "./ChildWorktreeCards.js"
 import { DelegatedTaskRows } from "./DelegatedTaskRows.js"
 import { HandoffStrip } from "./HandoffStrip.js"
 import { SlotMount } from "./SlotMount.js"
+import { noticeClass, SystemNoticeRow } from "./SystemNoticeRow.js"
 import { WorkLog } from "./WorkLog.js"
 
 function statusOfTurn(turn: Turn | undefined): StatusKind | null {
@@ -369,9 +371,7 @@ function TurnTails({
     triggerSequence,
     agentProfileId,
   })
-  const ordered = events
-    .filter((event) => event.turnId === id)
-    .sort((a, b) => a.sequence - b.sequence)
+  const ordered = events.toSorted((a, b) => a.sequence - b.sequence)
   return tails.map(({ id, component: Tail }) => (
     <TailBoundary key={id}>
       <Tail turn={snapshot} events={structuredClone(ordered)} />
@@ -721,7 +721,7 @@ function AssistantRow({
   message,
   turn,
   turnEvents,
-  messages,
+  messageById,
   artifacts,
   agents,
   leadAgentId,
@@ -736,7 +736,7 @@ function AssistantRow({
   gates: readonly DecisionGate[]
   markdownOptions: MarkdownOptions
   turnEvents: readonly TurnEvent[]
-  messages: readonly Message[]
+  messageById: ReadonlyMap<string, Message>
   artifacts: readonly ArtifactRef[]
   agents: readonly AgentProfile[]
   leadAgentId?: string
@@ -880,11 +880,12 @@ function AssistantRow({
     )
       ? authCommandForProvider(agent?.providerId)
       : null
+  const trigger = turn?.triggerMessageId
+    ? messageById.get(turn.triggerMessageId)
+    : undefined
   const triggerMessage =
-    turn?.status === "failed" && turn.triggerMessageId
-      ? messages.find(
-          (m) => m.id === turn.triggerMessageId && m.authorType === "human",
-        )
+    turn?.status === "failed" && trigger?.authorType === "human"
+      ? trigger
       : undefined
 
   return (
@@ -1276,9 +1277,6 @@ function parseMergeBackSystemNotice(body: string): {
   }
 }
 
-const noticeClass =
-  "flex min-w-0 items-center justify-center gap-2 text-[12px] text-ink-muted before:h-[0.5px] before:flex-1 before:bg-hairline after:h-[0.5px] after:flex-1 after:bg-hairline"
-
 function SystemMessageRow({
   message,
   delegationNotice,
@@ -1438,6 +1436,109 @@ function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
     current = current.parentElement
   }
   return null
+}
+
+function projectTimeline(
+  messages: readonly Message[],
+  threadTurns: readonly Turn[],
+) {
+  const threadMessages = messages.toSorted((a, b) => a.sequence - b.sequence)
+  const messageById = new Map(threadMessages.map((m) => [m.id, m]))
+  const replies = Map.groupBy(
+    threadMessages.filter((m) => m.authorType === "agent"),
+    (m) => m.agentProfileId,
+  )
+  const previousHop = new Map<string, Message>()
+  const chains = new Map<string | undefined, Map<number, Message>>()
+  for (const message of threadMessages) {
+    if (message.authorType !== "agent") continue
+    const chain =
+      chains.get(message.rootRequestId) ?? new Map<number, Message>()
+    const source = chain.get(message.hopCount - 1)
+    if (source) previousHop.set(message.id, source)
+    chain.set(message.hopCount, message)
+    chains.set(message.rootRequestId, chain)
+  }
+
+  // Preserve turn order and direct matches, including failed and cancelled turns.
+  const turnByMessageId = new Map<string, Turn>()
+  for (const turn of threadTurns) {
+    const direct = turn.triggerMessageId
+      ? messageById.get(turn.triggerMessageId)
+      : undefined
+    if (
+      direct?.authorType === "agent" &&
+      direct.agentProfileId === turn.agentProfileId &&
+      !turnByMessageId.has(direct.id)
+    ) {
+      turnByMessageId.set(direct.id, turn)
+      continue
+    }
+    if (turn.status === "cancelled" || turn.status === "failed") continue
+    const candidates = replies.get(turn.agentProfileId)
+    if (!candidates) continue
+    // Find the first reply strictly after this trigger.
+    let start = 0
+    let end = candidates.length
+    while (start < end) {
+      const mid = Math.floor((start + end) / 2)
+      if (candidates[mid].sequence <= turn.triggerSequence) start = mid + 1
+      else end = mid
+    }
+    while (
+      start < candidates.length &&
+      turnByMessageId.has(candidates[start].id)
+    )
+      start++
+    if (start < candidates.length)
+      turnByMessageId.set(candidates[start].id, turn)
+  }
+
+  const claimedTurns = new Set<Turn>(turnByMessageId.values())
+  const unclaimedTurns = threadTurns
+    .filter((turn) => !claimedTurns.has(turn))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  const messageBySeq = new Map<number, Message>(
+    threadMessages.map((m) => [m.sequence, m]),
+  )
+  const anchoredTurnsByMessageId = new Map<string, Turn[]>()
+  const trailingUnclaimedTurns: Turn[] = []
+  for (const turn of unclaimedTurns) {
+    const anchor =
+      (turn.triggerMessageId
+        ? messageById.get(turn.triggerMessageId)
+        : undefined) ??
+      (turn.triggerSequence > 0
+        ? messageBySeq.get(turn.triggerSequence)
+        : undefined)
+    if (anchor) {
+      const bucket = anchoredTurnsByMessageId.get(anchor.id)
+      if (bucket) {
+        bucket.push(turn)
+      } else {
+        anchoredTurnsByMessageId.set(anchor.id, [turn])
+      }
+    } else {
+      trailingUnclaimedTurns.push(turn)
+    }
+  }
+  let latestAssistant: Turn | Message | undefined
+  for (const message of threadMessages) {
+    if (message.authorType === "agent") latestAssistant = message
+    latestAssistant =
+      anchoredTurnsByMessageId.get(message.id)?.at(-1) ?? latestAssistant
+  }
+  latestAssistant = trailingUnclaimedTurns.at(-1) ?? latestAssistant
+  return {
+    threadMessages,
+    threadTurns,
+    messageById,
+    turnByMessageId,
+    previousHop,
+    anchoredTurnsByMessageId,
+    trailingUnclaimedTurns,
+    latestAssistant,
+  }
 }
 
 /**
@@ -1608,9 +1709,9 @@ export function TurnStream({
     setStreamWidth(Math.min(maxAvailable, Math.max(STREAM_WIDTH_MIN, next)))
   }
   const agents = useStore(stores.agent)
-  const messages = useStore(stores.message)
-  const turns = useStore(stores.turn)
-  const turnEvents = useStore(stores.turnEvent)
+  const messages = useStore(stores.messagesByThreadId)
+  const turns = useStore(stores.turnsByThreadId)
+  const turnEvents = useStore(stores.turnEventsByTurnId)
   const threads = useStore(stores.thread)
   const [disclosure] = useState(() => new Map<string, boolean>())
   const channel = useStore(stores.channel).find(
@@ -1630,9 +1731,20 @@ export function TurnStream({
   const allDelegatedQuestions = useStore(stores.delegatedQuestion)
   const bottomRef = useRef<HTMLDivElement>(null)
 
-  const threadMessages = messages
-    .filter((m) => m.threadId === threadId)
-    .sort((a, b) => a.sequence - b.sequence)
+  const {
+    threadMessages,
+    threadTurns,
+    messageById,
+    turnByMessageId,
+    previousHop,
+    anchoredTurnsByMessageId,
+    trailingUnclaimedTurns,
+    latestAssistant,
+  } = useMemo(
+    () =>
+      projectTimeline(messages.get(threadId) ?? [], turns.get(threadId) ?? []),
+    [messages, turns, threadId],
+  )
   // Keep command cards beside the last visible message without changing
   // canonical sequence numbers or the trigger lookup for agent replies.
   const streamEntries: (Message | CommandResultMessage)[] = [
@@ -1640,7 +1752,6 @@ export function TurnStream({
     ...commandResults,
   ]
   streamEntries.sort((a, b) => a.sequence - b.sequence)
-  const threadTurns = turns.filter((turn) => turn.threadId === threadId)
   const latestCompletedTurnId = [...threadTurns]
     .filter((tr) => tr.status === "completed")
     .sort((a, b) =>
@@ -1684,80 +1795,7 @@ export function TurnStream({
             th.relationshipToParent !== "fork",
         )
 
-  // Associate each turn with the agent reply it produced.
-  const claimed = new Set<string>()
-  const turnByMessageId = new Map<string, Turn>()
-  for (const turn of threadTurns) {
-    const direct = threadMessages.find(
-      (m) =>
-        m.authorType === "agent" &&
-        m.id === turn.triggerMessageId &&
-        m.agentProfileId === turn.agentProfileId &&
-        !claimed.has(m.id),
-    )
-    if (direct) {
-      claimed.add(direct.id)
-      turnByMessageId.set(direct.id, turn)
-      continue
-    }
-    if (turn.status === "cancelled" || turn.status === "failed") {
-      continue
-    }
-    const reply = threadMessages.find(
-      (m) =>
-        m.authorType === "agent" &&
-        !claimed.has(m.id) &&
-        m.agentProfileId === turn.agentProfileId &&
-        m.sequence > turn.triggerSequence,
-    )
-    if (reply) {
-      claimed.add(reply.id)
-      turnByMessageId.set(reply.id, turn)
-    }
-  }
-
-  const claimedTurns = new Set<Turn>(turnByMessageId.values())
-  const unclaimedTurns = threadTurns
-    .filter((turn) => !claimedTurns.has(turn))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-  const messageById = new Map<string, Message>(
-    threadMessages.map((m) => [m.id, m]),
-  )
-  const messageBySeq = new Map<number, Message>(
-    threadMessages.map((m) => [m.sequence, m]),
-  )
-  const anchoredTurnsByMessageId = new Map<string, Turn[]>()
-  const trailingUnclaimedTurns: Turn[] = []
-  for (const turn of unclaimedTurns) {
-    const anchor =
-      (turn.triggerMessageId
-        ? messageById.get(turn.triggerMessageId)
-        : undefined) ??
-      (turn.triggerSequence > 0
-        ? messageBySeq.get(turn.triggerSequence)
-        : undefined)
-    if (anchor) {
-      const bucket = anchoredTurnsByMessageId.get(anchor.id)
-      if (bucket) {
-        bucket.push(turn)
-      } else {
-        anchoredTurnsByMessageId.set(anchor.id, [turn])
-      }
-    } else {
-      trailingUnclaimedTurns.push(turn)
-    }
-  }
-  let latestAssistant: Turn | Message | undefined
-  for (const message of threadMessages) {
-    if (message.authorType === "agent") latestAssistant = message
-    latestAssistant =
-      anchoredTurnsByMessageId.get(message.id)?.at(-1) ?? latestAssistant
-  }
-  latestAssistant = trailingUnclaimedTurns.at(-1) ?? latestAssistant
-  const renderedTurnIds = new Set<string>([
-    ...[...claimedTurns].map((turn) => turn.id),
-    ...unclaimedTurns.map((turn) => turn.id),
-  ])
+  const renderedTurnIds = new Set(threadTurns.map((turn) => turn.id))
   const tasksByTurnId = new Map<string, DelegatedTask[]>()
   const orphanDelegatedTasks: DelegatedTask[] = []
   for (const task of delegatedTasks) {
@@ -1919,7 +1957,11 @@ export function TurnStream({
 
   // Auto-scroll on thread switch, new human message, or streaming updates
   // ONLY when the user is still anchored at the bottom.
-  const scrollSignal = `${threadId}:${commandResults.length}:${threadMessages.length}:${threadTurns.length}:${turnEvents.length}:${delegatedTasks.length}`
+  const eventCount = threadTurns.reduce(
+    (count, turn) => count + (turnEvents.get(turn.id)?.length ?? 0),
+    0,
+  )
+  const scrollSignal = `${threadId}:${commandResults.length}:${threadMessages.length}:${threadTurns.length}:${eventCount}:${delegatedTasks.length}`
   // biome-ignore lint/correctness/useExhaustiveDependencies: scrollToBottom reads refs directly
   useEffect(() => {
     void scrollSignal
@@ -1943,7 +1985,7 @@ export function TurnStream({
 
   const childCards = legacyChildThreads.map((child) => {
     const worktree = worktrees.find((wt) => wt.id === child.worktreeId)
-    const childTurn = turns.filter((tr) => tr.threadId === child.id).at(-1)
+    const childTurn = turns.get(child.id)?.at(-1)
     const childAgent = childTurn
       ? agents.find((a) => a.id === childTurn.agentProfileId)
       : undefined
@@ -2074,15 +2116,16 @@ export function TurnStream({
                         channelId={channelId}
                         isSubagent={isSubagent}
                         leadAgentId={visibleLead}
-                        messages={threadMessages}
+                        messageById={messageById}
                         turn={anchoredTurn}
-                        turnEvents={turnEvents.filter(
-                          (event) => event.turnId === anchoredTurn.id,
-                        )}
+                        turnEvents={turnEvents.get(anchoredTurn.id) ?? []}
                         workspaceId={workspaceId}
                         worktreePath={worktreePath}
                       />
-                      <TurnTails turn={anchoredTurn} events={turnEvents} />
+                      <TurnTails
+                        turn={anchoredTurn}
+                        events={turnEvents.get(anchoredTurn.id) ?? []}
+                      />
                       {anchoredTasks && anchoredTasks.length > 0 ? (
                         <DelegatedTaskRows
                           agents={agents}
@@ -2097,6 +2140,22 @@ export function TurnStream({
                 })
               : null
 
+          if (message.notice) {
+            return (
+              <Fragment key={message.id}>
+                <div data-entry-key={message.id}>
+                  <SystemNoticeRow
+                    notice={message.notice}
+                    agents={agents}
+                    threads={threads}
+                    tasks={allDelegatedTasks}
+                    channelId={channelId ?? channel?.id}
+                  />
+                </div>
+                {renderAnchored()}
+              </Fragment>
+            )
+          }
           const decision = gateDecision(message)
           if (decision === "permission") {
             const anchored = renderAnchored()
@@ -2165,17 +2224,9 @@ export function TurnStream({
             message.hopCount > 0
               ? trigger?.authorType === "agent" && trigger.id !== message.id
                 ? trigger
-                : threadMessages.findLast(
-                    (m) =>
-                      m.sequence < message.sequence &&
-                      m.authorType === "agent" &&
-                      m.rootRequestId === message.rootRequestId &&
-                      m.hopCount === message.hopCount - 1,
-                  )
+                : previousHop.get(message.id)
               : undefined
-          const events = turn
-            ? turnEvents.filter((event) => event.turnId === turn.id)
-            : []
+          const events = turn ? (turnEvents.get(turn.id) ?? []) : []
           const turnTasks = turn ? tasksByTurnId.get(turn.id) : undefined
           return (
             <div
@@ -2197,7 +2248,7 @@ export function TurnStream({
                 />
               ) : null}
               <AssistantRow
-                messages={threadMessages}
+                messageById={messageById}
                 disclosure={disclosure}
                 latest={latestAssistant === message}
                 latestCompleted={turn?.id === latestCompletedTurnId}
@@ -2247,15 +2298,13 @@ export function TurnStream({
                 channelId={channelId}
                 isSubagent={isSubagent}
                 leadAgentId={visibleLead}
-                messages={threadMessages}
+                messageById={messageById}
                 turn={turn}
-                turnEvents={turnEvents.filter(
-                  (event) => event.turnId === turn.id,
-                )}
+                turnEvents={turnEvents.get(turn.id) ?? []}
                 workspaceId={workspaceId}
                 worktreePath={worktreePath}
               />
-              <TurnTails turn={turn} events={turnEvents} />
+              <TurnTails turn={turn} events={turnEvents.get(turn.id) ?? []} />
               {turnTasks && turnTasks.length > 0 ? (
                 <DelegatedTaskRows
                   agents={agents}
