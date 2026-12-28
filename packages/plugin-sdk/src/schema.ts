@@ -134,6 +134,17 @@ const declaration = z.strictObject({
   pairLabelZh: text.optional(),
   path,
 })
+export const HephPluginPermissionSchema = z.enum([
+  "http",
+  "ws",
+  "rpc",
+  "commands",
+  "mcp",
+  "storage",
+  "artifacts",
+  "gates",
+  "ui",
+])
 export const HephPluginManifestSchema = z
   .strictObject({
     ...metadata,
@@ -143,21 +154,9 @@ export const HephPluginManifestSchema = z
     homepage: z.url().optional(),
     host: path.optional(),
     client: path.optional(),
+    styles: z.array(path).optional(),
     themes: z.array(declaration).optional(),
-    permissions: z
-      .array(
-        z.enum([
-          "http",
-          "rpc",
-          "commands",
-          "mcp",
-          "storage",
-          "artifacts",
-          "gates",
-          "ui",
-        ]),
-      )
-      .optional(),
+    permissions: z.array(HephPluginPermissionSchema).optional(),
   })
   .refine((m) => m.kind !== "theme" || !!m.themes?.length, {
     path: ["themes"],

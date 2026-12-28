@@ -52,6 +52,13 @@
       "type": "string",
       "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
     },
+    "styles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+      }
+    },
     "themes": {
       "type": "array",
       "items": {
@@ -100,6 +107,7 @@
         "type": "string",
         "enum": [
           "http",
+          "ws",
           "rpc",
           "commands",
           "mcp",

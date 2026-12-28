@@ -1,12 +1,16 @@
-import { expect, it } from "vitest"
+import { expect, expectTypeOf, it } from "vitest"
 import { z } from "zod"
 import jsonSchema from "../schemas/heph-plugin.v1.schema.json" with {
   type: "json",
 }
 import {
   ALLOWED_THEME_CSS_TOKENS,
+  type ClientPluginEntry,
   defineClientPlugin,
   defineHostPlugin,
+  type HttpRouteResponse,
+  type ResourcePriority,
+  type UiMount,
 } from "./index.js"
 import {
   ALLOWED_TERMINAL_THEME_KEYS,
@@ -178,4 +182,112 @@ it("preserves typed plugin entry points without executing them", () => {
   )
   expect(host.name).toBe("test")
   expect(client).toBeTypeOf("function")
+})
+
+const hybrid = { ...plugin, kind: "hybrid", host, client }
+it("preserves stylesheet order and accepts ws with other permissions", () => {
+  const value = {
+    ...hybrid,
+    styles: ["dist/client.css", "./themes/base.css"],
+    permissions: ["rpc", "ws", "ui"],
+  }
+  expect(manifest.parse(value)).toEqual(value)
+  expect(
+    manifest.safeParse({ ...value, permissions: ["ws", "unknown"] }).success,
+  ).toBe(false)
+})
+it.each([
+  "",
+  "../escape.css",
+  "dist/../escape.css",
+  "/absolute.css",
+  "C:/absolute.css",
+  "..\\escape.css",
+  "%2e%2e/escape.css",
+])("rejects unsafe stylesheet %j", (path) => {
+  expect(
+    manifest.safeParse({ ...hybrid, styles: ["valid.css", path] }).success,
+  ).toBe(false)
+})
+it("exposes v1.1 host and client contracts through the package entry", () => {
+  expectTypeOf<HttpRouteResponse["body"]>().toEqualTypeOf<
+    string | Uint8Array | undefined
+  >()
+  expectTypeOf<HttpRouteResponse["stream"]>().toEqualTypeOf<
+    AsyncIterable<Uint8Array> | undefined
+  >()
+  expectTypeOf<HttpRouteResponse["filePath"]>().toEqualTypeOf<
+    string | undefined
+  >()
+  expectTypeOf<ClientPluginEntry["styles"]>().toEqualTypeOf<
+    string[] | undefined
+  >()
+  expectTypeOf<ResourcePriority>().toEqualTypeOf<
+    "extension" | "builtin" | "fallback"
+  >()
+  defineClientPlugin((ctx) => {
+    const mount: UiMount = () => {}
+    const run = () => ctx.nav.openStart()
+    ctx.ui.register("inspectorTab", {
+      id: "files",
+      title: "Files",
+      priority: "builtin",
+      patterns: ["*.md"],
+      canOpen: (uri) => uri.endsWith(".md"),
+      hasDot: (s) => s.agents.length > 0,
+      mount,
+    })
+    ctx.ui.register("bottomPanel", {
+      id: "logs",
+      title: "Logs",
+      visibleWhen: "thread",
+      mount(node, params) {
+        node.title = String(params?.title)
+      },
+    })
+    ctx.ui.register("rightEdgeAction", {
+      id: "toggle",
+      title: "Toggle",
+      iconMount: mount,
+      onClick: () => ctx.bottomPanel.toggle("logs"),
+    })
+    ctx.ui.register("projectMenuItem", {
+      id: "project",
+      getItems: ({ workspaceId }) => [
+        { id: workspaceId, label: "Start", onSelect: run },
+      ],
+    })
+    ctx.ui.register("command", {
+      id: "start",
+      label: "Start",
+      when: (s) => !!s.activeThread,
+      run,
+    })
+    ctx.ui.register("keybinding", {
+      id: "start",
+      chord: "Mod+j",
+      when: "thread",
+      run,
+    })
+    ctx.ui.register("slashCommand", {
+      id: "open",
+      name: "open",
+      description: "Open",
+      run: ({ args }) => {
+        expectTypeOf(ctx.inspector.openResource(args)).toEqualTypeOf<boolean>()
+      },
+    })
+    expectTypeOf(ctx.ws.open("/logs", { id: "1" })).toEqualTypeOf<WebSocket>()
+    expectTypeOf(ctx.actions.invoke<string>("read")).toEqualTypeOf<
+      Promise<string | undefined>
+    >()
+    const s = ctx.workbench.getSnapshot()
+    expectTypeOf(s.activeWorktreePath).toEqualTypeOf<string | null>()
+    ctx.events.subscribe((event) =>
+      ctx.toast.show({
+        title: event.type,
+        description: ctx.resourceUrl("/logs"),
+      }),
+    )
+  })
 })

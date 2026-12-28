@@ -22,6 +22,8 @@ export interface HttpRouteResponse {
   status: number
   headers?: Record<string, string>
   body?: string | Uint8Array
+  stream?: AsyncIterable<Uint8Array>
+  filePath?: string
 }
 export interface RpcMethodSpec {
   method: string
@@ -75,6 +77,7 @@ export interface ClientPluginEntry {
   id: string
   /** Absolute path or daemon-relative URL of the loadable ES module. */
   url: string
+  styles?: string[]
   /** Opaque config handed to the mounted component as plugin config. */
   config?: unknown
 }
@@ -130,10 +133,11 @@ export interface HephHostContext {
   logger(message: string, error?: unknown): void
   reportHealth(update: Partial<PluginRuntimeHealth>): void
 }
+type HostCleanup = () => void | Promise<void>
 type HostApply = (
   ctx: HephHostContext,
   config?: unknown,
-) => void | Promise<void>
+) => void | HostCleanup | Promise<void> | Promise<HostCleanup | undefined>
 export type HephHostPlugin = HostApply | { name?: string; apply: HostApply }
 export function defineHostPlugin<T extends HephHostPlugin>(plugin: T): T {
   return plugin

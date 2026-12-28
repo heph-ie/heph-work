@@ -1,7 +1,9 @@
 import type {
+  AgentProfile,
   Channel,
   Message,
   PluginRuntimeHealth,
+  StoreDomainEvent,
   Turn,
   TurnEvent,
   Workspace,
@@ -13,6 +15,22 @@ export interface ReadonlyWorkbenchSnapshot {
   readonly activeWorkspaceId: string | null
   readonly activeChannelId: string | null
   readonly activeThreadId: string | null
+  readonly activeThread: Readonly<{
+    id: string
+    channelId: string
+    title?: string
+    repoPath?: string
+    worktreeId?: string
+  }> | null
+  readonly activeWorktreePath: string | null
+  readonly agents: readonly Readonly<AgentProfile>[]
+  readonly preferences: Readonly<{
+    monoFontSize: number
+    terminalShell: string
+    density: string
+  }>
+  readonly activeTerminalTheme: Readonly<Record<string, string>>
+  readonly daemon: Readonly<{ state: string; url: string }>
   readonly workspaces: readonly Readonly<Workspace>[]
   readonly channels: readonly Readonly<Channel>[]
   readonly activeTurns: readonly Readonly<Turn>[]
@@ -84,9 +102,85 @@ export interface MainViewSpec extends LabeledSlot {
   mount: UiMount
 }
 
+export type ResourcePriority = "extension" | "builtin" | "fallback"
+
+type PanelMount = (
+  container: HTMLElement,
+  params?: Record<string, unknown>,
+) => ReturnType<UiMount>
+
 export interface InspectorTabSpec extends LabeledSlot {
   title: string
-  mount: UiMount
+  kind?: string
+  keepAlive?: boolean
+  customHeader?: boolean
+  patterns?: readonly string[]
+  priority?: ResourcePriority
+  canOpen?: (uri: string) => boolean
+  isVisible?: (snapshot: ReadonlyWorkbenchSnapshot) => boolean
+  hasDot?: (snapshot: ReadonlyWorkbenchSnapshot) => boolean
+  mount: PanelMount
+}
+
+export interface BottomPanelSpec extends UiSlotBase {
+  title: string
+  defaultHeight?: number
+  minHeight?: number
+  maxHeight?: number
+  keepAlive?: boolean
+  visibleWhen?: "thread" | "always"
+  mount: PanelMount
+}
+
+export interface RightEdgeActionSpec extends LabeledSlot {
+  title: string
+  testId?: string
+  iconMount: UiMount
+  getActive?: () => boolean
+  isVisible?: (snapshot: ReadonlyWorkbenchSnapshot) => boolean
+  onClick: () => void
+}
+
+export interface ProjectMenuItemSpec extends UiSlotBase {
+  getItems: (ctx: {
+    workspaceId: string
+    threadId?: string
+    rootPath?: string
+  }) => readonly {
+    id: string
+    label: string
+    description?: string
+    disabled?: boolean
+    onSelect: () => void | Promise<void>
+  }[]
+}
+
+export interface ClientCommandSpec extends UiSlotBase {
+  label: string
+  description?: string
+  shortcut?: string
+  keywords?: readonly string[]
+  when?: (snapshot: ReadonlyWorkbenchSnapshot) => boolean
+  run: () => void | Promise<void>
+}
+
+export interface KeybindingSpec extends UiSlotBase {
+  chord: string
+  when?: "always" | "thread"
+  allowInInput?: boolean
+  run: () => void | Promise<void>
+}
+
+export interface ClientSlashCommandSpec extends UiSlotBase {
+  name: string
+  description: string
+  usage?: string
+  run: (input: {
+    args: string
+    workspaceId: string | null
+    channelId: string | null
+    threadId: string | null
+  }) => void | Promise<void>
 }
 
 /**
@@ -158,6 +252,12 @@ export interface UiSlotRegistry {
   topbarPill: TopbarPillSpec
   mainView: MainViewSpec
   inspectorTab: InspectorTabSpec
+  bottomPanel: BottomPanelSpec
+  rightEdgeAction: RightEdgeActionSpec
+  projectMenuItem: ProjectMenuItemSpec
+  command: ClientCommandSpec
+  keybinding: KeybindingSpec
+  slashCommand: ClientSlashCommandSpec
   composerAction: ComposerActionSpec
   turnTail: UiSlotBase & {
     component: (props: {
@@ -179,6 +279,42 @@ export interface HephClientContext {
   ui: { register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void }
   workbench: ReadonlyWorkbenchReader
   rpc: { call<T = unknown>(method: string, params?: unknown): Promise<T> }
+  inspector: {
+    openTab(tabIdOrKind: string, params?: Record<string, unknown>): void
+    openResource(uri: string, params?: Record<string, unknown>): boolean
+    close(): void
+    getState(): { tabId: string; params?: Record<string, unknown> } | null
+    subscribe(listener: () => void): () => void
+  }
+  bottomPanel: {
+    open(panelId: string, params?: Record<string, unknown>): void
+    toggle(panelId: string, params?: Record<string, unknown>): void
+    close(): void
+    isOpen(panelId?: string): boolean
+    subscribe(listener: () => void): () => void
+  }
+  actions: {
+    register(
+      name: string,
+      handler: (payload?: unknown) => unknown | Promise<unknown>,
+    ): () => void
+    invoke<T = unknown>(name: string, payload?: unknown): Promise<T | undefined>
+  }
+  ws: { open(path: string, query?: Record<string, string>): WebSocket }
+  resourceUrl(path: string): string
+  events: { subscribe(listener: (event: StoreDomainEvent) => void): () => void }
+  toast: {
+    show(input: {
+      title: string
+      description?: string
+      tone?: "info" | "done" | "warn" | "fail"
+    }): void
+  }
+  nav: {
+    openThread(channelId: string, threadId?: string): void
+    openStart(): void
+    openSettings(page?: string): void
+  }
   readonly runtime: Readonly<
     Record<
       "react" | "jsxRuntime" | "reactDOM" | "reactDOMClient" | "ui" | "icons",
