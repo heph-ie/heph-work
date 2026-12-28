@@ -10,14 +10,12 @@ import type {
   DelegatedTask,
   MemberSession,
   Message,
-  StoreDomainEvent,
   Thread,
   Turn,
   TurnEvent,
   Workspace,
   Worktree,
 } from "@heph/protocol"
-import { transitionOutbox } from "@heph/protocol"
 import type { EffectLane, EffectWorkerPool } from "./effect-worker.js"
 import {
   type EffectHandler,
@@ -40,13 +38,12 @@ import {
   mapWorktree,
   Orchestrator,
   StatementCache,
-  updateOutbox,
 } from "./orchestrator.js"
 
 type ReadRow = Record<string, unknown>
 
 export class OutboxRepo {
-  constructor(private readonly cache: StatementCache) {}
+  constructor(private readonly orchestrator: Orchestrator) {}
 
   listPending(lane?: EffectLane): Array<{
     id: string
@@ -58,12 +55,12 @@ export class OutboxRepo {
   }> {
     const rows = (
       lane
-        ? this.cache
+        ? this.orchestrator
             .sql(
               "SELECT * FROM outbox_effects WHERE status = 'pending' AND lane = ?",
             )
             .all(lane)
-        : this.cache
+        : this.orchestrator
             .sql("SELECT * FROM outbox_effects WHERE status = 'pending'")
             .all()
     ) as ReadRow[]
@@ -78,45 +75,29 @@ export class OutboxRepo {
   }
 
   recoverStaleDispatched(): number {
-    const next = transitionOutbox("dispatched", { type: "recover_stale" })
-    if (next.kind !== "accepted") return 0
-    return Number(
-      this.cache
-        .sql(
-          "UPDATE outbox_effects SET status = ?, dispatched_at = NULL WHERE status = 'dispatched'",
-        )
-        .run(next.state).changes,
-    )
+    return this.orchestrator.dispatch<number>({ type: "outbox.recover" }).value
   }
-  markDispatched(id: string): void {
-    updateOutbox(this.cache, id, { type: "dispatch" })
+  markDispatched(id: string): string | undefined {
+    return this.orchestrator.dispatch<string | undefined>({
+      type: "outbox.claim",
+      id,
+    }).value
   }
-  markDone(id: string): void {
-    updateOutbox(this.cache, id, { type: "succeed" })
+  markCompleted(id: string, claimId: string): boolean {
+    return this.orchestrator.dispatch<boolean>({
+      type: "outbox.settle",
+      id,
+      claimId,
+    }).value
   }
-  markFailed(id: string, error: unknown): void {
-    updateOutbox(this.cache, id, { type: "fail" }, error)
+  markFailed(id: string, claimId: string, error: unknown): boolean {
+    return this.orchestrator.dispatch<boolean>({
+      type: "outbox.settle",
+      id,
+      claimId,
+      error: error instanceof Error ? error.message : String(error),
+    }).value
   }
-}
-
-// Reuse the orchestrator's event sequence and publish only after commit.
-function mutate<T>(
-  store: HephStore,
-  run: (events: StoreDomainEvent[], event: Orchestrator["event"]) => T,
-): T {
-  const events: StoreDomainEvent[] = []
-  store.db.exec("BEGIN IMMEDIATE")
-  let result: T
-  try {
-    // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for this private transaction helper.
-    result = run(events, store.orchestrator["event"].bind(store.orchestrator))
-    store.db.exec("COMMIT")
-  } catch (error) {
-    store.db.exec("ROLLBACK")
-    throw error
-  }
-  for (const event of events) store.events.emit(event)
-  return result
 }
 
 export class WorkspacesRepo {
@@ -139,26 +120,10 @@ export class WorkspacesRepo {
   }
 
   delete(workspaceId: string) {
-    return mutate(this.store, (events, event) => {
-      if (!this.get(workspaceId))
-        throw new Error(`Workspace ${workspaceId} not found`)
-      const rows = this.store
-        .sql("SELECT id FROM threads WHERE workspace_id = ?")
-        .all(workspaceId)
-      this.store.orchestrator.deleteThreads(rows.map((row) => String(row.id)))
-      this.store
-        .sql(`DELETE FROM channel_members WHERE channel_id IN
-        (SELECT id FROM channels WHERE workspace_id = ?)`)
-        .run(workspaceId)
-      for (const table of ["channels", "worktrees", "agent_profiles"]) {
-        this.store
-          .sql(`DELETE FROM ${table} WHERE workspace_id = ?`)
-          .run(workspaceId)
-      }
-      this.store.sql("DELETE FROM workspaces WHERE id = ?").run(workspaceId)
-      events.push(event("workspace.deleted", workspaceId, { workspaceId }))
-      return { deletedWorkspaceId: workspaceId }
-    })
+    return this.store.orchestrator.dispatch<{ deletedWorkspaceId: string }>({
+      type: "workspace.delete",
+      workspaceId,
+    }).value
   }
 
   get(id: string): Workspace | undefined {
@@ -275,27 +240,10 @@ export class AgentsRepo {
   }
 
   archive(id: string): AgentProfile {
-    return mutate(this.store, (events, event) => {
-      // Apply the existing lead guard and membership changes in this transaction.
-      // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for this private transaction helper.
-      const outcome = this.store.orchestrator["apply"]({
-        type: "agent.archive",
-        id,
-      })
-      events.push(...outcome.events)
-      const rows = this.store
-        .sql(`UPDATE threads SET active_agent_profile_id = (
-        SELECT a.id FROM channels c JOIN agent_profiles a ON a.id = c.lead_agent_id
-        WHERE c.id = threads.channel_id AND a.archived_at IS NULL
-      ) WHERE active_agent_profile_id = ?
-        AND relationship_to_parent IS NOT 'subagent' RETURNING *`)
-        .all(id)
-      for (const row of rows) {
-        const thread = mapThread(row)
-        events.push(event("thread.updated", thread.workspaceId, { thread }))
-      }
-      return outcome.value as AgentProfile
-    })
+    return this.store.orchestrator.dispatch<AgentProfile>({
+      type: "agent.archive",
+      id,
+    }).value
   }
 
   remove(id: string): AgentProfile {
@@ -494,61 +442,14 @@ export class ThreadsRepo {
   }
 
   delete(threadId: string) {
-    return mutate(this.store, (events, event) => {
-      const thread = this.get(threadId)
-      if (!thread) throw new Error(`Thread ${threadId} not found`)
-      if (
-        !thread.parentThreadId &&
-        this.store.channels.get(thread.channelId)?.kind === "channel" &&
-        this.store
-          .sql(`SELECT id FROM threads WHERE channel_id = ?
-          ORDER BY created_at, rowid LIMIT 1`)
-          .get(thread.channelId)?.id === threadId
-      )
-        throw new Error("Cannot delete the main root thread")
-
-      const rows = this.store
-        .sql(`WITH RECURSIVE subtree(id) AS (
-        SELECT ? UNION SELECT t.id FROM threads t JOIN subtree s
-          ON t.parent_thread_id = s.id
-      ) SELECT * FROM threads WHERE id IN subtree`)
-        .all(threadId)
-        .map(mapThread)
-      const ids = rows.map((row) => row.id)
-      const candidates = new Set(
-        rows.flatMap((row) => (row.worktreeId ? [row.worktreeId] : [])),
-      )
-      for (const task of this.store
-        .sql(`SELECT worktree_id FROM delegated_tasks
-        WHERE child_thread_id IN (SELECT value FROM json_each(?))
-        AND worktree_id IS NOT NULL`)
-        .all(JSON.stringify(ids))) {
-        candidates.add(String(task.worktree_id))
-      }
-      this.store.orchestrator.deleteThreads(ids)
-      const worktreeIds = [...candidates].filter((id) =>
-        this.store
-          .sql(
-            `SELECT id FROM worktrees WHERE id = ? AND status = 'active'
-          AND NOT EXISTS (SELECT 1 FROM threads WHERE worktree_id = worktrees.id)
-          AND NOT EXISTS (SELECT 1 FROM delegated_tasks WHERE worktree_id = worktrees.id)`,
-          )
-          .get(id),
-      )
-      for (const row of rows) {
-        events.push(
-          event("thread.deleted", row.workspaceId, {
-            threadId: row.id,
-            channelId: row.channelId,
-          }),
-        )
-      }
-      return {
-        deletedThreadId: threadId,
-        deletedChildThreadIds: ids.filter((id) => id !== threadId),
-        worktreeIds,
-      }
-    })
+    return this.store.orchestrator.dispatch<{
+      deletedThreadId: string
+      deletedChildThreadIds: string[]
+      worktreeIds: string[]
+    }>({
+      type: "thread.delete",
+      threadId,
+    }).value
   }
 
   get(id: string): Thread | undefined {
@@ -1376,7 +1277,7 @@ export class HephStore {
     this.cache = new StatementCache(db)
     this.events = new EventHub()
     this.orchestrator = new Orchestrator(db, this.events, options)
-    this.outbox = new OutboxRepo(this.cache)
+    this.outbox = new OutboxRepo(this.orchestrator)
     this.workspaces = new WorkspacesRepo(this)
     this.agentTemplates = new AgentTemplatesRepo(this)
     this.agents = new AgentsRepo(this)

@@ -11,6 +11,7 @@ export {
   type EffectRequest,
   EventHub,
   Orchestrator,
+  type OutboxRecord,
   type StoreCommand,
   StoreCommandSchema,
 } from "./orchestrator.js"

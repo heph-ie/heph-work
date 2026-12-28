@@ -10,7 +10,7 @@ import type {
   PluginRuntimeHealth,
   StoreDomainEvent,
 } from "@heph/protocol"
-import type { HephStore } from "@heph/store"
+import type { HephStore, OutboxRecord } from "@heph/store"
 import { Context, Service } from "cordis"
 import type { ZodType } from "zod"
 import type { PathWriteLock } from "./write-lock.js"
@@ -198,6 +198,30 @@ export class RpcMethodNotFoundError extends Error {
   }
 }
 
+export class RpcInvalidParamsError extends Error {}
+
+type EffectHandler = (effect: OutboxRecord) => void | Promise<void>
+export class EffectRegistryService extends Service {
+  private readonly handlers = new Map<string, EffectHandler>()
+  constructor(ctx: Context) {
+    super(ctx, "effects")
+  }
+  register(kind: string, handler: EffectHandler): void {
+    if (!kind || this.handlers.has(kind))
+      throw new Error(`Invalid or duplicate effect kind "${kind}"`)
+    this.handlers.set(kind, handler)
+    this.ctx.effect(
+      () => () => {
+        this.handlers.delete(kind)
+      },
+      `effects.register(${kind})`,
+    )
+  }
+  async dispatch(effect: OutboxRecord): Promise<void> {
+    await this.handlers.get(effect.kind)?.(effect)
+  }
+}
+
 export class RpcRegistryService extends Service {
   private readonly methods = new Map<string, RpcMethodSpec>()
 
@@ -238,8 +262,12 @@ export class RpcRegistryService extends Service {
     if (!spec) {
       throw new RpcMethodNotFoundError(method)
     }
-    const validated = spec.inputSchema ? spec.inputSchema.parse(params) : params
-    return await spec.handler(validated)
+    const input = spec.inputSchema?.safeParse(params)
+    if (input && !input.success)
+      throw new RpcInvalidParamsError(input.error.message, {
+        cause: input.error,
+      })
+    return await spec.handler(input ? input.data : params)
   }
 }
 
@@ -497,6 +525,7 @@ declare module "cordis" {
     store: HephStore
     logger: Logger
     http: HttpRouteRegistryService
+    effects: EffectRegistryService
     rpc: RpcRegistryService
     commands: CommandRegistryService
     mcpRegistry: McpRegistryService

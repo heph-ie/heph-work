@@ -1,4 +1,5 @@
 export * from "./auth.js"
+export * from "./daemon-lock.js"
 export type {
   CatalogSourceSpec,
   PluginCompatibilityAssessment,

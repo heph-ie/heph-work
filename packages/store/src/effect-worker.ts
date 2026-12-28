@@ -16,7 +16,7 @@ const DEFAULT_LANE_CONCURRENCY: Record<EffectLane, number> = {
 
 type LaneState = {
   concurrency: number
-  queue: Array<() => Promise<void>>
+  queue: Array<{ start: () => void; reject: (error: Error) => void }>
   active: number
 }
 
@@ -28,6 +28,40 @@ type LaneState = {
 export class EffectWorkerPool {
   private readonly lanes = new Map<EffectLane, LaneState>()
   private readonly inflight = new Set<Promise<void>>()
+
+  private lifecycle: "accepting" | "draining" | "closed" = "accepting"
+  private closing?: Promise<void>
+
+  get state() {
+    return this.lifecycle
+  }
+
+  shutdown(timeoutMs = 5000): Promise<void> {
+    if (this.closing) return this.closing
+    this.lifecycle = "draining"
+    this.closing = this.drain(timeoutMs)
+    return this.closing
+  }
+
+  private async drain(timeoutMs: number): Promise<void> {
+    let timeout: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        this.idle(),
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, timeoutMs)
+        }),
+      ])
+    } finally {
+      clearTimeout(timeout)
+      this.lifecycle = "closed"
+      for (const lane of this.lanes.values()) {
+        for (const job of lane.queue.splice(0)) {
+          job.reject(new Error("Effect worker pool closed"))
+        }
+      }
+    }
+  }
 
   constructor(laneConcurrency: LaneConcurrency = {}) {
     for (const lane of EFFECT_LANES) {
@@ -42,25 +76,30 @@ export class EffectWorkerPool {
   }
 
   enqueue<T>(lane: EffectLane, job: () => Promise<T>): Promise<T> {
+    if (this.lifecycle !== "accepting") {
+      return Promise.reject(new Error(`Effect worker pool ${this.lifecycle}`))
+    }
     const state = this.mustLane(lane)
     return new Promise<T>((resolve, reject) => {
-      state.queue.push(() => {
-        const run = Promise.resolve()
-          .then(job)
-          .then(
-            (value) => {
-              // Release the lane slot before the caller's promise settles so
-              // `pending()` reads 0 as soon as `await enqueue(...)` returns.
-              this.release(state, lane, run)
-              resolve(value)
-            },
-            (error) => {
-              this.release(state, lane, run)
-              reject(error)
-            },
-          )
-        this.inflight.add(run)
-        return run
+      state.queue.push({
+        reject,
+        start: () => {
+          const run = Promise.resolve()
+            .then(job)
+            .then(
+              (value) => {
+                // Release the lane slot before the caller's promise settles so
+                // `pending()` reads 0 as soon as `await enqueue(...)` returns.
+                this.release(state, lane, run)
+                resolve(value)
+              },
+              (error) => {
+                this.release(state, lane, run)
+                reject(error)
+              },
+            )
+          this.inflight.add(run)
+        },
       })
       this.pump(lane)
     })
@@ -110,7 +149,7 @@ export class EffectWorkerPool {
         break
       }
       state.active += 1
-      void job()
+      job.start()
     }
   }
 }

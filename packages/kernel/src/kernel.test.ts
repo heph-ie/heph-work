@@ -421,7 +421,17 @@ describe("@heph/kernel host context", () => {
       homeDir: tmpDir("heph-home-"),
       profilesDir,
     })
+    let calls = 0
+    const effect = {
+      id: "1",
+      kind: "cleanup",
+      lane: "worktree",
+      payload: {},
+    } as const
     const fork = ctx.plugin((sub) => {
+      sub.effects.register(effect.kind, () => {
+        calls++
+      })
       sub.http.register({
         method: "GET",
         path: "/plugin/ping",
@@ -441,6 +451,8 @@ describe("@heph/kernel host context", () => {
     await fork
     expect(ctx.http.has("GET", "/plugin/ping")).toBe(true)
     expect(ctx.http.hasWs("/plugin/ws")).toBe(true)
+    await ctx.effects.dispatch(effect)
+    expect(calls).toBe(1)
     expect(ctx.rpc.has("plugin.echo")).toBe(true)
     expect(ctx.mcpRegistry.listAll().map((m) => m.id)).toEqual(["zotero"])
 
@@ -455,6 +467,8 @@ describe("@heph/kernel host context", () => {
     await fork.dispose()
     expect(ctx.http.has("GET", "/plugin/ping")).toBe(false)
     expect(ctx.http.hasWs("/plugin/ws")).toBe(false)
+    await ctx.effects.dispatch(effect)
+    expect(calls).toBe(1)
     expect(ctx.rpc.has("plugin.echo")).toBe(false)
     expect(ctx.mcpRegistry.listAll()).toEqual([])
     await ctx.dispose()

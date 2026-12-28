@@ -31,6 +31,65 @@ function setup() {
 }
 
 describe("@heph/store", () => {
+  it("keeps stop and seen watermarks when stale sessions update", () => {
+    const { store, ws, ag, ch } = setup()
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const key = { threadId: thread.id, agentProfileId: ag.id }
+    store.memberSessions.upsert({
+      ...key,
+      lastSeenSequence: 9,
+      stoppedThroughSequence: 8,
+    })
+    expect(
+      store.memberSessions.upsert({
+        ...key,
+        lastSeenSequence: 1,
+        stoppedThroughSequence: 0,
+      }),
+    ).toMatchObject({ lastSeenSequence: 9, stoppedThroughSequence: 8 })
+  })
+  it("delivers entire committed batches before nested dispatches", () => {
+    const { store, ws } = setup()
+    const first: number[] = []
+    const second: number[] = []
+    store.events.subscribe(({ seq }) => {
+      first.push(seq)
+      if (first.length === 1) store.workspaces.update(ws.id, { name: "nested" })
+    })
+    store.events.subscribe(({ seq }) => second.push(seq))
+    store.orchestrator.transaction(() => {
+      store.workspaces.update(ws.id, { name: "first" })
+      store.workspaces.update(ws.id, { name: "second" })
+    })
+    expect(first).toHaveLength(3)
+    expect(first).toEqual([...first].sort((a, b) => a - b))
+    expect(second).toEqual(first)
+  })
+  it("rolls back repository archives and deletes with their parent transaction", () => {
+    const { store, ws, ch, ag2 } = setup()
+    store.threads.create({ workspaceId: ws.id, channelId: ch.id })
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((event) => events.push(event))
+    expect(() =>
+      store.orchestrator.transaction(() => {
+        store.agents.archive(ag2.id)
+        store.threads.delete(thread.id)
+        store.workspaces.delete(ws.id)
+        throw new Error("rollback batch")
+      }),
+    ).toThrow("rollback batch")
+    expect(store.agents.get(ag2.id)).toEqual(ag2)
+    expect(store.threads.get(thread.id)).toEqual(thread)
+    expect(store.workspaces.get(ws.id)).toEqual(ws)
+    expect(events).toEqual([])
+  })
   it("rejects archived channel leads and members", () => {
     const { store, ws, ag, ag2 } = setup()
     store.agents.archive(ag2.id)
@@ -56,13 +115,21 @@ describe("@heph/store", () => {
       rootPath: "/tmp/test",
       effects: [{ lane: "worktree", kind: "cleanup", payload: {} }],
     })
-    store.outbox.markDispatched(id)
+    const stale = store.outbox.markDispatched(id)
+    expect(stale).toBeTruthy()
     expect(store.outbox.listPending()).toHaveLength(0)
     expect(store.outbox.recoverStaleDispatched()).toBe(1)
     expect(store.outbox.listPending()[0].id).toBe(id)
-    store.outbox.markDone(id)
+    const current = store.outbox.markDispatched(id)
+    if (!stale || !current) throw new Error("missing claim")
+    expect(current).not.toBe(stale)
+    expect(store.outbox.markFailed(id, stale, "late")).toBe(false)
+    expect(store.outbox.markCompleted(id, stale)).toBe(false)
+    expect(store.outbox.markCompleted(id, current)).toBe(true)
     expect(store.outbox.recoverStaleDispatched()).toBe(0)
-    expect(() => store.outbox.markFailed(id, "late")).toThrow(/terminal/)
+    expect(() => store.outbox.markFailed(id, current, "late")).toThrow(
+      /terminal/,
+    )
   })
   it.each(["completed", "failed"] as const)(
     "clears %s task metadata on follow-up",
@@ -98,7 +165,25 @@ describe("@heph/store", () => {
           ? { resultSummary: "done" }
           : { errorMessage: "oops" }),
       })
-      const active = tasks.update(task.id, { status: "running" })
+      const note =
+        status === "completed"
+          ? { resultSummary: "revised" }
+          : { errorMessage: "revised" }
+      tasks.update(task.id, note)
+      expect(tasks.get(task.id)).toMatchObject({ status, ...note })
+      expect(() => tasks.update(task.id, { status: "running" })).toThrow()
+      expect(() => tasks.update(task.id, { status: "cancelled" })).toThrow()
+      const active = tasks.update(task.id, {
+        status: "running",
+        handoffVersion: task.handoffVersion + 1,
+      })
+      expect(() =>
+        tasks.update(task.id, { handoffVersion: task.handoffVersion }),
+      ).toThrow(/version/i)
+      expect(() => tasks.update(task.id, { status: "starting" })).toThrow()
+      expect(
+        tasks.update(task.id, { completionWake: "none" }).completionWake,
+      ).toBe("none")
       for (const snapshot of [active, tasks.get(task.id)]) {
         expect(snapshot?.status).toBe("running")
         expect(snapshot?.completedAt).toBeUndefined()
@@ -303,6 +388,54 @@ describe("@heph/store", () => {
     releaseAcp()
     await acpDone
     expect(pool.pending()).toBe(0)
+  })
+
+  it("drains accepted jobs and refuses new work during shutdown", async () => {
+    const pool = new EffectWorkerPool({ worktreeConcurrency: 1 })
+    const gate = Promise.withResolvers<void>()
+    const first = pool.enqueue("worktree", () => gate.promise)
+    const queued = pool.enqueue("worktree", async () => 2)
+    const closing = pool.shutdown()
+    expect(pool.state).toBe("draining")
+    await expect(pool.enqueue("control", async () => 3)).rejects.toThrow()
+    gate.resolve()
+    await closing
+    await first
+    expect(await queued).toBe(2)
+    expect(pool.state).toBe("closed")
+    expect(pool.pending()).toBe(0)
+  })
+
+  it("fences timed-out callbacks and leaves queued work recoverable", async () => {
+    const pool = new EffectWorkerPool()
+    const gate = Promise.withResolvers<void>()
+    const seen: string[] = []
+    const store = openStore(":memory:", {
+      workerPool: pool,
+      effectHandler: async ({ kind }) => {
+        seen.push(kind)
+        await gate.promise
+      },
+    })
+    store.orchestrator.dispatch({
+      type: "workspace.create",
+      name: "test",
+      rootPath: "/tmp/demo",
+      effects: ["one", "two"].map((kind) => ({
+        lane: "worktree" as const,
+        kind,
+        payload: {},
+      })),
+    })
+    await pool.shutdown(1)
+    expect(pool.state).toBe("closed")
+    expect(store.outbox.listPending().map((effect) => effect.kind)).toEqual([
+      "two",
+    ])
+    store.db.close()
+    gate.resolve()
+    await pool.idle()
+    expect(seen).toEqual(["one"])
   })
 
   it("claims handoff exactly once with an atomic idempotent update", () => {
@@ -892,7 +1025,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 4,
+        user_version: 5,
       })
       expect(store.db.prepare("PRAGMA foreign_keys").get()).toEqual({
         foreign_keys: 1,
@@ -1597,7 +1730,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 4,
+        user_version: 5,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(

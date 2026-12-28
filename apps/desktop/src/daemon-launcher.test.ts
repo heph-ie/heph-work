@@ -1,13 +1,14 @@
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   DaemonLauncher,
   defaultDaemonHomeDir,
@@ -62,14 +63,91 @@ describe("Electron thin shell DaemonLauncher", () => {
     expect(entry.endsWith(path.join("dist", "cli.js"))).toBe(true)
   })
 
+  it("shares concurrent attachment and persists the live identity", async () => {
+    const homeDir = tmpHome()
+    writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+    const identity = { pid: 421, daemonInstanceId: "live" }
+    const probe = vi.fn(async () =>
+      Response.json({ result: { status: "ok", ...identity } }),
+    )
+    const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
+    const [first, second] = await Promise.all([
+      launcher.ensureDaemon(),
+      launcher.ensureDaemon(),
+    ])
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(first).toBe(second)
+    expect(first).toMatchObject(identity)
+    expect(
+      JSON.parse(readFileSync(path.join(homeDir, "daemon.json"), "utf8")),
+    ).toMatchObject(identity)
+  })
+
+  it("blocks activation while stopping and retries after a failed restart", async () => {
+    const homeDir = tmpHome()
+    const launcher = new DaemonLauncher({
+      homeDir,
+      fetchImpl: async () =>
+        Response.json({
+          result: { status: "ok", pid: 421, daemonInstanceId: "new" },
+        }),
+    })
+    const stop = launcher.stopDaemon()
+    expect(launcher.stopDaemon()).toBe(stop)
+    await expect(launcher.ensureDaemon()).rejects.toThrow("stopping")
+    await stop
+    await expect(launcher.restartDaemon()).rejects.toThrow("token missing")
+    writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+    expect(await launcher.ensureDaemon()).toMatchObject({
+      daemonInstanceId: "new",
+    })
+  })
+
+  it.each([
+    { pid: 421, daemonInstanceId: "replacement" },
+    { pid: 422, daemonInstanceId: "old" },
+    null,
+  ])(
+    "never signals a cached PID on identity mismatch or outage %j",
+    async (identity) => {
+      const homeDir = tmpHome()
+      writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+      const launcher = new DaemonLauncher({
+        homeDir,
+        fetchImpl: async () => {
+          if (!identity) throw new Error("offline")
+          return Response.json({ result: { status: "ok", ...identity } })
+        },
+      })
+      writeFileSync(
+        path.join(homeDir, "daemon.json"),
+        JSON.stringify({
+          url: launcher.url,
+          port: 8787,
+          pid: 421,
+          daemonInstanceId: "old",
+        }),
+      )
+      const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+        throw new Error("unexpected signal")
+      })
+      try {
+        await launcher.stopDaemon()
+        expect(kill).not.toHaveBeenCalled()
+      } finally {
+        kill.mockRestore()
+      }
+    },
+  )
+
   it("ignores the old healthy process and transient outages after restart", async () => {
     const homeDir = tmpHome()
     writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
     const results = [
-      { restarting: true, pid: 10 },
-      { status: "ok", pid: 10 },
+      { restarting: true, pid: 10, daemonInstanceId: "old" },
+      { status: "ok", pid: 10, daemonInstanceId: "old" },
       null,
-      { status: "ok", pid: 11 },
+      { status: "ok", pid: 11, daemonInstanceId: "new" },
     ]
     const methods: string[] = []
     const launcher = new DaemonLauncher({
@@ -85,7 +163,10 @@ describe("Electron thin shell DaemonLauncher", () => {
         return Response.json({ result })
       },
     })
-    expect((await launcher.restartDaemon()).pid).toBe(11)
+    const restart = launcher.restartDaemon()
+    expect(launcher.ensureDaemon()).toBe(restart)
+    expect(launcher.restartDaemon()).toBe(restart)
+    expect(await restart).toMatchObject({ pid: 11, daemonInstanceId: "new" })
     expect(methods).toEqual([
       "daemon.restart",
       "daemon.health",
@@ -111,13 +192,17 @@ describe("Electron thin shell DaemonLauncher", () => {
         mode === "attached" ? new DaemonLauncher({ homeDir, port }) : launcher
       if (mode === "attached") {
         rmSync(state)
-        expect((await controller.ensureDaemon()).pid).toBeNull()
+        expect(await controller.ensureDaemon()).toMatchObject({
+          pid: first.pid,
+          daemonInstanceId: first.daemonInstanceId,
+        })
       }
       const next = await controller.restartDaemon()
+      expect(next.daemonInstanceId).not.toBe(first.daemonInstanceId)
       expect(next.reattached).toBe(false)
       expect(next.pid).toBeGreaterThan(1)
       expect(next.pid).not.toBe(first.pid)
-      expect(() => process.kill(first.pid as number, 0)).toThrow(
+      expect(() => process.kill(first.pid, 0)).toThrow(
         expect.objectContaining({ code: "ESRCH" }),
       )
       expect(await launcher.probeHealth(next.token)).toBe(true)
@@ -134,7 +219,11 @@ describe("Electron thin shell DaemonLauncher", () => {
 
     const first = new DaemonLauncher({ homeDir, port, daemonEntry: entry })
     launchers.push(first)
-    const spawned = await first.ensureDaemon()
+    const [spawned, concurrent] = await Promise.all([
+      first.ensureDaemon(),
+      first.ensureDaemon(),
+    ])
+    expect(concurrent).toBe(spawned)
     expect(spawned.reattached).toBe(false)
     expect(spawned.pid).not.toBeNull()
 

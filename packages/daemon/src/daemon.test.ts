@@ -21,7 +21,7 @@ import {
   DecisionGateSchema,
   type PluginRuntimeHealth,
 } from "@heph/protocol"
-import type { HephStore } from "@heph/store"
+import { type HephStore, openStore } from "@heph/store"
 import type { Context } from "cordis"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { WebSocket, WebSocketServer } from "ws"
@@ -680,29 +680,44 @@ describe("@heph/daemon upgraded socket teardown (BF-2)", () => {
 })
 
 describe("@heph/daemon lifecycle", () => {
-  it("replays effects interrupted during dispatch on restart", async () => {
-    const dbPath = path.join(tmpDir("heph-replay-"), "state.db")
-    const first = await startTestDaemon({ dbPath })
-    const {
-      effectIds: [id],
-    } = first.store.orchestrator.dispatch({
-      type: "workspace.create",
-      name: "demo",
-      rootPath: "/tmp/demo",
-      effects: [{ lane: "worktree", kind: "cleanup", payload: {} }],
-    })
-    first.store.outbox.markDispatched(id)
-    await first.stop()
-    const seen: string[] = []
-    const second = await startTestDaemon({
-      dbPath,
-      effectHandler: async (effect) => {
-        seen.push(effect.id)
-      },
-    })
-    await second.stop()
-    expect(seen).toEqual([id])
-  })
+  it.each(["registry", "override"])(
+    "replays interrupted effects via %s after startup",
+    async (mode) => {
+      const dbPath = path.join(tmpDir("heph-replay-"), "state.db")
+      const first = openStore(dbPath)
+      const {
+        effectIds: [id],
+      } = first.orchestrator.dispatch({
+        type: "workspace.create",
+        name: "demo",
+        rootPath: "/tmp/demo",
+        effects: [{ lane: "worktree", kind: "cleanup", payload: {} }],
+      })
+      first.outbox.markDispatched(id)
+      first.db.close()
+      const seen: string[] = []
+      const second = await startTestDaemon({
+        dbPath,
+        extraPatches: [writeExtraPatch("test/effects")],
+        resolvePlugin: (id) =>
+          id === "test/effects"
+            ? (sub: Context) => {
+                sub.effects.register("cleanup", (effect) => {
+                  seen.push(`registry:${effect.id}`)
+                })
+              }
+            : undefined,
+        effectHandler:
+          mode === "override"
+            ? async (effect) => {
+                seen.push(`override:${effect.id}`)
+              }
+            : undefined,
+      })
+      await second.stop()
+      expect(seen).toEqual([`${mode}:${id}`])
+    },
+  )
   it("shares shutdown completion across concurrent callers", async () => {
     const daemon = await startTestDaemon()
     const first = daemon.stop()
@@ -1112,7 +1127,7 @@ describe("bundled profile assembly", () => {
       expect(
         store.memberSessions.getByThreadAgent(threadId, channel.leadAgentId)
           ?.acpSessionId,
-      ).toBe(source + "-id")
+      ).toBe(`${source}-id`)
     }
     const statuses = async () =>
       Object.fromEntries((await scan()).map((row) => [row.source, row.status]))
@@ -1354,7 +1369,7 @@ describe("daemon plugin management", () => {
       })
     }
     const request = (range?: string, method = "GET") =>
-      fetch(daemon.url + "/handle", {
+      fetch(`${daemon.url}/handle`, {
         method,
         headers: {
           authorization: `Bearer ${daemon.token}`,
@@ -1709,6 +1724,7 @@ describe("daemon plugin management", () => {
     expect(await rpc(daemon, "daemon.restart")).toEqual({
       ok: true,
       restarting: true,
+      daemonInstanceId: expect.any(String),
       pid: process.pid,
     })
     await restarted.promise
@@ -2499,12 +2515,12 @@ describe("@heph/daemon workspace.resolveRoot & fs.listDirs", () => {
           : undefined,
     })
 
-    expect(daemon.ctx.daemonEndpoint).toEqual({
+    expect(daemon.ctx.daemonEndpoint).toMatchObject({
       daemonUrl: `http://127.0.0.1:${daemon.port}`,
       daemonToken: daemon.token,
     })
     const seen = await rpc(daemon, "probe.endpoint", {})
-    expect(seen).toEqual(daemon.ctx.daemonEndpoint)
+    expect(daemon.ctx.daemonEndpoint).toMatchObject(seen as object)
   })
 })
 
@@ -3197,5 +3213,147 @@ describe("daily driver RPCs", () => {
         })
       ).error?.message,
     ).toMatch(/worktree/)
+  })
+})
+
+describe("daemon ownership and capabilities", () => {
+  it("recovers a dead lock and releases it on bind failure", async () => {
+    const homeDir = tmpDir("heph-stale-")
+    const file = path.join(homeDir, "daemon.lock")
+    writeFileSync(
+      file,
+      JSON.stringify({
+        pid: 2147483647,
+        daemonInstanceId: "dead",
+        startedAt: 0,
+      }),
+    )
+    const other = await startTestDaemon()
+    await expect(
+      startTestDaemon({ homeDir, port: other.port }),
+    ).rejects.toMatchObject({ code: "EADDRINUSE" })
+    expect(existsSync(file)).toBe(false)
+    const daemon = await startTestDaemon({ homeDir })
+    const replacement = JSON.stringify({
+      pid: process.pid,
+      daemonInstanceId: "replacement",
+      startedAt: 1,
+    })
+    writeFileSync(file, replacement)
+    await daemon.stop()
+    expect(existsSync(file)).toBe(true)
+  })
+  it("rejects a competing boot before recovery touches a live turn", async () => {
+    const homeDir = tmpDir("heph-lock-")
+    const options = { homeDir, dbPath: path.join(homeDir, "state.db") }
+    const daemon = await startTestDaemon(options)
+    const { workspaceId, threadId } = createGraph(daemon.store)
+    const session = daemon.store.memberSessions.upsert({
+      threadId,
+      agentProfileId: daemon.store.agents.listByWorkspace(workspaceId)[0].id,
+      status: "running",
+    })
+    const turn = daemon.store.turns.start({
+      threadId,
+      memberSessionId: session.id,
+    })
+    await expect(startTestDaemon(options)).rejects.toMatchObject({
+      name: "DaemonLockUnavailableError",
+      owner: { pid: process.pid },
+    })
+    expect(daemon.store.turns.get(turn.id)?.status).toBe("running")
+    const health = (await fetch(`${daemon.url}/api/health`, {
+      headers: { authorization: `Bearer ${daemon.token}` },
+    }).then((r) => r.json())) as { daemonInstanceId: string }
+    expect(health).toMatchObject({
+      pid: process.pid,
+      daemonInstanceId: expect.any(String),
+    })
+    expect(await rpc(daemon, "system.info")).toMatchObject({
+      pid: process.pid,
+      daemonInstanceId: health.daemonInstanceId,
+    })
+    await daemon.stop()
+    expect(existsSync(path.join(homeDir, "daemon.lock"))).toBe(false)
+  })
+  it("limits collaboration tokens to one session and endpoint", async () => {
+    const daemon = await startTestDaemon()
+    const invoke = vi.fn(() => "done")
+    daemon.ctx.rpc.register({
+      method: "collab.invoke",
+      internal: true,
+      handler: invoke,
+    })
+    const session = {
+      threadId: "thread",
+      agentProfileId: "agent",
+      isSubagent: false,
+    }
+    const token = daemon.ctx.daemonEndpoint?.mintCollabToken?.(session)
+    const body = { ...session, tool: "send", params: {} }
+    const post = (patch: object, route = "collab") =>
+      fetch(`${daemon.url}/api/${route}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ ...body, ...patch }),
+      })
+    expect(await (await post({})).json()).toEqual({ result: "done" })
+    expect(invoke).toHaveBeenCalledWith(body)
+    for (const patch of [
+      { threadId: "other" },
+      { agentProfileId: "other" },
+      { isSubagent: true },
+    ])
+      expect((await post(patch)).status).toBe(401)
+    expect((await post({}, "rpc")).status).toBe(401)
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+  it("normalizes void and separates input errors from handler validation", async () => {
+    const daemon = await startTestDaemon()
+    daemon.ctx.rpc.register({ method: "test.void", handler: () => undefined })
+    daemon.ctx.rpc.register({
+      method: "test.invalid",
+      inputSchema: z.object({}),
+      handler: () => z.string().parse(1),
+    })
+    expect(await rpc(daemon, "test.void")).toBeNull()
+    expect((await rpcCall(daemon, "test.invalid", 1)).error?.code).toBe(-32602)
+    expect((await rpcCall(daemon, "test.invalid")).error?.code).toBe(-32603)
+  })
+  it("broadcasts effective settings after persistence", async () => {
+    const onSettingsChanged = vi.fn()
+    const daemon = await startTestDaemon({ onSettingsChanged })
+    const ws = new WebSocket(`${daemon.url.replace("http", "ws")}/api/events`, [
+      daemon.token,
+    ])
+    await once(ws, "open")
+    const event = once(ws, "message")
+    const result = await rpc(daemon, "settings.update", { maxAutoHops: 3 })
+    expect(onSettingsChanged).toHaveBeenCalledWith(
+      expect.objectContaining({ maxAutoHops: 3 }),
+    )
+    expect(result).toMatchObject({
+      maxAutoHops: 3,
+      effectiveSettings: { maxAutoHops: 3 },
+      restartRequired: [],
+    })
+    expect(JSON.parse(String((await event)[0]))).toMatchObject({
+      type: "settings.updated",
+      effectiveSettings: { maxAutoHops: 3 },
+    })
+    expect(await rpc(daemon, "settings.get")).toMatchObject({ maxAutoHops: 3 })
+    const { workspaceId } = createGraph(daemon.store)
+    const { id: leadAgentId } =
+      daemon.store.agents.listByWorkspace(workspaceId)[0]
+    expect(
+      await rpc(daemon, "channel.create", {
+        workspaceId,
+        kind: "channel",
+        name: "new",
+        leadAgentId,
+        memberAgentIds: [leadAgentId],
+      }),
+    ).toMatchObject({ maxAutoHops: 3 })
+    ws.close()
   })
 })

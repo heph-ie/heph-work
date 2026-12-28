@@ -20,11 +20,13 @@ import {
   DelegatedQuestionAnsweredBySchema,
   DelegatedQuestionSchema,
   type DelegatedTask,
+  type DelegatedTaskAction,
   DelegatedTaskCompletionWakeSchema,
   DelegatedTaskIsolationSchema,
   DelegatedTaskModeSchema,
   DelegatedTaskSchema,
   DelegatedTaskStatusSchema,
+  delegatedTaskToLifecycleState,
   GateOptionSchema,
   HostToolsPolicySchema,
   isTerminalDelegatedTaskStatus,
@@ -32,10 +34,10 @@ import {
   MemberSessionSchema,
   type Message,
   MessageSchema,
-  type OutboxAction,
   type OutboxStatus,
   PermissionPolicySchema,
   PromptBlockSchema,
+  reduceDelegatedTask,
   type StoreDomainEvent,
   StoreDomainEventSchema,
   type Thread,
@@ -373,12 +375,9 @@ export type EffectRequest = {
   payload: unknown
 }
 
-export type EffectHandler = (effect: {
-  id: string
-  lane: EffectLane
-  kind: string
-  payload: unknown
-}) => Promise<void>
+export type OutboxRecord = EffectRequest & { id: string }
+
+export type EffectHandler = (effect: OutboxRecord) => Promise<void>
 
 export interface CommitResult<T> {
   value: T
@@ -423,6 +422,15 @@ const TurnEventKind = z.enum([
 ])
 
 const CommandSchemas = [
+  cmd("outbox.recover", {}),
+  cmd("outbox.claim", { id: z.string().min(1) }),
+  cmd("outbox.settle", {
+    id: z.string().min(1),
+    claimId: z.string().min(1),
+    error: z.string().optional(),
+  }),
+  cmd("workspace.delete", { workspaceId: z.string().min(1) }),
+  cmd("thread.delete", { threadId: z.string().min(1) }),
   cmd("workspace.create", {
     name: z.string().min(1),
     rootPath: z.string().min(1),
@@ -707,6 +715,53 @@ export const StoreCommandSchema = z.discriminatedUnion("type", CommandSchemas)
 
 export type StoreCommand = z.infer<typeof StoreCommandSchema>
 
+function taskLifecycle(
+  current: DelegatedTask,
+  command: Extract<StoreCommand, { type: "delegated_task.update" }>,
+  timestamp: string,
+) {
+  let state = delegatedTaskToLifecycleState(current)
+  function apply(action: DelegatedTaskAction) {
+    const next = reduceDelegatedTask(state, action)
+    if (next.kind !== "accepted")
+      throw new Error(`cannot update ${state.status} task: ${next.reason}`)
+    state = next.state
+  }
+  // Only a newer handoff can reopen a completed or failed task.
+  // A single update can also report progress for that new handoff.
+  const version = command.handoffVersion ?? current.handoffVersion
+  if (version < current.handoffVersion) throw new Error("stale handoff version")
+  if (version > current.handoffVersion)
+    apply({ type: "follow_up", nextHandoffVersion: version })
+  const status = command.status
+  if (status && status !== state.status) {
+    const now = command.completedAt ?? timestamp
+    switch (status) {
+      case "queued":
+        throw new Error("cannot requeue task")
+      case "starting":
+        apply({ type: "start" })
+        break
+      case "running":
+        apply({ type: "run" })
+        break
+      case "waiting_question":
+        apply({ type: "wait_question" })
+        break
+      case "completed":
+        apply({ type: "complete", now })
+        break
+      case "failed":
+        apply({ type: "fail", now })
+        break
+      case "cancelled":
+        apply({ type: "cancel", now })
+        break
+    }
+  }
+  return state
+}
+
 export class EventHub {
   private readonly listeners = new Set<(event: StoreDomainEvent) => void>()
 
@@ -717,7 +772,22 @@ export class EventHub {
     }
   }
 
-  emit(event: StoreDomainEvent): void {
+  private readonly queue: StoreDomainEvent[] = []
+
+  emitBatch(events: StoreDomainEvent[]): void {
+    // A listener may synchronously commit another batch. Append it behind
+    // every event of this commit, including those not yet delivered.
+    const draining = this.queue.length > 0
+    for (const event of events) this.queue.push(event)
+    if (draining) return
+    try {
+      for (const event of this.queue) this.emit(event)
+    } finally {
+      this.queue.length = 0
+    }
+  }
+
+  private emit(event: StoreDomainEvent): void {
     for (const listener of [...this.listeners]) {
       // One throwing subscriber must not abort delivery to the rest, nor the
       // post-commit effect drain that follows these emissions.
@@ -730,48 +800,10 @@ export class EventHub {
   }
 }
 
-type StoredEffect = EffectRequest & { id: string }
-
 type ApplyOutcome = {
   value: unknown
   events: StoreDomainEvent[]
-  effects: StoredEffect[]
-}
-
-export function updateOutbox(
-  cache: StatementCache,
-  id: string,
-  action: OutboxAction,
-  error?: unknown,
-): boolean {
-  const row = cache
-    .sql("SELECT status FROM outbox_effects WHERE id = ?")
-    .get(id)
-  if (!row) return false
-  const next = transitionOutbox(row.status as OutboxStatus, action)
-  if (next.kind === "rejected") throw new Error(next.reason)
-  if (next.kind === "ignored") return false
-  const failed = next.state === "failed"
-  return (
-    cache
-      .sql(`UPDATE outbox_effects SET status = ?,
- dispatched_at = CASE WHEN ? = 'dispatched' THEN ? ELSE dispatched_at END,
- attempts = attempts + ?, last_error = COALESCE(?, last_error)
- WHERE id = ? AND status = ?`)
-      .run(
-        next.state,
-        next.state,
-        now(),
-        Number(failed),
-        failed
-          ? error instanceof Error
-            ? error.message
-            : String(error)
-          : null,
-        id,
-        row.status,
-      ).changes === 1
-  )
+  effects: OutboxRecord[]
 }
 
 /**
@@ -811,7 +843,7 @@ export class Orchestrator {
     return this.cache.sql(text)
   }
 
-  deleteThreads(ids: string[]) {
+  private deleteThreads(ids: string[]) {
     // Fork threads reference turns, which in turn reference threads.
     this.db.exec("PRAGMA defer_foreign_keys = ON")
     const selected = "(SELECT value FROM json_each(:ids))"
@@ -851,8 +883,8 @@ export class Orchestrator {
     } finally {
       this.pending = undefined
     }
+    this.hub.emitBatch(pending.flatMap((outcome) => outcome.events))
     for (const outcome of pending) {
-      for (const event of outcome.events) this.hub.emit(event)
       for (const effect of outcome.effects) this.dispatchEffect(effect)
     }
     return result
@@ -876,29 +908,39 @@ export class Orchestrator {
     }
   }
 
-  replayPending(effects: StoredEffect[]): void {
+  replayPending(effects: OutboxRecord[]): void {
     for (const effect of effects) this.dispatchEffect(effect)
   }
 
-  private dispatchEffect(effect: StoredEffect): void {
-    if (!this.pool || !this.effectHandler) {
-      return
-    }
-    if (!updateOutbox(this.cache, effect.id, { type: "dispatch" })) return
+  private dispatchEffect(effect: OutboxRecord): void {
+    const pool = this.pool
     const handler = this.effectHandler
-    void this.pool.enqueue(effect.lane, async () => {
-      try {
-        await handler({
-          id: effect.id,
-          lane: effect.lane,
-          kind: effect.kind,
-          payload: effect.payload,
+    if (pool?.state !== "accepting" || !handler) return
+
+    // Claim only when a lane slot opens. Queued work stays pending on timeout.
+    const { id } = effect
+    void pool
+      .enqueue(effect.lane, async () => {
+        if (!this.db.isOpen) return
+        const { value: claimId } = this.dispatch<string | undefined>({
+          type: "outbox.claim",
+          id,
         })
-        updateOutbox(this.cache, effect.id, { type: "succeed" })
-      } catch (error) {
-        updateOutbox(this.cache, effect.id, { type: "fail" }, error)
-      }
-    })
+        if (!claimId) return
+        let error: string | undefined
+        try {
+          await handler(effect)
+        } catch (cause) {
+          error = cause instanceof Error ? cause.message : String(cause)
+        }
+        if (pool.state !== "closed" && this.db.isOpen) {
+          this.dispatch({ type: "outbox.settle", id, claimId, error })
+        }
+      })
+      .catch((error) => {
+        if (pool.state !== "closed")
+          console.error("Outbox worker failed", id, error)
+      })
   }
 
   // -------------------------------------------------------------------------
@@ -909,6 +951,129 @@ export class Orchestrator {
 
   private apply(command: StoreCommand): ApplyOutcome {
     switch (command.type) {
+      case "outbox.recover": {
+        const next = transitionOutbox("dispatched", { type: "recover_stale" })
+        if (next.kind !== "accepted") throw new Error(next.reason)
+        const { changes } = this.sql(`UPDATE outbox_effects
+          SET status = ?, dispatched_at = NULL, claim_id = NULL
+          WHERE status = 'dispatched'`).run(next.state)
+        return { value: Number(changes), events: [], effects: [] }
+      }
+      case "outbox.claim": {
+        const next = transitionOutbox("pending", { type: "dispatch" })
+        if (next.kind !== "accepted") throw new Error(next.reason)
+        const claimId = randomUUID()
+        const { changes } = this.sql(`UPDATE outbox_effects
+          SET status = ?, dispatched_at = ?, claim_id = ?
+          WHERE id = ? AND status = 'pending'`).run(
+          next.state,
+          now(),
+          claimId,
+          command.id,
+        )
+        return {
+          value: changes === 1 ? claimId : undefined,
+          events: [],
+          effects: [],
+        }
+      }
+      case "outbox.settle": {
+        const { id, claimId, error } = command
+        const row = this.sql(
+          "SELECT status FROM outbox_effects WHERE id = ? AND claim_id = ?",
+        ).get(id, claimId)
+        if (!row) return { value: false, events: [], effects: [] }
+        const failed = error !== undefined
+        const next = transitionOutbox(row.status as OutboxStatus, {
+          type: failed ? "fail" : "succeed",
+        })
+        if (next.kind === "rejected") throw new Error(next.reason)
+        if (next.kind === "ignored")
+          return { value: false, events: [], effects: [] }
+        const { changes } = this.sql(`UPDATE outbox_effects
+          SET status = ?, attempts = attempts + ?, last_error = ?
+          WHERE id = ? AND claim_id = ? AND status = 'dispatched'`).run(
+          next.state,
+          Number(failed),
+          error ?? null,
+          id,
+          claimId,
+        )
+        return { value: changes === 1, events: [], effects: [] }
+      }
+      case "workspace.delete": {
+        const { workspaceId } = command
+        this.mustWorkspace(workspaceId)
+        const rows = this.sql(
+          "SELECT id FROM threads WHERE workspace_id = ?",
+        ).all(workspaceId)
+        this.deleteThreads(rows.map((row) => String(row.id)))
+        this.sql(`DELETE FROM channel_members WHERE channel_id IN
+          (SELECT id FROM channels WHERE workspace_id = ?)`).run(workspaceId)
+        for (const table of ["channels", "worktrees", "agent_profiles"]) {
+          this.sql(`DELETE FROM ${table} WHERE workspace_id = ?`).run(
+            workspaceId,
+          )
+        }
+        this.sql("DELETE FROM workspaces WHERE id = ?").run(workspaceId)
+        return {
+          value: { deletedWorkspaceId: workspaceId },
+          events: [
+            this.event("workspace.deleted", workspaceId, { workspaceId }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "thread.delete": {
+        const { threadId } = command
+        const thread = this.mustThread(threadId)
+        if (
+          !thread.parentThreadId &&
+          this.mustChannel(thread.channelId).kind === "channel" &&
+          this.sql(`SELECT id FROM threads WHERE channel_id = ?
+            ORDER BY created_at, rowid LIMIT 1`).get(thread.channelId)?.id ===
+            threadId
+        )
+          throw new Error("Cannot delete the main root thread")
+
+        const rows = this.sql(`WITH RECURSIVE subtree(id) AS (
+            SELECT ? UNION SELECT t.id FROM threads t JOIN subtree s
+              ON t.parent_thread_id = s.id
+          ) SELECT * FROM threads WHERE id IN subtree`)
+          .all(threadId)
+          .map(mapThread)
+        const ids = rows.map((row) => row.id)
+        const candidates = new Set(
+          rows.flatMap((row) => (row.worktreeId ? [row.worktreeId] : [])),
+        )
+        for (const task of this.sql(`SELECT worktree_id FROM delegated_tasks
+          WHERE child_thread_id IN (SELECT value FROM json_each(?))
+            AND worktree_id IS NOT NULL`).all(JSON.stringify(ids))) {
+          candidates.add(String(task.worktree_id))
+        }
+        this.deleteThreads(ids)
+        const worktreeIds = [...candidates].filter((id) =>
+          this.sql(
+            `SELECT id FROM worktrees WHERE id = ? AND status = 'active'
+               AND NOT EXISTS (SELECT 1 FROM threads WHERE worktree_id = worktrees.id)
+               AND NOT EXISTS (SELECT 1 FROM delegated_tasks WHERE worktree_id = worktrees.id)`,
+          ).get(id),
+        )
+        return {
+          value: {
+            deletedThreadId: threadId,
+            deletedChildThreadIds: ids.filter((id) => id !== threadId),
+            worktreeIds,
+          },
+          events: rows.map((row) =>
+            this.event("thread.deleted", row.workspaceId, {
+              threadId: row.id,
+              channelId: row.channelId,
+            }),
+          ),
+          effects: this.effectsOf(command),
+        }
+      }
       case "workspace.create": {
         const workspace = WorkspaceSchema.parse({
           id: randomUUID(),
@@ -1196,6 +1361,14 @@ export class Orchestrator {
              SET archived_at = ?, updated_at = ?
            WHERE id = ?`,
         ).run(timestamp, timestamp, current.id)
+        const updatedThreads =
+          this.sql(`UPDATE threads SET active_agent_profile_id = (
+            SELECT a.id FROM channels c JOIN agent_profiles a ON a.id = c.lead_agent_id
+            WHERE c.id = threads.channel_id AND a.archived_at IS NULL
+          ) WHERE active_agent_profile_id = ?
+            AND relationship_to_parent IS NOT 'subagent' RETURNING *`)
+            .all(current.id)
+            .map(mapThread)
         return {
           value: agent,
           events: [
@@ -1204,6 +1377,9 @@ export class Orchestrator {
             }),
             ...updatedChannels.map((channel) =>
               this.event("channel.updated", channel.workspaceId, { channel }),
+            ),
+            ...updatedThreads.map((thread) =>
+              this.event("thread.updated", thread.workspaceId, { thread }),
             ),
           ],
           effects: this.effectsOf(command),
@@ -1597,12 +1773,14 @@ export class Orchestrator {
               ? { acpSessionId: command.acpSessionId }
               : {}),
             ...(command.status !== undefined ? { status: command.status } : {}),
-            ...(command.lastSeenSequence !== undefined
-              ? { lastSeenSequence: command.lastSeenSequence }
-              : {}),
-            ...(command.stoppedThroughSequence !== undefined
-              ? { stoppedThroughSequence: command.stoppedThroughSequence }
-              : {}),
+            lastSeenSequence: Math.max(
+              current.lastSeenSequence,
+              command.lastSeenSequence ?? current.lastSeenSequence,
+            ),
+            stoppedThroughSequence: Math.max(
+              current.stoppedThroughSequence,
+              command.stoppedThroughSequence ?? current.stoppedThroughSequence,
+            ),
             ...(command.pendingForkPrefix !== undefined
               ? { pendingForkPrefix: command.pendingForkPrefix }
               : {}),
@@ -2219,43 +2397,28 @@ export class Orchestrator {
           }
         }
         const timestamp = now()
-        const nextStatus = command.status ?? current.status
-        if (current.status === "cancelled" && nextStatus !== "cancelled")
-          throw new Error("cannot reactivate cancelled task")
-        const terminal = isTerminalDelegatedTaskStatus(nextStatus)
-        const completedAt = terminal
-          ? (command.completedAt ?? current.completedAt ?? timestamp)
-          : undefined
-        const nextWorktreeId =
-          command.worktreeId === null
-            ? undefined
-            : command.worktreeId !== undefined
-              ? command.worktreeId
-              : current.worktreeId
+        const state = taskLifecycle(current, command, timestamp)
+        const followUp = state.handoffVersion !== current.handoffVersion
         const task = DelegatedTaskSchema.parse({
           ...current,
-          status: nextStatus,
-          ...(command.completionWake !== undefined
-            ? { completionWake: command.completionWake }
-            : {}),
-          worktreeId: nextWorktreeId,
-          ...(command.resultSummary !== undefined
-            ? { resultSummary: command.resultSummary }
-            : {}),
-          ...(command.errorMessage !== undefined
-            ? { errorMessage: command.errorMessage }
-            : {}),
-          ...(command.handoffVersion !== undefined
-            ? { handoffVersion: command.handoffVersion }
-            : {}),
+          status: state.status,
+          handoffVersion: state.handoffVersion,
+          completionWake: command.completionWake ?? current.completionWake,
+          worktreeId:
+            command.worktreeId === null
+              ? undefined
+              : (command.worktreeId ?? current.worktreeId),
+          resultSummary:
+            command.resultSummary ??
+            (followUp ? undefined : current.resultSummary),
+          errorMessage:
+            command.errorMessage ??
+            (followUp ? undefined : current.errorMessage),
           updatedAt: timestamp,
-          completedAt,
+          completedAt: isTerminalDelegatedTaskStatus(state.status)
+            ? (command.completedAt ?? (state.completedAt || timestamp))
+            : undefined,
         })
-        if (!terminal) {
-          delete task.completedAt
-          delete task.resultSummary
-          delete task.errorMessage
-        }
         this.sql(
           `UPDATE delegated_tasks
              SET status = ?, completion_wake = ?, worktree_id = ?,
@@ -2486,7 +2649,7 @@ export class Orchestrator {
   // Shared helpers
   // -------------------------------------------------------------------------
 
-  private effectsOf(command: StoreCommand): StoredEffect[] {
+  private effectsOf(command: StoreCommand): OutboxRecord[] {
     return (command.effects ?? []).map((effect) => ({
       id: randomUUID(),
       lane: effect.lane,

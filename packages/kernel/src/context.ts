@@ -17,6 +17,7 @@ import {
   ClientPluginRegistryService,
   CommandRegistryService,
   defaultLogger,
+  EffectRegistryService,
   GateRegistryService,
   HttpRouteRegistryService,
   type Logger,
@@ -29,6 +30,11 @@ import { PathWriteLock } from "./write-lock.js"
 export interface DaemonEndpointInfo {
   readonly daemonUrl: string
   readonly daemonToken: string
+  readonly mintCollabToken?: (session: {
+    threadId: string
+    agentProfileId: string
+    isSubagent: boolean
+  }) => string
 }
 
 export function initialPluginHealth(): PluginRuntimeHealth {
@@ -173,6 +179,7 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
   )
   ctx.provide("logger", loggerService)
   new HttpRouteRegistryService(ctx)
+  new EffectRegistryService(ctx)
   new RpcRegistryService(ctx)
   new CommandRegistryService(ctx)
   new McpRegistryService(ctx)

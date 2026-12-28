@@ -35,18 +35,50 @@ export interface DaemonLauncherOptions {
   fetchImpl?: typeof fetch
 }
 
-export interface DaemonAttachResult {
+interface DaemonIdentity {
+  pid: number
+  daemonInstanceId: string
+}
+
+export interface DaemonAttachResult extends DaemonIdentity {
   url: string
   token: string
-  pid: number | null
   /** True when an already-healthy daemon was adopted instead of spawned. */
   reattached: boolean
 }
 
-interface DaemonStateFile {
+interface DaemonStateFile extends DaemonIdentity {
   url: string
-  pid: number | null
   port: number
+}
+
+type AttachmentState =
+  | "idle"
+  | "probing"
+  | "spawning"
+  | "attached"
+  | "switching"
+  | "stopping"
+  | "failed"
+
+const transitions: Record<AttachmentState, readonly AttachmentState[]> = {
+  idle: ["probing", "switching", "stopping"],
+  probing: ["spawning", "attached", "failed"],
+  spawning: ["attached", "failed"],
+  attached: ["probing", "switching", "stopping"],
+  switching: ["attached", "failed"],
+  stopping: ["idle", "failed"],
+  failed: ["probing", "switching", "stopping"],
+}
+
+export function DesktopAttachmentReducer(
+  state: AttachmentState,
+  next: AttachmentState,
+): AttachmentState {
+  if (!transitions[state].includes(next)) {
+    throw new Error(`Cannot enter ${next} while ${state}`)
+  }
+  return next
 }
 
 const BOOT_TIMEOUT_MS = 60_000
@@ -199,6 +231,13 @@ export class DaemonLauncher {
   > &
     Pick<DaemonLauncherOptions, "profilesDir" | "daemonEntry">
   readonly #fetch: typeof fetch
+  #state: AttachmentState = "idle"
+  #attaching?: Promise<DaemonAttachResult>
+  #stopping?: Promise<void>
+
+  #transition(next: AttachmentState): void {
+    this.#state = DesktopAttachmentReducer(this.#state, next)
+  }
 
   constructor(opts: DaemonLauncherOptions) {
     this.#opts = {
@@ -225,129 +264,176 @@ export class DaemonLauncher {
       },
       body: JSON.stringify({ id: method, method, params: {} }),
       signal: AbortSignal.timeout(2000),
+      redirect: "error",
     })
     if (!response.ok) throw new Error(`${method} failed (${response.status})`)
     const payload = (await response.json()) as {
-      result?: { status?: string; restarting?: boolean; pid?: number }
+      result?: Partial<DaemonIdentity> & {
+        status?: string
+        restarting?: boolean
+      }
     }
     return payload.result
   }
 
+  #token(): string {
+    const file = tokenPath(this.#opts.homeDir)
+    return existsSync(file) ? readFileSync(file, "utf8").trim() : ""
+  }
+
+  async #health(token: string): Promise<DaemonIdentity | undefined> {
+    if (!token) return
+    const health = await this.#rpc(token, "daemon.health").catch(
+      () => undefined,
+    )
+    if (health?.status !== "ok") return
+    const { pid, daemonInstanceId } = health
+    if (
+      typeof pid === "number" &&
+      Number.isSafeInteger(pid) &&
+      pid > 1 &&
+      typeof daemonInstanceId === "string" &&
+      daemonInstanceId.length > 0
+    ) {
+      return { pid, daemonInstanceId }
+    }
+  }
+
   async probeHealth(token: string): Promise<boolean> {
+    return Boolean(await this.#health(token))
+  }
+
+  ensureDaemon(): Promise<DaemonAttachResult> {
+    if (this.#stopping) return Promise.reject(new Error("Daemon is stopping"))
+    this.#attaching ??= this.#attach("probing")
+    return this.#attaching
+  }
+
+  restartDaemon(): Promise<DaemonAttachResult> {
+    if (this.#stopping) return Promise.reject(new Error("Daemon is stopping"))
+    if (this.#attaching && this.#state !== "switching") {
+      return this.#attaching.then(() => this.restartDaemon())
+    }
+    this.#attaching ??= this.#attach("switching")
+    return this.#attaching
+  }
+
+  async #attach(mode: "probing" | "switching"): Promise<DaemonAttachResult> {
+    this.#transition(mode)
     try {
-      return (await this.#rpc(token, "daemon.health"))?.status === "ok"
-    } catch {
-      return false
+      const result = await this.#connect(mode)
+      const { url, pid, daemonInstanceId } = result
+      this.#writeState({ url, port: this.#opts.port, pid, daemonInstanceId })
+      this.#transition("attached")
+      return result
+    } catch (error) {
+      this.#transition("failed")
+      throw error
+    } finally {
+      this.#attaching = undefined
     }
   }
 
-  /**
-   * Reattach when a healthy daemon answers on the target port with the
-   * persisted token; otherwise spawn `heph-workd` detached (survives
-   * window close/refresh) and wait for boot.
-   */
-  async ensureDaemon(): Promise<DaemonAttachResult> {
-    const homeDir = this.#opts.homeDir
-    mkdirSync(homeDir, { recursive: true })
-
-    const state = this.#readState()
-    const token = existsSync(tokenPath(homeDir))
-      ? readFileSync(tokenPath(homeDir), "utf8").trim()
-      : ""
-
-    if (token !== "" && (await this.probeHealth(token))) {
-      // Adopt the running daemon; do NOT own its lifecycle.
-      const pid =
-        state?.url === this.url && state.port === this.#opts.port
-          ? state.pid
-          : null
-      return { url: this.url, token, pid, reattached: true }
-    }
-
-    if (token === "") {
-      // Fresh home: spawn; the daemon generates and persists the token.
-      const pid = this.#spawnDetached()
-      await this.#waitForBoot()
-      const spawnedToken = existsSync(tokenPath(homeDir))
-        ? readFileSync(tokenPath(homeDir), "utf8").trim()
-        : ""
-      if (spawnedToken === "") {
-        throw new Error("daemon booted but did not persist a Bearer token")
+  async #connect(mode: "probing" | "switching"): Promise<DaemonAttachResult> {
+    mkdirSync(this.#opts.homeDir, { recursive: true })
+    let token = this.#token()
+    let previousId: string | undefined
+    let spawnedPid: number | undefined
+    if (mode === "switching") {
+      if (!token) throw new Error("Daemon token missing")
+      const previous = await this.#rpc(token, "daemon.restart")
+      if (!previous?.restarting || !previous.daemonInstanceId) {
+        throw new Error("Daemon did not confirm restart")
       }
-      return { url: this.url, token: spawnedToken, pid, reattached: false }
+      previousId = previous.daemonInstanceId
+    } else {
+      const existing = await this.#health(token)
+      if (existing)
+        return { url: this.url, token, ...existing, reattached: true }
+      this.#transition("spawning")
+      spawnedPid = this.#spawnDetached()
     }
 
-    // Token exists but the port is dead: respawn on the same home.
-    const pid = this.#spawnDetached()
-    await this.#waitForBoot()
-    return { url: this.url, token, pid, reattached: false }
-  }
-
-  async restartDaemon(): Promise<DaemonAttachResult> {
-    // The launcher file can be absent or stale after an external restart.
-    const token = readFileSync(tokenPath(this.#opts.homeDir), "utf8").trim()
-    const previous = await this.#rpc(token, "daemon.restart")
-    if (!previous?.restarting || !previous.pid) {
-      throw new Error("Daemon did not confirm restart")
-    }
     const deadline = Date.now() + BOOT_TIMEOUT_MS
     while (Date.now() < deadline) {
       await delay(POLL_INTERVAL_MS)
-      const health = await this.#rpc(token, "daemon.health").catch(
-        () => undefined,
-      )
-      const pid = health?.pid
-      if (
-        health?.status === "ok" &&
-        pid &&
-        Number.isSafeInteger(pid) &&
-        pid > 1 &&
-        pid !== previous.pid
-      ) {
-        this.#writeState({ url: this.url, port: this.#opts.port, pid })
-        return { url: this.url, token, pid, reattached: false }
+      token = this.#token()
+      const health = await this.#health(token)
+      if (health && health.daemonInstanceId !== previousId) {
+        return {
+          url: this.url,
+          token,
+          ...health,
+          reattached: mode === "probing" && health.pid !== spawnedPid,
+        }
       }
     }
     throw new Error("Timed out waiting for a new healthy daemon")
   }
 
-  async stopDaemon(): Promise<void> {
+  stopDaemon(): Promise<void> {
+    this.#stopping ??= this.#stop()
+    return this.#stopping
+  }
+
+  async #stop(): Promise<void> {
+    await this.#attaching?.catch(() => undefined)
+    this.#transition("stopping")
+    try {
+      await this.#stopVerified()
+      this.#transition("idle")
+    } catch (error) {
+      this.#transition("failed")
+      throw error
+    } finally {
+      this.#stopping = undefined
+    }
+  }
+
+  async #stopVerified(): Promise<void> {
     const state = this.#readState()
-    const pid = state?.pid
     if (
       state?.url !== this.url ||
       state.port !== this.#opts.port ||
-      typeof pid !== "number" ||
-      !Number.isSafeInteger(pid) ||
-      pid <= 1 ||
-      pid === process.pid
-    ) {
+      state.pid === process.pid ||
+      !state.daemonInstanceId ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(this.#opts.host)
+    )
       return
+
+    const token = this.#token()
+    const sameOwner = async () => {
+      const live = await this.#health(token)
+      return (
+        live?.daemonInstanceId === state.daemonInstanceId &&
+        live.pid === state.pid
+      )
     }
+    if (!(await sameOwner())) return
     try {
-      process.kill(pid, "SIGTERM")
+      process.kill(state.pid, "SIGTERM")
     } catch {
       return
     }
-    const token = existsSync(tokenPath(this.#opts.homeDir))
-      ? readFileSync(tokenPath(this.#opts.homeDir), "utf8").trim()
-      : ""
     const deadline = Date.now() + 10_000
     while (Date.now() < deadline) {
-      if (!(await this.probeHealth(token))) {
-        rmSync(statePath(this.#opts.homeDir), { force: true })
+      await delay(POLL_INTERVAL_MS)
+      if (!(await sameOwner())) {
+        if (this.#readState()?.daemonInstanceId === state.daemonInstanceId) {
+          rmSync(statePath(this.#opts.homeDir), { force: true })
+        }
         return
       }
-      await delay(POLL_INTERVAL_MS)
     }
+    if (!(await sameOwner())) return
     try {
-      process.kill(pid, "SIGKILL")
+      process.kill(state.pid, "SIGKILL")
     } catch {
       // Already gone.
     }
   }
 
-  #spawnDetached(): number {
+  #spawnDetached(): number | undefined {
     const entry = this.#opts.daemonEntry ?? resolveDaemonEntry()
     const args = [
       entry,
@@ -376,31 +462,12 @@ export class DaemonLauncher {
         env: buildDaemonEnv(process.env),
       })
       child.unref()
-      this.#writeState({
-        url: this.url,
-        pid: child.pid ?? null,
-        port: this.#opts.port,
-      })
-      return child.pid ?? -1
+      return child.pid
     } finally {
       if (logFd !== null) {
         closeSync(logFd)
       }
     }
-  }
-
-  async #waitForBoot(): Promise<void> {
-    const deadline = Date.now() + BOOT_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      const token = existsSync(tokenPath(this.#opts.homeDir))
-        ? readFileSync(tokenPath(this.#opts.homeDir), "utf8").trim()
-        : ""
-      if (token !== "" && (await this.probeHealth(token))) {
-        return
-      }
-      await delay(POLL_INTERVAL_MS)
-    }
-    throw new Error(`daemon did not become healthy within ${BOOT_TIMEOUT_MS}ms`)
   }
 
   #readState(): DaemonStateFile | null {

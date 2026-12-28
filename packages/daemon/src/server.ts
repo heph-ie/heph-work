@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import {
   constants,
   existsSync,
@@ -74,6 +74,7 @@ import {
   normalizeMimeType,
   saveAvatar,
 } from "./avatars.js"
+import { acquireDaemonLock } from "./daemon-lock.js"
 import { PluginDiscovery } from "./discover.js"
 import { listDirectories } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
@@ -84,6 +85,7 @@ import {
 } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
 import {
+  DaemonSettingsPatchSchema,
   loadDaemonSettings,
   patchDaemonSettings,
   redactDaemonSettings,
@@ -134,6 +136,7 @@ function registerPluginManagement(
   opts: StartDaemonOptions,
   logger: Logger,
   hub: WsHub,
+  daemonInstanceId: string,
 ) {
   const { profile, homeDir, onRestart } = opts
   const manager = new PluginManager({
@@ -351,7 +354,7 @@ function registerPluginManagement(
             })
         }, 50)
       }
-      return { ok: true, restarting: true, pid: process.pid }
+      return { ok: true, restarting: true, pid: process.pid, daemonInstanceId }
     },
   })
 }
@@ -369,6 +372,9 @@ export interface StartDaemonOptions {
   profilesDir?: string
   pluginsDir?: string
   fetchImpl?: typeof fetch
+  onSettingsChanged?: (
+    settings: ReturnType<typeof redactDaemonSettings>,
+  ) => void
   onRestart?: () => void | Promise<void>
   resolvePluginMeta?: CreateHostContextOptions["resolvePluginMeta"]
   extraPatches?: string[]
@@ -679,17 +685,56 @@ async function resolveToken(opts: StartDaemonOptions): Promise<string> {
 export async function startDaemon(
   opts: StartDaemonOptions,
 ): Promise<DaemonHandle> {
+  await mkdir(opts.homeDir, { recursive: true })
+  const daemonInstanceId = randomUUID()
+  const lock = acquireDaemonLock(opts.homeDir, daemonInstanceId)
+  const workerPool = opts.workerPool ?? new EffectWorkerPool()
+  const resources: DaemonResources = { workerPool, daemonInstanceId, cleanup }
+  async function cleanup() {
+    try {
+      await workerPool.shutdown(STOP_IDLE_TIMEOUT_MS)
+      await resources.ctx?.dispose()
+    } finally {
+      try {
+        resources.store?.db.close()
+      } finally {
+        lock.release()
+      }
+    }
+  }
+  try {
+    return await bootDaemon(opts, resources)
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+// Track partially initialized resources so failed boots release ownership too.
+interface DaemonResources {
+  daemonInstanceId: string
+  workerPool: EffectWorkerPool
+  store?: HephStore
+  ctx?: HostContext
+  cleanup: () => Promise<void>
+}
+
+async function bootDaemon(
+  opts: StartDaemonOptions,
+  resources: DaemonResources,
+): Promise<DaemonHandle> {
+  const { workerPool, daemonInstanceId, cleanup } = resources
   const startedAt = Date.now()
   const logRing = new LogRing()
   const baseLogger = opts.logger ?? defaultLogger
   const logger = logRing.wrapLogger(baseLogger)
-  const settings = loadDaemonSettings(opts.homeDir)
+  let currentSettings = loadDaemonSettings(opts.homeDir)
   const host = opts.host ?? "127.0.0.1"
   const attachmentLimit = opts.attachmentSizeLimit ?? DEFAULT_ATTACHMENT_LIMIT
   const allowedOrigins = new Set(
     (opts.allowOrigins ?? []).filter((origin) => origin !== "*"),
   )
-  await mkdir(opts.homeDir, { recursive: true })
+
   const token = await resolveToken(opts)
 
   let resolvePluginMeta = opts.resolvePluginMeta
@@ -707,11 +752,13 @@ export async function startDaemon(
       await resolvePluginTree(tree.plugins, opts.homeDir, opts.pluginsDir)
     ).resolvePluginMeta
   }
-  const workerPool = opts.workerPool ?? new EffectWorkerPool()
+
   const store = openStore(opts.dbPath, {
     workerPool,
-    effectHandler: opts.effectHandler,
+    effectHandler:
+      opts.effectHandler ?? ((effect) => ctx.effects.dispatch(effect)),
   })
+  resources.store = store
   store.outbox.recoverStaleDispatched()
   // Reconcile orphaned in-flight turns left behind by a prior daemon
   // exit: ACP child processes do not survive daemon restarts. Leave
@@ -746,6 +793,7 @@ export async function startDaemon(
     resolvePluginMeta,
     logger,
   })
+  resources.ctx = ctx
   // Preserve explicit plugin levels before Cordis flattens them to Logger.
   const pluginLogger = (ctx as typeof ctx & { logger: Logger }).logger
   for (const level of ["warn", "error", "info", "debug"] as const) {
@@ -756,15 +804,14 @@ export async function startDaemon(
       ),
     })
   }
-  for (const spec of settings.mcpServers) ctx.mcpRegistry.upsert(spec)
-  ctx.rpc.register({
-    method: "daemon.health",
-    handler: async () => ({
-      status: "ok",
-      profile: opts.profile,
-      pid: process.pid,
-    }),
-  })
+  for (const spec of currentSettings.mcpServers) ctx.mcpRegistry.upsert(spec)
+  const health = {
+    status: "ok",
+    profile: opts.profile,
+    pid: process.pid,
+    daemonInstanceId,
+  }
+  ctx.rpc.register({ method: "daemon.health", handler: () => ({ ...health }) })
   // Read-only hydration RPCs (BF-1): the workbench UI seeds its entity
   // projections from these on connect/reload, then applies live deltas
   // from the event stream. They never emit events and never mutate the
@@ -1017,63 +1064,89 @@ export async function startDaemon(
   })
   ctx.rpc.register({
     method: "settings.get",
-    handler: async () => redactDaemonSettings(loadDaemonSettings(opts.homeDir)),
+    handler: () => redactDaemonSettings(currentSettings),
   })
-  ctx.rpc.register({
-    method: "settings.patch",
-    handler: async (params: unknown) =>
-      redactDaemonSettings(patchDaemonSettings(opts.homeDir, params)),
-  })
+  for (const method of ["settings.patch", "settings.update"]) {
+    ctx.rpc.register({
+      method,
+      inputSchema: DaemonSettingsPatchSchema,
+      handler: (params) => {
+        currentSettings = patchDaemonSettings(
+          opts.homeDir,
+          currentSettings,
+          params,
+        )
+        const effectiveSettings = redactDaemonSettings(currentSettings)
+        const metadata = { effectiveSettings, restartRequired: [] as string[] }
+        hub.publish({ type: "settings.updated", ...metadata })
+        try {
+          opts.onSettingsChanged?.(effectiveSettings)
+        } catch (error) {
+          logger("Settings listener failed", error)
+        }
+        return method === "settings.patch"
+          ? effectiveSettings
+          : { ...effectiveSettings, ...metadata }
+      },
+    })
+  }
   ctx.rpc.register({
     method: "mcp.upsert",
+    inputSchema: StoredMcpServerSchema,
     handler: async (params: unknown) => {
-      const spec = StoredMcpServerSchema.parse(params)
-      const next = loadDaemonSettings(opts.homeDir)
+      const spec = params as z.infer<typeof StoredMcpServerSchema>
+      const next = structuredClone(currentSettings)
       const index = next.mcpServers.findIndex((item) => item.id === spec.id)
       const merged = { ...spec, env: spec.env ?? next.mcpServers[index]?.env }
       if (index < 0) next.mcpServers.push(merged)
       else next.mcpServers[index] = merged
       saveDaemonSettings(opts.homeDir, next)
+      currentSettings = next
       ctx.mcpRegistry.upsert(merged)
       return { ...redactMcpServer(merged), managed: true }
     },
   })
   ctx.rpc.register({
     method: "mcp.delete",
+    inputSchema: StoredMcpServerSchema.pick({ id: true }),
     handler: async (params: unknown) => {
-      const { id } = StoredMcpServerSchema.pick({ id: true }).parse(params)
-      const next = loadDaemonSettings(opts.homeDir)
+      const { id } = params as { id: string }
+      const next = structuredClone(currentSettings)
       const previous = next.mcpServers.length
       next.mcpServers = next.mcpServers.filter((item) => item.id !== id)
       const changed = previous !== next.mcpServers.length
-      if (changed) saveDaemonSettings(opts.homeDir, next)
+      if (changed) {
+        saveDaemonSettings(opts.homeDir, next)
+        currentSettings = next
+      }
       return { removed: ctx.mcpRegistry.remove(id) || changed }
     },
   })
   ctx.rpc.register({
     method: "mcp.list",
     handler: async () => {
-      const managed = new Set(
-        loadDaemonSettings(opts.homeDir).mcpServers.map((item) => item.id),
-      )
+      const managed = new Set(currentSettings.mcpServers.map((item) => item.id))
       return ctx.mcpRegistry.listAll().map((spec) => ({
         ...redactMcpServer(spec),
         managed: managed.has(spec.id),
       }))
     },
   })
-  ctx.rpc.register({
-    method: "daemon.info",
-    handler: async () => ({
-      homeDir: opts.homeDir,
-      dbPath: opts.dbPath,
-      profile: opts.profile,
-      host,
-      port,
-      uptimeMs: Date.now() - startedAt,
-      startedAt: new Date(startedAt).toISOString(),
-    }),
-  })
+  for (const method of ["daemon.info", "system.info"])
+    ctx.rpc.register({
+      method,
+      handler: async () => ({
+        homeDir: opts.homeDir,
+        daemonInstanceId,
+        pid: process.pid,
+        dbPath: opts.dbPath,
+        profile: opts.profile,
+        host,
+        port,
+        uptimeMs: Date.now() - startedAt,
+        startedAt: new Date(startedAt).toISOString(),
+      }),
+    })
   ctx.rpc.register({
     method: "daemon.logs",
     handler: async (params: unknown) => {
@@ -1153,7 +1226,7 @@ export async function startDaemon(
     handler: async () => ctx.clientPlugins.list(),
   })
   const hub = new WsHub(logger)
-  registerPluginManagement(ctx, opts, logger, hub)
+  registerPluginManagement(ctx, opts, logger, hub, daemonInstanceId)
   ctx.rpc.register({
     method: "commands.list",
     handler: async () => ctx.commands.list(),
@@ -1320,7 +1393,13 @@ export async function startDaemon(
       .refine((input) => input.memberAgentIds.includes(input.leadAgentId), {
         message: "leadAgentId must be a member of memberAgentIds",
       }),
-    handler: async (params: unknown) => store.channels.create(params as never),
+    handler: (params) => {
+      const input = params as Parameters<typeof store.channels.create>[0]
+      return store.channels.create({
+        ...input,
+        maxAutoHops: input.maxAutoHops ?? currentSettings.maxAutoHops,
+      })
+    },
   })
   ctx.rpc.register({
     method: "channel.rename",
@@ -1499,6 +1578,11 @@ export async function startDaemon(
       sendJson(res, 403, { error: "origin not allowed" })
       return
     }
+    if (req.method === "POST" && url.pathname === "/api/collab") {
+      if (req.headers.origin && !originAllowed)
+        return sendJson(res, 403, { error: "origin not allowed" })
+      return handleCollab(req, res)
+    }
     if (isApi || isPluginRoute) {
       if (!isAuthorized(req, token)) {
         sendJson(res, 401, { error: "unauthorized" })
@@ -1509,6 +1593,8 @@ export async function startDaemon(
       // working after a token rotation or `/?token=` entry navigation.
       ensureAuthCookie(req, res, token)
     }
+    if (req.method === "GET" && url.pathname === "/api/health")
+      return sendJson(res, 200, health)
     if (url.pathname === "/api/rpc" && req.method === "POST") {
       let body: string
       try {
@@ -1603,6 +1689,58 @@ export async function startDaemon(
     sendJson(res, 404, { error: "not found" })
   }
 
+  const collabSecret = randomBytes(32)
+  function mintCollabToken({
+    threadId,
+    agentProfileId,
+    isSubagent,
+  }: {
+    threadId: string
+    agentProfileId: string
+    isSubagent: boolean
+  }) {
+    return (
+      "heph_collab_v1." +
+      createHmac("sha256", collabSecret)
+        .update(`${threadId}:${agentProfileId}:${isSubagent ? "1" : "0"}`)
+        .digest("hex")
+    )
+  }
+  async function handleCollab(req: IncomingMessage, res: ServerResponse) {
+    try {
+      const body = JSON.parse(
+        (await readBody(req, RPC_BODY_LIMIT)).toString("utf8"),
+      )
+      const { threadId, agentProfileId, tool, params } = body ?? {}
+      const isSubagent = Boolean(body?.isSubagent)
+      const session = { threadId, agentProfileId, isSubagent }
+      if (
+        typeof threadId !== "string" ||
+        typeof agentProfileId !== "string" ||
+        threadId.includes(":") ||
+        agentProfileId.includes(":") ||
+        !constantTimeEquals(
+          req.headers.authorization ?? "",
+          `Bearer ${mintCollabToken(session)}`,
+        )
+      )
+        return sendJson(res, 401, { error: "unauthorized" })
+      const result = await ctx.rpc.dispatch("collab.invoke", {
+        tool,
+        ...session,
+        params,
+      })
+      sendJson(res, 200, { result: result ?? null })
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError)
+        return sendJson(res, 413, { error: error.message })
+      sendJson(res, 400, {
+        error: {
+          message: error instanceof Error ? error.message : String(error),
+        },
+      })
+    }
+  }
   async function handleAttachment(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1819,8 +1957,12 @@ export async function startDaemon(
     },
   })
 
-  await new Promise<void>((resolve) => {
-    server.listen(opts.port ?? 0, host, resolve)
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(opts.port ?? 0, host, () => {
+      server.off("error", reject)
+      resolve()
+    })
   })
   const address = server.address()
   const port =
@@ -1838,22 +1980,29 @@ export async function startDaemon(
   ctx.daemonEndpoint = {
     daemonUrl: `http://${bridgeHost}:${port}`,
     daemonToken: token,
+    mintCollabToken,
   }
   try {
     await ctx.start()
+    store.orchestrator.replayPending(store.outbox.listPending())
   } catch (error) {
-    await shutdown()
+    await closeTransport()
     throw error
   }
 
-  if (opts.effectHandler)
-    store.orchestrator.replayPending(store.outbox.listPending())
   let stopPromise: Promise<void> | null = null
   function stop(): Promise<void> {
     stopPromise ??= Promise.resolve().then(shutdown)
     return stopPromise
   }
   async function shutdown(): Promise<void> {
+    try {
+      await closeTransport()
+    } finally {
+      await cleanup()
+    }
+  }
+  async function closeTransport() {
     hub.close()
     for (const socket of upgradedSockets) {
       socket.destroy()
@@ -1864,15 +2013,7 @@ export async function startDaemon(
         resolve()
       })
     })
-    await ctx.dispose()
     unsubscribeEvents()
-    await Promise.race([
-      workerPool.idle(),
-      new Promise<void>((resolve) => {
-        setTimeout(resolve, STOP_IDLE_TIMEOUT_MS).unref()
-      }),
-    ])
-    store.db.close()
   }
 
   return {

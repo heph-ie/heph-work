@@ -1,5 +1,6 @@
 import {
   type Logger,
+  RpcInvalidParamsError,
   RpcMethodNotFoundError,
   type RpcRegistryService,
 } from "@heph/kernel"
@@ -8,11 +9,10 @@ import {
   type RpcResponse,
   RpcResponseSchema,
 } from "@heph/protocol"
-import { ZodError } from "zod"
 
 const ERROR_METHOD_NOT_FOUND = -32601
 const ERROR_INVALID_PARAMS = -32602
-const ERROR_INTERNAL = -32000
+const ERROR_INTERNAL = -32603
 
 export class RpcBadRequestError extends Error {
   constructor(
@@ -55,9 +55,9 @@ export class RpcRouter {
     }
     try {
       const result = await this.rpc.dispatch(method, params)
-      return RpcResponseSchema.parse({ id, result })
+      return RpcResponseSchema.parse({ id, result: result ?? null })
     } catch (error) {
-      if (error instanceof ZodError) {
+      if (error instanceof RpcInvalidParamsError) {
         return RpcResponseSchema.parse({
           id,
           error: {

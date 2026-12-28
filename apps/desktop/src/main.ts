@@ -48,7 +48,16 @@ function buildMenu(): void {
   Menu.setApplicationMenu(menu)
 }
 
-async function createWindow(): Promise<void> {
+let opening: Promise<void> | undefined
+
+function createWindow(): Promise<void> {
+  opening ??= openWindow().finally(() => {
+    opening = undefined
+  })
+  return opening
+}
+
+async function openWindow(): Promise<void> {
   let daemon: { url: string; token: string }
   try {
     daemon = await launcher.ensureDaemon()

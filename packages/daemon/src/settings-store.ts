@@ -76,9 +76,13 @@ export function saveDaemonSettings(homeDir: string, settings: DaemonSettings) {
   }
 }
 
-export function patchDaemonSettings(homeDir: string, patch: unknown) {
+export function patchDaemonSettings(
+  homeDir: string,
+  current: DaemonSettings,
+  patch: unknown,
+) {
   const next = {
-    ...loadDaemonSettings(homeDir),
+    ...current,
     ...DaemonSettingsPatchSchema.parse(patch),
   }
   saveDaemonSettings(homeDir, next)

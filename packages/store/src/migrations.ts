@@ -466,6 +466,7 @@ const MIGRATIONS: Migration[] = [
   ALTER TABLE delegated_tasks DROP COLUMN old_policy;
   `,
   },
+  { sql: "ALTER TABLE outbox_effects ADD COLUMN claim_id TEXT" },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

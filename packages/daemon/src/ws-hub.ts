@@ -122,24 +122,39 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
  * their watermark on every new connection instead of resuming.
  */
 export class WsHub {
+  private readonly awaitingPong = new WeakSet<WebSocket>()
   private readonly sockets = new Set<WebSocket>()
   private heartbeat: ReturnType<typeof setInterval> | undefined
 
   constructor(private readonly logger: Logger) {}
 
+  private remove(socket: WebSocket) {
+    this.sockets.delete(socket)
+    if (!this.sockets.size) {
+      clearInterval(this.heartbeat)
+      this.heartbeat = undefined
+    }
+  }
   add(socket: WebSocket): void {
     this.sockets.add(socket)
+    socket.on("pong", () => this.awaitingPong.delete(socket))
     socket.on("close", () => {
-      this.sockets.delete(socket)
+      this.remove(socket)
     })
     socket.on("error", (error) => {
       this.logger("ws client error", error)
-      this.sockets.delete(socket)
+      this.remove(socket)
     })
     if (this.heartbeat === undefined) {
       this.heartbeat = setInterval(() => {
         for (const socket of this.sockets) {
           if (socket.readyState === WebSocket.OPEN) {
+            if (this.awaitingPong.has(socket)) {
+              this.remove(socket)
+              socket.terminate()
+              continue
+            }
+            this.awaitingPong.add(socket)
             socket.ping()
           }
         }
@@ -149,11 +164,23 @@ export class WsHub {
   }
 
   publish(
-    envelope: DaemonEventEnvelope | { type: "plugins.themesChanged" },
+    envelope:
+      | DaemonEventEnvelope
+      | { type: "plugins.themesChanged" }
+      | {
+          type: "settings.updated"
+          effectiveSettings: unknown
+          restartRequired: string[]
+        },
   ): void {
     const raw = JSON.stringify(envelope)
     for (const socket of this.sockets) {
       if (socket.readyState === WebSocket.OPEN) {
+        if (socket.bufferedAmount >= 4 * 1024 * 1024) {
+          this.remove(socket)
+          socket.terminate()
+          continue
+        }
         socket.send(raw)
       }
     }
