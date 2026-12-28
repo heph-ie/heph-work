@@ -1,0 +1,105 @@
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { PathWriteLock } from "@heph/kernel"
+import type { HephHostContext, RpcMethodSpec } from "@heph/plugin-sdk/host"
+import { afterEach, expect, it, vi } from "vitest"
+import * as git from "./git-exec.js"
+import register from "./host.js"
+
+const dirs: string[] = []
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const dir of dirs.splice(0))
+    rmSync(dir, { recursive: true, force: true })
+})
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "heph-pin-")))
+  dirs.push(root)
+  const main = join(root, "repo")
+  const child = join(root, "child")
+  const { runGit } = git
+  await runGit(root, ["init", "-b", "main", main])
+  await runGit(main, ["config", "user.email", "test@example.org"])
+  await runGit(main, ["config", "user.name", "test"])
+  await runGit(main, ["commit", "--allow-empty", "-m", "base"])
+  await runGit(main, ["branch", "release"])
+  await runGit(main, ["worktree", "add", "-b", "feature", child])
+  await runGit(child, ["commit", "--allow-empty", "-m", "reviewed"])
+  const sha = async (dir: string) =>
+    (await runGit(dir, ["rev-parse", "HEAD"])).stdout.trim()
+  const sourceSha = await sha(child)
+  const locks = new PathWriteLock()
+  const methods = new Map<string, RpcMethodSpec>()
+  register({
+    locks,
+    rpc: {
+      register(spec: RpcMethodSpec) {
+        methods.set(spec.method, spec)
+      },
+    },
+  } as unknown as HephHostContext)
+  const merge = (expectedSourceSha?: string, targetBranch?: string) =>
+    methods
+      .get("worktree.merge")
+      ?.handler({ worktreePath: child, expectedSourceSha, targetBranch })
+  return { main, child, runGit, sha, sourceSha, locks, merge }
+}
+
+it("rejects a stale reviewed SHA under both canonical locks without changing HEAD", async () => {
+  const { main, child, sha, sourceSha, locks, merge } = await fixture()
+  const base = await sha(main)
+  const acquire = vi.spyOn(locks, "acquire")
+  expect(await merge(base)).toMatchObject({
+    ok: false,
+    phase: "stale_source",
+    sourceSha,
+    conflicts: [],
+  })
+  expect(await sha(main)).toBe(base)
+  expect(acquire.mock.calls.map(([dir]) => dir)).toEqual([child, main])
+})
+
+it("integrates the pinned commit even when the source advances and checkout restoration fails", async () => {
+  const { main, child, sha, sourceSha, merge, runGit } = await fixture()
+  vi.spyOn(git, "runGit").mockImplementation(async (dir, args, options) => {
+    if (args[0] === "merge")
+      await runGit(child, ["commit", "--allow-empty", "-m", "late"])
+    if (args[0] === "checkout" && args.includes("main"))
+      throw new Error("restore failed")
+    return runGit(dir, args, options)
+  })
+  expect(await merge(sourceSha, "release")).toMatchObject({
+    ok: true,
+    sourceSha,
+    integratedSha: sourceSha,
+    conflicts: [],
+    checkoutRestored: false,
+    restoreError: expect.stringContaining("restore failed"),
+  })
+  expect(await sha(main)).toBe(sourceSha)
+  expect(await sha(child)).not.toBe(sourceSha)
+})
+
+it("rejects a source advanced by a queued writer even without an explicit SHA", async () => {
+  const { main, child, sha, locks, merge, runGit } = await fixture()
+  const base = await sha(main)
+  const release = await locks.acquire(child, "writer")
+  const acquire = vi.spyOn(locks, "acquire")
+  const pending = merge()
+  try {
+    await vi.waitFor(() =>
+      expect(acquire).toHaveBeenCalledWith(child, "worktree.merge"),
+    )
+    await runGit(child, ["commit", "--allow-empty", "-m", "late"])
+  } finally {
+    release()
+  }
+  expect(await pending).toMatchObject({
+    ok: false,
+    phase: "stale_source",
+    sourceSha: await sha(child),
+  })
+  expect(await sha(main)).toBe(base)
+})

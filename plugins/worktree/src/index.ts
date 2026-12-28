@@ -7,7 +7,7 @@ import { Service } from "cordis"
 import { z } from "zod"
 import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
 import * as actions from "./git-actions.js"
-import { WorktreeManager } from "./worktree-manager.js"
+import { WORKTREE_EFFECT, WorktreeManager } from "./worktree-manager.js"
 
 export * from "./checkpoint.js"
 export * from "./git-actions.js"
@@ -32,10 +32,30 @@ export interface CreateCheckpointRequest {
 export class WorktreeService extends Service {
   readonly manager: WorktreeManager
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: WorktreePluginConfig = {}) {
     super(ctx, "worktree")
     const host = ctx as HostContext
-    this.manager = new WorktreeManager(host.store, host.locks)
+    this.manager = new WorktreeManager(
+      host.store,
+      host.locks,
+      config.maxFileBytes,
+    )
+    // Cordis throws on direct access to an unprovided service.
+    const effects = ctx.get("effects") as
+      | undefined
+      | {
+          register(
+            kind: string,
+            handler: (effect: {
+              id: string
+              kind: string
+              payload: unknown
+            }) => Promise<void>,
+          ): void
+        }
+    effects?.register(WORKTREE_EFFECT, (effect) =>
+      this.manager.handleEffect(effect),
+    )
     this.ctx.rpc.register({
       method: "worktree.create",
       inputSchema: z.object({
@@ -72,7 +92,10 @@ export class WorktreeService extends Service {
           "worktree.revertCheckpoint",
         )
         try {
-          return await revertCheckpoint(params)
+          return await revertCheckpoint({
+            ...params,
+            maxFileBytes: config.maxFileBytes,
+          })
         } finally {
           release()
         }
@@ -150,21 +173,16 @@ export class WorktreeService extends Service {
   }
 }
 
-/**
- * Cordis component: registers `ctx.worktree`. Config is accepted for
- * assembly parity with the other core plugins (patch entries may carry
- * future worktree settings) and is currently reserved.
- */
 export interface WorktreePluginConfig {
-  /** Default checkpoint file-size cap; `WorktreeManager` owns its own. */
+  /** Checkpoint limit in bytes, capped at 5 MiB. */
   maxFileBytes?: number
 }
 
 export const WorktreePlugin = (
   ctx: Context,
-  _config: WorktreePluginConfig = {},
+  config: WorktreePluginConfig = {},
 ): void => {
-  new WorktreeService(ctx)
+  new WorktreeService(ctx, config)
 }
 
 export default WorktreePlugin

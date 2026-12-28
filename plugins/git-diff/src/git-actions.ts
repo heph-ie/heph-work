@@ -116,7 +116,7 @@ async function currentBranch(dir: string) {
   return (await runGit(dir, ["symbolic-ref", "--short", "HEAD"])).stdout.trim()
 }
 
-async function head(dir: string) {
+export async function head(dir: string) {
   return (await runGit(dir, ["rev-parse", "HEAD"])).stdout.trim()
 }
 
@@ -181,15 +181,41 @@ export async function mainWorktree(dir: string) {
   return requireRoot(main)
 }
 
-export async function merge({
-  worktreePath: dir,
-  targetBranch,
-  squash,
-}: Target & { targetBranch?: string; squash?: boolean }) {
-  const main = await mainWorktree(dir)
+export async function merge(
+  {
+    worktreePath: dir,
+    targetBranch,
+    squash,
+    expectedSourceSha,
+  }: Target & {
+    targetBranch?: string
+    squash?: boolean
+    expectedSourceSha?: string
+  },
+  lockedMain?: string,
+) {
+  const main = await realpath(await mainWorktree(dir))
+  if (lockedMain && main !== lockedMain)
+    throw new Error("Main worktree changed while waiting for lock")
   const mergedBranch = await currentBranch(dir)
   const current = await currentBranch(main)
-  const result = { mergedBranch, targetBranch: targetBranch ?? current }
+  const sourceSha = (
+    await runGit(dir, [
+      "rev-parse",
+      "--verify",
+      `refs/heads/${mergedBranch}^{commit}`,
+    ])
+  ).stdout.trim()
+  const result = {
+    mergedBranch,
+    targetBranch: targetBranch ?? current,
+    sourceSha,
+    conflicts: [] as string[],
+    checkoutRestored: true,
+    restoreError: undefined as string | undefined,
+  }
+  if (expectedSourceSha !== undefined && sourceSha !== expectedSourceSha)
+    return { ...result, ok: false, phase: "stale_source" }
   try {
     if (
       result.targetBranch === mergedBranch ||
@@ -214,38 +240,51 @@ export async function merge({
     if ((await changes(main)).length)
       throw new Error("Main worktree has local changes")
     if (result.targetBranch !== current) await checkout(result.targetBranch)
-    const ref = `refs/heads/${mergedBranch}`
+    let integratedSha: string
     try {
       await runGit(main, [
         "merge",
         "--no-overwrite-ignore",
         "--no-autostash",
         "--no-edit",
-        ...(squash ? ["--squash"] : []),
-        ref,
+        ...(squash
+          ? ["--squash"]
+          : [
+              "-m",
+              `Merge branch '${mergedBranch}' into ${result.targetBranch}`,
+            ]),
+        sourceSha,
       ])
       if (
         squash &&
         (await changes(main)).some((row) => row[0] !== " " && row[0] !== "?")
       )
         await runGit(main, ["commit", "-m", `Squash merge ${mergedBranch}`])
-      return { ...result, ok: true, sha: await head(main) }
+      integratedSha = await head(main)
     } catch (err) {
-      const conflicts = (
+      result.conflicts = (
         await runGit(main, ["diff", "--name-only", "--diff-filter=U", "-z"])
       ).stdout
         .split("\0")
         .filter(Boolean)
-      if (conflicts.length || (await changes(main)).length) {
+      if (result.conflicts.length || (await changes(main)).length) {
         await runGit(
           main,
           squash ? ["reset", "--merge", "HEAD"] : ["merge", "--abort"],
         )
       }
-      return { ...result, ok: false, conflicts, error: String(err) }
+      throw err
     } finally {
-      if (result.targetBranch !== current) await checkout(current)
+      if (result.targetBranch !== current) {
+        try {
+          await checkout(current)
+        } catch (err) {
+          result.checkoutRestored = false
+          result.restoreError = String(err)
+        }
+      }
     }
+    return { ...result, ok: true, sha: integratedSha, integratedSha }
   } catch (err) {
     return { ...result, ok: false, error: String(err) }
   }

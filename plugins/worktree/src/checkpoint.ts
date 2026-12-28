@@ -149,7 +149,11 @@ export async function writeCheckpoint(
   top: string,
   options: { maxFileBytes?: number; checkpointId?: string } = {},
 ): Promise<Omit<CheckpointOutcome, "worktreeId">> {
-  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+  const maxFileBytes = Math.min(
+    options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_FILE_BYTES,
+  )
+  if (!(maxFileBytes >= 0)) throw new Error("Invalid checkpoint size limit")
   const checkpointId = options.checkpointId ?? `cp_${randomUUID()}`
   await checkpointRef(top, checkpointId)
   const staged = await stageIntoScratchIndex(top, maxFileBytes)
@@ -189,7 +193,9 @@ async function checkpointRef(top: string, id: string) {
 export async function revertCheckpoint({
   worktreePath,
   checkpointId,
+  maxFileBytes,
 }: {
+  maxFileBytes?: number
   worktreePath: string
   checkpointId: string
 }) {
@@ -209,6 +215,7 @@ export async function revertCheckpoint({
   if (entries.some((entry) => /^[a-zS]/.test(entry)))
     throw new Error("Cannot safely restore with hidden index entries")
   const safety = await writeCheckpoint(top, {
+    maxFileBytes,
     checkpointId: `cp_pre_revert_${randomUUID()}`,
   })
   const targets = new Set(files)

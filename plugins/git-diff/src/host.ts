@@ -57,10 +57,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       method,
       handler: async (raw: unknown) => {
         const params = inputSchema.parse(raw)
-        const dir =
-          method === "worktree.merge"
-            ? await actions.mainWorktree(params.worktreePath)
-            : await actions.requireRoot(params.worktreePath)
+        const dir = await actions.requireRoot(params.worktreePath)
         return ctx.locks.withWriteLock(dir, method, () => action(params))
       },
     })
@@ -85,12 +82,29 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     target.extend({ setUpstream: z.boolean().optional() }),
     actions.push,
   )
-  register(
-    "worktree.merge",
-    target.extend({
-      targetBranch: z.string().min(1).optional(),
-      squash: z.boolean().optional(),
-    }),
-    actions.merge,
-  )
+  const mergeInput = target.extend({
+    targetBranch: z.string().min(1).optional(),
+    squash: z.boolean().optional(),
+    expectedSourceSha: z.string().min(1).optional(),
+  })
+  const method = "worktree.merge"
+  ctx.rpc.register({
+    method,
+    handler: async (raw) => {
+      const params = mergeInput.parse(raw)
+      const child = await realpath(params.worktreePath)
+      const main = await realpath(await actions.mainWorktree(child))
+      const expectedSourceSha =
+        params.expectedSourceSha ?? (await actions.head(child))
+      const [first, second] = [child, main].sort()
+      return ctx.locks.withWriteLock(first, method, () =>
+        ctx.locks.withWriteLock(second, method, () =>
+          actions.merge(
+            { ...params, worktreePath: child, expectedSourceSha },
+            main,
+          ),
+        ),
+      )
+    },
+  })
 })
