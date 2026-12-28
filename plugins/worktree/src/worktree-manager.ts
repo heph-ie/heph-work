@@ -1,6 +1,7 @@
-import { existsSync, realpathSync } from "node:fs"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
-import { dirname, resolve, sep } from "node:path"
+import { randomUUID } from "node:crypto"
+import { lstatSync, realpathSync } from "node:fs"
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { basename, dirname, resolve } from "node:path"
 import type { Worktree } from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
@@ -8,7 +9,7 @@ import { status } from "./git-actions.js"
 import { GitError, runGit } from "./git-exec.js"
 import { PathWriteLock } from "./write-lock.js"
 
-export const WORKTREE_EFFECT = "git.worktree.remove"
+export const WORKTREE_EFFECT = "worktree.remove"
 
 export interface WorktreeManagerOptions {
   store: HephStore
@@ -37,7 +38,8 @@ export interface WorktreeStatus extends Awaited<ReturnType<typeof status>> {
 function canonical(targetPath: string): string {
   try {
     return realpathSync(targetPath)
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
     return resolve(targetPath)
   }
 }
@@ -47,30 +49,100 @@ export function managedWorktreePath(
   workspaceRoot: string,
   threadId: string,
 ): string {
-  return resolve(canonical(workspaceRoot), ".heph", "worktrees", threadId)
-}
-
-function isManagedWorktreePath(targetPath: string): boolean {
-  return canonical(targetPath).includes(`${sep}.heph${sep}worktrees${sep}`)
-}
-
-/** Adds `.heph/` to `<repo>/.git/info/exclude`, never touching tracked files. */
-async function excludeManagedDir(top: string): Promise<void> {
-  const gitDir = (await runGit(top, ["rev-parse", "--git-dir"])).stdout.trim()
-  const excludePath = resolve(top, gitDir, "info", "exclude")
-  await mkdir(dirname(excludePath), { recursive: true })
-  const current = await readFile(excludePath, "utf8").catch(() => "")
-  if (current.split(/\r?\n/).some((line) => line.trim() === ".heph/")) {
-    return
+  const root = realpathSync(workspaceRoot)
+  const parent = resolve(root, ".heph", "worktrees")
+  const target = resolve(parent, threadId)
+  if (
+    !threadId ||
+    basename(target) !== threadId ||
+    dirname(target) !== parent ||
+    [dirname(parent), parent].some((dir) => entry(dir)?.isSymbolicLink())
+  ) {
+    throw new Error("Invalid managed worktree path")
   }
-  const separator = current === "" || current.endsWith("\n") ? "" : "\n"
-  await writeFile(excludePath, `${current}${separator}.heph/\n`, "utf8")
+  return target
 }
+
+function entry(path: string) {
+  return lstatSync(path, { throwIfNoEntry: false })
+}
+
+async function commonDirectory(top: string) {
+  const dir = (
+    await runGit(top, ["rev-parse", "--git-common-dir"])
+  ).stdout.trim()
+  return realpathSync(resolve(top, dir))
+}
+
+const metadataLocks = new PathWriteLock()
+
+async function excludeManagedDir(common: string): Promise<void> {
+  await metadataLocks.withWriteLock(common, "worktree.exclude", async () => {
+    const file = resolve(common, "info", "exclude")
+    await mkdir(dirname(file), { recursive: true })
+    const current = await readFile(file, "utf8").catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return ""
+        throw error
+      },
+    )
+    if (current.split(/\r?\n/).includes(".heph/")) return
+    const separator = current === "" || current.endsWith("\n") ? "" : "\n"
+    const temp = `${file}.${randomUUID()}`
+    try {
+      await writeFile(temp, `${current + separator}.heph/\n`, { flag: "wx" })
+      await rename(temp, file)
+    } finally {
+      await rm(temp, { force: true })
+    }
+  })
+}
+
+// Adopt only an exact clean checkout from an interrupted provision. Never
+// delete a collision, even when status cannot be read.
+async function canResume(
+  path: string,
+  common: string,
+  branch: string,
+  base: string,
+) {
+  if (!entry(path)?.isDirectory() || !entry(resolve(path, ".git"))?.isFile())
+    return false
+  try {
+    return (
+      (await commonDirectory(path)) === common &&
+      (await runGit(path, ["rev-parse", "--show-toplevel"])).stdout.trim() ===
+        path &&
+      (
+        await runGit(path, [
+          "status",
+          "--porcelain",
+          "--untracked-files=all",
+          "--ignored",
+        ])
+      ).stdout === "" &&
+      (await runGit(path, ["rev-parse", "HEAD"])).stdout.trim() === base &&
+      (await runGit(path, ["branch", "--show-current"])).stdout.trim() ===
+        branch
+    )
+  } catch {
+    return false
+  }
+}
+
+export type WorktreeCleanupResult =
+  | { kind: "removed" }
+  | { kind: "already_absent" }
+  | { kind: "path_reused" }
+  | { kind: "failed"; error: string; retryable: boolean }
+
+type CleanupPayload = { worktreeId: string; path?: string }
 
 export class WorktreeManager {
   constructor(
     readonly store: HephStore,
     private readonly locks: PathWriteLock = new PathWriteLock(),
+    private readonly maxFileBytes?: number,
   ) {}
 
   acquireWriteLock(targetPath: string, ownerId: string): Promise<() => void> {
@@ -88,7 +160,7 @@ export class WorktreeManager {
     if (!workspace) {
       throw new Error(`workspace ${input.workspaceId} not found`)
     }
-    const path = managedWorktreePath(workspace.rootPath, input.threadId)
+    let path = managedWorktreePath(workspace.rootPath, input.threadId)
     const release = await this.acquireWriteLock(canonical(path), input.threadId)
     try {
       const thread = this.store.threads.get(input.threadId)
@@ -117,14 +189,31 @@ export class WorktreeManager {
         await runGit(top, ["rev-parse", input.baseRef ?? "HEAD"])
       ).stdout.trim()
 
-      // Converge leftovers from a crashed previous lifecycle, then recreate.
-      await runGit(top, ["worktree", "prune"]).catch(() => undefined)
-      if (existsSync(path)) {
-        await rm(path, { recursive: true, force: true })
+      const common = await commonDirectory(top)
+      await excludeManagedDir(common)
+      const registered = (
+        await runGit(top, ["worktree", "list", "--porcelain", "-z"])
+      ).stdout.split("\0")
+      let slug = input.threadId
+      let branch = `heph/${slug}`
+      path = managedWorktreePath(workspace.rootPath, slug)
+      if (
+        !registered.includes(`worktree ${path}`) ||
+        !(await canResume(path, common, branch, baseRef))
+      ) {
+        while (
+          entry(path) ||
+          registered.includes(`worktree ${path}`) ||
+          this.activeWorktreeForTop(path)
+        ) {
+          slug = `${input.threadId}-${randomUUID()}`
+          path = managedWorktreePath(workspace.rootPath, slug)
+        }
+        await mkdir(dirname(path), { recursive: true })
+        if (realpathSync(dirname(path)) !== dirname(path))
+          throw new Error("Invalid managed root")
+        branch = await this.addWorktree(top, path, slug, baseRef)
       }
-      await mkdir(dirname(path), { recursive: true })
-      await excludeManagedDir(top)
-      const branch = await this.addWorktree(top, path, input.threadId, baseRef)
 
       const worktree = this.store.worktrees.create({
         workspaceId: input.workspaceId,
@@ -157,7 +246,7 @@ export class WorktreeManager {
         throw err
       }
     }
-    const fallback = `heph/${threadId}-${Date.now().toString(36)}`
+    const fallback = `heph/${threadId}-${randomUUID()}`
     await runGit(top, ["worktree", "add", "-b", fallback, path, baseRef])
     return fallback
   }
@@ -167,7 +256,18 @@ export class WorktreeManager {
     options: { maxFileBytes?: number; checkpointId?: string } = {},
   ): Promise<CheckpointOutcome> {
     const top = await this.toplevelOf(worktreePath)
-    const outcome = await writeCheckpoint(top, options)
+    const outcome = await this.locks.withWriteLock(
+      top,
+      "worktree.createCheckpoint",
+      () =>
+        writeCheckpoint(top, {
+          ...options,
+          maxFileBytes: Math.min(
+            this.maxFileBytes ?? Infinity,
+            options.maxFileBytes ?? Infinity,
+          ),
+        }),
+    )
     return {
       ...outcome,
       worktreeId: this.worktreeIdForTop(top),
@@ -212,17 +312,17 @@ export class WorktreeManager {
   /**
    * Converges a worktree away, DB-first (architecture Red Line #5): the
    * `worktree.remove` command transaction re-parents bound threads to the
-   * workspace (preserving `originCwd`) and appends a `git.worktree.remove`
+   * workspace (preserving `originCwd`) and appends a `worktree.remove`
    * outbox effect on the `worktree` lane; disk removal happens strictly
    * after the synchronous SQLite transaction commits. Refuses removal if
    * any bound thread still has a `running` or `waiting_gate` turn. A
    * second call for an already-removed (or missing) worktree skips the
-   * dispatch and still ensures disk cleanup — an idempotent, no-throw no-op.
+   * dispatch and still ensures disk cleanup — idempotent unless disk cleanup fails.
    */
   async removeWorktree(worktreeId: string): Promise<void> {
     const worktree = this.store.worktrees.get(worktreeId)
     if (!worktree || worktree.status === "removed") {
-      await this.cleanupWorktreeDisk({
+      await this.ensureCleanup({
         worktreeId,
         path: worktree?.path,
       })
@@ -245,70 +345,108 @@ export class WorktreeManager {
         },
       ],
     })
-    await this.cleanupWorktreeDisk({
+    await this.ensureCleanup({
       worktreeId,
       path: worktree.path,
     })
   }
 
-  /**
-   * Idempotent disk-side convergence for `git.worktree.remove` — used
-   * inline after the removal transaction commits and as the outbox
-   * effect-handler entrypoint for replay after a daemon restart.
-   */
-  async cleanupWorktreeDisk(payload: {
-    worktreeId: string
-    path?: string
-  }): Promise<void> {
-    const targetPath = payload.path
-    if (!targetPath) {
-      return
-    }
-    const release = await this.acquireWriteLock(
-      canonical(targetPath),
-      payload.worktreeId,
-    )
-    try {
-      const worktree = this.store.worktrees.get(payload.worktreeId)
-      if (
-        worktree?.status === "active" ||
-        this.activeWorktreeForTop(targetPath)
-      ) {
-        return
-      }
-      const repoTop = worktree?.repoPath
-      if (repoTop) {
-        try {
-          await runGit(repoTop, ["worktree", "remove", "--force", targetPath])
-        } catch {
-          // Already gone, or never a registered worktree — both fine.
-        }
-        try {
-          await runGit(repoTop, ["worktree", "prune"])
-        } catch {
-          // Metadata already clean.
-        }
-      }
-      if (isManagedWorktreePath(targetPath)) {
-        await rm(targetPath, { recursive: true, force: true })
-      }
-    } finally {
-      release()
-    }
+  private readonly pending = new Map<string, Promise<WorktreeCleanupResult>>()
+
+  cleanupWorktreeDisk(payload: CleanupPayload): Promise<WorktreeCleanupResult> {
+    const key = JSON.stringify([payload.worktreeId, payload.path])
+    const task = this.pending.get(key)
+    if (task) return task
+    const pending = this.cleanup(payload)
+      .catch(
+        (error): WorktreeCleanupResult => ({
+          kind: "failed",
+          error: String(error),
+          retryable: true,
+        }),
+      )
+      .finally(() => this.pending.delete(key))
+    this.pending.set(key, pending)
+    return pending
   }
 
-  /** Outbox effect-handler adapter: executes `git.worktree.remove` effects. */
-  async handleEffect(effect: EffectRequest): Promise<void> {
-    if (effect.kind !== WORKTREE_EFFECT) {
-      return
-    }
-    const payload = effect.payload as
-      | { worktreeId?: string; path?: string }
-      | undefined
-    if (!payload?.worktreeId || !payload.path) {
-      return
-    }
-    await this.cleanupWorktreeDisk({
+  private async cleanup({
+    worktreeId,
+    path,
+  }: CleanupPayload): Promise<WorktreeCleanupResult> {
+    const row = this.store.worktrees.get(worktreeId)
+    const target = path ?? row?.path
+    if (!target) return { kind: "already_absent" }
+    return this.locks.withWriteLock<WorktreeCleanupResult>(
+      target,
+      worktreeId,
+      async () => {
+        if (this.activeWorktreeForTop(target)) return { kind: "path_reused" }
+        const workspace = row && this.store.workspaces.get(row.workspaceId)
+        if (!entry(target)) return { kind: "already_absent" }
+        if (
+          !row ||
+          !workspace ||
+          row.path !== target ||
+          managedWorktreePath(workspace.rootPath, basename(target)) !==
+            target ||
+          entry(target)?.isSymbolicLink()
+        ) {
+          return {
+            kind: "failed",
+            error: "Unverified managed worktree path",
+            retryable: false,
+          }
+        }
+        if (
+          !entry(resolve(target, ".git"))?.isFile() ||
+          (await commonDirectory(target)) !==
+            (await commonDirectory(row.repoPath))
+        ) {
+          return {
+            kind: "failed",
+            error: "Worktree ownership changed",
+            retryable: false,
+          }
+        }
+        try {
+          await runGit(row.repoPath, ["worktree", "remove", "--force", target])
+        } catch (error) {
+          if (
+            !entry(target) &&
+            error instanceof GitError &&
+            /not a working tree|No such file or directory/.test(error.message)
+          )
+            return { kind: "already_absent" }
+          throw error
+        }
+        if (entry(target)) throw new Error("Worktree directory still exists")
+        return { kind: "removed" }
+      },
+    )
+  }
+
+  private async ensureCleanup(payload: CleanupPayload) {
+    const result = await this.cleanupWorktreeDisk(payload)
+    if (result.kind === "failed")
+      throw Object.assign(new Error(result.error), {
+        retryable: result.retryable,
+      })
+  }
+
+  async handleEffect(
+    effect: Pick<EffectRequest, "kind" | "payload">,
+  ): Promise<void> {
+    if (effect.kind !== WORKTREE_EFFECT) return
+    const payload = effect.payload as Partial<CleanupPayload> | undefined
+    if (
+      typeof payload?.worktreeId !== "string" ||
+      !payload.worktreeId ||
+      typeof payload.path !== "string" ||
+      !payload.path
+    )
+      throw new Error("Invalid worktree removal payload")
+    await this.ensureCleanup({
       worktreeId: payload.worktreeId,
       path: payload.path,
     })

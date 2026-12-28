@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
@@ -108,7 +109,7 @@ function createTestContext(root: string) {
     workerPool: pool,
     effectHandler: async (effect) => {
       effects.push(effect)
-      if (effect.kind === "git.worktree.remove") {
+      if (effect.kind === "worktree.remove") {
         await managerHolder.manager?.cleanupWorktreeDisk(
           effect.payload as { worktreeId: string; path?: string },
         )
@@ -145,12 +146,12 @@ function createTestContext(root: string) {
   return { ctx, store, effects, managerHolder, workspace, thread }
 }
 
-async function setup(): Promise<Harness> {
+async function setup(config = {}): Promise<Harness> {
   const root = tmpDir("heph-wt-ws-")
   const repo = await initFixtureRepo(root)
   const baseSha = (await git(repo, ["rev-parse", "HEAD"])).trim()
   const built = createTestContext(root)
-  await built.ctx.plugin(WorktreePlugin)
+  await built.ctx.plugin(WorktreePlugin, config)
   await built.ctx.start()
   built.managerHolder.manager = built.ctx.worktree.manager
   return {
@@ -214,11 +215,11 @@ describe("@core/worktree", () => {
     await waitFor(() =>
       h.effects.some(
         (effect) =>
-          effect.lane === "worktree" && effect.kind === "git.worktree.remove",
+          effect.lane === "worktree" && effect.kind === "worktree.remove",
       ),
     )
     const removal = h.effects.find(
-      (effect) => effect.kind === "git.worktree.remove",
+      (effect) => effect.kind === "worktree.remove",
     )
     expect(removal?.payload).toMatchObject({
       worktreeId: wt.id,
@@ -286,24 +287,136 @@ describe("@core/worktree", () => {
     })
   })
 
-  it("replays git.worktree.remove effects idempotently for outbox convergence", async () => {
+  it("preserves common excludes during concurrent linked checkout provisioning", async () => {
     const h = await setup()
-    const staleDir = path.join(h.root, ".heph", "worktrees", "stale")
-    mkdirSync(staleDir, { recursive: true })
-    writeFileSync(path.join(staleDir, "leftover.txt"), "x")
-    await h.ctx.worktree.manager.cleanupWorktreeDisk({
-      worktreeId: "wt_stale",
-      path: staleDir,
+    const linked = path.join(h.root, "linked")
+    await git(h.repo, ["worktree", "add", "-b", "linked", linked])
+    const exclude = path.join(h.repo, ".git", "info", "exclude")
+    writeFileSync(exclude, "personal")
+    const store = h.ctx.worktree.manager.store
+    const { workspaceId, threadId } = h
+    const channelId = store.threads.get(threadId)?.channelId
+    if (!channelId) throw new Error("missing thread")
+    const other = store.threads.create({ channelId, workspaceId })
+    await Promise.all(
+      [threadId, other.id].map((id) =>
+        h.ctx.worktree.createForThread({
+          workspaceId,
+          threadId: id,
+          repoPath: linked,
+        }),
+      ),
+    )
+    expect(readFileSync(exclude, "utf8")).toBe("personal\n.heph/\n")
+  })
+
+  it("avoids a registered path whose checkout disappeared", async () => {
+    const h = await setup()
+    const dir = managedWorktreePath(h.root, h.threadId)
+    await git(h.repo, ["worktree", "add", "-b", "missing", dir])
+    rmSync(dir, { recursive: true })
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    expect(wt.path).not.toBe(dir)
+  })
+
+  it.each(["dirty", "ahead", "foreign"])(
+    "preserves %s provisioning collisions",
+    async (mode) => {
+      const h = await setup()
+      const dir = managedWorktreePath(h.root, h.threadId)
+      if (mode === "foreign") mkdirSync(dir, { recursive: true })
+      else
+        await git(h.repo, ["worktree", "add", "-b", `heph/${h.threadId}`, dir])
+      const file = tmpFile(dir, "draft", "precious")
+      if (mode === "ahead") {
+        await git(dir, ["add", "draft"])
+        await git(dir, ["commit", "-m", "local"])
+      }
+      const wt = await h.ctx.worktree.createForThread({
+        ...h,
+        repoPath: h.repo,
+      })
+      expect(wt.path).not.toBe(dir)
+      expect(readFileSync(file, "utf8")).toBe("precious")
+    },
+  )
+
+  it("rejects symlinked managed roots", async () => {
+    const h = await setup()
+    symlinkSync(tmpDir("outside-"), path.join(h.root, ".heph"))
+    await expect(
+      h.ctx.worktree.createForThread({ ...h, repoPath: h.repo }),
+    ).rejects.toThrow(/managed/)
+  })
+
+  it("registers durable removal, shares concurrent attempts and reports locked failures", async () => {
+    const root = tmpDir("replay-")
+    const repoPath = await initFixtureRepo(root)
+    const { ctx, store, workspace, thread } = createTestContext(root)
+    type Handler = (effect: {
+      kind: string
+      id: string
+      payload: unknown
+    }) => Promise<void>
+    const handlers = new Map<string, Handler>()
+    ctx.provide("effects", {
+      register: (kind: string, handler: Handler) => handlers.set(kind, handler),
     })
-    expect(existsSync(staleDir)).toBe(false)
-    // Missing rows and missing paths are equally harmless.
-    await h.ctx.worktree.manager.cleanupWorktreeDisk({
-      worktreeId: "wt_stale",
-      path: staleDir,
+    await ctx.plugin(WorktreePlugin)
+    await ctx.start()
+    const manager = ctx.worktree.manager
+    const wt = await manager.createForThread({
+      repoPath,
+      workspaceId: workspace.id,
+      threadId: thread.id,
     })
-    await h.ctx.worktree.manager.cleanupWorktreeDisk({
-      worktreeId: "wt_stale",
-      path: undefined,
+    const payload = { worktreeId: wt.id, path: wt.path }
+    expect(await manager.cleanupWorktreeDisk(payload)).toEqual({
+      kind: "path_reused",
+    })
+    store.orchestrator.dispatch({ type: "worktree.remove", worktreeId: wt.id })
+    await git(repoPath, ["worktree", "lock", wt.path])
+    const attempt = manager.cleanupWorktreeDisk(payload)
+    expect(manager.cleanupWorktreeDisk(payload)).toBe(attempt)
+    expect(await attempt).toMatchObject({ kind: "failed", retryable: true })
+    const kind = "worktree.remove"
+    const replay = handlers.get(kind)
+    expect(replay).toBeDefined()
+    await expect(replay?.({ id: "1", kind, payload })).rejects.toThrow()
+    await git(repoPath, ["worktree", "unlock", wt.path])
+    await replay?.({ id: "2", kind, payload })
+    expect(existsSync(wt.path)).toBe(false)
+    expect(await manager.cleanupWorktreeDisk(payload)).toEqual({
+      kind: "already_absent",
+    })
+  })
+
+  it("preserves unverified paths on missing-row replay", async () => {
+    const h = await setup()
+    const dir = managedWorktreePath(h.root, "unknown")
+    const file = tmpFile(dir, "draft", "keep")
+    expect(
+      await h.ctx.worktree.manager.cleanupWorktreeDisk({
+        worktreeId: "unknown",
+        path: dir,
+      }),
+    ).toMatchObject({ kind: "failed", retryable: false })
+    expect(existsSync(file)).toBe(true)
+  })
+
+  it("queues checkpoint creation behind writers and enforces plugin limits", async () => {
+    const h = await setup({ maxFileBytes: 32 })
+    const release = await h.ctx.worktree.acquireWriteLock(h.repo, "writer")
+    const checkpoint = h.ctx.worktree.createCheckpoint({
+      worktreePath: h.repo,
+      maxFileBytes: 100,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    tmpFile(h.repo, "late", "x".repeat(40))
+    release()
+    expect((await checkpoint).skippedFiles).toContainEqual({
+      path: "late",
+      reason: "oversize",
     })
   })
 
@@ -330,6 +443,7 @@ describe("@core/worktree", () => {
       .digest("hex")
 
     const cp: CheckpointOutcome = await h.ctx.worktree.createCheckpoint({
+      maxFileBytes: 10 * 1024 * 1024,
       worktreePath: wt.path,
       workspaceId: h.workspaceId,
       threadId: h.threadId,
