@@ -121,10 +121,19 @@ async function listDelegations(): Promise<DelegatedTaskRow[]> {
 
 async function openRootChannelThread(): Promise<void> {
   await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
-  const rootTab = page.getByTestId(`thread-tab-${seed.channel.threadId}`)
-  if ((await rootTab.count()) > 0) {
-    await rootTab.click()
-  }
+}
+
+async function checkPendingGateBadge(): Promise<void> {
+  const badge = page.getByTestId("global-needs-you-badge")
+  await expect(page.getByTestId("nav-needs-you")).toContainText("1")
+  await expect(badge).toHaveCount(0)
+  await page.getByTestId("sidebar-toggle").click()
+  await expect(badge).toBeVisible()
+  await expect(badge).toHaveAccessibleName("Needs you (1)")
+  // Before the first fork even active delegations must leave the tab bar empty.
+  await expect(page.locator('[data-testid^="thread-tab-"]')).toHaveCount(0)
+  await page.getByTestId("sidebar-toggle").click()
+  await expect(badge).toHaveCount(0)
 }
 
 async function waitForThreadQuiet(threadId: string): Promise<void> {
@@ -216,7 +225,7 @@ test("DM: permission request lands in Needs you and approving unblocks", async (
   await expect(
     page.locator('[data-testid^="approval-card-"]').first(),
   ).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByTestId("global-needs-you-badge")).toBeVisible()
+  await checkPendingGateBadge()
   await page.getByTestId("approval-approve").click()
   await expect(page.getByText("permission:allow")).toBeVisible({
     timeout: 30_000,
@@ -331,10 +340,9 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     page.getByTestId(`sidebar-subagents-${seed.channel.threadId}`),
   ).toBeVisible()
 
-  // Only forks appear in the sidebar and thread tabs.
+  // Delegated children stay out of the sidebar.
   for (const { childThreadId } of [codexTask, runnerTask]) {
     await expect(page.getByTestId(`nav-thread-${childThreadId}`)).toHaveCount(0)
-    await expect(page.getByTestId(`thread-tab-${childThreadId}`)).toHaveCount(0)
   }
 
   // Child permission gate bubbles into the parent stream with subagent pill.
@@ -343,7 +351,7 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     .filter({ has: page.locator('[data-testid^="bubbled-gate-pill-"]') })
     .first()
   await expect(bubbledGate).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByTestId("global-needs-you-badge")).toBeVisible()
+  await checkPendingGateBadge()
   await bubbledGate.getByTestId("approval-approve").click()
 
   await waitFor(
@@ -501,6 +509,19 @@ test("Channel: Lead switcher and Fork merge-back work end-to-end", async () => {
     15_000,
     "merge-back summary appended to parent",
   )
+
+  const rootTab = page.getByTestId(`thread-tab-${seed.channel.threadId}`)
+  await expect(rootTab).toHaveCount(0)
+  await page.getByTestId("sidebar-toggle").click()
+  await expect(rootTab).toBeVisible()
+  await expect(page.locator('[data-testid^="thread-tab-"]')).toHaveCount(2)
+  for (const { childThreadId } of await listDelegations()) {
+    await expect(page.getByTestId(`thread-tab-${childThreadId}`)).toHaveCount(0)
+  }
+  await rootTab.click()
+  await expect(page.getByTestId("merge-back-button")).toHaveCount(0)
+  await page.getByTestId("sidebar-toggle").click()
+  await expect(rootTab).toHaveCount(0)
 })
 
 test("Channel: parent Stop cascades to cancel active delegated child without waking parent", async () => {

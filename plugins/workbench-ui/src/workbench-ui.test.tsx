@@ -308,6 +308,14 @@ function seedStores(
   }
 }
 
+function expectIconButton(id: string, label: string) {
+  const button = screen.getByTestId(id)
+  expect(button.textContent).toBe("")
+  expect(button.getAttribute("aria-label")).toBe(label)
+  expect(button.title).toBe(label)
+  return button
+}
+
 function renderApp(
   stores: ReturnType<typeof createWorkbenchStores>,
   client: DaemonRpcClient,
@@ -431,16 +439,21 @@ describe("Channel + Thread view", () => {
     ).toContain("codex fan-out")
   })
 
-  it("shows the global Needs you badge when gates are pending", () => {
+  it("shows the pending gate badge only with the sidebar collapsed", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withPendingGate: true })
     const client = mockClient()
+    const layout = new LayoutState()
     render(
-      <AppProvider client={client} stores={stores}>
+      <AppProvider shellLayout={layout} client={client} stores={stores}>
         <WorkbenchShell />
       </AppProvider>,
     )
-    expect(screen.getByTestId("global-needs-you-badge")).toBeTruthy()
+    expect(screen.queryByTestId("global-needs-you-badge")).toBeNull()
+    fireEvent.click(screen.getByTestId("sidebar-toggle"))
+    expect(screen.getByTestId("global-needs-you-badge").textContent).toContain(
+      "1",
+    )
   })
 })
 
@@ -704,6 +717,10 @@ describe("Needs you inbox", () => {
     )
     expect(screen.getByTestId("needs-you-path").textContent).toContain(
       "/tmp/demo/a.ts",
+    )
+    expect(screen.queryByTestId("needs-you-artifact-art_1")).toBeNull()
+    fireEvent.click(
+      screen.getByRole("tab", { name: new RegExp(en.artifactsLabel) }),
     )
     expect(screen.getByTestId("needs-you-artifact-art_1")).toBeTruthy()
 
@@ -1196,7 +1213,7 @@ describe("BF-6: endpoint persistence and unconfigured connect UI", () => {
     }
   })
 
-  it("auto-opens the connection form and shows the connect banner when unconfigured", () => {
+  it("auto-opens the connection form without a duplicate banner when unconfigured", () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
     render(
@@ -1205,7 +1222,7 @@ describe("BF-6: endpoint persistence and unconfigured connect UI", () => {
       </AppProvider>,
     )
     // Fresh stores: endpoint null, state idle → connect UI surfaces.
-    expect(screen.getByTestId("connect-banner")).toBeTruthy()
+    expect(screen.queryByTestId("connect-banner")).toBeNull()
     expect(screen.getByTestId("daemon-connection-form")).toBeTruthy()
     void originalLocation
   })
@@ -3283,9 +3300,9 @@ describe("Settings suite (Task 9)", () => {
     renderApp(stores, client, <SettingsWorkspacesView />)
 
     await waitFor(() => {
-      expect(
-        screen.getByTestId("worktree-blocked-wt_busy").textContent,
-      ).toContain("1 active turn")
+      expect(screen.getByTestId("worktree-remove-wt_busy").title).toContain(
+        "1 active turn",
+      )
     })
 
     const busyBtn = screen.getByTestId(
@@ -3540,7 +3557,7 @@ describe("Settings suite (Task 9)", () => {
     },
   )
 
-  it("SettingsPluginsView switches tabs, renders binary/npx/missing badges, re-probes, and omits env secrets", async () => {
+  it("SettingsPluginsView switches tabs, renders localized CLI readiness badges, re-probes, and omits env secrets", async () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
     let probeCalls = 0
@@ -3599,10 +3616,12 @@ describe("Settings suite (Task 9)", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: en.acpClis }))
     expect(screen.getByTestId("cli-row-claude-code").textContent).toContain(
-      "binary",
+      en.cliReady,
     )
-    expect(screen.getByTestId("cli-row-codex").textContent).toContain("npx")
-    expect(screen.getByTestId("cli-row-pi").textContent).toContain("missing")
+    expect(screen.getByTestId("cli-row-codex").textContent).toContain(en.cliNpx)
+    expect(screen.getByTestId("cli-row-pi").textContent).toContain(
+      en.cliMissing,
+    )
 
     const before = probeCalls
     fireEvent.click(screen.getByTestId("acp-reprobe-button"))
@@ -3795,7 +3814,8 @@ describe("OnboardingView (Task 10)", () => {
       </AppProvider>,
     )
     expect(screen.queryByTestId("onboarding-view")).toBeNull()
-    expect(screen.getByTestId("connect-banner")).toBeTruthy()
+    expect(screen.queryByTestId("connect-banner")).toBeNull()
+    expect(screen.getByTestId("daemon-connection-form")).toBeTruthy()
     unconfigured.unmount()
 
     onlineDaemon(stores)
@@ -4090,7 +4110,7 @@ describe("Batch 2 UI & functional fixes", () => {
     })
   })
 
-  it("preserves dropped files on send failure and supports image previews, access changes, ACP icons and mentions", async () => {
+  it("preserves dropped files on send failure and supports image previews, access changes and mentions", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "dm", withWorktree: true })
     stores.agent.set((prev) => [
@@ -4135,9 +4155,7 @@ describe("Batch 2 UI & functional fixes", () => {
       />,
     )
 
-    // Connected ACP icons deduped by providerId: ag_1 & ag_3 share claude-code -> 2 icons total.
-    const acpStrip = screen.getByText(en.connectedAcp).parentElement
-    expect(acpStrip?.querySelectorAll("svg").length).toBe(2)
+    expect(screen.queryByText(en.connectedAcp)).toBeNull()
 
     // No fake package.json / README.md in @ mention menu.
     const editor = screen.getByTestId("composer-input") as HTMLElement & {
@@ -4488,10 +4506,10 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       expect(traceItem.textContent).toContain("PASS 10 tests")
 
       // Copy message button copies message body and updates label after resolve.
-      fireEvent.click(screen.getByTestId("copy-msg-msg_2"))
+      fireEvent.click(expectIconButton("copy-msg-msg_2", en.copy))
       expect(writeText).toHaveBeenCalledWith("on it — tracing the bug now")
       await waitFor(() => {
-        expect(screen.getByTestId("copy-msg-msg_2").textContent).toBe(en.copied)
+        expectIconButton("copy-msg-msg_2", en.copied)
       })
 
       // Failed turn shows auth hint and Retry calls channels.postHumanMessage.
@@ -4892,11 +4910,19 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       return {}
     })
 
+    const layout = new LayoutState()
     const dmRender = render(
-      <AppProvider client={client} nav={nav} stores={stores}>
+      <AppProvider
+        shellLayout={layout}
+        client={client}
+        nav={nav}
+        stores={stores}
+      >
         <ChannelThreadView channelId="ch_dm" threadId="th_dm_2" />
       </AppProvider>,
     )
+    expect(screen.queryByTestId("thread-tab-th_dm_1")).toBeNull()
+    act(() => layout.toggleSidebar())
     fireEvent.click(screen.getByTestId("thread-tab-th_dm_1"))
     expect(nav.route.getSnapshot()).toEqual({
       kind: "channel",
@@ -5364,9 +5390,11 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     const wtRow = screen.getByTestId("delegated-task-row-dt_wt")
     expect(wtRow.textContent).toContain("Fix flaky test")
     expect(wtRow.textContent).toContain("wt/wt-child")
-    expect(wtRow.textContent).toContain(en.running)
+    expect(within(wtRow).getByRole("img", { name: en.running }).title).toBe(
+      en.running,
+    )
     expect(wtRow.querySelector('[data-testid="agent-avatar"]')).toBeTruthy()
-    expect(screen.getByTestId("delegated-task-diff-dt_wt")).toBeTruthy()
+    expectIconButton("delegated-task-diff-dt_wt", en.diff)
 
     const sharedRow = screen.getByTestId("delegated-task-row-dt_shared")
     expect(sharedRow.textContent).toContain("Audit docs")
@@ -5374,7 +5402,9 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     expect(sharedRow.textContent).toContain(en.waitingQuestion)
     expect(screen.queryByTestId("delegated-task-diff-dt_shared")).toBeNull()
 
-    fireEvent.click(screen.getByTestId("delegated-task-open-dt_wt"))
+    fireEvent.click(
+      expectIconButton("delegated-task-open-dt_wt", en.openSubagent),
+    )
     expect(screen.getByTestId("inspector-probe").textContent).toContain(
       '"kind":"subagent"',
     )
@@ -5382,7 +5412,9 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       '"worktreePath":"/tmp/demo/.heph/wt-child"',
     )
 
-    fireEvent.click(screen.getByTestId("delegated-task-cancel-dt_shared"))
+    fireEvent.click(
+      expectIconButton("delegated-task-cancel-dt_shared", en.cancelTask),
+    )
     await waitFor(() => {
       expect(client.call).toHaveBeenCalledWith("delegation.cancel", {
         taskId: "dt_shared",
@@ -5627,9 +5659,10 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     expect(
       screen.queryByTestId("delegated-task-awaiting-approval-dt_wt"),
     ).toBeNull()
-    expect(
-      screen.getByTestId("delegated-task-row-dt_wt").textContent,
-    ).toContain(en.running)
+    const row = screen.getByTestId("delegated-task-row-dt_wt")
+    expect(within(row).getByRole("img", { name: en.running }).title).toBe(
+      en.running,
+    )
     expect(dot()).toContain("--status-run-dot")
   })
 
@@ -5684,9 +5717,12 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     expect(source.textContent).toContain("codex")
     expect(source.textContent).toContain(en.fromSubagent)
     fireEvent.click(screen.getByTestId("bubbled-question-open-dq_sub"))
-    expect(screen.getByTestId("subagent-drawer").textContent).toContain(
-      "Fix flaky test",
-    )
+    expect(
+      screen.getByTestId("inspector-subagent-switcher").textContent,
+    ).toContain("Fix flaky test")
+    expectIconButton("subagent-diff", en.openDiff)
+    expectIconButton("subagent-stop", en.stop)
+    expectIconButton("subagent-open-main", en.openInMain)
     shell.unmount()
 
     renderApp(

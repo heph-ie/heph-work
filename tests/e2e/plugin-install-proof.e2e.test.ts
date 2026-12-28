@@ -42,6 +42,16 @@ test.beforeEach(async ({ page }) => {
   await page.getByTestId("onboarding-skip").click()
 })
 
+test.afterEach(async ({ page }) => {
+  // Let the last render load its fonts before stopping the asset server.
+  if (!page.isClosed()) {
+    await page.evaluate(async () => {
+      await document.fonts.ready
+    })
+    await page.close()
+  }
+})
+
 test.afterEach(async () => {
   if (!home) return
   try {
