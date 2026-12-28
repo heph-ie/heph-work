@@ -136,6 +136,81 @@ export const MemberSessionSchema = z.object({
 })
 export type MemberSession = z.infer<typeof MemberSessionSchema>
 
+export const DelegatedTaskIsolationSchema = z.enum(["shared", "worktree"])
+export type DelegatedTaskIsolation = z.infer<
+  typeof DelegatedTaskIsolationSchema
+>
+
+export const ContextHandoffStrategySchema = z.enum([
+  "delegation_bundle",
+  "provider_switch_delta",
+  "full_summary",
+  "fork_delta",
+])
+export type ContextHandoffStrategy = z.infer<
+  typeof ContextHandoffStrategySchema
+>
+
+const noticeId = z.string().min(1)
+const delegationNoticeFields = {
+  taskId: noticeId,
+  childThreadId: noticeId,
+  title: z.string(),
+}
+export const MessageNoticeSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("fork_created"),
+    childThreadId: noticeId,
+    childTitle: z.string().optional(),
+    sourceTurnId: noticeId,
+    inheritedEventCount: z.number().int().nonnegative(),
+  }),
+  z.object({
+    kind: z.literal("fork_merged"),
+    sourceThreadId: noticeId,
+    sourceTitle: z.string().optional(),
+    targetThreadId: noticeId,
+    handoffId: noticeId.optional(),
+    summary: z.string().optional(),
+    hasDelta: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("gate_resolved"),
+    gateId: noticeId,
+    gateKind: z.enum(["permission", "question"]),
+    outcome: z.enum(["approved", "rejected", "answered", "cancelled"]),
+    summaryLabel: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("delegation_started"),
+    ...delegationNoticeFields,
+    targetAgentProfileId: noticeId,
+    targetAgentName: z.string(),
+    isolation: DelegatedTaskIsolationSchema,
+    worktreeId: noticeId.optional(),
+  }),
+  z.object({
+    kind: z.literal("delegation_settled"),
+    ...delegationNoticeFields,
+    status: z.enum(["completed", "failed", "cancelled"]),
+    summary: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("delegation_question"),
+    ...delegationNoticeFields,
+    questionId: noticeId,
+  }),
+  z.object({
+    kind: z.literal("context_handoff"),
+    handoffId: noticeId.optional(),
+    fromVersion: z.number().int().nonnegative().optional(),
+    toVersion: z.number().int().positive(),
+    strategy: ContextHandoffStrategySchema.optional(),
+    preview: z.string().optional(),
+  }),
+])
+export type MessageNotice = z.infer<typeof MessageNoticeSchema>
+
 export const MessageSchema = z.object({
   id: z.string().min(1),
   threadId: z.string().min(1),
@@ -146,6 +221,7 @@ export const MessageSchema = z.object({
   body: z.string(),
   rootRequestId: z.string().min(1).optional(),
   hopCount: z.number().int().min(0).default(0),
+  notice: MessageNoticeSchema.optional(),
   attachments: z.array(PromptBlockSchema).optional(),
   artifactIds: z.array(z.string().min(1)).optional(),
   createdAt: z.string(),
@@ -270,11 +346,6 @@ export const DelegatedTaskStatusSchema = z.enum([
 ])
 export type DelegatedTaskStatus = z.infer<typeof DelegatedTaskStatusSchema>
 
-export const DelegatedTaskIsolationSchema = z.enum(["shared", "worktree"])
-export type DelegatedTaskIsolation = z.infer<
-  typeof DelegatedTaskIsolationSchema
->
-
 export const DelegatedTaskModeSchema = z.enum(["async", "wait"])
 export type DelegatedTaskMode = z.infer<typeof DelegatedTaskModeSchema>
 
@@ -344,17 +415,12 @@ export const DelegatedQuestionSchema = z.object({
 })
 export type DelegatedQuestion = z.infer<typeof DelegatedQuestionSchema>
 
-export const ContextHandoffStrategySchema = z.enum([
-  "delegation_bundle",
-  "provider_switch_delta",
-  "full_summary",
-  "fork_delta",
+export const ContextHandoffDeliveryStatusSchema = z.enum([
+  "pending",
+  "inline",
+  "delivered",
+  "superseded",
 ])
-export type ContextHandoffStrategy = z.infer<
-  typeof ContextHandoffStrategySchema
->
-
-export const ContextHandoffDeliveryStatusSchema = z.enum(["pending", "inline"])
 export type ContextHandoffDeliveryStatus = z.infer<
   typeof ContextHandoffDeliveryStatusSchema
 >
@@ -365,6 +431,9 @@ export const ContextHandoffSchema = z.object({
   threadId: z.string().min(1),
   targetAgentProfileId: z.string().min(1),
   targetAcpSessionId: z.string().min(1).optional(),
+  baseAcpSessionId: z.string().min(1).optional(),
+  deliveredTurnId: z.string().min(1).optional(),
+  supersededById: z.string().min(1).optional(),
   strategy: ContextHandoffStrategySchema,
   version: z.number().int().min(1),
   coveredFromSeq: z.number().int().min(0),

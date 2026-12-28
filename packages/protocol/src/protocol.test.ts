@@ -1173,3 +1173,26 @@ describe("@heph/protocol v3 thread, delegation & context handoff schemas", () =>
     })
   })
 })
+
+it("retains structured notice fields and rejects incomplete variants", () => {
+  const message = {
+    id: "m",
+    threadId: "t",
+    sequence: 1,
+    authorType: "system",
+    authorLabel: "System",
+    body: "fallback",
+    createdAt: "now",
+  }
+  const notice = {
+    kind: "fork_created",
+    childThreadId: "child",
+    sourceTurnId: "turn",
+    inheritedEventCount: 0,
+  }
+  expect(MessageSchema.parse({ ...message, notice }).notice).toEqual(notice)
+  expect(
+    MessageSchema.safeParse({ ...message, notice: { kind: "fork_created" } })
+      .success,
+  ).toBe(false)
+})

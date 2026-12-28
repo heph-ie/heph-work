@@ -36,7 +36,6 @@ import {
   MessageSchema,
   type OutboxStatus,
   PermissionPolicySchema,
-  PromptBlockSchema,
   reduceDelegatedTask,
   type StoreDomainEvent,
   StoreDomainEventSchema,
@@ -217,6 +216,7 @@ export function mapMessage(row: Row): Message {
     body: String(row.body),
     rootRequestId: opt(row.root_request_id),
     hopCount: Number(row.hop_count),
+    notice: jparse<Message["notice"]>(row.notice_json),
     attachments: jparse<Message["attachments"]>(row.attachments),
     artifactIds: jparse<Message["artifactIds"]>(row.artifact_ids),
     createdAt: String(row.created_at),
@@ -354,6 +354,9 @@ export function mapContextHandoff(row: Row): ContextHandoff {
     threadId: String(row.thread_id),
     targetAgentProfileId: String(row.target_agent_profile_id),
     targetAcpSessionId: opt(row.target_acp_session_id),
+    baseAcpSessionId: opt(row.base_acp_session_id),
+    deliveredTurnId: opt(row.delivered_turn_id),
+    supersededById: opt(row.superseded_by_id),
     strategy: row.strategy as ContextHandoff["strategy"],
     version: Number(row.version),
     coveredFromSeq: Number(row.covered_from_seq),
@@ -570,15 +573,8 @@ const CommandSchemas = [
     personaHash: z.string().min(1),
   }),
   cmd("message.append", {
-    threadId: z.string().min(1),
-    authorType: z.enum(["human", "agent", "system", "gate_resolution"]),
-    authorLabel: z.string().min(1),
-    agentProfileId: z.string().min(1).optional(),
-    body: z.string(),
-    rootRequestId: z.string().min(1).optional(),
-    hopCount: z.number().int().min(0).optional(),
-    attachments: z.array(PromptBlockSchema).optional(),
-    artifactIds: z.array(z.string().min(1)).optional(),
+    ...MessageSchema.omit({ id: true, sequence: true, createdAt: true }).shape,
+    hopCount: MessageSchema.shape.hopCount.optional(),
   }),
   cmd("turn.start", {
     threadId: z.string().min(1),
@@ -697,6 +693,7 @@ const CommandSchemas = [
     threadId: z.string().min(1),
     targetAgentProfileId: z.string().min(1),
     targetAcpSessionId: z.string().min(1).optional(),
+    baseAcpSessionId: ContextHandoffSchema.shape.baseAcpSessionId,
     strategy: ContextHandoffStrategySchema,
     version: z.number().int().min(1).optional(),
     coveredFromSeq: z.number().int().min(0),
@@ -707,7 +704,8 @@ const CommandSchemas = [
   }),
   cmd("context_handoff.markDelivered", {
     id: z.string().min(1),
-    targetAcpSessionId: z.string().min(1).optional(),
+    targetAcpSessionId: ContextHandoffSchema.shape.targetAcpSessionId,
+    deliveredTurnId: ContextHandoffSchema.shape.deliveredTurnId,
   }),
 ] as const
 
@@ -817,7 +815,6 @@ export class Orchestrator {
   private readonly hub: EventHub
   private readonly pool?: EffectWorkerPool
   private readonly effectHandler?: EffectHandler
-  private eventSeq = 0
   private pending: ApplyOutcome[] | undefined
 
   constructor(
@@ -870,14 +867,12 @@ export class Orchestrator {
   transaction<T>(run: () => T extends PromiseLike<unknown> ? never : T): T {
     const pending: ApplyOutcome[] = []
     this.db.exec("BEGIN IMMEDIATE")
-    const initialSequence = this.eventSeq
     this.pending = pending
     let result: T
     try {
       result = run()
       this.db.exec("COMMIT")
     } catch (error) {
-      this.eventSeq = initialSequence
       if (this.db.isTransaction) this.db.exec("ROLLBACK")
       throw error
     } finally {
@@ -1947,6 +1942,7 @@ export class Orchestrator {
           body: command.body,
           rootRequestId: command.rootRequestId,
           hopCount: command.hopCount ?? 0,
+          notice: command.notice,
           attachments: command.attachments,
           artifactIds: command.artifactIds,
           createdAt: now(),
@@ -1961,6 +1957,7 @@ export class Orchestrator {
           body: message.body,
           root_request_id: message.rootRequestId ?? null,
           hop_count: message.hopCount,
+          notice_json: jstr(message.notice),
           attachments: jstr(message.attachments),
           artifact_ids: jstr(message.artifactIds),
           created_at: message.createdAt,
@@ -2589,6 +2586,7 @@ export class Orchestrator {
           threadId: thread.id,
           targetAgentProfileId: targetAgent.id,
           targetAcpSessionId: command.targetAcpSessionId,
+          baseAcpSessionId: command.baseAcpSessionId,
           strategy: command.strategy,
           version,
           coveredFromSeq: command.coveredFromSeq,
@@ -2604,6 +2602,7 @@ export class Orchestrator {
           thread_id: contextHandoff.threadId,
           target_agent_profile_id: contextHandoff.targetAgentProfileId,
           target_acp_session_id: contextHandoff.targetAcpSessionId ?? null,
+          base_acp_session_id: contextHandoff.baseAcpSessionId ?? null,
           strategy: contextHandoff.strategy,
           version: contextHandoff.version,
           covered_from_seq: contextHandoff.coveredFromSeq,
@@ -2613,32 +2612,66 @@ export class Orchestrator {
           delivery_status: contextHandoff.deliveryStatus,
           created_at: contextHandoff.createdAt,
         })
+        const events = [
+          this.event("context_handoff.recorded", contextHandoff.workspaceId, {
+            contextHandoff,
+          }),
+        ]
+        if (
+          contextHandoff.deliveryStatus === "pending" &&
+          (contextHandoff.strategy === "provider_switch_delta" ||
+            contextHandoff.strategy === "full_summary")
+        ) {
+          const superseded = this.sql(
+            `UPDATE context_handoffs
+                SET delivery_status = 'superseded', superseded_by_id = ?
+              WHERE thread_id = ? AND target_agent_profile_id = ? AND id <> ?
+                AND delivery_status = 'pending'
+                AND strategy IN ('provider_switch_delta', 'full_summary')
+              RETURNING *`,
+          ).all(contextHandoff.id, thread.id, targetAgent.id, contextHandoff.id)
+          for (const row of superseded) {
+            events.push(
+              this.event("context_handoff.updated", thread.workspaceId, {
+                contextHandoff: mapContextHandoff(row),
+              }),
+            )
+          }
+        }
         return {
           value: contextHandoff,
-          events: [
-            this.event("context_handoff.recorded", contextHandoff.workspaceId, {
-              contextHandoff,
-            }),
-          ],
+          events,
           effects: this.effectsOf(command),
         }
       }
       case "context_handoff.markDelivered": {
-        const current = this.mustContextHandoff(command.id)
-        if (command.targetAcpSessionId !== undefined) {
-          this.sql(
-            `UPDATE context_handoffs
-               SET delivery_status = 'inline', target_acp_session_id = ?
-             WHERE id = ?`,
-          ).run(command.targetAcpSessionId, current.id)
-        } else {
-          this.sql(
-            "UPDATE context_handoffs SET delivery_status = 'inline' WHERE id = ?",
-          ).run(current.id)
+        const row = this.sql(
+          `UPDATE context_handoffs
+              SET delivery_status = 'delivered',
+                  target_acp_session_id = COALESCE(?, target_acp_session_id),
+                  delivered_turn_id = ?
+            WHERE id = ? AND delivery_status = 'pending'
+            RETURNING *`,
+        ).get(
+          command.targetAcpSessionId ?? null,
+          command.deliveredTurnId ?? null,
+          command.id,
+        )
+        if (!row) {
+          return {
+            value: this.mustContextHandoff(command.id),
+            events: [],
+            effects: [],
+          }
         }
+        const contextHandoff = mapContextHandoff(row)
         return {
-          value: this.mustContextHandoff(current.id),
-          events: [],
+          value: contextHandoff,
+          events: [
+            this.event("context_handoff.updated", contextHandoff.workspaceId, {
+              contextHandoff,
+            }),
+          ],
           effects: this.effectsOf(command),
         }
       }
@@ -2663,12 +2696,16 @@ export class Orchestrator {
     workspaceId: string,
     payload: Record<string, unknown>,
   ): StoreDomainEvent {
-    this.eventSeq += 1
+    const id = randomUUID()
+    const createdAt = now()
+    const { lastInsertRowid } = this.sql(
+      "INSERT INTO domain_events (id, type, workspace_id, created_at) VALUES (?, ?, ?, ?)",
+    ).run(id, type, workspaceId, createdAt)
     return StoreDomainEventSchema.parse({
-      id: randomUUID(),
-      seq: this.eventSeq,
+      id,
+      seq: Number(lastInsertRowid),
       workspaceId,
-      createdAt: now(),
+      createdAt,
       type,
       payload,
     })

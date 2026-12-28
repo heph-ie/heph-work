@@ -1025,7 +1025,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 5,
+        user_version: 6,
       })
       expect(store.db.prepare("PRAGMA foreign_keys").get()).toEqual({
         foreign_keys: 1,
@@ -1730,7 +1730,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 5,
+        user_version: 6,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
@@ -2073,7 +2073,47 @@ describe("@heph/store", () => {
     ).toThrow(/human/i)
   })
 
-  it("auto-increments context handoff versions per (thread, agent) and marks delivery inline", () => {
+  it("supersedes only pending switches for the same thread and target", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const input = {
+      workspaceId: ws.id,
+      threadId: thread.id,
+      targetAgentProfileId: ag.id,
+      strategy: "full_summary" as const,
+      coveredFromSeq: 0,
+      coveredToSeq: 1,
+      renderedText: "summary",
+    }
+    const repo = store.contextHandoffs
+    const old = repo.record(input)
+    const other = repo.record({ ...input, targetAgentProfileId: ag2.id })
+    const fork = repo.record({ ...input, strategy: "fork_delta" })
+    repo.record({ ...input, deliveryStatus: "inline" })
+    expect(repo.listPendingForTarget(thread.id, ag.id)).toEqual([old, fork])
+    const updates: StoreDomainEvent[] = []
+    store.events.subscribe((event) => {
+      if (event.type === "context_handoff.updated") updates.push(event)
+    })
+    const next = repo.record({ ...input, strategy: "provider_switch_delta" })
+    expect(repo.markDelivered(old.id)).toMatchObject({
+      deliveryStatus: "superseded",
+      supersededById: next.id,
+    })
+    expect(updates).toMatchObject([
+      {
+        payload: { contextHandoff: { id: old.id, supersededById: next.id } },
+      },
+    ])
+    expect(repo.listPendingForTarget(thread.id, ag.id)).toEqual([fork, next])
+    expect(repo.listPendingForTarget(thread.id, ag2.id)).toEqual([other])
+    expect(repo.listByThread(thread.id)).toHaveLength(5)
+  })
+
+  it("auto-increments context handoff versions per (thread, agent) and records delivery once", () => {
     const { store, ws, ag, ag2, ch } = setup()
     const thread = store.threads.create({
       channelId: ch.id,
@@ -2101,6 +2141,7 @@ describe("@heph/store", () => {
       coveredFromSeq: 4,
       coveredToSeq: 6,
       renderedText: "v2 delta",
+      baseAcpSessionId: "original",
     })
     const otherAgent = store.contextHandoffs.record({
       workspaceId: ws.id,
@@ -2124,14 +2165,26 @@ describe("@heph/store", () => {
         .map((h) => h.version),
     ).toEqual([1, 2])
 
-    const delivered = store.contextHandoffs.markDelivered(h2.id, "acp_sess_42")
-    expect(delivered.deliveryStatus).toBe("inline")
+    const delivered = store.contextHandoffs.markDelivered(
+      h2.id,
+      "acp_sess_42",
+      "turn1",
+    )
+    expect(delivered.deliveryStatus).toBe("delivered")
+    expect(store.contextHandoffs.markDelivered(h2.id, "retry")).toEqual(
+      delivered,
+    )
+    expect(
+      events.filter((ev) => ev.type === "context_handoff.updated"),
+    ).toMatchObject([{ payload: { contextHandoff: delivered } }])
     expect(delivered.targetAcpSessionId).toBe("acp_sess_42")
     expect(
       store.contextHandoffs.listByThreadAgent(thread.id, ag.id)[1],
     ).toMatchObject({
       id: h2.id,
-      deliveryStatus: "inline",
+      deliveryStatus: "delivered",
+      deliveredTurnId: "turn1",
+      baseAcpSessionId: "original",
       targetAcpSessionId: "acp_sess_42",
     })
     expect(
@@ -2429,4 +2482,55 @@ describe("message search", () => {
     }
     expect(store.messages.search({ query: " \t " })).toEqual([])
   })
+})
+
+it("validates and pages structured notices with committed event sequences", () => {
+  const { store, ws, ch } = setup()
+  const threadId = store.threads.create({
+    workspaceId: ws.id,
+    channelId: ch.id,
+  }).id
+  const input = {
+    threadId,
+    authorType: "system" as const,
+    authorLabel: "System",
+    body: "fallback",
+  }
+  const notice = {
+    kind: "context_handoff" as const,
+    toVersion: 2,
+    preview: "summary",
+  }
+  const events: StoreDomainEvent[] = []
+  store.events.subscribe((event) => events.push(event))
+  const first = store.messages.append({ ...input, notice })
+  expect(store.messages.get(first.id)?.notice).toEqual(notice)
+  expect(events[0]).toMatchObject({
+    type: "message.appended",
+    payload: { message: { notice } },
+  })
+  expect(() =>
+    store.messages.append({ ...input, notice: { ...notice, toVersion: -1 } }),
+  ).toThrow()
+  const last = store.messages.append(input)
+  expect(store.messages.listPageByThread(threadId, { limit: 1 })).toEqual({
+    messages: [first],
+    hasMore: true,
+  })
+  expect(
+    store.messages.listPageByThread(threadId, {
+      afterSequence: first.sequence,
+      limit: 1,
+    }),
+  ).toEqual({ messages: [last], hasMore: false })
+  expect(() =>
+    store.orchestrator.transaction(() => {
+      store.messages.append(input)
+      throw Error("rollback")
+    }),
+  ).toThrow("rollback")
+  expect(
+    store.db.prepare("SELECT MAX(seq) AS seq FROM domain_events").get()?.seq,
+  ).toBe(events.at(-1)?.seq)
+  store.db.close()
 })

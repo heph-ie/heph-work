@@ -315,6 +315,113 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
     return payload.result
   }
 
+  it("fences workbench.snapshot at the latest committed event and scopes hydration", async () => {
+    const daemon = await startTestDaemon()
+    const { store } = daemon
+    const { daemonInstanceId } = (await rpc(daemon, "daemon.health")) as {
+      daemonInstanceId: string
+    }
+    expect(await rpc(daemon, "workbench.snapshot")).toMatchObject({
+      daemonInstanceId,
+      snapshotSeq: 0,
+      workspaces: [],
+    })
+    let snapshotSeq = 0
+    const unsubscribe = store.events.subscribe((event) => {
+      snapshotSeq = event.seq
+    })
+    const { workspaceId, threadId } = createGraph(store)
+    const agent = store.agents.listByWorkspace(workspaceId)[0]
+    const session = store.memberSessions.upsert({
+      threadId,
+      agentProfileId: agent.id,
+      status: "running",
+    })
+    const message = store.messages.append({
+      threadId,
+      authorType: "human",
+      authorLabel: "me",
+      body: "hello",
+    })
+    const artifact = store.artifacts.attach({
+      workspaceId,
+      threadId,
+      kind: "file",
+      label: "demo",
+      uri: "file:///demo",
+    })
+    const handoff = store.contextHandoffs.record({
+      workspaceId,
+      threadId,
+      targetAgentProfileId: agent.id,
+      strategy: "full_summary",
+      coveredFromSeq: 0,
+      coveredToSeq: 1,
+      renderedText: "summary",
+    })
+    const start = () =>
+      store.turns.start({ threadId, memberSessionId: session.id })
+    const history = start()
+    const text = store.turnEvents.append({
+      turnId: history.id,
+      kind: "text_delta",
+      payload: "past",
+    })
+    store.turns.complete({ turnId: history.id })
+    const logged = start()
+    const thought = store.turnEvents.append({
+      turnId: logged.id,
+      kind: "thinking",
+      payload: "thought",
+    })
+    store.turns.complete({ turnId: logged.id })
+    const active = start()
+    const live = store.turnEvents.append({
+      turnId: active.id,
+      kind: "text_delta",
+      payload: "live",
+    })
+    const other = createGraph(store, "/tmp/other")
+    store.gates.raise({
+      ...other,
+      kind: "permission",
+      title: "allow?",
+      payload: {},
+    })
+    unsubscribe()
+    expect(snapshotSeq).toBeGreaterThan(0)
+    expect(
+      await rpc(daemon, "workbench.snapshot", { workspaceId }),
+    ).toMatchObject({
+      daemonInstanceId,
+      snapshotSeq,
+      workspaces: [{ id: workspaceId }],
+      agentTemplates: [],
+      agentProfiles: [{ id: agent.id }],
+      channels: [{ workspaceId }],
+      threads: [{ id: threadId }],
+      memberSessions: [{ id: session.id }],
+      messages: [{ id: message.id }],
+      turns: [{ id: history.id }, { id: logged.id }, { id: active.id }],
+      turnEvents: [{ id: thought.id }, { id: live.id }],
+      artifacts: [{ id: artifact.id }],
+      gates: [],
+      worktrees: [],
+      delegatedTasks: [],
+      delegatedQuestions: [],
+      contextHandoffs: [{ id: handoff.id }],
+    })
+    expect(
+      await rpc(daemon, "workbench.snapshot", {
+        includeHistoricalTurnEvents: true,
+      }),
+    ).toMatchObject({
+      snapshotSeq,
+      turnEvents: [{ id: text.id }, { id: thought.id }, { id: live.id }],
+      gates: [{ workspaceId: other.workspaceId }],
+    })
+  })
+
   it("hydrates workspaces, agents, channels, threads, messages, turns, worktrees, artifacts and mcp.list", async () => {
     const daemon = await startTestDaemon()
     const { workspaceId, threadId } = createGraph(daemon.store)

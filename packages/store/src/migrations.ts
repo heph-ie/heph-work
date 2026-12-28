@@ -467,6 +467,27 @@ const MIGRATIONS: Migration[] = [
   `,
   },
   { sql: "ALTER TABLE outbox_effects ADD COLUMN claim_id TEXT" },
+  {
+    sql: `
+  ALTER TABLE messages ADD COLUMN notice_json TEXT;
+  ALTER TABLE context_handoffs ADD COLUMN base_acp_session_id TEXT;
+  ALTER TABLE context_handoffs ADD COLUMN delivered_turn_id TEXT;
+  ALTER TABLE context_handoffs ADD COLUMN superseded_by_id TEXT;
+  ALTER TABLE context_handoffs RENAME COLUMN delivery_status TO old_status;
+  ALTER TABLE context_handoffs ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (delivery_status IN ('pending', 'inline', 'delivered', 'superseded'));
+  UPDATE context_handoffs SET delivery_status = old_status;
+  ALTER TABLE context_handoffs DROP COLUMN old_status;
+
+  CREATE TABLE domain_events (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

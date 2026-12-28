@@ -626,6 +626,7 @@ export class MessagesRepo {
     body: string
     rootRequestId?: string
     hopCount?: number
+    notice?: Message["notice"]
     attachments?: Message["attachments"]
     artifactIds?: string[]
   }): Message {
@@ -633,6 +634,30 @@ export class MessagesRepo {
       type: "message.append",
       ...input,
     }).value
+  }
+
+  listPageByThread(
+    threadId: string,
+    {
+      afterSequence = 0,
+      limit = 100,
+    }: { afterSequence?: number; limit?: number } = {},
+  ): { messages: Message[]; hasMore: boolean } {
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit >= Number.MAX_SAFE_INTEGER
+    )
+      throw new RangeError("Invalid message page limit")
+    const rows = this.store
+      .sql(
+        "SELECT * FROM messages WHERE thread_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?",
+      )
+      .all(threadId, afterSequence, limit + 1)
+    return {
+      messages: rows.slice(0, limit).map(mapMessage),
+      hasMore: rows.length > limit,
+    }
   }
 
   get(id: string): Message | undefined {
@@ -1194,6 +1219,7 @@ export class ContextHandoffsRepo {
     threadId: string
     targetAgentProfileId: string
     targetAcpSessionId?: string
+    baseAcpSessionId?: string
     strategy: ContextHandoff["strategy"]
     version?: number
     coveredFromSeq: number
@@ -1208,27 +1234,49 @@ export class ContextHandoffsRepo {
     }).value
   }
 
-  markDelivered(id: string, targetAcpSessionId?: string): ContextHandoff {
+  markDelivered(
+    id: string,
+    targetAcpSessionId?: string,
+    deliveredTurnId?: string,
+  ): ContextHandoff {
     return this.store.orchestrator.dispatch<ContextHandoff>({
       type: "context_handoff.markDelivered",
       id,
       targetAcpSessionId,
+      deliveredTurnId,
     }).value
+  }
+
+  listByThread(threadId: string): ContextHandoff[] {
+    return this.store
+      .sql(
+        "SELECT * FROM context_handoffs WHERE thread_id = ? ORDER BY target_agent_profile_id, version",
+      )
+      .all(threadId)
+      .map(mapContextHandoff)
+  }
+
+  listPendingForTarget(
+    threadId: string,
+    targetAgentProfileId: string,
+  ): ContextHandoff[] {
+    return this.listByThreadAgent(threadId, targetAgentProfileId, true)
   }
 
   listByThreadAgent(
     threadId: string,
     targetAgentProfileId: string,
+    pendingOnly = false,
   ): ContextHandoff[] {
-    return (
-      this.store
-        .sql(
-          `SELECT * FROM context_handoffs
+    return this.store
+      .sql(
+        `SELECT * FROM context_handoffs
             WHERE thread_id = ? AND target_agent_profile_id = ?
+            ${pendingOnly ? "AND delivery_status = 'pending'" : ""}
             ORDER BY version`,
-        )
-        .all(threadId, targetAgentProfileId) as ReadRow[]
-    ).map(mapContextHandoff)
+      )
+      .all(threadId, targetAgentProfileId)
+      .map(mapContextHandoff)
   }
 
   latestVersion(threadId: string, targetAgentProfileId: string): number {

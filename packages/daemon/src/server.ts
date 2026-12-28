@@ -816,6 +816,96 @@ async function bootDaemon(
   // projections from these on connect/reload, then applies live deltas
   // from the event stream. They never emit events and never mutate the
   // store; all heavy graph reads stay inside the daemon.
+  const snapshotInput = z
+    .object({
+      workspaceId: z.string().min(1).optional(),
+      includeHistoricalTurnEvents: z.boolean().optional(),
+    })
+    .default({})
+  ctx.rpc.register({
+    method: "workbench.snapshot",
+    inputSchema: snapshotInput,
+    handler: (params) => {
+      const { workspaceId, includeHistoricalTurnEvents } = params as z.infer<
+        typeof snapshotInput
+      >
+      // Keep the event fence and all projections on one SQLite snapshot.
+      return store.orchestrator.transaction(() => {
+        const snapshotSeq = Number(
+          store
+            .sql("SELECT COALESCE(MAX(seq), 0) AS seq FROM domain_events")
+            .get()?.seq,
+        )
+        const workspaces = store.workspaces
+          .list()
+          .filter((ws) => !workspaceId || ws.id === workspaceId)
+        const channels = workspaces.flatMap((ws) =>
+          store.channels.listByWorkspace(ws.id),
+        )
+        const threads = channels.flatMap((channel) =>
+          store.threads.listByChannel(channel.id),
+        )
+        const turns = threads.flatMap((thread) =>
+          store.turns.listByThread(thread.id),
+        )
+        // Preserve the entire timeline for every turn with WorkLog activity.
+        const hasActivity = store.sql(
+          "SELECT 1 FROM turn_events WHERE turn_id = ? AND kind <> 'text_delta' LIMIT 1",
+        )
+        const turnEvents = turns.flatMap((turn) => {
+          if (
+            includeHistoricalTurnEvents ||
+            turn.status === "queued" ||
+            turn.status === "running" ||
+            turn.status === "waiting_gate" ||
+            hasActivity.get(turn.id)
+          ) {
+            return store.turnEvents.listByTurn(turn.id)
+          }
+          return []
+        })
+        return {
+          daemonInstanceId,
+          snapshotSeq,
+          workspaces,
+          agentTemplates: store.agentTemplates.list(),
+          agentProfiles: workspaces.flatMap((ws) =>
+            store.agents.listByWorkspace(ws.id, { includeArchived: true }),
+          ),
+          channels,
+          threads,
+          memberSessions: threads.flatMap((thread) =>
+            store.memberSessions.listByThread(thread.id),
+          ),
+          messages: threads.flatMap((thread) =>
+            store.messages.listByThread(thread.id),
+          ),
+          turns,
+          turnEvents,
+          artifacts: threads.flatMap((thread) =>
+            store.artifacts.listByThread(thread.id),
+          ),
+          gates: store.gates.list({
+            workspaceId,
+            status: "all",
+            limit: Number.MAX_SAFE_INTEGER,
+          }),
+          worktrees: workspaces.flatMap((ws) =>
+            store.worktrees.listByWorkspace(ws.id),
+          ),
+          delegatedTasks: workspaces.flatMap((ws) =>
+            store.delegatedTasks.listByWorkspace(ws.id),
+          ),
+          delegatedQuestions: workspaces.flatMap((ws) =>
+            store.delegatedQuestions.listByWorkspace(ws.id),
+          ),
+          contextHandoffs: threads.flatMap((thread) =>
+            store.contextHandoffs.listByThread(thread.id),
+          ),
+        }
+      })
+    },
+  })
   ctx.rpc.register({
     method: "workspace.list",
     handler: async () => store.workspaces.list(),

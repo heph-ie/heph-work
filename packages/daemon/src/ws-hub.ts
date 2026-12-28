@@ -1,17 +1,5 @@
 import type { Logger } from "@heph/kernel"
-import type {
-  ArtifactRef,
-  ContextHandoff,
-  DaemonEventEnvelope,
-  DecisionGate,
-  DelegatedQuestion,
-  DelegatedTask,
-  MemberSession,
-  Message,
-  StoreDomainEvent,
-  Turn,
-  TurnEvent,
-} from "@heph/protocol"
+import type { DaemonEventEnvelope, StoreDomainEvent } from "@heph/protocol"
 import { DaemonEventEnvelopeSchema } from "@heph/protocol"
 import { WebSocket } from "ws"
 
@@ -20,11 +8,6 @@ import { WebSocket } from "ws"
  * envelope fields are copied 1:1, and `threadId`/`turnId` are promoted
  * to the top level from the payload snapshot where present. Tombstones
  * and workspace-level events leave them unset.
- *
- * Payload shapes are asserted via entity-typed casts: the protocol's
- * `event()` helper widens member payloads to an index signature at the
- * type level, but the orchestrator schema-parses every event at
- * creation, so the runtime snapshots match the documented entities.
  */
 export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
   let threadId: string | undefined
@@ -32,72 +15,65 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
   switch (event.type) {
     case "thread.created":
     case "thread.updated": {
-      const { thread } = event.payload as { thread: { id: string } }
+      const { thread } = event.payload
       threadId = thread.id
       break
     }
     case "turn.started":
     case "turn.completed": {
-      const { turn } = event.payload as { turn: Turn }
+      const { turn } = event.payload
       threadId = turn.threadId
       turnId = turn.id
       break
     }
     case "turn_event.appended": {
-      const { turnEvent } = event.payload as { turnEvent: TurnEvent }
+      const { turnEvent } = event.payload
       turnId = turnEvent.turnId
       break
     }
     case "message.appended": {
-      const { message } = event.payload as { message: Message }
+      const { message } = event.payload
       threadId = message.threadId
       break
     }
     case "member_session.upserted": {
-      const { memberSession } = event.payload as {
-        memberSession: MemberSession
-      }
+      const { memberSession } = event.payload
       threadId = memberSession.threadId
       break
     }
     case "gate.raised":
     case "gate.resolved": {
-      const { gate } = event.payload as { gate: DecisionGate }
+      const { gate } = event.payload
       threadId = gate.threadId
       turnId = gate.turnId
       break
     }
     case "artifact.attached": {
-      const { artifactRef } = event.payload as { artifactRef: ArtifactRef }
+      const { artifactRef } = event.payload
       threadId = artifactRef.threadId
       turnId = artifactRef.turnId
       break
     }
     case "delegated_task.created":
     case "delegated_task.updated": {
-      const { delegatedTask } = event.payload as {
-        delegatedTask: DelegatedTask
-      }
+      const { delegatedTask } = event.payload
       threadId = delegatedTask.parentThreadId
       break
     }
     case "delegated_question.raised":
     case "delegated_question.answered": {
-      const { delegatedQuestion } = event.payload as {
-        delegatedQuestion: DelegatedQuestion
-      }
+      const { delegatedQuestion } = event.payload
       threadId = delegatedQuestion.parentThreadId
       break
     }
     case "delegated_question.cancelled": {
-      const { parentThreadId } = event.payload as { parentThreadId: string }
+      const { parentThreadId } = event.payload
       threadId = parentThreadId
       break
     }
-    case "context_handoff.recorded": {
-      const { contextHandoff } = event.payload as {
-        contextHandoff: ContextHandoff
-      }
+    case "context_handoff.recorded":
+    case "context_handoff.updated": {
+      const { contextHandoff } = event.payload
       threadId = contextHandoff.threadId
       break
     }
@@ -116,11 +92,7 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
   })
 }
 
-/**
- * Fans store domain events out to authenticated WS clients. The
- * orchestrator's `seq` resets to 1 on daemon restart, so clients reset
- * their watermark on every new connection instead of resuming.
- */
+/** Fans committed domain events out to authenticated WS clients. */
 export class WsHub {
   private readonly awaitingPong = new WeakSet<WebSocket>()
   private readonly sockets = new Set<WebSocket>()

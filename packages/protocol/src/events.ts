@@ -24,7 +24,10 @@ const eventEnvelopeFields = {
   createdAt: z.string(),
 }
 
-function event(type: string, payload: ZodRawShape) {
+function event<const T extends string, S extends ZodRawShape>(
+  type: T,
+  payload: S,
+) {
   return z.object({
     ...eventEnvelopeFields,
     type: z.literal(type),
@@ -88,5 +91,6 @@ export const StoreDomainEventSchema = z.discriminatedUnion("type", [
     childThreadId: z.string().min(1),
   }),
   event("context_handoff.recorded", { contextHandoff: ContextHandoffSchema }),
+  event("context_handoff.updated", { contextHandoff: ContextHandoffSchema }),
 ])
 export type StoreDomainEvent = z.infer<typeof StoreDomainEventSchema>
