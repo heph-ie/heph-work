@@ -1,6 +1,27 @@
-import { Globe } from "lucide-react"
+import {
+  ChevronDown,
+  ChevronRight,
+  FilePenLine,
+  FileText,
+  Globe,
+  Plug,
+  Search,
+  Terminal,
+  Wrench,
+} from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
+import { classifyToolIcon, type ToolIconKind } from "../lib/turn-segments.js"
+
+export const toolIcons = {
+  file: FileText,
+  edit: FilePenLine,
+  terminal: Terminal,
+  search: Search,
+  web: Globe,
+  mcp: Plug,
+  tool: Wrench,
+} satisfies Record<ToolIconKind, typeof Globe>
 
 export interface ThinkingSource {
   id: string
@@ -11,6 +32,9 @@ export interface ThinkingStateProps {
   label?: string
   startedAt?: string
   activeStep?: string
+  iconKind?: ToolIconKind
+  expanded?: boolean
+  onToggle?: () => void
   sources?: ReadonlyArray<ThinkingSource>
   thoughtText?: string
   turnId?: string
@@ -30,12 +54,15 @@ function computeElapsedSeconds(startedAt: string): number {
 /**
  * ThinkingState: 3×3 Morandi teal pixel matrix loader,
  * shimmer label, live elapsed seconds timer, optional collapsible live
- * reasoning text, and optional nested active step with hairline source pills.
+ * reasoning text, and optional inline active step with hairline source pills.
  */
 export function ThinkingState({
   label,
   startedAt,
   activeStep,
+  iconKind,
+  expanded,
+  onToggle,
   sources,
   thoughtText,
   turnId,
@@ -66,8 +93,10 @@ export function ThinkingState({
     sources && sources.length > MAX_VISIBLE_SOURCES
       ? sources.length - MAX_VISIBLE_SOURCES
       : 0
-  const hasDetails = trimmedStep.length > 0 || visibleSources.length > 0
 
+  const Icon = toolIcons[iconKind ?? classifyToolIcon(trimmedStep)]
+  const open = expanded ?? thoughtOpen
+  const Chevron = open ? ChevronDown : ChevronRight
   const headerContent = (
     <>
       <span
@@ -78,7 +107,7 @@ export function ThinkingState({
           const diag = (idx % 3) + Math.floor(idx / 3)
           return (
             <span
-              className="h-[2.5px] w-[2.5px] animate-pulse rounded-[0.5px]"
+              className="h-[2.5px] w-[2.5px] motion-safe:animate-pulse rounded-[0.5px]"
               key={idx}
               style={{
                 background: "var(--m-teal)",
@@ -89,32 +118,45 @@ export function ThinkingState({
           )
         })}
       </span>
-      <span className="thinking-shimmer text-[12.5px]">
+      <span className="thinking-shimmer shrink-0 motion-reduce:animate-none! text-[12.5px]">
         {label ?? t.thinking}
       </span>
       {elapsedSec !== null ? (
         <span
-          className="text-[12px] tabular-nums text-ink-muted"
+          className="shrink-0 text-[12px] tabular-nums text-ink-muted"
           data-testid="thinking-elapsed"
         >
           {elapsedSec}s
         </span>
       ) : null}
-      {hasThought ? (
-        <span aria-hidden className="text-[11px] text-ink-muted">
-          {thoughtOpen ? "▾" : "▸"}
-        </span>
+      {trimmedStep ? (
+        <>
+          <Icon
+            aria-hidden
+            className="shrink-0 text-ink-muted motion-safe:animate-pulse"
+            size={13}
+          />
+          <span className="truncate text-[12.5px] text-ink-secondary">
+            {trimmedStep}
+          </span>
+        </>
+      ) : null}
+      {hasThought || onToggle ? (
+        <Chevron aria-hidden className="shrink-0 text-ink-muted" size={13} />
       ) : null}
     </>
   )
 
   return (
-    <div className="flex flex-col gap-1.5 py-1" data-testid="thinking-state">
-      {hasThought ? (
+    <div
+      className="flex min-h-6 flex-col gap-1 py-0.5"
+      data-testid="thinking-state"
+    >
+      {hasThought || onToggle ? (
         <button
-          aria-expanded={thoughtOpen}
-          className="inline-flex w-fit cursor-pointer items-center gap-2 text-left transition-opacity hover:opacity-85"
-          onClick={() => setThoughtOpen((prev) => !prev)}
+          aria-expanded={open}
+          className="inline-flex w-fit max-w-full cursor-pointer items-center gap-2 text-left motion-safe:transition-opacity hover:opacity-85"
+          onClick={onToggle ?? (() => setThoughtOpen((prev) => !prev))}
           type="button"
         >
           {headerContent}
@@ -122,44 +164,29 @@ export function ThinkingState({
       ) : (
         <div className="flex items-center gap-2">{headerContent}</div>
       )}
-      {hasThought && thoughtOpen ? (
+      {hasThought && open ? (
         <div
-          className="max-h-[220px] overflow-y-auto whitespace-pre-wrap rounded-[8px] bg-tray px-3 py-2 text-[12.5px] leading-[1.55] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+          className="ml-1.5 max-h-[240px] overflow-y-auto whitespace-pre-wrap border-l border-hairline pl-3 text-[12.5px] leading-[1.55] text-ink-secondary"
           data-testid={turnId ? `thinking-block-${turnId}` : undefined}
         >
           {trimmedThought}
         </div>
       ) : null}
-      {hasDetails ? (
-        <div className="flex flex-col gap-1.5 pl-[0.5px]">
-          {trimmedStep.length > 0 ? (
-            <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-secondary">
-              <Globe
-                aria-hidden
-                className="shrink-0 text-ink-muted"
-                size={12}
-                strokeWidth={1.75}
-              />
-              <span className="truncate">{trimmedStep}</span>
-            </div>
-          ) : null}
-          {visibleSources.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5 pl-5">
-              {visibleSources.map((source) => (
-                <span
-                  className="inline-flex max-w-[210px] items-center rounded-[6px] bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary shadow-hairline"
-                  key={source.id}
-                  title={source.label}
-                >
-                  <span className="truncate">{source.label}</span>
-                </span>
-              ))}
-              {overflowCount > 0 ? (
-                <span className="text-[11.5px] text-ink-muted">
-                  +{overflowCount}
-                </span>
-              ) : null}
-            </div>
+      {visibleSources.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5 pl-5">
+          {visibleSources.map((source) => (
+            <span
+              className="inline-flex max-w-[210px] items-center rounded-[6px] bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary shadow-hairline"
+              key={source.id}
+              title={source.label}
+            >
+              <span className="truncate">{source.label}</span>
+            </span>
+          ))}
+          {overflowCount > 0 ? (
+            <span className="text-[11.5px] text-ink-muted">
+              +{overflowCount}
+            </span>
           ) : null}
         </div>
       ) : null}

@@ -204,7 +204,7 @@ async function startCoordinatorTurn(body: string): Promise<void> {
   )
 }
 
-test("DM: mock reply and tool card render in the turn stream", async () => {
+test("DM: mock reply renders and the work log reveals its tool", async () => {
   await openDm("claude")
   await sendComposer("say hello")
   await expect(page.getByTestId("composer-input")).toHaveText("")
@@ -212,11 +212,12 @@ test("DM: mock reply and tool card render in the turn stream", async () => {
 
   await openDm("reviewer")
   await sendComposer("watch the background")
-  await expect(
-    page.locator('[data-testid^="tool-trace-"]').first(),
-  ).toBeVisible({
-    timeout: 30_000,
-  })
+  const summary = page.getByRole("button", { name: /Ran 1 tool\b/ })
+  await expect(summary).toHaveAttribute("aria-expanded", "false")
+  await summary.click()
+  await expect(page.getByTestId(/^tool-trace-item-/)).toHaveText(
+    "Background watcher",
+  )
 })
 
 test("DM: permission request lands in Needs you and approving unblocks", async () => {

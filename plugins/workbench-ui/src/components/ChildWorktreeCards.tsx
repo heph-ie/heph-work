@@ -41,14 +41,14 @@ export function ChildWorktreeCards({
     return null
   }
   return (
-    <div className="my-2 overflow-hidden rounded-[10px] bg-surface shadow-hairline">
+    <div className="my-1 overflow-hidden rounded-[10px] bg-surface shadow-hairline">
       {cards.map((card) => (
         <div
-          className="flex items-center justify-between gap-3 border-b border-hairline px-3.5 py-2.5 transition-colors last:border-b-0 hover:bg-subtle"
+          className="flex flex-wrap items-center justify-between gap-2.5 border-b-[0.5px] border-hairline px-3 py-2 text-[12.5px] last:border-b-0 hover:bg-subtle motion-safe:transition-colors"
           data-testid={`child-worktree-card-${card.threadId}`}
           key={card.threadId}
         >
-          <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             {card.agentId !== "?" ? (
               <AgentAvatar
                 avatar={card.avatar}
@@ -58,17 +58,17 @@ export function ChildWorktreeCards({
               />
             ) : null}
             <div className="min-w-0">
-              <div className="truncate text-[13px] font-medium text-ink-primary">
+              <div className="truncate font-medium text-ink-primary">
                 {card.title}
               </div>
               {card.worktreePath ? (
-                <div className="truncate font-mono text-[12px] text-ink-muted">
+                <div className="truncate font-mono text-ink-muted">
                   wt/{card.worktreePath.split("/").pop()}
                 </div>
               ) : null}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <StatusBadge kind={card.status} label={statusLabel[card.status]} />
             {card.worktreePath ? (
               <Button

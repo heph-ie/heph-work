@@ -1,3 +1,4 @@
+import { ArrowRight } from "lucide-react"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 
 /**
@@ -19,13 +20,13 @@ export function HandoffStrip({
   }
   return (
     <div
-      className="my-1.5 flex items-center justify-between gap-3 rounded-[8px] bg-tray px-3 py-2 text-[12px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+      className="my-1.5 flex items-center gap-3 text-[12px] text-ink-muted before:h-[0.5px] before:flex-1 before:bg-hairline after:h-[0.5px] after:flex-1 after:bg-hairline"
       data-testid="handoff-strip"
     >
-      <div className="flex flex-wrap items-center gap-1.5 font-medium text-ink-primary">
+      <div className="flex min-w-0 flex-wrap items-center justify-center gap-3">
         {chain.map((hop, index) => (
           <span
-            className="inline-flex items-center gap-1.5"
+            className="inline-flex min-w-0 items-center gap-1.5"
             // biome-ignore lint/suspicious/noArrayIndexKey: hop chains can repeat pairs
             key={`${hop.fromAgentId}-${hop.toAgentId}-${index}`}
           >
@@ -34,11 +35,13 @@ export function HandoffStrip({
               label={hop.fromLabel}
               size="14"
             />
-            <span>{hop.fromLabel}</span>
-            <span aria-hidden className="text-ink-muted">
-              →
+            <span className="truncate" title={hop.fromLabel}>
+              {hop.fromLabel}
             </span>
-            <span>{hop.toLabel}</span>
+            <ArrowRight aria-hidden className="shrink-0" size={13} />
+            <span className="truncate" title={hop.toLabel}>
+              {hop.toLabel}
+            </span>
           </span>
         ))}
       </div>

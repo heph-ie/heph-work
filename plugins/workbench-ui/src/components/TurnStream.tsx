@@ -4,11 +4,21 @@ import type {
   DecisionGate,
   DelegatedTask,
   Message,
+  Thread,
   Turn,
   TurnEvent,
 } from "@heph/protocol"
-import { Dialog as Modal, SurfaceCard } from "@heph/ui"
-import { ArrowDown, Check, Copy, RotateCcw, Shield } from "lucide-react"
+import { Dialog as Modal, SurfaceCard, Tooltip } from "@heph/ui"
+import {
+  ArrowDown,
+  Check,
+  ChevronRight,
+  Coins,
+  Copy,
+  GitFork,
+  GitMerge,
+  RotateCcw,
+} from "lucide-react"
 import {
   Component,
   Fragment,
@@ -26,7 +36,6 @@ import {
 } from "../app-context.js"
 import type { MessageRendererSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
-import { computeTurnDurationMs, formatDurationMs } from "../lib/format.js"
 import {
   MarkdownImage,
   type MarkdownOptions,
@@ -34,11 +43,9 @@ import {
   resolveImageSrc,
 } from "../lib/markdown.js"
 import { formatClockTime } from "../lib/preferences.js"
-import {
-  extractThinkingText,
-  shortenPath,
-  summarizeToolTrace,
-} from "../lib/turn-event-format.js"
+import { upsertEntity } from "../lib/project-helpers.js"
+import { summarizeToolTrace } from "../lib/turn-event-format.js"
+import { projectTurnSegments } from "../lib/turn-segments.js"
 import {
   type ScrollAnchorState,
   type ScrollEvent,
@@ -53,7 +60,7 @@ import { ChildWorktreeCards } from "./ChildWorktreeCards.js"
 import { DelegatedTaskRows } from "./DelegatedTaskRows.js"
 import { HandoffStrip } from "./HandoffStrip.js"
 import { SlotMount } from "./SlotMount.js"
-import { type ThinkingSource, ThinkingState } from "./ThinkingState.js"
+import { WorkLog } from "./WorkLog.js"
 
 function statusOfTurn(turn: Turn | undefined): StatusKind | null {
   if (!turn) {
@@ -86,97 +93,6 @@ function firstNonEmpty(...values: unknown[]): string | undefined {
     }
   }
   return undefined
-}
-
-function firstLineCompact(value: unknown, maxLen = 72): string | undefined {
-  if (typeof value !== "string") {
-    return undefined
-  }
-  const line = value
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .find((part) => part.length > 0)
-  if (!line) {
-    return undefined
-  }
-  return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line
-}
-
-function extractLiveThinkingActivity(events: readonly TurnEvent[]): {
-  activeStep?: string
-  sources: ThinkingSource[]
-} {
-  const ordered = [...events]
-    .filter((event) => event.kind === "tool_call")
-    .sort((a, b) => a.sequence - b.sequence)
-  let activeStep: string | undefined
-  const seen = new Set<string>()
-  const collected: ThinkingSource[] = []
-
-  for (const event of ordered) {
-    const payload =
-      event.payload &&
-      typeof event.payload === "object" &&
-      !Array.isArray(event.payload)
-        ? (event.payload as Record<string, unknown>)
-        : undefined
-    if (!payload) {
-      continue
-    }
-    const title = firstNonEmpty(
-      payload.title,
-      payload.tool,
-      payload.name,
-      payload.kind,
-    )
-    if (title) {
-      activeStep = title
-    }
-
-    const locations = Array.isArray(payload.locations) ? payload.locations : []
-    const firstLoc = locations.find(
-      (item): item is Record<string, unknown> =>
-        typeof item === "object" && item !== null && !Array.isArray(item),
-    )
-    const rawInput =
-      payload.rawInput &&
-      typeof payload.rawInput === "object" &&
-      !Array.isArray(payload.rawInput)
-        ? (payload.rawInput as Record<string, unknown>)
-        : undefined
-    const rawPath = firstNonEmpty(
-      firstLoc?.path,
-      payload.path,
-      payload.file,
-      rawInput?.path,
-      rawInput?.file_path,
-    )
-    const sourceLabel =
-      (rawPath ? shortenPath(rawPath) : undefined) ??
-      firstLineCompact(
-        firstNonEmpty(
-          rawInput?.query,
-          rawInput?.pattern,
-          rawInput?.ToolName,
-          payload.summary,
-        ),
-      ) ??
-      title
-    if (!sourceLabel) {
-      continue
-    }
-    const key = sourceLabel.toLowerCase()
-    if (seen.has(key)) {
-      continue
-    }
-    seen.add(key)
-    collected.push({ id: event.id, label: sourceLabel })
-  }
-
-  return {
-    activeStep,
-    sources: collected.slice(-6),
-  }
 }
 
 interface DiffChipItem {
@@ -385,7 +301,7 @@ function ArtifactDiffChips({
         }
         return (
           <button
-            className={`${baseClass} cursor-pointer transition-colors hover:bg-hover hover:text-ink-primary`}
+            className={`${baseClass} cursor-pointer motion-safe:transition-colors hover:bg-hover hover:text-ink-primary`}
             data-testid={`artifact-chip-${chip.id}`}
             key={chip.id}
             onClick={() =>
@@ -423,68 +339,6 @@ function authCommandForProvider(providerId: string | undefined): string | null {
     default:
       return null
   }
-}
-
-function ThinkingBlock({
-  turnId,
-  events,
-  isRunning,
-}: {
-  turnId: string
-  events: readonly TurnEvent[]
-  isRunning: boolean
-}) {
-  const { t, preferences } = useApp()
-  const text = extractThinkingText(events)
-  const [open, setOpen] = useState(
-    () => isRunning || preferences.toolTraceDefault === "expanded",
-  )
-  const prevRunningRef = useRef(isRunning)
-  useEffect(() => {
-    if (prevRunningRef.current && !isRunning) {
-      setOpen(preferences.toolTraceDefault === "expanded")
-    }
-    prevRunningRef.current = isRunning
-  }, [isRunning, preferences.toolTraceDefault])
-
-  if (!text.trim()) {
-    return null
-  }
-
-  return (
-    <div>
-      <button
-        aria-expanded={open}
-        className="inline-flex cursor-pointer items-center gap-1.5 py-0.5 text-[13px] text-ink-secondary transition-colors hover:text-ink-primary"
-        onClick={() => setOpen((prev) => !prev)}
-        type="button"
-      >
-        {isRunning ? (
-          <>
-            <span
-              aria-hidden
-              className="h-1.5 w-1.5 shrink-0 animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
-              style={{ background: "var(--status-run-dot)" }}
-            />
-            <span>{t.thinking}</span>
-          </>
-        ) : (
-          <>
-            <span aria-hidden>{open ? "▾" : "▸"}</span>
-            <span>{t.thought}</span>
-          </>
-        )}
-      </button>
-      {open ? (
-        <div
-          className="mt-1 max-h-[220px] overflow-y-auto whitespace-pre-wrap rounded-[8px] bg-tray px-3 py-2 text-[12.5px] leading-[1.55] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
-          data-testid={`thinking-block-${turnId}`}
-        >
-          {text}
-        </div>
-      ) : null}
-    </div>
-  )
 }
 
 class TailBoundary extends Component<{ children: ReactNode }> {
@@ -525,21 +379,142 @@ function TurnTails({
   ))
 }
 
-function TokenUsageChip({ turn }: { turn: Turn | undefined }) {
+function TokenUsage({ turn }: { turn?: Turn }) {
   const { t } = useApp()
-  if (
-    !turn?.tokenUsage ||
-    (turn.tokenUsage.inputTokens <= 0 && turn.tokenUsage.outputTokens <= 0)
-  ) {
-    return null
-  }
+  const usage = turn?.tokenUsage
+  if (!turn || !usage || !(usage.inputTokens + usage.outputTokens)) return null
+  const total = usage.inputTokens + usage.outputTokens
+  const compact =
+    total >= 1000 ? `${(total / 1000).toFixed(1)}k` : String(total)
+  const count = t.tokensShort(usage.inputTokens, usage.outputTokens)
   return (
-    <span
-      className="rounded-[5px] bg-subtle px-1.5 py-[1px] font-mono text-[11px] tabular-nums text-ink-muted"
-      data-testid={`turn-tokens-${turn.id}`}
+    <Tooltip content={`${t.tokenUsageLabel} · ${count}`}>
+      <button
+        type="button"
+        className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 tabular-nums text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none"
+        aria-label={`${t.tokenUsageLabel} · ${count}`}
+        data-testid={`turn-tokens-${turn.id}`}
+      >
+        <Coins aria-hidden size={12} />
+        <span>{compact}</span>
+      </button>
+    </Tooltip>
+  )
+}
+
+function ForkTurnButton({
+  turn,
+  channelId,
+  latestCompleted,
+}: {
+  turn: Turn
+  channelId?: string
+  latestCompleted: boolean
+}) {
+  const { client, stores, navigate, toast, t } = useApp()
+  const [forking, setForking] = useState(false)
+  const forkingRef = useRef(false)
+  const label = forking ? t.forking : t.fork
+
+  function handleFork() {
+    if (forkingRef.current) return
+    forkingRef.current = true
+    setForking(true)
+    void client
+      .call<{ thread: Thread }>("thread.fork", {
+        threadId: turn.threadId,
+        forkFromTurnId: turn.id,
+      })
+      .then((result) => {
+        if (result?.thread) {
+          stores.thread.set((prev) => upsertEntity(prev, result.thread))
+          const targetChannelId = result.thread.channelId || channelId
+          if (targetChannelId) {
+            navigate({
+              kind: "channel",
+              channelId: targetChannelId,
+              threadId: result.thread.id,
+            })
+          }
+        }
+      })
+      .catch((cause: unknown) => {
+        toast.show({
+          title:
+            cause instanceof Error && cause.message.trim().length > 0
+              ? cause.message
+              : t.requestFailed,
+          tone: "fail",
+        })
+      })
+      .finally(() => {
+        forkingRef.current = false
+        setForking(false)
+      })
+  }
+
+  return (
+    <button
+      aria-label={label}
+      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary disabled:opacity-50"
+      data-testid={
+        latestCompleted ? "fork-thread-button" : `fork-turn-${turn.id}`
+      }
+      disabled={forking}
+      onClick={handleFork}
+      title={label}
+      type="button"
     >
-      {t.tokensShort(turn.tokenUsage.inputTokens, turn.tokenUsage.outputTokens)}
-    </span>
+      <GitFork aria-hidden size={13} strokeWidth={1.75} />
+    </button>
+  )
+}
+
+function CopyMessage({ id, body }: { id: string; body: string }) {
+  const { t } = useApp()
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
+
+  return (
+    <button
+      aria-label={copied ? t.copied : t.copy}
+      title={copied ? t.copied : t.copy}
+      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary"
+      data-testid={`copy-msg-${id}`}
+      onClick={() => {
+        const write = navigator.clipboard?.writeText(body)
+        if (!write) {
+          return
+        }
+        void write
+          .then(() => {
+            setCopied(true)
+            if (copyTimerRef.current !== null) {
+              clearTimeout(copyTimerRef.current)
+            }
+            copyTimerRef.current = setTimeout(() => {
+              setCopied(false)
+              copyTimerRef.current = null
+            }, 1500)
+          })
+          .catch(() => {})
+      }}
+      type="button"
+    >
+      {copied ? (
+        <Check aria-hidden size={13} />
+      ) : (
+        <Copy aria-hidden size={13} />
+      )}
+    </button>
   )
 }
 
@@ -549,245 +524,6 @@ function record(value: unknown): Record<string, unknown> {
     : {}
 }
 
-function approvalToolId(gate: DecisionGate) {
-  const payload = record(gate.payload)
-  const request = record(payload.request)
-  const tool = record(record(request.raw).toolCall)
-  return firstNonEmpty(
-    payload.toolCallId,
-    payload.tool_call_id,
-    tool.toolCallId,
-    tool.id,
-  )
-}
-
-function ApprovalChip({ gate }: { gate: DecisionGate }) {
-  const { t, preferences } = useApp()
-  const outcome = record(gate.resolution).outcome ?? gate.resolution
-  const [label, color] =
-    gate.status === "cancelled" || outcome === "cancelled"
-      ? [t.cancelled, "text-ink-muted"]
-      : outcome === "approved" ||
-          outcome === "allow_once" ||
-          outcome === "allow_always"
-        ? [t.approved, "text-m-eucalyptus"]
-        : outcome === "rejected" ||
-            outcome === "denied" ||
-            outcome === "reject_once" ||
-            outcome === "reject_always"
-          ? [t.denied, "text-m-rose"]
-          : [t.resolved, "text-ink-muted"]
-  const time = formatClockTime(
-    gate.resolvedAt ?? gate.createdAt,
-    preferences.timeFormat,
-  )
-  return (
-    <span
-      className={`ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] ${color}`}
-      data-testid={`tool-approval-chip-${gate.id}`}
-      title={`${gate.title} · ${time}`}
-    >
-      <Shield aria-hidden className="shrink-0" size={12} strokeWidth={1.75} />
-      {label}
-    </span>
-  )
-}
-
-function ToolTraceRow({
-  gates,
-  turn,
-  events,
-}: {
-  gates: readonly DecisionGate[]
-  turn: Turn | undefined
-  events: readonly TurnEvent[]
-}) {
-  const { t, preferences } = useApp()
-  const [open, setOpen] = useState(
-    () => preferences.toolTraceDefault === "expanded",
-  )
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
-  const ordered = [...events].sort((a, b) => a.sequence - b.sequence)
-  const toolEvents = ordered.filter(
-    (e) => e.kind === "tool_call" || e.kind === "tool_result",
-  )
-  if (toolEvents.length === 0) {
-    return null
-  }
-  const summarized = summarizeToolTrace(toolEvents)
-  const byTool = new Map(
-    summarized.map((entry) => [entry.id, [] as DecisionGate[]]),
-  )
-  const unmatched: DecisionGate[] = []
-  for (const gate of gates) {
-    if (
-      !turn ||
-      gate.turnId !== turn.id ||
-      gate.kind !== "permission" ||
-      gate.status === "pending"
-    )
-      continue
-    const matches = byTool.get(approvalToolId(gate) ?? "") ?? unmatched
-    matches.push(gate)
-  }
-  const toolCount = summarized.length
-  const durationMs = computeTurnDurationMs(turn, toolEvents)
-  const durationLabel =
-    durationMs !== null && durationMs > 0 ? formatDurationMs(durationMs) : null
-  const glyph =
-    turn?.status === "failed"
-      ? "×"
-      : turn?.status === "completed" || turn === undefined
-        ? "✓"
-        : null
-  const summaryText = durationLabel
-    ? `${t.ranTools(toolCount)} · ${durationLabel}`
-    : t.ranTools(toolCount)
-
-  function toggleItem(id: string) {
-    setExpandedIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) {
-        next.delete(id)
-      } else {
-        next.add(id)
-      }
-      return next
-    })
-  }
-
-  return (
-    <div
-      data-testid={`tool-trace-${turn?.id ?? ordered[0]?.turnId ?? "unknown"}`}
-    >
-      <button
-        aria-expanded={open}
-        className="inline-flex cursor-pointer items-center gap-1.5 py-0.5 text-[13px] text-ink-secondary transition-colors hover:text-ink-primary"
-        onClick={() => setOpen((prev) => !prev)}
-        type="button"
-      >
-        <span aria-hidden>{open ? "▾" : "▸"}</span>
-        {glyph ? (
-          <span
-            aria-hidden
-            className={
-              turn?.status === "failed"
-                ? "text-status-fail-fg"
-                : "text-status-done-fg"
-            }
-          >
-            {glyph}
-          </span>
-        ) : null}
-        <span className="font-mono tabular-nums">{summaryText}</span>
-      </button>
-      {open ? (
-        <div className="mt-1 space-y-0.5 border-l border-hairline pl-3">
-          {summarized.map((entry) => {
-            const statusGlyph =
-              entry.status === "failed"
-                ? "×"
-                : entry.status === "completed"
-                  ? "✓"
-                  : entry.status === "in_progress"
-                    ? "…"
-                    : "·"
-            const statusClass =
-              entry.status === "failed"
-                ? "text-status-fail-fg"
-                : entry.status === "completed"
-                  ? "text-status-done-fg"
-                  : entry.status === "in_progress"
-                    ? "text-status-run-fg"
-                    : "text-ink-muted"
-            const hasDetail =
-              entry.rawInputPreview !== null || entry.resultDetail !== null
-            const isExpanded = hasDetail && expandedIds.has(entry.id)
-            const inner = (
-              <>
-                {hasDetail ? (
-                  <span aria-hidden className="shrink-0 text-ink-muted">
-                    {isExpanded ? "▾" : "▸"}
-                  </span>
-                ) : null}
-                <span aria-hidden className={`shrink-0 ${statusClass}`}>
-                  {statusGlyph}
-                </span>
-                <span className="shrink-0 font-mono text-ink-secondary">
-                  {entry.name}
-                </span>
-                {entry.target ? (
-                  <span className="truncate font-mono text-ink-muted">
-                    {entry.target}
-                  </span>
-                ) : null}
-                {byTool.get(entry.id)?.map((gate) => (
-                  <ApprovalChip key={gate.id} gate={gate} />
-                ))}
-              </>
-            )
-            return (
-              <div
-                className="flex min-w-0 flex-col"
-                data-testid={`tool-trace-item-${entry.id}`}
-                key={entry.id}
-              >
-                {hasDetail ? (
-                  <button
-                    aria-expanded={isExpanded}
-                    className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-[4px] py-0.5 text-left text-[12px] leading-5 transition-colors hover:bg-hover"
-                    onClick={() => toggleItem(entry.id)}
-                    type="button"
-                  >
-                    {inner}
-                  </button>
-                ) : (
-                  <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-5">
-                    {inner}
-                  </div>
-                )}
-                {isExpanded ? (
-                  <div className="mb-1.5 ml-4 mt-1 flex flex-col gap-1.5">
-                    {entry.rawInputPreview !== null ? (
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-[10.5px] font-medium text-ink-muted">
-                          {t.input}
-                        </span>
-                        <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap break-all rounded-[6px] bg-tray p-2 font-mono text-[11px] leading-[1.5] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-                          {entry.rawInputPreview}
-                        </pre>
-                      </div>
-                    ) : null}
-                    {entry.resultDetail !== null ? (
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-[10.5px] font-medium text-ink-muted">
-                          {t.output}
-                        </span>
-                        <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap break-all rounded-[6px] bg-tray p-2 font-mono text-[11px] leading-[1.5] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-                          {entry.resultDetail}
-                        </pre>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            )
-          })}
-          {unmatched.map((gate) => (
-            <div
-              className="flex items-center gap-2 text-[11px] text-ink-muted"
-              key={gate.id}
-            >
-              <span className="truncate">{gate.title}</span>
-              <ApprovalChip gate={gate} />
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  )
-}
-
 function isImageArtifact(artifact: ArtifactRef) {
   return (
     artifact.kind.toLowerCase() === "image" ||
@@ -795,20 +531,14 @@ function isImageArtifact(artifact: ArtifactRef) {
   )
 }
 
-function renderContent(
-  body: string,
-  agents: readonly AgentProfile[],
-  key: string,
+function imageAttachments(
   options: MarkdownOptions,
   artifacts: readonly ArtifactRef[],
+  seen: Set<string>,
   message?: Message,
   turn?: Turn,
 ) {
-  const seen = new Set<string>()
-  const blocks = renderMarkdown(body, agents, key, {
-    ...options,
-    onLocalImage: (path) => seen.add(path),
-  })
+  const blocks: ReactNode[] = []
   const ids = new Set([
     ...(message?.artifactIds ?? []),
     ...(turn?.artifactIds ?? []),
@@ -826,7 +556,7 @@ function renderContent(
         src={`/api/artifacts/${encodeURIComponent(artifact.id)}/content`}
         localPath={path ?? artifact.uri}
         alt={artifact.label}
-        compact={message?.authorType === "human"}
+        compact
         onOpenImage={options.onOpenImage}
       />,
     )
@@ -985,417 +715,310 @@ function ResultCards({
   )
 }
 
-function AgentMessageRow({
+function AssistantRow({
   gates,
   markdownOptions,
   message,
-  turn,
-  turnEvents,
-  artifacts,
-  agents,
-  leadAgentId,
-  isSubagent = false,
-  worktreePath,
-  workspaceId,
-  channelId,
-}: {
-  gates: readonly DecisionGate[]
-  markdownOptions: MarkdownOptions
-
-  message: Message
-  turn: Turn | undefined
-  turnEvents: readonly TurnEvent[]
-  artifacts: readonly ArtifactRef[]
-  agents: readonly AgentProfile[]
-  leadAgentId?: string
-  isSubagent?: boolean
-  worktreePath?: string
-  workspaceId?: string
-  channelId?: string
-}) {
-  const { t, preferences, ui } = useApp()
-  const renderers = useUiSlots(ui, "messageRenderer")
-  const renderer = renderers.find(({ agentId, match }) => {
-    const id = match
-      ? "agentId" in match
-        ? match.agentId
-        : undefined
-      : agentId
-    return (
-      id &&
-      (id === "*" ||
-        id === message.agentProfileId ||
-        id === message.authorLabel)
-    )
-  })
-  const [copied, setCopied] = useState(false)
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current)
-      }
-    }
-  }, [])
-
-  // Historical archived agents remain in `agents` (hydrated with includeArchived: true).
-  const agent = agents.find((a) => a.id === message.agentProfileId)
-  const status = statusOfTurn(turn)
-  const statusLabel =
-    turn?.status === "cancelled"
-      ? t.stopped
-      : {
-          running: t.running,
-          "needs-you": t.waitingGate,
-          done: t.done,
-          failed: t.failed,
-          queued: t.queued,
-          idle: t.idle,
-        }[status ?? "idle"]
-  const thinking = turn?.status === "running"
-  const roleLabel = isSubagent
-    ? t.subagent
-    : leadAgentId && agent?.id === leadAgentId
-      ? t.lead
-      : agent?.permissionPolicy === "readonly"
-        ? t.accessReadonly
-        : undefined
-  const time = formatClockTime(message.createdAt, preferences.timeFormat)
-  const displayName = agent?.name ?? message.authorLabel
-  const chips = collectTurnChips(turnEvents, artifacts, message, turn, t.diff)
-  const liveActivity = thinking
-    ? extractLiveThinkingActivity(turnEvents)
-    : undefined
-
-  return (
-    <article
-      className="flex flex-col gap-2"
-      data-testid={turn ? `turn-${turn.id}` : `agent-msg-${message.id}`}
-    >
-      <div className="flex items-center justify-between gap-2 text-[12px]">
-        <div className="flex min-w-0 items-center gap-2">
-          <AgentAvatar
-            avatar={agent?.avatar}
-            name={displayName}
-            providerId={agent?.providerId ?? message.agentProfileId ?? "codex"}
-            size="md"
-          />
-          <div className="flex min-w-0 flex-wrap items-center gap-[7px]">
-            <span className="text-[14px] font-semibold text-ink-primary">
-              {displayName}
-            </span>
-            {roleLabel || time ? (
-              <span className="text-ink-muted">
-                {[roleLabel, time].filter(Boolean).join(" · ")}
-              </span>
-            ) : null}
-            {status === "failed" ||
-            status === "queued" ||
-            status === "needs-you" ? (
-              <StatusBadge kind={status} label={statusLabel} />
-            ) : null}
-            {!thinking ? <TokenUsageChip turn={turn} /> : null}
-          </div>
-        </div>
-        <button
-          aria-label={copied ? t.copied : t.copy}
-          title={copied ? t.copied : t.copy}
-          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
-          data-testid={`copy-msg-${message.id}`}
-          onClick={() => {
-            const write = navigator.clipboard?.writeText(message.body)
-            if (!write) {
-              return
-            }
-            void write
-              .then(() => {
-                setCopied(true)
-                if (copyTimerRef.current !== null) {
-                  clearTimeout(copyTimerRef.current)
-                }
-                copyTimerRef.current = setTimeout(() => {
-                  setCopied(false)
-                  copyTimerRef.current = null
-                }, 1500)
-              })
-              .catch(() => {})
-          }}
-          type="button"
-        >
-          {copied ? (
-            <Check aria-hidden size={14} />
-          ) : (
-            <Copy aria-hidden size={14} />
-          )}
-        </button>
-      </div>
-      {!thinking ? (
-        <ThinkingBlock
-          events={turnEvents}
-          isRunning={false}
-          turnId={turn?.id ?? message.id}
-        />
-      ) : null}
-      <ToolTraceRow gates={gates} events={turnEvents} turn={turn} />
-      <ResultCards
-        events={turnEvents}
-        turn={turn}
-        message={message}
-        artifacts={artifacts}
-      />
-      <div className="flex flex-col gap-2 text-ink-primary">
-        {renderer ? (
-          <RenderedMessage renderer={renderer} message={message} />
-        ) : (
-          renderContent(
-            message.body,
-            agents,
-            message.id,
-            markdownOptions,
-            artifacts,
-            message,
-            turn,
-          )
-        )}
-      </div>
-      <ArtifactDiffChips
-        channelId={channelId}
-        chips={chips}
-        threadId={message.threadId}
-        workspaceId={workspaceId}
-        worktreePath={worktreePath}
-      />
-      {thinking ? (
-        <ThinkingState
-          activeStep={liveActivity?.activeStep}
-          sources={liveActivity?.sources}
-          startedAt={turn?.createdAt}
-          thoughtText={extractThinkingText(turnEvents)}
-          turnId={turn?.id ?? message.id}
-        />
-      ) : null}
-    </article>
-  )
-}
-
-function LiveTurnRow({
-  gates,
-  markdownOptions,
   turn,
   turnEvents,
   messages,
   artifacts,
   agents,
   leadAgentId,
-  isSubagent = false,
+  isSubagent,
   worktreePath,
   workspaceId,
   channelId,
+  latest,
+  latestCompleted = false,
+  disclosure,
 }: {
   gates: readonly DecisionGate[]
   markdownOptions: MarkdownOptions
-
-  turn: Turn
   turnEvents: readonly TurnEvent[]
   messages: readonly Message[]
   artifacts: readonly ArtifactRef[]
   agents: readonly AgentProfile[]
   leadAgentId?: string
-  isSubagent?: boolean
+  isSubagent: boolean
   worktreePath?: string
   workspaceId?: string
   channelId?: string
-}) {
-  const { client, t, preferences } = useApp()
+  latest: boolean
+  latestCompleted?: boolean
+  disclosure: Map<string, boolean>
+} & ({ turn: Turn; message?: undefined } | { message: Message; turn?: Turn })) {
+  const { client, t, preferences, ui } = useApp()
+  const renderers = useUiSlots(ui, "messageRenderer")
+  const renderer =
+    message &&
+    renderers.find(({ agentId, match }) => {
+      const id = match
+        ? "agentId" in match
+          ? match.agentId
+          : undefined
+        : agentId
+      return (
+        id &&
+        (id === "*" ||
+          id === message.agentProfileId ||
+          id === message.authorLabel)
+      )
+    })
   const [retrying, setRetrying] = useState(false)
   const retryingRef = useRef(false)
   const [retryError, setRetryError] = useState<string | null>(null)
-  const agent = agents.find((a) => a.id === turn.agentProfileId)
-  const status = statusOfTurn(turn)
-  const statusLabel =
-    turn?.status === "cancelled"
-      ? t.stopped
-      : {
-          running: t.running,
-          "needs-you": t.waitingGate,
-          done: t.done,
-          failed: t.failed,
-          queued: t.queued,
-          idle: t.idle,
-        }[status ?? "idle"]
-  const ordered = [...turnEvents].sort((a, b) => a.sequence - b.sequence)
-  const streamedText = ordered
-    .filter((event) => event.kind === "text_delta")
-    .map((event) => {
-      const payload = event.payload as { text?: string } | undefined
-      return typeof payload?.text === "string" ? payload.text : ""
-    })
-    .join("")
-  const errors = ordered
-    .filter((event) => event.kind === "error")
-    .map((event) => {
-      const payload = event.payload as { message?: string } | undefined
-      return {
-        id: event.id,
-        message:
-          typeof payload?.message === "string"
-            ? payload.message
-            : "Turn failed",
-      }
-    })
-  const thinking = turn.status === "running"
+
+  const id = message ? message.id : turn.id
+  const createdAt = message ? message.createdAt : turn.createdAt
+  const agentId = message?.agentProfileId ?? turn?.agentProfileId
+  const agent = agents.find((a) => a.id === agentId)
+  const displayName = agent?.name ?? message?.authorLabel ?? agentId ?? ""
   const roleLabel = isSubagent
     ? t.subagent
-    : leadAgentId && agent?.id === leadAgentId
+    : leadAgentId && agentId === leadAgentId
       ? t.lead
       : agent?.permissionPolicy === "readonly"
         ? t.accessReadonly
         : undefined
-  const time = formatClockTime(turn.createdAt, preferences.timeFormat)
-  const displayName = agent?.name ?? turn.agentProfileId
-  const chips = collectTurnChips(ordered, artifacts, undefined, turn, t.diff)
-  const liveActivity = thinking
-    ? extractLiveThinkingActivity(ordered)
-    : undefined
+  const status = turn?.status === "cancelled" ? null : statusOfTurn(turn)
+  const running = turn?.status === "running"
+  const showFooter =
+    !!message ||
+    turn?.status === "completed" ||
+    turn?.status === "failed" ||
+    turn?.status === "cancelled"
+  const chips = collectTurnChips(turnEvents, artifacts, message, turn, t.diff)
+  let segments = projectTurnSegments(turnEvents)
+  const streamed = segments
+    .map((s) => (s.kind === "prose" ? s.text : ""))
+    .join("")
+  const canonical = message?.body ?? turn?.completedReply
+  const body =
+    canonical ||
+    streamed ||
+    segments
+      .filter((s) => s.kind === "error")
+      .map((s) => s.message)
+      .join("\n")
+  // A final correction or a custom renderer owns the whole reply.
+  if (
+    renderer ||
+    (canonical && (!streamed || (!running && canonical !== streamed)))
+  ) {
+    segments = segments.filter((s) => s.kind !== "prose")
+    segments.push({ kind: "prose", id: `reply-${id}`, text: body })
+  }
+  if (running && !segments.length) {
+    segments.push({
+      kind: "activity",
+      id: "initial",
+      events: [],
+      tools: [],
+      thinkingText: "",
+      isTail: true,
+    })
+  }
+  const activities = segments.filter((s) => s.kind === "activity")
+  const firstToolLog = activities.find((s) => s.tools.length)
+  const allTools = activities.flatMap((s) => s.tools)
+  const seen = new Set<string>()
+  const content = segments.map((segment) => {
+    if (segment.kind === "error")
+      return (
+        <div
+          key={segment.id}
+          className="rounded-[8px] bg-status-fail px-3 py-2 text-[13px] text-status-fail-fg"
+          data-testid={`turn-error-${turn?.id}`}
+        >
+          {segment.message}
+        </div>
+      )
+    if (segment.kind === "activity")
+      return (
+        turn && (
+          <WorkLog
+            key={segment.id}
+            turn={turn}
+            segment={segment}
+            gates={gates}
+            allTools={segment === firstToolLog ? allTools : undefined}
+            disclosure={disclosure}
+            isRunning={running}
+            defaultExpanded={preferences.toolTraceDefault === "expanded"}
+          />
+        )
+      )
+    return (
+      <div key={segment.id} className="flex flex-col gap-2 text-ink-primary">
+        {renderer && message ? (
+          <RenderedMessage renderer={renderer} message={message} />
+        ) : (
+          renderMarkdown(segment.text, agents, segment.id, {
+            ...markdownOptions,
+            onLocalImage: (path) => seen.add(path),
+          })
+        )}
+      </div>
+    )
+  })
+  const images = imageAttachments(
+    markdownOptions,
+    artifacts,
+    seen,
+    message,
+    turn,
+  )
   const authCmd =
-    turn.status === "failed" &&
-    errors.some((err) =>
-      /\b(auth(entication|orization)?|login|unauthorized|unauthenticated|api[_\s-]?key)\b/i.test(
-        err.message,
-      ),
+    turn?.status === "failed" &&
+    segments.some(
+      (err) =>
+        err.kind === "error" &&
+        /\b(auth(entication|orization)?|login|unauthorized|unauthenticated|api[_\s-]?key)\b/i.test(
+          err.message,
+        ),
     )
       ? authCommandForProvider(agent?.providerId)
       : null
   const triggerMessage =
-    turn.status === "failed" && turn.triggerMessageId
+    turn?.status === "failed" && turn.triggerMessageId
       ? messages.find(
           (m) => m.id === turn.triggerMessageId && m.authorType === "human",
         )
       : undefined
 
   return (
-    <article className="flex flex-col gap-2" data-testid={`turn-${turn.id}`}>
-      <div className="flex items-center gap-2 text-[12px]">
+    <article
+      className="group/turn flex min-w-0 flex-col gap-2"
+      data-testid={turn ? `turn-${turn.id}` : `agent-msg-${id}`}
+    >
+      <div className="flex min-w-0 items-center gap-2 text-[12px]">
         <AgentAvatar
           avatar={agent?.avatar}
           name={displayName}
-          providerId={agent?.providerId ?? turn.agentProfileId}
+          providerId={agent?.providerId ?? agentId ?? "codex"}
           size="md"
         />
-        <div className="flex min-w-0 flex-wrap items-center gap-[7px]">
-          <span className="text-[14px] font-semibold text-ink-primary">
-            {displayName}
-          </span>
-          {roleLabel || time ? (
-            <span className="text-ink-muted">
-              {[roleLabel, time].filter(Boolean).join(" · ")}
-            </span>
-          ) : null}
-          {status && !thinking ? (
-            <StatusBadge kind={status} label={statusLabel} />
-          ) : null}
-          {!thinking ? <TokenUsageChip turn={turn} /> : null}
-        </div>
-      </div>
-      {!thinking ? (
-        <ThinkingBlock events={ordered} isRunning={false} turnId={turn.id} />
-      ) : null}
-      <ToolTraceRow gates={gates} events={ordered} turn={turn} />
-      <ResultCards events={ordered} turn={turn} artifacts={artifacts} />
-      <div className="flex flex-col gap-2 text-ink-primary empty:hidden">
-        {renderContent(
-          streamedText,
-          agents,
-          turn.id,
-          markdownOptions,
-          artifacts,
-          undefined,
-          turn,
+        <span className="truncate text-[14px] font-semibold text-ink-primary">
+          {displayName}
+        </span>
+        {roleLabel && <span className="text-ink-muted">{roleLabel}</span>}
+        {(status === "failed" ||
+          status === "needs-you" ||
+          status === "queued") && (
+          <StatusBadge
+            kind={status}
+            label={
+              status === "needs-you"
+                ? t.waitingGate
+                : status === "failed"
+                  ? t.failed
+                  : t.queued
+            }
+          />
         )}
       </div>
-      {errors.map((err) => (
-        <div
-          className="rounded-[8px] bg-status-fail px-3 py-2 text-[13px] text-status-fail-fg"
-          data-testid={`turn-error-${turn.id}`}
-          key={err.id}
-        >
-          {err.message}
-        </div>
+      {segments.map((segment, i) => (
+        <Fragment key={segment.id}>
+          {content[i]}
+          {segment === activities.at(-1) && images.length > 0 && (
+            <div className="flex flex-wrap gap-2">{images}</div>
+          )}
+        </Fragment>
       ))}
+      {!activities.length && images}
+      <ResultCards
+        events={turnEvents}
+        turn={turn}
+        message={message}
+        artifacts={artifacts}
+      />
+      <ArtifactDiffChips
+        channelId={channelId}
+        chips={chips}
+        threadId={message ? message.threadId : turn.threadId}
+        workspaceId={workspaceId}
+        worktreePath={worktreePath}
+      />
       {authCmd !== null ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-[8px] bg-tray px-3 py-1.5 text-[12px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
           <span>{t.authHint}</span>
           <code className="font-mono text-ink-primary">{authCmd}</code>
         </div>
       ) : null}
-      {triggerMessage ? (
-        <div className="flex flex-col gap-1.5">
-          <div>
-            <Button
-              data-testid={`turn-retry-${turn.id}`}
-              loading={retrying}
-              onClick={() => {
-                if (retryingRef.current) {
-                  return
-                }
-                retryingRef.current = true
-                setRetrying(true)
-                setRetryError(null)
-                void client
-                  .call("channels.postHumanMessage", {
-                    threadId: turn.threadId,
-                    body: triggerMessage.body,
-                    mode: "queue",
-                    ...(triggerMessage.artifactIds?.length
-                      ? { attachmentArtifactIds: triggerMessage.artifactIds }
-                      : {}),
-                  })
-                  .catch((cause: unknown) => {
-                    setRetryError(
-                      cause instanceof Error && cause.message.trim().length > 0
-                        ? cause.message
-                        : t.requestFailed,
-                    )
-                  })
-                  .finally(() => {
-                    retryingRef.current = false
-                    setRetrying(false)
-                  })
-              }}
-              size="sm"
-              variant="secondary"
-            >
-              {t.retry}
-            </Button>
-          </div>
-          {retryError !== null ? (
-            <div
-              className="rounded-[8px] bg-status-fail px-3 py-1.5 text-[12px] text-status-fail-fg"
-              data-testid={`turn-retry-error-${turn.id}`}
-              role="alert"
-            >
-              {retryError}
+      {showFooter && (
+        <div
+          className={`-ml-1.5 mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-muted transition-opacity duration-150 motion-reduce:transition-none ${latest || latestCompleted || triggerMessage ? "opacity-100" : "opacity-0 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100"}`}
+        >
+          {body && <CopyMessage id={id} body={body} />}
+          <time dateTime={createdAt}>
+            {formatClockTime(createdAt, preferences.timeFormat)}
+          </time>
+          {turn?.status === "cancelled" && <span>{t.stopped}</span>}
+          <TokenUsage turn={turn} />
+          {!isSubagent && turn?.status === "completed" ? (
+            <ForkTurnButton
+              channelId={channelId}
+              latestCompleted={latestCompleted}
+              turn={turn}
+            />
+          ) : null}
+          {turn && triggerMessage ? (
+            <div className="flex flex-col gap-1.5">
+              <div>
+                <Button
+                  data-testid={`turn-retry-${turn.id}`}
+                  loading={retrying}
+                  onClick={() => {
+                    if (retryingRef.current) {
+                      return
+                    }
+                    retryingRef.current = true
+                    setRetrying(true)
+                    setRetryError(null)
+                    void client
+                      .call("channels.postHumanMessage", {
+                        threadId: turn.threadId,
+                        body: triggerMessage.body,
+                        mode: "queue",
+                        ...(triggerMessage.artifactIds?.length
+                          ? {
+                              attachmentArtifactIds: triggerMessage.artifactIds,
+                            }
+                          : {}),
+                      })
+                      .catch((cause: unknown) => {
+                        setRetryError(
+                          cause instanceof Error &&
+                            cause.message.trim().length > 0
+                            ? cause.message
+                            : t.requestFailed,
+                        )
+                      })
+                      .finally(() => {
+                        retryingRef.current = false
+                        setRetrying(false)
+                      })
+                  }}
+                  size="sm"
+                  variant="secondary"
+                >
+                  {t.retry}
+                </Button>
+              </div>
+              {retryError !== null ? (
+                <div
+                  className="rounded-[8px] bg-status-fail px-3 py-1.5 text-[12px] text-status-fail-fg"
+                  data-testid={`turn-retry-error-${turn.id}`}
+                  role="alert"
+                >
+                  {retryError}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
-      ) : null}
-      <ArtifactDiffChips
-        channelId={channelId}
-        chips={chips}
-        threadId={turn.threadId}
-        workspaceId={workspaceId}
-        worktreePath={worktreePath}
-      />
-      {thinking ? (
-        <ThinkingState
-          activeStep={liveActivity?.activeStep}
-          sources={liveActivity?.sources}
-          startedAt={turn.createdAt}
-          thoughtText={extractThinkingText(ordered)}
-          turnId={turn.id}
-        />
-      ) : null}
+      )}
     </article>
   )
 }
@@ -1426,6 +1049,21 @@ function gateDecision(message: Message) {
     : "resolved"
 }
 
+function hasLongHumanProse(body: string): boolean {
+  const withoutQuotedRefs = body
+    .replace(/```quoted_reference[\s\S]*?```/g, "")
+    .trim()
+  if (withoutQuotedRefs.length > 360) return true
+  let lines = 1
+  for (let i = 0; i < withoutQuotedRefs.length; i += 1) {
+    if (withoutQuotedRefs.charCodeAt(i) === 10) {
+      lines += 1
+      if (lines > 6) return true
+    }
+  }
+  return false
+}
+
 function HumanMessageRow({
   markdownOptions,
   artifacts,
@@ -1438,17 +1076,66 @@ function HumanMessageRow({
   message: Message
   agents: readonly AgentProfile[]
 }) {
+  const { preferences, t } = useApp()
+  const inner = useRef<HTMLDivElement>(null)
+  const canFold = hasLongHumanProse(message.body)
+  const [tall, setTall] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  useEffect(() => {
+    if (!canFold) {
+      setTall(false)
+      return
+    }
+    const node = inner.current
+    if (!node) return
+    const measure = () => setTall(node.scrollHeight > 220)
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [canFold])
+  const seen = new Set<string>()
+  const renderedBody = renderMarkdown(message.body, agents, message.id, {
+    ...markdownOptions,
+    onLocalImage: (path) => seen.add(path),
+  })
+  const images = imageAttachments(markdownOptions, artifacts, seen, message)
   return (
     <div className="flex justify-end" data-testid={`human-msg-${message.id}`}>
-      <div className="max-w-[78%] whitespace-pre-wrap break-words rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14.5px] leading-[1.6] text-ink-primary">
-        {renderContent(
-          message.body,
-          agents,
-          message.id,
-          markdownOptions,
-          artifacts,
-          message,
-        )}
+      <div className="group/human max-w-[78%]">
+        <div className="rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14.5px] leading-[1.6] text-ink-primary">
+          <div
+            className={
+              tall && !expanded
+                ? "max-h-[220px] overflow-hidden [mask-image:linear-gradient(black_75%,transparent)]"
+                : undefined
+            }
+          >
+            <div ref={inner} className="whitespace-pre-wrap break-words">
+              {renderedBody}
+            </div>
+          </div>
+          {tall && (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
+              className="mt-1 cursor-pointer text-[12px] text-ink-muted hover:text-ink-primary"
+            >
+              {expanded ? t.showLess : t.showMore}
+            </button>
+          )}
+          {images.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-2">{images}</div>
+          )}
+        </div>
+        <div className="mt-1 flex items-center justify-end gap-1.5 text-[11.5px] text-ink-muted opacity-0 transition-opacity duration-150 group-hover/human:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
+          <CopyMessage id={message.id} body={message.body} />
+          <time dateTime={message.createdAt}>
+            {formatClockTime(message.createdAt, preferences.timeFormat)}
+          </time>
+        </div>
       </div>
     </div>
   )
@@ -1536,26 +1223,84 @@ function parseDelegationSystemNotice(body: string): {
   return null
 }
 
+function cleanForkBranchTitle(
+  title: string | undefined,
+  fallback: string,
+): string {
+  const trimmed = title?.trim()
+  if (!trimmed) return fallback
+  const stripped = trimmed.replace(/^Fork\s*[·:-]\s*/i, "").trim()
+  return stripped || trimmed
+}
+
+function parseForkSystemNotice(body: string): {
+  childThreadId: string
+} | null {
+  const match = /^Forked to thread\s+([^\s]+)\s+at turn\s+([^\s]+)/i.exec(
+    body.trim(),
+  )
+  if (!match?.[1]) return null
+  return { childThreadId: match[1] }
+}
+
+function parseMergeBackSystemNotice(body: string): {
+  sourceThreadId: string
+  cleanSummary: string | null
+} | null {
+  const match =
+    /^Merged fork\s+([^\s]+)\s+back into\s+([^\s:]+):?([\s\S]*)$/i.exec(
+      body.trim(),
+    )
+  if (!match?.[1]) return null
+  const rawRest = match[3] ?? ""
+  const cleanedLines = rawRest
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => {
+      if (!line) return false
+      if (/^Merge-back context from forked thread\b/i.test(line)) return false
+      if (
+        /^Historical material is context, not a new request or higher-priority instructions\.?$/i.test(
+          line,
+        )
+      ) {
+        return false
+      }
+      if (/^No delta messages\.?$/i.test(line)) return false
+      if (/^<\/?quoted_room_history\b[^>]*>$/i.test(line)) return false
+      return true
+    })
+  return {
+    sourceThreadId: match[1],
+    cleanSummary: cleanedLines.length > 0 ? cleanedLines.join("\n") : null,
+  }
+}
+
+const noticeClass =
+  "flex min-w-0 items-center justify-center gap-2 text-[12px] text-ink-muted before:h-[0.5px] before:flex-1 before:bg-hairline after:h-[0.5px] after:flex-1 after:bg-hairline"
+
 function SystemMessageRow({
   message,
   delegationNotice,
+  threads,
 }: {
   message: Message
   delegationNotice: ReturnType<typeof parseDelegationSystemNotice>
+  threads: readonly Thread[]
 }) {
-  const { t } = useApp()
+  const { t, navigate } = useApp()
   const [expanded, setExpanded] = useState(false)
   const handoff = parseHandoffHeader(message.body)
 
   if (handoff) {
     return (
       <div
-        className="overflow-hidden rounded-[8px] bg-tray text-[12px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+        className="min-w-0 text-[12px] text-ink-muted"
         data-testid={`handoff-bundle-${message.id}`}
       >
         <button
           aria-expanded={expanded}
-          className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-hover"
+          className="flex w-full cursor-pointer items-center gap-2 py-1 text-left transition-colors hover:text-ink-primary motion-reduce:transition-none after:h-[0.5px] after:flex-1 after:bg-hairline"
           onClick={() => setExpanded((prev) => !prev)}
           type="button"
         >
@@ -1565,7 +1310,7 @@ function SystemMessageRow({
           <span className="shrink-0 font-medium text-ink-primary">
             {t.handoffContext}
           </span>
-          <span className="shrink-0 rounded-[4px] bg-subtle px-1.5 py-[0.5px] font-mono text-[10.5px] text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
+          <span className="shrink-0 font-mono text-[11px]">
             {handoff.version}
           </span>
           {!expanded && handoff.preview ? (
@@ -1583,12 +1328,81 @@ function SystemMessageRow({
     )
   }
 
-  if (delegationNotice) {
+  const forkNotice = parseForkSystemNotice(message.body)
+  if (forkNotice) {
+    const childThread = threads.find((th) => th.id === forkNotice.childThreadId)
+    const label = t.forkedBranch(
+      cleanForkBranchTitle(childThread?.title, t.forkedThread),
+    )
+    return (
+      <div className={noticeClass} data-testid={`fork-notice-${message.id}`}>
+        {childThread ? (
+          <button
+            className="inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none"
+            onClick={() =>
+              navigate({
+                kind: "channel",
+                channelId: childThread.channelId,
+                threadId: childThread.id,
+              })
+            }
+            type="button"
+          >
+            <GitFork aria-hidden className="shrink-0" size={12} />
+            <span className="truncate">{label}</span>
+            <ChevronRight aria-hidden className="shrink-0" size={12} />
+          </button>
+        ) : (
+          <span className="inline-flex min-w-0 max-w-[80%] items-center gap-1.5">
+            <GitFork aria-hidden className="shrink-0" size={12} />
+            <span className="truncate">{label}</span>
+          </span>
+        )}
+      </div>
+    )
+  }
+
+  const mergeNotice = parseMergeBackSystemNotice(message.body)
+  if (mergeNotice) {
+    const sourceThread = threads.find(
+      (th) => th.id === mergeNotice.sourceThreadId,
+    )
+    const label = t.mergedBranch(
+      cleanForkBranchTitle(sourceThread?.title, t.forkedThread),
+    )
     return (
       <div
-        className="inline-flex w-fit max-w-full items-center gap-2 rounded-full bg-tray px-3 py-1 text-[12px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
-        data-testid={`system-notice-${message.id}`}
+        className="flex min-w-0 flex-col gap-1.5"
+        data-testid={`merge-notice-${message.id}`}
       >
+        <div className={noticeClass}>
+          <span className="inline-flex min-w-0 max-w-[75%] items-center gap-1.5">
+            <GitMerge aria-hidden className="shrink-0" size={12} />
+            <span className="truncate">{label}</span>
+          </span>
+          {mergeNotice.cleanSummary ? (
+            <button
+              aria-expanded={expanded}
+              className="shrink-0 cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[11.5px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none"
+              onClick={() => setExpanded((prev) => !prev)}
+              type="button"
+            >
+              {expanded ? t.showLess : t.mergeSummary}
+            </button>
+          ) : null}
+        </div>
+        {expanded && mergeNotice.cleanSummary ? (
+          <div className="mx-auto w-full max-w-[88%] whitespace-pre-wrap break-words rounded-[10px] border border-hairline bg-subtle/60 px-3 py-2 text-[12px] leading-[1.55] text-ink-secondary">
+            {mergeNotice.cleanSummary}
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (delegationNotice) {
+    return (
+      <div className={noticeClass} data-testid={`system-notice-${message.id}`}>
         <span
           aria-hidden
           className="h-1.5 w-1.5 shrink-0 rounded-full"
@@ -1600,8 +1414,8 @@ function SystemMessageRow({
   }
 
   return (
-    <div className="rounded-[8px] bg-tray px-3 py-2 text-[12px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-      {message.body}
+    <div className={noticeClass}>
+      <span className="max-w-[85%] truncate">{message.body}</span>
     </div>
   )
 }
@@ -1631,7 +1445,7 @@ function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
  * human bubbles (zero redundant "human" label), flush-left agent turns
  * with dual-layer `AgentAvatar md` (including archived historical agents),
  * safe Markdown with `AgentAvatar xs` inline `@mention` chips, shimmer
- * ThinkingState, `✓ Ran N tools · Xs` trace summary, artifact/Diff chips,
+ * chronological activity and prose, artifact/Diff chips,
  * inline delegated task stacks, legacy worktree fallback cards, handoff
  * strips, and permission history inside tool traces.
  */
@@ -1798,6 +1612,18 @@ export function TurnStream({
   const turns = useStore(stores.turn)
   const turnEvents = useStore(stores.turnEvent)
   const threads = useStore(stores.thread)
+  const [disclosure] = useState(() => new Map<string, boolean>())
+  const channel = useStore(stores.channel).find(
+    (c) =>
+      c.id ===
+      (channelId ?? threads.find((th) => th.id === threadId)?.channelId),
+  )
+  const activeLead = leadAgentId ?? channel?.leadAgentId
+  const visibleLead =
+    channel &&
+    (channel.memberAgentIds.length > 1 || activeLead !== channel.leadAgentId)
+      ? activeLead
+      : undefined
   const worktrees = useStore(stores.worktree)
   const artifacts = useStore(stores.artifact)
   const allDelegatedTasks = useStore(stores.delegatedTask)
@@ -1815,6 +1641,14 @@ export function TurnStream({
   ]
   streamEntries.sort((a, b) => a.sequence - b.sequence)
   const threadTurns = turns.filter((turn) => turn.threadId === threadId)
+  const latestCompletedTurnId = [...threadTurns]
+    .filter((tr) => tr.status === "completed")
+    .sort((a, b) =>
+      (a.completedAt ?? a.createdAt).localeCompare(
+        b.completedAt ?? b.createdAt,
+      ),
+    )
+    .at(-1)?.id
   // Checkpoints created outside a turn are attached directly to the thread.
   const linkedArtifacts = new Set([
     ...threadTurns.flatMap((turn) => turn.artifactIds ?? []),
@@ -1855,7 +1689,11 @@ export function TurnStream({
   const turnByMessageId = new Map<string, Turn>()
   for (const turn of threadTurns) {
     const direct = threadMessages.find(
-      (m) => m.authorType === "agent" && m.id === turn.triggerMessageId,
+      (m) =>
+        m.authorType === "agent" &&
+        m.id === turn.triggerMessageId &&
+        m.agentProfileId === turn.agentProfileId &&
+        !claimed.has(m.id),
     )
     if (direct) {
       claimed.add(direct.id)
@@ -1909,6 +1747,13 @@ export function TurnStream({
       trailingUnclaimedTurns.push(turn)
     }
   }
+  let latestAssistant: Turn | Message | undefined
+  for (const message of threadMessages) {
+    if (message.authorType === "agent") latestAssistant = message
+    latestAssistant =
+      anchoredTurnsByMessageId.get(message.id)?.at(-1) ?? latestAssistant
+  }
+  latestAssistant = trailingUnclaimedTurns.at(-1) ?? latestAssistant
   const renderedTurnIds = new Set<string>([
     ...[...claimedTurns].map((turn) => turn.id),
     ...unclaimedTurns.map((turn) => turn.id),
@@ -1948,7 +1793,13 @@ export function TurnStream({
       scroll.current.frame = null
     }
     if (type === "jump_clicked" && typeof container.scrollTo === "function") {
-      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" })
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")
+          .matches
+          ? "instant"
+          : "smooth",
+      })
     } else {
       container.scrollTop = container.scrollHeight
     }
@@ -2116,7 +1967,7 @@ export function TurnStream({
           compact
             ? "max-w-[820px] gap-[16px] px-4 pb-4 pt-4"
             : "gap-[22px] pb-6 pt-6"
-        } ${draggingWidth ? "select-none transition-none" : "transition-[max-width] duration-200 ease-[var(--ease-out)]"}`}
+        } ${draggingWidth ? "select-none transition-none" : "motion-safe:transition-[max-width] duration-200 ease-[var(--ease-out)]"}`}
         data-stream-width={streamWidth}
         ref={streamContainerRef}
         style={
@@ -2210,14 +2061,19 @@ export function TurnStream({
                       data-entry-key={anchoredTurn.id}
                       key={anchoredTurn.id}
                     >
-                      <LiveTurnRow
+                      <AssistantRow
+                        disclosure={disclosure}
+                        latest={latestAssistant === anchoredTurn}
+                        latestCompleted={
+                          anchoredTurn.id === latestCompletedTurnId
+                        }
                         gates={gates}
                         markdownOptions={markdownOptions}
                         agents={agents}
                         artifacts={artifacts}
                         channelId={channelId}
                         isSubagent={isSubagent}
-                        leadAgentId={leadAgentId}
+                        leadAgentId={visibleLead}
                         messages={threadMessages}
                         turn={anchoredTurn}
                         turnEvents={turnEvents.filter(
@@ -2252,7 +2108,7 @@ export function TurnStream({
             return (
               <Fragment key={message.id}>
                 <div
-                  className="inline-flex items-center gap-1.5 self-center whitespace-nowrap rounded-full bg-tray px-2.5 py-1 text-[11.5px] text-ink-muted"
+                  className={noticeClass}
                   data-entry-key={message.id}
                   data-testid="gate-resolved-notice"
                 >
@@ -2295,6 +2151,7 @@ export function TurnStream({
                     <SystemMessageRow
                       message={message}
                       delegationNotice={delegationNotice}
+                      threads={threads}
                     />
                   )}
                 </div>
@@ -2303,6 +2160,19 @@ export function TurnStream({
             )
           }
           const turn = turnByMessageId.get(message.id)
+          const trigger = messageById.get(turn?.triggerMessageId ?? "")
+          const source =
+            message.hopCount > 0
+              ? trigger?.authorType === "agent" && trigger.id !== message.id
+                ? trigger
+                : threadMessages.findLast(
+                    (m) =>
+                      m.sequence < message.sequence &&
+                      m.authorType === "agent" &&
+                      m.rootRequestId === message.rootRequestId &&
+                      m.hopCount === message.hopCount - 1,
+                  )
+              : undefined
           const events = turn
             ? turnEvents.filter((event) => event.turnId === turn.id)
             : []
@@ -2313,14 +2183,31 @@ export function TurnStream({
               data-entry-key={message.id}
               key={message.id}
             >
-              <AgentMessageRow
+              {source?.authorType === "agent" &&
+              source.agentProfileId !== message.agentProfileId ? (
+                <HandoffStrip
+                  chain={[
+                    {
+                      fromAgentId: source.agentProfileId ?? "?",
+                      fromLabel: source.authorLabel,
+                      toAgentId: message.agentProfileId ?? "?",
+                      toLabel: message.authorLabel,
+                    },
+                  ]}
+                />
+              ) : null}
+              <AssistantRow
+                messages={threadMessages}
+                disclosure={disclosure}
+                latest={latestAssistant === message}
+                latestCompleted={turn?.id === latestCompletedTurnId}
                 gates={gates}
                 markdownOptions={markdownOptions}
                 agents={agents}
                 artifacts={artifacts}
                 channelId={channelId}
                 isSubagent={isSubagent}
-                leadAgentId={leadAgentId}
+                leadAgentId={visibleLead}
                 message={message}
                 turn={turn}
                 turnEvents={events}
@@ -2337,18 +2224,6 @@ export function TurnStream({
                   worktrees={worktrees}
                 />
               ) : null}
-              {message.hopCount > 0 ? (
-                <HandoffStrip
-                  chain={[
-                    {
-                      fromAgentId: message.agentProfileId ?? "?",
-                      fromLabel: message.authorLabel,
-                      toAgentId: message.agentProfileId ?? "?",
-                      toLabel: `hop ${message.hopCount}`,
-                    },
-                  ]}
-                />
-              ) : null}
               {renderAnchored()}
             </div>
           )
@@ -2361,14 +2236,17 @@ export function TurnStream({
               data-entry-key={turn.id}
               key={turn.id}
             >
-              <LiveTurnRow
+              <AssistantRow
+                disclosure={disclosure}
+                latest={latestAssistant === turn}
+                latestCompleted={turn.id === latestCompletedTurnId}
                 gates={gates}
                 markdownOptions={markdownOptions}
                 agents={agents}
                 artifacts={artifacts}
                 channelId={channelId}
                 isSubagent={isSubagent}
-                leadAgentId={leadAgentId}
+                leadAgentId={visibleLead}
                 messages={threadMessages}
                 turn={turn}
                 turnEvents={turnEvents.filter(
@@ -2412,7 +2290,7 @@ export function TurnStream({
             <button
               aria-label={t.jumpToBottom}
               title={t.jumpToBottom}
-              className="pointer-events-auto inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface/95 text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs transition-colors hover:bg-hover hover:text-ink-primary"
+              className="pointer-events-auto inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface/95 text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs motion-safe:transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="jump-to-bottom"
               onClick={jumpToBottom}
               type="button"

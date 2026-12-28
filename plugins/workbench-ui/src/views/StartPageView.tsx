@@ -7,7 +7,7 @@ import type {
   Worktree,
 } from "@heph/protocol"
 import { ChevronDown, Folder, GitBranch } from "lucide-react"
-import { useEffect, useReducer, useRef, useState } from "react"
+import { type ReactNode, useEffect, useReducer, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
   ChatComposer,
@@ -82,7 +82,7 @@ interface Progress {
   uploads: Map<File, string>
 }
 const pill =
-  "inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary disabled:cursor-not-allowed disabled:opacity-50"
+  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-subtle px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary disabled:cursor-not-allowed disabled:opacity-50"
 const menu =
   "absolute z-50 max-h-[36vh] w-64 overflow-auto rounded-xl border border-hairline bg-surface p-1.5 text-[13px] text-ink-primary shadow-[var(--shadow-popover)]"
 const row =
@@ -134,69 +134,66 @@ export function StartPageView({
       <SheetHeader borderless left={null} />
       <div className="flex flex-1 flex-col items-center justify-center px-8 pb-16">
         {workspace ? (
-          <>
-            <fieldset
-              className="relative mb-5"
-              onBlur={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setOpen(false)
-              }}
-            >
-              <button
-                type="button"
-                disabled={phase === "submitting"}
-                data-testid="start-project-switcher"
-                className={`${pill} bg-subtle`}
-                aria-expanded={open}
-                onClick={() => setOpen(!open)}
+          <ProjectDraft
+            key={workspace.id}
+            workspace={workspace}
+            available={available}
+            phase={phase}
+            dispatch={dispatch}
+            projectSwitcher={
+              <fieldset
+                className="relative"
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setOpen(false)
+                }}
               >
-                <Folder aria-hidden size={15} strokeWidth={1.75} />
-                {workspace.name}
-                {chevron}
-              </button>
-              {open && (
-                <div
-                  className={`${menu} left-1/2 top-full mt-1 -translate-x-1/2`}
+                <button
+                  type="button"
+                  disabled={phase === "submitting"}
+                  data-testid="start-project-switcher"
+                  className={pill}
+                  aria-expanded={open}
+                  onClick={() => setOpen(!open)}
                 >
-                  {workspaces.map((w) => (
+                  <Folder aria-hidden size={15} strokeWidth={1.75} />
+                  <span className="max-w-36 truncate">{workspace.name}</span>
+                  {chevron}
+                </button>
+                {open && (
+                  <div
+                    className={`${menu} left-1/2 top-full mt-1 -translate-x-1/2`}
+                  >
+                    {workspaces.map((w) => (
+                      <button
+                        type="button"
+                        key={w.id}
+                        className={`${row} w-full`}
+                        onClick={() => {
+                          setOpen(false)
+                          navigate({ kind: "start", workspaceId: w.id })
+                        }}
+                      >
+                        {w.name}
+                      </button>
+                    ))}
                     <button
                       type="button"
-                      key={w.id}
-                      className={`${row} w-full`}
+                      className={`${row} w-full text-ink-secondary`}
                       onClick={() => {
                         setOpen(false)
-                        navigate({ kind: "start", workspaceId: w.id })
+                        onOpenCreateProject?.()
                       }}
                     >
-                      {w.name}
+                      + {t.newProject}
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    className={`${row} w-full text-ink-secondary`}
-                    onClick={() => {
-                      setOpen(false)
-                      onOpenCreateProject?.()
-                    }}
-                  >
-                    + {t.newProject}
-                  </button>
-                </div>
-              )}
-            </fieldset>
-            <h1 className="mb-6 text-center text-[26px] font-semibold tracking-[-0.025em] text-ink-primary">
-              {t.startPageHeadline}
-            </h1>
-            <ProjectDraft
-              key={workspace.id}
-              workspace={workspace}
-              available={available}
-              phase={phase}
-              dispatch={dispatch}
-            />
-          </>
+                  </div>
+                )}
+              </fieldset>
+            }
+          />
         ) : (
           <>
             <h1 className="mb-5 text-xl font-semibold">
@@ -204,7 +201,7 @@ export function StartPageView({
             </h1>
             <button
               type="button"
-              className={`${pill} bg-subtle`}
+              className={pill}
               onClick={onOpenCreateProject}
             >
               + {t.newProject}
@@ -217,11 +214,13 @@ export function StartPageView({
 }
 
 function ProjectDraft({
+  projectSwitcher,
   workspace,
   available,
   phase,
   dispatch,
 }: {
+  projectSwitcher: ReactNode
   workspace: Workspace
   available: readonly string[]
   phase: StartDraftPhase
@@ -494,7 +493,7 @@ function ProjectDraft({
         data-testid="start-agent-picker"
         aria-expanded={open}
         title={t.startPageSwitchAgent}
-        className={`${pill} bg-subtle`}
+        className={pill}
         onClick={() => setOpen(!open)}
       >
         <span className="flex -space-x-1">
@@ -507,7 +506,7 @@ function ProjectDraft({
         {chevron}
       </button>
       {open && (
-        <div className={`${menu} bottom-full right-0 mb-2`}>
+        <div className={`${menu} right-0 top-full mt-1.5`}>
           {section(t.startPageProjectAgents, existing)}
           {section(t.startPageRoleTemplates, templates)}
           {section(t.startPageCliPresets, available.map(preset))}
@@ -531,6 +530,13 @@ function ProjectDraft({
   )
   return (
     <div className="w-full max-w-[820px]">
+      <div className="mb-5 flex items-center justify-center gap-2">
+        {projectSwitcher}
+        {picker}
+      </div>
+      <h1 className="mb-6 text-center text-[26px] font-semibold tracking-[-0.025em] text-ink-primary">
+        {t.startPageHeadline}
+      </h1>
       <ChatComposer
         draftMode
         threadId=""
@@ -546,9 +552,7 @@ function ProjectDraft({
         }
         draftCandidateKey={keyOf(lead)}
         onSubmitDraft={submit}
-        draftTargetSlot={picker}
         draftFooterSlot={toggle}
-        placeholder={t.startPagePlaceholder}
       />
     </div>
   )

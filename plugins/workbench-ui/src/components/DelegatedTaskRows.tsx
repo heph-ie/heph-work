@@ -4,17 +4,7 @@ import type {
   DelegatedTaskStatus,
   Worktree,
 } from "@heph/protocol"
-import {
-  AlertCircle,
-  CheckCircle2,
-  CircleDashed,
-  CircleSlash,
-  FileDiff,
-  Loader2,
-  PanelRightOpen,
-  X,
-  XCircle,
-} from "lucide-react"
+import { FileDiff, PanelRightOpen, X } from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -22,7 +12,7 @@ import type { Dictionary } from "../i18n/index.js"
 import { collectDescendantTasks } from "../lib/project-helpers.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
-import type { StatusKind } from "../primitives/StatusBadge.js"
+import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 
 export function isDelegatedTaskActive(status: DelegatedTaskStatus): boolean {
   return (
@@ -66,93 +56,6 @@ export function delegatedWorktreeLabel(
   return `wt/${name}`
 }
 
-function statusToneClass(kind: StatusKind): string {
-  switch (kind) {
-    case "running":
-      return "text-status-run-fg"
-    case "needs-you":
-      return "text-status-warn-fg"
-    case "done":
-      return "text-status-done-fg"
-    case "failed":
-      return "text-status-fail-fg"
-    default:
-      return "text-ink-muted"
-  }
-}
-
-function TaskStatusRing({ status }: { status: DelegatedTaskStatus }) {
-  if (status === "running" || status === "starting") {
-    return (
-      <Loader2
-        aria-hidden
-        className="shrink-0 animate-spin"
-        size={18}
-        strokeWidth={1.75}
-        style={{ color: "var(--status-run-dot)", animationDuration: "1.4s" }}
-      />
-    )
-  }
-
-  if (status === "queued") {
-    return (
-      <CircleDashed
-        aria-hidden
-        className="shrink-0"
-        size={18}
-        strokeWidth={1.75}
-        style={{ color: "var(--status-idle-dot)" }}
-      />
-    )
-  }
-
-  if (status === "waiting_question") {
-    return (
-      <AlertCircle
-        aria-hidden
-        className="shrink-0"
-        size={18}
-        strokeWidth={1.75}
-        style={{ color: "var(--status-warn-dot)" }}
-      />
-    )
-  }
-
-  if (status === "completed") {
-    return (
-      <CheckCircle2
-        aria-hidden
-        className="shrink-0"
-        size={18}
-        strokeWidth={1.75}
-        style={{ color: "var(--status-done-dot)" }}
-      />
-    )
-  }
-
-  if (status === "failed") {
-    return (
-      <XCircle
-        aria-hidden
-        className="shrink-0"
-        size={18}
-        strokeWidth={1.75}
-        style={{ color: "var(--status-fail-dot)" }}
-      />
-    )
-  }
-
-  return (
-    <CircleSlash
-      aria-hidden
-      className="shrink-0"
-      size={18}
-      strokeWidth={1.75}
-      style={{ color: "var(--status-idle-dot)" }}
-    />
-  )
-}
-
 function settledSnippet(task: DelegatedTask): {
   text: string
   isError: boolean
@@ -177,11 +80,6 @@ export interface DelegatedTaskRowsProps {
   pendingQuestionTaskIds?: ReadonlySet<string>
 }
 
-/**
- * Agent/Thread inline task stack: hairline surface card with
- * 18px circular status ring, compact agent + location + settled snippet
- * subtitle, quiet status indicator, and subtle Open / Diff / Cancel actions.
- */
 export function DelegatedTaskRows({
   tasks,
   agents: agentsProp,
@@ -240,7 +138,7 @@ export function DelegatedTaskRows({
 
   return (
     <div
-      className="my-1 overflow-hidden rounded-[12px] bg-surface shadow-hairline"
+      className="my-1 overflow-hidden rounded-[10px] bg-surface shadow-hairline"
       data-testid="delegated-task-stack"
     >
       {tasks.map((task) => {
@@ -277,61 +175,51 @@ export function DelegatedTaskRows({
 
         return (
           <div
-            className="flex flex-wrap items-center justify-between gap-2.5 border-b border-hairline px-3.5 py-2.5 transition-colors last:border-b-0 hover:bg-subtle"
+            className="flex flex-wrap items-center justify-between gap-2.5 border-b-[0.5px] border-hairline px-3 py-2 text-[12.5px] last:border-b-0 hover:bg-subtle motion-safe:transition-colors"
             data-testid={`delegated-task-row-${task.id}`}
             key={task.id}
           >
-            <div className="flex min-w-0 flex-1 items-center gap-3">
-              <span role="img" title={badge.label} aria-label={badge.label}>
-                <TaskStatusRing status={status} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-ink-primary">
-                    {task.title}
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium text-ink-primary">
+                {task.title}
+              </div>
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-ink-muted">
+                <AgentAvatar
+                  avatar={agent?.avatar}
+                  name={agentName}
+                  providerId={agent?.providerId ?? task.targetAgentProfileId}
+                  ringBg="var(--bg-surface)"
+                  size="xs"
+                />
+                <span className="truncate text-ink-secondary">{agentName}</span>
+                <span className="truncate font-mono text-ink-muted">
+                  {locationLabel}
+                </span>
+                {snippet ? (
+                  <span
+                    className={`min-w-0 truncate ${
+                      snippet.isError ? "text-status-fail-fg" : "text-ink-muted"
+                    }`}
+                  >
+                    · {snippet.text}
                   </span>
-                </div>
-                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-ink-muted">
-                  <AgentAvatar
-                    avatar={agent?.avatar}
-                    name={agentName}
-                    providerId={agent?.providerId ?? task.targetAgentProfileId}
-                    ringBg="var(--bg-surface)"
-                    size="xs"
-                  />
-                  <span className="shrink-0 truncate text-ink-secondary">
-                    {agentName}
-                  </span>
-                  <span className="inline-flex shrink-0 items-center rounded-[5px] bg-subtle px-1.5 py-[0.5px] font-mono text-[10.5px] text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-                    {locationLabel}
-                  </span>
-                  {snippet ? (
-                    <span
-                      className={`min-w-0 truncate ${
-                        snippet.isError
-                          ? "text-status-fail-fg"
-                          : "text-ink-muted"
-                      }`}
-                    >
-                      · {snippet.text}
-                    </span>
-                  ) : null}
-                </div>
+                ) : null}
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {(status === "waiting_question" || status === "failed") && (
-                <span
-                  data-testid={
-                    hasPendingGate
-                      ? `delegated-task-awaiting-approval-${task.id}`
-                      : undefined
-                  }
-                  className={`px-1 text-[11.5px] font-medium tabular-nums ${statusToneClass(badge.kind)}`}
-                >
-                  {badge.label}
-                </span>
-              )}
+              <span
+                className="inline-flex"
+                role="img"
+                title={badge.label}
+                aria-label={badge.label}
+                data-testid={
+                  hasPendingGate
+                    ? `delegated-task-awaiting-approval-${task.id}`
+                    : undefined
+                }
+              >
+                <StatusBadge kind={badge.kind} label={badge.label} />
+              </span>
               <Button
                 aria-label={t.openSubagent}
                 title={t.openSubagent}

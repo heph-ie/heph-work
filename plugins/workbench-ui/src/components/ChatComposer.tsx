@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   ShieldAlert,
+  Square,
   Zap,
 } from "lucide-react"
 import {
@@ -47,11 +48,15 @@ import {
   HEPH_INSERT_COMPOSER_QUOTE_EVENT,
 } from "../lib/ui-events.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Select, type SelectOption } from "../primitives/Select.js"
+import type { SelectOption } from "../primitives/Select.js"
 import { RpcCallError } from "../rpc-client.js"
 import type { CommandResultMessage } from "../stores.js"
 import { ComposerContextChip } from "./ComposerContextChip.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
+import {
+  ComposerOptionsPopover,
+  ComposerPermissionsChip,
+} from "./ComposerOptionsPopover.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
 import {
   RichComposerEditor,
@@ -485,7 +490,6 @@ export function ChatComposer({
 
   draftMode = false,
   onSubmitDraft,
-  draftTargetSlot,
   draftFooterSlot,
   draftProviderId,
   draftCandidateKey,
@@ -504,7 +508,6 @@ export function ChatComposer({
   hideMemberStrip?: boolean
   draftMode?: boolean
   onSubmitDraft?: (payload: DraftSubmitPayload) => Promise<void>
-  draftTargetSlot?: ReactNode
   draftFooterSlot?: ReactNode
   draftProviderId?: string
   draftCandidateKey?: string
@@ -512,8 +515,17 @@ export function ChatComposer({
   placeholder?: string
   compact?: boolean
 }) {
-  const { client, stores, ui, toast, preferences, t, openDiff, setInspector } =
-    useApp()
+  const {
+    client,
+    stores,
+    ui,
+    toast,
+    preferences,
+    streamWidth,
+    t,
+    openDiff,
+    setInspector,
+  } = useApp()
   const actions = useUiSlots(ui, "composerAction")
   const slashCommands = useUiSlots(ui, "slashCommand")
   const clientCommands = useMemo(() => {
@@ -585,7 +597,15 @@ export function ChatComposer({
   const uploading =
     sending || (!draftMode && attachments.some((a) => !a.artifactId))
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
+  const turns = useStore(stores.turn)
   const canSend = (body.trim() !== "" || staged) && !uploading
+  const showStop =
+    !draftMode &&
+    !isSubagent &&
+    !canSend &&
+    turns.some(
+      (turn) => turn.threadId === threadId && turn.status === "running",
+    )
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
     .map((a) => ({ ...a, uploading: !draftMode && !a.artifactId }))
@@ -1866,6 +1886,19 @@ export function ChatComposer({
     setComposerError(null)
     for (const file of files) void uploadFile(file)
   }
+  const accessSelect = {
+    currentValue: effectiveAccessLevel,
+    options: accessOptions,
+    disabled: !draftMode && !targetAgent,
+  }
+  const permissionsChip = (
+    <ComposerPermissionsChip
+      accessSelect={accessSelect}
+      compact={!draftMode && compact}
+      strip={draftMode}
+      onAccessChange={handleAccessLevelChange}
+    />
+  )
   const locationLabel = worktreePath
     ? `wt/${worktreePath.split("/").pop()}`
     : workspacePath
@@ -1875,14 +1908,21 @@ export function ChatComposer({
   return (
     <div
       inert={draftMode && sending}
-      className={`shrink-0 bg-surface ${
-        draftMode ? "w-full" : compact ? "px-3 pb-3 pt-2" : "px-8 pb-4 pt-2"
+      className={`relative shrink-0 ${
+        draftMode ? "w-full" : compact ? "px-3 pb-3" : "px-5 pb-4"
       }`}
     >
-      <div className="mx-auto flex w-full max-w-[820px] flex-col gap-2">
+      <div
+        className={`mx-auto flex w-full flex-col ${compact ? "max-w-full" : ""}`}
+        style={{
+          maxWidth: compact
+            ? undefined
+            : `${streamWidth === "full" ? 720 : Math.min(streamWidth, 720)}px`,
+        }}
+      >
         {activeDelegatedTasks.length > 0 && latestActiveTask ? (
           <button
-            className="inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-full bg-subtle px-2.5 py-1 text-[12px] font-medium text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)] transition-colors hover:bg-hover hover:text-ink-primary"
+            className="relative z-0 mx-3 -mb-2.5 flex cursor-pointer items-center gap-1.5 rounded-t-[12px] border border-b-0 border-hairline bg-tray px-3 pt-1.5 pb-3.5 text-[12px] text-ink-secondary transition-colors hover:text-ink-primary motion-reduce:transition-none"
             data-testid="running-subagents-pill"
             onClick={() => {
               const taskWorktree = latestActiveTask.worktreeId
@@ -1905,7 +1945,7 @@ export function ChatComposer({
           >
             <span
               aria-hidden
-              className="h-1.5 w-1.5 shrink-0 animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
+              className="h-1.5 w-1.5 shrink-0 motion-safe:animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
               style={{
                 background:
                   hasWaitingQuestion || hasWaitingChildGate
@@ -1952,7 +1992,7 @@ export function ChatComposer({
             event.preventDefault()
             intake(Array.from(event.dataTransfer.files))
           }}
-          className="relative min-w-0 rounded-[var(--r-composer)] bg-surface shadow-composer transition-shadow focus-within:shadow-[0_0_0_1px_var(--accent-bg),0_6px_20px_-6px_rgba(104,103,137,0.22)]"
+          className="relative z-10 min-w-0 rounded-[18px] border border-hairline bg-surface shadow-[0_1px_2px_light-dark(rgba(0,0,0,0.04),rgba(0,0,0,0.28)),0_10px_28px_-12px_light-dark(rgba(0,0,0,0.12),rgba(0,0,0,0.55)),inset_0_1px_0_light-dark(rgba(255,255,255,0.85),rgba(255,255,255,0.06))] transition-[box-shadow,border-color] duration-[var(--t-fast)] focus-within:border-border-strong focus-within:shadow-[0_0_0_1px_var(--focus-ring),0_12px_30px_-12px_light-dark(rgba(0,0,0,0.14),rgba(0,0,0,0.6)),inset_0_1px_0_light-dark(rgba(255,255,255,0.9),rgba(255,255,255,0.08))] motion-reduce:transition-none"
         >
           {dragging && (
             <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-[var(--r-composer)] border border-dashed border-accent bg-accent-soft/90 text-sm text-accent-text">
@@ -2097,7 +2137,7 @@ export function ChatComposer({
 
           <div
             className={`flex flex-col ${
-              compact ? "gap-2 px-3 pb-2 pt-2.5" : "gap-2.5 px-4 pb-2.5 pt-3.5"
+              compact ? "gap-2 px-3 pb-2 pt-2.5" : "gap-2 px-3.5 pb-2.5 pt-3"
             }`}
           >
             {contexts.length > 0 && (
@@ -2173,11 +2213,11 @@ export function ChatComposer({
               onPaste={intake}
             />
 
-            <div className="flex min-w-0 items-center justify-between gap-2">
-              <div className="flex min-w-0 shrink-0 items-center gap-1">
+            <div className="flex min-w-0 items-center justify-between gap-2 pt-0.5">
+              <div className="flex min-w-0 items-center gap-1">
                 <button
                   aria-label={t.attachFile}
-                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+                  className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-primary/75 transition-colors hover:bg-hover hover:text-ink-primary"
                   onClick={() => fileInputRef.current?.click()}
                   title={t.attachFile}
                   type="button"
@@ -2189,20 +2229,6 @@ export function ChatComposer({
                     strokeWidth={1.75}
                   />
                 </button>
-                <Select
-                  align="left"
-                  ariaLabel={t.accessLevel}
-                  disabled={!draftMode && !targetAgent}
-                  onChange={handleAccessLevelChange}
-                  options={accessOptions}
-                  placement="top"
-                  size="sm"
-                  testId="composer-access-select"
-                  title={t.accessLevel}
-                  triggerClassName="h-7"
-                  value={effectiveAccessLevel}
-                  variant="ghost"
-                />
                 {uploading ? (
                   <span className="px-1 text-[11px] text-ink-muted">…</span>
                 ) : null}
@@ -2211,125 +2237,105 @@ export function ChatComposer({
                 ))}
               </div>
 
-              <div className="flex min-w-0 items-center justify-end gap-1.5">
-                {modelSelect ? (
-                  <Select
-                    align="right"
-                    ariaLabel={t.model}
-                    onChange={handleModelChange}
-                    options={modelSelect.options}
-                    placement="top"
-                    size="sm"
-                    testId="composer-model-select"
-                    title={t.model}
-                    triggerClassName="max-w-[160px]"
-                    value={modelSelect.currentValue}
-                    variant="ghost"
-                  />
-                ) : null}
-                {thoughtLevelSelect ? (
-                  <Select
-                    align="right"
-                    ariaLabel={thoughtLevelSelect.label}
-                    onChange={handleThoughtLevelChange}
-                    options={thoughtLevelSelect.options}
-                    placement="top"
-                    size="sm"
-                    testId="composer-thought-select"
-                    title={thoughtLevelSelect.label}
-                    triggerClassName="max-w-[140px]"
-                    value={thoughtLevelSelect.currentValue}
-                    variant="ghost"
-                  />
-                ) : null}
-                {!draftMode && modeSelect ? (
-                  <Select
-                    align="right"
-                    ariaLabel={t.mode}
-                    disabled={
-                      targetAgent?.permissionPolicy === "readonly" &&
-                      modeSelect.options.length <= 1
-                    }
-                    onChange={handleModeChange}
-                    options={modeSelect.options}
-                    placement="top"
-                    size="sm"
-                    testId="composer-mode-select"
-                    title={t.mode}
-                    triggerClassName="max-w-[160px]"
-                    value={modeSelect.currentValue}
-                    variant="ghost"
-                  />
-                ) : null}
-                {draftMode && draftTargetSlot !== undefined
-                  ? draftTargetSlot
+              <div className="flex min-w-0 items-center justify-end gap-1">
+                <ComposerOptionsPopover
+                  providerId={targetAgent?.providerId ?? draftProviderId}
+                  compact={compact}
+                  accessSelect={accessSelect}
+                  onAccessChange={handleAccessLevelChange}
+                  modelSelect={modelSelect}
+                  thoughtLevelSelect={thoughtLevelSelect}
+                  modeSelect={draftMode ? null : modeSelect}
+                  readonlyMode={targetAgent?.permissionPolicy === "readonly"}
+                  onModelChange={handleModelChange}
+                  onThoughtLevelChange={handleThoughtLevelChange}
+                  onModeChange={handleModeChange}
+                />
+                {!draftMode && effectiveAccessLevel !== readDefaultAccessLevel()
+                  ? permissionsChip
                   : null}
-                <button
-                  aria-label={t.send}
-                  title={t.send}
-                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
-                    canSend
-                      ? "cursor-pointer bg-accent text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.10)] hover:bg-accent-hover active:scale-[0.98]"
-                      : "cursor-not-allowed bg-subtle text-ink-muted shadow-none"
-                  }`}
-                  data-testid="composer-send"
-                  disabled={!canSend}
-                  onClick={() => {
-                    void submit()
-                  }}
-                  type="button"
-                >
-                  <ArrowUp
-                    aria-hidden
-                    className="shrink-0"
-                    size={16}
-                    strokeWidth={1.75}
-                  />
-                </button>
+                {showStop ? (
+                  <button
+                    type="button"
+                    aria-label={t.stopTurn}
+                    title={t.stopTurn}
+                    data-testid="composer-stop"
+                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-status-fail text-status-fail-fg transition-colors hover:bg-[var(--status-fail-bg-hover)] motion-reduce:transition-none"
+                    onClick={() => {
+                      void client
+                        .call("channels.stopThread", { threadId })
+                        .catch(() =>
+                          toast.show({ title: t.requestFailed, tone: "fail" }),
+                        )
+                    }}
+                  >
+                    <Square aria-hidden size={12} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    aria-label={t.send}
+                    title={t.send}
+                    className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors motion-reduce:transition-none duration-[var(--t-fast)] ${
+                      canSend
+                        ? "cursor-pointer bg-accent text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.10)] hover:bg-accent-hover"
+                        : "cursor-not-allowed bg-subtle text-ink-muted shadow-none"
+                    }`}
+                    data-testid="composer-send"
+                    disabled={!canSend}
+                    onClick={() => {
+                      void submit()
+                    }}
+                    type="button"
+                  >
+                    <ArrowUp
+                      aria-hidden
+                      className="shrink-0"
+                      size={15}
+                      strokeWidth={1.75}
+                    />
+                  </button>
+                )}
               </div>
             </div>
           </div>
-
-          {(draftMode ? draftFooterSlot : worktreePath) ? (
-            <div
-              className={`flex items-center justify-between gap-2 rounded-b-[var(--r-composer)] border-t border-hairline bg-tray text-[12.5px] text-ink-secondary ${
-                compact ? "px-3 py-1.5" : "px-4 py-2"
-              }`}
-            >
-              {!draftMode && worktreePath && locationLabel ? (
-                <button
-                  title={worktreePath}
-                  className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
-                  onClick={() =>
-                    openDiff({
-                      worktreePath,
-                      title: locationLabel,
-                      threadId,
-                      workspaceId,
-                      channelId,
-                    })
-                  }
-                  type="button"
-                >
-                  <Folder
-                    aria-hidden
-                    className="shrink-0"
-                    color="var(--m-teal)"
-                    size={15}
-                    strokeWidth={1.75}
-                  />
-                  <span className="truncate">
-                    <strong className="font-mono font-medium text-ink-primary">
-                      {locationLabel}
-                    </strong>
-                  </span>
-                </button>
-              ) : (
-                draftFooterSlot
-              )}
-            </div>
-          ) : null}
         </fieldset>
+        {draftMode || (worktreePath && locationLabel) ? (
+          <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 text-[12px] text-ink-muted">
+            {!draftMode && worktreePath && locationLabel ? (
+              <button
+                title={worktreePath}
+                className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
+                onClick={() =>
+                  openDiff({
+                    worktreePath,
+                    title: locationLabel,
+                    threadId,
+                    workspaceId,
+                    channelId,
+                  })
+                }
+                type="button"
+              >
+                <Folder
+                  aria-hidden
+                  className="shrink-0"
+                  size={15}
+                  strokeWidth={1.75}
+                />
+                <span className="truncate">
+                  <strong className="font-mono font-medium">
+                    {locationLabel}
+                  </strong>
+                </span>
+              </button>
+            ) : (
+              <>
+                {draftFooterSlot}
+                {permissionsChip}
+              </>
+            )}
+          </div>
+        ) : null}
 
         <input
           multiple

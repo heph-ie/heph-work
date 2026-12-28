@@ -231,11 +231,19 @@ async function auditConversation(page: Page) {
     await expect(worktree).toHaveAttribute("aria-pressed", pressed)
   }
 
-  const access = id("composer-access-select")
+  const options = id("composer-options-trigger")
   for (const value of ["readonly", "ask"]) {
-    await access.click()
-    await page.locator(`[role="option"][data-value="${value}"]`).click()
-    await expect(access).toHaveAttribute("data-value", value)
+    await options.click()
+    const footerPerm = id("composer-permissions-trigger")
+    if ((await footerPerm.count()) > 0) {
+      await footerPerm.click()
+    }
+    await id(`composer-access-option-${value}`).click()
+    await expect(options).toHaveAttribute("data-access-value", value)
+    if ((await options.getAttribute("aria-expanded")) === "true") {
+      await page.keyboard.press("Escape")
+    }
+    await expect(options).toBeFocused()
   }
 
   const editor = id("composer-input")

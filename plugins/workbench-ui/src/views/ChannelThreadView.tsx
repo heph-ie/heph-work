@@ -1,12 +1,4 @@
-import type { Thread } from "@heph/protocol"
-import {
-  FileDiff,
-  GitFork,
-  GitMerge,
-  MoreHorizontal,
-  Plus,
-  Square,
-} from "lucide-react"
+import { FileDiff, GitMerge, MoreHorizontal, Plus, Square } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
@@ -19,7 +11,6 @@ import { useStore } from "../hooks.js"
 import {
   activeChannelMemberIds,
   isSubagentThread,
-  upsertEntity,
 } from "../lib/project-helpers.js"
 import { Button } from "../primitives/Button.js"
 import {
@@ -41,17 +32,16 @@ export function ChannelThreadView({
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
+  const messages = useStore(stores.message)
   const turns = useStore(stores.turn)
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
   const delegatedTasks = useStore(stores.delegatedTask)
   const delegatedQuestions = useStore(stores.delegatedQuestion)
-  const [forking, setForking] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [mergingBack, setMergingBack] = useState(false)
   const [mergedBack, setMergedBack] = useState(false)
-  const forkingRef = useRef(false)
   const mergingBackRef = useRef(false)
   const activeThreadIdRef = useRef<string | undefined>(undefined)
 
@@ -105,17 +95,29 @@ export function ChannelThreadView({
     thread !== undefined &&
     thread.relationshipToParent === "fork" &&
     thread.parentThreadId !== undefined
+  const forkHasDelta =
+    canMergeBack &&
+    (messages.some(
+      (m) =>
+        m.threadId === thread.id &&
+        (m.authorType === "human" || m.authorType === "agent"),
+    ) ||
+      turns.some(
+        (tr) => tr.threadId === thread.id && tr.status === "completed",
+      ))
   const mergeLabel = mergingBack
     ? t.mergingBack
     : mergedBack
       ? t.mergedBack
-      : t.mergeBack
+      : !forkHasDelta
+        ? t.mergeBackNoDelta
+        : t.mergeBack
   const worktree = thread?.worktreeId
     ? worktrees.find((wt) => wt.id === thread.worktreeId)
     : undefined
 
   function handleMergeBack() {
-    if (!thread?.parentThreadId || mergingBackRef.current) {
+    if (!thread?.parentThreadId || !forkHasDelta || mergingBackRef.current) {
       return
     }
     const reqThreadId = thread.id
@@ -196,57 +198,6 @@ export function ChannelThreadView({
       activeDelegationCount > 0 ||
       pendingCount > 0
     : false
-  const latestCompletedTurn = thread
-    ? [...turns]
-        .filter((tr) => tr.threadId === thread.id && tr.status === "completed")
-        .sort((a, b) =>
-          (a.completedAt ?? a.createdAt).localeCompare(
-            b.completedAt ?? b.createdAt,
-          ),
-        )
-        .at(-1)
-    : undefined
-
-  function handleForkThread() {
-    if (!channel || !thread || !latestCompletedTurn || forkingRef.current) {
-      return
-    }
-    const reqThreadId = thread.id
-    const targetChannelId = channel.id
-    forkingRef.current = true
-    setForking(true)
-    setActionError(null)
-    void client
-      .call<{ thread: Thread }>("thread.fork", {
-        threadId: reqThreadId,
-        forkFromTurnId: latestCompletedTurn.id,
-      })
-      .then((result) => {
-        if (result?.thread) {
-          stores.thread.set((prev) => upsertEntity(prev, result.thread))
-          if (activeThreadIdRef.current === reqThreadId) {
-            navigate({
-              kind: "channel",
-              channelId: targetChannelId,
-              threadId: result.thread.id,
-            })
-          }
-        }
-      })
-      .catch((cause: unknown) => {
-        if (activeThreadIdRef.current === reqThreadId) {
-          setActionError(
-            cause instanceof Error && cause.message.trim().length > 0
-              ? cause.message
-              : t.requestFailed,
-          )
-        }
-      })
-      .finally(() => {
-        forkingRef.current = false
-        setForking(false)
-      })
-  }
 
   const moreMenuItems: DropdownMenuItem[] = []
   if (onOpenCreateThread) {
@@ -282,7 +233,7 @@ export function ChannelThreadView({
               <Button
                 aria-label={mergeLabel}
                 data-testid="merge-back-button"
-                disabled={mergedBack}
+                disabled={mergedBack || !forkHasDelta}
                 loading={mergingBack}
                 onClick={handleMergeBack}
                 size="icon"
@@ -290,19 +241,6 @@ export function ChannelThreadView({
                 variant={mergedBack ? "tonal-sage" : "ghost"}
               >
                 <GitMerge aria-hidden size={14} strokeWidth={1.75} />
-              </Button>
-            ) : null}
-            {thread && latestCompletedTurn ? (
-              <Button
-                aria-label={t.fork}
-                data-testid="fork-thread-button"
-                loading={forking}
-                onClick={handleForkThread}
-                size="icon"
-                title={t.fork}
-                variant="ghost"
-              >
-                <GitFork aria-hidden size={15} strokeWidth={1.75} />
               </Button>
             ) : null}
             {thread && hasActiveWork ? (
@@ -337,7 +275,7 @@ export function ChannelThreadView({
         }
         left={
           <div className="flex min-w-0 items-center gap-2">
-            {viewingSubagent && thread?.parentThreadId ? (
+            {(viewingSubagent || canMergeBack) && thread?.parentThreadId ? (
               <Button
                 data-testid="back-to-parent-thread"
                 onClick={() => {
@@ -437,21 +375,23 @@ export function ChannelThreadView({
               worktreePath={inspectPath}
             />
           </div>
-          <PendingApprovalDock
-            threadId={thread.id}
-            workspaceId={channel.workspaceId}
-            channelId={channel.id}
-          />
-          <ChatComposer
-            channelId={channel.id}
-            key={thread.id}
-            leadAgentId={activeLeadId}
-            memberAgentIds={activeChannelMemberIds(channel, agents)}
-            threadId={thread.id}
-            workspaceId={channel.workspaceId}
-            workspacePath={workspace?.rootPath}
-            worktreePath={worktree?.path}
-          />
+          <div className="isolate flex shrink-0 flex-col pt-2">
+            <PendingApprovalDock
+              threadId={thread.id}
+              workspaceId={channel.workspaceId}
+              channelId={channel.id}
+            />
+            <ChatComposer
+              channelId={channel.id}
+              key={thread.id}
+              leadAgentId={activeLeadId}
+              memberAgentIds={activeChannelMemberIds(channel, agents)}
+              threadId={thread.id}
+              workspaceId={channel.workspaceId}
+              workspacePath={workspace?.rootPath}
+              worktreePath={worktree?.path}
+            />
+          </div>
         </>
       ) : (
         <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">

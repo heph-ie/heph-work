@@ -58,7 +58,7 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
 
   return (
     <div
-      className="overflow-hidden rounded-[12px] bg-surface shadow-composer"
+      className="overflow-hidden rounded-[10px] bg-surface shadow-hairline"
       data-testid={`approval-card-${gate.id}`}
     >
       <div className="flex items-center justify-between gap-3 border-b border-hairline px-[15px] py-[11px]">

@@ -51,7 +51,7 @@ function DelegatedQuestionCard({ question }: { question: DelegatedQuestion }) {
 
   return (
     <div
-      className="overflow-hidden rounded-[12px] bg-surface shadow-composer"
+      className="overflow-hidden rounded-[10px] bg-surface shadow-hairline"
       data-testid={`delegated-question-card-${question.id}`}
     >
       <div className="flex items-start justify-between gap-2.5 border-b border-hairline px-3.5 py-2.5">
@@ -192,7 +192,7 @@ export function PendingApprovalDock({
   compact?: boolean
   includeDescendants?: boolean
 }) {
-  const { stores } = useApp()
+  const { stores, streamWidth } = useApp()
   const gates = useStore(stores.gate)
   const tasks = useStore(stores.delegatedTask)
   const questions = useStore(stores.delegatedQuestion)
@@ -216,55 +216,58 @@ export function PendingApprovalDock({
   return (
     <div
       data-testid="pending-approval-dock"
-      className={`max-h-[42vh] shrink-0 overflow-y-auto bg-surface ${compact ? "px-3 pb-1 pt-2" : "px-8 pb-1 pt-2"}`}
+      className={`relative z-0 mx-auto w-full shrink-0 ${compact ? "px-3" : "px-5"}`}
     >
       <div
-        className={
-          compact
-            ? "flex flex-col gap-2"
-            : "mx-auto flex w-full max-w-[820px] flex-col gap-2"
-        }
+        className="mx-auto flex w-full flex-col"
+        style={{
+          maxWidth: compact
+            ? undefined
+            : `${streamWidth === "full" ? 720 : Math.min(streamWidth, 720)}px`,
+        }}
       >
-        {pendingGates.map((gate) => {
-          const task = taskByChildThreadId.get(gate.threadId)
-          if (!task) return <ApprovalCard key={gate.id} gate={gate} />
-          return (
-            <div
-              className="flex flex-col gap-1"
-              data-testid={`bubbled-gate-${gate.id}`}
-              key={gate.id}
-            >
-              <BubbledSubagentHeader
-                task={task}
-                channelId={channelId}
-                kind="gate"
-                id={gate.id}
-              />
-              <ApprovalCard gate={gate} />
-            </div>
-          )
-        })}
-
-        {pendingQuestions.map((question) => {
-          const task =
-            question.childThreadId !== threadId
-              ? (taskByChildThreadId.get(question.childThreadId) ??
-                tasks.find((t) => t.id === question.taskId))
-              : undefined
-          return (
-            <div key={question.id} className="flex flex-col gap-1">
-              {task && (
+        <div className="mx-3 -mb-3 flex max-h-[42vh] flex-col gap-2 overflow-y-auto rounded-t-[14px] border border-b-0 border-hairline bg-tray px-3 pt-2.5 pb-5 shadow-[0_-2px_10px_-6px_light-dark(#0001,#0008)] [&>*]:shrink-0">
+          {pendingGates.map((gate) => {
+            const task = taskByChildThreadId.get(gate.threadId)
+            if (!task) return <ApprovalCard key={gate.id} gate={gate} />
+            return (
+              <div
+                className="flex flex-col gap-1"
+                data-testid={`bubbled-gate-${gate.id}`}
+                key={gate.id}
+              >
                 <BubbledSubagentHeader
                   task={task}
                   channelId={channelId}
-                  kind="question"
-                  id={question.id}
+                  kind="gate"
+                  id={gate.id}
                 />
-              )}
-              <DelegatedQuestionCard question={question} />
-            </div>
-          )
-        })}
+                <ApprovalCard gate={gate} />
+              </div>
+            )
+          })}
+
+          {pendingQuestions.map((question) => {
+            const task =
+              question.childThreadId !== threadId
+                ? (taskByChildThreadId.get(question.childThreadId) ??
+                  tasks.find((t) => t.id === question.taskId))
+                : undefined
+            return (
+              <div key={question.id} className="flex flex-col gap-1">
+                {task && (
+                  <BubbledSubagentHeader
+                    task={task}
+                    channelId={channelId}
+                    kind="question"
+                    id={question.id}
+                  />
+                )}
+                <DelegatedQuestionCard question={question} />
+              </div>
+            )
+          })}
+        </div>
       </div>
     </div>
   )
