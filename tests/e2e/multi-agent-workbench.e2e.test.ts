@@ -233,7 +233,7 @@ test("DM: permission request lands in Needs you and approving unblocks", async (
   })
 })
 
-test("Channel: bare and @mentioned messages route strictly to the single Lead", async () => {
+test("Channel: bare messages route to Lead and multi-@writer mentions isolate worktrees", async () => {
   await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
   await sendComposer("check the build please")
   await waitFor(
@@ -260,12 +260,36 @@ test("Channel: bare and @mentioned messages route strictly to the single Lead", 
   expect(turns.every((t) => t.agentProfileId === seed.agentIds.claude)).toBe(
     true,
   )
-  const worktreesAfter = await rpcCall<Array<{ id: string }>>(
-    daemon.url,
-    "worktree.listByWorkspace",
-    { workspaceId: seed.workspaceId },
+  // Red Line #3 (CH-04): mentioning >=2 concurrent writers deterministically
+  // isolates each writer in its own sub-thread and Git worktree.
+  await waitFor(
+    async () =>
+      (
+        await rpcCall<Array<{ id: string }>>(
+          daemon.url,
+          "worktree.listByWorkspace",
+          { workspaceId: seed.workspaceId },
+        )
+      ).length ===
+      worktreesBefore.length + 2,
+    30_000,
+    "concurrent multi-writer worktree isolation",
   )
-  expect(worktreesAfter.length).toBe(worktreesBefore.length)
+  // Stop fan-out children so subsequent delegation tests start with no stray gates.
+  await rpcCall(daemon.url, "channels.stopThread", {
+    threadId: seed.channel.threadId,
+  })
+  await waitFor(
+    async () =>
+      (await listDelegations()).every(
+        (task) =>
+          task.status === "completed" ||
+          task.status === "failed" ||
+          task.status === "cancelled",
+      ),
+    30_000,
+    "multi-writer fan-out tasks settled after stop",
+  )
 })
 
 test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubble gates, and open in SubagentDrawer", async () => {
@@ -500,12 +524,17 @@ test("Channel: Lead switcher and Fork merge-back work end-to-end", async () => {
   )
   await waitFor(
     async () => {
-      const messages = await rpcCall<Array<{ body: string }>>(
-        daemon.url,
-        "message.listByThread",
-        { threadId: seed.channel.threadId },
+      const messages = await rpcCall<
+        Array<{
+          body: string
+          notice?: { kind?: string; hasDelta?: boolean }
+        }>
+      >(daemon.url, "message.listByThread", { threadId: seed.channel.threadId })
+      return messages.some(
+        (m) =>
+          (m.notice?.kind === "fork_merged" && m.notice.hasDelta) ||
+          m.body.includes("Merge-back context"),
       )
-      return messages.some((m) => m.body.includes("Merge-back context"))
     },
     15_000,
     "merge-back summary appended to parent",

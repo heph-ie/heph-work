@@ -31,8 +31,11 @@ test.beforeEach(async ({ page }) => {
           on: (key, fn) => handlers[key] = fn,
           send: (key, data) => {
             if (key === "heph:browser-picked") {
-              document.body.dataset.result = JSON.stringify(data)
-              handlers["heph:browser-pick-hide-overlay"]()
+              document.body.dataset.result = JSON.stringify(data.selection ?? data)
+              handlers["heph:browser-pick-hide-overlay"]({}, {
+                requestId: data.requestId,
+                navigationGeneration: data.navigationGeneration,
+              })
             }
           }
         },
@@ -42,7 +45,11 @@ test.beforeEach(async ({ page }) => {
       document.body.dataset.leaks = "0"
       for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input", "paste"])
         window.addEventListener(type, () => document.body.dataset.leaks++, true)
-      handlers["heph:browser-pick-start"]({}, { theme: "dark" })
+      handlers["heph:browser-pick-start"]({}, {
+        theme: "dark",
+        requestId: "picker-req-1",
+        navigationGeneration: 1,
+      })
       for (const type of ["click", "keydown"])
         document.addEventListener(type, () => document.title = "leak")
     })()`,

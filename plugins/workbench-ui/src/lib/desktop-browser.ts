@@ -23,7 +23,7 @@ export interface BrowserBridge
   stop(id: string): Promise<void>
   setBounds(id: string, bounds: Bounds | null): void
   subscribe(id: string, listener: (state: BrowserState) => void): () => void
-  cancelPickElement(id: string): void
+  cancelPickElement(id: string, requestId?: string): void
   pickElement(
     id: string,
     options?: PickElementOptions,
@@ -158,8 +158,9 @@ export function desktopServices(
               if (subscriptions.delete(unsubscribe)) unsubscribe()
             }
           },
-          cancelPickElement() {
-            if (canInspect && views.has(view)) bridge.cancelPickElement(id)
+          cancelPickElement(requestId) {
+            if (canInspect && views.has(view))
+              bridge.cancelPickElement(id, requestId)
           },
           async pickElement(options) {
             if (!canInspect)
