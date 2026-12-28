@@ -251,7 +251,10 @@ it("keeps daemon failures and disabled badges when clients fail", async () => {
   )
   const detail = screen.getByTestId("plugin-error-detail").textContent
   expect(detail).toContain("Host failed")
-  expect(detail).toContain("Client failed")
+  expect(detail?.match(/Client failed/g)).toHaveLength(1)
+  expect(
+    within(screen.getByTestId("plugins-detail-panel")).queryByText("Client"),
+  ).toBeNull()
   expect(
     within(screen.getByTestId("plugin-row-sample")).getByText("Disabled"),
   ).toBeTruthy()

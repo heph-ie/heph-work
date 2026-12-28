@@ -285,17 +285,6 @@ export function CliOptionsProbeSection({
             </div>
           ) : null}
         </div>
-      ) : status === "ready" ? (
-        <div className="text-[11.5px] leading-relaxed text-ink-muted">
-          {t.usingCliDefaults}
-        </div>
-      ) : status === "unavailable" ? (
-        <div
-          className="text-[11.5px] leading-relaxed text-ink-muted"
-          data-testid={`${testIdPrefix}-cli-options-unavailable`}
-        >
-          {t.cliOptionsUnavailable}
-        </div>
       ) : null}
     </div>
   )

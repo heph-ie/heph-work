@@ -136,7 +136,9 @@ export function AgentLaunchSettings({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-medium text-label">{t.envVars}</span>
           <Button
-            size="sm"
+            size="icon-sm"
+            aria-label={t.addEnvVar}
+            title={t.addEnvVar}
             variant="ghost"
             onClick={() =>
               setDraft({
@@ -149,7 +151,6 @@ export function AgentLaunchSettings({
             }
           >
             <Plus size={14} />
-            {t.addEnvVar}
           </Button>
         </div>
         {form.env.map((row) => {

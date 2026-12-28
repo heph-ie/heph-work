@@ -1,6 +1,7 @@
 import { Button } from "@heph/ui"
 import { type DiffLineAnnotation, parsePatchFiles } from "@pierre/diffs"
 import { FileDiff } from "@pierre/diffs/react"
+import { CornerDownLeft } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
@@ -138,8 +139,14 @@ export default function RichDiff({
             }}
             ref={focusComment}
           />
-          <Button size="sm" disabled={!draft.trim()} onClick={insert}>
-            {g.insertComment}
+          <Button
+            size="icon-sm"
+            aria-label={g.insertComment}
+            title={g.insertComment}
+            disabled={!draft.trim()}
+            onClick={insert}
+          >
+            <CornerDownLeft size={14} />
           </Button>
         </div>
       )}

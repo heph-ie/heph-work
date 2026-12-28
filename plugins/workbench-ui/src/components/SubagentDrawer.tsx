@@ -1,3 +1,4 @@
+import { ArrowUpRight, FileDiff, Square, X } from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -22,6 +23,7 @@ export interface SubagentDrawerProps {
   channelId?: string
   worktreePath?: string
   embedded?: boolean
+  hideTitle?: boolean
   onOpenDiff?: () => void
   onClose?: () => void
 }
@@ -41,6 +43,7 @@ export function SubagentDrawer({
   channelId,
   worktreePath,
   embedded = false,
+  hideTitle = false,
   onOpenDiff,
   onClose,
 }: SubagentDrawerProps) {
@@ -134,46 +137,56 @@ export function SubagentDrawer({
             ringBg="var(--bg-surface)"
             size="sm"
           />
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-[13px] font-semibold text-ink-primary">
-                {displayTitle}
-              </span>
-              <StatusBadge kind={statusMeta.kind} label={statusMeta.label} />
+          {hideTitle ? (
+            <StatusBadge kind={statusMeta.kind} label={statusMeta.label} />
+          ) : (
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-[13px] font-semibold text-ink-primary">
+                  {displayTitle}
+                </span>
+                <StatusBadge kind={statusMeta.kind} label={statusMeta.label} />
+              </div>
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-[11.5px] text-ink-secondary">
+                  {agentName}
+                </span>
+                <span className="inline-flex shrink-0 items-center rounded-[5px] bg-subtle px-1.5 py-[1px] font-mono text-[11px] text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
+                  {locationLabel}
+                </span>
+              </div>
             </div>
-            <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-[11.5px] text-ink-secondary">
-                {agentName}
-              </span>
-              <span className="inline-flex shrink-0 items-center rounded-[5px] bg-subtle px-1.5 py-[1px] font-mono text-[11px] text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
-                {locationLabel}
-              </span>
-            </div>
-          </div>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {resolvedWorktreePath && onOpenDiff ? (
             <Button
+              aria-label={t.openDiff}
+              title={t.openDiff}
               data-testid="subagent-diff"
               onClick={onOpenDiff}
-              size="sm"
+              size="icon-sm"
               variant="ghost"
             >
-              {t.diff}
+              <FileDiff size={14} />
             </Button>
           ) : null}
           {canStop ? (
             <Button
+              aria-label={t.stop}
+              title={t.stop}
               data-testid="subagent-stop"
               loading={stopping}
               onClick={stopTask}
-              size="sm"
+              size="icon-sm"
               variant="ghost"
             >
-              {t.stop}
+              <Square size={14} />
             </Button>
           ) : null}
           <Button
+            aria-label={t.openInMain}
+            title={t.openInMain}
             data-testid="subagent-open-main"
             disabled={!resolvedChannelId}
             onClick={() => {
@@ -187,19 +200,20 @@ export function SubagentDrawer({
               })
               onClose?.()
             }}
-            size="sm"
+            size="icon-sm"
             variant="secondary"
           >
-            {t.openInMain}
+            <ArrowUpRight size={14} />
           </Button>
           {!embedded && onClose ? (
             <Button
               aria-label={t.close}
+              title={t.close}
               onClick={onClose}
               size="icon-sm"
               variant="ghost"
             >
-              ✕
+              <X size={14} />
             </Button>
           ) : null}
         </div>

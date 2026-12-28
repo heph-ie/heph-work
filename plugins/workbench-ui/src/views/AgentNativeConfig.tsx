@@ -1,4 +1,5 @@
 import { Button, Dialog, StatusBadge, Textarea } from "@heph/ui"
+import { Copy, FileCode, RefreshCw } from "lucide-react"
 import { useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { maskSensitiveConfig, secretMask } from "../lib/secret-mask.js"
@@ -100,12 +101,14 @@ export function AgentNativeConfig({
       )}
       <Button
         className="ml-auto"
-        size="sm"
+        size="icon-sm"
+        aria-label={t.viewNativeConfig}
+        title={t.viewNativeConfig}
         variant="secondary"
         data-testid="acp-native-config-toggle"
         onClick={read}
       >
-        {t.viewNativeConfig}
+        <FileCode size={14} />
       </Button>
       <Dialog
         open={open}
@@ -119,16 +122,24 @@ export function AgentNativeConfig({
             <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink-secondary">
               {path}
             </code>
-            <Button size="sm" variant="ghost" onClick={() => copy(path)}>
-              {t.copyPath}
+            <Button
+              size="icon-sm"
+              aria-label={t.copyPath}
+              title={t.copyPath}
+              variant="ghost"
+              onClick={() => copy(path)}
+            >
+              <Copy size={14} />
             </Button>
             <Button
-              size="sm"
+              size="icon-sm"
+              aria-label={t.reloadNativeConfig}
+              title={t.reloadNativeConfig}
               variant="secondary"
               disabled={!!busy}
               onClick={read}
             >
-              {t.reloadNativeConfig}
+              <RefreshCw size={14} />
             </Button>
           </div>
           {busy === "read" && (
@@ -177,9 +188,7 @@ export function AgentNativeConfig({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
               />
-              <p className="text-xs text-ink-secondary">
-                {t.nativeConfigBackupNotice}
-              </p>
+
               <div className="flex justify-end gap-2">
                 <Button
                   variant="ghost"
@@ -203,7 +212,7 @@ export function AgentNativeConfig({
                   }
                   onClick={() => save(draft)}
                 >
-                  {t.saveNativeConfig}
+                  {t.save}
                 </Button>
               </div>
             </>

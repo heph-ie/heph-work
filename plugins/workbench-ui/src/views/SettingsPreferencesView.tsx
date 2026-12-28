@@ -10,7 +10,7 @@ import {
   Switch,
   SettingsPage as UiSettingsPage,
 } from "@heph/ui"
-import { Monitor, Moon, Sun } from "lucide-react"
+import { Monitor, Moon, RotateCcw, Sun, Volume2 } from "lucide-react"
 import { type ReactNode, useState } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
 import { dictionaryFor } from "../i18n/index.js"
@@ -50,7 +50,7 @@ export function PreferenceRow({
   disabled,
 }: {
   label: string
-  desc: string
+  desc?: string
   reset?: () => void
   children: ReactNode
   disabled?: boolean
@@ -63,8 +63,14 @@ export function PreferenceRow({
       disabled={disabled}
       reset={
         reset && (
-          <Button variant="ghost" size="sm" onClick={reset}>
-            {t.resetDefault}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t.resetDefault}
+            title={t.resetDefault}
+            onClick={reset}
+          >
+            <RotateCcw size={14} />
           </Button>
         )
       }
@@ -160,33 +166,14 @@ export function SettingsPreferencesView() {
           ? "wide"
           : ""
 
-  const languageHelper =
-    locale === "zh-CN"
-      ? "界面菜单与工作台文案显示语言"
-      : "Display language for menus and workbench copy"
-
-  const themeHelper =
-    locale === "zh-CN"
-      ? theme.mode === "system"
-        ? "自动跟随系统外观"
-        : theme.mode === "dark"
-          ? "始终使用深色外观"
-          : "始终使用浅色外观"
-      : theme.mode === "system"
-        ? "Follows your device appearance"
-        : theme.mode === "dark"
-          ? "Always use dark appearance"
-          : "Always use light appearance"
-
   return (
     <SettingsPage
       layout="form"
       id="settings-preferences-view"
       title={t.generalAppearance}
-      subtitle={t.settingsAppearanceSubtitle}
     >
       <SettingsCard>
-        <PreferenceRow label={t.language} desc={languageHelper}>
+        <PreferenceRow label={t.language}>
           <SegmentedControl
             ariaLabel={t.language}
             onChange={(next) => {
@@ -201,7 +188,7 @@ export function SettingsPreferencesView() {
             value={locale}
           />
         </PreferenceRow>
-        <PreferenceRow label={t.theme} desc={themeHelper}>
+        <PreferenceRow label={t.theme}>
           <SegmentedControl
             ariaLabel={t.theme}
             onChange={(next) => {
@@ -234,7 +221,6 @@ export function SettingsPreferencesView() {
       <SettingsCard>
         <PreferenceRow
           label={t.uiDensity}
-          desc={t.uiDensityDesc}
           reset={
             preferences.density !== DEFAULT_PREFERENCES.density
               ? () => resetPreference("density")
@@ -254,7 +240,6 @@ export function SettingsPreferencesView() {
         </PreferenceRow>
         <PreferenceRow
           label={t.monoFontSize}
-          desc={t.monoFontSizeDesc}
           reset={
             preferences.monoFontSize !== DEFAULT_PREFERENCES.monoFontSize
               ? () => resetPreference("monoFontSize")
@@ -278,7 +263,6 @@ export function SettingsPreferencesView() {
         </PreferenceRow>
         <PreferenceRow
           label={t.readingWidth}
-          desc={t.readingWidthDesc}
           reset={
             streamWidth !== STREAM_WIDTH_DEFAULT
               ? () => {
@@ -339,14 +323,12 @@ function ChatPreferences() {
       // The local preference also works with daemons without settings.patch.
     }
   }
-  const send =
-    preferences.sendKey === "enter" ? t.sendKeyEnter : t.sendKeyModEnter
+
   const shortcuts: Array<{ keys: string[]; label: string }> = [
     { keys: ["⌘", "K"], label: t.shortcutCommandMenu },
     { keys: ["1–9"], label: t.shortcutSelectOption },
     { keys: ["↑", "↓"], label: t.shortcutMoveSelection },
     { keys: ["Esc"], label: t.shortcutCloseCancel },
-    { keys: [send], label: t.sendShortcut },
   ]
 
   return (
@@ -355,7 +337,6 @@ function ChatPreferences() {
       <SettingsCard title={t.settingsChat}>
         <PreferenceRow
           label={t.sendShortcut}
-          desc={t.sendShortcutDesc}
           reset={
             preferences.sendKey !== DEFAULT_PREFERENCES.sendKey
               ? () => resetPreference("sendKey")
@@ -374,7 +355,6 @@ function ChatPreferences() {
         </PreferenceRow>
         <PreferenceRow
           label={t.toolTraceDefault}
-          desc={t.toolTraceDefaultDesc}
           reset={
             preferences.toolTraceDefault !==
             DEFAULT_PREFERENCES.toolTraceDefault
@@ -396,7 +376,6 @@ function ChatPreferences() {
         </PreferenceRow>
         <PreferenceRow
           label={t.timeFormat}
-          desc={t.timeFormatDesc}
           reset={
             preferences.timeFormat !== DEFAULT_PREFERENCES.timeFormat
               ? () => resetPreference("timeFormat")
@@ -417,7 +396,6 @@ function ChatPreferences() {
       <SettingsCard>
         <PreferenceRow
           label={t.terminalDefaultShell}
-          desc={t.terminalDefaultShellDesc}
           reset={custom || shell ? () => void save("") : undefined}
         >
           <Select
@@ -517,10 +495,7 @@ function NotificationPreferences() {
             )}
           </div>
         )}
-        <PreferenceRow
-          label={t.notificationsMaster}
-          desc={t.notificationsMasterDesc}
-        >
+        <PreferenceRow label={t.notificationsMaster}>
           <Switch
             ariaLabel={t.notificationsMaster}
             checked={enabled}
@@ -533,12 +508,7 @@ function NotificationPreferences() {
         {(
           ["notifyNeedsYou", "notifyTurnDone", "notifySubagentFail"] as const
         ).map((key) => (
-          <PreferenceRow
-            key={key}
-            label={t[key]}
-            desc={t[`${key}Desc`]}
-            disabled={!enabled}
-          >
+          <PreferenceRow key={key} label={t[key]} disabled={!enabled}>
             <Switch
               ariaLabel={t[key]}
               disabled={!enabled}
@@ -549,16 +519,15 @@ function NotificationPreferences() {
         ))}
       </SettingsCard>
       <SettingsCard>
-        <PreferenceRow
-          label={t.notificationSound}
-          desc={t.notificationSoundDesc}
-        >
+        <PreferenceRow label={t.notificationSound}>
           <Button
             variant="secondary"
-            size="sm"
+            size="icon-sm"
+            aria-label={t.testSound}
+            title={t.testSound}
             onClick={() => playNotificationChime("info")}
           >
-            {t.testSound}
+            <Volume2 size={14} />
           </Button>
           <Switch
             ariaLabel={t.notificationSound}

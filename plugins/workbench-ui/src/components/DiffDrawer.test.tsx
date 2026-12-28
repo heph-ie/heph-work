@@ -260,6 +260,11 @@ it("quotes the new line number even when only the diff is available", async () =
     en.gitDelivery.commentPlaceholder,
   )
   fireEvent.change(input, { target: { value: "why?" } })
+  const submit = screen.getByRole("button", {
+    name: en.gitDelivery.insertComment,
+  })
+  expect(submit.title).toBe(en.gitDelivery.insertComment)
+  expect(submit.textContent).toBe("")
   fireEvent.keyDown(input, { key: "Enter", isComposing: true })
   expect(quote).not.toHaveBeenCalled()
   fireEvent.keyDown(input, { key: "Enter" })

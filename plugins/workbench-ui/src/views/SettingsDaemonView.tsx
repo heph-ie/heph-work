@@ -9,6 +9,7 @@ import {
   type StatusKind,
   SurfaceCard,
 } from "@heph/ui"
+import { Copy, RefreshCw, RotateCw } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -89,10 +90,12 @@ export function SettingsDaemonView() {
             loading={restarting}
             disabled={restarting || daemon.state !== "online"}
             onClick={() => void restart()}
-            size="sm"
+            size="icon-sm"
+            aria-label={t.restartDaemon}
+            title={t.restartDaemon}
             variant="secondary"
           >
-            {restarting ? t.restartingDaemon : t.restartDaemon}
+            <RotateCw size={14} />
           </Button>
         </SettingsRow>
         {error && (
@@ -221,11 +224,13 @@ function Diagnostics() {
                 value={path}
               />
               <Button
-                size="sm"
+                size="icon-sm"
+                aria-label={t.copy}
+                title={t.copy}
                 variant="ghost"
                 onClick={() => void navigator.clipboard.writeText(path)}
               >
-                {t.copy}
+                <Copy size={14} />
               </Button>
             </div>
           ))}
@@ -281,8 +286,14 @@ function Diagnostics() {
               { label: t.logFilterError, value: "error" },
             ]}
           />
-          <Button size="sm" onClick={() => refresh(tick + 1)}>
-            {t.refresh}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t.refresh}
+            title={t.refresh}
+            onClick={() => refresh(tick + 1)}
+          >
+            <RefreshCw size={14} />
           </Button>
         </div>
         <LogBox key={tick} level={level} />
@@ -486,7 +497,7 @@ function Guardrails() {
     try {
       await client.call("settings.patch", next)
       setValues(next)
-      setFeedback(t.saved)
+      setFeedback("")
       showSettingsSaved(toast, t.saved)
     } catch (error) {
       setFeedback(String(error))

@@ -49,19 +49,6 @@ function accessLevelLabel(level: AccessLevel, t: Dictionary): string {
   }
 }
 
-function accessLevelDescription(level: AccessLevel, t: Dictionary): string {
-  switch (level) {
-    case "readonly":
-      return t.accessReadonlyDesc
-    case "ask":
-      return t.accessAskDesc
-    case "accept_edits":
-      return t.accessAcceptEditsDesc
-    case "full_access":
-      return t.accessFullAccessDesc
-  }
-}
-
 /**
  * Lightweight modal to create a Workspace (when none exists), an Agent
  * (+ its 1v1 DM channel & starter thread), or a multi-agent Channel
@@ -110,7 +97,6 @@ export function CreateEntityModal({
       ACCESS_LEVELS.map((level) => ({
         value: level,
         label: accessLevelLabel(level, t),
-        description: accessLevelDescription(level, t),
       })),
     [t],
   )
@@ -358,11 +344,13 @@ export function CreateEntityModal({
                     size={12}
                     strokeWidth={1.75}
                   />
-                  <span>{t.advancedOptions}</span>
+                  <span>{t.advancedDefaults}</span>
                 </span>
-                <span className="truncate rounded-[5px] bg-subtle px-1.5 py-0.5 text-[11px] text-ink-muted">
-                  {accessSummary}
-                </span>
+                {!advancedOpen && (
+                  <span className="truncate rounded-[5px] bg-subtle px-1.5 py-0.5 text-[11px] text-ink-muted">
+                    {accessSummary}
+                  </span>
+                )}
               </button>
 
               {advancedOpen ? (

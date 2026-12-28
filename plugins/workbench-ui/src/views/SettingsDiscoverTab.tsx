@@ -9,6 +9,7 @@ import {
   StatusBadge,
   SurfaceCard,
 } from "@heph/ui"
+import { RefreshCw, Trash2 } from "lucide-react"
 import { type KeyboardEvent, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
@@ -242,8 +243,14 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
           ]}
           onChange={(sort) => update({ sort })}
         />
-        <Button size="sm" variant="secondary" onClick={refresh}>
-          {t.refresh}
+        <Button
+          size="icon-sm"
+          aria-label={t.refresh}
+          title={t.refresh}
+          variant="secondary"
+          onClick={refresh}
+        >
+          <RefreshCw size={14} />
         </Button>
         <Button
           size="sm"
@@ -492,7 +499,10 @@ function PluginCard({
           className="grid gap-1 border-t border-hairline pt-2"
         >
           <code>{summary?.name ?? id}</code>
-          {repo && <p className="break-all">{repo}</p>}
+          {repo && <p className="break-all">{repo}</p>}{" "}
+          {spec && spec !== repo && (
+            <code className="break-all text-xs text-ink-muted">{spec}</code>
+          )}
           {!!availableCapabilities?.length && (
             <div>
               <p className="text-ink-secondary">{t.availableCapabilities}</p>
@@ -520,7 +530,7 @@ function PluginCard({
           ))}
         </section>
       )}
-      {spec && <code className="break-all text-xs text-ink-muted">{spec}</code>}
+
       {reason && (
         <p
           className={
@@ -617,11 +627,13 @@ function SourcesDialog({
             {!source.bundled && (
               <Button
                 variant="ghost"
-                size="sm"
+                size="icon-sm"
+                aria-label={t.remove}
+                title={t.remove}
                 disabled={busy}
                 onClick={() => void mutate(source.id)}
               >
-                {t.remove}
+                <Trash2 size={14} />
               </Button>
             )}
           </div>

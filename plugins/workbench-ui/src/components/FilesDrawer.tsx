@@ -496,12 +496,16 @@ function Preview({
   return (
     <section className="flex min-h-0 flex-1 flex-col">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-hairline bg-surface px-3 text-xs">
-        <span
-          className="min-w-0 flex-1 truncate font-mono text-ink-primary"
-          title={path}
-        >
-          {path}
-        </span>
+        {path.includes("/") ? (
+          <span
+            className="min-w-0 flex-1 truncate font-mono text-ink-primary"
+            title={path}
+          >
+            {path}
+          </span>
+        ) : (
+          <div className="flex-1" />
+        )}
         {file && (
           <span
             className="rounded bg-subtle px-1 text-xs tabular-nums"
@@ -561,9 +565,7 @@ function Preview({
         <div className="m-3 flex flex-col items-center gap-2 overflow-auto rounded-lg bg-subtle p-4 text-center">
           <FileBox size={24} />
           {labels.binaryNotice}
-          <span className="text-ink-muted">
-            {file.mimeType} · {labels.sizeBytes(file.size)}
-          </span>
+          <span className="text-ink-muted">{file.mimeType}</span>
         </div>
       ) : (
         <>

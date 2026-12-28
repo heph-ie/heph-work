@@ -2,6 +2,7 @@ import type {
   AgentAvatar as AgentAvatarModel,
   MorandiAvatarTone,
 } from "@heph/protocol"
+import { Shuffle, Upload } from "lucide-react"
 import { type ChangeEvent, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
@@ -126,21 +127,25 @@ export function AvatarPicker({
         />
         <div className="flex flex-1 flex-wrap items-center gap-1.5">
           <Button
+            aria-label={t.avatarShuffle}
+            title={t.avatarShuffle}
             data-testid="avatar-shuffle"
             onClick={handleShuffle}
-            size="sm"
+            size="icon-sm"
             variant="secondary"
           >
-            {t.avatarShuffle}
+            <Shuffle size={14} />
           </Button>
           <Button
+            aria-label={t.avatarUpload}
+            title={t.avatarUpload}
             data-testid="avatar-upload-button"
             loading={uploading}
             onClick={() => inputRef.current?.click()}
-            size="sm"
+            size="icon-sm"
             variant="secondary"
           >
-            {t.avatarUpload}
+            <Upload size={14} />
           </Button>
           <input
             accept="image/png,image/jpeg,image/webp,image/svg+xml"
@@ -161,6 +166,7 @@ export function AvatarPicker({
           return (
             <button
               aria-label={tone}
+              title={tone}
               aria-pressed={selected}
               className={`h-5 w-5 cursor-pointer rounded-full transition-transform hover:scale-105 ${
                 selected

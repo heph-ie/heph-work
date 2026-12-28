@@ -41,6 +41,7 @@ export const zhCN = {
   globalSearch: {
     title: "搜索对话",
     placeholder: "搜索消息或对话标题…",
+    currentShort: "当前",
     currentWorkspaceOnly: "仅当前工作区",
     allWorkspaces: "所有工作区",
     empty: "输入关键词开始搜索",
@@ -210,7 +211,7 @@ export const zhCN = {
   agentName: "Agent 名称",
   agentPreset: "CLI 预设",
   channelName: "频道名称",
-  selectLead: "负责 Agent (Lead)",
+  selectLead: "负责 Agent",
   selectMembers: "频道成员",
   create: "创建",
   creating: "创建中…",

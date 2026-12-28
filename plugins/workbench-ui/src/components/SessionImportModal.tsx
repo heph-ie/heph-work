@@ -1,4 +1,5 @@
-import { Dialog as Modal } from "@heph/ui"
+import { Button, Dialog as Modal } from "@heph/ui"
+import { Download, Loader2 } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { hydrateStores } from "../hydration.js"
@@ -70,7 +71,6 @@ export function SessionImportModal({ onClose }: { onClose: () => void }) {
       }}
     >
       <div className="space-y-3" data-testid="session-import-modal">
-        <p className="text-xs text-ink-secondary">{labels.readOnlyHint}</p>
         <input
           className="w-full rounded-lg bg-subtle px-3 py-2 text-sm"
           aria-label={labels.filterPlaceholder}
@@ -109,17 +109,22 @@ export function SessionImportModal({ onClose }: { onClose: () => void }) {
                   {session.cwd}
                 </p>
               </div>
-              <button
+              <Button
+                size="icon-sm"
+                aria-label={labels.importButton}
+                title={labels.importButton}
+                variant="secondary"
                 type="button"
                 data-testid="session-import-action"
-                className="rounded-full bg-subtle px-3 py-1.5 text-xs font-medium hover:bg-hover disabled:opacity-50"
                 disabled={!!busy}
                 onClick={() => void copy(session)}
               >
-                {busy === session.filePath
-                  ? labels.importing
-                  : labels.importButton}
-              </button>
+                {busy === session.filePath ? (
+                  <Loader2 className="animate-spin" size={14} />
+                ) : (
+                  <Download size={14} />
+                )}
+              </Button>
             </li>
           ))}
         </ul>

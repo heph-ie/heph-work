@@ -83,7 +83,16 @@ it("searches across workspaces, scopes results and jumps to the selected thread"
     workspaceId: undefined,
     limit: 30,
   })
-  fireEvent.click(screen.getByText(en.globalSearch.currentWorkspaceOnly))
+  const current = screen.getByRole("button", {
+    name: en.globalSearch.currentWorkspaceOnly,
+  })
+  expect(current.title).toBe(en.globalSearch.currentWorkspaceOnly)
+  expect(current.textContent).toBe(en.globalSearch.currentShort)
+  expect(
+    screen.getByRole("button", { name: en.globalSearch.allWorkspaces })
+      .textContent,
+  ).toBe(en.all)
+  fireEvent.click(current)
   const hit = await screen.findByText("Needle")
   expect(call).toHaveBeenCalledWith("message.search", {
     query: "needle",
@@ -128,7 +137,12 @@ it("filters local sessions, imports the selected transcript and refreshes messag
     { target: { value: "codex" } },
   )
   expect(screen.queryByText("Review")).toBeNull()
-  fireEvent.click(screen.getByTestId("session-import-action"))
+  const action = screen.getByRole("button", {
+    name: en.sessionImport.importButton,
+  })
+  expect(action.title).toBe(en.sessionImport.importButton)
+  expect(action.textContent).toBe("")
+  fireEvent.click(action)
   await waitFor(() => expect(close).toHaveBeenCalledOnce())
   expect(call).toHaveBeenCalledWith("sessionImport.import", {
     source: "codex",

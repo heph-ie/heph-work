@@ -45,6 +45,7 @@ export const en: Dictionary = {
   globalSearch: {
     title: "Search conversations",
     placeholder: "Search messages or thread titles…",
+    currentShort: "Current",
     currentWorkspaceOnly: "Current workspace only",
     allWorkspaces: "All workspaces",
     empty: "Enter a search term",

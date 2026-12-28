@@ -6,7 +6,6 @@ import type {
 import { normalizeGateOption } from "@heph/protocol"
 import { EmptyState } from "@heph/ui"
 import {
-  FileText,
   Inbox,
   MessageSquare,
   PanelLeft,
@@ -645,36 +644,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     { value: "resolved" as const, label: t.resolved },
   ]
 
-  const renderArtifactChips = () => {
-    if (focusedArtifacts.length === 0) {
-      return <span className="text-ink-muted">—</span>
-    }
-    return (
-      <div className="flex flex-wrap gap-1.5">
-        {focusedArtifacts.map((artifact) => (
-          <button
-            className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] bg-surface px-2 py-1 text-left shadow-hairline transition-colors hover:bg-hover"
-            data-testid={`needs-you-artifact-${artifact.id}`}
-            key={artifact.id}
-            onClick={() => handleArtifactClick(artifact)}
-            title={artifact.uri}
-            type="button"
-          >
-            <FileText
-              aria-hidden
-              className="shrink-0 text-ink-muted"
-              size={12}
-              strokeWidth={1.75}
-            />
-            <span className="truncate font-mono text-[11px] text-ink-primary">
-              {artifact.label}
-            </span>
-          </button>
-        ))}
-      </div>
-    )
-  }
-
   // Calm single-pane empty state: compact SheetHeader strip + centered empty message.
   if (filteredGates.length === 0 || !focused) {
     return (
@@ -705,6 +674,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
               </div>
               <Button
                 aria-label={t.close}
+                title={t.close}
                 onClick={onClose}
                 size="icon-sm"
                 variant="ghost"
@@ -751,8 +721,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       </div>
     )
   }
-
-  const recommendedLabel = locale === "zh-CN" ? "推荐" : "Recommended"
 
   return (
     <div
@@ -902,12 +870,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 locale,
               )}
             </span>
-            {focusedMeta?.workspace?.name ? (
-              <>
-                <span>·</span>
-                <span className="truncate">{focusedMeta.workspace.name}</span>
-              </>
-            ) : null}
           </div>
 
           <div
@@ -919,6 +881,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             </span>
             <Button
               aria-label={t.prevGate}
+              title={t.prevGate}
               data-testid="needs-you-prev"
               disabled={focusedIndex <= 0}
               onClick={() => {
@@ -934,6 +897,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             </Button>
             <Button
               aria-label={t.nextGate}
+              title={t.nextGate}
               data-testid="needs-you-next"
               disabled={focusedIndex >= filteredGates.length - 1}
               onClick={() => {
@@ -949,6 +913,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             </Button>
             <Button
               aria-label={t.close}
+              title={t.close}
               className="ml-1"
               onClick={onClose}
               size="icon-sm"
@@ -1044,8 +1009,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                   <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
                     {focusedQuestion.options.map((option, index) => {
                       const selected = selectedOptionIndex === index
-                      const showRecommended =
-                        index === 0 && focusedQuestion.options.length > 1
                       return (
                         <button
                           aria-pressed={selected}
@@ -1071,11 +1034,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                               <span className="text-[13.5px] font-medium text-ink-primary">
                                 {option.label}
                               </span>
-                              {showRecommended ? (
-                                <span className="inline-flex items-center rounded-[4px] bg-status-run px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-status-run-fg">
-                                  {recommendedLabel}
-                                </span>
-                              ) : null}
                             </span>
                             {option.description ? (
                               <span className="text-[12.5px] leading-snug text-ink-secondary">
@@ -1229,83 +1187,74 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
           {rightTab === "context" ? (
-            <>
-              <div className="grid grid-cols-[72px_1fr] items-start gap-x-2 gap-y-2.5">
-                <span className="text-ink-muted">{t.statusLabel}</span>
-                <div>
-                  <StatusBadge
-                    kind={statusPresentation(focused).kind}
-                    label={statusPresentation(focused).label}
-                  />
-                </div>
+            <div className="grid grid-cols-[72px_1fr] items-start gap-x-2 gap-y-2.5">
+              {focused.status === "pending" && (
+                <>
+                  {" "}
+                  <span className="text-ink-muted">{t.statusLabel}</span>
+                  <div>
+                    <StatusBadge
+                      kind={statusPresentation(focused).kind}
+                      label={statusPresentation(focused).label}
+                    />
+                  </div>
+                </>
+              )}
 
-                <span className="text-ink-muted">{t.projectLabel}</span>
-                <span className="truncate font-medium text-ink-primary">
-                  {focusedMeta?.workspace?.name ??
-                    focused.workspaceId.slice(0, 8)}
+              <span className="text-ink-muted">{t.projectLabel}</span>
+              <span className="truncate font-medium text-ink-primary">
+                {focusedMeta?.workspace?.name ??
+                  focused.workspaceId.slice(0, 8)}
+              </span>
+
+              <span className="text-ink-muted">{t.threadLabel}</span>
+              {focusedMeta?.thread && focusedMeta.channel ? (
+                <button
+                  className="cursor-pointer truncate text-left font-medium text-accent-text hover:underline"
+                  data-testid="needs-you-jump-thread"
+                  onClick={() => {
+                    const ch = focusedMeta.channel
+                    const th = focusedMeta.thread
+                    if (!ch || !th) {
+                      return
+                    }
+                    navigate({
+                      kind: "channel",
+                      channelId: ch.id,
+                      threadId: th.id,
+                    })
+                  }}
+                  type="button"
+                >
+                  {focusedMeta.thread.title ??
+                    focusedMeta.channel.name ??
+                    focusedMeta.thread.id.slice(0, 8)}
+                </button>
+              ) : (
+                <span className="font-mono text-ink-muted">
+                  {focused.threadId.slice(0, 8)}
                 </span>
+              )}
 
-                <span className="text-ink-muted">{t.threadLabel}</span>
-                {focusedMeta?.thread && focusedMeta.channel ? (
-                  <button
-                    className="cursor-pointer truncate text-left font-medium text-accent-text hover:underline"
-                    data-testid="needs-you-jump-thread"
-                    onClick={() => {
-                      const ch = focusedMeta.channel
-                      const th = focusedMeta.thread
-                      if (!ch || !th) {
-                        return
-                      }
-                      navigate({
-                        kind: "channel",
-                        channelId: ch.id,
-                        threadId: th.id,
-                      })
-                    }}
-                    type="button"
-                  >
-                    {focusedMeta.thread.title ??
-                      focusedMeta.channel.name ??
-                      focusedMeta.thread.id.slice(0, 8)}
-                  </button>
-                ) : (
-                  <span className="font-mono text-ink-muted">
-                    {focused.threadId.slice(0, 8)}
+              <span className="text-ink-muted">{t.worktreeLabel}</span>
+              {focusedMeta?.worktree ? (
+                <span className="inline-flex max-w-full items-center gap-1 rounded-[var(--r-sm)] bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary shadow-hairline">
+                  <span className="truncate">
+                    wt/
+                    {focusedMeta.worktree.path.split("/").pop() ??
+                      focusedMeta.worktree.id}
                   </span>
-                )}
-
-                <span className="text-ink-muted">{t.worktreeLabel}</span>
-                {focusedMeta?.worktree ? (
-                  <span className="inline-flex max-w-full items-center gap-1 rounded-[var(--r-sm)] bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary shadow-hairline">
-                    <span className="truncate">
-                      wt/
-                      {focusedMeta.worktree.path.split("/").pop() ??
-                        focusedMeta.worktree.id}
-                    </span>
-                  </span>
-                ) : (focusedMeta?.thread?.originCwd ??
-                  focusedMeta?.thread?.repoPath) ? (
-                  <span className="break-all font-mono text-[11px] text-ink-muted">
-                    {focusedMeta?.thread?.originCwd ??
-                      focusedMeta?.thread?.repoPath}
-                  </span>
-                ) : (
-                  <span className="text-ink-muted">—</span>
-                )}
-              </div>
-
-              <div className="flex flex-col gap-2 border-t border-hairline pt-3.5">
-                <div className="flex items-center justify-between text-[11.5px] font-medium text-ink-muted">
-                  <span>{t.artifactsLabel}</span>
-                  {focusedArtifacts.length > 0 ? (
-                    <span className="tabular-nums">
-                      {focusedArtifacts.length}
-                    </span>
-                  ) : null}
-                </div>
-                {renderArtifactChips()}
-              </div>
-            </>
+                </span>
+              ) : (focusedMeta?.thread?.originCwd ??
+                focusedMeta?.thread?.repoPath) ? (
+                <span className="break-all font-mono text-[11px] text-ink-muted">
+                  {focusedMeta?.thread?.originCwd ??
+                    focusedMeta?.thread?.repoPath}
+                </span>
+              ) : (
+                <span className="text-ink-muted">—</span>
+              )}
+            </div>
           ) : (
             <div className="flex flex-col gap-2">
               {focusedArtifacts.length === 0 ? (

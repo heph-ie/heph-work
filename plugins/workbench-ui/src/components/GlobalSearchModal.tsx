@@ -151,12 +151,18 @@ export function GlobalSearchModal({
               <button
                 key={String(scope)}
                 type="button"
+                aria-label={
+                  scope ? labels.currentWorkspaceOnly : labels.allWorkspaces
+                }
+                title={
+                  scope ? labels.currentWorkspaceOnly : labels.allWorkspaces
+                }
                 disabled={scope && !activeWorkspaceId}
                 aria-pressed={local === scope}
                 className="rounded-full px-2 py-1.5 text-ink-secondary aria-pressed:bg-surface aria-pressed:text-ink-primary disabled:opacity-50"
                 onClick={() => setLocal(scope)}
               >
-                {scope ? labels.currentWorkspaceOnly : labels.allWorkspaces}
+                {scope ? labels.currentShort : t.all}
               </button>
             ))}
           </div>
@@ -179,7 +185,6 @@ export function GlobalSearchModal({
             </button>
           ))}
         </div>
-        <p className="text-xs text-ink-muted">{labels.shortcutHint}</p>
       </div>
     </Modal>
   )

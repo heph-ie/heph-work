@@ -150,6 +150,7 @@ it("reads numbered text, warns about truncation and inserts its path", async () 
   fireEvent.click(await screen.findByText("a.ts"))
   expect(screen.getByTestId("files-tab-item").title).toBe("src/a.ts")
   await screen.findByText("second")
+  expect(screen.getByText("src/a.ts")).toBeTruthy()
   expect(call).toHaveBeenCalledWith("workspace.readFile", {
     threadId: "t",
     workspaceId: "w",
@@ -174,9 +175,9 @@ it("authenticates images and switches to binary metadata", async () => {
   fireEvent.click(screen.getByTestId("files-tab-tree"))
   fireEvent.click(screen.getByRole("treeitem", { name: "a.bin" }))
   await screen.findByText(labels.binaryNotice)
-  expect(screen.getByText(/application\/octet-stream/).textContent).toContain(
-    labels.sizeBytes(42),
-  )
+  expect(screen.getByText("application/octet-stream")).toBeTruthy()
+  expect(screen.getByTitle(labels.sizeBytes(42))).toBeTruthy()
+  expect(screen.getAllByText("a.bin")).toHaveLength(1)
   expect(screen.queryByRole("img")).toBeNull()
   expect(
     screen.getAllByTestId("files-tab-item").map((tab) => tab.title),

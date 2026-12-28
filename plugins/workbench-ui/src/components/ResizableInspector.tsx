@@ -608,6 +608,7 @@ export function ResizableInspector({
                 channelId={inspector.channelId ?? channelId}
                 childThreadId={inspector.childThreadId}
                 embedded
+                hideTitle={parentDelegatedTasks.length > 1}
                 key={inspector.taskId}
                 onClose={onClose}
                 onOpenDiff={

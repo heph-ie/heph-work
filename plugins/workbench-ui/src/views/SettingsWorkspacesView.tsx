@@ -7,6 +7,7 @@ import {
   SettingsCard,
   StatusBadge,
 } from "@heph/ui"
+import { Pencil, RefreshCw, Trash2 } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -36,7 +37,6 @@ export function SettingsWorkspacesView() {
   const [draftName, setDraftName] = useState("")
   const [savingWsId, setSavingWsId] = useState<string | null>(null)
   const [wsError, setWsError] = useState<string | null>(null)
-  const [wsSavedId, setWsSavedId] = useState<string | null>(null)
 
   const [statuses, setStatuses] = useState<Record<string, StatusEntry>>({})
   const [confirmingWtId, setConfirmingWtId] = useState<string | null>(null)
@@ -147,7 +147,7 @@ export function SettingsWorkspacesView() {
 
   function startRename(ws: Workspace) {
     setWsError(null)
-    setWsSavedId(null)
+
     setEditingWsId(ws.id)
     setDraftName(ws.name)
   }
@@ -183,7 +183,7 @@ export function SettingsWorkspacesView() {
       }
       setEditingWsId(null)
       setDraftName("")
-      setWsSavedId(ws.id)
+
       showSettingsSaved(toast, t.saved)
     } catch (cause) {
       setWsError(cause instanceof Error ? cause.message : String(cause))
@@ -196,7 +196,7 @@ export function SettingsWorkspacesView() {
     if (savingWsId || !window.confirm(t.confirmRemoveProject)) return
     setSavingWsId(workspaceId)
     setWsError(null)
-    setWsSavedId(null)
+
     try {
       await client.call("workspace.delete", { workspaceId })
       stores.workspace.set((prev) => removeEntity(prev, workspaceId))
@@ -327,7 +327,7 @@ export function SettingsWorkspacesView() {
               void client
                 .call("settings.patch", { worktreeBranchPrefix: prefix })
                 .then(() => {
-                  setFeedback(t.saved)
+                  setFeedback("")
                   showSettingsSaved(toast, t.saved)
                 })
                 .catch((error) => setFeedback(String(error)))
@@ -424,11 +424,6 @@ export function SettingsWorkspacesView() {
                             <span className="truncate text-[13px] font-medium text-ink-primary">
                               {ws.name}
                             </span>
-                            {wsSavedId === ws.id ? (
-                              <span className="text-[11px] text-status-done-fg">
-                                {t.saved}
-                              </span>
-                            ) : null}
                           </div>
                           <div
                             className="truncate font-mono text-[11px] text-ink-muted"
@@ -442,20 +437,24 @@ export function SettingsWorkspacesView() {
                             disabled={!!savingWsId}
                             data-testid={`workspace-rename-${ws.id}`}
                             onClick={() => startRename(ws)}
-                            size="sm"
+                            size="icon-sm"
+                            aria-label={t.rename}
+                            title={t.rename}
                             variant="secondary"
                           >
-                            {t.rename}
+                            <Pencil size={14} />
                           </Button>
                           <Button
                             data-testid={`remove-workspace-${ws.id}`}
                             loading={saving}
                             disabled={!!savingWsId}
                             onClick={() => void removeWorkspace(ws.id)}
-                            size="sm"
+                            size="icon-sm"
+                            aria-label={t.removeProject}
+                            title={t.removeProject}
                             variant="destructive"
                           >
-                            {t.removeProject}
+                            <Trash2 size={14} />
                           </Button>
                         </div>
                       </>
@@ -482,10 +481,12 @@ export function SettingsWorkspacesView() {
             <Button
               data-testid="worktrees-refresh"
               onClick={refreshStatuses}
-              size="sm"
+              size="icon-sm"
+              aria-label={t.refresh}
+              title={t.refresh}
               variant="ghost"
             >
-              {t.refresh}
+              <RefreshCw size={14} />
             </Button>
           ) : null}
         </div>
@@ -561,14 +562,7 @@ export function SettingsWorkspacesView() {
                       <div className="truncate pt-0.5 font-mono text-[11px] text-ink-muted">
                         {wt.path}
                       </div>
-                      {blocked ? (
-                        <div
-                          className="pt-1 text-[12px] text-status-warn-fg"
-                          data-testid={`worktree-blocked-${wt.id}`}
-                        >
-                          {t.activeTurnsBlocked(status.activeTurns)}
-                        </div>
-                      ) : entry.state === "error" ? (
+                      {entry.state === "error" ? (
                         <div className="pt-1 text-[12px] text-status-fail-fg">
                           {entry.message}
                         </div>
@@ -577,6 +571,11 @@ export function SettingsWorkspacesView() {
                     <Button
                       data-testid={`worktree-remove-${wt.id}`}
                       disabled={removeDisabled}
+                      title={
+                        blocked
+                          ? t.activeTurnsBlocked(status.activeTurns)
+                          : undefined
+                      }
                       loading={removing}
                       onClick={() => handleRemoveClick(wt.id)}
                       size="sm"

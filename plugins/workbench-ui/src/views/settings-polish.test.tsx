@@ -79,6 +79,8 @@ it("selects Full for full reading width", () => {
 it("saves a shell from the custom Select and shows Saved", async () => {
   const call = mount(<SettingsPreferencesView />)
   const shell = screen.getByRole("combobox", { name: "Default terminal shell" })
+  expect(screen.getAllByText(en.sendShortcut)).toHaveLength(1)
+  expect(screen.queryByText(en.settingsAppearanceSubtitle)).toBeNull()
   expect(document.querySelector("select")).toBeNull()
   fireEvent.click(shell)
   fireEvent.click(screen.getByRole("option", { name: "/bin/bash" }))

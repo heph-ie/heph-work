@@ -1,4 +1,4 @@
-import { Folder } from "lucide-react"
+import { ArrowUp, Folder, FolderOpen } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
@@ -144,13 +144,15 @@ export function DirectoryPicker({
         />
         <Button
           aria-expanded={open}
+          aria-label={t.browse}
+          title={t.browse}
           data-testid="dir-picker-browse"
           disabled={disabled}
           onClick={toggleBrowse}
-          size="sm"
+          size="icon-sm"
           variant="secondary"
         >
-          {t.browse}
+          <FolderOpen size={14} />
         </Button>
       </div>
 
@@ -160,12 +162,16 @@ export function DirectoryPicker({
           data-testid="dir-picker-panel"
         >
           <div className="flex items-center justify-between gap-2 border-b border-hairline bg-tray px-2.5 py-1.5">
-            <span
-              className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-secondary"
-              title={listing?.currentPath ?? browsePath}
-            >
-              {listing?.currentPath || browsePath || "…"}
-            </span>
+            {(listing?.currentPath ?? browsePath) !== value.trim() ? (
+              <span
+                className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-secondary"
+                title={listing?.currentPath ?? browsePath}
+              >
+                {listing?.currentPath || browsePath || "…"}
+              </span>
+            ) : (
+              <div className="flex-1" />
+            )}
             {listing && listing.parentPath !== null ? (
               <Button
                 aria-label={t.upFolder}
@@ -176,11 +182,11 @@ export function DirectoryPicker({
                     void loadDir(listing.parentPath)
                   }
                 }}
-                size="sm"
+                size="icon-sm"
                 title={t.upFolder}
                 variant="ghost"
               >
-                ↑ {t.upFolder}
+                <ArrowUp size={14} />
               </Button>
             ) : null}
           </div>

@@ -9,7 +9,14 @@ import {
   SettingsRow,
   Switch,
 } from "@heph/ui"
-import { ChevronRight, Copy, Plus, RefreshCw } from "lucide-react"
+import {
+  ChevronRight,
+  Copy,
+  Download,
+  Loader2,
+  Plus,
+  RefreshCw,
+} from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
@@ -127,17 +134,17 @@ export function SettingsAcpAgentsView() {
     <SettingsPage
       id="settings-acp-agents-view"
       title={t.agentsPermissions}
-      subtitle={t.settingsAcpAgentsSubtitle}
       actions={
         <>
           <Button
             variant="secondary"
-            size="sm"
+            size="icon-sm"
+            aria-label={t.refresh}
+            title={t.refresh}
             disabled={loading}
             onClick={() => refresh()}
           >
             <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-            {t.refresh}
           </Button>
           <Button
             size="sm"
@@ -311,7 +318,9 @@ function AgentRow({
 
   const installButton = a.canInstall && (
     <Button
-      size="sm"
+      size={a.available ? "sm" : "icon-sm"}
+      aria-label={a.available ? undefined : t.install}
+      title={a.available ? undefined : t.install}
       variant="secondary"
       disabled={!!busy}
       aria-live="polite"
@@ -331,11 +340,17 @@ function AgentRow({
         })
       }
     >
-      {busy === "install"
-        ? t.installingAgent
-        : a.available
-          ? t.installAgent
-          : t.install}
+      {a.available ? (
+        busy === "install" ? (
+          t.installingAgent
+        ) : (
+          t.installAgent
+        )
+      ) : busy === "install" ? (
+        <Loader2 className="animate-spin" size={14} />
+      ) : (
+        <Download size={14} />
+      )}
     </Button>
   )
   return (
@@ -413,9 +428,11 @@ function AgentRow({
           <div className="overflow-hidden">
             <div className="space-y-4 border-hairline border-t-[0.5px] p-4">
               <div className={row}>
-                <code className="mr-auto break-all font-mono text-xs text-ink-secondary">
-                  {a.resolvedPath ?? a.command}
-                </code>
+                {a.resolvedPath && a.resolvedPath !== a.command && (
+                  <code className="mr-auto break-all font-mono text-xs text-ink-secondary">
+                    {a.resolvedPath}
+                  </code>
+                )}
                 {a.enabled && !isDefault && (
                   <Button
                     size="sm"

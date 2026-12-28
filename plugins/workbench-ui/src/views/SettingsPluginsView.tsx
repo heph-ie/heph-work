@@ -11,6 +11,7 @@ import {
   Switch,
   Textarea,
 } from "@heph/ui"
+import { Plus, RefreshCw, Trash2 } from "lucide-react"
 import {
   Component,
   type ReactNode,
@@ -414,7 +415,10 @@ export function SettingsPluginsView({
       probe.available &&
       (probe.channel === "npx" || probe.channel === "uvx")
     ) {
-      return { kind: "needs-you", label: t.cliNpx }
+      return {
+        kind: "needs-you",
+        label: probe.channel === "uvx" ? probe.channel : t.cliNpx,
+      }
     }
     return { kind: "failed", label: t.cliMissing }
   }
@@ -440,8 +444,7 @@ export function SettingsPluginsView({
   const selectedClientError = selectedPlugin && clientError(selectedPlugin)
   function clientStatus() {
     if (!selectedPlugin) return
-    if (selectedClientError != null || health?.client === "failed")
-      return t.pluginClientError
+    if (selectedClientError != null || health?.client === "failed") return
     if (
       health?.client === "mounted" ||
       mountedClientPlugins?.includes(selectedPlugin.id)
@@ -497,7 +500,7 @@ export function SettingsPluginsView({
                 setInstallOpen(true)
               }}
             >
-              + {t.installPlugin}
+              <Plus size={14} /> {t.installPlugin}
             </Button>
           </>
         ) : tab === "clis" ? (
@@ -507,10 +510,12 @@ export function SettingsPluginsView({
             onClick={() => {
               void loadProbes()
             }}
-            size="sm"
+            size="icon-sm"
+            aria-label={t.reprobe}
+            title={t.reprobe}
             variant="secondary"
           >
-            {t.reprobe}
+            <RefreshCw size={14} />
           </Button>
         ) : null
       }
@@ -535,9 +540,7 @@ export function SettingsPluginsView({
           ]}
           value={tab}
         />
-        {tab === "mcp" ||
-        pendingRestartBanner ||
-        hostPlugins?.some((plugin) => plugin.pendingRestart) ? (
+        {tab === "mcp" ? (
           <span className="text-[12px] text-ink-muted">{t.restartToApply}</span>
         ) : null}
       </div>
@@ -568,7 +571,8 @@ export function SettingsPluginsView({
               data-testid="add-mcp-server-button"
               onClick={() => setAdding(!adding)}
             >
-              {adding ? t.cancel : `+ ${t.addMcpServer}`}
+              {!adding && <Plus size={14} />}
+              {adding ? t.cancel : t.addMcpServer}
             </Button>
           </div>
           {adding && (
@@ -650,7 +654,7 @@ export function SettingsPluginsView({
           }
         >
           <div className="flex flex-col gap-3">
-            <Field label={t.pluginSource} description={t.pluginSourceHint}>
+            <Field label={t.pluginSource}>
               <Input
                 data-testid="install-plugin-spec"
                 placeholder="https://github.com/owner/repo.git, npm:pkg, or /path/to/plugin"
@@ -838,17 +842,6 @@ export function SettingsPluginsView({
                           <div className="truncate text-[13px] font-medium text-ink-primary">
                             {server.id}
                           </div>
-                          <div className="truncate font-mono text-[11px] text-ink-muted">
-                            {server.command} {(server.args ?? []).join(" ")}
-                          </div>
-                          {server.envKeys?.map((key) => (
-                            <code
-                              key={key}
-                              className="mr-1 rounded bg-subtle px-1 text-[11px]"
-                            >
-                              {key}
-                            </code>
-                          ))}
                         </div>
                         <span className="shrink-0 font-mono text-[11px] text-ink-muted">
                           {server.workspaceId ?? "*"}
@@ -856,14 +849,16 @@ export function SettingsPluginsView({
                       </button>
                       {server.managed && (
                         <Button
-                          size="sm"
+                          size="icon-sm"
+                          aria-label={t.removeMcpServer}
+                          title={t.removeMcpServer}
                           variant="ghost"
                           disabled={busy}
                           onClick={() =>
                             void mutate("mcp.delete", { id: server.id })
                           }
                         >
-                          {t.removeMcpServer}
+                          <Trash2 size={14} />
                         </Button>
                       )}
                     </div>
@@ -898,12 +893,8 @@ export function SettingsPluginsView({
                         {probe.label}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="rounded-[4px] bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-muted">
-                        {probe.channel}
-                      </span>
-                      <StatusBadge kind={badge.kind} label={badge.label} />
-                    </div>
+
+                    <StatusBadge kind={badge.kind} label={badge.label} />
                   </button>
                 )
               })
@@ -964,9 +955,7 @@ export function SettingsPluginsView({
                   >
                     {selectedError}
                     {selectedClientError != null && (
-                      <div>
-                        {t.pluginClientError} · {selectedClientError}
-                      </div>
+                      <div>{selectedClientError}</div>
                     )}
                   </div>
                 )}
@@ -1054,6 +1043,18 @@ export function SettingsPluginsView({
                     </code>
                   </div>
                 ) : null}
+                {!!selectedMcp.envKeys?.length && (
+                  <div className="flex flex-wrap gap-1">
+                    {selectedMcp.envKeys.map((key) => (
+                      <code
+                        className="rounded bg-subtle px-1 text-[11px]"
+                        key={key}
+                      >
+                        {key}
+                      </code>
+                    ))}
+                  </div>
+                )}{" "}
                 <div className="flex items-center justify-between text-[12px]">
                   <span className="text-ink-muted">{t.scopeLabel}</span>
                   <span className="font-mono text-[11px] text-ink-primary">
