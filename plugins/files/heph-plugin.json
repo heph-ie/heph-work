@@ -1,0 +1,13 @@
+{
+  "$schema": "../../packages/plugin-sdk/schemas/heph-plugin.v1.schema.json",
+  "id": "heph.files",
+  "name": "Files",
+  "nameZh": "文件",
+  "version": "2.0.0",
+  "kind": "hybrid",
+  "apiVersion": 1,
+  "host": "dist/host.js",
+  "client": "dist/client.js",
+  "styles": ["dist/client.css"],
+  "permissions": ["rpc", "http", "ui"]
+}

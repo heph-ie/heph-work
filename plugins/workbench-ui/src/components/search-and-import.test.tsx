@@ -10,6 +10,7 @@ import {
 import type { ReactNode } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, useApp } from "../app-context.js"
+import { createClientKernel } from "../client-kernel.js"
 import { en } from "../i18n/en.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
@@ -32,18 +33,22 @@ function Watch({
   return null
 }
 
-function mount(child: ReactNode, responses: Record<string, unknown> = {}) {
+function mount(
+  child: ReactNode,
+  responses: Record<string, unknown> = {},
+  stores = createWorkbenchStores(),
+  ui?: ReturnType<typeof createClientKernel>["ui"],
+) {
   const client = new DaemonRpcClient({
     endpoint: { url: "http://localhost", token: "test" },
   })
   const call = vi
     .spyOn(client, "call")
     .mockImplementation(async (method) => responses[method] ?? [])
-  const stores = createWorkbenchStores()
   stores.workspace.set(() => [workspace])
   let app: ReturnType<typeof useApp>
   render(
-    <AppProvider stores={stores} client={client} initialLocale="en">
+    <AppProvider ui={ui} stores={stores} client={client} initialLocale="en">
       <Watch
         capture={(value) => {
           app = value
@@ -174,7 +179,16 @@ it("inserts a workspace skill and appends a quote to the focused draft", async (
 })
 
 it("opens a workspace file at the requested line in the shell inspector", () => {
-  const { context } = mount(<WorkbenchShell />)
+  const stores = createWorkbenchStores()
+  const kernel = createClientKernel(stores)
+  kernel.ui.register("inspectorTab", {
+    id: "test.files",
+    title: "Files",
+    kind: "files",
+    patterns: ["heph://file/**"],
+    mount: () => {},
+  })
+  const { context } = mount(<WorkbenchShell />, {}, stores, kernel.ui)
   act(() => {
     window.dispatchEvent(
       new CustomEvent("heph:open-workspace-file", {
@@ -182,11 +196,15 @@ it("opens a workspace file at the requested line in the shell inspector", () => 
       }),
     )
   })
-  expect(context().inspector).toMatchObject({
-    kind: "files",
-    workspaceId: "ws",
-    filePath: "src/main.ts",
-    line: 9,
+  expect(context().inspector).toBeNull()
+  expect(kernel.ui.inspector.getState()).toMatchObject({
+    tabId: "test.files",
+    params: {
+      uri: "heph://file/src/main.ts",
+      workspaceId: "ws",
+      path: "src/main.ts",
+      line: 9,
+    },
   })
 })
 

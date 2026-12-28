@@ -1,0 +1,21 @@
+.heph-open-in,
+.heph-open-in > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.heph-open-in {
+  height: 28px;
+  min-width: 28px;
+  border-radius: var(--r-md);
+  padding: 0 6px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.heph-open-in:disabled {
+  opacity: 0.4;
+}
+.heph-open-in:enabled:hover {
+  background: var(--bg-hover);
+}

@@ -51,7 +51,6 @@ import {
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { RpcCallError } from "../rpc-client.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
-import { useOpenInItems } from "./OpenInMenu.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
 
@@ -91,7 +90,6 @@ export function Sidebar({
     sidebarMode,
     setCommandMenuOpen,
   } = useApp()
-  const openInItems = useOpenInItems()
   const compactChrome = useContext(CompactChrome)
   const projectMenuItems = useUiSlots(ui, "projectMenuItem")
   const sidebarItems = useUiSlots(ui, "sidebarItem")
@@ -633,7 +631,6 @@ export function Sidebar({
                           ),
                           onSelect: () => setRenaming(ws.id),
                         },
-                        ...openInItems({ workspaceId: ws.id, project: true }),
                         ...projectMenuItems.flatMap((slot) =>
                           slot
                             .getItems({
@@ -649,8 +646,9 @@ export function Sidebar({
                                     ))
                                   : undefined,
                             })
-                            .map((item) => ({
+                            .map((item, index) => ({
                               ...item,
+                              separatorBefore: index === 0,
                               id: `${slot.id}:${item.id}`,
                               onSelect: () =>
                                 void Promise.resolve()

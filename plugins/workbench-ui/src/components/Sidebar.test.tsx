@@ -8,26 +8,37 @@ import {
 } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
-import { en } from "../i18n/en.js"
+import { createClientKernel } from "../client-kernel.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { Sidebar } from "./Sidebar.js"
 
 afterEach(cleanup)
 
-it("shares available apps across project menus and opens the selected workspace root", async () => {
+it("groups plugin actions and passes the selected project root to each menu", async () => {
   const client = new DaemonRpcClient({
     endpoint: { url: "https://daemon.test", token: "test" },
   })
-  const call = vi.spyOn(client, "call").mockImplementation(async (method) =>
-    method === "workspace.listExternalApps"
-      ? [
-          { id: "finder", label: "Finder", available: true },
-          { id: "terminal", label: "Terminal", available: false },
-        ]
-      : { ok: true },
-  )
+  const call = vi.spyOn(client, "call")
   const stores = createWorkbenchStores()
+  const { ui } = createClientKernel(stores)
+  const select = vi.fn()
+  ui.register("projectMenuItem", {
+    id: "test/open-in",
+    getItems: ({ workspaceId, rootPath }) => [
+      {
+        id: "open",
+        label: "Open project",
+        onSelect: () => select(workspaceId, rootPath),
+      },
+      {
+        id: "disabled",
+        label: "Unavailable",
+        disabled: true,
+        onSelect: select,
+      },
+    ],
+  })
   stores.workspace.set(() =>
     ["one", "two"].map((id) => ({
       id,
@@ -37,27 +48,26 @@ it("shares available apps across project menus and opens the selected workspace 
     })),
   )
   render(
-    <AppProvider client={client} stores={stores} initialLocale="en">
+    <AppProvider ui={ui} client={client} stores={stores} initialLocale="en">
       <Sidebar />
     </AppProvider>,
   )
   for (const workspaceId of ["two", "one"]) {
     fireEvent.click(screen.getByTestId(`project-more-${workspaceId}`))
     const action = await screen.findByRole("menuitem", {
-      name: en.filesDrawer.openInApp("Finder"),
+      name: "Open project",
     })
-    expect(screen.queryByText(en.filesDrawer.openInApp("Terminal"))).toBeNull()
+    expect(action.previousElementSibling?.tagName).toBe("HR")
+    const disabled = screen.getByRole("menuitem", { name: "Unavailable" })
+    expect(disabled.previousElementSibling).toBeNull()
+    expect(disabled.hasAttribute("disabled")).toBe(true)
     fireEvent.click(action)
     await waitFor(() =>
-      expect(call).toHaveBeenCalledWith("workspace.openIn", {
-        workspaceId,
-        app: "finder",
-      }),
+      expect(select).toHaveBeenCalledWith(workspaceId, `/tmp/${workspaceId}`),
     )
   }
-  expect(
-    call.mock.calls.filter(
-      ([method]) => method === "workspace.listExternalApps",
-    ),
-  ).toHaveLength(1)
+  expect(select).toHaveBeenCalledTimes(2)
+  expect(call.mock.calls.map(([method]) => method)).not.toContain(
+    "workspace.listExternalApps",
+  )
 })

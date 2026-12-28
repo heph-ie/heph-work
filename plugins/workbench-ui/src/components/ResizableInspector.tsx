@@ -1,6 +1,5 @@
 import {
   ChevronDown,
-  Files,
   GitBranch,
   Maximize2,
   Minimize2,
@@ -20,7 +19,6 @@ import {
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
-import { FilesDrawer } from "./FilesDrawer.js"
 import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
 import { usePanelSelection } from "./usePanelSelection.js"
@@ -91,20 +89,24 @@ function PluginInspectorPane({
   // its descendants' effects, which would dispose a plugin's nested root.
   const params = retained?.params
   const mounted = retained !== null
-  useEffect(() => {
-    const container = containerRef.current
-    if (!mounted || !container) return
-    const cleanup = tab.mount(container, params)
-    return () => {
-      if (cleanup) cleanup()
-      else container.replaceChildren()
-    }
-  }, [tab, mounted, params])
+  useEffect(
+    () => {
+      const container = containerRef.current
+      if (!mounted || !container) return
+      const cleanup = tab.mount(container, params)
+      return () => {
+        if (cleanup) cleanup()
+        else container.replaceChildren()
+      }
+    },
+    // biome-ignore lint/correctness/useExhaustiveDependencies: Retained tabs subscribe to inspector params themselves.
+    tab.keepAlive ? [tab, mounted] : [tab, mounted, params],
+  )
   if (!mounted) return null
   return (
     <Activity mode={selection ? "visible" : "hidden"}>
       <div
-        className="min-h-0 flex-1 overflow-auto"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
         data-testid={`inspector-plugin-panel-${tab.id}`}
         ref={containerRef}
       />
@@ -115,7 +117,6 @@ function PluginInspectorPane({
 type BuiltInTab = NonNullable<InspectorState>["kind"]
 
 const tabIcons = {
-  files: Files,
   subagent: GitBranch,
   plugin: PanelLeft,
 }
@@ -188,10 +189,7 @@ export function ResizableInspector({
   const expandLabel = expanded ? t.inspectorRestore : t.inspectorExpand
   const [dragging, setDragging] = useState(false)
   const snapshot = useWorkbenchSnapshot()
-  const lastSubagentRef = useRef<Extract<
-    NonNullable<InspectorState>,
-    { kind: "subagent" }
-  > | null>(inspector?.kind === "subagent" ? inspector : null)
+  const lastSubagentRef = useRef<InspectorState>(inspector)
 
   const widthRef = useRef(width)
   widthRef.current = width
@@ -232,10 +230,7 @@ export function ResizableInspector({
   const params = pluginInspector?.params
   const param = (key: string) =>
     typeof params?.[key] === "string" ? params[key] : undefined
-  const inspectorThreadId =
-    inspector?.kind === "subagent"
-      ? inspector.parentThreadId
-      : (inspector?.threadId ?? param("threadId"))
+  const inspectorThreadId = inspector?.parentThreadId ?? param("threadId")
   const seedThread = inspectorThreadId
     ? threads.find((th) => th.id === inspectorThreadId)
     : routeThreadId
@@ -270,7 +265,6 @@ export function ResizableInspector({
     ? worktrees.find((wt) => wt.id === resolvedThread.worktreeId)
     : undefined
   const worktreePath =
-    (inspector?.kind === "subagent" ? undefined : inspector?.worktreePath) ??
     param("worktreePath") ??
     worktree?.path ??
     resolvedThread?.repoPath ??
@@ -321,7 +315,7 @@ export function ResizableInspector({
     t.appName
 
   function selectTab(next: string) {
-    if (next !== "files" && next !== "subagent") {
+    if (next !== "subagent") {
       ui?.inspector.openTab(next, {
         worktreePath,
         title,
@@ -331,46 +325,28 @@ export function ResizableInspector({
       })
       return
     }
-    const tab = next
-    if (tab === "files" && workspaceId) {
-      setInspector({
-        kind: "files",
-        workspaceId,
-        title,
-        threadId,
-        channelId,
-        worktreePath,
-      })
+    const remembered = lastSubagentRef.current
+    if (
+      remembered &&
+      (!parentThreadId || remembered.parentThreadId === parentThreadId)
+    ) {
+      setInspector(remembered)
       return
     }
-    if (tab === "subagent") {
-      if (inspector?.kind === "subagent") {
-        setInspector(inspector)
-        return
-      }
-      const remembered = lastSubagentRef.current
-      if (
-        remembered &&
-        (!parentThreadId || remembered.parentThreadId === parentThreadId)
-      ) {
-        setInspector(remembered)
-        return
-      }
-      if (targetSubagentTask) {
-        const taskWorktree = targetSubagentTask.worktreeId
-          ? worktrees.find((wt) => wt.id === targetSubagentTask.worktreeId)
-          : undefined
-        setInspector({
-          kind: "subagent",
-          taskId: targetSubagentTask.id,
-          childThreadId: targetSubagentTask.childThreadId,
-          parentThreadId: targetSubagentTask.parentThreadId,
-          title: targetSubagentTask.title,
-          workspaceId: targetSubagentTask.workspaceId,
-          channelId,
-          ...(taskWorktree?.path ? { worktreePath: taskWorktree.path } : {}),
-        })
-      }
+    if (targetSubagentTask) {
+      const taskWorktree = targetSubagentTask.worktreeId
+        ? worktrees.find((wt) => wt.id === targetSubagentTask.worktreeId)
+        : undefined
+      setInspector({
+        kind: "subagent",
+        taskId: targetSubagentTask.id,
+        childThreadId: targetSubagentTask.childThreadId,
+        parentThreadId: targetSubagentTask.parentThreadId,
+        title: targetSubagentTask.title,
+        workspaceId: targetSubagentTask.workspaceId,
+        channelId,
+        ...(taskWorktree?.path ? { worktreePath: taskWorktree.path } : {}),
+      })
     }
   }
 
@@ -432,12 +408,6 @@ export function ResizableInspector({
 
   const visibleTabs = ui?.visibleInspectorTabs() ?? []
   const railTabs: RailTabItem[] = [
-    {
-      order: 50,
-      value: "files",
-      label: t.filesDrawer.tabLabel,
-      iconKind: "files",
-    },
     ...(hasSubagentContext
       ? [
           {
@@ -556,8 +526,7 @@ export function ResizableInspector({
 
       <aside className="flex h-full min-w-0 flex-1 overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {!activePluginTab?.customHeader &&
-          !(currentTabValue === "files" && workspaceId) ? (
+          {!activePluginTab?.customHeader ? (
             <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="inline-flex shrink-0 items-center text-ink-secondary">
@@ -606,44 +575,16 @@ export function ResizableInspector({
           ) : null}
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            {workspaceId && (
-              <Activity
-                mode={currentTabValue === "files" ? "visible" : "hidden"}
-              >
-                <FilesDrawer
-                  embedded
-                  workspaceId={workspaceId}
-                  threadId={threadId}
-                  initialFilePath={
-                    inspector?.kind === "files" ? inspector.filePath : undefined
-                  }
-                  initialLine={
-                    inspector?.kind === "files" ? inspector.line : undefined
-                  }
-                  onClose={onClose}
-                />
-              </Activity>
-            )}
             {inspectorTabs.map((tab) => (
               <PluginInspectorPane
-                key={tab.id}
+                key={`${tab.id}:${Boolean(tab.keepAlive)}`}
                 tab={tab}
                 selection={
                   pluginInspector?.tabId === tab.id ? pluginInspector : null
                 }
               />
             ))}
-            {activePluginTab || !inspector ? null : inspector?.kind ===
-              "files" ? (
-              workspaceId ? null : (
-                <div
-                  data-testid="inspector-files-panel"
-                  className="flex flex-1 items-center justify-center px-4 text-center text-[12.5px] text-ink-muted"
-                >
-                  {t.filesDrawer.noFileSelected}
-                </div>
-              )
-            ) : (
+            {activePluginTab || !inspector ? null : (
               <SubagentDrawer
                 channelId={inspector.channelId ?? channelId}
                 childThreadId={inspector.childThreadId}

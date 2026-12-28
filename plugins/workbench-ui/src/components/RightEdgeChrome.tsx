@@ -12,6 +12,7 @@ import {
 } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isSubagentThread } from "../lib/project-helpers.js"
+import { resolveInspectorTab } from "../lib/resource-registry.js"
 import { Button } from "../primitives/Button.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
@@ -34,7 +35,6 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     sidebarMode,
     hydrated,
     inspector,
-    openDiff,
     setInspector,
     lastInspectorKind,
   } = useApp()
@@ -47,7 +47,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   const tabs = useUiSlots(ui, "inspectorTab").filter(
     (tab) => !tab.isVisible || (snapshot && tab.isVisible(snapshot)),
   )
-  const firstTab = tabs[0]
+  const firstTab = tabs.find((tab) => tab.canOpen?.("") !== false)
   const pluginInspector = usePluginInspector()
   // getActive() may read panel state changed outside React by a keybinding.
   useSyncExternalStore(
@@ -59,6 +59,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
+  const tasks = useStore(stores.delegatedTask)
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
 
@@ -110,10 +111,12 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     }
   }
 
-  const showInspectorToggle =
-    (isThreadRoute && activeThreadId !== undefined) ||
-    !!firstTab ||
-    !!pluginInspector
+  const subagent = activeThreadId
+    ? tasks
+        .filter((task) => task.parentThreadId === activeThreadId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+    : undefined
+  const showInspectorToggle = inspectorOpen || !!firstTab || !!subagent
   const chrome = useRef<HTMLDivElement>(null)
   const extraButtons = compact
     ? 0
@@ -135,31 +138,28 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
       setInspector(null)
       return
     }
-    if (!activeThreadId || !channelId || !workspaceId) {
-      if (firstTab) ui?.inspector.openTab(firstTab.id)
-      return
-    }
-    if (
-      lastInspectorKind === "files" ||
-      !inspectPath ||
-      !tabs.some((tab) => tab.kind === "diff")
-    ) {
-      setInspector({
-        kind: "files",
+    const tab =
+      (lastInspectorKind && resolveInspectorTab(tabs, "", lastInspectorKind)) ||
+      firstTab
+    if (tab) {
+      ui?.inspector.openTab(tab.kind || tab.id, {
         workspaceId,
         channelId,
         threadId: activeThreadId,
         worktreePath: inspectPath,
+        title: inspectorTitle,
       })
-      return
+    } else if (subagent) {
+      setInspector({
+        kind: "subagent",
+        taskId: subagent.id,
+        childThreadId: subagent.childThreadId,
+        parentThreadId: subagent.parentThreadId,
+        title: subagent.title,
+        workspaceId: subagent.workspaceId,
+        channelId,
+      })
     }
-    openDiff({
-      worktreePath: inspectPath,
-      title: inspectorTitle,
-      threadId: activeThreadId,
-      workspaceId,
-      channelId,
-    })
   }
 
   function handleToggleSettings() {

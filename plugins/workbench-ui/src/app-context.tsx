@@ -188,7 +188,15 @@ export interface AppContextValue {
     workspaceId?: string
     channelId?: string
   }) => void
-  lastInspectorKind: "diff" | "files"
+  openFiles: (params: {
+    workspaceId?: string
+    threadId?: string
+    channelId?: string
+    worktreePath?: string
+    filePath: string
+    line?: number
+  }) => void
+  lastInspectorKind: string | null
   commandMenuOpen: boolean
   setCommandMenuOpen: (open: boolean) => void
   toast: ToastController
@@ -392,8 +400,8 @@ export function AppProvider({
     persistStreamWidth(normalized)
   }, [])
   const [inspector, setInspectorState] = useState<InspectorState>(null)
-  const [lastInspectorKind, setLastInspectorKind] = useState<"diff" | "files">(
-    "diff",
+  const [lastInspectorKind, setLastInspectorKind] = useState<string | null>(
+    null,
   )
   const [commandMenuOpen, setCommandMenuOpen] = useState(false)
   // Route lives in the shared NavService when one is supplied (plugin
@@ -456,7 +464,20 @@ export function AppProvider({
 
   const openDiff = useCallback(
     (params: Parameters<AppContextValue["openDiff"]>[0]) => {
-      ui?.inspector.openTab("diff", params)
+      ui?.inspector.openResource(
+        `heph://diff/${encodeURIComponent(params.worktreePath)}`,
+        params,
+      )
+    },
+    [ui],
+  )
+
+  const openFiles = useCallback(
+    ({ filePath, ...params }: Parameters<AppContextValue["openFiles"]>[0]) => {
+      ui?.inspector.openResource(`heph://file/${filePath}`, {
+        path: filePath,
+        ...params,
+      })
     },
     [ui],
   )
@@ -464,24 +485,21 @@ export function AppProvider({
   // Plugin actions and rail clicks can also replace a built-in inspector.
   useLayoutEffect(() => {
     if (!ui) return
-    return ui.inspector.subscribe(() => {
+    const syncSelection = () => {
       const selection = ui.inspector.getState()
       if (!selection) return
       setInspectorState(null)
-      if (
-        ui
-          .get("inspectorTab")
-          .some((tab) => tab.id === selection.tabId && tab.kind === "diff")
-      )
-        setLastInspectorKind("diff")
-    })
+      const tab = ui
+        .get("inspectorTab")
+        .find((tab) => tab.id === selection.tabId)
+      setLastInspectorKind(tab?.kind || selection.tabId)
+    }
+    syncSelection()
+    return ui.inspector.subscribe(syncSelection)
   }, [ui])
 
   const setInspector = useCallback(
     (next: InspectorState) => {
-      if (next?.kind === "files") {
-        setLastInspectorKind(next.kind)
-      }
       ui?.inspector.close()
       setInspectorState(next)
     },
@@ -527,6 +545,7 @@ export function AppProvider({
       inspector,
       setInspector,
       openDiff,
+      openFiles,
       lastInspectorKind,
       commandMenuOpen,
       setCommandMenuOpen,
@@ -562,6 +581,7 @@ export function AppProvider({
       inspector,
       setInspector,
       openDiff,
+      openFiles,
       lastInspectorKind,
       commandMenuOpen,
       resolvedToast,

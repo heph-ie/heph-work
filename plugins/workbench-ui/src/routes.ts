@@ -19,25 +19,13 @@ export type MainRoute =
   | { kind: "settings-daemon" }
   | { kind: "settings-acp-agents" }
 
-export type InspectorState =
-  | {
-      kind: "files"
-      title?: string
-      workspaceId: string
-      channelId?: string
-      threadId?: string
-      worktreePath?: string
-      filePath?: string
-      line?: number
-    }
-  | {
-      kind: "subagent"
-      taskId: string
-      childThreadId: string
-      parentThreadId: string
-      title: string
-      workspaceId?: string
-      channelId?: string
-      worktreePath?: string
-    }
-  | null
+export type InspectorState = {
+  kind: "subagent"
+  taskId: string
+  childThreadId: string
+  parentThreadId: string
+  title: string
+  workspaceId?: string
+  channelId?: string
+  worktreePath?: string
+} | null

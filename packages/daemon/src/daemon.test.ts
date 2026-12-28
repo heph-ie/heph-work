@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process"
 import { once } from "node:events"
 import {
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,7 +14,7 @@ import {
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
-import { PassThrough } from "node:stream"
+import { PassThrough, Readable } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { defaultProfilesDir, type HostContext, rootContext } from "@heph/kernel"
 import {
@@ -849,24 +849,31 @@ function pluginFixture(
 }
 
 describe("bundled profile assembly", () => {
+  async function startBundled(profile: "desktop" | "web" | "headless") {
+    const homeDir = tmpDir("profile-home-")
+    const profilesDir = defaultProfilesDir()
+    return startTestDaemon({
+      profile,
+      profilesDir,
+      homeDir,
+      baselinePlugins: Object.fromEntries(
+        CORE_PLUGIN_IDS.map((id) => [id, { enabled: true }]),
+      ),
+      ...(await resolveEnabledPlugins(homeDir, profile, profilesDir)),
+    })
+  }
+
   it.each(["headless", "web", "desktop"] as const)(
     "loads only the expected bundled plugins for %s",
     async (profile) => {
-      const homeDir = tmpDir("profile-home-")
-      const profilesDir = defaultProfilesDir()
-      const daemon = await startTestDaemon({
-        profile,
-        profilesDir,
-        homeDir,
-        baselinePlugins: Object.fromEntries(
-          CORE_PLUGIN_IDS.map((id) => [id, { enabled: true }]),
-        ),
-        ...(await resolveEnabledPlugins(homeDir, profile, profilesDir)),
-      })
+      const daemon = await startBundled(profile)
       const withUi = profile !== "headless"
-      const expected = withUi
-        ? [...CORE_PLUGIN_IDS, "heph.terminal", "heph.skills", "heph.git-diff"]
-        : CORE_PLUGIN_IDS
+      const clients = withUi
+        ? ["heph.terminal", "heph.git-diff", "heph.files"]
+        : []
+      if (profile === "desktop") clients.push("heph.open-in")
+      const expected = [...CORE_PLUGIN_IDS, ...clients]
+      if (withUi) expected.push("heph.skills")
       expect(daemon.ctx.plugins?.map(({ id }) => id).sort()).toEqual(
         [...expected].sort(),
       )
@@ -896,26 +903,100 @@ describe("bundled profile assembly", () => {
         if (!withUi)
           expect((await rpcCall(daemon, method)).error?.code).toBe(-32601)
       }
-      const diff = "/api/client-plugins/heph.git-diff/dist"
-      const terminal = "/api/client-plugins/heph.terminal/dist"
       expect(await rpc(daemon, "plugin.clientEntries")).toEqual(
-        withUi
-          ? [
-              {
-                id: "heph.terminal",
-                url: `${terminal}/client.js`,
-                styles: [`${terminal}/client.css`],
-              },
-              {
-                id: "heph.git-diff",
-                url: `${diff}/client.js`,
-                styles: [`${diff}/client.css`],
-              },
-            ]
-          : [],
+        clients.map((id) => {
+          const base = `/api/client-plugins/${id}/dist`
+          return {
+            id,
+            url: `${base}/client.js`,
+            styles: [`${base}/client.css`],
+          }
+        }),
       )
+      const root = tmpDir("files-")
+      writeFileSync(path.join(root, "notes.txt"), "hello")
+      const { workspaceId } = createGraph(daemon.store, root)
+      const file = { workspaceId, path: "notes.txt" }
+      if (withUi) {
+        expect(
+          await rpc(daemon, "workspace.listDir", { workspaceId }),
+        ).toMatchObject([{ path: file.path, kind: "file" }])
+        expect(await rpc(daemon, "workspace.readFile", file)).toMatchObject({
+          content: "hello",
+        })
+      } else {
+        for (const method of [
+          "workspace.listDir",
+          "workspace.readFile",
+          "workspace.listFiles",
+        ]) {
+          expect((await rpcCall(daemon, method, file)).error?.code).toBe(-32601)
+        }
+        const preview = await fetch(
+          `${daemon.url}/api/workspace-file?${new URLSearchParams(file)}`,
+          {
+            headers: { authorization: `Bearer ${daemon.token}` },
+          },
+        )
+        expect(preview.status).toBe(404)
+      }
+      const listApps = "workspace.listExternalApps"
+      if (profile === "desktop") {
+        expect(await rpc(daemon, listApps)).toMatchObject(
+          ["finder", "terminal", "zed", "vscode", "cursor"].map((id) => ({
+            id,
+          })),
+        )
+      } else {
+        expect((await rpcCall(daemon, listApps)).error?.code).toBe(-32601)
+        expect(
+          (await rpcCall(daemon, "workspace.openIn", file)).error?.code,
+        ).toBe(-32601)
+      }
     },
   )
+
+  it("serves sandboxed workspace previews with byte ranges and confines paths", async () => {
+    const daemon = await startBundled("web")
+    const parent = tmpDir("preview-")
+    const root = path.join(parent, "repo")
+    mkdirSync(root)
+    const { workspaceId } = createGraph(daemon.store, root)
+    const svg = "<svg></svg>"
+    writeFileSync(path.join(root, "icon.svg"), svg)
+    const outside = path.join(parent, "private.svg")
+    writeFileSync(outside, "private")
+    symlinkSync(outside, path.join(root, "escape.svg"))
+    const get = (name: string, range?: string) => {
+      const query = new URLSearchParams({ workspaceId, path: name })
+      return fetch(`${daemon.url}/api/workspace-file?${query}`, {
+        headers: {
+          authorization: `Bearer ${daemon.token}`,
+          ...(range ? { range } : {}),
+        },
+      })
+    }
+    const full = await get("icon.svg")
+    expect(full.status).toBe(200)
+    expect(full.headers.get("accept-ranges")).toBe("bytes")
+    expect(full.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(full.headers.get("content-security-policy")).toContain("sandbox")
+    expect(await full.text()).toBe(svg)
+    const partial = await get("icon.svg", "bytes=0-3")
+    expect(partial.status).toBe(206)
+    expect(partial.headers.get("content-range")).toBe(`bytes 0-3/${svg.length}`)
+    expect(await partial.text()).toBe("<svg")
+    const invalid = await get("icon.svg", "bytes=99-")
+    expect(invalid.status).toBe(416)
+    expect(invalid.headers.get("content-range")).toBe(`bytes */${svg.length}`)
+    for (const name of [
+      "../private.svg",
+      "escape.svg",
+      path.join(root, "icon.svg"),
+    ]) {
+      expect([400, 403]).toContain((await get(name)).status)
+    }
+  })
 })
 
 describe("daemon plugin management", () => {
@@ -1059,6 +1140,73 @@ describe("daemon plugin management", () => {
     },
   )
 
+  it("serves the supplied handle and closes it on every response and failure", async () => {
+    const daemon = await startTestDaemon()
+    const close = vi.fn(async () => {})
+    const content = Buffer.from("sample")
+    let failure = ""
+    const fileHandle = {
+      async stat() {
+        if (failure === "stat") throw new Error("stat failed")
+        return { size: content.length, isFile: () => true }
+      },
+      createReadStream({ start = 0, end = content.length - 1 } = {}) {
+        if (failure === "create") throw new Error("create failed")
+        if (failure === "stream") {
+          return Readable.from(
+            (async function* () {
+              yield content.subarray(0, 1)
+              throw new Error("read failed")
+            })(),
+          )
+        }
+        return Readable.from(content.subarray(start, end + 1))
+      },
+      close,
+    }
+    for (const method of ["GET", "HEAD"]) {
+      daemon.ctx.http.register({
+        method,
+        path: "/handle",
+        handler: () => ({ status: 200, fileHandle, filePath: "/missing" }),
+      })
+    }
+    const request = (range?: string, method = "GET") =>
+      fetch(daemon.url + "/handle", {
+        method,
+        headers: {
+          authorization: `Bearer ${daemon.token}`,
+          ...(range ? { range } : {}),
+        },
+      })
+    for (const [range, method, status, body, length, contentRange] of [
+      [undefined, "GET", 200, "sample", "6", null],
+      ["bytes=1-3", "GET", 206, "amp", "3", "bytes 1-3/6"],
+      ["bytes=6-", "GET", 416, "", "0", "bytes */6"],
+      [undefined, "HEAD", 200, "", "6", null],
+    ] as const) {
+      const response = await request(range, method)
+      expect(response.status).toBe(status)
+      expect(response.headers.get("accept-ranges")).toBe("bytes")
+      expect(response.headers.get("content-length")).toBe(length)
+      expect(response.headers.get("content-range")).toBe(contentRange)
+      expect(await response.text()).toBe(body)
+      await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1))
+      close.mockClear()
+    }
+    failure = "stat"
+    expect((await request()).status).toBe(500)
+    expect(close).toHaveBeenCalledTimes(1)
+    failure = "create"
+    expect((await request()).status).toBe(500)
+    expect(close).toHaveBeenCalledTimes(2)
+    failure = "stream"
+    await expect(
+      request().then((response) => response.text()),
+    ).rejects.toThrow()
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(3))
+  })
+
   it("streams plugin chunks and serves byte ranges from files", async () => {
     const daemon = await startTestDaemon()
     const filePath = path.join(tmpDir("files-"), "sample")
@@ -1072,10 +1220,15 @@ describe("daemon plugin management", () => {
       path: "/chunks",
       handler: () => ({ status: 200, stream: chunks() }),
     })
+    const headers = {
+      "content-type": "text/plain",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    }
     daemon.ctx.http.register({
       method: "GET",
       path: "/file",
-      handler: () => ({ status: 200, filePath }),
+      handler: () => ({ status: 200, filePath, headers }),
     })
     const get = (url: string, range?: string) =>
       fetch(daemon.url + url, {
@@ -1096,6 +1249,20 @@ describe("daemon plugin management", () => {
     const invalid = await get("/file", "bytes=10-")
     expect(invalid.status).toBe(416)
     expect(invalid.headers.get("content-range")).toBe("bytes */10")
+    expect(await invalid.text()).toBe("")
+    for (const response of [full, partial, invalid]) {
+      for (const [key, value] of Object.entries(headers)) {
+        expect(response.headers.get(key)).toBe(value)
+      }
+    }
+    rmSync(filePath)
+    expect((await get("/file")).status).toBe(404)
+    if (constants.O_NOFOLLOW) {
+      const outside = path.join(tmpDir("outside-"), "secret")
+      writeFileSync(outside, "private")
+      symlinkSync(outside, filePath)
+      expect((await get("/file")).status).toBe(403)
+    }
   })
 
   it("closes the plugin stream when the client disconnects", async () => {
@@ -1992,7 +2159,7 @@ describe("@heph/daemon CORS allowOrigins", () => {
   })
 })
 
-describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
+describe("@heph/daemon workspace.resolveRoot & fs.listDirs", () => {
   async function rpc(
     daemon: DaemonHandle,
     method: string,
@@ -2041,149 +2208,6 @@ describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
       (await rpcCall(daemon, method, { workspaceId: "missing" })).error
         ?.message,
     ).toMatch(/workspace missing not found/)
-  })
-
-  it("workspace.listDir lists one level in natural order and contains symlinks", async () => {
-    const root = tmpDir("workspace-tree-")
-    for (const dir of ["src", "docs", ".git", "node_modules", "dist"]) {
-      mkdirSync(path.join(root, dir))
-    }
-    for (const file of [
-      "src/index.ts",
-      "A10.ts",
-      "a2.ts",
-      ".DS_Store",
-      "Thumbs.db",
-    ]) {
-      writeFileSync(path.join(root, file), "")
-    }
-    symlinkSync("src", path.join(root, "alias"), "dir")
-    symlinkSync("missing", path.join(root, "broken"), "dir")
-    symlinkSync(tmpDir("outside-"), path.join(root, "outside"), "dir")
-    const daemon = await startTestDaemon()
-    const { workspaceId } = createGraph(daemon.store, root)
-    const list = (path?: string) =>
-      rpc(daemon, "workspace.listDir", { workspaceId, path })
-    expect(await list()).toEqual([
-      { name: "alias", path: "alias", kind: "dir" },
-      { name: "docs", path: "docs", kind: "dir" },
-      { name: "src", path: "src", kind: "dir" },
-      { name: "a2.ts", path: "a2.ts", kind: "file" },
-      { name: "A10.ts", path: "A10.ts", kind: "file" },
-    ])
-    for (const dir of ["alias", "src"]) {
-      expect(await list(dir)).toEqual([
-        { name: "index.ts", path: `${dir}/index.ts`, kind: "file" },
-      ])
-    }
-    for (const path of ["..", "src/..", "outside"]) {
-      expect(
-        (await rpcCall(daemon, "workspace.listDir", { workspaceId, path }))
-          .error,
-      ).toBeDefined()
-    }
-  })
-
-  it("lists git files, ranks basename prefix matches first, honors thread repoPath, falls back on non-git dirs, and requires auth", async () => {
-    const repoDir = tmpDir("heph-git-files-")
-    execFileSync("git", ["init"], { cwd: repoDir })
-    mkdirSync(path.join(repoDir, "src"), { recursive: true })
-    mkdirSync(path.join(repoDir, "app-dir"), { recursive: true })
-    writeFileSync(path.join(repoDir, ".gitignore"), "ignored.log\n", "utf8")
-    writeFileSync(path.join(repoDir, "tracked.ts"), "export const a = 1\n")
-    writeFileSync(path.join(repoDir, "untracked.ts"), "export const b = 2\n")
-    writeFileSync(path.join(repoDir, "ignored.log"), "secret\n")
-    writeFileSync(path.join(repoDir, "src", "myapp.ts"), "")
-    writeFileSync(path.join(repoDir, "src", "app.ts"), "")
-    writeFileSync(path.join(repoDir, "app-dir", "index.ts"), "")
-    execFileSync("git", ["add", "tracked.ts"], { cwd: repoDir })
-
-    const nonGitDir = tmpDir("heph-non-git-files-")
-    mkdirSync(path.join(nonGitDir, "node_modules", "pkg"), { recursive: true })
-    mkdirSync(path.join(nonGitDir, ".git"), { recursive: true })
-    mkdirSync(path.join(nonGitDir, "src"), { recursive: true })
-    writeFileSync(path.join(nonGitDir, "node_modules", "pkg", "index.js"), "")
-    writeFileSync(path.join(nonGitDir, ".git", "config"), "")
-    writeFileSync(path.join(nonGitDir, "src", "main.ts"), "")
-
-    const daemon = await startTestDaemon()
-    const workspace = daemon.store.workspaces.create({
-      name: "files-ws",
-      rootPath: repoDir,
-    })
-    const agent = daemon.store.agents.create({
-      workspaceId: workspace.id,
-      name: "claude",
-      providerId: "claude-code",
-      permissionPolicy: "ask",
-    })
-    const channel = daemon.store.channels.create({
-      workspaceId: workspace.id,
-      kind: "channel",
-      name: "files",
-      leadAgentId: agent.id,
-      memberAgentIds: [agent.id],
-    })
-    const thread = daemon.store.threads.create({
-      channelId: channel.id,
-      workspaceId: workspace.id,
-      repoPath: nonGitDir,
-    })
-
-    const unauth = await fetch(`${daemon.url}/api/rpc`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "1",
-        method: "workspace.listFiles",
-        params: { workspaceId: workspace.id },
-      }),
-    })
-    expect(unauth.status).toBe(401)
-
-    const allGitFiles = (await rpc(daemon, "workspace.listFiles", {
-      workspaceId: workspace.id,
-      limit: 50,
-    })) as Array<{ path: string; name: string }>
-    const allPaths = allGitFiles.map((entry) => entry.path)
-    expect(allPaths).toContain("tracked.ts")
-    expect(allPaths).toContain("untracked.ts")
-    expect(allPaths).not.toContain("ignored.log")
-
-    const ranked = (await rpc(daemon, "workspace.listFiles", {
-      workspaceId: workspace.id,
-      query: "app",
-    })) as Array<{ path: string; name: string }>
-    expect(ranked.map((entry) => entry.path)).toEqual([
-      "src/app.ts",
-      "src/myapp.ts",
-      "app-dir/index.ts",
-    ])
-
-    const threadFiles = (await rpc(daemon, "workspace.listFiles", {
-      workspaceId: workspace.id,
-      threadId: thread.id,
-    })) as Array<{ path: string; name: string }>
-    expect(threadFiles).toEqual([{ path: "src/main.ts", name: "main.ts" }])
-    const scope = { workspaceId: workspace.id, threadId: thread.id }
-    expect(
-      await rpc(daemon, "workspace.listDir", { ...scope, path: "" }),
-    ).toEqual([{ name: "src", path: "src", kind: "dir" }])
-    expect(
-      await rpc(daemon, "workspace.readFile", {
-        ...scope,
-        path: "src/main.ts",
-      }),
-    ).toMatchObject({ kind: "text", content: "" })
-    writeFileSync(path.join(nonGitDir, "image.png"), "thread-image")
-    const image = (await rpc(daemon, "workspace.readFile", {
-      ...scope,
-      path: "image.png",
-    })) as { previewUrl: string }
-    const response = await fetch(daemon.url + image.previewUrl, {
-      headers: { authorization: `Bearer ${daemon.token}` },
-    })
-    expect(await response.text()).toBe("thread-image")
   })
 
   it("lists subdirectories with git detection, prefix filtering, parentPath, home expansion, and auth", async () => {
@@ -2777,102 +2801,6 @@ describe("daily driver RPCs", () => {
     expect(() => containedPath(root, "sub/../file")).toThrow("Invalid path")
   })
 
-  it("bounds UTF-8 reads and classifies image and binary previews", async () => {
-    const d = await startTestDaemon()
-    const dir = tmpDir("workspace-")
-    const { workspaceId } = createGraph(d.store, dir)
-    const read = (file: string) =>
-      rpc(d, "workspace.readFile", { workspaceId, path: file })
-    writeFileSync(path.join(dir, "test.ts"), "你好")
-    expect(await read("test.ts")).toMatchObject({
-      kind: "text",
-      size: 6,
-      language: "typescript",
-      content: "你好",
-      truncated: false,
-    })
-    const prefix = "a".repeat(512 * 1024 - 1)
-    writeFileSync(path.join(dir, "big"), `${prefix}你`)
-    expect(await read("big")).toMatchObject({
-      content: prefix,
-      truncated: true,
-    })
-    for (const file of ["a.zip", "unknown"]) {
-      writeFileSync(path.join(dir, file), file === "unknown" ? "a\0b" : "zip")
-      expect(await read(file)).toMatchObject({
-        kind: "binary",
-        previewUrl: expect.stringContaining(`path=${file}`),
-      })
-    }
-    const svg = "<svg><script/></svg>"
-    writeFileSync(path.join(dir, "a #.svg"), svg)
-    const preview = (await read("a #.svg")) as { previewUrl: string }
-    expect(preview).toMatchObject({
-      kind: "image",
-      mimeType: "image/svg+xml",
-      previewUrl: expect.stringContaining("path=a+%23.svg"),
-    })
-    const url = d.url + preview.previewUrl
-    expect((await fetch(url)).status).toBe(401)
-    const res = await fetch(url, {
-      headers: { authorization: `Bearer ${d.token}` },
-    })
-    expect(res.headers.get("content-type")).toBe("image/svg+xml")
-    expect(res.headers.get("content-security-policy")).toBe(
-      "default-src 'none'; sandbox",
-    )
-    expect(res.headers.get("x-content-type-options")).toBe("nosniff")
-    expect(await res.text()).toBe(svg)
-  })
-  it("restricts launches and both file endpoints to the workspace", async () => {
-    const launchExternalApp = vi.fn(async () => {})
-    const d = await startTestDaemon({ launchExternalApp })
-    const dir = tmpDir("workspace-")
-    const { workspaceId } = createGraph(d.store, dir)
-    const outside = path.join(tmpDir("outside-"), "secret")
-    writeFileSync(outside, "secret")
-    symlinkSync(outside, path.join(dir, "link"))
-    const file = "some $(echo foo).txt"
-    writeFileSync(path.join(dir, file), "ok")
-    const apps = (await rpc(d, "workspace.listExternalApps")) as {
-      id: string
-    }[]
-    expect(apps.map((a) => a.id).sort()).toEqual([
-      "cursor",
-      "finder",
-      "terminal",
-      "vscode",
-      "zed",
-    ])
-    await rpc(d, "workspace.openIn", { workspaceId, app: "finder" })
-    await rpc(d, "workspace.openIn", { workspaceId, app: "zed", path: file })
-    expect(launchExternalApp).toHaveBeenCalledWith("finder", realpathSync(dir))
-    expect(launchExternalApp).toHaveBeenCalledWith(
-      "zed",
-      realpathSync(path.join(dir, file)),
-    )
-    expect(
-      (await rpcCall(d, "workspace.openIn", { workspaceId, app: "sh" })).error,
-    ).toBeDefined()
-    for (const input of [
-      "link",
-      outside,
-      path.relative(dir, outside),
-      `sub/../${file}`,
-    ]) {
-      const params = { workspaceId, path: input }
-      for (const method of ["workspace.openIn", "workspace.readFile"])
-        expect(
-          (await rpcCall(d, method, { ...params, app: "zed" })).error,
-        ).toBeDefined()
-      const response = await fetch(
-        `${d.url}/api/workspace-file?${new URLSearchParams(params)}`,
-        { headers: { authorization: `Bearer ${d.token}` } },
-      )
-      expect(response.status).toBe(404)
-    }
-    expect(launchExternalApp).toHaveBeenCalledTimes(2)
-  })
   it("searches stored messages within a workspace", async () => {
     const d = await startTestDaemon()
     const { workspaceId, threadId } = createGraph(d.store)

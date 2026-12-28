@@ -1,3 +1,5 @@
+import type { HephClientContext } from "@heph/plugin-sdk/client"
+import { isImeCompositionKey } from "@heph/ui"
 import {
   AtSign,
   ChevronDown,
@@ -16,21 +18,83 @@ import {
   Search,
   X,
 } from "lucide-react"
-import { useCallback, useEffect, useRef, useState } from "react"
-import { useApp } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
-import { renderMarkdown } from "../lib/markdown.js"
-import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
-import type { WorkspaceDirEntry, WorkspaceFileContent } from "../rpc-client.js"
-import { OpenInMenu } from "./OpenInMenu.js"
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
+import { renderMarkdown } from "./markdown.js"
+import { FileActions, FilePreview } from "./slots.js"
+
+type WorkspaceDirEntry = {
+  name: string
+  path: string
+  kind: "dir" | "file"
+}
+
+type WorkspaceFileContent =
+  | {
+      path: string
+      size: number
+      kind: "text"
+      language: string
+      content: string
+      truncated: boolean
+    }
+  | {
+      path: string
+      size: number
+      kind: "image"
+      mimeType: string
+      previewUrl: string
+    }
+  | {
+      path: string
+      size: number
+      kind: "binary"
+      mimeType: string
+      previewUrl: string
+    }
+const messages = {
+  en: {
+    closeTab: "Close tab",
+    tabLabel: "Files",
+    filterPlaceholder: "Filter files…",
+    empty: "No files",
+    loading: "Loading files…",
+    truncatedNotice: "Preview truncated. Open the file to see all content.",
+    binaryNotice: "Preview unavailable for binary files.",
+    insertPath: "Insert path into chat",
+    copyPath: "Copy path",
+    sizeBytes: (n: number) => `${n} bytes`,
+    refresh: "Refresh",
+    requestFailed: "Request failed",
+    copiedToClipboard: "Copied to clipboard",
+  },
+  "zh-CN": {
+    closeTab: "关闭标签页",
+    tabLabel: "文件",
+    filterPlaceholder: "筛选文件…",
+    empty: "暂无文件",
+    loading: "正在加载文件…",
+    truncatedNotice: "预览已截断，打开文件可查看完整内容。",
+    binaryNotice: "无法预览二进制文件。",
+    insertPath: "将路径插入对话",
+    copyPath: "复制路径",
+    sizeBytes: (n: number) => `${n} 字节`,
+    refresh: "刷新",
+    requestFailed: "请求失败",
+    copiedToClipboard: "已复制到剪贴板",
+  },
+}
 
 interface Props {
+  ctx: HephClientContext
   workspaceId: string
   threadId?: string
-  initialFilePath?: string
-  initialLine?: number
-  embedded?: boolean
-  onClose?: () => void
+  locale: keyof typeof messages
 }
 
 function sizeLabel(bytes: number) {
@@ -66,13 +130,63 @@ function Source({ content, line }: { content: string; line?: number }) {
     </pre>
   )
 }
-export function FilesDrawer(props: Props) {
-  return (
-    <BrowserPane
-      key={JSON.stringify([props.workspaceId, props.threadId])}
-      {...props}
-    />
+type Selection = ReturnType<HephClientContext["inspector"]["getState"]>
+
+export function FilesDrawer({
+  ctx,
+  params,
+}: {
+  ctx: HephClientContext
+  params?: Record<string, unknown>
+}) {
+  const { workbench, inspector } = ctx
+  const workspaceId = useSyncExternalStore(
+    workbench.subscribe,
+    () => workbench.getSnapshot().activeWorkspaceId,
   )
+  const threadId =
+    useSyncExternalStore(
+      workbench.subscribe,
+      () => workbench.getSnapshot().activeThreadId,
+    ) ?? undefined
+  const locale = useSyncExternalStore(
+    workbench.subscribe,
+    () => workbench.getSnapshot().locale,
+  )
+  const selection = useSyncExternalStore(
+    inspector.subscribe,
+    inspector.getState,
+  )
+  // Consume each selection once so a workspace switch cannot replay a stale path.
+  const consumed = useRef<typeof selection | undefined>(undefined)
+  useEffect(() => {
+    if (!workspaceId) consumed.current = selection
+  }, [workspaceId, selection])
+  return workspaceId ? (
+    <BrowserPane
+      key={JSON.stringify([workspaceId, threadId])}
+      ctx={ctx}
+      workspaceId={workspaceId}
+      threadId={threadId}
+      locale={locale}
+      selection={selection}
+      consumed={consumed}
+      params={params}
+    />
+  ) : null
+}
+
+function resourcePath(uri: unknown) {
+  const prefix = "heph://file/"
+  if (typeof uri !== "string" || !uri.startsWith(prefix)) return
+  const [path] = uri.slice(prefix.length).split(/[?#]/, 1)
+  if (!path) return
+  try {
+    return decodeURIComponent(path).replace(/^\/+/, "")
+  } catch {
+    // Ignore malformed percent escapes from external resource links.
+    return
+  }
 }
 
 type FileTab = { path: string; line?: number }
@@ -90,8 +204,11 @@ function FileIcon({ name }: { name: string }) {
   return <Icon aria-hidden size={14} className="shrink-0 text-ink-muted" />
 }
 
-function useDirectoryTree(workspaceId: string, threadId?: string) {
-  const { client } = useApp()
+function useDirectoryTree(
+  client: HephClientContext["rpc"],
+  workspaceId: string,
+  threadId?: string,
+) {
   const [expandedDirs, setExpandedDirs] = useState(new Set<string>())
   const [dirCache, setDirCache] = useState<Record<string, WorkspaceDirEntry[]>>(
     {},
@@ -104,16 +221,22 @@ function useDirectoryTree(workspaceId: string, threadId?: string) {
     for (const path of ["", ...expandedDirs]) {
       if (pending.has(path)) continue
       pending.add(path)
-      client.workspaceListDir({ workspaceId, threadId, path }).then(
-        (entries) => {
-          if (pending === requested.current)
-            setDirCache((cache) => ({ ...cache, [path]: entries }))
-        },
-        (reason) => {
-          if (pending === requested.current)
-            setErrors((errors) => ({ ...errors, [path]: String(reason) }))
-        },
-      )
+      client
+        .call<WorkspaceDirEntry[]>("workspace.listDir", {
+          workspaceId,
+          threadId,
+          path,
+        })
+        .then(
+          (entries) => {
+            if (pending === requested.current)
+              setDirCache((cache) => ({ ...cache, [path]: entries }))
+          },
+          (reason) => {
+            if (pending === requested.current)
+              setErrors((errors) => ({ ...errors, [path]: String(reason) }))
+          },
+        )
     }
   }, [client, workspaceId, threadId, expandedDirs])
 
@@ -134,12 +257,18 @@ function useDirectoryTree(workspaceId: string, threadId?: string) {
 function BrowserPane({
   workspaceId,
   threadId,
-  initialFilePath,
-  initialLine,
-  embedded,
-}: Props) {
-  const { client, t } = useApp()
-  const labels = t.filesDrawer
+  selection,
+  consumed,
+  params,
+  ctx,
+  locale,
+}: Props & {
+  selection: Selection
+  consumed: React.RefObject<Selection | undefined>
+  params?: Record<string, unknown>
+}) {
+  const client = ctx.rpc
+  const labels = messages[locale]
   const [openTabs, setOpenTabs] = useState<FileTab[]>([])
   const [selected, setSelected] = useState<string>()
   const activeTab = openTabs.find((tab) => tab.path === selected)
@@ -155,8 +284,20 @@ function BrowserPane({
   }, [])
 
   useEffect(() => {
-    if (initialFilePath) openFile(initialFilePath, initialLine)
-  }, [initialFilePath, initialLine, openFile])
+    if (consumed.current === selection) return
+    const first = consumed.current === undefined
+    consumed.current = selection
+    if (
+      selection &&
+      selection.tabId !== "heph.files/files" &&
+      selection.tabId !== "files"
+    )
+      return
+    const target = selection?.params ?? (first ? params : undefined)
+    const path = target?.path ?? target?.filePath ?? resourcePath(target?.uri)
+    if (typeof path === "string" && path)
+      openFile(path, typeof target?.line === "number" ? target.line : undefined)
+  }, [selection, consumed, params, openFile])
 
   useEffect(() => {
     if (selected)
@@ -173,7 +314,7 @@ function BrowserPane({
     setOpenTabs(openTabs.filter((_, i) => i !== index))
   }
 
-  const tree = useDirectoryTree(workspaceId, threadId)
+  const tree = useDirectoryTree(client, workspaceId, threadId)
 
   function renderDirectory(path: string, depth: number): React.ReactNode {
     const entries = Object.hasOwn(tree.dirCache, path)
@@ -352,16 +493,17 @@ function BrowserPane({
             )
           })}
         </div>
-        {embedded ? (
-          <div
-            aria-hidden="true"
-            className="w-[74px] shrink-0"
-            style={{ marginRight: "var(--heph-edge-extra, 0px)" }}
-          />
-        ) : null}
+
+        <div
+          aria-hidden="true"
+          className="w-[74px] shrink-0"
+          style={{ marginRight: "var(--heph-edge-extra, 0px)" }}
+        />
       </header>
       {activeTab ? (
         <Preview
+          ctx={ctx}
+          locale={locale}
           key={JSON.stringify([activeTab.path, activeTab.line])}
           workspaceId={workspaceId}
           threadId={threadId}
@@ -399,19 +541,22 @@ function BrowserPane({
             </label>
             <button
               type="button"
-              aria-label={t.refresh}
-              title={t.refresh}
+              aria-label={labels.refresh}
+              title={labels.refresh}
               className={actionStyle}
               onClick={tree.refresh}
               hidden={!!query.trim()}
             >
               <RefreshCw aria-hidden size={14} />
             </button>
-            <OpenInMenu
-              threadId={threadId}
-              workspaceId={workspaceId}
-              compact
-              testId="files-open-in-menu"
+            <FileActions
+              ctx={ctx}
+              target={{
+                workspaceId,
+                threadId,
+                compact: true,
+                testId: "files-open-in-menu",
+              }}
             />
           </div>
           <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-2.5">
@@ -460,31 +605,34 @@ const actionStyle =
   "inline-flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-hover aria-pressed:bg-accent-soft"
 
 function Preview({
+  ctx,
+  locale,
   workspaceId,
   threadId,
   path,
   line,
-}: {
-  workspaceId: string
-  threadId?: string
-  path: string
-  line?: number
-}) {
-  const { client, t, toast } = useApp()
-  const labels = t.filesDrawer
+}: Props & FileTab) {
+  const { rpc: client, toast } = ctx
+  const labels = messages[locale]
   const [file, setFile] = useState<WorkspaceFileContent>()
   const [error, setError] = useState("")
   const [markdown, setMarkdown] = useState(false)
   useEffect(() => {
     let active = true
-    client.workspaceReadFile({ workspaceId, threadId, path }).then(
-      (result) => {
-        if (active) setFile(result)
-      },
-      (reason) => {
-        if (active) setError(String(reason))
-      },
-    )
+    client
+      .call<WorkspaceFileContent>("workspace.readFile", {
+        workspaceId,
+        threadId,
+        path,
+      })
+      .then(
+        (result) => {
+          if (active) setFile(result)
+        },
+        (reason) => {
+          if (active) setError(String(reason))
+        },
+      )
     return () => {
       active = false
     }
@@ -492,9 +640,9 @@ function Preview({
   async function copyPath() {
     try {
       await navigator.clipboard.writeText(path)
-      toast.show({ title: t.copiedToClipboard, tone: "done" })
+      toast.show({ title: labels.copiedToClipboard, tone: "done" })
     } catch {
-      toast.show({ title: t.requestFailed, tone: "fail" })
+      toast.show({ title: labels.requestFailed, tone: "fail" })
     }
   }
   return (
@@ -535,7 +683,13 @@ function Preview({
           className={actionStyle}
           aria-label={labels.insertPath}
           title={labels.insertPath}
-          onClick={() => dispatchInsertComposerQuote(`@${path} `)}
+          onClick={() =>
+            void ctx.actions
+              .invoke("composer.insertText", { text: `@${path} ` })
+              .catch(() =>
+                toast.show({ title: labels.requestFailed, tone: "fail" }),
+              )
+          }
         >
           <AtSign size={14} />
         </button>
@@ -548,44 +702,55 @@ function Preview({
         >
           <Copy size={14} />
         </button>
-        <OpenInMenu
-          threadId={threadId}
-          workspaceId={workspaceId}
-          path={path}
-          compact
+        <FileActions
+          ctx={ctx}
+          target={{ workspaceId, threadId, path, compact: true }}
         />
       </div>
       {!file ? (
         <p className="break-words p-3">{error || labels.loading}</p>
-      ) : file.kind === "image" ? (
-        <div className="grid min-h-0 flex-1 place-items-center overflow-auto p-3">
-          <img
-            className="max-h-full max-w-full object-contain"
-            alt={path}
-            src={client.resourceUrl(file.previewUrl)}
-          />
-        </div>
-      ) : file.kind === "binary" ? (
-        <div className="m-3 flex flex-col items-center gap-2 overflow-auto rounded-lg bg-subtle p-4 text-center">
-          <FileBox size={24} />
-          {labels.binaryNotice}
-          <span className="text-ink-muted">{file.mimeType}</span>
-        </div>
       ) : (
-        <>
-          {file.truncated && (
-            <p className="bg-subtle px-3 py-1.5 text-ink-muted">
-              {labels.truncatedNotice}
-            </p>
-          )}
-          {markdown ? (
-            <div className="min-h-0 flex-1 overflow-auto p-3">
-              {renderMarkdown(file.content, [])}
+        <FilePreview
+          ctx={ctx}
+          target={{ workspaceId, threadId, path, line, file }}
+        >
+          {file.kind === "image" ? (
+            <div className="grid min-h-0 flex-1 place-items-center overflow-auto p-3">
+              <img
+                className="max-h-full max-w-full object-contain"
+                alt={path}
+                src={ctx.resourceUrl(file.previewUrl)}
+              />
+            </div>
+          ) : file.kind === "binary" ? (
+            <div className="m-3 flex flex-col items-center gap-2 overflow-auto rounded-lg bg-subtle p-4 text-center">
+              <FileBox size={24} />
+              {labels.binaryNotice}
+              <span className="text-ink-muted">{file.mimeType}</span>
             </div>
           ) : (
-            <Source content={file.content} line={line} />
+            <>
+              {file.truncated && (
+                <p className="bg-subtle px-3 py-1.5 text-ink-muted">
+                  {labels.truncatedNotice}
+                </p>
+              )}
+              {markdown ? (
+                <div className="min-h-0 flex-1 overflow-auto p-3">
+                  {renderMarkdown(file.content, {
+                    ctx,
+                    workspaceId,
+                    threadId,
+                    path,
+                    locale,
+                  })}
+                </div>
+              ) : (
+                <Source content={file.content} line={line} />
+              )}
+            </>
           )}
-        </>
+        </FilePreview>
       )}
     </section>
   )

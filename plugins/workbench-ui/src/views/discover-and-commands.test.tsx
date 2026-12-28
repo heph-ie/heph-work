@@ -286,13 +286,6 @@ function renderShell() {
   kernel.nav.openThread({ channelId: "room" })
   const client = {
     call: vi.fn(async () => ({})),
-    workspaceListExternalApps: vi.fn(async () => []),
-    workspaceListDir: vi.fn(async () => []),
-    workspaceReadFile: vi.fn(async () => ({
-      kind: "text",
-      size: 4,
-      content: "Demo",
-    })),
     retry: vi.fn(),
   } as unknown as DaemonRpcClient
   render(
@@ -313,6 +306,7 @@ it("shares compact host chrome with an active overlay and restores the toolbar o
   vi.stubGlobal("__HEPH_DESKTOP__", { isDesktop: true, platform: "darwin" })
   const { ctx, shellLayout, ui } = renderShell()
   act(() => {
+    ui.register("inspectorTab", builtinFiles)
     ui.register("rightEdgeAction", {
       id: "logs",
       title: "Logs",
@@ -658,8 +652,35 @@ it("toggles a thread panel from chrome and a shortcut and retains its DOM in set
   })
 })
 
-it("routes workspace file events to extensions before the built-in file drawer", async () => {
+const builtinFiles = {
+  id: "builtin/files",
+  kind: "files",
+  priority: "builtin" as const,
+  order: 50,
+  title: "Files",
+  patterns: ["heph://file/**"],
+  customHeader: true,
+  keepAlive: true,
+  mount(node: HTMLElement, params?: Record<string, unknown>) {
+    node.textContent = `Files plugin: ${params?.path ?? "root"}`
+  },
+}
+
+it("routes workspace file events to extensions before the Files plugin", async () => {
   const { ctx } = renderShell()
+  act(() => {
+    ctx.ui.register("inspectorTab", {
+      ...builtinFiles,
+      mount(node, params) {
+        builtinFiles.mount(node, params)
+        return ctx.inspector.subscribe(() => {
+          const active = ctx.inspector.getState()
+          if (active?.tabId === builtinFiles.id)
+            builtinFiles.mount(node, active.params)
+        })
+      },
+    })
+  })
   const fiber = ctx.plugin((sub) => {
     sub.ui.register("inspectorTab", {
       id: "markdown",
@@ -677,7 +698,7 @@ it("routes workspace file events to extensions before the built-in file drawer",
   })
   const panel = within(screen.getByTestId("resizable-inspector"))
   panel.getByText("Preview README.md")
-  expect(panel.queryByRole("tree", { name: "Files" })).toBeNull()
+  expect(panel.queryByText(/Files plugin:/)).toBeNull()
   expect(ctx.inspector.getState()?.params).toMatchObject({
     uri: "heph://file/README.md",
     path: "README.md",
@@ -701,9 +722,58 @@ it("routes workspace file events to extensions before the built-in file drawer",
   await act(async () => {
     await ctx.actions.invoke("workspace.openFile", "README.md")
   })
-  const files = within(screen.getByTestId("inspector-files-panel"))
-  expect(files.getByTestId("files-tab-item").textContent).toContain("README.md")
-  expect(ctx.inspector.getState()).toBeNull()
+  screen.getByText("Files plugin: README.md")
+  expect(ctx.inspector.getState()).toMatchObject({
+    tabId: builtinFiles.id,
+    params: {
+      uri: "heph://file/README.md",
+      path: "README.md",
+      workspaceId: "ws",
+      channelId: "room",
+      threadId: "thread",
+    },
+  })
+})
+
+it("updates keepAlive inspector params without remounting", async () => {
+  const { ctx } = renderShell()
+  const cleanup = vi.fn()
+  const update = vi.fn()
+  const mount = vi.fn(() => {
+    const unsubscribe = ctx.inspector.subscribe(() =>
+      update(ctx.inspector.getState()?.params),
+    )
+    return () => {
+      unsubscribe()
+      cleanup()
+    }
+  })
+  const fiber = ctx.plugin((sub) => {
+    sub.ui.register("inspectorTab", {
+      id: "file-view",
+      title: "Files",
+      patterns: ["heph://file/**"],
+      keepAlive: true,
+      customHeader: true,
+      mount,
+    })
+  })
+  await act(async () => {
+    await fiber
+    ctx.inspector.openResource("heph://file/README.md", { path: "README.md" })
+  })
+  expect(mount).toHaveBeenCalledTimes(1)
+  const params = { path: "src/b.ts", line: 2 }
+  await act(async () => {
+    ctx.inspector.openResource("heph://file/src/b.ts", params)
+  })
+  expect(update).toHaveBeenCalledWith(expect.objectContaining(params))
+  expect(cleanup).not.toHaveBeenCalled()
+  expect(mount).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    await fiber.dispose()
+  })
+  expect(cleanup).toHaveBeenCalledTimes(1)
 })
 
 it("opens a plugin resource directly in the resizable inspector", async () => {
@@ -732,7 +802,7 @@ it("opens a plugin resource directly in the resizable inspector", async () => {
   })
 })
 
-it("scopes client styles to the plugin fiber", async () => {
+it("exposes slot updates and scopes client styles to the plugin fiber", async () => {
   const { loadClientPlugins } = await import("../main.js")
   const stores = createWorkbenchStores()
   stores.daemon.set((s) => ({ ...s, endpoint: { url: "http://localhost" } }))
@@ -745,7 +815,10 @@ it("scopes client styles to the plugin fiber", async () => {
         url: `data:text/javascript,${encodeURIComponent(`
           export default function apply(ctx) {
             ctx.ui.register("command", { id:"probe", label:"Probe", run(){} })
-            ctx.actions.register("probe", () => 7)
+            let actionId
+            ctx.ui.subscribe(() => { actionId = ctx.ui.list("fileAction")[0]?.id })
+            ctx.ui.register("fileAction", { id: "open", mount() {} })
+            ctx.actions.register("probe", () => actionId)
           }
         `)}`,
         styles: [style],
@@ -762,7 +835,7 @@ it("scopes client styles to the plugin fiber", async () => {
     )
   expect(link()?.href).toBe(`http://localhost${style}`)
   expect(kernel.ui.get("command")).toHaveLength(1)
-  expect(await kernel.actions.invoke("probe")).toBe(7)
+  expect(await kernel.actions.invoke("probe")).toBe("open")
   await kernel.dispose()
   expect(kernel.ui.get("command")).toHaveLength(0)
   expect(await kernel.actions.invoke("probe")).toBeUndefined()
@@ -780,10 +853,55 @@ const builtinDiff = {
   },
 }
 
+it("restores a custom inspector and falls back by order then registration after disposal", async () => {
+  const { ctx } = renderShell()
+  await act(async () => {
+    ctx.ui.register("inspectorTab", builtinDiff)
+    ctx.ui.register("inspectorTab", {
+      ...builtinDiff,
+      id: "ext/a",
+      kind: "alpha",
+      order: 1,
+    })
+    ctx.ui.register("inspectorTab", {
+      ...builtinDiff,
+      id: "ext/b",
+      kind: "beta",
+      order: 1,
+    })
+  })
+  const fiber = ctx.plugin((sub) => {
+    sub.ui.register("inspectorTab", {
+      ...builtinDiff,
+      id: "ext/c",
+      kind: "gamma",
+      order: 2,
+    })
+  })
+  await act(async () => {
+    await fiber
+  })
+  const toggle = screen.getByTestId("inspector-toggle-button")
+  fireEvent.click(toggle)
+  expect(ctx.inspector.getState()?.tabId).toBe("ext/a")
+  act(() => ctx.inspector.openTab("gamma"))
+  fireEvent.click(toggle)
+  expect(ctx.inspector.getState()).toBeNull()
+  fireEvent.click(toggle)
+  expect(ctx.inspector.getState()?.tabId).toBe("ext/c")
+  fireEvent.click(toggle)
+  await act(async () => {
+    await fiber.dispose()
+  })
+  fireEvent.click(toggle)
+  expect(ctx.inspector.getState()?.tabId).toBe("ext/a")
+})
+
 it("opens Changes before Files from the toggle and passes thread context on rail clicks", async () => {
   const { ctx } = renderShell()
   await act(async () => {
     ctx.ui.register("inspectorTab", builtinDiff)
+    ctx.ui.register("inspectorTab", builtinFiles)
   })
   fireEvent.click(screen.getByTestId("inspector-toggle-button"))
   expect(ctx.inspector.getState()?.tabId).toBe(builtinDiff.id)
@@ -791,7 +909,21 @@ it("opens Changes before Files from the toggle and passes thread context on rail
   const files = screen.getByTestId("inspector-rail-files")
   expect(diff.nextElementSibling).toBe(files)
   fireEvent.click(files)
-  fireEvent.click(diff)
+  expect(ctx.inspector.getState()).toMatchObject({
+    tabId: builtinFiles.id,
+    params: {
+      workspaceId: "ws",
+      channelId: "room",
+      threadId: "thread",
+      worktreePath: "/tmp/demo",
+    },
+  })
+  const toggle = screen.getByTestId("inspector-toggle-button")
+  fireEvent.click(toggle)
+  expect(ctx.inspector.getState()).toBeNull()
+  fireEvent.click(toggle)
+  expect(ctx.inspector.getState()?.tabId).toBe(builtinFiles.id)
+  fireEvent.click(screen.getByTestId("inspector-rail-diff"))
   expect(ctx.inspector.getState()).toMatchObject({
     tabId: builtinDiff.id,
     params: {
@@ -802,7 +934,7 @@ it("opens Changes before Files from the toggle and passes thread context on rail
       title: expect.any(String),
     },
   })
-  fireEvent.click(diff)
+  fireEvent.click(screen.getByTestId("inspector-rail-diff"))
   expect(ctx.inspector.getState()).toBeNull()
   expect(screen.getByTestId("inspector-slot").dataset.collapsed).toBe("true")
 })
@@ -811,6 +943,7 @@ it("shows one Changes tab and restores the builtin with the same params on exten
   const { ctx } = renderShell()
   await act(async () => {
     ctx.ui.register("inspectorTab", builtinDiff)
+    ctx.ui.register("inspectorTab", builtinFiles)
   })
   fireEvent.click(screen.getByTestId("inspector-toggle-button"))
   const fiber = ctx.plugin((sub) => {
@@ -863,8 +996,17 @@ it("shows one Changes tab and restores the builtin with the same params on exten
 })
 
 it("opens Files without a registered Changes tab", () => {
-  renderShell()
+  const { ctx } = renderShell()
+  expect(screen.queryByTestId("inspector-toggle-button")).toBeNull()
+  act(() => {
+    ctx.ui.register("inspectorTab", builtinFiles)
+  })
   fireEvent.click(screen.getByTestId("inspector-toggle-button"))
-  screen.getByTestId("inspector-files-panel")
+  screen.getByText("Files plugin: root")
+  expect(
+    within(screen.getByTestId("resizable-inspector")).queryByRole("heading", {
+      name: "Files",
+    }),
+  ).toBeNull()
   expect(screen.queryByTestId("inspector-rail-diff")).toBeNull()
 })

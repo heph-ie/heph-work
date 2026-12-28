@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto"
 import {
+  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -74,13 +75,7 @@ import {
   saveAvatar,
 } from "./avatars.js"
 import { PluginDiscovery } from "./discover.js"
-import {
-  externalApp,
-  type Launcher,
-  launchExternal,
-  listExternalApps,
-} from "./external-apps.js"
-import { listDirectories, listWorkspaceFiles } from "./fs-browse.js"
+import { listDirectories } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
 import {
   CORE_PLUGIN_IDS,
@@ -103,13 +98,7 @@ import {
   saveDaemonSettings,
 } from "./settings-store.js"
 import { collectThemes } from "./theme-loader.js"
-import {
-  listWorkspaceDir,
-  readWorkspaceFile,
-  resolveWorkspaceRoot,
-  serveWorkspaceFile,
-  workspaceTarget,
-} from "./workspace-files.js"
+import { resolveWorkspaceRoot } from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
 export { CORE_PLUGIN_IDS } from "./plugin-resolver.js"
@@ -332,7 +321,6 @@ function registerPluginManagement(
 }
 
 export interface StartDaemonOptions {
-  launchExternalApp?: Launcher
   /** Defaults to `127.0.0.1` (single-user local-first, Red Line #7). */
   host?: string
   /** Defaults to `0` (ephemeral port). */
@@ -423,18 +411,35 @@ async function sendPluginResponse(
   response: HttpRouteResponse,
 ) {
   const { status, headers, body, stream, filePath } = response
-  if (filePath === undefined) {
-    res.writeHead(status, headers)
-    if (stream) {
-      const source = stream instanceof Readable ? stream : Readable.from(stream)
-      await pipeline(source, res)
-    } else {
-      res.end(body)
+  let file = response.fileHandle
+  if (!file) {
+    if (filePath === undefined) {
+      res.writeHead(status, headers)
+      if (stream) {
+        const source =
+          stream instanceof Readable ? stream : Readable.from(stream)
+        await pipeline(source, res)
+      } else {
+        res.end(body)
+      }
+      return
     }
-    return
-  }
 
-  const file = await open(filePath, "r")
+    try {
+      file = await open(
+        filePath,
+        constants.O_RDONLY |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
+      )
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ELOOP") return sendJson(res, 403, { error: "forbidden" })
+      if (code === "ENOENT" || code === "ENOTDIR")
+        return sendJson(res, 404, { error: "file not found" })
+      throw error
+    }
+  }
   try {
     const info = await file.stat()
     if (!info.isFile()) return sendJson(res, 404, { error: "not a file" })
@@ -453,6 +458,10 @@ async function sendPluginResponse(
       res.end()
       return
     }
+    const source =
+      size === 0 || req.method === "HEAD"
+        ? undefined
+        : file.createReadStream(range ?? { start: 0, end: size - 1 })
     if (range) {
       res.setHeader(
         "Content-Range",
@@ -460,12 +469,12 @@ async function sendPluginResponse(
       )
     }
     res.setHeader("Content-Length", range ? range.end - range.start + 1 : size)
-    res.writeHead(range ? 206 : status)
-    if (size === 0 || req.method === "HEAD") {
+    res.statusCode = range ? 206 : status
+    if (!source) {
       res.end()
       return
     }
-    await pipeline(file.createReadStream(range ?? { end: size - 1 }), res)
+    await pipeline(source, res)
   } finally {
     await file.close()
   }
@@ -749,39 +758,10 @@ export async function startDaemon(
       return { rootPath, workspaceId, threadId, worktreeId }
     },
   })
-  const workspaceFile = workspaceScope.extend({
-    path: z.string().min(1),
-  })
-  const openIn = workspaceFile.extend({
-    path: workspaceFile.shape.path.optional(),
-    app: externalApp,
-  })
   const search = z.object({
     query: z.string(),
     workspaceId: z.string().min(1).optional(),
     limit: z.number().int().positive().optional(),
-  })
-  ctx.rpc.register({
-    method: "workspace.readFile",
-    inputSchema: workspaceFile,
-    handler: async (params) => {
-      const input = params as z.infer<typeof workspaceFile>
-      return readWorkspaceFile(store, input, input.path)
-    },
-  })
-  ctx.rpc.register({
-    method: "workspace.listExternalApps",
-    handler: async () => listExternalApps(),
-  })
-  ctx.rpc.register({
-    method: "workspace.openIn",
-    inputSchema: openIn,
-    handler: async (params) => {
-      const input = params as z.infer<typeof openIn>
-      const { target } = workspaceTarget(store, input, input.path ?? ".", true)
-      await (opts.launchExternalApp ?? launchExternal)(input.app, target)
-      return { ok: true }
-    },
   })
   ctx.rpc.register({
     method: "message.search",
@@ -801,36 +781,6 @@ export async function startDaemon(
     inputSchema: importSchema,
     handler: async (params) =>
       importSession(store, params as z.infer<typeof importSchema>),
-  })
-  const listDir = workspaceScope.extend({ path: z.string().optional() })
-  ctx.rpc.register({
-    method: "workspace.listDir",
-    inputSchema: listDir,
-    handler: async (params) => {
-      const { workspaceId, threadId, path } = params as z.infer<typeof listDir>
-      return listWorkspaceDir(
-        resolveWorkspaceRoot(store, workspaceId, threadId),
-        path,
-      )
-    },
-  })
-  const listFiles = workspaceScope.extend({
-    query: z.string().optional(),
-    limit: z.number().int().min(1).max(100).optional(),
-  })
-  ctx.rpc.register({
-    method: "workspace.listFiles",
-    inputSchema: listFiles,
-    handler: async (params) => {
-      const { workspaceId, threadId, query, limit } = params as z.infer<
-        typeof listFiles
-      >
-      return listWorkspaceFiles(
-        resolveWorkspaceRoot(store, workspaceId, threadId),
-        query,
-        limit,
-      )
-    },
   })
   ctx.rpc.register({
     method: "fs.listDirs",
@@ -1404,15 +1354,6 @@ export async function startDaemon(
       // plugin-served browser pages and same-origin image tags keep
       // working after a token rotation or `/?token=` entry navigation.
       ensureAuthCookie(req, res, token)
-    }
-    if (url.pathname === "/api/workspace-file" && req.method === "GET") {
-      try {
-        await serveWorkspaceFile(store, res, url.searchParams)
-      } catch {
-        if (!res.headersSent && !res.destroyed)
-          sendJson(res, 404, { error: "Workspace file unavailable" })
-      }
-      return
     }
     if (url.pathname === "/api/rpc" && req.method === "POST") {
       let body: string

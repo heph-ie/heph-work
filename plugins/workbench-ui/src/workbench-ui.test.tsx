@@ -79,8 +79,6 @@ function mockClient() {
   return {
     url: "http://127.0.0.1:0",
     call: vi.fn(async () => ({})),
-    workspaceListDir: vi.fn(async () => []),
-    workspaceListExternalApps: vi.fn(async () => []),
     uploadAttachment: vi.fn(async () => ({})),
     uploadAvatar: vi.fn(async () => ({
       avatarId: "a".repeat(32),
@@ -315,6 +313,7 @@ function registerDiff(
 ) {
   ui.register("inspectorTab", {
     id: "test/diff",
+    patterns: ["heph://diff/**"],
     kind: "diff",
     priority: "builtin",
     order: 10,
@@ -409,7 +408,12 @@ describe("DM view", () => {
     const nav = new NavService(stores)
     nav.setRoute({ kind: "dm", channelId: "ch_1" })
     render(
-      <AppProvider client={client} nav={nav} stores={stores}>
+      <AppProvider
+        client={client}
+        nav={nav}
+        stores={stores}
+        ui={registerDiff(stores)}
+      >
         <RightEdgeChrome onBackToApp={() => {}} />
         <ChannelThreadView channelId="ch_1" threadId="th_1" />
       </AppProvider>,
@@ -2646,9 +2650,21 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     })
     const kernel = createClientKernel(stores)
     registerDiff(stores, kernel.ui)
+    kernel.ui.register("inspectorTab", {
+      id: "test/files",
+      kind: "files",
+      order: 50,
+      title: "Files",
+      priority: "builtin",
+      customHeader: true,
+      mount(node) {
+        node.textContent = "Plugin files panel"
+      },
+    })
     const mountedEl = vi.fn()
     kernel.ui.register("inspectorTab", {
       id: "metrics",
+      order: 60,
       title: "Metrics",
       mount(container) {
         mountedEl(container)
@@ -2687,7 +2703,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
 
     fireEvent.click(screen.getByTestId("inspector-rail-files"))
-    expect(screen.getByTestId("inspector-files-panel")).toBeTruthy()
+    expect(screen.getByText("Plugin files panel")).toBeTruthy()
     expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
 
     fireEvent.click(screen.getByTestId("inspector-rail-metrics"))
@@ -4913,10 +4929,12 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         client,
         <ResizableInspector
           inspector={{
-            kind: "files",
+            kind: "subagent",
+            taskId: "dt_wt",
+            childThreadId: "th_sub_1",
+            parentThreadId: "th_1",
             worktreePath: "/tmp/demo",
             title: "demo",
-            threadId: "th_1",
             workspaceId: "ws_1",
             channelId: "ch_1",
           }}

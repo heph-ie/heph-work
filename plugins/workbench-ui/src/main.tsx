@@ -30,6 +30,13 @@ import {
 } from "./stores.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
 
+declare module "./client-kernel.js" {
+  interface UiSlotRegistry {
+    fileAction: sdk.FileActionSpec
+    filePreviewer: sdk.FilePreviewerSpec
+  }
+}
+
 export interface ClientFrontendRuntime {
   readonly sdk: typeof sdk
   readonly icons: typeof icons
@@ -181,13 +188,19 @@ export async function loadClientPlugins(
               subscribe: (listener: () => void) =>
                 ctx.effect(() => service.subscribe(listener)),
             })
-            const slots = ctx.ui as sdk.HephClientContext["ui"]
+            const slots = ctx.ui as Pick<
+              sdk.HephClientContext["ui"],
+              "register"
+            >
             const context: sdk.HephClientContext = {
               ...services,
               inspector: scoped(inspector),
               bottomPanel: scoped(bottomPanel),
               workbench: Object.freeze(scoped(workbench)),
               ui: {
+                list: (kind) => ctx.ui.get(kind),
+                subscribe: (listener) =>
+                  ctx.effect(() => ctx.ui.subscribe(listener)),
                 register(kind, spec) {
                   slots.register(kind, spec)
                 },

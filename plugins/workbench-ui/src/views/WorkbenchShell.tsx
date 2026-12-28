@@ -157,6 +157,7 @@ function ShellContent() {
     navigate,
     inspector,
     setInspector,
+    openFiles,
     commandMenuOpen,
     setCommandMenuOpen,
     toast,
@@ -265,16 +266,13 @@ function ShellContent() {
     function openFile(path: string, line?: number) {
       const current = route?.kind === "channel" ? route : undefined
       if (!activeWorkspaceId || !path) return
-      const target = {
+      openFiles({
+        filePath: path,
         workspaceId: activeWorkspaceId,
         channelId: current?.channelId,
         threadId: current?.threadId,
         line,
-      }
-      if (
-        !ui?.inspector.openResource(`heph://file/${path}`, { path, ...target })
-      )
-        setInspector({ kind: "files", filePath: path, ...target })
+      })
     }
     function onFileEvent({
       detail,
@@ -301,7 +299,7 @@ function ShellContent() {
       dispose?.()
       window.removeEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, onFileEvent)
     }
-  }, [activeWorkspaceId, route, setInspector, ui])
+  }, [activeWorkspaceId, route, openFiles, ui])
   // Remember the last skip across reconnects and visits to other endpoints.
   const [dismissedEndpoint, setDismissedEndpoint] = useState<string | null>(
     null,
