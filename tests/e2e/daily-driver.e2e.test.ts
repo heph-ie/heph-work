@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process"
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { test as base, expect } from "@playwright/test"
+import { seedLocalSessions } from "../session-fixtures.js"
 import {
   type DaemonProcess,
   freePort,
@@ -164,6 +165,62 @@ test("review, discard and revert with recoverable safety snapshot", async ({
 test.describe("desktop", () => {
   test.use({ profile: "desktop" })
 
+  test("import a local transcript and find its thread by message body", async ({
+    page,
+  }) => {
+    const { file, body, transcript } = seedLocalSessions(daemon.homeDir, repo)
+    const modal = page.getByTestId("session-import-modal")
+    const openImport = async () => {
+      await page.getByTestId(`project-more-${seed.workspaceId}`).click()
+      await page.getByText("Import local sessions…", { exact: true }).click()
+      await expect(modal).toBeVisible()
+    }
+    await openImport()
+    const otherTitles = ["Codex notes", "OpenCode notes", "Antigravity notes"]
+    for (const title of ["Draft a report", ...otherTitles])
+      await expect(modal.getByText(title, { exact: true })).toBeVisible()
+    await expect(modal.getByText("Sibling decoy")).toHaveCount(0)
+    const row = modal
+      .locator(".session-import-row")
+      .filter({ hasText: "Draft a report" })
+    await row.getByTestId("session-import-action").click()
+    await expect(modal).toBeHidden()
+    await expect(page.getByText(body, { exact: true })).toBeVisible()
+    expect(readFileSync(file, "utf8")).toBe(transcript)
+    await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
+    await expect(page.getByText(body, { exact: true })).toBeHidden()
+    await page.getByTestId("header-search-button").click()
+    await page.getByTestId("global-search-input").fill("cobaltneedle")
+    await page
+      .getByTestId("global-search-modal")
+      .getByRole("button")
+      .filter({ hasText: body })
+      .click()
+    await expect(page.getByTestId("global-search-modal")).toBeHidden()
+    await expect(page.getByText(body, { exact: true })).toBeVisible()
+    // Lose the plugin cache between imports while retaining the daemon DB.
+    renameSync(
+      join(daemon.homeDir, "plugin-data", "heph.session-import"),
+      join(root, "old-import-cache"),
+    )
+    await expect(
+      daemon.rpc("sessionImport.importSelected", {
+        workspaceId: seed.workspaceId,
+        items: [
+          { source: "claude", locator: file, externalSessionId: "claude-id" },
+        ],
+      }),
+    ).resolves.toMatchObject({ imported: [], skipped: 1, failed: [] })
+    await openImport()
+    await expect(row.getByText("Imported", { exact: true })).toBeVisible()
+    for (const name of otherTitles)
+      await modal.getByRole("checkbox", { name, exact: true }).check()
+    await page.getByTestId("session-import-batch").click()
+    await expect(modal).toBeHidden()
+    await openImport()
+    await expect(modal.getByText("Imported", { exact: true })).toHaveCount(4)
+  })
+
   test("Files lists external applications", async ({ page }) => {
     await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
     await page.getByTestId("inspector-toggle-button").click()
@@ -181,6 +238,14 @@ test.describe("desktop", () => {
       ).toBeVisible()
     }
   })
+})
+
+test("web project menu omits local session import", async ({ page }) => {
+  await page.getByTestId(`project-more-${seed.workspaceId}`).click()
+  await expect(page.getByText("Rename project", { exact: true })).toBeVisible()
+  await expect(
+    page.getByText("Import local sessions…", { exact: true }),
+  ).toHaveCount(0)
 })
 
 test("filter files, preview code and mention its path", async ({ page }) => {
@@ -220,42 +285,6 @@ test("filter files, preview code and mention its path", async ({ page }) => {
   await expect(page.getByTestId("composer-input")).toContainText(
     /@src\/sample\.ts/,
   )
-})
-
-test("import a local transcript and find its thread by message body", async ({
-  page,
-}) => {
-  const dir = join(daemon.homeDir, ".claude/projects/fixture")
-  mkdirSync(dir, { recursive: true })
-  const body = "Please locate cobaltneedle in the appendix"
-  const transcript = [
-    ["user", "Draft a report"],
-    ["assistant", body],
-  ]
-    .map(([type, content]) =>
-      JSON.stringify({ type, cwd: repo, message: { content } }),
-    )
-    .join("\n")
-  const file = join(dir, "session.jsonl")
-  writeFileSync(file, transcript)
-  await page.getByTestId("sidebar-import-session").click()
-  await expect(page.getByTestId("session-import-modal")).toContainText(
-    "Draft a report",
-  )
-  await page.getByTestId("session-import-action").click()
-  await expect(page.getByText(body, { exact: true })).toBeVisible()
-  expect(readFileSync(file, "utf8")).toBe(transcript)
-  await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
-  await expect(page.getByText(body, { exact: true })).toBeHidden()
-  await page.getByTestId("header-search-button").click()
-  await page.getByTestId("global-search-input").fill("cobaltneedle")
-  await page
-    .getByTestId("global-search-modal")
-    .getByRole("button")
-    .filter({ hasText: body })
-    .click()
-  await expect(page.getByTestId("global-search-modal")).toBeHidden()
-  await expect(page.getByText(body, { exact: true })).toBeVisible()
 })
 
 test("slash picker inserts a workspace skill", async ({ page }) => {
