@@ -212,7 +212,9 @@ function createBottomPanelController() {
   } satisfies HephClientContext["bottomPanel"] & { getState(): PanelState }
 }
 
-function createInspectorController(tabs: () => readonly InspectorTabSpec[]) {
+function createInspectorController(
+  tabs: (kind?: string) => readonly InspectorTabSpec[],
+) {
   type Inspector = HephClientContext["inspector"]
   type Selection = NonNullable<ReturnType<Inspector["getState"]>> & {
     requestedKind?: string
@@ -221,7 +223,7 @@ function createInspectorController(tabs: () => readonly InspectorTabSpec[]) {
   const close = () => state.set(() => null)
   function open(params?: Selection["params"], requestedKind?: string) {
     const uri = typeof params?.uri === "string" ? params.uri : ""
-    const tab = resolveInspectorTab(tabs(), uri, requestedKind)
+    const tab = resolveInspectorTab(tabs(requestedKind), uri, requestedKind)
     if (!tab) return false
     state.set(() => ({ tabId: tab.id, params, requestedKind }))
     return true
@@ -236,6 +238,10 @@ function createInspectorController(tabs: () => readonly InspectorTabSpec[]) {
     openResource(uri, params?: Selection["params"]) {
       return open({ ...params, uri })
     },
+    registered(kind?: string) {
+      const active = state.getSnapshot()
+      if (kind && active?.requestedKind === kind) open(active.params, kind)
+    },
     reconcile(removedId) {
       const active = state.getSnapshot()
       if (
@@ -244,7 +250,10 @@ function createInspectorController(tabs: () => readonly InspectorTabSpec[]) {
       )
         close()
     },
-  } satisfies Inspector & { reconcile(removedId: string): void }
+  } satisfies Inspector & {
+    registered(kind?: string): void
+    reconcile(removedId: string): void
+  }
 }
 
 interface Presentation {
@@ -267,11 +276,20 @@ export class UiService extends Service {
   readonly toast = createToastController()
   readonly bottomPanel = createBottomPanelController()
   // Resource ties use insertion order, independent of the visual slot order.
-  readonly inspector = createInspectorController(
-    () =>
-      [
-        ...(this.slots.get("inspectorTab")?.values() ?? []),
-      ] as InspectorTabSpec[],
+  private inspectorTabs() {
+    return [
+      ...(this.slots.get("inspectorTab")?.values() ?? []),
+    ] as InspectorTabSpec[]
+  }
+
+  visibleInspectorTabs() {
+    const snapshot = this.workbench.getSnapshot()
+    return this.inspectorTabs().filter(
+      (tab) => tab.isVisible?.(snapshot) !== false,
+    )
+  }
+  readonly inspector = createInspectorController((kind) =>
+    kind ? this.visibleInspectorTabs() : this.inspectorTabs(),
   )
   readonly workbench: ReadonlyWorkbenchReader
   private readonly presentation = createStore<Presentation>({
@@ -323,6 +341,8 @@ export class UiService extends Service {
     }
     byId.set(spec.id, spec)
     this.invalidate(kind)
+    if (kind === "inspectorTab")
+      this.inspector.registered((spec as InspectorTabSpec).kind)
     return this.ctx.effect(
       () => () => {
         const current = this.slots.get(kind)

@@ -24,7 +24,6 @@ export interface SubagentDrawerProps {
   worktreePath?: string
   embedded?: boolean
   hideTitle?: boolean
-  onOpenDiff?: () => void
   onClose?: () => void
 }
 
@@ -44,10 +43,9 @@ export function SubagentDrawer({
   worktreePath,
   embedded = false,
   hideTitle = false,
-  onOpenDiff,
   onClose,
 }: SubagentDrawerProps) {
-  const { client, stores, t, navigate } = useApp()
+  const { client, stores, t, navigate, openDiff } = useApp()
   const delegatedTasks = useStore(stores.delegatedTask)
   const agents = useStore(stores.agent)
   const threads = useStore(stores.thread)
@@ -159,12 +157,20 @@ export function SubagentDrawer({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          {resolvedWorktreePath && onOpenDiff ? (
+          {resolvedWorktreePath ? (
             <Button
               aria-label={t.openDiff}
               title={t.openDiff}
               data-testid="subagent-diff"
-              onClick={onOpenDiff}
+              onClick={() =>
+                openDiff({
+                  worktreePath: resolvedWorktreePath,
+                  title: displayTitle,
+                  threadId: childThreadId,
+                  workspaceId: resolvedWorkspaceId,
+                  channelId: resolvedChannelId,
+                })
+              }
               size="icon-sm"
               variant="ghost"
             >

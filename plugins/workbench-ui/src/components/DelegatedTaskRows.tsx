@@ -189,7 +189,7 @@ export function DelegatedTaskRows({
   channelId,
   pendingQuestionTaskIds: pendingQuestionTaskIdsProp,
 }: DelegatedTaskRowsProps) {
-  const { client, stores, t, setInspector } = useApp()
+  const { client, stores, t, openDiff, setInspector } = useApp()
   const storeAgents = useStore(stores.agent)
   const storeWorktrees = useStore(stores.worktree)
   const storeThreads = useStore(stores.thread)
@@ -359,8 +359,7 @@ export function DelegatedTaskRows({
                   title={t.diff}
                   data-testid={`delegated-task-diff-${task.id}`}
                   onClick={() =>
-                    setInspector({
-                      kind: "diff",
+                    openDiff({
                       worktreePath,
                       title: task.title,
                       threadId: task.childThreadId,

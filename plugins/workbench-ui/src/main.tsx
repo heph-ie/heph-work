@@ -64,6 +64,7 @@ export async function loadClientPlugins(
   client: DaemonRpcClient,
   stores: WorkbenchStores,
   isCurrent: () => boolean,
+  timeoutMs = 10_000,
 ): Promise<void> {
   if (!isCurrent()) return
   const rpc = Object.freeze({ call: client.call.bind(client) })
@@ -112,100 +113,114 @@ export async function loadClientPlugins(
       },
     },
   } satisfies Omit<sdk.HephClientContext, "ui" | "events" | "actions">
-  for (const entry of entries) {
-    if (!isCurrent()) return
-    function report(error: unknown, id = entry.id) {
+  await Promise.allSettled(
+    entries.map(async (entry) => {
       if (!isCurrent()) return
-      // Browser import errors can include the authenticated module URL.
-      const message = (
-        error instanceof Error ? error.message : String(error)
-      ).replace(/([?&]token=)[^&#\s]*/gi, "$1[redacted]")
-      console.warn(`client plugin "${id}" failed to mount`, message)
-      stores.clientPluginErrors.set((prev) => ({
-        ...prev,
-        [id]: message,
-      }))
-    }
-    try {
-      // Fully dynamic: the daemon decides what loads; Vite must leave
-      // the specifier untouched.
-      const mod = (await import(
-        /* @vite-ignore */
-        client.resourceUrl(entry.url)
-      )) as {
-        default?: unknown
-        apply?: unknown
+      function report(error: unknown, id = entry.id) {
+        if (!isCurrent()) return
+        // Browser import errors can include the authenticated module URL.
+        const message = (
+          error instanceof Error ? error.message : String(error)
+        ).replace(/([?&]token=)[^&#\s]*/gi, "$1[redacted]")
+        console.warn(`client plugin "${id}" failed to mount`, message)
+        stores.clientPluginErrors.set((prev) => ({
+          ...prev,
+          [id]: message,
+        }))
       }
-      if (!isCurrent()) return
-      const apply =
-        typeof mod.default === "function"
-          ? mod.default
-          : ((mod.default as { apply?: unknown } | undefined)?.apply ??
-            mod.apply)
-      if (typeof apply !== "function") {
-        throw new Error(`client plugin "${entry.id}" exposes no apply()`)
-      }
-      const fiber = kernel.ctx.plugin({
-        name: entry.id,
-        apply(ctx) {
-          for (const path of entry.styles ?? []) {
-            const link = document.createElement("link")
-            link.rel = "stylesheet"
-            link.href = client.resourceUrl(path)
-            link.dataset.hephPluginStyle = entry.id
-            ctx.effect(() => {
-              document.head.append(link)
-              return () => link.remove()
-            })
-          }
-          // Keep plugin subscriptions tied to this fiber across daemon switches.
-          const scoped = <
-            T extends Pick<sdk.ReadonlyWorkbenchReader, "subscribe">,
-          >(
-            service: T,
-          ) => ({
-            ...service,
-            subscribe: (listener: () => void) =>
-              ctx.effect(() => service.subscribe(listener)),
-          })
-          const slots = ctx.ui as sdk.HephClientContext["ui"]
-          const context: sdk.HephClientContext = {
-            ...services,
-            inspector: scoped(inspector),
-            bottomPanel: scoped(bottomPanel),
-            workbench: Object.freeze(scoped(workbench)),
-            ui: {
-              register(kind, spec) {
-                slots.register(kind, spec)
-              },
-            },
-            events: {
-              subscribe: (listener) =>
-                ctx.effect(() => client.subscribeEvents(listener)),
-            },
-            actions: {
-              register: (name, handler) =>
-                ctx.effect(() => actions.register(name, handler)),
-              invoke: actions.invoke,
-            },
-          }
-          return apply(context, entry.config)
-        },
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(new Error(`Plugin loading timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        )
       })
-      void Promise.resolve(fiber)
-        .then(() => {
+      try {
+        // Fully dynamic: the daemon decides what loads; Vite must leave
+        // the specifier untouched.
+        const mod = (await Promise.race([
+          deadline,
+          import(
+            /* @vite-ignore */
+            client.resourceUrl(entry.url)
+          ),
+        ])) as {
+          default?: unknown
+          apply?: unknown
+        }
+        if (!isCurrent()) return
+        const apply =
+          typeof mod.default === "function"
+            ? mod.default
+            : ((mod.default as { apply?: unknown } | undefined)?.apply ??
+              mod.apply)
+        if (typeof apply !== "function") {
+          throw new Error(`client plugin "${entry.id}" exposes no apply()`)
+        }
+        const fiber = kernel.ctx.plugin({
+          name: entry.id,
+          apply(ctx) {
+            for (const path of entry.styles ?? []) {
+              const link = document.createElement("link")
+              link.rel = "stylesheet"
+              link.href = client.resourceUrl(path)
+              link.dataset.hephPluginStyle = entry.id
+              ctx.effect(() => {
+                document.head.append(link)
+                return () => link.remove()
+              })
+            }
+            // Keep plugin subscriptions tied to this fiber across daemon switches.
+            const scoped = <
+              T extends Pick<sdk.ReadonlyWorkbenchReader, "subscribe">,
+            >(
+              service: T,
+            ) => ({
+              ...service,
+              subscribe: (listener: () => void) =>
+                ctx.effect(() => service.subscribe(listener)),
+            })
+            const slots = ctx.ui as sdk.HephClientContext["ui"]
+            const context: sdk.HephClientContext = {
+              ...services,
+              inspector: scoped(inspector),
+              bottomPanel: scoped(bottomPanel),
+              workbench: Object.freeze(scoped(workbench)),
+              ui: {
+                register(kind, spec) {
+                  slots.register(kind, spec)
+                },
+              },
+              events: {
+                subscribe: (listener) =>
+                  ctx.effect(() => client.subscribeEvents(listener)),
+              },
+              actions: {
+                register: (name, handler) =>
+                  ctx.effect(() => actions.register(name, handler)),
+                invoke: actions.invoke,
+              },
+            }
+            return Promise.race([deadline, apply(context, entry.config)])
+          },
+        })
+        try {
+          await fiber
           if (isCurrent() && fiber.isLive) {
             fiber.effect(() => kernel.ui.markClientPluginMounted(entry.id))
           }
-        })
-        .catch(async (error) => {
-          report(error)
+        } catch (error) {
           await fiber.dispose()
-        })
-    } catch (error) {
-      report(error)
-    }
-  }
+          throw error
+        }
+      } catch (error) {
+        report(error)
+      } finally {
+        clearTimeout(timer)
+      }
+    }),
+  )
 }
 
 /**
@@ -291,7 +306,6 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
           const restart = consumePluginRestart(endpoint.url)
           if (restart)
             kernel.nav.setRoute({ kind: "settings-plugins", restart })
-          hydratedStore.set(() => true)
           // Auto-land on `✦ Main` of the first workspace after initial
           // hydration so the workbench never opens to a blank sheet.
           if (kernel.nav.route.getSnapshot() === null) {
@@ -320,7 +334,9 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
             client,
             stores,
             () => gen === hydrateGen,
-          )
+          ).finally(() => {
+            if (gen === hydrateGen) hydratedStore.set(() => true)
+          })
         })
         .catch(() => {
           if (gen !== hydrateGen) return

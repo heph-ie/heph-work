@@ -1,6 +1,5 @@
 import {
   ChevronDown,
-  FileDiff,
   Files,
   GitBranch,
   Maximize2,
@@ -13,6 +12,7 @@ import { useApp, useWorkbenchSnapshot } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { latestThreadId } from "../lib/project-helpers.js"
+import { resolveInspectorTab } from "../lib/resource-registry.js"
 import {
   DropdownMenu,
   type DropdownMenuItem,
@@ -20,7 +20,6 @@ import {
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
-import { DiffDrawer } from "./DiffDrawer.js"
 import { FilesDrawer } from "./FilesDrawer.js"
 import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
@@ -116,7 +115,6 @@ function PluginInspectorPane({
 type BuiltInTab = NonNullable<InspectorState>["kind"]
 
 const tabIcons = {
-  diff: FileDiff,
   files: Files,
   subagent: GitBranch,
   plugin: PanelLeft,
@@ -138,6 +136,7 @@ function TabIcon({
 }
 
 interface RailTabItem {
+  order: number
   iconMount?: InspectorTabSpec["iconMount"]
   value: string
   label: string
@@ -230,22 +229,29 @@ export function ResizableInspector({
   const routeChannelId =
     route !== null && "channelId" in route ? route.channelId : undefined
   const routeThreadId = route?.kind === "channel" ? route.threadId : undefined
+  const params = pluginInspector?.params
+  const param = (key: string) =>
+    typeof params?.[key] === "string" ? params[key] : undefined
   const inspectorThreadId =
     inspector?.kind === "subagent"
       ? inspector.parentThreadId
-      : inspector?.threadId
+      : (inspector?.threadId ?? param("threadId"))
   const seedThread = inspectorThreadId
     ? threads.find((th) => th.id === inspectorThreadId)
     : routeThreadId
       ? threads.find((th) => th.id === routeThreadId)
       : undefined
   const channelId =
-    inspector?.channelId ?? seedThread?.channelId ?? routeChannelId
+    inspector?.channelId ??
+    param("channelId") ??
+    seedThread?.channelId ??
+    routeChannelId
   const channel = channelId
     ? channels.find((ch) => ch.id === channelId)
     : undefined
   const workspaceId =
     inspector?.workspaceId ??
+    param("workspaceId") ??
     channel?.workspaceId ??
     seedThread?.workspaceId ??
     workspaces[0]?.id
@@ -265,6 +271,7 @@ export function ResizableInspector({
     : undefined
   const worktreePath =
     (inspector?.kind === "subagent" ? undefined : inspector?.worktreePath) ??
+    param("worktreePath") ??
     worktree?.path ??
     resolvedThread?.repoPath ??
     workspace?.rootPath
@@ -303,6 +310,7 @@ export function ResizableInspector({
     : undefined
   const title =
     inspector?.title ||
+    param("title") ||
     resolvedThread?.title ||
     (channel?.kind === "dm"
       ? leadAgent?.name
@@ -313,24 +321,17 @@ export function ResizableInspector({
     t.appName
 
   function selectTab(next: string) {
-    if (next.startsWith("plugin:")) {
-      ui?.inspector.openTab(next.slice("plugin:".length))
+    if (next !== "files" && next !== "subagent") {
+      ui?.inspector.openTab(next, {
+        worktreePath,
+        title,
+        threadId,
+        workspaceId,
+        channelId,
+      })
       return
     }
-    const tab = next as BuiltInTab
-    if (tab === "diff") {
-      if (worktreePath) {
-        setInspector({
-          kind: "diff",
-          worktreePath,
-          title,
-          threadId,
-          workspaceId,
-          channelId,
-        })
-      }
-      return
-    }
+    const tab = next
     if (tab === "files" && workspaceId) {
       setInspector({
         kind: "files",
@@ -429,12 +430,18 @@ export function ResizableInspector({
     parentDelegatedTasks.some((task) => isDelegatedTaskActive(task.status)) ||
     (subagentTask ? isDelegatedTaskActive(subagentTask.status) : false)
 
+  const visibleTabs = ui?.visibleInspectorTabs() ?? []
   const railTabs: RailTabItem[] = [
-    { value: "diff", label: t.changes, iconKind: "diff" },
-    { value: "files", label: t.filesDrawer.tabLabel, iconKind: "files" },
+    {
+      order: 50,
+      value: "files",
+      label: t.filesDrawer.tabLabel,
+      iconKind: "files",
+    },
     ...(hasSubagentContext
       ? [
           {
+            order: 60,
             value: "subagent",
             label: t.subagent,
             iconKind: "subagent" as const,
@@ -442,19 +449,33 @@ export function ResizableInspector({
           },
         ]
       : []),
-    ...inspectorTabs
-      .filter((tab) => !snapshot || tab.isVisible?.(snapshot) !== false)
+    ...visibleTabs
+      .filter(
+        (tab) =>
+          !tab.kind || resolveInspectorTab(visibleTabs, "", tab.kind) === tab,
+      )
       .map((tab) => ({
         hasRunningDot: snapshot && tab.hasDot?.(snapshot),
-        value: `plugin:${tab.id}`,
+        order:
+          tab.order ??
+          (tab.kind && tab.priority !== "builtin"
+            ? visibleTabs.find(
+                (candidate) =>
+                  candidate.kind === tab.kind &&
+                  candidate.priority === "builtin",
+              )?.order
+            : undefined) ??
+          100,
+        value: tab.kind || tab.id,
         label: tab.getLabel?.() ?? tab.title,
         iconMount: tab.iconMount,
         iconKind: "plugin" as const,
       })),
   ]
 
+  railTabs.sort((a, b) => a.order - b.order)
   const currentTabValue = activePluginTab
-    ? `plugin:${activePluginTab.id}`
+    ? activePluginTab.kind || activePluginTab.id
     : (inspector?.kind ?? "")
 
   const activeTabMeta: RailTabItem = railTabs.find(
@@ -462,7 +483,8 @@ export function ResizableInspector({
   ) ?? {
     value: currentTabValue,
     label: activePluginTab?.getLabel?.() ?? activePluginTab?.title ?? title,
-    iconKind: activePluginTab ? "plugin" : "diff",
+    order: 100,
+    iconKind: "plugin",
   }
 
   function handleRailTabClick(next: string) {
@@ -611,24 +633,8 @@ export function ResizableInspector({
                 }
               />
             ))}
-            {activePluginTab || !inspector ? null : inspector.kind ===
-              "diff" ? (
-              worktreePath ? (
-                <DiffDrawer
-                  channelId={channelId}
-                  embedded
-                  onClose={onClose}
-                  threadId={threadId}
-                  title={title}
-                  workspaceId={workspaceId}
-                  worktreePath={worktreePath}
-                />
-              ) : (
-                <div className="flex flex-1 items-center justify-center px-4 text-center text-[12.5px] text-ink-muted">
-                  {t.noDiffTarget}
-                </div>
-              )
-            ) : inspector?.kind === "files" ? (
+            {activePluginTab || !inspector ? null : inspector?.kind ===
+              "files" ? (
               workspaceId ? null : (
                 <div
                   data-testid="inspector-files-panel"
@@ -645,19 +651,6 @@ export function ResizableInspector({
                 hideTitle={parentDelegatedTasks.length > 1}
                 key={inspector.taskId}
                 onClose={onClose}
-                onOpenDiff={
-                  subagentWorktreePath
-                    ? () =>
-                        setInspector({
-                          kind: "diff",
-                          worktreePath: subagentWorktreePath,
-                          title: inspector.title,
-                          threadId: inspector.childThreadId,
-                          workspaceId: inspector.workspaceId ?? workspaceId,
-                          channelId: inspector.channelId ?? channelId,
-                        })
-                    : undefined
-                }
                 parentThreadId={inspector.parentThreadId}
                 taskId={inspector.taskId}
                 title={inspector.title}

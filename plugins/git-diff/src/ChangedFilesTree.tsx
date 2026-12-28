@@ -1,6 +1,5 @@
 import { ChevronRight, Folder } from "lucide-react"
 import { type ReactNode, useMemo } from "react"
-import { useApp } from "../app-context.js"
 import type { ParsedDiffFile } from "./DiffDrawer.js"
 
 interface Directory {
@@ -28,33 +27,28 @@ function buildTree(files: ParsedDiffFile[]) {
 }
 
 export function ChangedFilesTree({
+  label,
   files,
   untracked,
   onJump,
 }: {
+  label: string
   files: ParsedDiffFile[]
   untracked: Set<string>
   onJump: (index: number) => void
 }) {
-  const { t } = useApp()
   const root = useMemo(() => buildTree(files), [files])
   function renderDirectory(dir: Directory): ReactNode {
     return (
       <>
         {Array.from(dir.folders, ([name, child]) => (
-          <details
-            key={name}
-            open
-            className="[&[open]>summary>svg:first-child]:rotate-90"
-          >
-            <summary className="flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 hover:bg-hover [&::-webkit-details-marker]:hidden">
-              <ChevronRight size={12} className="shrink-0" />
-              <Folder size={13} className="shrink-0 text-ink-muted" />
-              <span className="truncate">{name}</span>
+          <details key={name} open className="hgd-folder">
+            <summary className="hgd-summary">
+              <ChevronRight size={12} className="hgd-fixed" />
+              <Folder size={13} className="hgd-fixed-muted" />
+              <span className="hgd-truncate">{name}</span>
             </summary>
-            <div className="ml-2.5 border-l border-hairline pl-1">
-              {renderDirectory(child)}
-            </div>
+            <div className="hgd-children">{renderDirectory(child)}</div>
           </details>
         ))}
         {dir.entries.map(({ name, file, index }) => (
@@ -62,15 +56,15 @@ export function ChangedFilesTree({
             key={`${file.path}:${index}`}
             type="button"
             title={file.path}
-            className="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-hover"
+            className="hgd-entry"
             onClick={() => onJump(index)}
           >
-            <span className="flex-1 truncate">{name}</span>
-            <span className="text-ink-muted">
+            <span className="hgd-name">{name}</span>
+            <span className="hgd-muted">
               {untracked.has(file.path) ? "U" : "M"}
             </span>
-            <span className="text-diff-add-fg">+{file.added}</span>
-            <span className="text-diff-del-fg">-{file.removed}</span>
+            <span className="hgd-added">+{file.added}</span>
+            <span className="hgd-removed">-{file.removed}</span>
           </button>
         ))}
       </>
@@ -78,10 +72,7 @@ export function ChangedFilesTree({
   }
 
   return (
-    <nav
-      aria-label={t.gitDelivery.fileTree}
-      className="max-h-[35%] shrink-0 overflow-auto border-b border-hairline px-2 py-1 font-mono text-xs"
-    >
+    <nav aria-label={label} className="hgd-tree">
       {renderDirectory(root)}
     </nav>
   )

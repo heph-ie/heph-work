@@ -1,0 +1,113 @@
+/** @vitest-environment jsdom */
+// Workbench integration cases formerly colocated with the drawer tests.
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { TurnStream } from "../../workbench-ui/src/components/TurnStream.js"
+import { en } from "../../workbench-ui/src/i18n/en.js"
+import { renderMarkdown } from "../../workbench-ui/src/lib/markdown.js"
+import { DaemonRpcClient } from "../../workbench-ui/src/rpc-client.js"
+
+const worktreePath = "/repo/worktrees/topic"
+const client = new DaemonRpcClient({
+  endpoint: { url: "http://localhost", token: "test" },
+})
+const show = vi.fn()
+const stores = {
+  message: [] as unknown[],
+  turn: [] as unknown[],
+  worktree: [
+    { id: "wt", path: worktreePath, status: "active", repoPath: "/repo" },
+  ],
+  artifact: [
+    {
+      id: "art",
+      threadId: "th",
+      kind: "git-checkpoint",
+      label: "cp_123",
+      uri: "git:commit:abcd",
+      metadata: { worktreeId: "wt" },
+    },
+  ],
+}
+vi.mock("../../workbench-ui/src/app-context.js", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../workbench-ui/src/app-context.js")
+  >()),
+  useApp: () => ({ client, stores, t: en, toast: { show }, preferences: {} }),
+}))
+vi.mock("../../workbench-ui/src/hooks.js", () => ({
+  useStore: (store: unknown) => store ?? [],
+  useUiSlots: () => [],
+}))
+const call = vi.spyOn(client, "call")
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  call.mockResolvedValue({ safetyCheckpointId: "safe_1" })
+})
+afterEach(cleanup)
+it("restores a checkpoint only on confirmation and reports the safety ID", async () => {
+  render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
+  fireEvent.click(screen.getByTestId("checkpoint-revert-button"))
+  expect(screen.getByRole("dialog").textContent).toContain("safety checkpoint")
+  expect(call).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByTestId("checkpoint-revert-confirm"))
+  expect(call).toHaveBeenCalledWith("worktree.revertCheckpoint", {
+    worktreePath,
+    checkpointId: "cp_123",
+  })
+  await waitFor(() =>
+    expect(show).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("safe_1") }),
+    ),
+  )
+})
+it.each(["./src/a.ts#L42", "src/a.ts:42"])(
+  "opens %s and preserves HTTPS navigation",
+  (url) => {
+    const open = vi.fn()
+    window.addEventListener("heph:open-workspace-file", open, { once: true })
+    render(
+      renderMarkdown(`[file](${url}) [docs](https://example.com)`, [], "md"),
+    )
+    fireEvent.click(screen.getByTestId("md-file-link"))
+    expect(open.mock.calls[0][0].detail).toEqual({ path: "src/a.ts", line: 42 })
+    expect(screen.getByRole("link").getAttribute("href")).toBe(
+      "https://example.com",
+    )
+  },
+)
+
+it("renders a linked checkpoint once alongside its agent reply", () => {
+  stores.turn.push({
+    id: "turn",
+    status: "completed",
+    triggerMessageId: "m",
+    threadId: "th",
+    artifactIds: ["art"],
+  })
+  stores.message.push({
+    id: "m",
+    threadId: "th",
+    authorType: "agent",
+    authorLabel: "Agent",
+    body: "done",
+    artifactIds: [],
+    sequence: 1,
+    createdAt: new Date().toISOString(),
+  })
+  try {
+    render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
+    expect(screen.getByText("done")).toBeTruthy()
+    expect(screen.getAllByTestId("checkpoint-revert-button")).toHaveLength(1)
+  } finally {
+    stores.message.pop()
+    stores.turn.pop()
+  }
+})

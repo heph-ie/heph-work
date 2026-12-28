@@ -6,7 +6,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
@@ -172,7 +171,7 @@ afterEach(() => {
 })
 
 describe("@core/worktree", () => {
-  it("creates isolated git worktrees, binds the thread, diffs changes and converges DB-first on removal", async () => {
+  it("creates isolated git worktrees, binds the thread, tracks changes and converges DB-first on removal", async () => {
     const h = await setup()
 
     const wt = await h.ctx.worktree.createForThread({
@@ -201,12 +200,7 @@ describe("@core/worktree", () => {
 
     writeFileSync(path.join(wt.path, "src", "app.ts"), "export const v = 42\n")
     tmpFile(wt.path, "notes/new.ts", "export const fresh = true\n")
-    const diff = await h.ctx.worktree.getUnifiedDiff(wt.path)
-    expect(diff).toContain("@@")
-    expect(diff).toContain("b/src/app.ts")
-    expect(diff).toContain("b/notes/new.ts")
-    expect(diff).toContain("export const v = 42")
-
+    expect((await h.ctx.worktree.getWorktreeStatus(wt.id)).changedFiles).toBe(2)
     await h.ctx.worktree.removeWorktree(wt.id)
     expect(existsSync(wt.path)).toBe(false)
     const row = h.ctx.worktree.manager.store.worktrees.get(wt.id)
@@ -546,13 +540,13 @@ async function delivery() {
   }
 }
 
-describe("Git delivery", () => {
-  it("reports both sides of the index and discards only selected edits", async () => {
-    const { repo, root, call } = await delivery()
+describe("Worktree status and rollback", () => {
+  it("reports both sides of the index", async () => {
+    const { repo, call } = await delivery()
     const file = "src/app.ts"
     tmpFile(repo, file, "staged\n")
     tmpFile(repo, "other", "keep")
-    await call("stage", { paths: [file] })
+    await git(repo, ["add", file])
     tmpFile(repo, file, "working\nextra\n")
     expect(await call("status")).toMatchObject({
       branch: "main",
@@ -561,112 +555,8 @@ describe("Git delivery", () => {
       unstaged: [{ path: file, status: "M", added: 2, deleted: 1 }],
       untracked: ["other"],
     })
-    symlinkSync(root, path.join(repo, "link"))
-    for (const bad of [
-      "../outside",
-      "src/../other",
-      ".git/config",
-      path.join(root, "outside"),
-      "link/outside",
-      ":(glob)**",
-      ".",
-    ]) {
-      for (const method of ["stage", "unstage", "discard"])
-        await expect(call(method, { paths: [bad] })).rejects.toThrow()
-    }
-    await expect(call("discard", { paths: [] })).rejects.toThrow()
-    tmpFile(repo, "*", "literal")
-    await call("discard", { paths: [file, "*"] })
-    expect(readFileSync(path.join(repo, file), "utf8")).toBe("staged\n")
-    expect(existsSync(path.join(repo, "*"))).toBe(false)
-    expect(existsSync(path.join(repo, "other"))).toBe(true)
-    await call("unstage", { paths: [file] })
-    expect(await call("status")).toMatchObject({ staged: [] })
   })
-  it("unstages on unborn HEAD without deleting files", async () => {
-    const { root, call } = await delivery()
-    const worktreePath = path.join(root, "new")
-    await git(root, ["init", worktreePath])
-    tmpFile(worktreePath, "a", "1")
-    tmpFile(worktreePath, "b", "2")
-    await call("stage", { worktreePath, paths: [] })
-    tmpFile(worktreePath, "a", "3")
-    await call("unstage", { worktreePath, paths: ["a"] })
-    expect(await call("status", { worktreePath })).toMatchObject({
-      untracked: ["a"],
-    })
-    await call("unstage", { worktreePath })
-    expect(await call("status", { worktreePath })).toMatchObject({
-      untracked: ["a", "b"],
-    })
-  })
-  it("commits and pushes to a bare origin", async () => {
-    const { repo, root, call } = await delivery()
-    tmpFile(repo, "a", "1")
-    await expect(
-      call("commit", { message: " ", stageAll: true }),
-    ).rejects.toThrow()
-    expect(await call("push")).toMatchObject({ ok: false })
-    const remote = path.join(root, "remote")
-    await git(root, ["init", "--bare", remote])
-    await git(repo, ["remote", "add", "origin", remote])
-    expect(
-      await call("commit", { message: "  test  ", stageAll: true }),
-    ).toMatchObject({
-      branch: "main",
-      summary: "test",
-      sha: expect.any(String),
-    })
-    expect(await call("push", { setUpstream: true })).toMatchObject({
-      ok: true,
-      remote: "origin",
-    })
-    tmpFile(repo, "a", "2")
-    await call("commit", { message: "next", stageAll: true })
-    expect(await call("status")).toMatchObject({
-      upstream: "origin/main",
-      ahead: 1,
-      behind: 0,
-    })
-    expect(await call("push")).toMatchObject({ ok: true })
-    expect(await git(remote, ["rev-parse", "main"])).toBe(
-      await git(repo, ["rev-parse", "HEAD"]),
-    )
-  })
-  it.each([false, true])(
-    "merges and aborts conflicts, squash=%s",
-    async (squash) => {
-      const { repo, root, call } = await delivery()
-      const worktreePath = path.join(root, "child")
-      await git(repo, ["worktree", "add", "-b", "child", worktreePath])
-      tmpFile(worktreePath, "added", "child")
-      await call("commit", { worktreePath, message: "child", stageAll: true })
-      expect(await call("merge", { worktreePath, squash })).toMatchObject({
-        ok: true,
-        targetBranch: "main",
-        mergedBranch: "child",
-        sha: expect.any(String),
-      })
-      expect(readFileSync(path.join(repo, "added"), "utf8")).toBe("child")
-      for (const dir of [repo, worktreePath]) {
-        tmpFile(dir, "src/app.ts", dir)
-        await call("commit", {
-          worktreePath: dir,
-          message: "edit",
-          stageAll: true,
-        })
-      }
-      expect(await call("merge", { worktreePath, squash })).toMatchObject({
-        ok: false,
-        conflicts: ["src/app.ts"],
-      })
-      expect(await git(repo, ["status", "--porcelain"])).toBe("")
-      await expect(
-        git(repo, ["rev-parse", "--verify", "MERGE_HEAD"]),
-      ).rejects.toThrow()
-    },
-    15000,
-  )
+
   it("restores snapshot, preserving ignored files and a recoverable safety ref", async () => {
     const { repo, call } = await delivery()
     tmpFile(repo, ".gitignore", "node_modules/\n")
@@ -698,25 +588,6 @@ describe("Git delivery", () => {
     expect(await git(repo, ["diff"])).toBe("")
   })
 
-  it("merges to a named local target without moving main", async () => {
-    const { repo, root, call } = await delivery()
-    const worktreePath = path.join(root, "other")
-    await git(repo, ["branch", "release"])
-    await git(repo, ["worktree", "add", "-b", "other", worktreePath])
-    tmpFile(worktreePath, "new", "content")
-    await call("commit", { worktreePath, message: "update", stageAll: true })
-    tmpFile(repo, "dirty", "keep")
-    expect(
-      await call("merge", { worktreePath, targetBranch: "release" }),
-    ).toMatchObject({ ok: false })
-    rmSync(path.join(repo, "dirty"))
-    expect(
-      await call("merge", { worktreePath, targetBranch: "release" }),
-    ).toMatchObject({ ok: true })
-    expect(await git(repo, ["show", "release:new"])).toBe("content")
-    expect(await git(repo, ["branch", "--show-current"])).toBe("main\n")
-    expect(existsSync(path.join(repo, "new"))).toBe(false)
-  })
   it("blocks rollback over an ignored descendant", async () => {
     const { repo, call } = await delivery()
     const cache = tmpFile(repo, "cache", "old")
@@ -724,7 +595,7 @@ describe("Git delivery", () => {
     rmSync(cache)
     tmpFile(repo, ".gitignore", "cache/secret\n")
     tmpFile(repo, "cache/visible", "tracked")
-    await call("stage")
+    await git(repo, ["add", "-A"])
     tmpFile(repo, "cache/secret", "protected")
     await expect(
       call("revertCheckpoint", { checkpointId: "old" }),
@@ -741,19 +612,5 @@ describe("Git delivery", () => {
       call("revertCheckpoint", { checkpointId: "old" }),
     ).rejects.toThrow()
     expect(readFileSync(path.join(repo, "src/app.ts"), "utf8")).toBe("hidden")
-  })
-  it("computes unified diff even when inherited TMPDIR no longer exists", async () => {
-    const { repo, root, call } = await delivery()
-    tmpFile(repo, "src/app.ts", "updated\n")
-    const missingTmp = path.join(root, "deleted-parent", "ephemeral-tmp")
-    const prevTmp = process.env.TMPDIR
-    process.env.TMPDIR = missingTmp
-    try {
-      const diff = (await call("diff")) as string
-      expect(diff).toContain("+updated")
-    } finally {
-      if (prevTmp === undefined) delete process.env.TMPDIR
-      else process.env.TMPDIR = prevTmp
-    }
   })
 })

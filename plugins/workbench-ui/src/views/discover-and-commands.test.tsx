@@ -686,10 +686,20 @@ it("routes workspace file events to extensions before the built-in file drawer",
     channelId: "room",
   })
   await act(async () => {
+    await ctx.actions.invoke("workspace.openFile", {
+      path: "notes.md",
+      line: 7,
+    })
+  })
+  expect(ctx.inspector.getState()?.params).toMatchObject({
+    uri: "heph://file/notes.md",
+    line: 7,
+  })
+  await act(async () => {
     await fiber.dispose()
   })
   await act(async () => {
-    dispatchOpenWorkspaceFile("README.md")
+    await ctx.actions.invoke("workspace.openFile", "README.md")
   })
   const files = within(screen.getByTestId("inspector-files-panel"))
   expect(files.getByTestId("files-tab-item").textContent).toContain("README.md")
@@ -757,4 +767,104 @@ it("scopes client styles to the plugin fiber", async () => {
   expect(kernel.ui.get("command")).toHaveLength(0)
   expect(await kernel.actions.invoke("probe")).toBeUndefined()
   expect(link()).toBeNull()
+})
+
+const builtinDiff = {
+  id: "builtin/changes",
+  kind: "diff",
+  priority: "builtin" as const,
+  order: 10,
+  title: "Changes",
+  mount(node: HTMLElement) {
+    node.textContent = "Builtin changes"
+  },
+}
+
+it("opens Changes before Files from the toggle and passes thread context on rail clicks", async () => {
+  const { ctx } = renderShell()
+  await act(async () => {
+    ctx.ui.register("inspectorTab", builtinDiff)
+  })
+  fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+  expect(ctx.inspector.getState()?.tabId).toBe(builtinDiff.id)
+  const diff = screen.getByTestId("inspector-rail-diff")
+  const files = screen.getByTestId("inspector-rail-files")
+  expect(diff.nextElementSibling).toBe(files)
+  fireEvent.click(files)
+  fireEvent.click(diff)
+  expect(ctx.inspector.getState()).toMatchObject({
+    tabId: builtinDiff.id,
+    params: {
+      worktreePath: "/tmp/demo",
+      workspaceId: "ws",
+      channelId: "room",
+      threadId: "thread",
+      title: expect.any(String),
+    },
+  })
+  fireEvent.click(diff)
+  expect(ctx.inspector.getState()).toBeNull()
+  expect(screen.getByTestId("inspector-slot").dataset.collapsed).toBe("true")
+})
+
+it("shows one Changes tab and restores the builtin with the same params on extension disposal", async () => {
+  const { ctx } = renderShell()
+  await act(async () => {
+    ctx.ui.register("inspectorTab", builtinDiff)
+  })
+  fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+  const fiber = ctx.plugin((sub) => {
+    sub.ui.register("inspectorTab", {
+      kind: "diff",
+      id: "ext/changes",
+      priority: "extension",
+      title: "Review",
+      mount(node) {
+        node.textContent = "Extension changes"
+      },
+    })
+    sub.ui.register("inspectorTab", {
+      ...builtinDiff,
+      id: "ext/later",
+      priority: "extension",
+      order: 1,
+    })
+  })
+  await act(async () => {
+    await fiber
+  })
+  const rail = screen.getByTestId("inspector-rail-diff")
+  expect(rail.title).toBe("Review")
+  expect(rail.nextElementSibling).toBe(
+    screen.getByTestId("inspector-rail-files"),
+  )
+  expect(ctx.inspector.getState()?.tabId).toBe("ext/changes")
+  fireEvent.click(screen.getByTestId("inspector-rail-files"))
+  fireEvent.click(rail)
+  expect(ctx.inspector.getState()?.tabId).toBe("ext/changes")
+  screen.getByText("Extension changes")
+  const params = { worktreePath: "/tmp/other", threadId: "child" }
+  await act(async () => {
+    await ctx.actions.invoke("diff.open", params)
+  })
+  expect(ctx.inspector.getState()).toMatchObject({
+    tabId: "ext/changes",
+    params,
+  })
+  await act(async () => {
+    await fiber.dispose()
+  })
+  expect(screen.getByTestId("inspector-rail-diff").title).toBe("Changes")
+  expect(ctx.inspector.getState()).toMatchObject({
+    tabId: builtinDiff.id,
+    params,
+  })
+  screen.getByText("Builtin changes")
+})
+
+it("opens Files without a registered Changes tab", () => {
+  renderShell()
+  fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+  screen.getByTestId("inspector-files-panel")
+  expect(screen.queryByTestId("inspector-rail-diff")).toBeNull()
 })

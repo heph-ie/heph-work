@@ -1,12 +1,9 @@
-import { Button } from "@heph/ui"
+import { Button, isImeCompositionKey } from "@heph/ui"
 import { type DiffLineAnnotation, parsePatchFiles } from "@pierre/diffs"
 import { FileDiff } from "@pierre/diffs/react"
 import { CornerDownLeft } from "lucide-react"
 import { useMemo, useState } from "react"
-import { useApp } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
-import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
-import type { ParsedDiffFile } from "./DiffDrawer.js"
+import type { DiffLabels, ParsedDiffFile } from "./DiffDrawer.js"
 
 const css = `
 :host {
@@ -47,14 +44,16 @@ export default function RichDiff({
   diffStyle,
   wrap,
   themeType,
+  labels: g,
+  onInsert,
 }: {
+  labels: DiffLabels
+  onInsert: (text: string) => void
   file: ParsedDiffFile
   diffStyle: "unified" | "split"
   wrap: boolean
-  themeType: "light" | "dark" | "system"
+  themeType: "light" | "dark"
 }) {
-  const { t } = useApp()
-  const g = t.gitDelivery
   const parsed = useMemo(
     () =>
       file.lines.length
@@ -67,11 +66,11 @@ export default function RichDiff({
   )
   const [draft, setDraft] = useState("")
   if (!parsed?.hunks.length)
-    return <span className="px-2 text-ink-muted">{g.diffUnavailable}</span>
+    return <span className="hgd-unavailable">{g.diffUnavailable}</span>
   function insert() {
     if (!comment || !draft.trim()) return
     const reference = `${file.path}:${comment.lineNumber}`
-    dispatchInsertComposerQuote(
+    onInsert(
       `> ${inlineCode(reference)} (${inlineCode(comment.metadata)})\n> ${draft.trim()}`,
     )
     setComment(null)
@@ -123,9 +122,9 @@ export default function RichDiff({
       }}
       lineAnnotations={comment ? [comment] : []}
       renderAnnotation={() => (
-        <div className="flex gap-1 bg-canvas p-1 font-sans text-ink-primary">
+        <div className="hgd-comment">
           <input
-            className="min-w-0 flex-1 rounded bg-surface px-2"
+            className="hgd-input"
             placeholder={g.commentPlaceholder}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}

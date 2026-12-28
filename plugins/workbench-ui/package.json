@@ -26,7 +26,6 @@
     "@heph/plugin-sdk": "workspace:*",
     "@heph/protocol": "workspace:*",
     "@heph/ui": "workspace:*",
-    "@pierre/diffs": "^1.7.3",
     "@tiptap/core": "^3.35.3",
     "@tiptap/pm": "^3.35.3",
     "@tiptap/react": "^3.35.3",

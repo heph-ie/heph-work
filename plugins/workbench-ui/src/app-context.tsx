@@ -181,6 +181,13 @@ export interface AppContextValue {
   sidebarCollapsed: boolean
   inspector: InspectorState
   setInspector: (inspector: InspectorState) => void
+  openDiff: (params: {
+    worktreePath: string
+    title?: string
+    threadId?: string
+    workspaceId?: string
+    channelId?: string
+  }) => void
   lastInspectorKind: "diff" | "files"
   commandMenuOpen: boolean
   setCommandMenuOpen: (open: boolean) => void
@@ -447,9 +454,32 @@ export function AppProvider({
     stores.themeStore.set(() => themeMode)
   }, [themeMode, stores])
 
+  const openDiff = useCallback(
+    (params: Parameters<AppContextValue["openDiff"]>[0]) => {
+      ui?.inspector.openTab("diff", params)
+    },
+    [ui],
+  )
+
+  // Plugin actions and rail clicks can also replace a built-in inspector.
+  useLayoutEffect(() => {
+    if (!ui) return
+    return ui.inspector.subscribe(() => {
+      const selection = ui.inspector.getState()
+      if (!selection) return
+      setInspectorState(null)
+      if (
+        ui
+          .get("inspectorTab")
+          .some((tab) => tab.id === selection.tabId && tab.kind === "diff")
+      )
+        setLastInspectorKind("diff")
+    })
+  }, [ui])
+
   const setInspector = useCallback(
     (next: InspectorState) => {
-      if (next?.kind === "diff" || next?.kind === "files") {
+      if (next?.kind === "files") {
         setLastInspectorKind(next.kind)
       }
       ui?.inspector.close()
@@ -496,6 +526,7 @@ export function AppProvider({
       sidebarCollapsed,
       inspector,
       setInspector,
+      openDiff,
       lastInspectorKind,
       commandMenuOpen,
       setCommandMenuOpen,
@@ -530,6 +561,7 @@ export function AppProvider({
       sidebarCollapsed,
       inspector,
       setInspector,
+      openDiff,
       lastInspectorKind,
       commandMenuOpen,
       resolvedToast,

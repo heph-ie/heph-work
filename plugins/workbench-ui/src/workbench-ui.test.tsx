@@ -1,5 +1,4 @@
 /** @vitest-environment jsdom */
-import "./components/diff-dom.test-support.js"
 
 import type { DaemonEventEnvelope } from "@heph/protocol"
 import {
@@ -25,7 +24,6 @@ import { ChatComposer } from "./components/ChatComposer.js"
 import { CreateEntityModal } from "./components/CreateEntityModal.js"
 import { CreateProjectModal } from "./components/CreateProjectModal.js"
 import { DelegatedTaskRows } from "./components/DelegatedTaskRows.js"
-import { DiffDrawer, parseDiffFiles } from "./components/DiffDrawer.js"
 import { NeedsYouInbox } from "./components/NeedsYouInbox.js"
 import { PendingApprovalDock } from "./components/PendingApprovalDock.js"
 import {
@@ -309,6 +307,27 @@ function expectIconButton(id: string, label: string) {
   expect(button.getAttribute("aria-label")).toBe(label)
   expect(button.title).toBe(label)
   return button
+}
+
+function registerDiff(
+  stores: ReturnType<typeof createWorkbenchStores>,
+  ui = createClientKernel(stores).ui,
+) {
+  ui.register("inspectorTab", {
+    id: "test/diff",
+    kind: "diff",
+    priority: "builtin",
+    order: 10,
+    title: "Changes",
+    mount(node, params) {
+      const el = document.createElement("div")
+      el.dataset.testid = "diff-drawer"
+      el.textContent = String(params?.worktreePath)
+      node.append(el)
+      return () => el.remove()
+    },
+  })
+  return ui
 }
 
 function renderApp(
@@ -920,12 +939,11 @@ describe("Needs you inbox", () => {
       withWorktree: true,
       withPendingGate: true,
     })
+    const ui = registerDiff(stores)
     const client = mockClient()
-    client.call.mockImplementation(async (method: string) =>
-      method === "worktree.diff" ? "+const ok = true\n" : {},
-    )
+
     render(
-      <AppProvider client={client} stores={stores}>
+      <AppProvider ui={ui} client={client} stores={stores}>
         <WorkbenchShell />
       </AppProvider>,
     )
@@ -1418,6 +1436,7 @@ describe("workbench UI regressions & interactions", () => {
         },
       }),
     )
+    const ui = registerDiff(stores)
     const client = mockClient()
     const nav = new NavService(stores)
     nav.setRoute({
@@ -1426,7 +1445,7 @@ describe("workbench UI regressions & interactions", () => {
       threadId: "th_dm_codex",
     })
     const shell = render(
-      <AppProvider client={client} nav={nav} stores={stores}>
+      <AppProvider ui={ui} client={client} nav={nav} stores={stores}>
         <WorkbenchShell />
       </AppProvider>,
     )
@@ -2626,6 +2645,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
       withToolTrace: true,
     })
     const kernel = createClientKernel(stores)
+    registerDiff(stores, kernel.ui)
     const mountedEl = vi.fn()
     kernel.ui.register("inspectorTab", {
       id: "metrics",
@@ -2639,12 +2659,6 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
       },
     })
     const client = mockClient()
-    client.call.mockImplementation(async (method: string) => {
-      if (method === "worktree.diff") {
-        return "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-world\n+hello\n"
-      }
-      return {}
-    })
 
     render(
       <AppProvider
@@ -2666,22 +2680,17 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull()
     expect(screen.getByTestId("inspector-rail-diff")).toBeTruthy()
     expect(screen.getByTestId("inspector-rail-files")).toBeTruthy()
-    expect(screen.getByTestId("inspector-rail-plugin:metrics")).toBeTruthy()
+    expect(screen.getByTestId("inspector-rail-metrics")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
-    await waitFor(() => {
-      expect(
-        screen
-          .getByTestId("diff-drawer")
-          .querySelector("diffs-container")
-          ?.shadowRoot?.querySelector("pre")?.textContent,
-      ).toContain("hello")
-    })
+    expect(screen.getByTestId("diff-drawer").textContent).toBe(
+      "/tmp/demo/.heph/wt_1",
+    )
 
     fireEvent.click(screen.getByTestId("inspector-rail-files"))
     expect(screen.getByTestId("inspector-files-panel")).toBeTruthy()
     expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
 
-    fireEvent.click(screen.getByTestId("inspector-rail-plugin:metrics"))
+    fireEvent.click(screen.getByTestId("inspector-rail-metrics"))
     expect(screen.getByTestId("inspector-plugin-panel-metrics")).toBeTruthy()
     expect(screen.getByText("Plugin metrics panel")).toBeTruthy()
     expect(mountedEl).toHaveBeenCalledTimes(1)
@@ -2717,7 +2726,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
 
     // Reselect-to-collapse: clicking active rail tab closes Inspector.
-    fireEvent.click(screen.getByTestId("inspector-rail-plugin:metrics"))
+    fireEvent.click(screen.getByTestId("inspector-rail-metrics"))
     expect(screen.queryByTestId("resizable-inspector")).toBeNull()
 
     act(() => {
@@ -2903,13 +2912,13 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
       }),
     )
 
+    const ui = registerDiff(stores)
     const client = mockClient()
-    client.call.mockImplementation(async (method: string) =>
-      method === "worktree.diff"
-        ? "diff --git a/b.ts b/b.ts\n@@ -0,0 +1 @@\n+const b = 2\n"
-        : {},
+    render(
+      <AppProvider ui={ui} client={client} stores={stores}>
+        <WorkbenchShell />
+      </AppProvider>,
     )
-    renderApp(stores, client, <WorkbenchShell />)
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
 
     const trace = screen.getByTestId("tool-trace-turn_done")
@@ -2925,13 +2934,9 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     fireEvent.click(screen.getByTestId("artifact-chip-diff-t_d1"))
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
-    await waitFor(() => {
-      expect(
-        screen
-          .getByTestId("diff-drawer")
-          .querySelector("diffs-container")
-          ?.shadowRoot?.querySelector("pre")?.textContent,
-      ).toContain("const b = 2")
+    expect(ui.inspector.getState()?.params).toMatchObject({
+      worktreePath: "/tmp/demo/.heph/wt_1",
+      threadId: "th_1",
     })
   })
 
@@ -2963,6 +2968,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
         },
       }),
     )
+    const ui = registerDiff(stores)
     const client = mockClient()
     const nav = new NavService(stores)
     nav.setRoute({
@@ -2971,7 +2977,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
       threadId: "th_dm_older",
     })
     render(
-      <AppProvider client={client} nav={nav} stores={stores}>
+      <AppProvider ui={ui} client={client} nav={nav} stores={stores}>
         <RightEdgeChrome onBackToApp={() => {}} />
         <ChannelThreadView channelId="ch_1" threadId="th_dm_older" />
         <InspectorProbe />
@@ -2980,18 +2986,14 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.getByText("older dm message")).toBeTruthy()
     fireEvent.click(screen.getByTestId("thread-more-menu"))
     fireEvent.click(screen.getByRole("menuitem", { name: "Diff" }))
-    expect(screen.getByTestId("inspector-probe").textContent).toContain(
-      '"kind":"diff"',
-    )
-    expect(screen.getByTestId("inspector-probe").textContent).toContain(
-      '"threadId":"th_dm_older"',
-    )
-    expect(screen.getByTestId("inspector-probe").textContent).toContain(
-      '"channelId":"ch_1"',
-    )
-    expect(screen.getByTestId("inspector-probe").textContent).toContain(
-      '"workspaceId":"ws_1"',
-    )
+    expect(ui.inspector.getState()).toMatchObject({
+      tabId: "test/diff",
+      params: {
+        threadId: "th_dm_older",
+        channelId: "ch_1",
+        workspaceId: "ws_1",
+      },
+    })
   })
 })
 
@@ -4016,9 +4018,14 @@ describe("Batch 2 UI & functional fixes", () => {
       withWorktree: true,
       withPendingGate: true,
     })
+    const ui = registerDiff(stores)
     const client = mockClient()
     client.call.mockResolvedValue("+ok\n")
-    renderApp(stores, client, <WorkbenchShell />)
+    render(
+      <AppProvider ui={ui} client={client} stores={stores}>
+        <WorkbenchShell />
+      </AppProvider>,
+    )
 
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
     fireEvent.click(screen.getByTestId("inspector-toggle-button"))
@@ -4706,72 +4713,6 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     expect(screen.queryByTestId("composer-mode-select")).toBeNull()
   })
 
-  it("parses multi-file diffs, toggles per-file cards, and refreshes in DiffDrawer", async () => {
-    const sampleDiff = [
-      "diff --git a/src/a.ts b/src/a.ts",
-      "--- a/src/a.ts",
-      "+++ b/src/a.ts",
-      "@@ -1 +1,2 @@",
-      "-oldA",
-      "+newA",
-      "+extraA",
-      "diff --git a/src/b.ts b/src/b.ts",
-      "--- a/src/b.ts",
-      "+++ b/src/b.ts",
-      "@@ -1 +1 @@",
-      "-oldB",
-      "+newB",
-    ].join("\n")
-
-    const parsed = parseDiffFiles(sampleDiff)
-    expect(parsed).toHaveLength(2)
-    expect(parsed[0]).toMatchObject({ path: "src/a.ts", added: 2, removed: 1 })
-    expect(parsed[1]).toMatchObject({ path: "src/b.ts", added: 1, removed: 1 })
-
-    const client = mockClient()
-    let calls = 0
-    client.call.mockImplementation(async (method: string) => {
-      if (method === "worktree.diff") {
-        calls += 1
-        return sampleDiff
-      }
-      return {}
-    })
-    const stores = createWorkbenchStores()
-    renderApp(
-      stores,
-      client,
-      <DiffDrawer
-        embedded
-        onClose={() => {}}
-        title="wt"
-        worktreePath="/tmp/demo"
-      />,
-    )
-
-    await waitFor(() => {
-      expect(screen.getByText("src/a.ts")).toBeTruthy()
-      expect(screen.getByText("src/b.ts")).toBeTruthy()
-    })
-    const fileBtn = screen.getByRole("button", { name: /^src\/a\.ts/ })
-    expect(fileBtn.getAttribute("aria-expanded")).toBe("true")
-    fireEvent.click(fileBtn)
-    expect(fileBtn.getAttribute("aria-expanded")).toBe("false")
-    expect(
-      fileBtn.parentElement?.parentElement?.querySelector("diffs-container"),
-    ).toBeNull()
-
-    fireEvent.click(screen.getByTestId("diff-refresh"))
-    await waitFor(() => {
-      expect(calls).toBe(2)
-      expect(
-        screen
-          .getByRole("button", { name: /^src\/a\.ts/ })
-          .getAttribute("aria-expanded"),
-      ).toBe("false")
-    })
-  })
-
   it("renders ChannelThreadView multi-thread tabs and forks threads from ChannelThreadView", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel" })
@@ -4972,7 +4913,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         client,
         <ResizableInspector
           inspector={{
-            kind: "diff",
+            kind: "files",
             worktreePath: "/tmp/demo",
             title: "demo",
             threadId: "th_1",
@@ -5075,20 +5016,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     )
   })
 
-  it("handles review-fix regressions across diff parsing, markdown tables, composer rollback, and TurnStream retry", async () => {
-    // Quoted git paths with spaces and ++ / -- lines inside hunk bodies.
-    const trickyDiff = [
-      'diff --git "a/src/my file.ts" "b/src/my file.ts"',
-      '--- "a/src/my file.ts"',
-      '+++ "b/src/my file.ts"',
-      "@@ -1,2 +1,2 @@",
-      "---oldFlag",
-      "+++newFlag",
-    ].join("\n")
-    expect(parseDiffFiles(trickyDiff)).toMatchObject([
-      { path: "src/my file.ts", added: 1, removed: 1 },
-    ])
-
+  it("handles review-fix regressions across markdown tables, composer rollback, and TurnStream retry", async () => {
     // Header separator without pipe must not be detected as a GFM table.
     const nonTable = render(
       <div>{renderMarkdown("a | b\n---", [], "non-tbl")}</div>,

@@ -174,10 +174,16 @@ it("confirms async mounts only after success and releases them on disposal", asy
     snapshots.push(kernel.ui.getMountedClientPlugins())
   })
   try {
-    await loadClientPlugins(kernel, client, stores, () => true)
+    const finished = vi.fn()
+    const loading = loadClientPlugins(kernel, client, stores, () => true).then(
+      finished,
+    )
     await vi.waitFor(() => expect(client.call).toHaveBeenCalledWith("ready"))
     expect(kernel.ui.getMountedClientPlugins()).toEqual([])
+    expect(finished).not.toHaveBeenCalled()
     gate.resolve()
+    await loading
+    expect(kernel.ui.getMountedClientPlugins()).toEqual(["parent"])
     await kernel.start()
     await vi.waitFor(() =>
       expect(kernel.ui.getMountedClientPlugins()).toEqual(["parent"]),
@@ -213,5 +219,49 @@ it("opens authenticated sockets only on the daemon origin", () => {
     expect(connect).toHaveBeenCalledOnce()
   } finally {
     vi.unstubAllGlobals()
+  }
+})
+
+it("bounds stalled imports and activations while healthy plugins mount", async () => {
+  const stores = createWorkbenchStores()
+  stores.daemon.set((state) => ({
+    ...state,
+    endpoint: { url: "http://localhost" },
+  }))
+  const kernel = createClientKernel(stores)
+  const entries = Object.entries({
+    stalled: "await new Promise(() => {})",
+    pending: "export function apply() { return new Promise(() => {}) }",
+    healthy: "export function apply() {}",
+  }).map(([id, source]) => ({
+    id,
+    styles: ["/style.css"],
+    url: `data:text/javascript,${encodeURIComponent(source)}`,
+  }))
+  const client = {
+    call: vi.fn().mockResolvedValue(entries),
+    resourceUrl: (path: string) => path,
+  } as unknown as DaemonRpcClient
+  try {
+    const loading = loadClientPlugins(kernel, client, stores, () => true, 500)
+    const styles = () =>
+      Array.from(
+        document.head.querySelectorAll<HTMLLinkElement>(
+          "[data-heph-plugin-style]",
+        ),
+        (link) => link.dataset.hephPluginStyle,
+      )
+    await vi.waitFor(() => {
+      expect(kernel.ui.getMountedClientPlugins()).toEqual(["healthy"])
+      expect(styles()).toContain("pending")
+    })
+    await loading
+    expect(stores.clientPluginErrors.getSnapshot()).toEqual({
+      stalled: expect.stringContaining("timed out"),
+      pending: expect.stringContaining("timed out"),
+    })
+    expect(styles()).toEqual(["healthy"])
+  } finally {
+    await kernel.dispose()
   }
 })

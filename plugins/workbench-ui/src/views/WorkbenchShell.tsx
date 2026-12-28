@@ -46,14 +46,10 @@ import { isMacDesktop } from "../lib/desktop.js"
 import {
   findWorkspaceChannels,
   isSettingsRoute,
-  isSubagentThread,
   mainRootThreadId,
   resolveActiveWorkspaceId,
 } from "../lib/project-helpers.js"
-import {
-  dispatchOpenWorkspaceFile,
-  HEPH_OPEN_WORKSPACE_FILE_EVENT,
-} from "../lib/ui-events.js"
+import { HEPH_OPEN_WORKSPACE_FILE_EVENT } from "../lib/ui-events.js"
 import {
   type OnboardingGateState,
   onboardingGateReducer,
@@ -131,14 +127,6 @@ function SlotMainView({
   )
 }
 
-interface DiffTarget {
-  threadId: string
-  cwd: string
-  title: string
-  workspaceId?: string
-  channelId?: string
-}
-
 /**
  * App Shell Inset (spec §4.8): 238px borderless
  * Project-First sidebar + full-width floating white sheet + on-demand
@@ -177,8 +165,6 @@ function ShellContent() {
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
-  const agents = useStore(stores.agent)
-  const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
   const fallbackMainView = useMemo(() => createStore<string | null>(null), [])
   const mainViewStore = nav?.mainView ?? fallbackMainView
@@ -276,9 +262,7 @@ function ShellContent() {
   )
   const [sessionImportOpen, setSessionImportOpen] = useState(false)
   useEffect(() => {
-    function openFile({
-      detail: { path, line },
-    }: WindowEventMap[typeof HEPH_OPEN_WORKSPACE_FILE_EVENT]) {
+    function openFile(path: string, line?: number) {
       const current = route?.kind === "channel" ? route : undefined
       if (!activeWorkspaceId || !path) return
       const target = {
@@ -292,29 +276,32 @@ function ShellContent() {
       )
         setInspector({ kind: "files", filePath: path, ...target })
     }
-    window.addEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, openFile)
-    return () =>
-      window.removeEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, openFile)
-  }, [activeWorkspaceId, route, setInspector, ui])
-  useEffect(
-    () =>
-      ui?.actions.register("workspace.openFile", (payload) => {
-        if (typeof payload === "string") dispatchOpenWorkspaceFile(payload)
-        else if (
-          payload &&
-          typeof payload === "object" &&
-          "path" in payload &&
-          typeof payload.path === "string"
+    function onFileEvent({
+      detail,
+    }: WindowEventMap[typeof HEPH_OPEN_WORKSPACE_FILE_EVENT]) {
+      openFile(detail.path, detail.line)
+    }
+    const dispose = ui?.actions.register("workspace.openFile", (payload) => {
+      if (typeof payload === "string") openFile(payload)
+      else if (
+        payload &&
+        typeof payload === "object" &&
+        "path" in payload &&
+        typeof payload.path === "string"
+      )
+        openFile(
+          payload.path,
+          "line" in payload && typeof payload.line === "number"
+            ? payload.line
+            : undefined,
         )
-          dispatchOpenWorkspaceFile(
-            payload.path,
-            "line" in payload && typeof payload.line === "number"
-              ? payload.line
-              : undefined,
-          )
-      }),
-    [ui],
-  )
+    })
+    window.addEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, onFileEvent)
+    return () => {
+      dispose?.()
+      window.removeEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, onFileEvent)
+    }
+  }, [activeWorkspaceId, route, setInspector, ui])
   // Remember the last skip across reconnects and visits to other endpoints.
   const [dismissedEndpoint, setDismissedEndpoint] = useState<string | null>(
     null,
@@ -410,66 +397,15 @@ function ShellContent() {
       ? panels.find((panel) => panel.id === route.panelId)
       : undefined
 
-  const activeDiffTarget = useMemo<DiffTarget | null>(() => {
-    if (route?.kind !== "channel") {
-      return null
-    }
-    const channel = channels.find((ch) => ch.id === route.channelId)
-    if (!channel) {
-      return null
-    }
-    const channelThreads = threads
-      .filter((candidate) => candidate.channelId === channel.id)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    const thread =
-      channelThreads.find((candidate) => candidate.id === route.threadId) ??
-      channelThreads
-        .filter((candidate) => !isSubagentThread(candidate))
-        .at(-1) ??
-      channelThreads.at(-1)
-
-    if (!thread) {
-      return null
-    }
-    const workspace = workspaces.find((ws) => ws.id === channel.workspaceId)
-    const worktree = thread.worktreeId
-      ? worktrees.find((wt) => wt.id === thread.worktreeId)
-      : undefined
-    const cwd = worktree?.path ?? thread.repoPath ?? workspace?.rootPath
-    if (!cwd) {
-      return null
-    }
-    let title: string
-    if (channel.kind === "dm") {
-      const dmAgent = agents.find((a) => a.id === channel.leadAgentId)
-      title = dmAgent?.name ?? channel.name
-    } else {
-      const roomLabel = channel.name.trim() || t.mainThread
-      const isChildOrNamedTask =
-        thread.parentThreadId !== undefined ||
-        (thread.title !== undefined &&
-          thread.title.toLowerCase() !== "main" &&
-          thread.title !== t.mainThread &&
-          thread.title !== roomLabel)
-      title = (isChildOrNamedTask ? thread.title : undefined) ?? roomLabel
-    }
-    return {
-      threadId: thread.id,
-      cwd,
-      title,
-      workspaceId: channel.workspaceId,
-      channelId: channel.id,
-    }
-  }, [agents, channels, route, t.mainThread, threads, workspaces, worktrees])
-
   useEffect(
     () =>
-      ui?.actions.register("diff.open", () => {
-        if (!activeDiffTarget) return
-        const { cwd, ...target } = activeDiffTarget
-        setInspector({ kind: "diff", worktreePath: cwd, ...target })
-      }),
-    [ui, activeDiffTarget, setInspector],
+      ui?.actions.register("diff.open", (payload) =>
+        ui.inspector.openTab(
+          "diff",
+          payload as Record<string, unknown> | undefined,
+        ),
+      ),
+    [ui],
   )
 
   const groupNav = locale === "zh-CN" ? "导航" : "Navigation"

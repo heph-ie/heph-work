@@ -447,7 +447,8 @@ export function ChatComposer({
   placeholder?: string
   compact?: boolean
 }) {
-  const { client, stores, ui, toast, preferences, t, setInspector } = useApp()
+  const { client, stores, ui, toast, preferences, t, openDiff, setInspector } =
+    useApp()
   const actions = useUiSlots(ui, "composerAction")
   const slashCommands = useUiSlots(ui, "slashCommand")
   const clientCommands = useMemo(() => {
@@ -536,7 +537,6 @@ export function ChatComposer({
     () => memberAgentIds.filter((id) => activeAgents.some((a) => a.id === id)),
     [activeAgents, memberAgentIds],
   )
-  const inspectPath = worktreePath ?? workspacePath
   const leadAgent = leadAgentId
     ? activeAgents.find((a) => a.id === leadAgentId)
     : draftMode
@@ -1200,7 +1200,6 @@ export function ChatComposer({
       })),
     )
     add("workbench", t.slashGroupWorkbench, [
-      { name: "diff", description: t.slashCmdDiffDesc },
       { name: "clear", description: t.slashCmdClearDesc },
     ])
     return candidates
@@ -1241,19 +1240,6 @@ export function ChatComposer({
       editor?.clear()
       setAttachments([])
       setComposerError(null)
-    } else {
-      editor?.replaceQueryBeforeCaret("/")
-      const target = inspectPath
-        ? {
-            threadId,
-            workspaceId,
-            channelId,
-            title: locationLabel || inspectPath,
-          }
-        : undefined
-      if (target && inspectPath) {
-        setInspector({ ...target, kind: "diff", worktreePath: inspectPath })
-      }
     }
     setSlashIndex(0)
     setDismissedSlashQuery(null)
@@ -2092,8 +2078,7 @@ export function ChatComposer({
                   title={worktreePath}
                   className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
                   onClick={() =>
-                    setInspector({
-                      kind: "diff",
+                    openDiff({
                       worktreePath,
                       title: locationLabel,
                       threadId,

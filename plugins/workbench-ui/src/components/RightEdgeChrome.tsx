@@ -32,7 +32,9 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     route,
     navigate,
     sidebarMode,
+    hydrated,
     inspector,
+    openDiff,
     setInspector,
     lastInspectorKind,
   } = useApp()
@@ -42,10 +44,10 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   const edgeActions = useUiSlots(ui, "rightEdgeAction").filter(
     (action) => !action.isVisible || (snapshot && action.isVisible(snapshot)),
   )
-  const tabs = useUiSlots(ui, "inspectorTab")
-  const firstTab = tabs.find(
+  const tabs = useUiSlots(ui, "inspectorTab").filter(
     (tab) => !tab.isVisible || (snapshot && tab.isVisible(snapshot)),
   )
+  const firstTab = tabs[0]
   const pluginInspector = usePluginInspector()
   // getActive() may read panel state changed outside React by a keybinding.
   useSyncExternalStore(
@@ -137,7 +139,11 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
       if (firstTab) ui?.inspector.openTab(firstTab.id)
       return
     }
-    if (lastInspectorKind === "files" || !inspectPath) {
+    if (
+      lastInspectorKind === "files" ||
+      !inspectPath ||
+      !tabs.some((tab) => tab.kind === "diff")
+    ) {
       setInspector({
         kind: "files",
         workspaceId,
@@ -147,8 +153,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
       })
       return
     }
-    setInspector({
-      kind: "diff",
+    openDiff({
       worktreePath: inspectPath,
       title: inspectorTitle,
       threadId: activeThreadId,
@@ -197,6 +202,7 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
           aria-pressed={inspectorOpen}
           className={inspectorOpen ? "bg-active text-ink-primary" : undefined}
           data-testid="inspector-toggle-button"
+          disabled={!hydrated}
           onClick={handleToggleInspector}
           size="icon"
           title={t.toggleInspector}

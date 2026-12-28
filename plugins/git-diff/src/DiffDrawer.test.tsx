@@ -1,6 +1,8 @@
 /** @vitest-environment jsdom */
 import "./diff-dom.test-support.js"
+import type { HephClientContext, UiSlotRegistry } from "@heph/plugin-sdk/client"
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -9,43 +11,40 @@ import {
   within,
 } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { en } from "../i18n/en.js"
-import { renderMarkdown } from "../lib/markdown.js"
-import { DaemonRpcClient } from "../rpc-client.js"
+import register from "./client.js"
 import { DiffDrawer } from "./DiffDrawer.js"
-import { TurnStream } from "./TurnStream.js"
 
 const worktreePath = "/repo/worktrees/topic"
-const client = new DaemonRpcClient({
-  endpoint: { url: "http://localhost", token: "test" },
-})
 const show = vi.fn()
-const stores = {
-  message: [] as unknown[],
-  turn: [] as unknown[],
-  worktree: [
-    { id: "wt", path: worktreePath, status: "active", repoPath: "/repo" },
-  ],
-  artifact: [
-    {
-      id: "art",
-      threadId: "th",
-      kind: "git-checkpoint",
-      label: "cp_123",
-      uri: "git:commit:abcd",
-      metadata: { worktreeId: "wt" },
-    },
-  ],
+const call = vi.fn<(method: string, params?: unknown) => Promise<unknown>>()
+const invoke = vi.fn()
+const openTab = vi.fn()
+const slots: Partial<UiSlotRegistry> = {}
+const listeners = new Set<() => void>()
+let snapshot = {
+  locale: "en",
+  appearance: "light",
+  activeWorktreePath: worktreePath,
 }
-vi.mock("../app-context.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../app-context.js")>()),
-  useApp: () => ({ client, stores, t: en, toast: { show }, preferences: {} }),
-}))
-vi.mock("../hooks.js", () => ({
-  useStore: (store: unknown) => store ?? [],
-  useUiSlots: () => [],
-}))
-const call = vi.spyOn(client, "call")
+const ctx = {
+  ui: {
+    register(kind: string, spec: unknown) {
+      Object.assign(slots, { [kind]: spec })
+    },
+  },
+  workbench: {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  },
+  inspector: { openTab },
+  rpc: { call },
+  toast: { show },
+  actions: { invoke },
+} as unknown as HephClientContext
+register(ctx)
 const status = {
   branch: "topic",
   upstream: "origin/topic",
@@ -71,14 +70,17 @@ function setup(changes: Partial<typeof status> = {}, git = true, patch = diff) {
         return { ...status, ...changes }
       case "worktree.diff":
         return patch
-      case "worktree.revertCheckpoint":
-        return { safetyCheckpointId: "safe_1" }
       default:
         return { ok: true }
     }
   })
 }
 beforeEach(() => {
+  snapshot = {
+    locale: "en",
+    appearance: "light",
+    activeWorktreePath: worktreePath,
+  }
   vi.clearAllMocks()
   setup()
 })
@@ -93,14 +95,7 @@ function renderedDiff(index = 0) {
     [index]?.shadowRoot?.querySelector("pre[data-diff]")
 }
 function drawer() {
-  render(
-    <DiffDrawer
-      embedded
-      title="Changes"
-      worktreePath={worktreePath}
-      onClose={vi.fn()}
-    />,
-  )
+  render(<DiffDrawer embedded ctx={ctx} worktreePath={worktreePath} />)
 }
 const click = (name: string) =>
   fireEvent.click(screen.getByRole("button", { name }))
@@ -171,7 +166,7 @@ it("jumps from a nested changed file to its collapsed card and opens it in Files
   const toggle = screen.getByTestId("diff-file-tree-toggle")
   fireEvent.click(toggle)
   const tree = within(
-    screen.getByRole("navigation", { name: en.gitDelivery.fileTree }),
+    screen.getByRole("navigation", { name: "Changed files tree" }),
   )
   const folder = tree.getByText("lib").closest("details")
   expect(
@@ -203,10 +198,10 @@ it("jumps from a nested changed file to its collapsed card and opens it in Files
   }
   fireEvent.click(toggle)
   expect(screen.queryByRole("navigation")).toBeNull()
-  const open = vi.fn()
-  window.addEventListener("heph:open-workspace-file", open, { once: true })
-  click(`${en.gitDelivery.openInFiles} src/lib/new.ts`)
-  expect(open.mock.calls[0][0].detail).toEqual({ path: "src/lib/new.ts" })
+  click("Open in Files src/lib/new.ts")
+  expect(invoke).toHaveBeenCalledWith("workspace.openFile", {
+    path: "src/lib/new.ts",
+  })
 })
 it("matches quoted UTF-8 paths against untracked files", async () => {
   setup(
@@ -237,6 +232,12 @@ it("confirms discard before refreshing both status and diff", async () => {
     worktreePath,
     paths: ["new.ts"],
   })
+  await waitFor(() =>
+    expect(show).toHaveBeenCalledWith({
+      title: "Discard changes",
+      tone: "done",
+    }),
+  )
   for (const method of ["worktree.status", "worktree.diff"])
     await waitFor(() =>
       expect(call.mock.calls.filter(([name]) => name === method)).toHaveLength(
@@ -247,8 +248,6 @@ it("confirms discard before refreshing both status and diff", async () => {
 it("quotes the new line number even when only the diff is available", async () => {
   setup({}, false)
   drawer()
-  const quote = vi.fn()
-  window.addEventListener("heph:insert-composer-quote", quote, { once: true })
   const gutter = await waitFor(() => {
     const number = renderedDiff()?.querySelector('[data-column-number="42"]')
     if (!number) throw new Error("Missing new line 42")
@@ -257,77 +256,94 @@ it("quotes the new line number even when only the diff is available", async () =
   fireEvent.click(gutter)
   expect(screen.queryByPlaceholderText("Commit message")).toBeNull()
   const input = await screen.findByPlaceholderText(
-    en.gitDelivery.commentPlaceholder,
+    "What should the agent change?",
   )
   fireEvent.change(input, { target: { value: "why?" } })
   const submit = screen.getByRole("button", {
-    name: en.gitDelivery.insertComment,
+    name: "Insert into chat",
   })
-  expect(submit.title).toBe(en.gitDelivery.insertComment)
+  expect(submit.title).toBe("Insert into chat")
   expect(submit.textContent).toBe("")
   fireEvent.keyDown(input, { key: "Enter", isComposing: true })
-  expect(quote).not.toHaveBeenCalled()
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
+  fireEvent.keyDown(input, { key: "Process" })
+  expect(invoke).not.toHaveBeenCalled()
   fireEvent.keyDown(input, { key: "Enter" })
-  expect(quote.mock.calls[0][0].detail.text).toBe(
-    "> `a.ts:42` (`+added`)\n> why?",
-  )
-})
-it("restores a checkpoint only on confirmation and reports the safety ID", async () => {
-  render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
-  fireEvent.click(screen.getByTestId("checkpoint-revert-button"))
-  expect(screen.getByRole("dialog").textContent).toContain("safety checkpoint")
-  expect(call).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByTestId("checkpoint-revert-confirm"))
-  expect(call).toHaveBeenCalledWith("worktree.revertCheckpoint", {
-    worktreePath,
-    checkpointId: "cp_123",
+  expect(invoke).toHaveBeenCalledWith("composer.insertText", {
+    text: "> `a.ts:42` (`+added`)\n> why?",
   })
-  await waitFor(() =>
-    expect(show).toHaveBeenCalledWith(
-      expect.objectContaining({ title: expect.stringContaining("safe_1") }),
-    ),
-  )
 })
-it.each(["./src/a.ts#L42", "src/a.ts:42"])(
-  "opens %s and preserves HTTPS navigation",
-  (url) => {
-    const open = vi.fn()
-    window.addEventListener("heph:open-workspace-file", open, { once: true })
-    render(
-      renderMarkdown(`[file](${url}) [docs](https://example.com)`, [], "md"),
-    )
-    fireEvent.click(screen.getByTestId("md-file-link"))
-    expect(open.mock.calls[0][0].detail).toEqual({ path: "src/a.ts", line: 42 })
-    expect(screen.getByRole("link").getAttribute("href")).toBe(
-      "https://example.com",
-    )
+
+it("registers the built-in tab and opens the current worktree from both commands", () => {
+  expect(slots.inspectorTab).toMatchObject({
+    id: "heph.git-diff/diff",
+    title: "Changes",
+    kind: "diff",
+    order: 10,
+    patterns: ["heph://diff/**"],
+    priority: "builtin",
+  })
+  expect(slots.inspectorTab?.getLabel?.()).toBe("Changes")
+  expect(slots.command?.id).toBe("panel:diff")
+  expect(slots.slashCommand).toMatchObject({
+    id: "heph.git-diff/slash-diff",
+    name: "diff",
+    description: "Open Diff inspector",
+  })
+  slots.command?.run()
+  expect(openTab).toHaveBeenCalledWith("diff", { worktreePath })
+  snapshot = { ...snapshot, locale: "zh-CN", activeWorktreePath: "/other" }
+  expect(slots.inspectorTab?.getLabel?.()).toBe("变更")
+  expect(slots.slashCommand?.description).toBe("打开 Diff 检查面板")
+  slots.slashCommand?.run({
+    args: "",
+    workspaceId: null,
+    channelId: null,
+    threadId: null,
+  })
+  expect(openTab).toHaveBeenLastCalledWith("diff", { worktreePath: "/other" })
+})
+
+it.each([undefined, "/pinned"])(
+  "mounts the inspector with path override %s and reacts to workbench changes",
+  async (path) => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    let dispose: (() => void) | undefined
+    try {
+      await act(async () => {
+        dispose =
+          slots.inspectorTab?.mount(container, { worktreePath: path }) ??
+          undefined
+      })
+      const theme = () =>
+        container
+          .querySelector("diffs-container")
+          ?.shadowRoot?.querySelector("[data-theme-css]")?.textContent
+      await waitFor(() => expect(theme()).toContain("color-scheme: light"))
+      expect(call).toHaveBeenCalledWith("worktree.diff", {
+        worktreePath: path ?? worktreePath,
+      })
+      await act(async () => {
+        snapshot = {
+          locale: "zh-CN",
+          appearance: "dark",
+          activeWorktreePath: "/next",
+        }
+        for (const listener of listeners) listener()
+      })
+      expect(screen.getByTestId("diff-file-tree-toggle").title).toBe(
+        "变更文件树",
+      )
+      await waitFor(() => expect(theme()).toContain("color-scheme: dark"))
+      expect(call).toHaveBeenLastCalledWith("worktree.diff", {
+        worktreePath: path ?? "/next",
+      })
+    } finally {
+      await act(async () => {
+        dispose?.()
+      })
+      container.remove()
+    }
   },
 )
-
-it("renders a linked checkpoint once alongside its agent reply", () => {
-  stores.turn.push({
-    id: "turn",
-    status: "completed",
-    triggerMessageId: "m",
-    threadId: "th",
-    artifactIds: ["art"],
-  })
-  stores.message.push({
-    id: "m",
-    threadId: "th",
-    authorType: "agent",
-    authorLabel: "Agent",
-    body: "done",
-    artifactIds: [],
-    sequence: 1,
-    createdAt: new Date().toISOString(),
-  })
-  try {
-    render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
-    expect(screen.getByText("done")).toBeTruthy()
-    expect(screen.getAllByTestId("checkpoint-revert-button")).toHaveLength(1)
-  } finally {
-    stores.message.pop()
-    stores.turn.pop()
-  }
-})

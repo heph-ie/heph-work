@@ -215,7 +215,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     t,
     locale,
     navigate,
-    setInspector,
+    openDiff,
     toast,
   } = useApp()
   const gates = useStore(stores.gate)
@@ -606,8 +606,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     if (!focused || !diffTargetPath) {
       return
     }
-    setInspector({
-      kind: "diff",
+    openDiff({
       worktreePath: diffTargetPath,
       title: focusedMeta?.worktree
         ? `wt/${focusedMeta.worktree.path.split("/").pop() ?? focusedMeta.worktree.id}`
@@ -616,7 +615,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       workspaceId: focused.workspaceId,
       channelId: focusedMeta?.channel?.id,
     })
-  }, [diffTargetPath, focused, focusedMeta, setInspector, t.diff])
+  }, [diffTargetPath, focused, focusedMeta, openDiff, t.diff])
 
   const handleArtifactClick = useCallback(
     (artifact: { kind: string; uri: string; label: string }) => {

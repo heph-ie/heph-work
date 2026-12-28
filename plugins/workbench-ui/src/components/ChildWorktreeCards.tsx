@@ -28,7 +28,7 @@ export function ChildWorktreeCards({
 }: {
   cards: readonly ChildWorktreeCardData[]
 }) {
-  const { t, setInspector } = useApp()
+  const { t, openDiff } = useApp()
   const statusLabel = {
     running: t.running,
     "needs-you": t.waitingGate,
@@ -75,8 +75,7 @@ export function ChildWorktreeCards({
                 aria-label={t.openDiff}
                 title={t.openDiff}
                 onClick={() =>
-                  setInspector({
-                    kind: "diff",
+                  openDiff({
                     worktreePath: card.worktreePath as string,
                     title: card.title,
                     threadId: card.threadId,

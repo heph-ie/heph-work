@@ -10,7 +10,6 @@ import * as actions from "./git-actions.js"
 import { WorktreeManager } from "./worktree-manager.js"
 
 export * from "./checkpoint.js"
-export * from "./diff.js"
 export * from "./git-actions.js"
 export * from "./git-exec.js"
 export * from "./worktree-manager.js"
@@ -27,7 +26,7 @@ export interface CreateCheckpointRequest {
 
 /**
  * `ctx.worktree` — Git worktree lifecycle, per-worktree write lock, 5MB/
- * .gitignore-safe checkpoints, unified diffs and DB-first removal
+ * .gitignore-safe checkpoints and DB-first removal
  * convergence, backed by `ctx.store`.
  */
 export class WorktreeService extends Service {
@@ -35,23 +34,8 @@ export class WorktreeService extends Service {
 
   constructor(ctx: Context) {
     super(ctx, "worktree")
-    this.manager = new WorktreeManager((ctx as HostContext).store)
-    // Read-only diff RPC for the workbench DiffDrawer (BF-1). The
-    // registration is reversible via the registry's own ctx.effect.
-    this.ctx.rpc.register({
-      method: "worktree.diff",
-      inputSchema: z.object({
-        worktreePath: z.string().min(1),
-        baseRef: z.string().min(1).optional(),
-      }),
-      handler: (params: unknown) => {
-        const { worktreePath, baseRef } = params as {
-          worktreePath: string
-          baseRef?: string
-        }
-        return this.manager.getUnifiedDiff(worktreePath, baseRef)
-      },
-    })
+    const host = ctx as HostContext
+    this.manager = new WorktreeManager(host.store, host.locks)
     this.ctx.rpc.register({
       method: "worktree.create",
       inputSchema: z.object({
@@ -76,64 +60,24 @@ export class WorktreeService extends Service {
       },
     })
     const target = z.object({ worktreePath: z.string().min(1) })
-    const paths = z.array(z.string().min(1))
-    const selection = target.extend({ paths: paths.optional() })
-    const register = <T extends { worktreePath: string }>(
-      method: string,
-      inputSchema: z.ZodType<T>,
-      action: (params: T) => Promise<unknown>,
-    ) => {
-      this.ctx.rpc.register({
-        method,
-        inputSchema,
-        handler: async (raw: unknown) => {
-          const params = inputSchema.parse(raw)
-          const dir =
-            method === "worktree.merge"
-              ? await actions.mainWorktree(params.worktreePath)
-              : await actions.requireRoot(params.worktreePath)
-          const release = await this.acquireWriteLock(dir, method)
-          try {
-            return await action(params)
-          } finally {
-            release()
-          }
-        },
-      })
-    }
-    register("worktree.stage", selection, actions.stage)
-    register("worktree.unstage", selection, actions.unstage)
-    register(
-      "worktree.discard",
-      target.extend({ paths: paths.min(1) }),
-      actions.discard,
-    )
-    register(
-      "worktree.commit",
-      target.extend({
-        message: z.string().trim().min(1),
-        stageAll: z.boolean().optional(),
-      }),
-      actions.commit,
-    )
-    register(
-      "worktree.push",
-      target.extend({ setUpstream: z.boolean().optional() }),
-      actions.push,
-    )
-    register(
-      "worktree.merge",
-      target.extend({
-        targetBranch: z.string().min(1).optional(),
-        squash: z.boolean().optional(),
-      }),
-      actions.merge,
-    )
-    register(
-      "worktree.revertCheckpoint",
-      target.extend({ checkpointId: z.string().min(1) }),
-      revertCheckpoint,
-    )
+    const revertInput = target.extend({ checkpointId: z.string().min(1) })
+    this.ctx.rpc.register({
+      method: "worktree.revertCheckpoint",
+      inputSchema: revertInput,
+      handler: async (raw) => {
+        const params = revertInput.parse(raw)
+        const dir = await actions.requireRoot(params.worktreePath)
+        const release = await this.acquireWriteLock(
+          dir,
+          "worktree.revertCheckpoint",
+        )
+        try {
+          return await revertCheckpoint(params)
+        } finally {
+          release()
+        }
+      },
+    })
     const statusInput = z.union([
       z.object({ worktreeId: z.string().min(1) }),
       target,
@@ -190,10 +134,6 @@ export class WorktreeService extends Service {
       })
     }
     return outcome
-  }
-
-  getUnifiedDiff(worktreePath: string, baseRef?: string) {
-    return this.manager.getUnifiedDiff(worktreePath, baseRef)
   }
 
   getWorktreeStatus(worktreeId: string) {

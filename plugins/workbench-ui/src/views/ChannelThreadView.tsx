@@ -36,7 +36,7 @@ export function ChannelThreadView({
   threadId: string
   onOpenCreateThread?: (workspaceId: string) => void
 }) {
-  const { client, stores, t, setInspector, navigate, toast, sidebarCollapsed } =
+  const { client, stores, t, openDiff, navigate, toast, sidebarCollapsed } =
     useApp()
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
@@ -263,8 +263,7 @@ export function ChannelThreadView({
       label: t.diff,
       icon: <FileDiff aria-hidden size={13} strokeWidth={1.75} />,
       onSelect: () =>
-        setInspector({
-          kind: "diff",
+        openDiff({
           worktreePath: inspectPath,
           title: inspectorTitle,
           threadId: thread.id,

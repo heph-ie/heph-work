@@ -352,7 +352,7 @@ function ArtifactDiffChips({
   workspaceId?: string
   channelId?: string
 }) {
-  const { t, setInspector } = useApp()
+  const { t, openDiff } = useApp()
   if (chips.length === 0) {
     return null
   }
@@ -389,8 +389,7 @@ function ArtifactDiffChips({
             data-testid={`artifact-chip-${chip.id}`}
             key={chip.id}
             onClick={() =>
-              setInspector({
-                kind: "diff",
+              openDiff({
                 worktreePath,
                 title: chip.label || t.diff,
                 threadId,

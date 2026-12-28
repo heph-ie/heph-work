@@ -1,3 +1,4 @@
+import type { HephClientContext } from "@heph/plugin-sdk/client"
 import { Button, Dialog, StatusBadge } from "@heph/ui"
 import {
   ChevronDown,
@@ -14,12 +15,85 @@ import {
   Undo2,
   WrapText,
 } from "lucide-react"
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
-import { useApp } from "../app-context.js"
-import { dispatchOpenWorkspaceFile } from "../lib/ui-events.js"
-import type { WorktreeGitStatus } from "../rpc-client.js"
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
 import { ChangedFilesTree } from "./ChangedFilesTree.js"
 
+const labels = {
+  en: {
+    cleanWorkingTree: "Working tree is clean",
+    discard: "Discard changes",
+    discardConfirmTitle: "Discard changes?",
+    discardConfirmBody:
+      "This permanently removes unstaged changes and untracked files in the selection.",
+    openInFiles: "Open in Files",
+    untracked: "Untracked",
+    splitView: "Split view",
+    unifiedView: "Unified view",
+    wordWrap: "Word wrap",
+    collapseAll: "Collapse all",
+    expandAll: "Expand all",
+    fileTree: "Changed files tree",
+    diffUnavailable: "Diff unavailable",
+    commentPlaceholder: "What should the agent change?",
+    insertComment: "Insert into chat",
+    copied: "Copied",
+    failed: "Failed",
+    filesChanged: (n: number) => `${n} file${n === 1 ? "" : "s"}`,
+    refresh: "Refresh",
+    copyPath: "Copy path",
+    noChanges: "No uncommitted changes",
+    close: "Close",
+    cancel: "Cancel",
+    diff: "Diff",
+  },
+  "zh-CN": {
+    cleanWorkingTree: "工作区无未提交更改",
+    discard: "放弃更改",
+    discardConfirmTitle: "放弃更改？",
+    discardConfirmBody: "所选文件中未暂存的更改和未跟踪的文件将被永久删除。",
+    openInFiles: "在文件中打开",
+    untracked: "未跟踪",
+    splitView: "并排视图",
+    unifiedView: "统一视图",
+    wordWrap: "自动换行",
+    collapseAll: "全部折叠",
+    expandAll: "全部展开",
+    fileTree: "变更文件树",
+    diffUnavailable: "暂无差异预览",
+    commentPlaceholder: "希望 Agent 如何修改？",
+    insertComment: "插入对话",
+    copied: "已复制",
+    failed: "已失败",
+    filesChanged: (n: number) => `${n} 个文件`,
+    refresh: "刷新",
+    copyPath: "复制路径",
+    noChanges: "工作区暂无未提交改动",
+    close: "关闭",
+    cancel: "取消",
+    diff: "Diff",
+  },
+}
+export type DiffLabels = typeof labels.en
+
+interface GitChange {
+  path: string
+  added: number
+  deleted: number
+}
+interface WorktreeGitStatus {
+  branch: string
+  staged: GitChange[]
+  unstaged: GitChange[]
+  untracked: string[]
+}
 export interface ParsedDiffFile {
   path: string
   lines: string[]
@@ -146,21 +220,31 @@ const RichDiff = lazy(() => import("./RichDiff.js"))
 
 interface DrawerProps {
   worktreePath: string
-  title: string
-  threadId?: string
-  workspaceId?: string
-  channelId?: string
+  ctx: HephClientContext
   embedded?: boolean
-  onClose: () => void
+  onClose?: () => void
 }
 
 export function DiffDrawer(props: DrawerProps) {
   return <Review key={props.worktreePath} {...props} />
 }
 
-function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
-  const { client, t, toast } = useApp()
-  const g = t.gitDelivery
+function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
+  const { rpc: client, workbench, toast } = ctx
+  const { locale, appearance } = useSyncExternalStore(
+    workbench.subscribe,
+    workbench.getSnapshot,
+  )
+  const [theme, setTheme] = useState(
+    () => document.documentElement.dataset.theme,
+  )
+  useEffect(() => {
+    const root = document.documentElement
+    const observer = new MutationObserver(() => setTheme(root.dataset.theme))
+    observer.observe(root, { attributeFilter: ["data-theme"] })
+    return () => observer.disconnect()
+  }, [])
+  const t = labels[locale]
   const [status, setStatus] = useState<WorktreeGitStatus | null>(null)
   const [busy, setBusy] = useState(true)
   const [discard, setDiscard] = useState<string | null>(null)
@@ -172,18 +256,6 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
   )
   const [tree, setTree] = useState(false)
   const cards = useRef(new Map<string, HTMLDivElement>())
-  const [theme, setTheme] = useState(
-    () => document.documentElement.dataset.theme,
-  )
-  useEffect(() => {
-    const root = document.documentElement
-    const observer = new MutationObserver(() => setTheme(root.dataset.theme))
-    observer.observe(root, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    })
-    return () => observer.disconnect()
-  }, [])
   const [files, setFiles] = useState<ParsedDiffFile[]>([])
   const [error, setError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
@@ -196,7 +268,9 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
     setBusy(true)
     setError(null)
     void Promise.all([
-      client.worktreeGitStatus?.(worktreePath).catch(() => null) ?? null,
+      client
+        .call<WorktreeGitStatus>("worktree.status", { worktreePath })
+        .catch(() => null),
       client.call<string>("worktree.diff", { worktreePath }),
     ])
       .then(([status, diff]) => {
@@ -268,8 +342,8 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
     setDiscard(null)
     setBusy(true)
     try {
-      await client.worktreeDiscard(worktreePath, [path])
-      toast.show({ title: g.discard, tone: "done" })
+      await client.call("worktree.discard", { worktreePath, paths: [path] })
+      toast.show({ title: t.discard, tone: "done" })
     } catch (error) {
       toast.show({ title: t.failed, description: String(error), tone: "fail" })
     } finally {
@@ -289,22 +363,19 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
   const allExpanded = fileKeys.every((key) => expandedKeys.has(key))
   const content = (
     <>
-      <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-1.5 text-xs">
+      <div className="hgd-toolbar">
         {status?.branch && (
-          <span
-            className="flex min-w-0 flex-1 items-center gap-1 font-mono"
-            title={status.branch}
-          >
-            <GitBranch size={14} className="shrink-0" />
-            <span className="truncate">{status.branch}</span>
+          <span className="hgd-branch" title={status.branch}>
+            <GitBranch size={14} className="hgd-fixed" />
+            <span className="hgd-truncate">{status.branch}</span>
           </span>
         )}
         <span>{t.filesChanged(files.length)}</span>
-        <span className="font-mono text-diff-add-fg">+{totalAdded}</span>
-        <span className="font-mono text-diff-del-fg">-{totalRemoved}</span>
-        <div className="ml-auto flex items-center gap-0.5">
+        <span className="hgd-added">+{totalAdded}</span>
+        <span className="hgd-removed">-{totalRemoved}</span>
+        <div className="hgd-actions">
           {(["unified", "split"] as const).map((style) => {
-            const label = style === "split" ? g.splitView : g.unifiedView
+            const label = style === "split" ? t.splitView : t.unifiedView
             const Icon = style === "split" ? Columns2 : Rows3
             return (
               <Button
@@ -327,8 +398,8 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
           <Button
             size="icon-sm"
             variant={wrap ? "secondary" : "ghost"}
-            title={g.wordWrap}
-            aria-label={g.wordWrap}
+            title={t.wordWrap}
+            aria-label={t.wordWrap}
             aria-pressed={wrap}
             data-testid="diff-wrap-toggle"
             onClick={() => {
@@ -342,8 +413,8 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
             size="icon-sm"
             variant="ghost"
             disabled={!files.length}
-            title={allExpanded ? g.collapseAll : g.expandAll}
-            aria-label={allExpanded ? g.collapseAll : g.expandAll}
+            title={allExpanded ? t.collapseAll : t.expandAll}
+            aria-label={allExpanded ? t.collapseAll : t.expandAll}
             onClick={() =>
               setExpandedKeys(new Set(allExpanded ? [] : fileKeys))
             }
@@ -357,8 +428,8 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
           <Button
             size="icon-sm"
             variant={tree ? "secondary" : "ghost"}
-            title={g.fileTree}
-            aria-label={g.fileTree}
+            title={t.fileTree}
+            aria-label={t.fileTree}
             aria-pressed={tree}
             data-testid="diff-file-tree-toggle"
             onClick={() => setTree(!tree)}
@@ -380,6 +451,7 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
       </div>
       {tree && (
         <ChangedFilesTree
+          label={t.fileTree}
           files={files}
           untracked={untracked}
           onJump={(index) => {
@@ -392,71 +464,68 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
           }}
         />
       )}
-      <div className="flex-1 overflow-auto p-3.5 font-mono text-[12px] leading-[1.6]">
+      <div className="hgd-body">
         {error !== null ? (
-          <div className="flex items-center gap-2 text-status-fail-fg">
+          <div className="hgd-error">
             <StatusBadge kind="failed" label={t.failed} />
-            <span className="break-all">{error}</span>
+            <span className="hgd-break">{error}</span>
           </div>
         ) : files.length === 0 ? (
-          <div className="text-ink-muted">
-            {busy ? "…" : status ? g.cleanWorkingTree : t.noChanges}
+          <div className="hgd-muted">
+            {busy ? "…" : status ? t.cleanWorkingTree : t.noChanges}
           </div>
         ) : (
-          <div className="flex flex-col gap-2.5">
+          <div className="hgd-cards">
             {files.map((file, fileIdx) => {
               const cardKey = fileKeys[fileIdx] ?? `${fileIdx}:${file.path}`
               const isOpen = expandedKeys.has(cardKey)
               return (
                 <div
-                  className="overflow-hidden rounded-[8px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+                  className="hgd-card"
                   key={cardKey}
                   ref={(node) => {
                     if (node) cards.current.set(cardKey, node)
                     else cards.current.delete(cardKey)
                   }}
                 >
-                  <div className="flex items-center gap-1 bg-tray pr-1">
+                  <div className="hgd-header">
                     <button
                       title={file.path}
                       aria-expanded={isOpen}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 bg-tray px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:bg-hover"
+                      className="hgd-toggle"
                       onClick={() => toggleFile(cardKey)}
                       type="button"
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <span aria-hidden className="shrink-0 text-ink-muted">
+                      <span className="hgd-path">
+                        <span aria-hidden className="hgd-fixed-muted">
                           {isOpen ? (
                             <ChevronDown size={13} />
                           ) : (
                             <ChevronRight size={13} />
                           )}
                         </span>
-                        <span className="truncate font-mono text-ink-primary">
-                          {file.path}
-                        </span>
+                        <span className="hgd-truncate">{file.path}</span>
                       </span>
                       {untracked.has(file.path) && (
-                        <span
-                          title={g.untracked}
-                          className="rounded bg-diff-add px-1 text-diff-add-fg"
-                        >
+                        <span title={t.untracked} className="hgd-untracked">
                           U
                         </span>
                       )}
-                      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-surface px-2 font-mono tabular-nums">
-                        <span className="text-diff-add-fg">+{file.added}</span>
-                        <span className="text-diff-del-fg">
-                          -{file.removed}
-                        </span>
+                      <span className="hgd-counts">
+                        <span className="hgd-added">+{file.added}</span>
+                        <span className="hgd-removed">-{file.removed}</span>
                       </span>
                     </button>
                     <Button
                       size="icon-sm"
                       variant="ghost"
-                      title={g.openInFiles}
-                      aria-label={`${g.openInFiles} ${file.path}`}
-                      onClick={() => dispatchOpenWorkspaceFile(file.path)}
+                      title={t.openInFiles}
+                      aria-label={`${t.openInFiles} ${file.path}`}
+                      onClick={() =>
+                        void ctx.actions.invoke("workspace.openFile", {
+                          path: file.path,
+                        })
+                      }
                     >
                       <FileCode2 size={14} />
                     </Button>
@@ -472,8 +541,8 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
                     <Button
                       size="icon-sm"
                       variant="ghost"
-                      title={g.discard}
-                      aria-label={`${g.discard} ${file.path}`}
+                      title={t.discard}
+                      aria-label={`${t.discard} ${file.path}`}
                       disabled={
                         busy ||
                         !(untracked.has(file.path) || unstaged.has(file.path))
@@ -484,7 +553,7 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
                     </Button>
                   </div>
                   {isOpen ? (
-                    <div className="overflow-x-auto border-t border-hairline py-1">
+                    <div className="hgd-patch">
                       <Suspense fallback="…">
                         <RichDiff
                           key={refreshTick}
@@ -494,7 +563,13 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
                           themeType={
                             theme === "dark" || theme === "light"
                               ? theme
-                              : "system"
+                              : appearance
+                          }
+                          labels={t}
+                          onInsert={(text) =>
+                            void ctx.actions.invoke("composer.insertText", {
+                              text,
+                            })
                           }
                         />
                       </Suspense>
@@ -509,8 +584,8 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
       <Dialog
         open={discard !== null}
         onClose={() => setDiscard(null)}
-        title={g.discardConfirmTitle}
-        description={g.discardConfirmBody}
+        title={t.discardConfirmTitle}
+        description={t.discardConfirmBody}
         closeLabel={t.close}
         size="sm"
         footer={
@@ -522,36 +597,28 @@ function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
               disabled={busy}
               onClick={() => discard && void discardFile(discard)}
             >
-              {g.discard}
+              {t.discard}
             </Button>
           </>
         }
       >
-        <div className="break-all font-mono">{discard}</div>
+        <div className="hgd-discard">{discard}</div>
       </Dialog>
     </>
   )
 
   if (embedded) {
     return (
-      <div
-        className="flex min-h-0 flex-1 flex-col bg-surface"
-        data-testid="diff-drawer"
-      >
+      <div className="hgd-embedded" data-testid="diff-drawer">
         {content}
       </div>
     )
   }
 
   return (
-    <aside
-      className="flex h-full w-[380px] shrink-0 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet"
-      data-testid="diff-drawer"
-    >
-      <div className="flex h-[46px] shrink-0 items-center justify-between border-b border-hairline px-3">
-        <div className="truncate text-[13px] font-semibold text-ink-primary">
-          {t.diff}
-        </div>
+    <aside className="hgd-sheet" data-testid="diff-drawer">
+      <div className="hgd-titlebar">
+        <div className="hgd-title">{t.diff}</div>
         <Button
           aria-label={t.close}
           data-testid="inspector-close"

@@ -21,14 +21,6 @@ export type MainRoute =
 
 export type InspectorState =
   | {
-      kind: "diff"
-      worktreePath: string
-      title: string
-      threadId?: string
-      workspaceId?: string
-      channelId?: string
-    }
-  | {
       kind: "files"
       title?: string
       workspaceId: string
