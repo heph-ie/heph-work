@@ -1,14 +1,13 @@
 import {
-  type CSSProperties,
   type KeyboardEvent,
   type ReactNode,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
 } from "react"
 import { createPortal } from "react-dom"
+import { useFloatingLayer } from "./floating.js"
 import { isImeCompositionKey } from "./ime.js"
 import { Kbd } from "./patterns.js"
 
@@ -68,20 +67,23 @@ export function DropdownMenu({
 }: DropdownMenuProps) {
   const [open, setOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
-  const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null)
   const compactSingle = items.length === 1 && !items[0]?.description
   const minW = compactSingle ? 136 : 160
 
-  const closeMenu = useCallback((refocusTrigger = false) => {
+  const onClose = useCallback(() => {
     setOpen(false)
     setActiveIndex(-1)
-    if (refocusTrigger) {
-      triggerRef.current?.focus()
-    }
   }, [])
+  const closeMenu = useFloatingLayer({
+    open,
+    triggerRef,
+    layerRef: menuRef,
+    onClose,
+    placement: `${placement}-${align === "right" ? "end" : "start"}`,
+    minWidth: minW,
+  })
 
   const openMenu = useCallback(
     (viaKeyboard = false) => {
@@ -104,74 +106,8 @@ export function DropdownMenu({
     [closeMenu],
   )
 
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) {
-      setMenuStyle(null)
-      return
-    }
-    const updatePosition = () => {
-      const triggerEl = triggerRef.current
-      if (!triggerEl) return
-      const rect = triggerEl.getBoundingClientRect()
-      const vw = window.innerWidth
-      const vh = window.innerHeight
-      const menuH = Math.min(menuRef.current?.offsetHeight ?? 200, 280)
-      const spaceBelow = vh - rect.bottom - 8
-      const spaceAbove = rect.top - 8
-      const openTop =
-        placement === "top"
-          ? spaceAbove >= Math.min(menuH, 120) || spaceAbove >= spaceBelow
-          : spaceBelow < Math.min(menuH, 140) && spaceAbove > spaceBelow
-      const style: CSSProperties = {
-        position: "fixed",
-        minWidth: minW,
-        maxWidth: Math.max(240, vw - 16),
-        zIndex: 60,
-      }
-      if (openTop) {
-        style.bottom = Math.max(8, vh - rect.top + 6)
-      } else {
-        style.top = Math.max(8, rect.bottom + 6)
-      }
-      if (align === "right") {
-        const rightPx = Math.max(8, vw - rect.right)
-        style.right = Math.min(rightPx, Math.max(8, vw - minW - 8))
-      } else {
-        style.left = Math.min(
-          Math.max(8, rect.left),
-          Math.max(8, vw - minW - 8),
-        )
-      }
-      setMenuStyle(style)
-    }
-    updatePosition()
-    window.addEventListener("resize", updatePosition)
-    window.addEventListener("scroll", updatePosition, true)
-    return () => {
-      window.removeEventListener("resize", updatePosition)
-      window.removeEventListener("scroll", updatePosition, true)
-    }
-  }, [align, minW, open, placement])
-
   useEffect(() => {
-    if (!open) {
-      return
-    }
-    menuRef.current?.focus()
-    function handleOutsideMouseDown(event: MouseEvent) {
-      const target = event.target as Node
-      if (
-        !containerRef.current?.contains(target) &&
-        !menuRef.current?.contains(target)
-      ) {
-        setOpen(false)
-        setActiveIndex(-1)
-      }
-    }
-    document.addEventListener("mousedown", handleOutsideMouseDown)
-    return () => {
-      document.removeEventListener("mousedown", handleOutsideMouseDown)
-    }
+    if (open) menuRef.current?.focus()
   }, [open])
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -183,11 +119,6 @@ export function DropdownMenu({
         event.preventDefault()
         openMenu(true)
       }
-      return
-    }
-    if (event.key === "Escape") {
-      event.preventDefault()
-      closeMenu(true)
       return
     }
     if (event.key === "Tab") {
@@ -215,20 +146,13 @@ export function DropdownMenu({
   const menuNode = open ? (
     <div
       aria-label={ariaLabel}
-      className={`${compactSingle ? "min-w-[136px]" : "min-w-[160px]"} overflow-hidden rounded-[var(--r-md)] border border-hairline bg-surface p-1 shadow-[var(--shadow-popover)] outline-none`}
+      className={`${compactSingle ? "min-w-[136px]" : "min-w-[160px]"} overflow-x-hidden overflow-y-auto rounded-[var(--r-md)] border border-hairline bg-surface p-1 shadow-[var(--shadow-popover)] outline-none`}
       data-bare-input=""
       onKeyDown={handleKeyDown}
       onMouseLeave={() => setActiveIndex(-1)}
       ref={menuRef}
       role="menu"
-      style={
-        menuStyle ?? {
-          position: "fixed",
-          top: -9999,
-          left: -9999,
-          zIndex: 60,
-        }
-      }
+      style={{ zIndex: 60 }}
       tabIndex={-1}
     >
       {items.map((item, index) => {
@@ -296,7 +220,7 @@ export function DropdownMenu({
   ) : null
 
   return (
-    <div className="relative inline-flex" ref={containerRef}>
+    <div className="relative inline-flex">
       <button
         aria-expanded={open}
         aria-haspopup="menu"

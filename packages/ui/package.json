@@ -25,6 +25,7 @@
     "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('src/tokens.css', 'dist/tokens.css')\""
   },
   "dependencies": {
+    "@floating-ui/dom": "^1.8.1",
     "lucide-react": "^1.96.0"
   },
   "devDependencies": {

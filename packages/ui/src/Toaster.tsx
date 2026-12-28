@@ -130,7 +130,13 @@ export function createToastController(): ToastController {
   return { show, setPaused, dismiss, clear, store }
 }
 
-export function Toaster({ controller }: { controller: ToastController }) {
+export function Toaster({
+  controller,
+  dismissLabel = "Dismiss",
+}: {
+  controller: ToastController
+  dismissLabel?: string
+}) {
   const { subscribe, getSnapshot } = controller.store
   const items = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
@@ -177,7 +183,7 @@ export function Toaster({ controller }: { controller: ToastController }) {
               ) : null}
             </div>
             <button
-              aria-label="Dismiss"
+              aria-label={dismissLabel}
               className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-body leading-none text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
               onClick={() => controller.dismiss(item.id)}
               type="button"

@@ -358,9 +358,11 @@ it("accepts desktop browser permissions and exposes optional client services", (
     [options?: PickElementOptions]
   >()
   expectTypeOf<DesktopBrowserView["cancelPickElement"]>().toEqualTypeOf<
-    (() => void) | undefined
+    ((requestId?: string) => void) | undefined
   >()
   expectTypeOf<PickElementOptions>().toEqualTypeOf<{
+    requestId?: string
+    navigationGeneration?: number
     locale?: "en" | "zh-CN"
     theme?: "light" | "dark"
     canSend?: boolean

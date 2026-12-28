@@ -1,0 +1,86 @@
+/** @vitest-environment jsdom */
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+} from "@testing-library/react"
+import { afterEach, expect, it, vi } from "vitest"
+import {
+  CommandMenu,
+  ConfirmProvider,
+  createToastController,
+  Toaster,
+  useConfirm,
+} from "./index.js"
+
+afterEach(cleanup)
+
+it("retains command identity through changes and selects a nearby enabled replacement", () => {
+  const command = (id: string) => ({ id, label: id, run: vi.fn() })
+  const a = command("a")
+  const b = command("b")
+  const c = command("c")
+  const d = command("d")
+  const menu = (items: React.ComponentProps<typeof CommandMenu>["items"]) => (
+    <CommandMenu open items={items} onClose={vi.fn()} />
+  )
+  const { rerender } = render(menu([a, b, c, d]))
+  const input = screen.getByRole("textbox")
+  fireEvent.keyDown(input, { key: "ArrowDown" })
+  rerender(menu([d, a, b, c]))
+  expect(screen.getByText("b").closest("button")?.dataset.active).toBe("true")
+  rerender(menu([d, a, { ...c, disabled: true }]))
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(a.run).toHaveBeenCalledOnce()
+})
+
+it("queues localized confirmations, guards IME, and cancels pending requests on unmount", async () => {
+  const { result, unmount } = renderHook(useConfirm, {
+    wrapper: ConfirmProvider,
+  })
+  const pending: Promise<boolean>[] = []
+  act(() => {
+    for (const title of ["First", "Second", "Third", "Fourth", "Fifth"])
+      pending.push(
+        result.current({
+          title,
+          closeLabel: "关闭",
+          confirmLabel: "确认",
+          tone: "danger",
+        }),
+      )
+  })
+  expect(screen.getByLabelText("关闭")).toBeTruthy()
+  fireEvent.keyDown(document, { key: "Escape", keyCode: 229 })
+  fireEvent.click(screen.getByText("确认"))
+  expect(screen.getByText("Second")).toBeTruthy()
+  fireEvent.keyDown(document, { key: "Escape" })
+  fireEvent.click(screen.getByTestId("dialog-backdrop"))
+  unmount()
+  expect(await Promise.all(pending)).toEqual([true, false, false, false, false])
+})
+
+it("localizes toast dismissal", () => {
+  const controller = createToastController()
+  controller.show({ title: "Saved", durationMs: 0 })
+  render(<Toaster controller={controller} dismissLabel="关闭" />)
+  fireEvent.click(screen.getByLabelText("关闭"))
+  expect(screen.queryByRole("status")).toBeNull()
+})
+
+it("accepts Enter only outside IME composition on the focused dialog", async () => {
+  const { result } = renderHook(useConfirm, { wrapper: ConfirmProvider })
+  let answer: Promise<boolean> | undefined
+  act(() => {
+    answer = result.current({ title: "Proceed?" })
+  })
+  const dialog = screen.getByRole("dialog")
+  fireEvent.keyDown(dialog, { key: "Enter", isComposing: true })
+  expect(document.activeElement).toBe(dialog)
+  fireEvent.keyDown(dialog, { key: "Enter" })
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(await answer).toBe(true)
+})

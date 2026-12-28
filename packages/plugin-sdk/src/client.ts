@@ -329,7 +329,57 @@ export interface ComposerContextInput {
   submit?: boolean
 }
 
-export interface BrowserState {
+export interface ComposerContextTarget {
+  workspaceId: string
+  threadId: string
+}
+
+export interface ComposerMetadata {
+  url?: string
+  path?: string
+  line?: number
+  page?: number
+}
+
+/** Whitelist fields and avoid sharing credentials, queries or fragments. */
+export function sanitizeComposerMetadata(
+  input: ComposerMetadata,
+): ComposerMetadata {
+  const result: ComposerMetadata = {}
+  if (typeof input.url === "string") {
+    const url = URL.parse(input.url)
+    if (url && (url.protocol === "https:" || url.protocol === "http:")) {
+      result.url = url.origin + url.pathname
+    }
+  }
+  if (typeof input.path === "string") result.path = input.path
+  for (const key of ["line", "page"] as const) {
+    const value = input[key]
+    if (value !== undefined && Number.isSafeInteger(value) && value > 0)
+      result[key] = value
+  }
+  return result
+}
+
+export interface ComposerContextPayload extends ComposerContextInput {
+  target: ComposerContextTarget
+  kind: "element" | "pdf" | "file"
+  /** Pass through sanitizeComposerMetadata before sharing. */
+  metadata?: ComposerMetadata
+}
+
+interface BrowserLifecycle {
+  status?: "mounting" | "ready" | "crashed" | "disposed"
+  crashedReason?: string
+  migrationSupported?: boolean
+}
+
+interface BrowserRequest {
+  requestId?: string
+  navigationGeneration?: number
+}
+
+export interface BrowserState extends BrowserLifecycle, BrowserRequest {
   url: string
   title: string
   canGoBack: boolean
@@ -346,7 +396,7 @@ export interface ElementSelectionItem {
   styles?: Record<string, string>
 }
 
-export interface ElementSelection extends ElementSelectionItem {
+export interface ElementSelection extends ElementSelectionItem, BrowserRequest {
   pageUrl: string
   pageTitle?: string
   screenshot?: Blob
@@ -355,7 +405,7 @@ export interface ElementSelection extends ElementSelectionItem {
   elements?: ElementSelectionItem[]
 }
 
-export interface PickElementOptions {
+export interface PickElementOptions extends BrowserRequest {
   locale?: "en" | "zh-CN"
   theme?: "light" | "dark"
   canSend?: boolean
@@ -367,7 +417,7 @@ export interface ProfileMigrationResult {
   importedCount?: number
 }
 
-export interface DesktopBrowserView {
+export interface DesktopBrowserView extends BrowserLifecycle {
   navigate(url: string): Promise<void>
   back(): Promise<void>
   forward(): Promise<void>
@@ -377,14 +427,17 @@ export interface DesktopBrowserView {
   setVisible(visible: boolean): void
   subscribe(listener: (state: BrowserState) => void): () => void
   pickElement(options?: PickElementOptions): Promise<ElementSelection | null>
-  cancelPickElement?(): void
+  cancelPickElement?(requestId?: string): void
   dispose(): void
 }
 
-export interface DesktopBrowserService {
+export interface DesktopBrowserService
+  extends BrowserLifecycle,
+    BrowserRequest {
   mount(
     container: HTMLElement,
     options?: {
+      requestId?: string
       profileId?: string
       persistent?: boolean
       userAgentMode?: "default" | "chromium"
@@ -397,7 +450,21 @@ export interface DesktopBrowserService {
   clearProfile(profileId: string): Promise<void>
 }
 
-export interface HephClientContext {
+export type ActionResult<T> =
+  | { status: "ok"; value: T }
+  | { status: "unsupported" }
+  | { status: "rejected"; code: string; message?: string }
+  | { status: "failed"; code: string; message?: string }
+
+export interface ActionCapabilities {
+  hasAction?(id: string): boolean
+  invokeActionResult?<T = unknown>(
+    id: string,
+    payload?: unknown,
+  ): Promise<ActionResult<T>>
+}
+
+export interface HephClientContext extends ActionCapabilities {
   readonly desktop?: { readonly browser?: DesktopBrowserService }
   ui: {
     register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void
@@ -420,7 +487,7 @@ export interface HephClientContext {
     isOpen(panelId?: string): boolean
     subscribe(listener: () => void): () => void
   }
-  actions: {
+  actions: ActionCapabilities & {
     register(
       name: string,
       handler: (payload?: unknown) => unknown | Promise<unknown>,
@@ -457,4 +524,70 @@ export type HephClientPlugin =
   ClientApply | { name?: string; apply: ClientApply }
 export function defineClientPlugin<T extends HephClientPlugin>(plugin: T): T {
   return plugin
+}
+
+export type WorkspaceFileTarget = Pick<
+  FilePreviewTarget,
+  "workspaceId" | "threadId" | "path" | "line"
+>
+
+const filePrefix = "heph://file/"
+
+export function encodeWorkspaceFileUri({
+  workspaceId,
+  path,
+  threadId,
+  line,
+}: WorkspaceFileTarget): string {
+  if (
+    !workspaceId ||
+    !path ||
+    threadId === "" ||
+    (line !== undefined && (!Number.isSafeInteger(line) || line < 1))
+  ) {
+    throw new TypeError("Invalid workspace file target")
+  }
+  const query = new URLSearchParams({ workspaceId })
+  if (threadId !== undefined) query.set("threadId", threadId)
+  if (line !== undefined) query.set("line", String(line))
+  const encodedPath = path.split("/").map(encodeURIComponent).join("/")
+  return `${filePrefix}${encodedPath}?${query}`
+}
+
+export function decodeWorkspaceFileUri(
+  uri: string,
+): WorkspaceFileTarget | null {
+  if (!uri.startsWith(filePrefix) || uri.includes("#")) return null
+  const separator = uri.indexOf("?")
+  if (separator <= filePrefix.length) return null
+  const rawQuery = uri.slice(separator + 1)
+  try {
+    // URLSearchParams alone silently replaces malformed escapes.
+    decodeURIComponent(rawQuery)
+    const query = new URLSearchParams(rawQuery)
+    const workspaceId = query.get("workspaceId")
+    const threadId = query.get("threadId")
+    const line = query.get("line")
+    if (
+      !workspaceId ||
+      threadId === "" ||
+      ["workspaceId", "threadId", "line"].some(
+        (key) => query.getAll(key).length > 1,
+      )
+    )
+      return null
+    const result: WorkspaceFileTarget = {
+      workspaceId,
+      path: decodeURIComponent(uri.slice(filePrefix.length, separator)),
+    }
+    if (threadId !== null) result.threadId = threadId
+    if (line !== null) {
+      if (!/^[1-9]\d*$/.test(line) || !Number.isSafeInteger(Number(line)))
+        return null
+      result.line = Number(line)
+    }
+    return result
+  } catch {
+    return null
+  }
 }

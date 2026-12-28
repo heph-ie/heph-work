@@ -19,7 +19,15 @@
       "types": "./dist/client.d.ts",
       "import": "./dist/client.js"
     },
-    "./schemas/heph-plugin.v1.schema.json": "./schemas/heph-plugin.v1.schema.json"
+    "./schemas/heph-plugin.v1.schema.json": "./schemas/heph-plugin.v1.schema.json",
+    "./react-slot": {
+      "types": "./dist/react-slot.d.ts",
+      "import": "./dist/react-slot.js"
+    },
+    "./vite": {
+      "types": "./dist/vite-preset.d.ts",
+      "import": "./dist/vite-preset.js"
+    }
   },
   "types": "./dist/index.d.ts",
   "files": [

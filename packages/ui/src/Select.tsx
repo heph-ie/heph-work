@@ -1,16 +1,15 @@
 import { Check, ChevronDown } from "lucide-react"
 import {
-  type CSSProperties,
   type KeyboardEvent,
   type ReactNode,
   useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useRef,
   useState,
 } from "react"
 import { createPortal } from "react-dom"
+import { useFloatingLayer } from "./floating.js"
 import { isImeCompositionKey } from "./ime.js"
 
 export interface SelectOption<T extends string = string> {
@@ -108,22 +107,27 @@ export function Select<T extends string = string>({
   const [activeIndex, setActiveIndex] = useState(() =>
     findInitialActiveIndex(options, value),
   )
-  const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const listboxRef = useRef<HTMLDivElement>(null)
-  const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null)
   const typeaheadRef = useRef("")
   const typeaheadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const listboxId = useId()
 
   const selectedOption = options.find((option) => option.value === value)
 
-  const closeMenu = useCallback((refocusTrigger = false) => {
+  const onClose = useCallback(() => {
     setOpen(false)
-    if (refocusTrigger) {
-      triggerRef.current?.focus()
-    }
   }, [])
+  const closeMenu = useFloatingLayer({
+    open,
+    triggerRef,
+    layerRef: listboxRef,
+    onClose,
+    placement: `${placement}-${align === "right" ? "end" : "start"}`,
+    minWidth: 180,
+    matchTriggerWidth: true,
+    maxHeight: 260,
+  })
 
   const openMenu = useCallback(
     (initialIdx?: number) => {
@@ -152,75 +156,6 @@ export function Select<T extends string = string>({
     },
     [closeMenu, onChange, value],
   )
-
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) {
-      setMenuStyle(null)
-      return
-    }
-    const updatePosition = () => {
-      const triggerEl = triggerRef.current
-      if (!triggerEl) return
-      const rect = triggerEl.getBoundingClientRect()
-      const vw = window.innerWidth
-      const vh = window.innerHeight
-      const minW = Math.max(rect.width, 180)
-      const menuH = Math.min(listboxRef.current?.offsetHeight ?? 220, 260)
-      const spaceBelow = vh - rect.bottom - 8
-      const spaceAbove = rect.top - 8
-      const openTop =
-        placement === "top"
-          ? spaceAbove >= Math.min(menuH, 120) || spaceAbove >= spaceBelow
-          : spaceBelow < Math.min(menuH, 140) && spaceAbove > spaceBelow
-      const style: CSSProperties = {
-        position: "fixed",
-        minWidth: minW,
-        maxWidth: Math.max(240, vw - 16),
-        zIndex: 60,
-      }
-      if (openTop) {
-        style.bottom = Math.max(8, vh - rect.top + 6)
-      } else {
-        style.top = Math.max(8, rect.bottom + 6)
-      }
-      if (align === "right") {
-        const rightPx = Math.max(8, vw - rect.right)
-        style.right = Math.min(rightPx, Math.max(8, vw - minW - 8))
-      } else {
-        style.left = Math.min(
-          Math.max(8, rect.left),
-          Math.max(8, vw - minW - 8),
-        )
-      }
-      setMenuStyle(style)
-    }
-    updatePosition()
-    window.addEventListener("resize", updatePosition)
-    window.addEventListener("scroll", updatePosition, true)
-    return () => {
-      window.removeEventListener("resize", updatePosition)
-      window.removeEventListener("scroll", updatePosition, true)
-    }
-  }, [align, open, placement])
-
-  useEffect(() => {
-    if (!open) {
-      return
-    }
-    function handleOutsideMouseDown(event: MouseEvent) {
-      const target = event.target as Node
-      if (
-        !containerRef.current?.contains(target) &&
-        !listboxRef.current?.contains(target)
-      ) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener("mousedown", handleOutsideMouseDown)
-    return () => {
-      document.removeEventListener("mousedown", handleOutsideMouseDown)
-    }
-  }, [open])
 
   useEffect(() => {
     return () => {
@@ -288,11 +223,6 @@ export function Select<T extends string = string>({
       return
     }
 
-    if (event.key === "Escape") {
-      event.preventDefault()
-      closeMenu(true)
-      return
-    }
     if (event.key === "Tab") {
       closeMenu(false)
       return
@@ -347,14 +277,7 @@ export function Select<T extends string = string>({
       id={listboxId}
       ref={listboxRef}
       role="listbox"
-      style={
-        menuStyle ?? {
-          position: "fixed",
-          top: -9999,
-          left: -9999,
-          zIndex: 60,
-        }
-      }
+      style={{ zIndex: 60 }}
     >
       {options.map((option, index) => {
         const isSelected = option.value === value
@@ -428,7 +351,6 @@ export function Select<T extends string = string>({
       className={`relative inline-flex ${className}`}
       data-placement={placement}
       data-variant={variant}
-      ref={containerRef}
     >
       <button
         aria-controls={open ? listboxId : undefined}

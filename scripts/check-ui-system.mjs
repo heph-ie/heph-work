@@ -7,7 +7,13 @@ const ui = "packages/ui"
 const forbidden =
   /^(?:@heph\/(?:protocol|store|kernel|daemon)(?:\/|$)|@(?:core|xterm|agentclientprotocol)\/|electron(?:\/|$))/
 const violations = []
-const metrics = { rawSelect: 0, modalBackdrop: 0, pixelText: 0, pixelRadius: 0 }
+const metrics = {
+  windowConfirm: 0,
+  rawSelect: 0,
+  modalBackdrop: 0,
+  pixelText: 0,
+  pixelRadius: 0,
+}
 
 function checkImport(file, name) {
   const outside =
@@ -33,27 +39,38 @@ function scan(dir, shared) {
     include: (name) => /\.(?:[cm]?[jt]sx?|css)$/.test(name),
   })) {
     const source = readFileSync(file, "utf8")
-    if (shared) {
-      if (file.endsWith(".css")) {
+    const test = /(?:^|[/\\])__tests__[/\\]|\.(?:test|spec)\./.test(file)
+    if (file.endsWith(".css")) {
+      if (shared)
         for (const match of source.matchAll(
           /@import\s+(?:url\()?["']([^"']+)/g,
         ))
           checkImport(file, match[1])
-        continue
-      }
-      const imports = extractSpecifiers(
-        { filePath: file, text: source },
-        (node, tree) => {
-          if (
-            (ts.isJsxOpeningElement(node) ||
-              ts.isJsxSelfClosingElement(node)) &&
-            node.tagName.getText(tree) === "select"
-          )
-            violations.push(`${file}: raw <select>`)
-        },
-      )
+      continue
+    }
+    const imports = extractSpecifiers(
+      { filePath: file, text: source },
+      (node, tree) => {
+        if (
+          shared &&
+          (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+          node.tagName.getText(tree) === "select"
+        )
+          violations.push(`${file}: raw <select>`)
+        if (test || !ts.isCallExpression(node)) return
+        const callee = node.expression
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "confirm" &&
+          ts.isIdentifier(callee.expression) &&
+          ["window", "globalThis"].includes(callee.expression.text)
+        )
+          metrics.windowConfirm++
+      },
+    )
+    if (shared) {
       for (const name of imports) checkImport(file, name)
-    } else if (!file.includes(".test.")) {
+    } else if (!test) {
       metrics.rawSelect += source.match(/<select\b/g)?.length ?? 0
       metrics.modalBackdrop +=
         source.match(/fixed\s+inset-0[^"'\n]*bg-black\//g)?.length ?? 0

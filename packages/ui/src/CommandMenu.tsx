@@ -11,6 +11,7 @@ export interface CommandItem {
   subtitle?: string
   icon?: ReactNode
   shortcut?: string[]
+  disabled?: boolean
   run: () => void
 }
 
@@ -18,6 +19,24 @@ interface CommandSection {
   name: string
   startIndex: number
   items: readonly CommandItem[]
+}
+
+function findActiveIndex(
+  items: readonly CommandItem[],
+  id: string | undefined,
+  previous: number,
+) {
+  let closest = -1
+  for (const [index, item] of items.entries()) {
+    if (item.disabled) continue
+    if (item.id === id) return index
+    if (
+      closest < 0 ||
+      Math.abs(index - previous) < Math.abs(closest - previous)
+    )
+      closest = index
+  }
+  return closest
 }
 
 function renderKeycapHint(text: string): ReactNode {
@@ -65,7 +84,8 @@ export function CommandMenu({
   footerRight?: string
 }) {
   const [query, setQuery] = useState("")
-  const [activeIndex, setActiveIndex] = useState(0)
+  const [activeId, setActiveId] = useState<string>()
+  const previousIndex = useRef(0)
   const inputRef = useRef<HTMLInputElement>(null)
 
   const { sections, flatItems } = useMemo(() => {
@@ -106,13 +126,22 @@ export function CommandMenu({
     return { sections: builtSections, flatItems: builtFlat }
   }, [items, query])
 
+  const enabled = flatItems.filter((item) => !item.disabled)
+  const activeIndex = findActiveIndex(
+    flatItems,
+    activeId,
+    previousIndex.current,
+  )
+  const resolvedId = flatItems[activeIndex]?.id
+
   useEffect(() => {
-    if (open) {
-      setQuery("")
-      setActiveIndex(0)
-      inputRef.current?.focus()
-    }
+    if (open) inputRef.current?.focus()
+    else setQuery("")
   }, [open])
+  useEffect(() => {
+    previousIndex.current = open ? Math.max(0, activeIndex) : 0
+    setActiveId(open ? resolvedId : undefined)
+  }, [open, activeIndex, resolvedId])
 
   if (!open) {
     return null
@@ -156,25 +185,25 @@ export function CommandMenu({
                 }
               }
               const step = event.shiftKey ? -1 : 1
-              const nextSectionIdx =
-                (currentSectionIdx + step + sections.length) % sections.length
-              const nextSection = sections[nextSectionIdx]
-              if (nextSection) {
-                setActiveIndex(nextSection.startIndex)
+              for (let jump = 1; jump < sections.length; jump++) {
+                const nextSectionIdx =
+                  (currentSectionIdx + step * jump + sections.length) %
+                  sections.length
+                const nextSection = sections[nextSectionIdx]
+                const next = nextSection?.items.find((item) => !item.disabled)
+                if (next) {
+                  setActiveId(next.id)
+                  break
+                }
               }
             }
             return
           }
-          if (event.key === "ArrowDown") {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault()
-            if (flatItems.length > 0) {
-              setActiveIndex((i) => Math.min(i + 1, flatItems.length - 1))
-            }
-            return
-          }
-          if (event.key === "ArrowUp") {
-            event.preventDefault()
-            setActiveIndex((i) => Math.max(i - 1, 0))
+            const index = enabled.findIndex((item) => item.id === resolvedId)
+            const next = enabled[index + (event.key === "ArrowDown" ? 1 : -1)]
+            if (next) setActiveId(next.id)
             return
           }
           if (event.key === "Enter") {
@@ -200,7 +229,6 @@ export function CommandMenu({
             data-bare-input=""
             onChange={(event) => {
               setQuery(event.target.value)
-              setActiveIndex(0)
             }}
             placeholder={placeholder}
             ref={inputRef}
@@ -249,7 +277,10 @@ export function CommandMenu({
                           onClose()
                           item.run()
                         }}
-                        onMouseEnter={() => setActiveIndex(index)}
+                        disabled={item.disabled}
+                        onMouseEnter={() => {
+                          if (!item.disabled) setActiveId(item.id)
+                        }}
                         type="button"
                       >
                         <span className="flex min-w-0 items-center gap-2.5">

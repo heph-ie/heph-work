@@ -3,6 +3,7 @@ import {
   cloneElement,
   type ReactElement,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -11,6 +12,7 @@ import {
 } from "react"
 import { createPortal } from "react-dom"
 import { IconButton } from "./Button.js"
+import { useFloatingLayer } from "./floating.js"
 import { isImeCompositionKey } from "./ime.js"
 
 export interface DialogProps {
@@ -22,6 +24,8 @@ export interface DialogProps {
   footer?: ReactNode
   size?: "sm" | "md" | "lg"
   closeLabel?: string
+  /** Default action when the panel itself has focus. */
+  onEnter?: () => void
 }
 
 export type DrawerProps = DialogProps
@@ -32,6 +36,7 @@ const focusable =
 
 function Modal({
   onClose,
+  onEnter,
   title,
   description,
   children,
@@ -64,6 +69,9 @@ function Modal({
       if (event.key === "Escape") {
         event.preventDefault()
         onClose()
+      } else if (event.key === "Enter" && event.target === node && onEnter) {
+        event.preventDefault()
+        if (!event.repeat) onEnter()
       } else if (event.key === "Tab") {
         const controls = Array.from(
           node.querySelectorAll<HTMLElement>(focusable),
@@ -89,7 +97,7 @@ function Modal({
     }
     document.addEventListener("keydown", handleKey)
     return () => document.removeEventListener("keydown", handleKey)
-  }, [onClose])
+  }, [onClose, onEnter])
 
   return createPortal(
     // biome-ignore lint/a11y/noStaticElementInteractions: Backdrop dismissal supplements Escape and the close button.
@@ -171,38 +179,24 @@ export function Tooltip({ children, content, delay = 350 }: TooltipProps) {
       return
     }
     const timer = window.setTimeout(() => setVisible(true), delay)
-    function dismiss(event: KeyboardEvent) {
-      if (event.key !== "Escape" || isImeCompositionKey(event)) return
-      window.clearTimeout(timer)
-      setVisible(false)
-    }
-    document.addEventListener("keydown", dismiss)
-    return () => {
-      window.clearTimeout(timer)
-      document.removeEventListener("keydown", dismiss)
-    }
+    return () => window.clearTimeout(timer)
   }, [active, delay])
 
-  useLayoutEffect(() => {
-    if (!visible) return
-    function position() {
-      const rect = trigger.current?.getBoundingClientRect()
-      const node = tip.current
-      if (!rect || !node) return
-      const gap = 8
-      const above = rect.top - node.offsetHeight - gap
-      const center = rect.left + (rect.width - node.offsetWidth) / 2
-      node.style.top = `${above >= gap ? above : rect.bottom + gap}px`
-      node.style.left = `${Math.max(gap, Math.min(center, window.innerWidth - node.offsetWidth - gap))}px`
-    }
-    position()
-    window.addEventListener("scroll", position, true)
-    window.addEventListener("resize", position)
-    return () => {
-      window.removeEventListener("scroll", position, true)
-      window.removeEventListener("resize", position)
-    }
-  }, [visible])
+  const dismiss = useCallback(() => {
+    setHovered(false)
+    setFocused(false)
+    setVisible(false)
+  }, [])
+  useFloatingLayer({
+    open: visible,
+    pending: active && !visible,
+    triggerRef: trigger,
+    layerRef: tip,
+    placement: "top",
+    gap: 8,
+    restoreFocus: false,
+    onClose: dismiss,
+  })
 
   const describedBy = children.props["aria-describedby"]
   return (
