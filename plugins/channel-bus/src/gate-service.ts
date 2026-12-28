@@ -126,13 +126,39 @@ export class GateService {
       throw new Error("only a human actor may resolve a decision gate")
     }
     const resolved = this.store.gates.resolve(gateId, resolution, "human")
+    const decision =
+      resolution && typeof resolution === "object"
+        ? (resolution as Record<string, unknown>)
+        : {}
+    const choice = decision.outcome
+    const outcome =
+      choice === "cancelled" || decision.cancelled === true
+        ? "cancelled"
+        : resolved.kind === "question"
+          ? "answered"
+          : decision.approved === true ||
+              choice === "approved" ||
+              choice === "allow_once" ||
+              choice === "allow_always"
+            ? "approved"
+            : decision.approved === false ||
+                choice === "rejected" ||
+                choice === "reject_once" ||
+                choice === "reject_always"
+              ? "rejected"
+              : "cancelled"
     this.store.messages.append({
+      notice: {
+        kind: "gate_resolved",
+        gateId: resolved.id,
+        gateKind: resolved.kind,
+        outcome,
+        summaryLabel: outcome,
+      },
       threadId: resolved.threadId,
       authorType: "gate_resolution",
       authorLabel: "human",
-      body: `Gate ${resolved.id} (${resolved.kind}) resolved: ${JSON.stringify(
-        resolved.resolution ?? null,
-      )}`,
+      body: `Gate ${resolved.id} (${resolved.kind}) resolved: ${outcome}`,
     })
     return resolved
   }

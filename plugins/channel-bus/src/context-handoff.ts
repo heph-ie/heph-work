@@ -5,6 +5,11 @@ import type {
   PermissionPolicy,
 } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
+import {
+  utf8ByteLength as byteLength,
+  escapePromptTags as escapeFenceTags,
+  truncateUtf8,
+} from "./prompt-planner.js"
 
 export const DEFAULT_HANDOFF_TOKEN_CAP = 16_000
 export const HANDOFF_BYTE_CAP = 64_000
@@ -16,21 +21,6 @@ export const NON_AUTHORITY_DISCLAIMER =
 // so a word joiner keeps quoted ones inert.
 const QUOTED_SLASH_COMMAND = /(?<=^|\s)\/(?!\u2060)(?=[^\s/]+(?:\s|$))/gu
 
-const FENCE_TAGS = [
-  "owner_request",
-  "task_contract",
-  "lead_relay_note",
-  "reference_context",
-  "quoted_room_history",
-  "inherited_fork_context",
-  "attached_files",
-] as const
-
-const FENCE_TAG_PATTERN = new RegExp(
-  `<(\\/?)(?:${FENCE_TAGS.join("|")})(?=[\\s>/]|$)`,
-  "gi",
-)
-
 const MAX_LISTED_OMITTED_ITEMS = 20
 const MAX_DIFF_LABELS = 10
 const MAX_TOOL_LABELS = 6
@@ -41,19 +31,11 @@ export function quoteSlashCommands(text: string): string {
 }
 
 export function estimateTextTokens(text: string): number {
-  return Math.ceil(Buffer.byteLength(text, "utf8") / 4)
-}
-
-function escapeFenceTags(text: string): string {
-  return text.replace(FENCE_TAG_PATTERN, (tag) => `<\\${tag.slice(1)}`)
+  return Math.ceil(byteLength(text) / 4)
 }
 
 function sanitizeUntrustedText(text: string): string {
   return escapeFenceTags(quoteSlashCommands(text))
-}
-
-function byteLength(text: string): number {
-  return Buffer.byteLength(text, "utf8")
 }
 
 function truncateCompact(text: string, maxChars: number): string {
@@ -177,7 +159,10 @@ export function selectHistoryBudgeted(
   const maxOmitted = messages.length
   // Reserve room for the widest omitted IDs (by UTF-8 byte length) so the
   // omitted list never exceeds budget / 8 bytes.
+  const readable = (m: BudgetedHistoryMessage) =>
+    !/^(artifact|turn|diff):/.test(m.id)
   const widestIds = messages
+    .filter(readable)
     .map((m) => escapeFenceTags(m.id))
     .toSorted((a, b) => byteLength(b) - byteLength(a))
     .slice(0, MAX_LISTED_OMITTED_ITEMS)
@@ -201,7 +186,11 @@ export function selectHistoryBudgeted(
     return [
       `Thread: ${safeThreadId}. Covered sequences: ${coveredFromSeq}-${coveredToSeq}.`,
       `Selected ${selectedCount} item(s); omitted ${omittedCount} item(s).${formatOmittedList(listed, omittedCount, wide)}`,
-      `Recover an omitted item only when needed with thread_read({threadId:${JSON.stringify(safeThreadId)},messageId:"<id>",maxBytes:12000,textOffset:0}).`,
+      ...(listed.length
+        ? [
+            `Recover an omitted item only when needed with thread_read({threadId:${JSON.stringify(safeThreadId)},messageId:"<id>",maxBytes:12000,textOffset:0}).`,
+          ]
+        : []),
       NON_AUTHORITY_DISCLAIMER,
     ].join("\n")
   }
@@ -263,10 +252,14 @@ export function selectHistoryBudgeted(
     selectedIndices.has(index),
   )
   const selected = orderedSelectedIndices.map((index) => messages[index])
-  const omittedMessageIds = chronologicalIndices
-    .filter((index) => !selectedIndices.has(index))
-    .map((index) => messages[index].id)
-  const omittedCount = omittedMessageIds.length
+  const omittedIndices = chronologicalIndices.filter(
+    (index) => !selectedIndices.has(index),
+  )
+  const omittedMessageIds = omittedIndices
+    .map((i) => messages[i])
+    .filter(readable)
+    .map((m) => m.id)
+  const omittedCount = omittedIndices.length
   const coverageHeader = makeHeader(
     selected.length,
     omittedCount,
@@ -287,7 +280,7 @@ export function selectHistoryBudgeted(
     coveredFromSeq,
     coveredToSeq,
     coverageHeader,
-    renderedText,
+    renderedText: truncateUtf8(renderedText, budget),
   }
 }
 
@@ -467,6 +460,9 @@ export function buildProviderSwitchHandoff(
     threadId: thread.id,
     targetAgentProfileId: input.targetAgentProfileId,
     strategy,
+    ...(afterSequence > 0 && session?.acpSessionId
+      ? { baseAcpSessionId: session.acpSessionId }
+      : {}),
     coveredFromSeq: selected.coveredFromSeq,
     coveredToSeq: selected.coveredToSeq,
     omittedMessageIds: selected.omittedMessageIds,
@@ -484,6 +480,7 @@ export function buildForkDeltaSummary(
   },
 ): {
   summaryText: string
+  noticeSummary: string
   coveredFromSeq: number
   coveredToSeq: number
   omittedMessageIds: string[]
@@ -492,6 +489,7 @@ export function buildForkDeltaSummary(
   const sourceThread = store.threads.get(input.sourceThreadId)
   if (!sourceThread) {
     return {
+      noticeSummary: "No delta messages.",
       summaryText: `${header}\n\nNo delta messages.\n${NON_AUTHORITY_DISCLAIMER}`,
       coveredFromSeq: 0,
       coveredToSeq: 0,
@@ -519,6 +517,7 @@ export function buildForkDeltaSummary(
 
   if (items.length === 0) {
     return {
+      noticeSummary: "No delta messages.",
       summaryText: `${header}\n\nNo delta messages.\n${NON_AUTHORITY_DISCLAIMER}`,
       coveredFromSeq: 0,
       coveredToSeq: 0,
@@ -533,6 +532,9 @@ export function buildForkDeltaSummary(
   })
 
   return {
+    noticeSummary: selected.renderedText
+      .slice(selected.coverageHeader.length)
+      .trim(),
     summaryText: `${header}\n\n${selected.renderedText}`,
     coveredFromSeq: selected.coveredFromSeq,
     coveredToSeq: selected.coveredToSeq,

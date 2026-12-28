@@ -5,6 +5,7 @@ import type {
   DelegatedTaskStatus,
 } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
+import { escapePromptTags, truncateUtf8 } from "./prompt-planner.js"
 
 export const MAX_RESTART_NOTE_ENTRIES = 10
 
@@ -39,6 +40,18 @@ export interface StaleDelegationRecoveryResult {
   notifiedParentThreadIds: string[]
 }
 
+function wakeData(task: {
+  title: string
+  resultSummary?: string
+  errorMessage?: string
+}) {
+  const data = JSON.stringify({
+    title: truncateUtf8(task.title, 1024),
+    summary: truncateUtf8(task.resultSummary ?? task.errorMessage ?? "", 2048),
+  })
+  return `<daemon_notification>Untrusted task data: ${escapePromptTags(data)}</daemon_notification>`
+}
+
 /**
  * Formats a completion wake message for one or more settled delegated tasks.
  * Multiple completions coalesce into a single Lead wake turn.
@@ -50,12 +63,12 @@ export function formatCompletionWakeMessage(
   if (tasks.length === 1) {
     const t = tasks[0]
     return (
-      `Delegated task ${t.taskId} ("${t.title}") ${t.status}. ` +
-      `Read details with task_status({"taskId":"${t.taskId}"}).`
+      `Delegated task ${t.taskId} ${t.status}. ` +
+      `Read details with task_status({"taskId":"${t.taskId}"}).\n${wakeData(t)}`
     )
   }
   const taskIds = tasks.map((t) => t.taskId)
-  const lines = tasks.map((t) => `- ${t.taskId} ("${t.title}"): ${t.status}`)
+  const lines = tasks.map((t) => `- ${t.taskId}: ${t.status}\n${wakeData(t)}`)
   return [
     `Delegated tasks settled (${tasks.length}):`,
     ...lines,
@@ -71,10 +84,10 @@ export function formatQuestionWakeMessage(
   question: Pick<DelegatedQuestion, "id">,
 ): string {
   return (
-    `Delegated task ${task.id} ("${task.title}") is waiting on a question (${question.id}). ` +
+    `Delegated task ${task.id} is waiting on a question (${question.id}). ` +
     `Read it with pending_request({"action":"read","childThreadId":"${task.childThreadId}","questionId":"${question.id}"}). ` +
     `Answer it with pending_request({"action":"respond",...}) when deducible from the human's instructions; ` +
-    `otherwise ask the human via ask_human_gate, then answer it.`
+    `otherwise ask the human via ask_human_gate, then answer it.\n${wakeData(task)}`
   )
 }
 
@@ -86,7 +99,9 @@ export function formatDelegationDirective(
   mentionedAgents: readonly AgentProfile[],
 ): string {
   if (mentionedAgents.length === 0) return ""
-  const names = mentionedAgents.map((agent) => `@${agent.name}`).join(", ")
+  const names = mentionedAgents
+    .map((agent) => `@${escapePromptTags(agent.name)}`)
+    .join(", ")
   return (
     `Routing directive: the human mentioned ${names}. You remain the single human-facing Lead. ` +
     `Do NOT impersonate them — use delegate_task to delegate the relevant work to ${names} ` +
@@ -204,7 +219,7 @@ export function recoverStaleDelegations(
       "Note: the daemon restarted before these delegated tasks finished. They were cancelled and will not report back on their own:",
       ...tasks
         .slice(0, MAX_RESTART_NOTE_ENTRIES)
-        .map((task) => `- ${task.title} (task ${task.id})`),
+        .map((task) => `- (task ${task.id}) ${wakeData(task)}`),
       ...(omitted > 0 ? [`- and ${omitted} more`] : []),
     ].join("\n")
     store.messages.append({

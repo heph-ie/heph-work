@@ -222,6 +222,13 @@ describe("Unified Logical Fork engine", () => {
       threadId: thread.id,
       forkFromTurnId: turn1.id,
     })
+    expect(
+      rig.store.messages.listByThread(thread.id).at(-1)?.notice,
+    ).toMatchObject({
+      kind: "fork_created",
+      childThreadId: child.id,
+      sourceTurnId: turn1.id,
+    })
     // Zero sessions after fork: no rows carry an acpSessionId and the
     // pool is empty (eager ledger rows only carry pendingForkPrefix).
     expect(svc.pool.listHandles()).toEqual([])

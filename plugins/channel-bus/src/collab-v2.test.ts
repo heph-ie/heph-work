@@ -1014,6 +1014,7 @@ describe("collab-mcp", () => {
       })
     }
 
+    const unbounded = vi.spyOn(rig.store.messages, "listByThread")
     const listRes = (await rig.runtime.invokeTool(
       "thread_read",
       { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
@@ -1024,6 +1025,8 @@ describe("collab-mcp", () => {
       hasMore: boolean
       nextSequence: number | null
     }
+    expect(unbounded).not.toHaveBeenCalled()
+    unbounded.mockRestore()
     const listJsonBytes = Buffer.byteLength(JSON.stringify(listRes), "utf8")
     expect(listJsonBytes).toBeLessThan(MCP_RESULT_MAX_BYTES)
     expect(listRes.hasMore).toBe(true)

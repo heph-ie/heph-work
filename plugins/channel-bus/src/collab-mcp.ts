@@ -745,12 +745,15 @@ async function threadRead(
     }
   }
 
-  const all = deps.store.messages.listByThread(target.id, afterSequence)
+  const page = deps.store.messages.listPageByThread(target.id, {
+    afterSequence,
+    limit,
+  })
   const messages: Record<string, unknown>[] = []
   let usedBytes = 0
   let stoppedEarly = false
 
-  for (const msg of all.slice(0, limit)) {
+  for (const msg of page.messages) {
     if (messages.length === 0) {
       const entry = formatReadMessageWithinBudget(
         msg,
@@ -777,7 +780,8 @@ async function threadRead(
     usedBytes += entryBytes + 1
   }
 
-  const hasMore = stoppedEarly || all.length > messages.length
+  const hasMore =
+    stoppedEarly || page.hasMore || page.messages.length > messages.length
   const nextSequence = hasMore ? (messages.at(-1)?.sequence ?? null) : null
   return {
     threadId: target.id,

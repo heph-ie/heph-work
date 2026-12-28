@@ -130,7 +130,7 @@ function makeFakeAcp(store: HephStore) {
       const handle: AcpSessionHandle = {
         handleId: `handle_${nextId}`,
         providerId: opts.providerId,
-        acpSessionId: `acp_${nextId}`,
+        acpSessionId: opts.resumeSessionId ?? `acp_${nextId}`,
         permissionPolicy: opts.permissionPolicy,
         capabilities: {
           supportsNativeFork: false,
@@ -1514,7 +1514,10 @@ it("acknowledges only rendered context handoffs", async () => {
   expect(handoffs).toHaveLength(2)
   expect(acp.prompts[0].text).toContain(handoffs[1].renderedText)
   expect(acp.prompts[0].text).not.toContain(handoffs[0].renderedText)
-  expect(handoffs.map((h) => h.deliveryStatus)).toEqual(["pending", "inline"])
+  expect(handoffs.map((h) => h.deliveryStatus)).toEqual([
+    "superseded",
+    "delivered",
+  ])
 })
 
 it("preserves queued approval and targets and bounds child provenance", async () => {
@@ -1546,7 +1549,17 @@ it("preserves queued approval and targets and bounds child provenance", async ()
     task: "review",
     includeReferenceContext: true,
   })
-  const bundle = rig.store.messages.listByThread(task.childThreadId)[0].body
+  const firstMessage = rig.store.messages.listByThread(task.childThreadId)[0]
+  const record = rig.store.contextHandoffs.listByThreadAgent(
+    task.childThreadId,
+    rig.agents.reviewer1.id,
+  )[0]
+  expect(firstMessage.notice).toMatchObject({
+    kind: "context_handoff",
+    handoffId: record.id,
+    toVersion: 1,
+  })
+  const bundle = record.renderedText
   acp.release("claude")
   await first
   expect(bundle).toContain("original request")

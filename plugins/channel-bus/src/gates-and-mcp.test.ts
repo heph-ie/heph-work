@@ -593,7 +593,7 @@ describe("collab MCP tools", () => {
 
     gates.resolveGate(
       must(gate, "question gate not found").id,
-      { answer: "a" },
+      { answer: "secret-answer" },
       "human",
     )
     const resolved = (await pending) as {
@@ -601,8 +601,14 @@ describe("collab MCP tools", () => {
       resolution: unknown
     }
     expect(resolved.status).toBe("resolved")
-    expect(resolved.resolution).toEqual({ answer: "a" })
+    expect(resolved.resolution).toEqual({ answer: "secret-answer" })
 
+    const history = rig.store.messages.listByThread(rig.thread.id)
+    expect(JSON.stringify(history)).not.toContain("secret-answer")
+    expect(history.at(-1)?.notice).toMatchObject({
+      kind: "gate_resolved",
+      outcome: "answered",
+    })
     const pending2 = handlers.ask_human_gate(collabCtx(rig, turn), {
       question: "Retry?",
     })

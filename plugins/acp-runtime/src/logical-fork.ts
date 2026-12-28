@@ -7,6 +7,7 @@ import {
 } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { AcpSessionHandle, SendPromptOptions } from "./contract.js"
+import { escapePromptTags } from "./prompt-tags.js"
 import type { OpenSessionOptions, SessionPool } from "./session-pool.js"
 
 const FENCE = "inherited_fork_context"
@@ -113,6 +114,13 @@ export class ForkEngine {
       threadId: source.id,
       authorType: "system",
       authorLabel: "system",
+      notice: {
+        kind: "fork_created",
+        childThreadId: child.id,
+        childTitle: child.title,
+        sourceTurnId: opts.forkFromTurnId,
+        inheritedEventCount,
+      },
       body: `Forked to thread ${child.id} at turn ${opts.forkFromTurnId} (${inheritedEventCount} inherited events).`,
     })
     for (const agentProfileId of channel?.memberAgentIds ?? []) {
@@ -431,14 +439,12 @@ function checkpointWorktreeId(metadata: unknown): string | undefined {
   return typeof value === "string" ? value : undefined
 }
 
-function escapeFence(text: string): string {
-  // Case-insensitive: `</INHERITED_FORK_CONTEXT>` variants must not
-  // survive either — they would close the fence for a case-blind reader.
-  return text.replace(new RegExp(`</${FENCE}>`, "gi"), `<\\/${FENCE}>`)
-}
-
 function sanitizeForkText(text: string): string {
-  return quoteSlashCommands(escapeFence(text))
+  return quoteSlashCommands(
+    escapePromptTags(
+      text.replace(/<\/INHERITED_FORK_CONTEXT>/gi, "</inherited_fork_context>"),
+    ),
+  )
 }
 
 function eventSummary(store: HephStore, turn: Turn): string[] {

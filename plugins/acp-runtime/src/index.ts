@@ -926,3 +926,5 @@ declare module "cordis" {
     acp: AcpRuntimeService
   }
 }
+
+export * from "./prompt-tags.js"

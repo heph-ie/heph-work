@@ -119,7 +119,7 @@ function makeFakeAcp(store: HephStore) {
       const handle: AcpSessionHandle = {
         handleId,
         providerId: opts.providerId,
-        acpSessionId: `acp_${nextId}`,
+        acpSessionId: opts.resumeSessionId ?? `acp_${nextId}`,
         permissionPolicy: opts.permissionPolicy,
         capabilities: {
           supportsNativeFork: false,
@@ -534,6 +534,11 @@ describe("Single-Lead routing & delegation engine", () => {
     await wait(30)
     const leadPrompts = acp.prompts.filter((p) => p.agentName === "lead")
     expect(leadPrompts).toHaveLength(2)
+    expect(
+      rig.store.messages
+        .listByThread(rig.thread.id)
+        .filter((m) => m.notice?.kind === "delegation_settled"),
+    ).toHaveLength(2)
     expect(leadPrompts[1]?.text).toContain("Delegated tasks settled (2):")
     expect(leadPrompts[1]?.text).toContain(t1.taskId)
     expect(leadPrompts[1]?.text).toContain(t2.taskId)
@@ -684,49 +689,65 @@ describe("Single-Lead routing & delegation engine", () => {
     expect(notices[0]?.body).toContain("- and 2 more")
   })
 
-  it("injects delta-only provider_switch_delta on switchThreadAgent without duplicate replay on switch-back", async () => {
-    const rig = await makeRig()
-    const acp = makeFakeAcp(rig.store)
-    const wt = makeFakeWorktree(rig.store)
-    const engine = new ChannelBusEngine({
-      store: rig.store,
-      getWorktree: () => wt,
-      getAcp: () => acp,
-    })
-    disposers.push(() => engine.dispose())
+  it.each(["resume", "replacement", "failure"])(
+    "switch-back recovers the correct history on %s",
+    async (mode) => {
+      const rig = await makeRig()
+      const acp = makeFakeAcp(rig.store)
+      const wt = makeFakeWorktree(rig.store)
+      const engine = new ChannelBusEngine({
+        store: rig.store,
+        getWorktree: () => wt,
+        getAcp: () => acp,
+      })
+      disposers.push(() => engine.dispose())
 
-    // Lead sees msg 1 and replies msg 2.
-    await engine.postHumanMessage({
-      threadId: rig.thread.id,
-      body: "turn-one-lead",
-    })
-    // Switch to worker1 (sees delta 1..2 + msg 3, replies msg 4).
-    const sw1 = engine.switchThreadAgent(rig.thread.id, rig.agents.worker1.id)
-    expect(sw1.handoff?.strategy).toBe("full_summary")
-    await engine.postHumanMessage({
-      threadId: rig.thread.id,
-      body: "turn-two-worker1",
-    })
-    // Switch back to lead (lastSeenSequence is 2 -> delta covers 3..4 only).
-    const sw2 = engine.switchThreadAgent(rig.thread.id, rig.agents.lead.id)
-    expect(sw2.handoff?.strategy).toBe("provider_switch_delta")
-    expect(sw2.handoff?.coveredFromSeq).toBe(3)
-    expect(sw2.handoff?.coveredToSeq).toBe(4)
+      // Lead sees msg 1 and replies msg 2.
+      await engine.postHumanMessage({
+        threadId: rig.thread.id,
+        body: "turn-one-lead",
+      })
+      // Switch to worker1 (sees delta 1..2 + msg 3, replies msg 4).
+      const sw1 = engine.switchThreadAgent(rig.thread.id, rig.agents.worker1.id)
+      expect(sw1.handoff?.strategy).toBe("full_summary")
+      await engine.postHumanMessage({
+        threadId: rig.thread.id,
+        body: "turn-two-worker1",
+      })
+      // Switch back to lead (lastSeenSequence is 2 -> delta covers 3..4 only).
+      const sw2 = engine.switchThreadAgent(rig.thread.id, rig.agents.lead.id)
+      expect(sw2.handoff?.strategy).toBe("provider_switch_delta")
+      expect(sw2.handoff?.coveredFromSeq).toBe(3)
+      expect(sw2.handoff?.coveredToSeq).toBe(4)
+      expect(sw2.handoff?.baseAcpSessionId).toBe("acp_1")
+      const open = acp.openSession
+      acp.openSession = async (opts) => {
+        if (mode === "failure" && opts.resumeSessionId)
+          throw new Error("resume failed")
+        return open(
+          mode === "replacement"
+            ? { ...opts, resumeSessionId: undefined }
+            : opts,
+        )
+      }
 
-    await engine.postHumanMessage({
-      threadId: rig.thread.id,
-      body: "turn-three-lead",
-    })
-    const finalPrompt = acp.prompts.at(-1)?.text ?? ""
-    expect(finalPrompt).not.toContain("turn-one-lead")
-    expect(finalPrompt.split("turn-two-worker1")).toHaveLength(2)
-    expect(finalPrompt).toContain("turn-three-lead")
-    expect(
-      rig.store.contextHandoffs
-        .listByThreadAgent(rig.thread.id, rig.agents.lead.id)
-        .every((h) => h.deliveryStatus === "inline"),
-    ).toBe(true)
-  })
+      await engine.postHumanMessage({
+        threadId: rig.thread.id,
+        body: "turn-three-lead",
+      })
+      const finalPrompt = acp.prompts.at(-1)?.text ?? ""
+      expect(finalPrompt.includes("turn-one-lead")).toBe(mode !== "resume")
+      expect(finalPrompt.split("turn-two-worker1")).toHaveLength(2)
+      expect(finalPrompt).toContain("turn-three-lead")
+      expect(
+        rig.store.contextHandoffs
+          .listByThreadAgent(rig.thread.id, rig.agents.lead.id)
+          .every(
+            (h) => h.deliveryStatus === "delivered" && !!h.deliveredTurnId,
+          ),
+      ).toBe(true)
+    },
+  )
 
   it("records fork_delta handoff and appends merge-back summary on target thread", async () => {
     const rig = await makeRig()
@@ -767,9 +788,15 @@ describe("Single-Lead routing & delegation engine", () => {
         (m) =>
           m.authorType === "system" &&
           m.body.includes("Merged fork") &&
-          m.body.includes("fork exploration note"),
+          m.notice?.kind === "fork_merged" &&
+          m.notice.handoffId === merged.handoff.id &&
+          m.notice.summary?.includes("fork exploration note"),
       ),
     ).toBe(true)
+    await engine.postHumanMessage({ threadId: rig.thread.id, body: "continue" })
+    expect(
+      acp.prompts.at(-1)?.text.split("fork exploration note"),
+    ).toHaveLength(2)
   })
 
   it("enforces per-parent cap and adaptive 429 backoff in DelegateLaunchLimiter without blocking foreground turns", async () => {
@@ -999,15 +1026,12 @@ describe("Single-Lead routing & delegation engine", () => {
 
     const rawAppend = rig.store.messages.append.bind(rig.store.messages)
     let stopPromise: Promise<unknown> | undefined
-    let coalescedBody = ""
+    const settledIds: string[] = []
     rig.store.messages.append = (input) => {
       const msg = rawAppend(input)
-      if (
-        stopPromise === undefined &&
-        input.authorType === "system" &&
-        input.body.includes("Delegated tasks settled (2):")
-      ) {
-        coalescedBody = input.body
+      if (input.notice?.kind === "delegation_settled")
+        settledIds.push(input.notice.taskId)
+      if (stopPromise === undefined && settledIds.length === 2) {
         stopPromise = engine.stopThread(rig.thread.id)
       }
       return msg
@@ -1023,8 +1047,7 @@ describe("Single-Lead routing & delegation engine", () => {
       rig.store.messages.append = rawAppend
     }
 
-    expect(coalescedBody).toContain(t1.taskId)
-    expect(coalescedBody).toContain(t2.taskId)
+    expect(settledIds).toEqual(expect.arrayContaining([t1.taskId, t2.taskId]))
     expect(acp.prompts.filter((p) => p.agentName === "lead")).toHaveLength(1)
   })
 

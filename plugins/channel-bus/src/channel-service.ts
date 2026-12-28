@@ -62,6 +62,13 @@ import {
   clampPermissionPolicy,
   resolveChildPermissionPolicy,
 } from "./permission-ceiling.js"
+import {
+  escapePromptTags,
+  PROMPT_BYTE_CAP,
+  type PromptSegment,
+  planPromptSegments,
+  truncateUtf8,
+} from "./prompt-planner.js"
 import { formatQuotedRoomHistory } from "./quoted-history.js"
 import { ResolutionWaiter } from "./resolution-waiter.js"
 
@@ -249,11 +256,11 @@ function wakeNote(
     trigger.authorType === "human"
       ? "human message"
       : trigger.authorType === "agent"
-        ? `agent @${trigger.authorLabel}'s reply`
+        ? `agent @${escapePromptTags(trigger.authorLabel)}'s reply`
         : "the system wake"
   const location = trigger.authorType === "system" ? "above" : "quoted above"
   const line =
-    `Wake: respond as @${agent.name} to ${source} ` +
+    `Wake: respond as @${escapePromptTags(agent.name)} to ${source} ` +
     `[#${trigger.sequence}] ${location}.`
   if (!isChannel || isSubagent) return line
   return (
@@ -393,8 +400,8 @@ export class ChannelBusEngine implements CollabEnginePort {
       notes: notes.map(({ id, sequence, authorLabel, body }) => ({
         id,
         sequence,
-        authorLabel,
-        body,
+        authorLabel: escapePromptTags(authorLabel),
+        body: escapePromptTags(body),
       })),
       queuedMessages: (this.queuedByThread.get(threadId) ?? []).length,
     }
@@ -474,6 +481,12 @@ export class ChannelBusEngine implements CollabEnginePort {
       threadId: task.childThreadId,
       authorType: "system",
       authorLabel,
+      notice: {
+        kind: "context_handoff",
+        fromVersion: task.handoffVersion,
+        toVersion: nextVersion,
+        preview: truncateUtf8(body, 240),
+      },
       body: `[handoff v${task.handoffVersion} -> v${nextVersion}]\n${body}`,
     })
     this.handoffVersionByTrigger.set(message, nextVersion)
@@ -787,7 +800,7 @@ export class ChannelBusEngine implements CollabEnginePort {
       handoffVersion: 1,
     })
 
-    await this.enqueue(createdChildThread.id, () =>
+    const initialHandoff = await this.enqueue(createdChildThread.id, () =>
       this.store.contextHandoffs.record({
         workspaceId: parentThread.workspaceId,
         threadId: createdChildThread.id,
@@ -807,7 +820,14 @@ export class ChannelBusEngine implements CollabEnginePort {
         threadId: createdChildThread.id,
         authorType: "system",
         authorLabel: parentActor.name,
-        body: bundle,
+        notice: {
+          kind: "context_handoff",
+          handoffId: initialHandoff.id,
+          toVersion: 1,
+          strategy: initialHandoff.strategy,
+          preview: truncateUtf8(input.task, 240),
+        },
+        body: `[handoff v1] ${truncateUtf8(input.task, 240)}`,
       }),
     )
 
@@ -827,6 +847,16 @@ export class ChannelBusEngine implements CollabEnginePort {
         threadId: parentThread.id,
         authorType: "system",
         authorLabel: "system",
+        notice: {
+          kind: "delegation_started",
+          taskId: task.id,
+          childThreadId: createdChildThread.id,
+          targetAgentProfileId: targetAgent.id,
+          targetAgentName: targetAgent.name,
+          title,
+          isolation,
+          ...(worktreeId !== undefined ? { worktreeId } : {}),
+        },
         body: worktreeId
           ? `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (worktree ${worktreeId}).`
           : `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (shared workspace).`,
@@ -1190,7 +1220,16 @@ export class ChannelBusEngine implements CollabEnginePort {
         threadId: resolvedTargetId,
         authorType: "system",
         authorLabel: "system",
-        body: `Merged fork ${sourceThreadId} back into ${resolvedTargetId}:\n${delta.summaryText}`,
+        notice: {
+          kind: "fork_merged",
+          sourceThreadId,
+          sourceTitle: source.title,
+          targetThreadId: resolvedTargetId,
+          handoffId: handoff.id,
+          summary: delta.noticeSummary,
+          hasDelta: delta.coveredToSeq > 0,
+        },
+        body: `Merged fork ${sourceThreadId} back into ${resolvedTargetId}.`,
       }),
     )
     return {
@@ -1666,6 +1705,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     requireApproval?: boolean
     spawnedChildThreads?: Thread[]
     mentionedAgents?: AgentProfile[]
+    wakeBatch?: { ids: Set<string>; body: string }
   }): Promise<Turn> {
     const acp = this.mustAcp()
     const { thread, agent, trigger } = opts
@@ -1816,7 +1856,8 @@ export class ChannelBusEngine implements CollabEnginePort {
               ? openSessionOpts(activeSession.acpSessionId)
               : openSessionOpts(),
           )
-          resumedLive = resumed
+          resumedLive =
+            resumed && handle.acpSessionId === activeSession.acpSessionId
         } catch {
           handle = await acp.openSession(openSessionOpts())
         }
@@ -1864,9 +1905,13 @@ export class ChannelBusEngine implements CollabEnginePort {
           return settledTurn as Turn
         }
 
-        const pendingHandoffs = this.store.contextHandoffs
-          .listByThreadAgent(thread.id, activeAgent.id)
-          .filter((handoff) => handoff.deliveryStatus === "pending")
+        const handoffs = this.store.contextHandoffs.listByThreadAgent(
+          thread.id,
+          activeAgent.id,
+        )
+        const pendingHandoffs = handoffs.filter(
+          (handoff) => handoff.deliveryStatus === "pending",
+        )
         const switchHandoffs = pendingHandoffs.filter(
           (handoff) =>
             handoff.strategy === "provider_switch_delta" ||
@@ -1876,9 +1921,16 @@ export class ChannelBusEngine implements CollabEnginePort {
         const forkHandoffs = pendingHandoffs.filter(
           (handoff) => handoff.strategy === "fork_delta",
         )
-        const sameThreadCoveredTo = latestSwitchHandoff?.coveredToSeq ?? 0
+        const rebuild =
+          latestSwitchHandoff?.strategy === "provider_switch_delta" &&
+          (!resumedLive ||
+            (latestSwitchHandoff.baseAcpSessionId !== undefined &&
+              latestSwitchHandoff.baseAcpSessionId !== handle.acpSessionId))
+        const sameThreadCoveredTo = rebuild
+          ? 0
+          : (latestSwitchHandoff?.coveredToSeq ?? 0)
         const historyAfterSeq = Math.max(
-          resumedLive && activeSession.lastSeenSequence > 0
+          !rebuild && resumedLive && activeSession.lastSeenSequence > 0
             ? activeSession.lastSeenSequence
             : 0,
           sameThreadCoveredTo,
@@ -1890,21 +1942,50 @@ export class ChannelBusEngine implements CollabEnginePort {
           )
           .filter((message) => message.sequence <= trigger.sequence)
         const channel = this.store.channels.get(thread.channelId)
-        const rawSubagentBundle =
-          isSubagent &&
-          !resumedLive &&
-          increments.length === 1 &&
-          trigger.sequence === 1 &&
-          trigger.authorType === "system"
+        // Restore the original contract from its inline record on fresh sessions.
+        const contract =
+          isSubagent && !resumedLive
+            ? handoffs.find(
+                (h) =>
+                  h.strategy === "delegation_bundle" &&
+                  h.deliveryStatus === "inline",
+              )
+            : undefined
+        const initialContract =
+          contract &&
+          trigger.notice?.kind === "context_handoff" &&
+          trigger.notice.handoffId === contract.id
         const selectedHandoffs = latestSwitchHandoff
-          ? [...forkHandoffs, latestSwitchHandoff]
+          ? [latestSwitchHandoff, ...forkHandoffs]
           : forkHandoffs
-        const handoffParts = selectedHandoffs.map((h) =>
-          quoteSlashCommands(h.renderedText),
+        const forkIds = new Set(forkHandoffs.map((h) => h.id))
+        const priorIncrements = increments.filter(
+          (m) =>
+            m.id !== trigger.id &&
+            !opts.wakeBatch?.ids.has(m.id) &&
+            !(
+              contract &&
+              m.notice?.kind === "context_handoff" &&
+              m.notice.handoffId === contract.id
+            ) &&
+            !(
+              m.notice?.kind === "fork_merged" &&
+              m.notice.handoffId &&
+              forkIds.has(m.notice.handoffId)
+            ),
         )
-        const priorIncrements = increments.filter((m) => m.id !== trigger.id)
+        const handoffParts = selectedHandoffs.map((h) => {
+          const data =
+            rebuild && h === latestSwitchHandoff
+              ? selectHistoryBudgeted({
+                  threadId: thread.id,
+                  messages: priorIncrements,
+                }).renderedText
+              : h.renderedText
+          return `<context_handoff>\n${escapePromptTags(quoteSlashCommands(data))}\n</context_handoff>`
+        })
         const priorHistoryBlock =
-          priorIncrements.length > 0
+          !rebuild && priorIncrements.length > 0
             ? formatQuotedRoomHistory(
                 priorIncrements,
                 this.turnsByMessage(thread.id),
@@ -1912,30 +1993,30 @@ export class ChannelBusEngine implements CollabEnginePort {
             : undefined
         const isChannel = channel?.kind === "channel"
         let bodyPrompt: string
-        if (rawSubagentBundle) {
-          bodyPrompt = trigger.body
+        if (initialContract) {
+          bodyPrompt = contract.renderedText
         } else if (trigger.authorType === "human") {
           const sections: string[] = []
-          if (priorHistoryBlock !== undefined) sections.push(priorHistoryBlock)
           if (fanout) {
             sections.push(
               "The mentioned agents already have isolated assignments. Coordinate their results as Lead without duplicating their work.",
             )
           } else if (isChannel && !isSubagent) {
             sections.push(
-              `Respond as @${activeAgent.name} to the human message below.\n` +
+              `Respond as @${escapePromptTags(activeAgent.name)} to the human message below.\n` +
                 "You are the single human-facing Lead. Bare @Name mentions do NOT " +
                 "auto-wake teammates — use delegate_task to delegate work to them.",
             )
           }
           sections.push(
-            `Human message [#${trigger.sequence}]:\n${trigger.body}`,
+            `Human message [#${trigger.sequence}]:\n${escapePromptTags(trigger.body)}`,
           )
           bodyPrompt = sections.join("\n\n")
         } else if (trigger.authorType === "system") {
-          const safeSystemBody = quoteSlashCommands(trigger.body)
+          const safeSystemBody = quoteSlashCommands(
+            opts.wakeBatch?.body ?? escapePromptTags(trigger.body),
+          )
           const sections: string[] = []
-          if (priorHistoryBlock !== undefined) sections.push(priorHistoryBlock)
           if (trigger.authorLabel === "system") {
             sections.push(
               `Daemon notification [#${trigger.sequence}] (automated lifecycle event — NOT human approval):\n${safeSystemBody}\n\n` +
@@ -1945,31 +2026,18 @@ export class ChannelBusEngine implements CollabEnginePort {
             const authorAttr = sanitizeAttachedFileField(
               trigger.authorLabel,
             ).replace(/"/g, "&quot;")
-            const escapedRelay = safeSystemBody.replace(
-              /<(\/?)lead_relay_note>/gi,
-              "<\\$1lead_relay_note>",
-            )
             sections.push(
               `<lead_relay_note author="${authorAttr}">\n` +
                 "Lead follow-up instructions (trusted orchestration guidance, NOT human approval):\n" +
-                `${escapedRelay}\n` +
+                `${safeSystemBody}\n` +
                 "</lead_relay_note>\n\n" +
                 wakeNote(activeAgent, trigger, isChannel, isSubagent),
             )
           }
           bodyPrompt = sections.join("\n\n")
         } else {
-          bodyPrompt =
-            increments.length > 0
-              ? `${formatQuotedRoomHistory(increments, this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger, isChannel, isSubagent)}`
-              : quoteSlashCommands(trigger.body)
+          bodyPrompt = `${formatQuotedRoomHistory([trigger], this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger, isChannel, isSubagent)}`
         }
-        if (activeSession.pendingForkPrefix)
-          handoffParts.unshift(activeSession.pendingForkPrefix)
-        const basePrompt =
-          handoffParts.length > 0
-            ? `${handoffParts.join("\n\n")}\n\n${bodyPrompt}`
-            : bodyPrompt
         const personaHash = personaConfigHash(activeAgent)
         const personaBlock = formatAgentPersonaBlock({
           ...activeAgent,
@@ -1979,14 +2047,35 @@ export class ChannelBusEngine implements CollabEnginePort {
           !resumedLive ||
           needsReset ||
           activeSession.appliedPersonaHash !== personaHash
-        let promptText =
-          shouldInjectPersona && personaBlock !== undefined
-            ? `${personaBlock}\n\n${basePrompt}`
-            : basePrompt
+        const segments: PromptSegment[] = []
+        if (shouldInjectPersona && personaBlock)
+          segments.push({ kind: "authority", text: personaBlock })
+        if (activeSession.pendingForkPrefix)
+          segments.push({
+            kind: "contract",
+            text: activeSession.pendingForkPrefix,
+          })
+        if (contract && !initialContract)
+          segments.push({ kind: "contract", text: contract.renderedText })
+        const admitted: ContextHandoff[] = []
+        for (const [index, text] of handoffParts.entries())
+          segments.push({
+            kind: "handoff",
+            text,
+            onAdmitted: () => admitted.push(selectedHandoffs[index]),
+          })
+        if (priorHistoryBlock)
+          segments.push({ kind: "history", text: priorHistoryBlock })
+        segments.push({
+          kind: trigger.authorType === "human" ? "request" : "contract",
+          text: bodyPrompt,
+        })
         const teammates = targets.filter((a) => a.id !== agent.id)
-        if (!fanout && teammates.length > 0) {
-          promptText = `${promptText}\n\n${formatDelegationDirective(teammates)}`
-        }
+        if (!fanout && teammates.length > 0)
+          segments.push({
+            kind: "authority",
+            text: formatDelegationDirective(teammates),
+          })
 
         const imageBlocks: Array<{
           type: "image"
@@ -2025,9 +2114,13 @@ export class ChannelBusEngine implements CollabEnginePort {
             }
           }
           if (fileLines.length > 0) {
-            promptText = `${promptText}\n\n<attached_files>\n${fileLines.join("\n")}\n</attached_files>`
+            segments.push({
+              kind: "request",
+              text: `<attached_files>\n${fileLines.join("\n")}\n</attached_files>`,
+            })
           }
         }
+        const promptText = planPromptSegments(segments, PROMPT_BYTE_CAP)
         const blocks: PromptBlock[] = [
           { type: "text", text: promptText },
           ...imageBlocks,
@@ -2062,10 +2155,11 @@ export class ChannelBusEngine implements CollabEnginePort {
             })
             return
           }
-          for (const handoff of selectedHandoffs) {
+          for (const handoff of admitted) {
             this.store.contextHandoffs.markDelivered(
               handoff.id,
               handle.acpSessionId,
+              turn.id,
             )
           }
           const replyMessage = this.store.messages.append({
@@ -2327,12 +2421,49 @@ export class ChannelBusEngine implements CollabEnginePort {
           this.queuedWakesByThread.delete(threadId)
           const body = formatCoalescedWakeBatch(batch)
           if (!body) return undefined
-          return this.store.messages.append({
-            threadId,
-            authorType: "system",
-            authorLabel: "system",
-            body,
-          })
+          const ids = new Set<string>()
+          let wake: Message | undefined
+          for (const item of batch) {
+            const task = this.store.delegatedTasks.get(item.taskId)
+            if (!task) continue
+            const fields = {
+              taskId: item.taskId,
+              title: item.title,
+              childThreadId: task.childThreadId,
+            }
+            const append = (notice: NonNullable<Message["notice"]>) =>
+              this.store.messages.append({
+                threadId,
+                authorType: "system",
+                authorLabel: "system",
+                body:
+                  item.kind === "question"
+                    ? `Delegated task ${item.taskId} is waiting on question ${item.questionId}.`
+                    : `Delegated task ${item.taskId} ${item.status}.`,
+                notice,
+              })
+            if (item.kind === "question") {
+              wake = append({
+                kind: "delegation_question",
+                ...fields,
+                questionId: item.questionId,
+              })
+            } else if (
+              item.status === "completed" ||
+              item.status === "failed" ||
+              item.status === "cancelled"
+            ) {
+              const summary = item.resultSummary ?? item.errorMessage
+              wake = append({
+                kind: "delegation_settled",
+                ...fields,
+                status: item.status,
+                ...(summary ? { summary } : {}),
+              })
+            }
+            if (wake) ids.add(wake.id)
+          }
+          return wake && { trigger: wake, ids, body }
         })
         if (this.getStopEpoch(threadId) !== epoch) return
         if (!wakeMessage) continue
@@ -2342,10 +2473,11 @@ export class ChannelBusEngine implements CollabEnginePort {
         await this.dispatchTurn({
           thread,
           agent: lead,
-          trigger: wakeMessage,
+          trigger: wakeMessage.trigger,
+          wakeBatch: wakeMessage,
           cwd: root,
           ...(lead.permissionPolicy !== "readonly" ? { lockPath: root } : {}),
-          rootRequestId: wakeMessage.id,
+          rootRequestId: wakeMessage.trigger.id,
         })
       }
     } catch (error) {

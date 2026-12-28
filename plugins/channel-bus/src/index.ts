@@ -55,6 +55,7 @@ export {
   permissionRank,
   resolveChildPermissionPolicy,
 } from "./permission-ceiling.js"
+export * from "./prompt-planner.js"
 export {
   escapeQuotedRoomHistory,
   formatQuotedRoomHistory,
