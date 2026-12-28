@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import {
   _electron,
@@ -76,7 +76,14 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
   try {
     const repo = path.join(home, "project")
     await initGitRepo(repo)
+    const skill = path.join(repo, ".agents/skills/desktop-check")
+    mkdirSync(skill, { recursive: true })
+    writeFileSync(
+      path.join(skill, "SKILL.md"),
+      "---\nname: desktop-check\ndescription: Desktop smoke test\n---\nCheck desktop.",
+    )
     writeOverlay({
+      profile: "desktop",
       homeDir: home,
       port,
       presets: { codex: { scenario: "default" } },
@@ -128,6 +135,13 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
     const inspector = byId("inspector-toggle-button")
     const search = byId("header-search-button")
     await expect(inspector).toBeVisible()
+    const composer = byId("composer-input")
+    await composer.fill("/")
+    await byId("slash-menu")
+      .getByText(/desktop-check/)
+      .click()
+    await expect(composer).toHaveJSProperty("textContent", "/desktop-check ")
+    await composer.fill("")
     await expect(sidebar).not.toContainText("Heph Work")
     await expect(
       sidebar.locator(
@@ -222,6 +236,19 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
     ] as const) {
       await button.click()
       await expect(panel).toBeVisible()
+      if (button === terminal) {
+        const rows = panel.locator(".xterm-rows")
+        await expect(rows).toHaveText(/\S/)
+        const session = await rows.elementHandle()
+        await settings.click()
+        await expect(byId("sidebar-back-button")).toBeVisible()
+        await expect(panel).toBeHidden()
+        await byId("sidebar-back-button").click()
+        await expect(panel).toBeVisible()
+        expect(
+          await rows.evaluate((node, before) => node === before, session),
+        ).toBe(true)
+      }
       await button.click()
       await expect(panel).toBeHidden()
     }

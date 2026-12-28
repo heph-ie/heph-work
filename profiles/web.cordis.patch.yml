@@ -2,4 +2,8 @@
 # statically; acp-runtime, worktree, channel-bus mount on this base).
 # Bundled defaults stay pristine; user edits live in
 # <homeDir>/profiles/web.cordis.patch.yml and are merged on top.
-plugins: {}
+plugins:
+  heph.terminal:
+    enabled: true
+  heph.skills:
+    enabled: true

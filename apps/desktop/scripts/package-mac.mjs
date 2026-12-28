@@ -130,12 +130,14 @@ function createRelativeSymlink(linkPath, targetPath) {
   symlinkSync(rel, linkPath, "dir")
 }
 
-function stageRuntime(runtimeDir) {
-  const pnpmRoot = realpathSync(path.join(repoRoot, "node_modules", ".pnpm"))
+export function stageRuntime(runtimeDir, workspaceRoot) {
+  const pnpmRoot = realpathSync(
+    path.join(workspaceRoot, "node_modules", ".pnpm"),
+  )
   const workspacePackages = new Map() // pkgName -> { group, dirName, srcDir, stagedDir }
 
   for (const group of ["packages", "plugins"]) {
-    const groupDir = path.join(repoRoot, group)
+    const groupDir = path.join(workspaceRoot, group)
     if (!existsSync(groupDir)) continue
     for (const dirent of readdirSync(groupDir, { withFileTypes: true })) {
       if (!dirent.isDirectory()) continue
@@ -146,6 +148,13 @@ function stageRuntime(runtimeDir) {
       const stagedDir = path.join(runtimeDir, group, dirent.name)
       mkdirSync(stagedDir, { recursive: true })
       cpSync(manifestPath, path.join(stagedDir, "package.json"))
+      const nativeManifest = path.join(srcDir, "heph-plugin.json")
+      if (group === "plugins" && existsSync(nativeManifest)) {
+        const stagedManifest = path.join(stagedDir, "heph-plugin.json")
+        cpSync(nativeManifest, stagedManifest)
+        if (!readFileSync(stagedManifest).equals(readFileSync(nativeManifest)))
+          throw new Error(`Invalid staged manifest: ${stagedManifest}`)
+      }
       const distDir = path.join(srcDir, "dist")
       if (existsSync(distDir)) {
         cpSync(distDir, path.join(stagedDir, "dist"), { recursive: true })
@@ -161,9 +170,13 @@ function stageRuntime(runtimeDir) {
   }
 
   // Copy bundled Cordis profiles
-  cpSync(path.join(repoRoot, "profiles"), path.join(runtimeDir, "profiles"), {
-    recursive: true,
-  })
+  cpSync(
+    path.join(workspaceRoot, "profiles"),
+    path.join(runtimeDir, "profiles"),
+    {
+      recursive: true,
+    },
+  )
 
   // Walk production + optional dependency graph across all workspace packages
   const visitedRealDirs = new Set()
@@ -181,7 +194,13 @@ function stageRuntime(runtimeDir) {
 
     for (const depName of Object.keys(deps)) {
       const resolved = resolveDependencyDir(realDir, depName)
-      if (!resolved) continue
+      if (!resolved) {
+        if (Object.hasOwn(manifest.optionalDependencies ?? {}, depName))
+          continue
+        throw new Error(
+          `Cannot resolve required runtime dependency "${depName}" from ${manifestPath}`,
+        )
+      }
       if (stagedPkgDir !== null) {
         workspaceDepLinks.push({
           stagedPkgDir,
@@ -412,7 +431,7 @@ function packageMac() {
   cpSync(desktopDist, path.join(appDir, "dist"), { recursive: true })
 
   // 5. Stage self-contained daemon + plugins + web UI runtime
-  stageRuntime(path.join(resourcesDir, "runtime"))
+  stageRuntime(path.join(resourcesDir, "runtime"), repoRoot)
 
   // 6. Ad-hoc sign the modified bundle (required on Apple Silicon)
   console.log("Signing app bundle (ad-hoc)...")
@@ -447,4 +466,4 @@ function packageMac() {
   console.log(`  DMG: ${dmgPath}`)
 }
 
-packageMac()
+if (import.meta.main) packageMac()

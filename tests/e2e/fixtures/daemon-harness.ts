@@ -16,7 +16,7 @@ import { parse, stringify } from "yaml"
 /**
  * Black-box daemon harness for the E2E suites (BF-1/T15): spawns the
  * BUILT `heph-workd` CLI with a temp home, a fixed test token, an
- * ephemeral port, and a desktop-profile overlay (preset overrides
+ * ephemeral port, and a profile overlay (preset overrides
  * pointing every provider at the deterministic mock ACP agent). The
  * suites talk only to the authenticated HTTP/WS surface and the served
  * Web UI — no imports from package internals.
@@ -80,6 +80,7 @@ export interface PresetOverride {
 }
 
 export interface DaemonOptions {
+  profile?: "web" | "desktop" | "headless"
   preload?: string
   homeDir: string
   port: number
@@ -89,7 +90,7 @@ export interface DaemonOptions {
 }
 
 /**
- * Write the desktop-profile overlay (preset overrides + collab bridge).
+ * Write the selected profile overlay (preset overrides + collab bridge).
  * MERGES into any existing overlay — `heph-workd plugin add` entries
  * written before the daemon starts must survive (deep merge, harness
  * keys win) — otherwise every boot would silently uninstall plugins.
@@ -123,7 +124,7 @@ export function writeOverlay(opts: DaemonOptions): void {
   const overlayPath = path.join(
     opts.homeDir,
     "profiles",
-    "desktop.cordis.patch.yml",
+    `${opts.profile ?? "web"}.cordis.patch.yml`,
   )
   let existing: Record<string, unknown> = {}
   if (existsSync(overlayPath)) {
@@ -165,7 +166,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
     [
       DAEMON_CLI,
       "--profile",
-      "desktop",
+      opts.profile ?? "web",
       "--host",
       "127.0.0.1",
       "--port",
@@ -233,7 +234,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
     homeDir: opts.homeDir,
     proc,
     rpc: (method, params) => rpcCall(url, method, params),
-    cli: (args) => runCli(opts.homeDir, args),
+    cli: (args) =>
+      runCli(opts.homeDir, ["--profile", opts.profile ?? "web", ...args]),
     stop: () => stopDaemon(proc),
   }
   try {
