@@ -16,6 +16,7 @@ import { type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   AcpSessionConnection,
+  hydratePromptBlocks,
   isTrustedMcpToolCall,
   selectPolicyModePatch,
 } from "./acp-client.js"
@@ -144,11 +145,16 @@ async function buildRig(
 function makeService(
   rig: Rig,
   overrides: Record<string, { command: string; args: string[] }>,
-  extra?: { gateTimeoutMs?: number; cancelGraceMs?: number },
+  extra?: {
+    gateTimeoutMs?: number
+    cancelGraceMs?: number
+    sessionLoadTimeoutMs?: number
+  },
 ): AcpRuntimeService {
   const svc = new AcpRuntimeService(rig.ctx, {
     presetOverrides: overrides,
     ...compressedConfig(extra),
+    ...extra,
   })
   disposers.push(() => svc.dispose())
   return svc
@@ -607,6 +613,25 @@ describe("@core/acp-runtime", () => {
     // Held with fresh background work: NOT reaped.
     expect(svc.pool.getHandle(handle.handleId)).toBeDefined()
     await svc.dispose()
+  })
+
+  it.each([
+    ["shot.jpg", "89504e470d0a1a0a", "image/png"],
+    ["shot", "ffd8ff", "image/jpeg"],
+    ["shot", "47494638", "image/gif"],
+    ["shot", "524946460000000057454250", "image/webp"],
+    ["shot.JPEG", "00", "image/jpeg"],
+    ["shot.bin", "00", "application/octet-stream"],
+  ])("hydrates %s with signature %s as %s", (name, hex, expected) => {
+    const root = tmpDir("acp-image-")
+    const file = path.join(root, name)
+    writeFileSync(file, Buffer.from(hex, "hex"))
+    const image = { type: "image" as const, uri: `file://${file}` }
+    const blocks = hydratePromptBlocks(
+      [image, { ...image, mimeType: "application/octet-stream" }],
+      root,
+    )
+    expect(blocks.map((block) => block.mimeType)).toEqual([expected, expected])
   })
 
   it("hydrates file:// image blocks from the attachments root and rejects escapes", async () => {
@@ -1607,6 +1632,51 @@ bin="$3/node_modules/.bin"
     })
     expect(afterClose?.models?.currentModelId).toBe("claude-opus")
     await svc.dispose()
+  })
+
+  it("kills a hung session/load and allows a fresh session", async () => {
+    const rig = await buildRig()
+    const script = path.join(rig.cwd, "hung.mjs")
+    const pidFile = path.join(rig.cwd, "hung.pid")
+    writeFileSync(
+      script,
+      `import { writeFileSync } from "node:fs"
+import readline from "node:readline"
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { method, id } = JSON.parse(line)
+  if (method === "session/load") {
+    process.on("SIGTERM", () => {})
+    setInterval(() => {}, 1000)
+    writeFileSync(process.argv[2], String(process.pid))
+    return
+  }
+  if (method !== "initialize" && method !== "session/new") return
+  const result = method === "initialize"
+    ? { protocolVersion: 1, agentCapabilities: { loadSession: true } }
+    : { sessionId: "fresh" }
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }))
+})`,
+    )
+    const svc = makeService(
+      rig,
+      { mock: { command: process.execPath, args: [script, pidFile] } },
+      { sessionLoadTimeoutMs: 100 },
+    )
+    const opts = {
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "ask" as const,
+      store: rig.store,
+    }
+    await expect(
+      svc.openSession({ ...opts, resumeSessionId: "hung-sess" }),
+    ).rejects.toThrow('session/load timed out after 100ms for "mock"')
+    const pid = Number(readFileSync(pidFile, "utf8"))
+    await vi.waitFor(
+      () => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/),
+      { timeout: 3000 },
+    )
+    expect((await svc.openSession(opts)).acpSessionId).toBe("fresh")
   })
 
   it("resumes via session/load without session/new, reuses matching idle handles, and evicts stale idle handles", async () => {

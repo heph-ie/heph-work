@@ -142,6 +142,8 @@ function mergeMissingSessionMeta(
 }
 
 export interface PoolTimings {
+  /** Deadline for restoring an existing ACP session. */
+  sessionLoadTimeoutMs: number
   /** Wire-idle threshold before a session is reapable. Red Line #5. */
   idleTimeoutMs: number
   /** How often the sweeper runs. */
@@ -157,6 +159,7 @@ export interface PoolTimings {
 }
 
 export const DEFAULT_TIMINGS: PoolTimings = {
+  sessionLoadTimeoutMs: 15_000,
   idleTimeoutMs: 180_000,
   sweepIntervalMs: 60_000,
   keepaliveRecencyMs: 30_000,
@@ -476,11 +479,30 @@ export class SessionPool {
             `agent "${opts.providerId}" does not support session/load`,
           )
         }
-        const loadResp = await agent.request("session/load", {
+        const loadPromise = agent.request("session/load", {
           sessionId: opts.resumeSessionId,
           cwd: opts.cwd,
           mcpServers: forwardMcp ? mcpServers : [],
         })
+        const timeoutMs = this.timings.sessionLoadTimeoutMs
+        let timer: NodeJS.Timeout | undefined
+        let loadResp: unknown
+        try {
+          const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              void loadPromise.catch(() => {})
+              reject(
+                new Error(
+                  `session/load timed out after ${timeoutMs}ms for "${opts.providerId}"`,
+                ),
+              )
+            }, timeoutMs)
+            timer.unref?.()
+          })
+          loadResp = await Promise.race([loadPromise, timeout])
+        } finally {
+          clearTimeout(timer)
+        }
         const rawSessionId = (loadResp as { sessionId?: unknown } | null)
           ?.sessionId
         const resolvedSessionId =

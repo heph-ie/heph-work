@@ -668,6 +668,44 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(row?.lastSeenSequence).toBe(4)
   })
 
+  it("opens fresh after a prompt error and replays previously seen history", async () => {
+    const rig = await makeRig({
+      members: [{ name: "claude", lead: true }],
+    })
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    const threadId = rig.thread.id
+    await engine.postHumanMessage({ threadId, body: "earlier context" })
+    acp.failNextPrompt("claude")
+    await expect(
+      engine.postHumanMessage({ threadId, body: "failed request" }),
+    ).rejects.toThrow("mock prompt failure")
+    const session = rig.store.memberSessions.getByThreadAgent(
+      threadId,
+      rig.agents.claude.id,
+    )
+    expect(session?.status).toBe("error")
+    expect(session?.acpSessionId).toBeTruthy()
+    expect(session?.lastSeenSequence).toBe(2)
+
+    const opened: OpenSessionOptions[] = []
+    const open = acp.openSession.bind(acp)
+    acp.openSession = async (opts) => {
+      opened.push(opts)
+      return open(opts)
+    }
+    const result = await engine.postHumanMessage({ threadId, body: "retry" })
+    expect(opened).toHaveLength(1)
+    expect(opened[0]).not.toHaveProperty("resumeSessionId")
+    const prompt = acp.prompts.at(-1)?.text ?? ""
+    expect(prompt).toContain("<quoted_room_history>")
+    expect(prompt.split("</quoted_room_history>")[0]).toContain(
+      "earlier context",
+    )
+    expect(prompt).toContain("failed request")
+    expect(result.dispatchedTurns[0].status).toBe("completed")
+  })
+
   it("replays the whole room into a fresh session when the stale-resume fallback fires", async () => {
     const rig = await makeRig({
       members: [{ name: "claude", lead: true }],
@@ -1241,6 +1279,7 @@ describe("@core/channel-bus routing & quoted history", () => {
       kind: "image",
       label: "shot.png",
       uri: "file:///tmp/shot.png",
+      metadata: { mimeType: "image/png" },
     })
     const fileArt = rig.store.artifacts.attach({
       workspaceId: rig.thread.workspaceId,
@@ -1267,7 +1306,11 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(String(blocks2[0]?.text ?? "")).toContain(
       "- notes.txt: file:///tmp/notes.txt",
     )
-    expect(blocks2[1]).toEqual({ type: "image", uri: "file:///tmp/shot.png" })
+    expect(blocks2[1]).toEqual({
+      type: "image",
+      uri: "file:///tmp/shot.png",
+      mimeType: "image/png",
+    })
 
     // When profile policy is already "ask", requireApproval keeps live resume.
     rig.store.agents.update(rig.agents.claude.id, { permissionPolicy: "ask" })

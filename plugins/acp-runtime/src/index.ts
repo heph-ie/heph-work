@@ -274,6 +274,7 @@ export class AcpRuntimeService extends Service {
     // that reaps every live session.
     const timings = Object.fromEntries(
       Object.entries({
+        sessionLoadTimeoutMs: config.sessionLoadTimeoutMs,
         idleTimeoutMs: config.idleTimeoutMs,
         sweepIntervalMs: config.sweepIntervalMs,
         keepaliveRecencyMs: config.keepaliveRecencyMs,

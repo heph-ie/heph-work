@@ -423,6 +423,36 @@ export function toPermissionRequest(
   }
 }
 
+function sniffImageMimeType(
+  data: Buffer,
+  filePath: string,
+): string | undefined {
+  if (data.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
+    return "image/png"
+  }
+  if (data.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) {
+    return "image/jpeg"
+  }
+  if (data.toString("latin1", 0, 4) === "GIF8") return "image/gif"
+  if (
+    data.toString("latin1", 0, 4) === "RIFF" &&
+    data.toString("latin1", 8, 12) === "WEBP"
+  ) {
+    return "image/webp"
+  }
+  switch (path.extname(filePath).toLowerCase()) {
+    case ".png":
+      return "image/png"
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg"
+    case ".gif":
+      return "image/gif"
+    case ".webp":
+      return "image/webp"
+  }
+}
+
 /**
  * Server-side prompt hydration: image blocks arriving over RPC carry a
  * `file://` URI into the daemon's attachments root and NO bytes (inline
@@ -480,7 +510,9 @@ export function hydratePromptBlocks(
     return {
       type: "image",
       data: data.toString("base64"),
-      mimeType: block.mimeType ?? "application/octet-stream",
+      mimeType: block.mimeType?.startsWith("image/")
+        ? block.mimeType
+        : (sniffImageMimeType(data, canonical) ?? "application/octet-stream"),
     }
   })
 }

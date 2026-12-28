@@ -1778,6 +1778,7 @@ export class ChannelBusEngine implements CollabEnginePort {
         const needsReset = activeSession.needsSessionReset === true
         const resumed =
           !needsReset &&
+          activeSession.status !== "error" &&
           !(
             opts.requireApproval === true &&
             activeAgent.permissionPolicy !== "ask"
@@ -1954,7 +1955,11 @@ export class ChannelBusEngine implements CollabEnginePort {
           promptText = `${promptText}\n\n${formatDelegationDirective(opts.mentionedAgents)}`
         }
 
-        const imageBlocks: Array<{ type: "image"; uri: string }> = []
+        const imageBlocks: Array<{
+          type: "image"
+          uri: string
+          mimeType?: string
+        }> = []
         if (trigger.artifactIds?.length) {
           const artifactsById = new Map(
             this.store.artifacts
@@ -1966,7 +1971,20 @@ export class ChannelBusEngine implements CollabEnginePort {
             const art = artifactsById.get(id)
             if (!art?.uri) continue
             if (art.kind === "image") {
-              imageBlocks.push({ type: "image", uri: art.uri })
+              const { metadata } = art
+              const mimeType =
+                metadata &&
+                typeof metadata === "object" &&
+                "mimeType" in metadata &&
+                typeof metadata.mimeType === "string" &&
+                metadata.mimeType.startsWith("image/")
+                  ? metadata.mimeType
+                  : undefined
+              imageBlocks.push({
+                type: "image",
+                uri: art.uri,
+                ...(mimeType ? { mimeType } : {}),
+              })
             } else {
               fileLines.push(
                 `- ${sanitizeAttachedFileField(art.label)}: ${sanitizeAttachedFileField(art.uri)}`,

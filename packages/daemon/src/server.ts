@@ -1620,6 +1620,7 @@ export async function startDaemon(
       throw error
     }
     let filename: string | null = null
+    let mimeType = normalizeMimeType(contentType)
     let data = body
     const fields: Record<string, string> = {}
     for (const key of ["workspaceId", "threadId", "kind", "label"]) {
@@ -1633,6 +1634,7 @@ export async function startDaemon(
       Object.assign(fields, parsed.fields)
       if (parsed.file !== undefined) {
         filename = parsed.file.filename
+        mimeType = normalizeMimeType(parsed.file.contentType ?? undefined)
         data = parsed.file.data
       }
     }
@@ -1653,7 +1655,13 @@ export async function startDaemon(
       kind: fields.kind,
       label: fields.label,
       uri: pathToFileURL(filePath).href,
-      metadata: { size: data.length, filename },
+      metadata: {
+        size: data.length,
+        filename,
+        ...(fields.kind === "image" && mimeType?.startsWith("image/")
+          ? { mimeType }
+          : {}),
+      },
     })
     sendJson(res, 201, artifact)
   }
