@@ -353,15 +353,6 @@ describe("@core/worktree", () => {
     const root = tmpDir("replay-")
     const repoPath = await initFixtureRepo(root)
     const { ctx, store, workspace, thread } = createTestContext(root)
-    type Handler = (effect: {
-      kind: string
-      id: string
-      payload: unknown
-    }) => Promise<void>
-    const handlers = new Map<string, Handler>()
-    ctx.provide("effects", {
-      register: (kind: string, handler: Handler) => handlers.set(kind, handler),
-    })
     await ctx.plugin(WorktreePlugin)
     await ctx.start()
     const manager = ctx.worktree.manager
@@ -380,11 +371,16 @@ describe("@core/worktree", () => {
     expect(manager.cleanupWorktreeDisk(payload)).toBe(attempt)
     expect(await attempt).toMatchObject({ kind: "failed", retryable: true })
     const kind = "worktree.remove"
-    const replay = handlers.get(kind)
-    expect(replay).toBeDefined()
-    await expect(replay?.({ id: "1", kind, payload })).rejects.toThrow()
+    const replay = (id: string) =>
+      ctx.effects.dispatch({
+        id,
+        kind,
+        lane: "worktree",
+        payload,
+      })
+    await expect(replay("1")).rejects.toThrow()
     await git(repoPath, ["worktree", "unlock", wt.path])
-    await replay?.({ id: "2", kind, payload })
+    await replay("2")
     expect(existsSync(wt.path)).toBe(false)
     expect(await manager.cleanupWorktreeDisk(payload)).toEqual({
       kind: "already_absent",

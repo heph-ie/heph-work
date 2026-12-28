@@ -17,7 +17,7 @@ export function seedLocalSessions(home: string, repo: string) {
     join(claudeDir, "fixture"),
     join(codexDir, "2026"),
     dirname(opencodeDbPath),
-    repo + "-other",
+    `${repo}-other`,
   ])
     mkdirSync(dir, { recursive: true })
   const body = "Please locate cobaltneedle in the appendix"
@@ -33,7 +33,7 @@ export function seedLocalSessions(home: string, repo: string) {
     join(claudeDir, "fixture", "other.jsonl"),
     JSON.stringify({
       type: "user",
-      cwd: repo + "-other",
+      cwd: `${repo}-other`,
       sessionId: "decoy",
       message: { content: "Sibling decoy" },
     }),

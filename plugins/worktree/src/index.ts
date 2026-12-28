@@ -40,20 +40,7 @@ export class WorktreeService extends Service {
       host.locks,
       config.maxFileBytes,
     )
-    // Cordis throws on direct access to an unprovided service.
-    const effects = ctx.get("effects") as
-      | undefined
-      | {
-          register(
-            kind: string,
-            handler: (effect: {
-              id: string
-              kind: string
-              payload: unknown
-            }) => Promise<void>,
-          ): void
-        }
-    effects?.register(WORKTREE_EFFECT, (effect) =>
+    this.ctx.effects?.register(WORKTREE_EFFECT, (effect) =>
       this.manager.handleEffect(effect),
     )
     this.ctx.rpc.register({
