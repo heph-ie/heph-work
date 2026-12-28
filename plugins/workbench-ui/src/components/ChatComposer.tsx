@@ -1,3 +1,4 @@
+import type { ComposerContextInput } from "@heph/plugin-sdk/client"
 import type {
   AgentAvatar as AgentAvatarModel,
   AgentProfile,
@@ -15,11 +16,14 @@ import {
 import {
   Fragment,
   type ReactNode,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react"
+import { flushSync } from "react-dom"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
@@ -46,6 +50,7 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 import { RpcCallError } from "../rpc-client.js"
 import type { CommandResultMessage } from "../stores.js"
+import { ComposerContextChip } from "./ComposerContextChip.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
 import {
@@ -402,7 +407,67 @@ export interface DraftSubmitPayload {
   thoughtLevel?: string
 }
 
+type DraftContext = Pick<
+  ComposerContextInput,
+  "title" | "subtitle" | "kind" | "text" | "note"
+> & {
+  id: string
+}
+
+function isContextInput(value: unknown): value is ComposerContextInput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const { title, subtitle, kind, text, note, files, target, submit } =
+    value as Partial<ComposerContextInput>
+  return (
+    typeof title === "string" &&
+    title.trim() !== "" &&
+    (note === undefined || typeof note === "string") &&
+    (subtitle === undefined || typeof subtitle === "string") &&
+    (kind === undefined ||
+      ["element", "pdf", "file", "generic"].includes(kind)) &&
+    (submit === undefined || typeof submit === "boolean") &&
+    typeof text === "string" &&
+    text.trim() !== "" &&
+    (files === undefined ||
+      (Array.isArray(files) &&
+        Array.from(files).every((file) => file instanceof File))) &&
+    (target === undefined ||
+      (target !== null &&
+        typeof target === "object" &&
+        !Array.isArray(target) &&
+        typeof target.workspaceId === "string" &&
+        target.workspaceId.trim() !== "" &&
+        (target.threadId === undefined ||
+          (typeof target.threadId === "string" &&
+            target.threadId.trim() !== ""))))
+  )
+}
+
+function draftContext(id: string, payload: ComposerContextInput): DraftContext {
+  const { title, subtitle, kind, text } = payload
+  let note = payload.note?.trim()
+  // Older element selections prepend the annotation to the first heading.
+  if (!note && kind === "element" && !text.startsWith("## Picked element")) {
+    const heading = text.search(/\n\n## Picked elements?\n/)
+    if (heading > 0) note = text.slice(0, heading).trim()
+  }
+  const metadata =
+    note && text.startsWith(`${note}\n\n`) ? text.slice(note.length + 2) : text
+  return { id, title, subtitle, kind, note, text: metadata }
+}
+
+function quoteContext({ title, text }: DraftContext) {
+  // Keep embedded Markdown and @mentions inside the reference, including in the title.
+  const content = `${title}\n${text}`
+  let length = 3
+  for (const run of content.matchAll(/`+/g))
+    length = Math.max(length, run[0].length + 1)
+  const fence = "`".repeat(length)
+  return `${fence}quoted_reference\n${content}\n${fence}`
+}
+
 interface UploadedAttachment {
+  contextId?: string
   id: string
   file: File
   artifactId?: string
@@ -469,6 +534,8 @@ export function ChatComposer({
   const [before, setBefore] = useState("")
   const [dragging, setDragging] = useState(false)
   const [sending, setSending] = useState(false)
+  const nextContext = useRef(0)
+  const [contexts, setContexts] = useState<DraftContext[]>([])
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([])
   const [composerError, setComposerError] = useState<string | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
@@ -503,7 +570,9 @@ export function ChatComposer({
           payload && typeof payload === "object" && "text" in payload
             ? payload.text
             : payload
-        if (typeof text === "string") dispatchInsertComposerQuote(text)
+        if (typeof text !== "string" || !text || !editorRef.current) return
+        dispatchInsertComposerQuote(text)
+        return { inserted: true }
       },
     )
     return () => {
@@ -515,7 +584,7 @@ export function ChatComposer({
   const [fileIds, setFileIds] = useState(new Set<string>())
   const uploading =
     sending || (!draftMode && attachments.some((a) => !a.artifactId))
-  const staged = draftMode && attachments.length > 0
+  const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
   const canSend = (body.trim() !== "" || staged) && !uploading
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
@@ -1239,6 +1308,7 @@ export function ChatComposer({
     } else if (cmd.name === "clear") {
       editor?.clear()
       setAttachments([])
+      setContexts([])
       setComposerError(null)
     }
     setSlashIndex(0)
@@ -1399,15 +1469,33 @@ export function ChatComposer({
     updateSessionConfig("mode", rawModeSelect, nextValue)
   }
 
-  async function submit() {
+  const sendInFlight = useRef(false)
+  async function submit(contextId?: string, ids: (string | undefined)[] = []) {
+    if (
+      contextId &&
+      (!contexts.some((c) => c.id === contextId) ||
+        !ids.every((id) =>
+          attachments.some((a) => a.id === id && a.contextId === contextId),
+        ))
+    )
+      return false
     const rawBody = editorRef.current?.getText() ?? body
     const trimmed = rawBody.trim()
-    if ((trimmed === "" && !staged) || uploading || sending) {
+    if ((trimmed === "" && !staged) || uploading || sendInFlight.current) {
       return
     }
     const snapshot = editorRef.current?.getSnapshot() ?? null
+    const notes = new Set(
+      contexts.flatMap(({ note }) =>
+        note && !trimmed.includes(note) ? [note] : [],
+      ),
+    )
+    const messageBody = [trimmed, ...notes, ...contexts.map(quoteContext)]
+      .filter(Boolean)
+      .join("\n\n")
     const sentAttachments = attachments
     const sentFileIds = [...fileIds]
+    sendInFlight.current = true
     setSending(true)
     setComposerError(null)
     const mentionedAgentIds = extractMentionedAgentIds(
@@ -1417,7 +1505,7 @@ export function ChatComposer({
       leadAgent?.id,
     )
     try {
-      const name = /^\/(\S+)/.exec(trimmed)?.[1]
+      const name = contextId ? undefined : /^\/(\S+)/.exec(trimmed)?.[1]
       const local = name && clientCommands.get(name)
       if (local) {
         editorRef.current?.clear()
@@ -1442,7 +1530,7 @@ export function ChatComposer({
       if (draftMode && !command) {
         if (!onSubmitDraft) throw new Error(t.requestFailed)
         await onSubmitDraft({
-          body: trimmed,
+          body: messageBody,
           files: sentAttachments.map((a) => a.file),
           mentionedAgentIds,
           accessLevel: effectiveAccessLevel,
@@ -1461,7 +1549,7 @@ export function ChatComposer({
       setDismissedQuery(null)
       setDismissedSlashQuery(null)
       setAttachments((current) =>
-        current.filter((a) => !sentAttachments.includes(a)),
+        current.filter((a) => !sentAttachments.includes(a) || a.contextId),
       )
       if (command) {
         const result = await client.call<{
@@ -1512,14 +1600,21 @@ export function ChatComposer({
         stores.commandResult.set((items) => [...items, message])
         return
       }
-      if (draftMode) return
-      await client.call("channels.postHumanMessage", {
-        threadId,
-        body: trimmed,
-        mode: running ? "steer" : "queue",
-        ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
-        ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
-      })
+      if (!draftMode)
+        await client.call("channels.postHumanMessage", {
+          threadId,
+          body: messageBody,
+          mode: running ? "steer" : "queue",
+          ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
+          ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
+        })
+      if (contexts.length) {
+        setContexts((current) => current.filter((c) => !contexts.includes(c)))
+        setAttachments((current) =>
+          current.filter((a) => !sentAttachments.includes(a)),
+        )
+      }
+      return true
     } catch (cause) {
       if (draftMode || (editorRef.current?.getText() ?? "").trim() === "") {
         if (snapshot) {
@@ -1530,7 +1625,12 @@ export function ChatComposer({
         setBody(rawBody)
         setFileIds(new Set(sentFileIds))
         setAttachments((current) =>
-          !draftMode && current.length ? current : sentAttachments,
+          !draftMode && current.length
+            ? [
+                ...current,
+                ...sentAttachments.filter((a) => !current.includes(a)),
+              ]
+            : sentAttachments,
         )
       }
       setComposerError(
@@ -1539,6 +1639,7 @@ export function ChatComposer({
           : t.requestFailed,
       )
     } finally {
+      sendInFlight.current = false
       setSending(false)
     }
   }
@@ -1619,50 +1720,148 @@ export function ChatComposer({
     }
   }
 
-  async function uploadFile(file: File) {
-    const id =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `att_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
-    setAttachments((prev) => [...prev, { id, file }])
-    if (draftMode) return
-    try {
-      const artifact = await client.uploadAttachment(file, {
-        workspaceId,
-        threadId,
-        kind: file.type.startsWith("image/") ? "image" : "file",
-        label: file.name,
-        filename: file.name,
-      })
-      if (!mountedRef.current) return
-      setAttachments((prev) =>
-        file.type.startsWith("image/")
-          ? prev.map((a) =>
-              a.id === id ? { ...a, artifactId: artifact.id } : a,
-            )
-          : prev.filter((a) => a.id !== id),
-      )
-      if (!file.type.startsWith("image/")) {
-        const path =
-          (file as File & { path?: string }).path || artifact.uri || file.name
-        editorRef.current?.insertChip({
-          kind: "file",
-          id,
-          label: file.name,
-          path,
-          token: artifact.uri || path,
-          artifactId: artifact.id,
-        })
-      }
-    } catch (cause) {
-      setComposerError(
-        cause instanceof Error && cause.message.trim().length > 0
-          ? cause.message
-          : t.requestFailed,
-      )
-      setAttachments((prev) => prev.filter((a) => a.id !== id))
-    }
+  function removeAttachment(id: string) {
+    setComposerError(null)
+    setAttachments((prev) => prev.filter((a) => a.id !== id))
   }
+
+  const uploadFile = useCallback(
+    async (file: File, contextId?: string, direct = false) => {
+      const id =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `att_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+      setAttachments((prev) => [...prev, { id, file, contextId }])
+      if (draftMode) return id
+      try {
+        const artifact = await client.uploadAttachment(file, {
+          workspaceId,
+          threadId,
+          kind: file.type.startsWith("image/") ? "image" : "file",
+          label: file.name,
+          filename: file.name,
+        })
+        if (!mountedRef.current) return
+        const complete = () =>
+          setAttachments((prev) =>
+            contextId || file.type.startsWith("image/")
+              ? prev.map((a) =>
+                  a.id === id ? { ...a, artifactId: artifact.id } : a,
+                )
+              : prev.filter((a) => a.id !== id),
+          )
+        if (direct) flushSync(complete)
+        else complete()
+        if (!contextId && !file.type.startsWith("image/")) {
+          const path =
+            (file as File & { path?: string }).path || artifact.uri || file.name
+          editorRef.current?.insertChip({
+            kind: "file",
+            id,
+            label: file.name,
+            path,
+            token: artifact.uri || path,
+            artifactId: artifact.id,
+          })
+        }
+        return id
+      } catch (cause) {
+        setComposerError(
+          cause instanceof Error && cause.message.trim().length > 0
+            ? cause.message
+            : t.requestFailed,
+        )
+        setAttachments((prev) => prev.filter((a) => a.id !== id))
+      }
+    },
+    [client, draftMode, t.requestFailed, threadId, workspaceId],
+  )
+
+  // Read the committed draft after uploads. Removing a chip or switching
+  // composers while an upload is pending must invalidate direct submission.
+  const readDraft = () => ({
+    text: editorRef.current?.getText() ?? body,
+    contextIds: contexts.map((context) => context.id),
+    attachmentIds: attachments.map((attachment) => attachment.id),
+    fileIds,
+    workspaceId,
+    threadId,
+    submit,
+  })
+  const currentDraft = useRef<typeof readDraft | null>(null)
+  useLayoutEffect(() => {
+    currentDraft.current = readDraft
+    return () => {
+      currentDraft.current = null
+    }
+  })
+
+  useLayoutEffect(() => {
+    if (isSubagent) return
+    let active = true
+    const unregister = ui?.actions.register(
+      "composer.attachContext",
+      async (payload) => {
+        if (sending || sendInFlight.current || !isContextInput(payload))
+          return { attached: false }
+        const { target, files = [], submit: direct } = payload
+        if (
+          target &&
+          (target.workspaceId !== workspaceId ||
+            target.threadId !== (threadId || undefined))
+        ) {
+          return { attached: false }
+        }
+        const initial = direct ? currentDraft.current?.() : undefined
+        const id = String(++nextContext.current)
+        const stage = () => {
+          setComposerError(null)
+          setContexts((current) => [...current, draftContext(id, payload)])
+          return files.map((file) => uploadFile(file, id, direct))
+        }
+        if (!direct) {
+          stage()
+          editorRef.current?.focus()
+          return { attached: true }
+        }
+        const ids = await Promise.all(flushSync(stage))
+        const current = currentDraft.current?.()
+        if (
+          !active ||
+          !initial ||
+          !current ||
+          current.workspaceId !== initial.workspaceId ||
+          current.threadId !== initial.threadId ||
+          !current.contextIds.includes(id)
+        ) {
+          setContexts((prev) => prev.filter((context) => context.id !== id))
+          setAttachments((prev) => prev.filter((a) => a.contextId !== id))
+          return { attached: false, submitted: false }
+        }
+        const expectedContexts = [...initial.contextIds, id]
+        const expectedAttachments = [...initial.attachmentIds, ...ids]
+        const unchanged =
+          current.text === initial.text &&
+          current.contextIds.length === expectedContexts.length &&
+          current.contextIds.every(
+            (value, i) => value === expectedContexts[i],
+          ) &&
+          current.attachmentIds.length === expectedAttachments.length &&
+          current.attachmentIds.every(
+            (value, i) => value === expectedAttachments[i],
+          ) &&
+          current.fileIds.size === initial.fileIds.size &&
+          [...initial.fileIds].every((value) => current.fileIds.has(value))
+        const submitted = unchanged && (await current.submit(id, ids)) === true
+        return { attached: true, submitted }
+      },
+    )
+    return () => {
+      active = false
+      unregister?.()
+    }
+  }, [isSubagent, sending, ui, uploadFile, workspaceId, threadId])
+
   function intake(files: File[]) {
     setComposerError(null)
     for (const file of files) void uploadFile(file)
@@ -1901,27 +2100,50 @@ export function ChatComposer({
               compact ? "gap-2 px-3 pb-2 pt-2.5" : "gap-2.5 px-4 pb-2.5 pt-3.5"
             }`}
           >
-            {draftMode &&
-              attachments
-                .filter((a) => !a.file.type.startsWith("image/"))
-                .map(({ file, id }) => (
-                  <button
-                    type="button"
-                    className="w-fit max-w-full truncate rounded-md bg-subtle px-2 text-xs"
-                    key={id}
-                    title={t.removeAttachment}
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((a) => a.id !== id))
-                    }
-                  >
-                    {file.name} ×
-                  </button>
+            {contexts.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {contexts.map((context) => (
+                  <ComposerContextChip
+                    key={context.id}
+                    context={context}
+                    image={images.find((a) => a.contextId === context.id)?.file}
+                    disabled={sending}
+                    onRemove={() => {
+                      setComposerError(null)
+                      const { id } = context
+                      setContexts((current) =>
+                        current.filter((c) => c.id !== id),
+                      )
+                      setAttachments((current) =>
+                        current.filter((a) => a.contextId !== id),
+                      )
+                    }}
+                  />
                 ))}
+              </div>
+            )}
+            {attachments
+              .filter(
+                (a) =>
+                  (draftMode || a.contextId) &&
+                  !a.file.type.startsWith("image/"),
+              )
+              .map(({ file, id }) => (
+                <button
+                  type="button"
+                  className="w-fit max-w-full truncate rounded-md bg-subtle px-2 text-xs"
+                  key={id}
+                  title={t.removeAttachment}
+                  onClick={() => removeAttachment(id)}
+                >
+                  {file.name} ×
+                </button>
+              ))}
             <ComposerImageThumbnails
-              images={images}
-              onRemove={(id) =>
-                setAttachments((prev) => prev.filter((a) => a.id !== id))
-              }
+              images={images.filter(
+                (image) => !contexts.some((c) => c.id === image.contextId),
+              )}
+              onRemove={removeAttachment}
             />
 
             {composerError !== null ? (
@@ -1939,6 +2161,7 @@ export function ChatComposer({
               placeholder={placeholder ?? t.composerPlaceholder}
               onFilesChange={setFileIds}
               onChange={(text, prefix) => {
+                if (text !== body) setComposerError(null)
                 setBody(text)
                 setBefore(prefix)
                 setMentionIndex(0)

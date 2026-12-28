@@ -23,6 +23,7 @@ import {
 } from "./lib/project-helpers.js"
 import {
   createActionBus,
+  pluginActions,
   resolveInspectorTab,
 } from "./lib/resource-registry.js"
 import { LayoutState, NavService } from "./nav.js"
@@ -273,6 +274,7 @@ export class UiService extends Service {
   private readonly listeners = new Set<() => void>()
 
   readonly actions = createActionBus()
+  readonly pluginActions = pluginActions(this.actions)
   readonly toast = createToastController()
   readonly bottomPanel = createBottomPanelController()
   // Resource ties use insertion order, independent of the visual slot order.

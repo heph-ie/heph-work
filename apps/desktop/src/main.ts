@@ -1,6 +1,7 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
+import { installBrowserService } from "./browser-service.js"
 import { DaemonLauncher, defaultDaemonHomeDir } from "./daemon-launcher.js"
 import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
 
@@ -79,6 +80,7 @@ async function createWindow(): Promise<void> {
       nodeIntegration: false,
     },
   })
+  installBrowserService(mainWindow, launcher.url)
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
     if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
       void shell.openExternal(targetUrl)

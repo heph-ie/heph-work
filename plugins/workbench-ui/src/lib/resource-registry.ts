@@ -76,3 +76,15 @@ export function createActionBus(): ActionBus {
     },
   }
 }
+
+export function pluginActions(core: ActionBus): ActionBus {
+  return {
+    invoke: core.invoke,
+    register(name, handler) {
+      if (/^(composer|workbench)\./.test(name)) {
+        throw new Error(`Reserved action: ${name}`)
+      }
+      return core.register(name, handler)
+    },
+  }
+}

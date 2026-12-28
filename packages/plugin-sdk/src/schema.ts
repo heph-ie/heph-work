@@ -146,6 +146,8 @@ export const HephPluginPermissionSchema = z.enum([
   "artifacts",
   "gates",
   "ui",
+  "desktop.browser",
+  "desktop.browser.inspect",
 ])
 export const HephPluginManifestSchema = z
   .strictObject({

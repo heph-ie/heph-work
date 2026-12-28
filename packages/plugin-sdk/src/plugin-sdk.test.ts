@@ -6,13 +6,20 @@ import jsonSchema from "../schemas/heph-plugin.v1.schema.json" with {
 import {
   ALLOWED_THEME_CSS_TOKENS,
   type ClientPluginEntry,
+  type ComposerContextInput,
+  type DesktopBrowserService,
+  type DesktopBrowserView,
   defineClientPlugin,
   defineHostPlugin,
+  type ElementSelection,
+  type ElementSelectionItem,
   type FileActionSpec,
   type FileActionTarget,
   type FilePreviewerSpec,
   type FilePreviewTarget,
+  type HephClientContext,
   type HttpRouteResponse,
+  type PickElementOptions,
   type ResourcePriority,
   type UiMount,
 } from "./index.js"
@@ -330,4 +337,55 @@ it("exposes v1.1 host and client contracts through the package entry", () => {
       }),
     )
   })
+})
+
+it("accepts desktop browser permissions and exposes optional client services", () => {
+  const permissions = ["desktop.browser", "desktop.browser.inspect"]
+  expect(
+    manifest.parse({ ...base, kind: "ui", apiVersion: 1, client, permissions })
+      .permissions,
+  ).toEqual(permissions)
+  expectTypeOf<
+    NonNullable<HephClientContext["desktop"]>["browser"]
+  >().toEqualTypeOf<DesktopBrowserService | undefined>()
+  expectTypeOf<DesktopBrowserService["mount"]>().returns.toEqualTypeOf<
+    Promise<DesktopBrowserView>
+  >()
+  expectTypeOf<DesktopBrowserView["pickElement"]>().returns.toEqualTypeOf<
+    Promise<ElementSelection | null>
+  >()
+  expectTypeOf<DesktopBrowserView["pickElement"]>().parameters.toEqualTypeOf<
+    [options?: PickElementOptions]
+  >()
+  expectTypeOf<DesktopBrowserView["cancelPickElement"]>().toEqualTypeOf<
+    (() => void) | undefined
+  >()
+  expectTypeOf<PickElementOptions>().toEqualTypeOf<{
+    locale?: "en" | "zh-CN"
+    theme?: "light" | "dark"
+    canSend?: boolean
+  }>()
+  expectTypeOf<ElementSelection>().toExtend<ElementSelectionItem>()
+  expectTypeOf<ElementSelection["elements"]>().toEqualTypeOf<
+    ElementSelectionItem[] | undefined
+  >()
+  expectTypeOf<ElementSelection["action"]>().toEqualTypeOf<
+    "attach" | "send" | "copy" | undefined
+  >()
+  expectTypeOf<ElementSelection["comment"]>().toEqualTypeOf<
+    string | undefined
+  >()
+  expectTypeOf<ElementSelection["screenshot"]>().toEqualTypeOf<
+    Blob | undefined
+  >()
+  expectTypeOf<ComposerContextInput>().toEqualTypeOf<{
+    title: string
+    text: string
+    note?: string
+    files?: File[]
+    subtitle?: string
+    kind?: "element" | "pdf" | "file" | "generic"
+    submit?: boolean
+    target?: { workspaceId: string; threadId?: string }
+  }>()
 })

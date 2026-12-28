@@ -822,6 +822,73 @@ it("opens a plugin resource directly in the resizable inspector", async () => {
   })
 })
 
+it("keeps the browser private and grants inspection separately", async () => {
+  const pickElement = vi.fn(async () => null)
+  const bridge = {
+    mount: async () => "id",
+    dispose: vi.fn(),
+    setBounds: vi.fn(),
+    pickElement,
+  }
+  const consumeBrowser = vi.fn().mockReturnValueOnce(bridge)
+  vi.stubGlobal("hephDesktop", { consumeBrowser })
+  class Observer {
+    observe() {}
+    disconnect() {}
+  }
+  vi.stubGlobal("IntersectionObserver", Observer)
+  vi.stubGlobal("ResizeObserver", Observer)
+  const { loadClientPlugins } = await import("../main.js")
+  const stores = createWorkbenchStores()
+  stores.daemon.set((s) => ({ ...s, endpoint: { url: "http://localhost" } }))
+  const kernel = createClientKernel(stores)
+  const entries = [
+    ["ui"],
+    ["ui", "desktop.browser"],
+    ["ui", "desktop.browser", "desktop.browser.inspect"],
+  ].map((permissions, index) => ({
+    id: `probe${index}`,
+    permissions,
+    url: `data:text/javascript,${encodeURIComponent(`
+      const exposed = window.hephDesktop.browser ?? window.hephDesktop.consumeBrowser()
+      export default function apply(ctx) {
+        ctx.actions.register("probe${index}", () => ({ exposed, desktop: ctx.desktop }))
+      }
+    `)}`,
+  }))
+  const client = {
+    call: async () => entries,
+    resourceUrl: (path: string) => path,
+  } as unknown as DaemonRpcClient
+  await loadClientPlugins(kernel, client, stores, () => true)
+  try {
+    for (const { id } of entries) {
+      const result = (await kernel.actions.invoke(id)) as {
+        exposed: unknown
+        desktop?: import("@heph/plugin-sdk/client").HephClientContext["desktop"]
+      }
+      expect(result.exposed).toBeUndefined()
+      if (id === "probe0") {
+        expect(result.desktop).toBeUndefined()
+        continue
+      }
+      const view = await result.desktop?.browser?.mount(document.body)
+      if (!view) throw new Error("Expected browser view")
+      if (id === "probe1") {
+        await expect(view.pickElement()).rejects.toThrow(
+          "desktop.browser.inspect",
+        )
+        expect(pickElement).not.toHaveBeenCalled()
+      } else {
+        await expect(view.pickElement()).resolves.toBeNull()
+        expect(pickElement).toHaveBeenCalledOnce()
+      }
+    }
+  } finally {
+    await kernel.dispose()
+  }
+})
+
 it("lets a client plugin hydrate imported threads only for the current daemon", async () => {
   const { loadClientPlugins } = await import("../main.js")
   const stores = createWorkbenchStores()

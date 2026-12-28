@@ -5,6 +5,7 @@ import * as react from "react"
 import * as jsxRuntime from "react/jsx-runtime"
 import * as reactDOM from "react-dom"
 import * as reactDOMClient from "react-dom/client"
+import { desktopServices } from "./lib/desktop-browser.js"
 
 import "./styles/tokens.css"
 import { AppProvider, initialTheme } from "./app-context.js"
@@ -59,7 +60,10 @@ const frontendRuntime: ClientFrontendRuntime = Object.freeze({
 
 Object.assign(globalThis, { __HEPH_RUNTIME__: frontendRuntime })
 
+const browserBridge = window.hephDesktop?.consumeBrowser()
+
 interface ClientPluginEntryDto {
+  permissions?: readonly string[]
   id: string
   url: string
   styles?: string[]
@@ -130,6 +134,9 @@ export async function loadClientPlugins(
   await Promise.allSettled(
     entries.map(async (entry) => {
       if (!isCurrent()) return
+      const canBrowse = entry.permissions?.includes("desktop.browser")
+      const canInspect =
+        entry.permissions?.includes("desktop.browser.inspect") ?? false
       function report(error: unknown, id = entry.id) {
         if (!isCurrent()) return
         // Browser import errors can include the authenticated module URL.
@@ -201,6 +208,11 @@ export async function loadClientPlugins(
             >
             const context: sdk.HephClientContext = {
               ...services,
+              desktop: canBrowse
+                ? desktopServices(browserBridge, canInspect, (cleanup) =>
+                    ctx.effect(() => cleanup),
+                  )
+                : undefined,
               inspector: scoped(inspector),
               bottomPanel: scoped(bottomPanel),
               workbench: Object.freeze(scoped(workbench)),
@@ -218,7 +230,9 @@ export async function loadClientPlugins(
               },
               actions: {
                 register: (name, handler) =>
-                  ctx.effect(() => actions.register(name, handler)),
+                  ctx.effect(() =>
+                    kernel.ui.pluginActions.register(name, handler),
+                  ),
                 invoke: actions.invoke,
               },
             }

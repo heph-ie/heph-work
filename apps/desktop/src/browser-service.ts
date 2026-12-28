@@ -1,0 +1,380 @@
+import { createHash, randomUUID } from "node:crypto"
+import path from "node:path"
+import {
+  type BrowserWindow,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+  ipcMain,
+  type Rectangle,
+  type Session,
+  type Size,
+  session,
+  type WebContents,
+  WebContentsView,
+} from "electron"
+import { requestProfileMigration } from "./browser-cookie-migration.js"
+
+export interface MountOptions {
+  profileId?: string
+  persistent?: boolean
+  userAgentMode?: "default" | "chromium"
+}
+
+function partitionFor(profileId = "default") {
+  if (typeof profileId !== "string" || !profileId.trim())
+    throw new Error("Invalid profile")
+  return (
+    "persist:heph-browser-" +
+    createHash("sha256").update(profileId).digest("hex").slice(0, 16)
+  )
+}
+
+function effectivePort(url: URL) {
+  if (url.port) return url.port
+  if (url.protocol === "http:" || url.protocol === "ws:") return "80"
+  if (url.protocol === "https:" || url.protocol === "wss:") return "443"
+  return ""
+}
+
+function isSameHostAndPort(candidateUrl: URL, daemonUrl: URL) {
+  return (
+    candidateUrl.hostname.toLowerCase() === daemonUrl.hostname.toLowerCase() &&
+    effectivePort(candidateUrl) === effectivePort(daemonUrl)
+  )
+}
+
+function allowed(url: string, daemonUrl: URL) {
+  if (typeof url !== "string" || !URL.canParse(url)) return false
+  const target = new URL(url)
+  return (
+    (target.protocol === "http:" || target.protocol === "https:") &&
+    !isSameHostAndPort(target, daemonUrl)
+  )
+}
+
+const configured = new WeakSet<Session>()
+function isolate(profile: Session, daemonUrl: URL) {
+  // Electron replaces the previous listener. A persistent session can outlive
+  // a window and must always protect the active daemon host and port.
+  profile.webRequest.onBeforeRequest((details, callback) => {
+    const frame =
+      details.resourceType === "mainFrame" ||
+      details.resourceType === "subFrame"
+    const daemon =
+      URL.canParse(details.url) &&
+      isSameHostAndPort(new URL(details.url), daemonUrl)
+    callback({ cancel: daemon || (frame && !allowed(details.url, daemonUrl)) })
+  })
+  if (configured.has(profile)) return
+  configured.add(profile)
+  profile.setPermissionRequestHandler((_wc, _permission, callback) =>
+    callback(false),
+  )
+  profile.setPermissionCheckHandler(() => false)
+  profile.setDevicePermissionHandler(() => false)
+  profile.on("will-download", (event) => event.preventDefault())
+}
+
+function chromiumUA() {
+  const platform =
+    process.platform === "darwin"
+      ? "Macintosh; Intel Mac OS X 10_15_7"
+      : process.platform === "win32"
+        ? "Windows NT 10.0; Win64; x64"
+        : "X11; Linux x86_64"
+  return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome.split(".")[0]}.0.0.0 Safari/537.36`
+}
+
+export interface PickElementOptions {
+  locale?: "en" | "zh-CN"
+  theme?: "light" | "dark"
+  canSend?: boolean
+}
+
+interface PickItem {
+  tagName: string
+  selector: string
+  componentName?: string
+  source?: { file: string; line?: number; column?: number }
+  htmlPreview?: string
+  styles?: Record<string, string>
+}
+
+interface Pick extends PickItem {
+  viewport: Size
+  rect: Rectangle
+  pageUrl: string
+  pageTitle?: string
+  comment?: string
+  action: "attach" | "send" | "copy"
+  elements: PickItem[]
+}
+
+async function capture(
+  wc: WebContents,
+  { rect, viewport, ...selection }: Pick,
+) {
+  const image = await wc.capturePage()
+  const { width, height } = image.getSize()
+  const sx = width / viewport.width
+  const sy = height / viewport.height
+  const x = Math.max(0, Math.floor(rect.x * sx))
+  const y = Math.max(0, Math.floor(rect.y * sy))
+  const right = Math.min(width, Math.ceil((rect.x + rect.width) * sx))
+  const bottom = Math.min(height, Math.ceil((rect.y + rect.height) * sy))
+  if (!(right > x && bottom > y)) return null
+  const scaleFactor = Math.max(1, ...image.getScaleFactors())
+  const png = image
+    .crop({ x, y, width: right - x, height: bottom - y })
+    .toPNG({ scaleFactor })
+  return { ...selection, screenshotPng: new Uint8Array(png) }
+}
+
+type Selection = Awaited<ReturnType<typeof capture>>
+function picker(wc: WebContents) {
+  let pending:
+    | {
+        resolve: (value: Selection) => void
+        timer: NodeJS.Timeout
+        pick?: Pick
+        capturing?: boolean
+      }
+    | undefined
+  function finish(value: Selection = null, restoreOverlay = false) {
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pending.resolve(value)
+    pending = undefined
+    try {
+      if (wc.isDestroyed()) return
+      wc.send(
+        restoreOverlay
+          ? "heph:browser-pick-restore-overlay"
+          : "heph:browser-pick-cancel",
+      )
+    } catch (error) {
+      if (!wc.isDestroyed()) throw error
+    }
+  }
+  wc.on("ipc-message", async (event, channel, data: Pick | null) => {
+    const request = pending
+    if (!request || event.senderFrame !== wc.mainFrame) return
+    if (channel === "heph:browser-picked") {
+      if (!data) return finish()
+      if (request.pick) return
+      request.pick = data
+      wc.send("heph:browser-pick-hide-overlay")
+    } else if (
+      channel === "heph:browser-hidden" &&
+      request.pick &&
+      !request.capturing
+    ) {
+      request.capturing = true
+      let result: Selection = null
+      try {
+        result = await capture(wc, request.pick)
+      } catch {
+        // A failed capture cancels the selection.
+      } finally {
+        if (request === pending) finish(result, true)
+      }
+    }
+  })
+  wc.on("did-start-navigation", (event) => {
+    if (event.isMainFrame) finish()
+  })
+  wc.on("render-process-gone", () => finish())
+  return {
+    cancel: () => finish(),
+    start(options?: PickElementOptions) {
+      if (pending || wc.isLoadingMainFrame()) return null
+      return new Promise<Selection>((resolve) => {
+        pending = { resolve, timer: setTimeout(() => finish(), 300_000) }
+        wc.focus()
+        wc.send("heph:browser-pick-start", options)
+      })
+    },
+  }
+}
+
+function createView(
+  win: BrowserWindow,
+  origin: string,
+  id: string,
+  options: MountOptions,
+) {
+  const partition =
+    options.persistent === false
+      ? `heph-browser-${id}`
+      : partitionFor(options.profileId)
+  const daemonUrl = new URL(origin)
+  isolate(session.fromPartition(partition), daemonUrl)
+  const view = new WebContentsView({
+    webPreferences: {
+      partition,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      preload: path.join(import.meta.dirname, "browser-guest.cjs"),
+    },
+  })
+  const wc = view.webContents
+  if (options.userAgentMode === "chromium") wc.setUserAgent(chromiumUA())
+  wc.setWindowOpenHandler(() => ({ action: "deny" }))
+  const guard = (event: { url: string; preventDefault(): void }) => {
+    if (!allowed(event.url, daemonUrl)) event.preventDefault()
+  }
+  wc.on("will-frame-navigate", guard)
+  wc.on("will-redirect", guard)
+  const pick = picker(wc)
+  const history = wc.navigationHistory
+  const publish = () => {
+    if (win.isDestroyed() || wc.isDestroyed()) return
+    win.webContents.send("heph:browser-state", id, {
+      url: wc.getURL(),
+      title: wc.getTitle(),
+      canGoBack: history.canGoBack(),
+      canGoForward: history.canGoForward(),
+      loading: wc.isLoading(),
+    })
+  }
+  wc.on("did-start-loading", publish)
+  wc.on("did-stop-loading", publish)
+  wc.on("did-navigate", publish)
+  wc.on("did-navigate-in-page", publish)
+  wc.on("page-title-updated", publish)
+  view.setVisible(false)
+  win.contentView.addChildView(view)
+  return {
+    navigate(url: string) {
+      if (!allowed(url, daemonUrl)) throw new Error("Forbidden browser URL")
+      return wc.loadURL(new URL(url).href)
+    },
+    back() {
+      if (history.canGoBack()) history.goBack()
+    },
+    forward() {
+      if (history.canGoForward()) history.goForward()
+    },
+    reload: () => wc.reload(),
+    stop: () => wc.stop(),
+    clearCookies: () => wc.session.clearStorageData({ storages: ["cookies"] }),
+    cancelPickElement: pick.cancel,
+    pickElement: (options?: PickElementOptions) =>
+      view.getVisible() && allowed(wc.getURL(), daemonUrl)
+        ? pick.start(options)
+        : null,
+    setBounds(bounds: Rectangle | null) {
+      if (
+        !bounds ||
+        ![bounds.x, bounds.y, bounds.width, bounds.height].every(
+          (n) => Number.isFinite(n) && Math.abs(n) <= 100_000,
+        ) ||
+        bounds.width <= 0 ||
+        bounds.height <= 0
+      ) {
+        pick.cancel()
+        view.setVisible(false)
+        return
+      }
+      const zoom = win.webContents.getZoomFactor()
+      view.setBounds({
+        x: Math.round(bounds.x * zoom),
+        y: Math.round(bounds.y * zoom),
+        width: Math.max(1, Math.round(bounds.width * zoom)),
+        height: Math.max(1, Math.round(bounds.height * zoom)),
+      })
+      view.setVisible(true)
+    },
+    dispose() {
+      pick.cancel()
+      if (!win.isDestroyed()) win.contentView.removeChildView(view)
+      if (!wc.isDestroyed()) wc.close()
+    },
+  }
+}
+
+export function installBrowserService(win: BrowserWindow, origin: string) {
+  const views = new Map<string, ReturnType<typeof createView>>()
+  function reset() {
+    for (const view of views.values()) view.dispose()
+    views.clear()
+  }
+  win.webContents.on("did-start-navigation", (event) => {
+    if (event.isMainFrame && !event.isSameDocument) reset()
+  })
+  win.webContents.on("render-process-gone", reset)
+  function authorized(event: IpcMainInvokeEvent | IpcMainEvent) {
+    return (
+      !win.isDestroyed() &&
+      event.sender === win.webContents &&
+      event.senderFrame !== null &&
+      event.senderFrame === win.webContents.mainFrame &&
+      new URL(event.senderFrame.url).origin === origin
+    )
+  }
+  function getView(id: string) {
+    const view = views.get(id)
+    if (!view) throw new Error("Unknown browser view")
+    return view
+  }
+  function cancelPickElement(event: IpcMainEvent, id: string) {
+    if (authorized(event)) views.get(id)?.cancelPickElement()
+  }
+  ipcMain.on("heph:browser-pick-cancel", cancelPickElement)
+  ipcMain.handle(
+    "heph:browser-pick",
+    (event, id: string, options?: PickElementOptions) => {
+      if (!authorized(event)) throw new Error("Unexpected browser caller")
+      return getView(id).pickElement(options)
+    },
+  )
+  win.once("closed", () => {
+    ipcMain.off("heph:browser-pick-cancel", cancelPickElement)
+    ipcMain.removeHandler("heph:browser-pick")
+    reset()
+    ipcMain.removeHandler("heph:browser")
+  })
+  ipcMain.handle(
+    "heph:browser",
+    (event: IpcMainInvokeEvent, action: string, id: string, arg) => {
+      if (!authorized(event)) throw new Error("Unexpected browser caller")
+      switch (action) {
+        case "mount": {
+          const key = randomUUID()
+          views.set(key, createView(win, origin, key, arg ?? {}))
+          return key
+        }
+        case "requestProfileMigration":
+          return requestProfileMigration(win, partitionFor(id), arg?.siteHost)
+        case "clearProfile":
+          return session
+            .fromPartition(partitionFor(id))
+            .clearStorageData({ storages: ["cookies"] })
+      }
+      const view = getView(id)
+      switch (action) {
+        case "navigate":
+          return view.navigate(arg)
+        case "back":
+          return view.back()
+        case "forward":
+          return view.forward()
+        case "reload":
+          return view.reload()
+        case "clearCookies":
+          return view.clearCookies()
+        case "stop":
+          return view.stop()
+        case "setBounds":
+          return view.setBounds(arg)
+        case "dispose":
+          views.delete(id)
+          return view.dispose()
+        default:
+          throw new Error("Unknown browser command")
+      }
+    },
+  )
+}

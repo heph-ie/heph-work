@@ -392,6 +392,8 @@ export const en: Dictionary = {
   hideTerminal: "Hide terminal",
   closeTerminalTab: "Close terminal",
   dropFilesHint: "Drop files or images to attach",
+  previewContext: (title: string) => `Preview context ${title}`,
+  removeContext: (title: string) => `Remove context ${title}`,
   removeAttachment: "Remove attachment",
   imagePreview: "Image preview",
   deleteThread: "Delete thread",

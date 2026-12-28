@@ -410,7 +410,14 @@ export function createSandboxedHostContext(
     clientPlugins: {
       register(entry) {
         if (!hasClient) check("ui")
-        scope.clientPlugins.register({ ...entry })
+        const { id, url, styles, config } = entry
+        scope.clientPlugins.register({
+          id,
+          url,
+          styles,
+          config,
+          permissions: [...permissions],
+        })
       },
     },
     locks: {

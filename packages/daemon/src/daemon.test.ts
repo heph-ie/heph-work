@@ -609,9 +609,10 @@ describe("@heph/daemon attachments", () => {
     const form = new FormData()
     form.set("workspaceId", workspaceId)
     form.set("threadId", threadId)
-    form.set("kind", "file")
+    form.set("kind", "image")
     form.set("label", "photo")
-    form.set("file", new Blob([new Uint8Array([1, 2, 3])]), "shot.png")
+    const png = Buffer.from("89504e470d0a1a0a", "hex")
+    form.set("file", new Blob([png], { type: "image/png" }), "shot.png")
     const multipart = await fetch(`${daemon.url}/api/attachments`, {
       method: "POST",
       headers: { authorization: "Bearer secret-tok" },
@@ -620,6 +621,12 @@ describe("@heph/daemon attachments", () => {
     expect(multipart.status).toBe(201)
     const photo = (await multipart.json()) as { uri: string }
     expect(photo.uri.endsWith(".png")).toBe(true)
+    expect(daemon.ctx.artifacts.listByThread(threadId)).toContainEqual(
+      expect.objectContaining({
+        uri: photo.uri,
+        metadata: expect.objectContaining({ mimeType: "image/png" }),
+      }),
+    )
 
     const missing = await fetch(
       `${daemon.url}/api/attachments?workspaceId=${workspaceId}&threadId=${threadId}&kind=file`,
@@ -985,6 +992,7 @@ describe("bundled profile assembly", () => {
             id,
             url: `${base}/client.js`,
             styles: [`${base}/client.css`],
+            permissions: expect.arrayContaining(["ui"]),
           }
         }),
       )
@@ -1469,9 +1477,17 @@ describe("daemon plugin management", () => {
     ).rejects.toThrow(/unbuilt.*host entry.*lib\/index\.js.*build the plugin/)
   })
 
-  it.each([true, false])(
-    "serves a jailed native client with standalone manifest %s",
-    async (standalone) => {
+  it.each([
+    { standalone: false, permissions: ["ui"] },
+    { standalone: true, permissions: ["ui"] },
+    { standalone: true, permissions: ["ui", "desktop.browser"] },
+    {
+      standalone: true,
+      permissions: ["ui", "desktop.browser", "desktop.browser.inspect"],
+    },
+  ])(
+    "serves a jailed native client with standalone=$standalone and $permissions",
+    async ({ standalone, permissions }) => {
       const homeDir = tmpDir("plugin-home-")
       const id = "browser"
       const dir = pluginFixture(path.join(homeDir, "browser"), id, {
@@ -1490,6 +1506,7 @@ describe("daemon plugin management", () => {
             name: id,
             version: "1",
             kind: "hybrid",
+            permissions,
             host: "host.js",
             styles: ["style.css"],
             client: "client.js",
@@ -1516,6 +1533,7 @@ describe("daemon plugin management", () => {
         id,
         url,
         styles: ["/api/client-plugins/browser/style.css"],
+        permissions,
       })
       const headers = { authorization: `Bearer ${daemon.token}` }
       const css = await fetch(

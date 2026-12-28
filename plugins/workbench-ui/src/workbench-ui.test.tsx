@@ -396,6 +396,362 @@ describe("CJK IME composition guard (Red Line #6)", () => {
   })
 })
 
+describe("composer actions", () => {
+  function setup(isSubagent = false) {
+    const stores = createWorkbenchStores()
+    seedStores(stores)
+    const client = mockClient()
+    client.uploadAttachment.mockResolvedValue({ id: "art_1" })
+    const { ui } = createClientKernel(stores)
+    const composer = (threadId: string) => (
+      <AppProvider client={client} stores={stores} ui={ui} initialLocale="en">
+        <ChatComposer
+          memberAgentIds={["ag_1", "ag_2"]}
+          leadAgentId="ag_1"
+          threadId={threadId}
+          workspaceId="ws_1"
+          isSubagent={isSubagent}
+        />
+      </AppProvider>
+    )
+    const { unmount, rerender } = render(composer("th_1"))
+    return {
+      switchThread: () => rerender(composer("th_2")),
+      client,
+      ui,
+      unmount,
+      attach: (payload: unknown) =>
+        ui.actions.invoke("composer.attachContext", payload),
+    }
+  }
+
+  it("acknowledges composer.insertText only while mounted", async () => {
+    const { ui, unmount } = setup()
+    const insert = () =>
+      ui.actions.invoke("composer.insertText", { text: "Quoted text" })
+    await act(async () => {
+      expect(await insert()).toEqual({ inserted: true })
+    })
+    const editor = screen.getByPlaceholderText<HTMLTextAreaElement>(/Message/)
+    expect(editor.value).toBe("Quoted text")
+    unmount()
+    expect(await insert()).toBeUndefined()
+  })
+
+  const excerpt = { title: "Excerpt", text: "Body\n```\n@codex" }
+  const image = new File(["image"], "selection.png", { type: "image/png" })
+
+  it("rejects invalid input and mismatched targets before uploading", async () => {
+    const { client, attach } = setup()
+    for (const invalid of [
+      { text: 0 },
+      { subtitle: 0 },
+      { note: 0 },
+      { kind: "unknown" },
+      { submit: "true" },
+      { target: { workspaceId: "ws_1" } },
+      { title: " " },
+      { files: [{}] },
+      { target: null },
+      { target: { workspaceId: "other" } },
+      { target: { workspaceId: "ws_1", threadId: "other" } },
+    ]) {
+      expect(await attach({ ...excerpt, files: [image], ...invalid })).toEqual({
+        attached: false,
+      })
+    }
+    expect(client.uploadAttachment).not.toHaveBeenCalled()
+    expect(screen.queryByText(excerpt.title)).toBeNull()
+  })
+
+  it("does not register on the subagent composer", async () => {
+    const { attach } = setup(true)
+    expect(await attach(excerpt)).toBeUndefined()
+  })
+
+  it("stages a removable chip and removes associated files without posting", async () => {
+    const { client, attach } = setup()
+    await act(async () => {
+      expect(
+        await attach({
+          ...excerpt,
+          files: [image],
+          kind: "element",
+          text: `Fix spacing\n\n## Picked element\n\n${excerpt.text}`,
+          subtitle: "button.submit",
+          target: { workspaceId: "ws_1", threadId: "th_1" },
+        }),
+      ).toEqual({ attached: true })
+    })
+    const chip = screen.getByLabelText(en.previewContext(excerpt.title))
+    expect(chip.textContent).toContain("button.submit")
+    expect(screen.queryByTitle(/Body.*@codex/s)).toBeNull()
+    expect(screen.queryByTitle(image.name)).toBeNull()
+    await screen.findByAltText(image.name)
+    fireEvent.mouseEnter(chip)
+    const tooltip = screen.getByRole("tooltip")
+    expect(tooltip.textContent).toContain(excerpt.text)
+    expect(tooltip.textContent).toMatch(/^Fix spacing.*## Picked element/)
+    expect(tooltip.firstElementChild?.tagName).toBe("IMG")
+    expect(screen.getAllByAltText(image.name)).toHaveLength(2)
+    fireEvent.mouseLeave(chip)
+    expect(screen.queryByRole("tooltip")).toBeNull()
+    fireEvent.focus(chip)
+    expect(screen.getByRole("tooltip")).toBeTruthy()
+    fireEvent.click(screen.getByLabelText(en.removeContext(excerpt.title)))
+    expect(screen.queryByTitle(image.name)).toBeNull()
+    expect(screen.queryByText(excerpt.title)).toBeNull()
+    expect(client.call).not.toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.anything(),
+    )
+  })
+
+  it("submits the new context with uploaded IDs and the current draft", async () => {
+    const { client, attach } = setup()
+    client.uploadAttachment.mockResolvedValueOnce({ id: "art_2" })
+    fireEvent.change(screen.getByTestId("composer-input"), {
+      target: { value: "Review" },
+    })
+    await act(async () => {
+      expect(
+        await attach({
+          ...excerpt,
+          submit: true,
+          files: [image, image],
+          note: "Fix spacing",
+          text: `Fix spacing\n\n${excerpt.text}`,
+          target: { workspaceId: "ws_1", threadId: "th_1" },
+        }),
+      ).toEqual({ attached: true, submitted: true })
+    })
+    expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
+      threadId: "th_1",
+      mode: "steer",
+      body: "Review\n\nFix spacing\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
+      attachmentArtifactIds: ["art_2", "art_1"],
+    })
+    expect(screen.queryByText(excerpt.title)).toBeNull()
+  })
+
+  it("sends without files and rejects attachments while sending", async () => {
+    const { client, attach } = setup()
+    const post = Promise.withResolvers<void>()
+    client.call.mockReturnValueOnce(post.promise)
+    let result: Promise<unknown> | undefined
+    await act(async () => {
+      result = attach({ ...excerpt, submit: true })
+    })
+    expect(client.call).toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.objectContaining({ body: expect.stringContaining(excerpt.text) }),
+    )
+    expect(await attach({ ...excerpt, files: [image] })).toEqual({
+      attached: false,
+    })
+    expect(client.uploadAttachment).not.toHaveBeenCalled()
+    await act(async () => {
+      post.resolve()
+      expect(await result).toEqual({ attached: true, submitted: true })
+    })
+  })
+
+  it.each(["upload", "post"])(
+    "preserves context when direct %s fails",
+    async (step) => {
+      const { client, attach } = setup()
+      if (step === "upload")
+        client.uploadAttachment.mockRejectedValueOnce(new Error("Offline"))
+      else client.call.mockRejectedValueOnce(new Error("Offline"))
+      await act(async () => {
+        expect(
+          await attach({ ...excerpt, submit: true, files: [image] }),
+        ).toEqual({
+          attached: true,
+          submitted: false,
+        })
+      })
+      expect(screen.getByText("Offline")).toBeTruthy()
+      expect(
+        screen.getByLabelText(en.removeContext(excerpt.title)),
+      ).toBeTruthy()
+      if (step === "upload")
+        expect(client.call).not.toHaveBeenCalledWith(
+          "channels.postHumanMessage",
+          expect.anything(),
+        )
+    },
+  )
+
+  it.each(["chip", "attachment", "image", "edit"])(
+    "clears a failed send error on %s changes",
+    async (change) => {
+      const { client, attach } = setup()
+      if (change === "image") {
+        fireEvent.drop(screen.getByTestId("composer-dropzone"), {
+          dataTransfer: { files: [image], types: ["Files"] },
+        })
+        await screen.findByTestId("remove-image-art_1")
+      }
+      client.call.mockRejectedValueOnce(new Error("Offline"))
+      await act(async () => {
+        await attach({
+          ...excerpt,
+          submit: true,
+          files: [new File(["a"], "a.txt")],
+        })
+      })
+      expect(screen.getByText("Offline")).toBeTruthy()
+      if (change === "chip") {
+        fireEvent.click(screen.getByLabelText(en.removeContext(excerpt.title)))
+      } else if (change === "image") {
+        fireEvent.click(screen.getByTestId("remove-image-art_1"))
+      } else if (change === "attachment") {
+        fireEvent.click(screen.getByTitle(en.removeAttachment))
+      } else {
+        fireEvent.change(screen.getByTestId("composer-input"), {
+          target: { value: "Edited" },
+        })
+      }
+      expect(screen.queryByText("Offline")).toBeNull()
+    },
+  )
+
+  it.each(["edit", "add", "remove", "switch"])(
+    "checks the direct submission after %s during upload",
+    async (change) => {
+      const { client, attach, switchThread } = setup()
+      const upload = Promise.withResolvers<{ id: string }>()
+      client.uploadAttachment.mockReturnValueOnce(upload.promise)
+      let result: Promise<unknown> | undefined
+      await act(async () => {
+        result = attach({ ...excerpt, submit: true, files: [image] })
+      })
+      if (change === "edit") {
+        fireEvent.change(screen.getByTestId("composer-input"), {
+          target: { value: "New draft" },
+        })
+      } else if (change === "add") {
+        await act(async () => {
+          await attach({ ...excerpt, title: "Another" })
+        })
+      } else if (change === "switch") {
+        switchThread()
+      } else
+        fireEvent.click(screen.getByLabelText(en.removeContext(excerpt.title)))
+      const attached = change === "edit" || change === "add"
+      await act(async () => {
+        upload.resolve({ id: "art_1" })
+        expect(await result).toEqual({ attached, submitted: false })
+      })
+      expect(Boolean(screen.queryByText(excerpt.title))).toBe(attached)
+      expect(client.call).not.toHaveBeenCalledWith(
+        "channels.postHumanMessage",
+        expect.anything(),
+      )
+    },
+  )
+
+  it("keeps the excerpt and uploaded file for a retry after a failed send", async () => {
+    const { client, attach } = setup()
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" })
+    await act(async () => {
+      await attach({ ...excerpt, files: [file] })
+    })
+    client.call.mockRejectedValueOnce(new Error("Offline"))
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await screen.findByText("Offline")
+    expect(screen.getByText(excerpt.title)).toBeTruthy()
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await waitFor(() => expect(screen.queryByText(excerpt.title)).toBeNull())
+    expect(client.call).toHaveBeenLastCalledWith(
+      "channels.postHumanMessage",
+      expect.objectContaining({
+        body: expect.stringContaining(excerpt.text),
+        attachmentArtifactIds: ["art_1"],
+      }),
+    )
+    expect(client.uploadAttachment).toHaveBeenCalledTimes(1)
+  })
+
+  it("defers draft files until a new thread is created", async () => {
+    const stores = createWorkbenchStores()
+    const client = mockClient()
+    const { ui } = createClientKernel(stores)
+    const submit = vi.fn(async () => {})
+    render(
+      <AppProvider
+        client={client}
+        stores={stores}
+        ui={ui}
+        initialLocale="zh-CN"
+      >
+        <ChatComposer
+          draftMode
+          onSubmitDraft={submit}
+          memberAgentIds={[]}
+          threadId=""
+          workspaceId="ws_1"
+        />
+      </AppProvider>,
+    )
+    await act(async () => {
+      await ui.actions.invoke("composer.attachContext", {
+        ...excerpt,
+        files: [image],
+      })
+    })
+    expect(
+      screen.getByLabelText(zhCN.removeContext(excerpt.title)),
+    ).toBeTruthy()
+    expect(client.uploadAttachment).not.toHaveBeenCalled()
+    expect(submit).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await waitFor(() => expect(screen.queryByText(excerpt.title)).toBeNull())
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: expect.stringContaining(excerpt.text),
+        files: [image],
+      }),
+    )
+  })
+
+  it("quotes context on explicit send and sends only uploaded artifact IDs", async () => {
+    const { client, attach } = setup()
+    await act(async () => {
+      await attach({
+        ...excerpt,
+        note: "Explain",
+        files: [image],
+        target: { workspaceId: "ws_1", threadId: "th_1" },
+      })
+    })
+    expect(client.uploadAttachment).toHaveBeenCalledWith(
+      image,
+      expect.objectContaining({
+        kind: "image",
+        threadId: "th_1",
+        workspaceId: "ws_1",
+      }),
+    )
+    expect(client.call).not.toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.anything(),
+    )
+    fireEvent.change(screen.getByTestId("composer-input"), {
+      target: { value: "Explain" },
+    })
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await waitFor(() => expect(screen.queryByText(excerpt.title)).toBeNull())
+    expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
+      threadId: "th_1",
+      mode: "steer",
+      body: "Explain\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
+      attachmentArtifactIds: ["art_1"],
+    })
+  })
+})
+
 describe("DM view", () => {
   it("renders tool traces, the inspector toggle and the stop button", () => {
     const stores = createWorkbenchStores()

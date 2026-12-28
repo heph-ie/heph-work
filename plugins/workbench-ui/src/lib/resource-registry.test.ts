@@ -6,6 +6,7 @@ import { DEFAULT_PREFERENCES } from "./preferences.js"
 import {
   createActionBus,
   matchResourcePattern,
+  pluginActions,
   resolveInspectorTab,
 } from "./resource-registry.js"
 
@@ -175,3 +176,17 @@ it("projects frozen copies of thread, worktree, daemon and presentation state", 
   expect(Object.isFrozen(thread)).toBe(false)
   await kernel.dispose()
 })
+
+it.each(["composer.attachContext", "workbench.hydrate"])(
+  "protects %s across core cleanup",
+  async (name) => {
+    const core = createActionBus()
+    const plugin = pluginActions(core)
+    const dispose = core.register(name, () => 1)
+    expect(() => plugin.register(name, () => 2)).toThrow(/Reserved/)
+    expect(await plugin.invoke(name)).toBe(1)
+    dispose()
+    expect(() => plugin.register(name, () => 2)).toThrow(/Reserved/)
+    expect(await plugin.invoke(name)).toBeUndefined()
+  },
+)

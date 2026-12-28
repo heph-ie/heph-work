@@ -318,7 +318,87 @@ export interface UiSlotRegistry {
 
 export type UiSlotKind = keyof UiSlotRegistry & string
 
+export interface ComposerContextInput {
+  target?: { workspaceId: string; threadId?: string }
+  title: string
+  subtitle?: string
+  kind?: "element" | "pdf" | "file" | "generic"
+  text: string
+  note?: string
+  files?: File[]
+  submit?: boolean
+}
+
+export interface BrowserState {
+  url: string
+  title: string
+  canGoBack: boolean
+  canGoForward: boolean
+  loading: boolean
+}
+
+export interface ElementSelectionItem {
+  tagName: string
+  selector: string
+  componentName?: string
+  source?: { file: string; line?: number; column?: number }
+  htmlPreview?: string
+  styles?: Record<string, string>
+}
+
+export interface ElementSelection extends ElementSelectionItem {
+  pageUrl: string
+  pageTitle?: string
+  screenshot?: Blob
+  comment?: string
+  action?: "attach" | "send" | "copy"
+  elements?: ElementSelectionItem[]
+}
+
+export interface PickElementOptions {
+  locale?: "en" | "zh-CN"
+  theme?: "light" | "dark"
+  canSend?: boolean
+}
+
+export interface ProfileMigrationResult {
+  status: "completed" | "cancelled" | "unsupported"
+  browser?: string
+  importedCount?: number
+}
+
+export interface DesktopBrowserView {
+  navigate(url: string): Promise<void>
+  back(): Promise<void>
+  forward(): Promise<void>
+  reload(): Promise<void>
+  stop(): Promise<void>
+  clearCookies?(): Promise<void>
+  setVisible(visible: boolean): void
+  subscribe(listener: (state: BrowserState) => void): () => void
+  pickElement(options?: PickElementOptions): Promise<ElementSelection | null>
+  cancelPickElement?(): void
+  dispose(): void
+}
+
+export interface DesktopBrowserService {
+  mount(
+    container: HTMLElement,
+    options?: {
+      profileId?: string
+      persistent?: boolean
+      userAgentMode?: "default" | "chromium"
+    },
+  ): Promise<DesktopBrowserView>
+  requestProfileMigration(
+    profileId: string,
+    options?: { siteHost?: string },
+  ): Promise<ProfileMigrationResult>
+  clearProfile(profileId: string): Promise<void>
+}
+
 export interface HephClientContext {
+  readonly desktop?: { readonly browser?: DesktopBrowserService }
   ui: {
     register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void
     list<K extends UiSlotKind>(kind: K): readonly UiSlotRegistry[K][]

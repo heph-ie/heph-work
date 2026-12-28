@@ -140,7 +140,7 @@ function withClient(
   id: string,
   root: string,
   clientFile: string,
-  styles?: string[],
+  { styles, permissions }: HephPluginManifest,
 ) {
   const prefix = `/api/client-plugins/${encodeURIComponent(id)}/`
   const assetUrl = (file: string) =>
@@ -179,7 +179,7 @@ function withClient(
       path: prefix,
       handler,
     })
-    ctx.clientPlugins.register({ id, url, styles: styleUrls })
+    ctx.clientPlugins.register({ id, url, styles: styleUrls, permissions })
   }
 }
 
@@ -228,7 +228,7 @@ export async function resolvePluginComponent(
   if (!manifest) return host
   const client = resolveNativeClientEntry(dir, manifest)
   const registerClient =
-    client && withClient(pluginId, root, client.clientFile, manifest.styles)
+    client && withClient(pluginId, root, client.clientFile, manifest)
   const options = {
     pluginId,
     permissions: new Set(manifest.permissions ?? []),

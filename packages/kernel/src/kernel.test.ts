@@ -1058,8 +1058,13 @@ describe("sandboxed host context", () => {
         new Error(`Permission "${permission}" required by plugin "demo"`),
       )
     }
-    sandbox("ui").clientPlugins.register(client)
-    expect(scope.clientPlugins.list()).toEqual([client])
+    sandbox("ui").clientPlugins.register({
+      ...client,
+      permissions: ["desktop.browser"],
+    })
+    expect(scope.clientPlugins.list()).toEqual([
+      { ...client, permissions: ["ui"] },
+    ])
     await scope.dispose()
   })
 
@@ -1169,7 +1174,7 @@ describe("sandboxed host context", () => {
       { ...server, id: "dynamic" },
       server,
     ])
-    expect(host.clientPlugins.list()).toEqual([client])
+    expect(host.clientPlugins.list()).toMatchObject([client])
     expect(await host.rpc.dispatch("demo", {})).toBe(42)
     const gate = store.gates.raise({
       ...graph,

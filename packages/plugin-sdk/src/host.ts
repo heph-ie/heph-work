@@ -87,6 +87,8 @@ export interface ClientPluginEntry {
   /** Absolute path or daemon-relative URL of the loadable ES module. */
   url: string
   styles?: string[]
+  /** Set by the host from the declaring plugin manifest. */
+  permissions?: readonly string[]
   /** Opaque config handed to the mounted component as plugin config. */
   config?: unknown
 }

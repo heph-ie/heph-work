@@ -116,7 +116,9 @@
           "import",
           "artifacts",
           "gates",
-          "ui"
+          "ui",
+          "desktop.browser",
+          "desktop.browser.inspect"
         ]
       }
     }

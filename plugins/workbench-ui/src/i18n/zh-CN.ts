@@ -383,6 +383,8 @@ export const zhCN = {
   hideTerminal: "收起底部终端",
   closeTerminalTab: "关闭终端",
   dropFilesHint: "松开以添加文件或图片",
+  previewContext: (title: string) => `预览上下文 ${title}`,
+  removeContext: (title: string) => `移除上下文 ${title}`,
   removeAttachment: "移除附件",
   imagePreview: "图片预览",
   deleteThread: "删除对话",

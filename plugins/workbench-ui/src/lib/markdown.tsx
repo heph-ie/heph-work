@@ -1,4 +1,5 @@
 import type { AgentProfile } from "@heph/protocol"
+import { ChevronDown, FileText } from "lucide-react"
 import { type ReactNode, useEffect, useRef, useState } from "react"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { dispatchOpenWorkspaceFile } from "./ui-events.js"
@@ -201,6 +202,37 @@ function splitTableRow(line: string): string[] {
     trimmed = trimmed.slice(0, -1)
   }
   return trimmed.split("|").map((cell) => cell.trim())
+}
+
+const openingFence = /^(`{3,}|~{3,})(.*)$/
+
+function QuotedReferenceCard({ lines }: { lines: string[] }) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <div className="my-2 overflow-hidden rounded-[10px] border border-hairline bg-subtle/70">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+        className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[12.5px] text-ink-secondary transition-colors hover:bg-hover"
+      >
+        <FileText aria-hidden size={14} className="shrink-0 text-ink-muted" />
+        <span className="min-w-0 flex-1 truncate font-medium">
+          {lines[0]?.trim() || "…"}
+        </span>
+        <ChevronDown
+          aria-hidden
+          size={14}
+          className={`shrink-0 text-ink-muted transition-transform ${expanded ? "rotate-180" : ""}`}
+        />
+      </button>
+      {expanded && (
+        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-hairline px-3 py-2.5 font-mono text-[12px] text-ink-secondary">
+          {lines.slice(1).join("\n")}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function CodeBlock({
@@ -502,24 +534,33 @@ export function renderMarkdown(
     const trimmed = line.trim()
 
     // Fenced code block
-    if (trimmed.startsWith("```")) {
-      const lang = trimmed.slice(3).trim()
+    const fence = openingFence.exec(trimmed)
+    if (fence) {
+      const fenceChar = fence[1][0]
+      const fenceLen = fence[1].length
+      const lang = fence[2].trim()
+      const closingFence = new RegExp(`^${fenceChar}{${fenceLen},}$`)
       const codeLines: string[] = []
       i += 1
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length && !closingFence.test(lines[i].trim())) {
         codeLines.push(lines[i])
         i += 1
       }
       if (i < lines.length) {
         i += 1
       }
+      const key = `${keyPrefix}-code-${blockIdx}`
       blocks.push(
-        <CodeBlock
-          code={codeLines.join("\n")}
-          key={`${keyPrefix}-code-${blockIdx}`}
-          labels={labels}
-          lang={lang}
-        />,
+        lang === "quoted_reference" ? (
+          <QuotedReferenceCard key={key} lines={codeLines} />
+        ) : (
+          <CodeBlock
+            code={codeLines.join("\n")}
+            key={key}
+            labels={labels}
+            lang={lang}
+          />
+        ),
       )
       blockIdx += 1
       continue
@@ -541,7 +582,7 @@ export function renderMarkdown(
         if (
           rt === "" ||
           !lines[i].includes("|") ||
-          rt.startsWith("```") ||
+          openingFence.test(rt) ||
           isHorizontalRule(rt) ||
           /^>\s?/.test(rt)
         ) {
@@ -762,7 +803,7 @@ export function renderMarkdown(
       const ct = cur.trim()
       if (
         ct === "" ||
-        ct.startsWith("```") ||
+        openingFence.test(ct) ||
         isTableStart(lines, i) ||
         /^>\s?/.test(ct) ||
         isHorizontalRule(ct) ||

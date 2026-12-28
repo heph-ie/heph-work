@@ -7,23 +7,10 @@ export interface ComposerImage {
   file: File
   uploading: boolean
 }
-function Thumbnail({
-  image,
-  onRemove,
-}: {
-  image: ComposerImage
-  onRemove: (id: string) => void
-}) {
-  const { t } = useApp()
+export function useImagePreview(file?: File) {
   const [previewUrl, setPreviewUrl] = useState("")
-  const dialog = useRef<HTMLDialogElement>(null)
-  function close() {
-    const el = dialog.current
-    if (el?.close) el.close()
-    else el?.removeAttribute("open")
-  }
-  const { file, id, uploading } = image
   useEffect(() => {
+    if (!file) return
     if (URL.createObjectURL) {
       const url = URL.createObjectURL(file)
       setPreviewUrl(url)
@@ -34,6 +21,25 @@ function Thumbnail({
     reader.readAsDataURL(file)
     return () => reader.abort()
   }, [file])
+  return file && previewUrl
+}
+
+function Thumbnail({
+  image,
+  onRemove,
+}: {
+  image: ComposerImage
+  onRemove: (id: string) => void
+}) {
+  const { t } = useApp()
+  const dialog = useRef<HTMLDialogElement>(null)
+  function close() {
+    const el = dialog.current
+    if (el?.close) el.close()
+    else el?.removeAttribute("open")
+  }
+  const { file, id, uploading } = image
+  const previewUrl = useImagePreview(file)
   return (
     <div className="relative">
       <button
