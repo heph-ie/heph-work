@@ -392,10 +392,21 @@ export function stageRelease(target, build) {
       if (existsSync(backup)) renameSync(backup, target)
       throw error
     }
-    rmSync(backup, { recursive: true, force: true })
+    rmSync(backup, {
+      recursive: true,
+      force: true,
+      maxRetries: 6,
+      retryDelay: 100,
+    })
   } finally {
     // Retain the backup for manual recovery if rollback itself failed.
-    if (!existsSync(backup)) rmSync(work, { recursive: true, force: true })
+    if (!existsSync(backup))
+      rmSync(work, {
+        recursive: true,
+        force: true,
+        maxRetries: 6,
+        retryDelay: 100,
+      })
   }
 }
 
