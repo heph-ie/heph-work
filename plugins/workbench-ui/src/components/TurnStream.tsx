@@ -56,7 +56,11 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
-import type { CommandResultMessage, MessageCard } from "../stores.js"
+import {
+  type CommandResultMessage,
+  type MessageCard,
+  readIndexedGroup,
+} from "../stores.js"
 import { ChildWorktreeCards } from "./ChildWorktreeCards.js"
 import { DelegatedTaskRows } from "./DelegatedTaskRows.js"
 import { HandoffStrip } from "./HandoffStrip.js"
@@ -1709,9 +1713,18 @@ export function TurnStream({
     setStreamWidth(Math.min(maxAvailable, Math.max(STREAM_WIDTH_MIN, next)))
   }
   const agents = useStore(stores.agent)
-  const messages = useStore(stores.messagesByThreadId)
-  const turns = useStore(stores.turnsByThreadId)
-  const turnEvents = useStore(stores.turnEventsByTurnId)
+  const messages = useStore(
+    stores.messagesByThreadId ??
+      (stores.message as unknown as typeof stores.messagesByThreadId),
+  )
+  const turns = useStore(
+    stores.turnsByThreadId ??
+      (stores.turn as unknown as typeof stores.turnsByThreadId),
+  )
+  const turnEvents = useStore(
+    stores.turnEventsByTurnId ??
+      (stores.turnEvent as unknown as typeof stores.turnEventsByTurnId),
+  )
   const threads = useStore(stores.thread)
   const [disclosure] = useState(() => new Map<string, boolean>())
   const channel = useStore(stores.channel).find(
@@ -1742,7 +1755,10 @@ export function TurnStream({
     latestAssistant,
   } = useMemo(
     () =>
-      projectTimeline(messages.get(threadId) ?? [], turns.get(threadId) ?? []),
+      projectTimeline(
+        readIndexedGroup(messages, threadId, (m) => m.threadId),
+        readIndexedGroup(turns, threadId, (tr) => tr.threadId),
+      ),
     [messages, turns, threadId],
   )
   // Keep command cards beside the last visible message without changing
@@ -1958,7 +1974,8 @@ export function TurnStream({
   // Auto-scroll on thread switch, new human message, or streaming updates
   // ONLY when the user is still anchored at the bottom.
   const eventCount = threadTurns.reduce(
-    (count, turn) => count + (turnEvents.get(turn.id)?.length ?? 0),
+    (count, turn) =>
+      count + readIndexedGroup(turnEvents, turn.id, (ev) => ev.turnId).length,
     0,
   )
   const scrollSignal = `${threadId}:${commandResults.length}:${threadMessages.length}:${threadTurns.length}:${eventCount}:${delegatedTasks.length}`
@@ -1985,7 +2002,9 @@ export function TurnStream({
 
   const childCards = legacyChildThreads.map((child) => {
     const worktree = worktrees.find((wt) => wt.id === child.worktreeId)
-    const childTurn = turns.get(child.id)?.at(-1)
+    const childTurn = readIndexedGroup(turns, child.id, (tr) => tr.threadId).at(
+      -1,
+    )
     const childAgent = childTurn
       ? agents.find((a) => a.id === childTurn.agentProfileId)
       : undefined
@@ -2118,13 +2137,21 @@ export function TurnStream({
                         leadAgentId={visibleLead}
                         messageById={messageById}
                         turn={anchoredTurn}
-                        turnEvents={turnEvents.get(anchoredTurn.id) ?? []}
+                        turnEvents={readIndexedGroup(
+                          turnEvents,
+                          anchoredTurn.id,
+                          (ev) => ev.turnId,
+                        )}
                         workspaceId={workspaceId}
                         worktreePath={worktreePath}
                       />
                       <TurnTails
                         turn={anchoredTurn}
-                        events={turnEvents.get(anchoredTurn.id) ?? []}
+                        events={readIndexedGroup(
+                          turnEvents,
+                          anchoredTurn.id,
+                          (ev) => ev.turnId,
+                        )}
                       />
                       {anchoredTasks && anchoredTasks.length > 0 ? (
                         <DelegatedTaskRows
@@ -2226,7 +2253,9 @@ export function TurnStream({
                 ? trigger
                 : previousHop.get(message.id)
               : undefined
-          const events = turn ? (turnEvents.get(turn.id) ?? []) : []
+          const events = turn
+            ? readIndexedGroup(turnEvents, turn.id, (ev) => ev.turnId)
+            : []
           const turnTasks = turn ? tasksByTurnId.get(turn.id) : undefined
           return (
             <div
@@ -2300,11 +2329,22 @@ export function TurnStream({
                 leadAgentId={visibleLead}
                 messageById={messageById}
                 turn={turn}
-                turnEvents={turnEvents.get(turn.id) ?? []}
+                turnEvents={readIndexedGroup(
+                  turnEvents,
+                  turn.id,
+                  (ev) => ev.turnId,
+                )}
                 workspaceId={workspaceId}
                 worktreePath={worktreePath}
               />
-              <TurnTails turn={turn} events={turnEvents.get(turn.id) ?? []} />
+              <TurnTails
+                turn={turn}
+                events={readIndexedGroup(
+                  turnEvents,
+                  turn.id,
+                  (ev) => ev.turnId,
+                )}
+              />
               {turnTasks && turnTasks.length > 0 ? (
                 <DelegatedTaskRows
                   agents={agents}

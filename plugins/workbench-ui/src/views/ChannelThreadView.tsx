@@ -18,6 +18,7 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
+import { readIndexedGroup } from "../stores.js"
 
 function forkDeltaMerged(
   latest: Message,
@@ -84,9 +85,15 @@ export function ChannelThreadView({
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
-  const messages = useStore(stores.messagesByThreadId)
+  const messages = useStore(
+    stores.messagesByThreadId ??
+      (stores.message as unknown as typeof stores.messagesByThreadId),
+  )
   const handoffs = useStore(stores.contextHandoff)
-  const turnsByThread = useStore(stores.turnsByThreadId)
+  const turnsByThread = useStore(
+    stores.turnsByThreadId ??
+      (stores.turn as unknown as typeof stores.turnsByThreadId),
+  )
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
@@ -146,18 +153,19 @@ export function ChannelThreadView({
     thread !== undefined &&
     thread.relationshipToParent === "fork" &&
     thread.parentThreadId !== undefined
-  const turns = thread ? (turnsByThread.get(thread.id) ?? []) : []
+  const turns = thread
+    ? readIndexedGroup(turnsByThread, thread.id, (tr) => tr.threadId)
+    : []
   const latestDelta = canMergeBack
-    ? messages
-        .get(thread.id)
-        ?.reduce<Message | undefined>(
-          (latest, m) =>
-            m.authorType !== "system" &&
-            (!latest || latest.sequence < m.sequence)
-              ? m
-              : latest,
-          undefined,
-        )
+    ? readIndexedGroup(messages, thread.id, (m) => m.threadId).reduce<
+        Message | undefined
+      >(
+        (latest, m) =>
+          m.authorType !== "system" && (!latest || latest.sequence < m.sequence)
+            ? m
+            : latest,
+        undefined,
+      )
     : undefined
   const forkHasDelta =
     canMergeBack &&
@@ -168,7 +176,7 @@ export function ChannelThreadView({
     forkDeltaMerged(
       latestDelta,
       thread.parentThreadId,
-      messages.get(thread.parentThreadId) ?? [],
+      readIndexedGroup(messages, thread.parentThreadId, (m) => m.threadId),
       handoffs,
       channelThreads,
     )

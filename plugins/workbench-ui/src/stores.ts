@@ -81,6 +81,16 @@ function indexBy<T>(
   }
 }
 
+export function readIndexedGroup<T>(
+  value: ReadonlyMap<string, readonly T[]> | readonly T[],
+  id: string,
+  keyOf: (item: T) => string,
+): readonly T[] {
+  return "get" in value
+    ? (value.get(id) ?? [])
+    : value.filter((item) => keyOf(item) === id)
+}
+
 export type ConnectionState =
   | "idle"
   | "connecting"
