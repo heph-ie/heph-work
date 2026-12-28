@@ -135,9 +135,11 @@ function Modal({
             <X size={16} />
           </IconButton>
         </header>
-        <div className="min-h-0 flex-auto overflow-y-auto overscroll-contain px-5 pb-5">
-          {children}
-        </div>
+        {children != null && (
+          <div className="min-h-0 flex-auto overflow-y-auto overscroll-contain px-5 pb-5">
+            {children}
+          </div>
+        )}
         {footer && (
           <footer className="flex items-center justify-end gap-2 border-t border-hairline px-5 py-4">
             {footer}
