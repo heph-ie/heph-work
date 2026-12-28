@@ -1,0 +1,11 @@
+{
+  "$schema": "../../packages/plugin-sdk/schemas/heph-plugin.v1.schema.json",
+  "id": "heph.skills",
+  "name": "Workspace Skills",
+  "nameZh": "工作区技能",
+  "version": "2.0.0",
+  "kind": "host",
+  "apiVersion": 1,
+  "host": "dist/index.js",
+  "permissions": ["rpc"]
+}
