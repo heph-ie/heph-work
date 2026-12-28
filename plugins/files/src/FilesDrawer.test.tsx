@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+
 import type {
   FilePreviewerSpec,
   HephClientContext,
@@ -8,11 +9,15 @@ import {
   act,
   cleanup,
   fireEvent,
+  render,
   screen,
   waitFor,
 } from "@testing-library/react"
+import * as react from "react"
+import * as reactDOMClient from "react-dom/client"
 import { afterEach, expect, it, vi } from "vitest"
 import client from "./client.js"
+import { renderMarkdown } from "./markdown.js"
 import { resolvePreviewer } from "./preview-registry.js"
 
 function signal() {
@@ -87,6 +92,7 @@ function mount() {
     inspector.notify()
   }
   const ctx = {
+    runtime: { react, reactDOMClient },
     rpc: { call },
     actions: { invoke },
     resourceUrl: (path: string) => `/authenticated${path}`,
@@ -263,3 +269,51 @@ it("skips throwing preview predicates and restores source after a failed mount",
   expect(mountPreview).toHaveBeenCalled()
   expect(screen.queryByText("partial preview")).toBeNull()
 })
+
+it("retries a failed folder on re-expansion and by button", async () => {
+  const { call } = mount()
+  const folder = await screen.findByText("src")
+  call
+    .mockRejectedValueOnce(Error("offline"))
+    .mockRejectedValueOnce(Error("again"))
+  fireEvent.click(folder)
+  await screen.findByText(/offline/)
+  fireEvent.click(folder)
+  fireEvent.click(folder)
+  await screen.findByText(/again/)
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+  await screen.findByText("a.ts")
+})
+
+it("decodes reserved characters and jumps lines without reading twice", async () => {
+  const { call, openResource } = mount()
+  const uri = "heph://file/a%23%3F%25.ts?workspaceId=w&threadId=t&line="
+  openResource(`${uri}1`)
+  await screen.findByText("first")
+  openResource(`${uri}2`)
+  expect(screen.getByText("second").classList.contains("bg-accent-soft")).toBe(
+    true,
+  )
+  expect(call.mock.calls.filter(([m]) => m === "workspace.readFile")).toEqual([
+    [
+      "workspace.readFile",
+      { workspaceId: "w", threadId: "t", path: "a#?%.ts" },
+    ],
+  ])
+})
+
+it.each(["~~~~", "````"])(
+  "keeps short and opposite fences inside %s",
+  (marker) => {
+    const body = "a\n~~~\n```\nb"
+    const { container } = render(
+      renderMarkdown([marker, body, marker, "after"].join("\n"), {
+        locale: "en",
+        workspaceId: "w",
+        path: "doc.md",
+        ctx: {} as HephClientContext,
+      }),
+    )
+    expect(container.querySelector("pre code")?.textContent).toBe(body)
+  },
+)

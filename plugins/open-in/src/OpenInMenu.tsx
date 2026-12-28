@@ -58,13 +58,18 @@ export function openItems(
 
 export function OpenInMenu({
   ctx,
-  apps,
+  inventory,
   target,
 }: {
   ctx: HephClientContext
-  apps: ExternalApp[]
+  inventory: {
+    getSnapshot: () => ExternalApp[]
+    subscribe: (listener: () => void) => () => void
+    refresh: () => Promise<void>
+  }
   target: FileActionTarget
 }) {
+  const apps = useSyncExternalStore(inventory.subscribe, inventory.getSnapshot)
   const locale = useSyncExternalStore(
     ctx.workbench.subscribe,
     () => ctx.workbench.getSnapshot().locale,
@@ -80,11 +85,11 @@ export function OpenInMenu({
     return (
       <button
         type="button"
-        disabled
+        onClick={inventory.refresh}
         className="heph-open-in"
         data-testid={target.testId}
         aria-label={label}
-        title={locale === "zh-CN" ? "无可用应用" : "No available apps"}
+        title={locale === "zh-CN" ? "刷新外部应用" : "Refresh external apps"}
       >
         {trigger}
       </button>

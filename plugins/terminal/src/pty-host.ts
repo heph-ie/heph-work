@@ -17,7 +17,7 @@ interface PtyEntry {
   /** Ring buffer of recent output, capped at 64KB. */
   ring: Buffer[]
   ringBytes: number
-  listeners: Set<(chunk: string) => void>
+  listeners: Set<(chunk: string, exited?: boolean) => void>
   expiry?: NodeJS.Timeout
   exited: boolean
 }
@@ -119,21 +119,28 @@ export class PtyHost {
   private notifyExit(entry: PtyEntry) {
     entry.exited = true
     for (const listener of entry.listeners) {
-      try {
-        listener(`[process exited]${EOL}`)
-      } catch {
-        // A disconnected client must not prevent other notifications.
-      }
+      listener(`[process exited]${EOL}`, true)
     }
     entry.listeners.clear()
   }
 
   private appendScrollback(entry: PtyEntry, chunk: Buffer): void {
+    if (!chunk.length) return
     entry.ring.push(chunk)
-    entry.ringBytes += chunk.byteLength
-    while (entry.ringBytes > SCROLLBACK_BYTES && entry.ring.length > 1) {
-      const dropped = entry.ring.shift()
-      if (dropped) entry.ringBytes -= dropped.byteLength
+    entry.ringBytes += chunk.length
+    while (entry.ringBytes > SCROLLBACK_BYTES) {
+      const oldest = entry.ring[0]
+      let trim = Math.min(oldest.length, entry.ringBytes - SCROLLBACK_BYTES)
+      // Skip continuation bytes if the byte budget cuts through a code point.
+      while (trim < oldest.length && (oldest[trim] & 0xc0) === 0x80) trim++
+      entry.ringBytes -= trim
+      if (trim === oldest.length) entry.ring.shift()
+      else {
+        const tail = oldest.subarray(trim)
+        // Do not retain an oversized backing allocation through a slice.
+        entry.ring[0] =
+          oldest.length > SCROLLBACK_BYTES ? Buffer.from(tail) : tail
+      }
     }
   }
 
@@ -144,18 +151,30 @@ export class PtyHost {
   }
 
   /** Replays the scrollback then streams live output. Returns detach. */
-  attach(ptyId: string, onChunk: (chunk: string) => void): () => void {
+  attach(
+    ptyId: string,
+    onChunk: (chunk: string) => void,
+    onExit?: () => void,
+  ): () => void {
     const entry = this.entries.get(ptyId)
     if (!entry) throw new Error(`unknown pty "${ptyId}"`)
+    const send = (chunk: string, exited = false) => {
+      try {
+        onChunk(chunk)
+        if (exited) onExit?.()
+      } catch {
+        // One broken socket must not interrupt the shell or other listeners.
+      }
+    }
     const replayed = this.replayScrollback(ptyId)
-    if (replayed.length > 0) onChunk(replayed)
+    if (replayed.length > 0) send(replayed)
     if (entry.exited) {
-      onChunk(`[process exited]${EOL}`)
+      send(`[process exited]${EOL}`, true)
       return () => {}
     }
-    entry.listeners.add(onChunk)
+    entry.listeners.add(send)
     return () => {
-      entry.listeners.delete(onChunk)
+      entry.listeners.delete(send)
     }
   }
 

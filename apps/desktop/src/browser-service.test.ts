@@ -41,6 +41,9 @@ function guest() {
     focus: vi.fn(),
     isLoadingMainFrame: () => false,
     getURL: () => "https://example.org",
+    getTitle: () => "Example",
+    isLoading: () => false,
+    navigationHistory: { canGoBack: () => false, canGoForward: () => false },
     loadURL: vi.fn(),
     capturePage: vi.fn(),
   })
@@ -57,6 +60,7 @@ function setup(origin = "http://localhost:1234") {
   mocks.fromPartition.mockReturnValue(profile)
   const webContents = Object.assign(new EventEmitter(), {
     mainFrame: { url: `${origin}/` },
+    send: vi.fn(),
     getZoomFactor: () => 1.5,
   })
   const win = Object.assign(new EventEmitter(), {
@@ -83,7 +87,8 @@ function setup(origin = "http://localhost:1234") {
   return {
     invoke,
     pick: (options?: unknown) => pickHandler(caller, id, options),
-    cancel: () => cancelHandler(caller, id),
+    cancel: (requestId = view.webContents.send.mock.lastCall[1].requestId) =>
+      cancelHandler(caller, id, requestId),
     handler,
     caller,
     id,
@@ -221,6 +226,127 @@ describe("browser service", () => {
     expect(callback).toHaveBeenCalledWith({ cancel: true })
   })
 
+  it("scopes preload cancellation and promise cleanup to a single pick", async () => {
+    const { outputText } = ts.transpileModule(
+      readFileSync(new URL("./preload.cts", import.meta.url), "utf8"),
+      {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2024,
+        },
+      },
+    )
+    const a = Promise.withResolvers<null>()
+    const b = Promise.withResolvers<null>()
+    const ipcRenderer = {
+      invoke: vi
+        .fn()
+        .mockReturnValueOnce(a.promise)
+        .mockReturnValueOnce(b.promise),
+      send: vi.fn(),
+    }
+    const exposeInMainWorld = vi.fn()
+    runInNewContext(outputText, {
+      exports: {},
+      URLSearchParams,
+      window: { location: {} },
+      process: { platform: "darwin" },
+      require: () => ({ contextBridge: { exposeInMainWorld }, ipcRenderer }),
+    })
+    const bridge = exposeInMainWorld.mock.lastCall?.[1].consumeBrowser()
+    expect(bridge.migrationSupported).toBe(false)
+    const first = bridge.pickElement("view", { requestId: "a" })
+    bridge.cancelPickElement("view", "a")
+    const next = bridge.pickElement("view", { requestId: "b" })
+    a.resolve(null)
+    await first
+    bridge.cancelPickElement("view", "a")
+    expect(ipcRenderer.send).toHaveBeenCalledTimes(1)
+    bridge.cancelPickElement("view")
+    expect(ipcRenderer.send).toHaveBeenLastCalledWith(
+      "heph:browser-pick-cancel",
+      "view",
+      "b",
+    )
+    b.resolve(null)
+    await next
+  })
+
+  it("rejects stale picker cancellations, picks and hide acknowledgements", async () => {
+    const { wc, id, invoke, pick, cancel } = setup()
+    invoke("setBounds", id, { x: 0, y: 0, width: 100, height: 100 })
+    const sender = { senderFrame: wc.mainFrame }
+    const first = pick()
+    const a = wc.send.mock.lastCall?.[1]
+    expect(a).toMatchObject({
+      requestId: expect.any(String),
+      navigationGeneration: 0,
+    })
+    cancel(a.requestId)
+    expect(await first).toBeNull()
+    const second = pick()
+    const b = wc.send.mock.lastCall?.[1]
+    expect(b.requestId).not.toEqual(a.requestId)
+    cancel(a.requestId)
+    wc.emit("ipc-message", sender, "heph:browser-picked", {
+      ...a,
+      cancelled: true,
+    })
+    wc.emit("ipc-message", sender, "heph:browser-picked", a)
+    wc.emit("ipc-message", sender, "heph:browser-picked", {
+      ...b,
+      navigationGeneration: 1,
+    })
+    expect(wc.send).toHaveBeenCalledTimes(3)
+    wc.emit("ipc-message", sender, "heph:browser-picked", b)
+    expect(wc.send).toHaveBeenLastCalledWith(
+      "heph:browser-pick-hide-overlay",
+      b,
+    )
+    wc.emit("ipc-message", sender, "heph:browser-hidden", a)
+    expect(wc.capturePage).not.toHaveBeenCalled()
+    wc.emit("did-start-navigation", { isMainFrame: true })
+    expect(await second).toBeNull()
+    expect(pick(b)).toBeNull()
+  })
+
+  it("publishes crash and recovery snapshots and ignores events after disposal", async () => {
+    const { wc, id, invoke, pick, win } = setup()
+    invoke("setBounds", id, { x: 0, y: 0, width: 100, height: 100 })
+    const result = pick()
+    wc.send.mockImplementation(() => {
+      throw new Error("renderer unavailable")
+    })
+    wc.emit("render-process-gone", {}, { reason: "oom" })
+    expect(await result).toBeNull()
+    wc.emit("did-stop-loading")
+    const send = win.webContents.send
+    expect(send).toHaveBeenLastCalledWith(
+      "heph:browser-state",
+      id,
+      expect.objectContaining({
+        status: "crashed",
+        crashedReason: "oom",
+        migrationSupported: false,
+        navigationGeneration: 1,
+      }),
+    )
+    expect(pick()).toBeNull()
+    invoke("navigate", id, "https://example.org/")
+    wc.emit("did-start-navigation", { isMainFrame: true })
+    wc.emit("did-navigate")
+    expect(send).toHaveBeenLastCalledWith(
+      "heph:browser-state",
+      id,
+      expect.objectContaining({ status: "ready", navigationGeneration: 2 }),
+    )
+    invoke("dispose", id)
+    send.mockClear()
+    wc.emit("did-navigate")
+    expect(send).not.toHaveBeenCalled()
+    expect(pick).toThrow("Unknown")
+  })
+
   it("waits for the isolated guest to paint before cropping and restoring", async () => {
     const { wc, view, id, invoke, pick } = setup()
     const rect = { x: -4, y: 5, width: 30, height: 10 }
@@ -238,7 +364,8 @@ describe("browser service", () => {
       getScaleFactors: () => [2],
       crop,
     })
-    const options = { locale: "zh-CN", theme: "dark", canSend: false }
+    const token = { requestId: "one", navigationGeneration: 0 }
+    const options = { ...token, locale: "zh-CN", theme: "dark", canSend: false }
     const result = pick(options)
     expect(wc.send).toHaveBeenCalledWith("heph:browser-pick-start", options)
     const elements = [
@@ -246,6 +373,7 @@ describe("browser service", () => {
       { tagName: "span", selector: "#info" },
     ]
     const selection = {
+      ...token,
       ...elements[0],
       pageUrl: "https://example.org/",
       comment: "Fix spacing",
@@ -258,10 +386,23 @@ describe("browser service", () => {
       viewport: { width: 100, height: 50 },
       ...selection,
     })
-    expect(wc.send).toHaveBeenLastCalledWith("heph:browser-pick-hide-overlay")
-    wc.emit("ipc-message", { senderFrame: {} }, "heph:browser-hidden")
+    expect(wc.send).toHaveBeenLastCalledWith(
+      "heph:browser-pick-hide-overlay",
+      token,
+    )
+    wc.emit(
+      "ipc-message",
+      { senderFrame: {} },
+      "heph:browser-hidden",
+      wc.send.mock.lastCall?.[1],
+    )
     expect(wc.capturePage).not.toHaveBeenCalled()
-    wc.emit("ipc-message", sender, "heph:browser-hidden")
+    wc.emit(
+      "ipc-message",
+      sender,
+      "heph:browser-hidden",
+      wc.send.mock.lastCall?.[1],
+    )
     expect(await result).toEqual({
       ...selection,
       screenshotPng: new Uint8Array([1, 2]),
@@ -270,6 +411,7 @@ describe("browser service", () => {
     expect(toPNG).toHaveBeenCalledWith({ scaleFactor: 2 })
     expect(wc.send).toHaveBeenLastCalledWith(
       "heph:browser-pick-restore-overlay",
+      expect.objectContaining({ requestId: expect.any(String) }),
     )
   })
 
@@ -285,7 +427,10 @@ describe("browser service", () => {
     caller.senderFrame.url = url
     cancel()
     expect(await result).toBeNull()
-    expect(wc.send).toHaveBeenLastCalledWith("heph:browser-pick-cancel")
+    expect(wc.send).toHaveBeenLastCalledWith(
+      "heph:browser-pick-cancel",
+      expect.objectContaining({ requestId: expect.any(String) }),
+    )
     const next = pick()
     win.emit("closed")
     expect(await next).toBeNull()
@@ -304,8 +449,18 @@ describe("browser service", () => {
     wc.capturePage.mockReturnValue(capture.promise)
     const sender = { senderFrame: wc.mainFrame }
     const result = pick()
-    wc.emit("ipc-message", sender, "heph:browser-picked", {})
-    wc.emit("ipc-message", sender, "heph:browser-hidden")
+    wc.emit(
+      "ipc-message",
+      sender,
+      "heph:browser-picked",
+      wc.send.mock.lastCall?.[1],
+    )
+    wc.emit(
+      "ipc-message",
+      sender,
+      "heph:browser-hidden",
+      wc.send.mock.lastCall?.[1],
+    )
     cancel()
     expect(await result).toBeNull()
     const next = pick()
@@ -313,7 +468,7 @@ describe("browser service", () => {
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(wc.send).toHaveBeenLastCalledWith(
       "heph:browser-pick-start",
-      undefined,
+      expect.objectContaining({ requestId: expect.any(String) }),
     )
     cancel()
     expect(await next).toBeNull()
@@ -328,7 +483,10 @@ describe("browser service", () => {
       vi.advanceTimersByTime(299_999)
       expect(wc.send).toHaveBeenCalledTimes(1)
       vi.advanceTimersByTime(1)
-      expect(wc.send).toHaveBeenLastCalledWith("heph:browser-pick-cancel")
+      expect(wc.send).toHaveBeenLastCalledWith(
+        "heph:browser-pick-cancel",
+        expect.objectContaining({ requestId: expect.any(String) }),
+      )
       expect(await result).toBeNull()
     } finally {
       vi.useRealTimers()
@@ -341,12 +499,23 @@ describe("browser service", () => {
     wc.capturePage.mockRejectedValue(new Error("capture failed"))
     const result = pick()
     const sender = { senderFrame: wc.mainFrame }
-    wc.emit("ipc-message", sender, "heph:browser-picked", {})
-    wc.emit("ipc-message", sender, "heph:browser-hidden")
+    wc.emit(
+      "ipc-message",
+      sender,
+      "heph:browser-picked",
+      wc.send.mock.lastCall?.[1],
+    )
+    wc.emit(
+      "ipc-message",
+      sender,
+      "heph:browser-hidden",
+      wc.send.mock.lastCall?.[1],
+    )
     expect(await result).toBeNull()
     expect(wc.capturePage).toHaveBeenCalledOnce()
     expect(wc.send).toHaveBeenLastCalledWith(
       "heph:browser-pick-restore-overlay",
+      expect.objectContaining({ requestId: expect.any(String) }),
     )
   })
 

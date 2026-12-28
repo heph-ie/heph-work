@@ -4,14 +4,18 @@ import type {
   ReadonlyWorkbenchSnapshot,
   UiSlotRegistry,
 } from "@heph/plugin-sdk/client"
-import { act, fireEvent, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { createElement } from "react"
 import { expect, it, vi } from "vitest"
 import { formatTerminalPath, terminalTarget } from "./BottomTerminalDrawer.js"
 import plugin from "./client.js"
+import { TerminalDrawer } from "./TerminalDrawer.js"
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
-    options = {}
+    constructor(public options: { disableStdin: boolean }) {
+      terminals.push(options)
+    }
     cols = 80
     rows = 24
     loadAddon() {}
@@ -187,4 +191,64 @@ it("uses the selected DM agent and workspace when a checkout is unavailable", ()
     cwd: "/project",
   })
   expect(terminalTarget({ ...snapshot, workspaces: [] })).toBeNull()
+})
+
+const terminals: { disableStdin: boolean }[] = []
+it("disables stdin on disconnect and reattaches a live shell, restarting after exit", async () => {
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce({ ptyId: "one" })
+    .mockResolvedValueOnce([{ ptyId: "one" }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce({ ptyId: "two" })
+    .mockResolvedValue(undefined)
+  const sockets: WebSocket[] = []
+  const open = vi.fn(() => {
+    const ws = {
+      close: vi.fn(),
+      readyState: 1,
+      send: vi.fn(),
+    } as unknown as WebSocket
+    sockets.push(ws)
+    return ws
+  })
+  const view = render(
+    createElement(TerminalDrawer, {
+      ctx: { rpc: { call }, ws: { open } } as unknown as HephClientContext,
+      snapshot: {
+        locale: "en",
+        preferences: { monoFontSize: 13 },
+        activeTerminalTheme: {},
+      } as unknown as ReadonlyWorkbenchSnapshot,
+      active: true,
+      visible: true,
+      threadId: "t",
+      cwd: "/",
+    }),
+  )
+  try {
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(1))
+    expect(terminals.at(-1)?.disableStdin).toBe(true)
+    act(() => {
+      sockets[0].onopen?.(new Event("open"))
+    })
+    expect(terminals.at(-1)?.disableStdin).toBe(false)
+    act(() => {
+      sockets[0].onclose?.(new CloseEvent("close"))
+    })
+    expect(terminals.at(-1)?.disableStdin).toBe(true)
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }))
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(2))
+    expect(open).toHaveBeenLastCalledWith("/api/pty", { ptyId: "one" })
+    expect(call).not.toHaveBeenCalledWith("pty.close", expect.anything())
+    act(() => {
+      sockets[1].onclose?.(new CloseEvent("close"))
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }))
+    await waitFor(() =>
+      expect(open).toHaveBeenLastCalledWith("/api/pty", { ptyId: "two" }),
+    )
+  } finally {
+    view.unmount()
+  }
 })

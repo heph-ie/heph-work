@@ -85,7 +85,12 @@ function chromiumUA() {
   return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome.split(".")[0]}.0.0.0 Safari/537.36`
 }
 
-export interface PickElementOptions {
+export interface PickerToken {
+  requestId: string
+  navigationGeneration: number
+}
+
+export interface PickElementOptions extends Partial<PickerToken> {
   locale?: "en" | "zh-CN"
   theme?: "light" | "dark"
   canSend?: boolean
@@ -100,7 +105,7 @@ interface PickItem {
   styles?: Record<string, string>
 }
 
-interface Pick extends PickItem {
+interface Pick extends PickItem, PickerToken {
   viewport: Size
   rect: Rectangle
   pageUrl: string
@@ -134,64 +139,93 @@ type Selection = Awaited<ReturnType<typeof capture>>
 function picker(wc: WebContents) {
   let pending:
     | {
+        token: PickerToken
         resolve: (value: Selection) => void
         timer: NodeJS.Timeout
         pick?: Pick
         capturing?: boolean
       }
     | undefined
-  function finish(value: Selection = null, restoreOverlay = false) {
+  function finish(
+    value: Selection = null,
+    overlay: "cancel" | "restore" | "gone" = "cancel",
+  ) {
     if (!pending) return
+    const { token } = pending
     clearTimeout(pending.timer)
     pending.resolve(value)
     pending = undefined
     try {
-      if (wc.isDestroyed()) return
+      if (overlay === "gone" || wc.isDestroyed()) return
       wc.send(
-        restoreOverlay
+        overlay === "restore"
           ? "heph:browser-pick-restore-overlay"
           : "heph:browser-pick-cancel",
+        token,
       )
     } catch (error) {
       if (!wc.isDestroyed()) throw error
     }
   }
-  wc.on("ipc-message", async (event, channel, data: Pick | null) => {
-    const request = pending
-    if (!request || event.senderFrame !== wc.mainFrame) return
-    if (channel === "heph:browser-picked") {
-      if (!data) return finish()
-      if (request.pick) return
-      request.pick = data
-      wc.send("heph:browser-pick-hide-overlay")
-    } else if (
-      channel === "heph:browser-hidden" &&
-      request.pick &&
-      !request.capturing
-    ) {
-      request.capturing = true
-      let result: Selection = null
-      try {
-        result = await capture(wc, request.pick)
-      } catch {
-        // A failed capture cancels the selection.
-      } finally {
-        if (request === pending) finish(result, true)
+  wc.on(
+    "ipc-message",
+    async (event, channel, data: (Pick & { cancelled?: boolean }) | null) => {
+      const request = pending
+      if (
+        !request ||
+        event.senderFrame !== wc.mainFrame ||
+        data?.requestId !== request.token.requestId ||
+        data.navigationGeneration !== request.token.navigationGeneration
+      )
+        return
+      if (channel === "heph:browser-picked") {
+        if (data.cancelled) return finish()
+        if (request.pick) return
+        request.pick = data
+        wc.send("heph:browser-pick-hide-overlay", request.token)
+      } else if (
+        channel === "heph:browser-hidden" &&
+        request.pick &&
+        !request.capturing
+      ) {
+        request.capturing = true
+        let result: Selection = null
+        try {
+          result = await capture(wc, request.pick)
+        } catch {
+          // A failed capture cancels the selection.
+        } finally {
+          if (request === pending) finish(result, "restore")
+        }
       }
-    }
-  })
-  wc.on("did-start-navigation", (event) => {
-    if (event.isMainFrame) finish()
-  })
-  wc.on("render-process-gone", () => finish())
+    },
+  )
   return {
     cancel: () => finish(),
-    start(options?: PickElementOptions) {
-      if (pending || wc.isLoadingMainFrame()) return null
+    rendererGone: () => finish(null, "gone"),
+    cancelRequest(requestId: string) {
+      if (pending && pending.token.requestId === requestId) finish()
+    },
+    start(navigationGeneration: number, options?: PickElementOptions) {
+      if (
+        pending ||
+        wc.isLoadingMainFrame() ||
+        (options?.navigationGeneration !== undefined &&
+          options.navigationGeneration !== navigationGeneration)
+      )
+        return null
+      const token = {
+        requestId: options?.requestId || randomUUID(),
+        navigationGeneration,
+      }
       return new Promise<Selection>((resolve) => {
-        pending = { resolve, timer: setTimeout(() => finish(), 300_000) }
-        wc.focus()
-        wc.send("heph:browser-pick-start", options)
+        pending = { token, resolve, timer: setTimeout(() => finish(), 300_000) }
+        try {
+          wc.focus()
+          wc.send("heph:browser-pick-start", { ...options, ...token })
+        } catch {
+          finish()
+        }
       })
     },
   }
@@ -229,20 +263,50 @@ function createView(
   wc.on("will-redirect", guard)
   const pick = picker(wc)
   const history = wc.navigationHistory
+  let status: "mounting" | "ready" | "crashed" | "disposed" = "mounting"
+  let crashedReason: string | undefined
+  let navigationGeneration = 0
   const publish = () => {
-    if (win.isDestroyed() || wc.isDestroyed()) return
+    if (status === "disposed" || win.isDestroyed() || wc.isDestroyed()) return
     win.webContents.send("heph:browser-state", id, {
+      status,
+      crashedReason,
+      migrationSupported: false,
+      navigationGeneration,
       url: wc.getURL(),
       title: wc.getTitle(),
       canGoBack: history.canGoBack(),
       canGoForward: history.canGoForward(),
-      loading: wc.isLoading(),
+      loading: status !== "crashed" && wc.isLoading(),
     })
   }
   wc.on("did-start-loading", publish)
   wc.on("did-stop-loading", publish)
-  wc.on("did-navigate", publish)
-  wc.on("did-navigate-in-page", publish)
+  wc.on("did-start-navigation", (event) => {
+    if (!event.isMainFrame || status === "disposed") return
+    navigationGeneration++
+    pick.cancel()
+    status = "mounting"
+    crashedReason = undefined
+    publish()
+  })
+  wc.on("render-process-gone", (_event, details) => {
+    if (status === "disposed") return
+    navigationGeneration++
+    status = "crashed"
+    crashedReason = details.reason
+    pick.rendererGone()
+    publish()
+  })
+  function ready() {
+    if (status !== "mounting") return
+    status = "ready"
+    publish()
+  }
+  wc.on("did-navigate", ready)
+  wc.on("did-navigate-in-page", (_event, _url, main) => {
+    if (main) ready()
+  })
   wc.on("page-title-updated", publish)
   view.setVisible(false)
   win.contentView.addChildView(view)
@@ -260,10 +324,13 @@ function createView(
     reload: () => wc.reload(),
     stop: () => wc.stop(),
     clearCookies: () => wc.session.clearStorageData({ storages: ["cookies"] }),
-    cancelPickElement: pick.cancel,
+    cancelPickElement: pick.cancelRequest,
     pickElement: (options?: PickElementOptions) =>
-      view.getVisible() && allowed(wc.getURL(), daemonUrl)
-        ? pick.start(options)
+      status !== "crashed" &&
+      status !== "disposed" &&
+      view.getVisible() &&
+      allowed(wc.getURL(), daemonUrl)
+        ? pick.start(navigationGeneration, options)
         : null,
     setBounds(bounds: Rectangle | null) {
       if (
@@ -288,6 +355,7 @@ function createView(
       view.setVisible(true)
     },
     dispose() {
+      status = "disposed"
       pick.cancel()
       if (!win.isDestroyed()) win.contentView.removeChildView(view)
       if (!wc.isDestroyed()) wc.close()
@@ -319,8 +387,12 @@ export function installBrowserService(win: BrowserWindow, origin: string) {
     if (!view) throw new Error("Unknown browser view")
     return view
   }
-  function cancelPickElement(event: IpcMainEvent, id: string) {
-    if (authorized(event)) views.get(id)?.cancelPickElement()
+  function cancelPickElement(
+    event: IpcMainEvent,
+    id: string,
+    requestId: string,
+  ) {
+    if (authorized(event)) views.get(id)?.cancelPickElement(requestId)
   }
   ipcMain.on("heph:browser-pick-cancel", cancelPickElement)
   ipcMain.handle(

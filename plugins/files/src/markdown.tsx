@@ -352,6 +352,8 @@ function bulletIndentClass(spaces: number): string {
   return "ml-0"
 }
 
+const fenceStart = /^(`{3,}|~{3,})/
+
 export function renderMarkdown(
   text: string,
   options: MarkdownOptions,
@@ -373,11 +375,15 @@ export function renderMarkdown(
     const trimmed = line.trim()
 
     // Fenced code block
-    if (trimmed.startsWith("```")) {
-      const lang = trimmed.slice(3).trim()
+    const fence = fenceStart.exec(trimmed)?.[1]
+    if (fence) {
+      const lang = trimmed.slice(fence.length).trim()
       const codeLines: string[] = []
       i += 1
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length) {
+        const close = lines[i].trim()
+        if (close.startsWith(fence) && fenceStart.exec(close)?.[1] === close)
+          break
         codeLines.push(lines[i])
         i += 1
       }
@@ -412,7 +418,7 @@ export function renderMarkdown(
         if (
           rt === "" ||
           !lines[i].includes("|") ||
-          rt.startsWith("```") ||
+          fenceStart.test(rt) ||
           isHorizontalRule(rt) ||
           /^>\s?/.test(rt)
         ) {
@@ -623,7 +629,7 @@ export function renderMarkdown(
       const ct = cur.trim()
       if (
         ct === "" ||
-        ct.startsWith("```") ||
+        fenceStart.test(ct) ||
         isTableStart(lines, i) ||
         /^>\s?/.test(ct) ||
         isHorizontalRule(ct) ||

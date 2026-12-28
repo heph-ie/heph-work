@@ -30,7 +30,9 @@ electron.contextBridge.exposeInMainWorld("hephDesktop", {
   consumeBrowser() {
     if (browserConsumed) return
     browserConsumed = true
+    const picks = new Map<string, string>()
     return {
+      migrationSupported: false,
       mount: (options?: import("./browser-service.js").MountOptions) =>
         invoke("mount", "", options),
       navigate: (id: string, url: string) => invoke("navigate", id, url),
@@ -54,12 +56,27 @@ electron.contextBridge.exposeInMainWorld("hephDesktop", {
           electron.ipcRenderer.off("heph:browser-state", handle)
         }
       },
-      pickElement: (
+      pickElement: async (
         id: string,
         options?: import("./browser-service.js").PickElementOptions,
-      ) => electron.ipcRenderer.invoke("heph:browser-pick", id, options),
-      cancelPickElement: (id: string) =>
-        electron.ipcRenderer.send("heph:browser-pick-cancel", id),
+      ) => {
+        if (picks.has(id)) return null
+        const requestId = options?.requestId || crypto.randomUUID()
+        picks.set(id, requestId)
+        try {
+          return await electron.ipcRenderer.invoke("heph:browser-pick", id, {
+            ...options,
+            requestId,
+          })
+        } finally {
+          if (picks.get(id) === requestId) picks.delete(id)
+        }
+      },
+      cancelPickElement: (id: string, requestId = picks.get(id)) => {
+        if (!requestId || requestId !== picks.get(id)) return
+        picks.delete(id)
+        electron.ipcRenderer.send("heph:browser-pick-cancel", id, requestId)
+      },
       dispose: (id: string) => {
         void invoke("dispose", id).catch(() => {})
       },

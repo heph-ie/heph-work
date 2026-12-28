@@ -114,6 +114,8 @@ it("requires only rpc and ws to open, reattach and dispose shells", async () => 
         "test-token",
       ])
     const first = await open()
+    expect(await rpc.dispatch("pty.list", {})).toEqual([first])
+    const resize = vi.spyOn(PtyHost.prototype, "resize")
     const ws = connect(first.ptyId)
     let output = ""
     ws.on("message", (data) => {
@@ -121,9 +123,13 @@ it("requires only rpc and ws to open, reattach and dispose shells", async () => 
     })
     await once(ws, "open")
     expect(ws.protocol).toBe("bearer")
+    for (const cols of [0, -1, 2.5])
+      ws.send(JSON.stringify({ type: "resize", cols, rows: 30 }))
     ws.send(JSON.stringify({ type: "resize", cols: 90, rows: 30 }))
     ws.send("echo pty-replay-one\n")
     await vi.waitFor(() => expect(output).toContain("pty-replay-one"))
+    expect(resize).toHaveBeenCalledExactlyOnceWith(first.ptyId, 90, 30)
+    resize.mockRestore()
     ws.close()
     await once(ws, "close")
     const reattached = connect(first.ptyId)
@@ -152,4 +158,31 @@ it("requires only rpc and ws to open, reattach and dispose shells", async () => 
     dispose()
     server.close()
   }
+})
+
+it("isolates broken listeners and keeps a valid UTF-8 tail after oversized writes", () => {
+  let emit: (data: string) => void = () => {}
+  const host = new PtyHost(() => ({
+    pid: 1,
+    write: vi.fn(),
+    resize: vi.fn(),
+    kill: vi.fn(),
+    onExit: vi.fn(),
+    onData(fn) {
+      emit = fn
+    },
+  }))
+  const { ptyId } = host.openShellPty({ cwd: ".", cols: 80, rows: 24 })
+  const live = vi.fn()
+  host.attach(ptyId, () => {
+    throw new Error("gone")
+  })
+  host.attach(ptyId, live)
+  const tail = "x".repeat(65535)
+  const chunk = `old😀${tail}`
+  emit(chunk)
+  expect(live).toHaveBeenCalledWith(chunk)
+  expect(host.replayScrollback(ptyId)).toBe(tail)
+  emit("yz")
+  expect(host.replayScrollback(ptyId)).toBe(`${tail.slice(1)}yz`)
 })

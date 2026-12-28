@@ -121,7 +121,10 @@ function unescapeGitQuotedPath(raw: string): string {
   })
 }
 
-function parseGitDiffHeaderPath(line: string): string | null {
+function parseGitDiffHeaderPath(
+  line: string,
+  paths: ReadonlySet<string>,
+): string | null {
   if (!line.startsWith("diff --git ")) {
     return null
   }
@@ -131,10 +134,26 @@ function parseGitDiffHeaderPath(line: string): string | null {
   if (quotedPair) {
     return unescapeGitQuotedPath(quotedPair[3])
   }
-  const unquotedPair = /^(?:"a\/(?:\\.|[^"\\])*"|a\/(.+?)) b\/(.+)$/.exec(rest)
-  if (unquotedPair) {
-    return unquotedPair[2]
+  if (rest.startsWith("a/")) {
+    const midpoint = (rest.length - 5) / 2
+    const source = rest.slice(2, 2 + midpoint)
+    if (source && rest === `a/${source} b/${source}`) return source
+    let fallback: string | undefined
+    for (
+      let i = rest.indexOf(" b/");
+      i !== -1;
+      i = rest.indexOf(" b/", i + 3)
+    ) {
+      const path = rest.slice(i + 3)
+      if (!path) continue
+      // Scan longest destination first in case a suffix is also tracked.
+      if (paths.has(path)) return path
+      fallback ??= path
+    }
+    return fallback ?? null
   }
+  const quotedSource = /^"a\/(?:\\.|[^"\\])*" b\/(.+)$/.exec(rest)
+  if (quotedSource) return quotedSource[1]
   return null
 }
 
@@ -147,7 +166,10 @@ function cardKeysForFiles(files: readonly ParsedDiffFile[]): string[] {
   })
 }
 
-export function parseDiffFiles(diff: string): ParsedDiffFile[] {
+export function parseDiffFiles(
+  diff: string,
+  paths: ReadonlySet<string> = new Set(),
+): ParsedDiffFile[] {
   if (diff.trim() === "") {
     return []
   }
@@ -157,7 +179,7 @@ export function parseDiffFiles(diff: string): ParsedDiffFile[] {
   let inHunk = false
 
   for (const line of rawLines) {
-    const headerPath = parseGitDiffHeaderPath(line)
+    const headerPath = parseGitDiffHeaderPath(line, paths)
     if (headerPath !== null) {
       inHunk = false
       current = {
@@ -193,16 +215,20 @@ export function parseDiffFiles(diff: string): ParsedDiffFile[] {
 }
 
 function reviewFiles(diff: string, status: WorktreeGitStatus | null) {
-  const files = parseDiffFiles(diff)
+  const changes = [...(status?.unstaged ?? []), ...(status?.staged ?? [])]
+  const files = parseDiffFiles(
+    diff,
+    new Set([
+      ...(status?.untracked ?? []),
+      ...changes.map((change) => change.path),
+    ]),
+  )
   const paths = new Set(files.map((file) => file.path))
   // The scratch index used by worktree.diff omits oversized files.
   for (const path of status?.untracked ?? []) {
     if (!paths.has(path)) files.push({ path, lines: [], added: 0, removed: 0 })
   }
-  for (const change of [
-    ...(status?.unstaged ?? []),
-    ...(status?.staged ?? []),
-  ]) {
+  for (const change of changes) {
     if (!paths.has(change.path)) {
       files.push({
         path: change.path,
@@ -214,6 +240,21 @@ function reviewFiles(diff: string, status: WorktreeGitStatus | null) {
     }
   }
   return files
+}
+
+function readPreference(key: string) {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+function savePreference(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // Layout remains usable with in-memory preferences.
+  }
 }
 
 const RichDiff = lazy(() => import("./RichDiff.js"))
@@ -249,10 +290,10 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
   const [busy, setBusy] = useState(true)
   const [discard, setDiscard] = useState<string | null>(null)
   const [diffStyle, setStyle] = useState<"split" | "unified">(() =>
-    localStorage.getItem("heph.diffStyle") === "split" ? "split" : "unified",
+    readPreference("heph.diffStyle") === "split" ? "split" : "unified",
   )
   const [wrap, setWrap] = useState(
-    () => localStorage.getItem("heph.diffWrap") === "true",
+    () => readPreference("heph.diffWrap") === "true",
   )
   const [tree, setTree] = useState(false)
   const cards = useRef(new Map<string, HTMLDivElement>())
@@ -388,7 +429,7 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
                 data-testid={`diff-layout-${style}`}
                 onClick={() => {
                   setStyle(style)
-                  localStorage.setItem("heph.diffStyle", style)
+                  savePreference("heph.diffStyle", style)
                 }}
               >
                 <Icon size={14} />
@@ -404,7 +445,7 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
             data-testid="diff-wrap-toggle"
             onClick={() => {
               setWrap(!wrap)
-              localStorage.setItem("heph.diffWrap", String(!wrap))
+              savePreference("heph.diffWrap", String(!wrap))
             }}
           >
             <WrapText size={14} />

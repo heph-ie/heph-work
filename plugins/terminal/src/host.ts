@@ -5,6 +5,11 @@ import { type WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
 import { PtyHost } from "./pty-host.js"
 
+const dimensions = z.object({
+  cols: z.number().int().positive(),
+  rows: z.number().int().positive(),
+})
+
 export default defineHostPlugin((ctx: HephHostContext) => {
   let disposed = false
   const ptys = new PtyHost()
@@ -14,17 +19,20 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   // can attach to `/api/pty?ptyId=...` (BF-1).
   ctx.rpc.register({
     method: "pty.open",
-    inputSchema: z.object({
+    inputSchema: dimensions.extend({
       shell: z.string().optional(),
       threadId: z.string().min(1).optional(),
       cwd: z.string().min(1),
-      cols: z.number().int().min(1),
-      rows: z.number().int().min(1),
     }),
     handler: (params: unknown) => {
       if (disposed) throw new Error("Terminal plugin disposed")
       return ptys.openShellPty(params as Parameters<PtyHost["openShellPty"]>[0])
     },
+  })
+  ctx.rpc.register({
+    method: "pty.list",
+    inputSchema: z.object({}).optional(),
+    handler: () => ptys.list(),
   })
   // Explicit client-driven teardown (e.g. the Inspector was closed):
   // kills the shell and frees the entry. Network drops do NOT call
@@ -65,9 +73,13 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     ws.on("error", () => {})
     let detach: (() => void) | undefined
     try {
-      detach = ptys.attach(ptyId, (chunk) => {
-        if (ws.readyState === ws.OPEN) ws.send(chunk)
-      })
+      detach = ptys.attach(
+        ptyId,
+        (chunk) => {
+          if (ws.readyState === ws.OPEN) ws.send(chunk)
+        },
+        () => ws.close(4404, "pty gone"),
+      )
     } catch (error) {
       ws.close(4404, error instanceof Error ? error.message : "unknown pty")
       return
@@ -78,20 +90,14 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       // parse into `{ type: "resize" }` is treated as raw stdin.
       if (raw.charCodeAt(0) === 0x7b) {
         try {
-          const control = JSON.parse(raw) as {
-            type?: string
-            cols?: number
-            rows?: number
-          }
-          if (
-            control.type === "resize" &&
-            typeof control.cols === "number" &&
-            typeof control.rows === "number"
-          ) {
+          const control = JSON.parse(raw)
+          if (control?.type === "resize") {
+            const size = dimensions.safeParse(control)
+            if (!size.success) return
             // NF-1: a resize on an exited/closed PTY must never escape
             // as an uncaught exception — close the socket cleanly.
             try {
-              ptys.resize(ptyId, control.cols, control.rows)
+              ptys.resize(ptyId, size.data.cols, size.data.rows)
             } catch {
               ws.close(4404, "pty gone")
               detach?.()

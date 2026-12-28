@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
+
 import type {
   FileActionSpec,
   HephClientContext,
   ProjectMenuItemSpec,
 } from "@heph/plugin-sdk/client"
 import { act, fireEvent, screen } from "@testing-library/react"
+import * as react from "react"
+import * as reactDOMClient from "react-dom/client"
 import { expect, it, vi } from "vitest"
 import register from "./client.js"
 
@@ -23,6 +26,7 @@ async function fixture(terminalAvailable = false) {
     fileAction: FileActionSpec
   }
   await register({
+    runtime: { react, reactDOMClient },
     rpc: { call },
     toast: { show },
     ui: {
@@ -101,3 +105,34 @@ it("mounts and disposes a compact file action targeting the selected path", asyn
   expect(container.childElementCount).toBe(0)
   container.remove()
 })
+
+it.each(["throw", "reject"])(
+  "registers before probing and retries inventory after %s",
+  async (failure) => {
+    const call = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        if (failure === "throw") throw Error("offline")
+        return Promise.reject(Error("offline"))
+      })
+      .mockResolvedValueOnce([{ id: "zed", label: "Zed", available: true }])
+    const slots = {} as {
+      projectMenuItem: ProjectMenuItemSpec
+      fileAction: FileActionSpec
+    }
+    const registered = register({
+      rpc: { call },
+      ui: {
+        register: (key: string, value: unknown) =>
+          Object.assign(slots, { [key]: value }),
+      },
+      workbench: { getSnapshot: () => ({ locale: "en" }) },
+    } as unknown as HephClientContext)
+    expect(slots.fileAction).toBeDefined()
+    await act(async () => {
+      await registered
+    })
+    await slots.projectMenuItem.getItems(scope)[0].onSelect()
+    expect(slots.projectMenuItem.getItems(scope)[0].label).toBe("Open in Zed")
+  },
+)
