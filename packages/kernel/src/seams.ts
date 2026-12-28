@@ -1,6 +1,10 @@
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
-import type { PluginStorage } from "@heph/plugin-sdk/host"
+import type {
+  ClientPluginEntry,
+  HttpRouteResponse,
+  PluginStorage,
+} from "@heph/plugin-sdk/host"
 import type {
   ArtifactRef,
   PluginRuntimeHealth,
@@ -22,11 +26,7 @@ export const defaultLogger: Logger = (message, error) => {
   console.error(`[heph-work] ${message}${detail ? `: ${detail}` : ""}`)
 }
 
-export interface HttpRouteResponse {
-  status: number
-  headers?: Record<string, string>
-  body?: string | Uint8Array
-}
+export type { ClientPluginEntry, HttpRouteResponse }
 
 export type HttpRequestHandler = (
   req: IncomingMessage,
@@ -312,7 +312,7 @@ export interface McpServerSpec {
 }
 
 export class McpRegistryService extends Service {
-  private readonly specs = new Map<string, McpServerSpec>()
+  private readonly specs = new Map<string, McpServerSpec[]>()
 
   constructor(ctx: Context) {
     super(ctx, "mcpRegistry")
@@ -322,17 +322,27 @@ export class McpRegistryService extends Service {
     if (this.specs.has(spec.id)) {
       throw new Error(`duplicate mcp server "${spec.id}"`)
     }
-    this.specs.set(spec.id, spec)
-    this.ctx.effect(
-      () => () => {
-        this.specs.delete(spec.id)
-      },
-      `mcpRegistry.register(${spec.id})`,
-    )
+    this.upsert(spec, { scoped: true })
   }
 
-  upsert(spec: McpServerSpec): void {
-    this.specs.set(spec.id, spec)
+  upsert(spec: McpServerSpec, options?: { scoped: boolean }): void {
+    const { id } = spec
+    if (!options?.scoped) {
+      this.specs.set(id, [spec])
+      return
+    }
+    // Keep overrides reversible even when plugins unload out of order.
+    this.ctx.effect(() => {
+      const layers = this.specs.get(id) ?? []
+      layers.push(spec)
+      this.specs.set(id, layers)
+      return () => {
+        layers.splice(layers.indexOf(spec), 1)
+        if (!layers.length && this.specs.get(id) === layers) {
+          this.specs.delete(id)
+        }
+      }
+    }, `mcpRegistry.upsert(${id})`)
   }
 
   remove(id: string): boolean {
@@ -340,12 +350,12 @@ export class McpRegistryService extends Service {
   }
 
   listAll(): McpServerSpec[] {
-    return [...this.specs.values()]
+    return [...this.specs.values()].map((layers) => layers[layers.length - 1])
   }
 
   /** Global specs plus the specs scoped to `workspaceId`. */
   listForWorkspace(workspaceId: string): McpServerSpec[] {
-    return [...this.specs.values()].filter(
+    return this.listAll().filter(
       (spec) =>
         spec.workspaceId === undefined || spec.workspaceId === workspaceId,
     )
@@ -420,20 +430,6 @@ export class GateRegistryService extends Service {
     this.ctx.effect(() => unsubscribe, "gates.registerHook")
     return unsubscribe
   }
-}
-
-/**
- * A browser-runnable client plugin entry. Ids and URLs are opaque to the
- * kernel — registrars (bundled or third-party plugins) decide what the
- * URL serves and what `config` carries.
- */
-export interface ClientPluginEntry {
-  /** Unique entry id; duplicates throw. */
-  id: string
-  /** Absolute path or daemon-relative URL of the loadable ES module. */
-  url: string
-  /** Opaque config handed to the mounted component as plugin config. */
-  config?: unknown
 }
 
 /**

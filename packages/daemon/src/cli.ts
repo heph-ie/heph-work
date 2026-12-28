@@ -157,7 +157,7 @@ export async function main(argv: string[]): Promise<number> {
     const manager = new PluginManager({
       profilesDir,
       homeDir,
-      protectedIds: CORE_PLUGIN_IDS,
+      protectedIds: [...CORE_PLUGIN_IDS],
     })
     const result =
       action === "add"

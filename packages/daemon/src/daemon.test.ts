@@ -14,8 +14,9 @@ import {
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
+import { PassThrough } from "node:stream"
 import { fileURLToPath } from "node:url"
-import { type HostContext, rootContext } from "@heph/kernel"
+import { defaultProfilesDir, type HostContext, rootContext } from "@heph/kernel"
 import {
   DaemonEventEnvelopeSchema,
   DecisionGateSchema,
@@ -27,7 +28,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
 import { resolveEnabledPlugins } from "./cli.js"
-import { type DaemonHandle, startDaemon } from "./index.js"
+import { CORE_PLUGIN_IDS, type DaemonHandle, startDaemon } from "./index.js"
 import {
   resolveNativeClientEntry,
   resolvePluginComponent,
@@ -847,6 +848,52 @@ function pluginFixture(
   return dir
 }
 
+describe("bundled profile assembly", () => {
+  it.each(["headless", "web", "desktop"] as const)(
+    "loads only the expected bundled plugins for %s",
+    async (profile) => {
+      const homeDir = tmpDir("profile-home-")
+      const profilesDir = defaultProfilesDir()
+      const daemon = await startTestDaemon({
+        profile,
+        profilesDir,
+        homeDir,
+        baselinePlugins: Object.fromEntries(
+          CORE_PLUGIN_IDS.map((id) => [id, { enabled: true }]),
+        ),
+        ...(await resolveEnabledPlugins(homeDir, profile, profilesDir)),
+      })
+      const withUi = profile !== "headless"
+      const expected = withUi
+        ? [...CORE_PLUGIN_IDS, "heph.terminal", "heph.skills"]
+        : CORE_PLUGIN_IDS
+      expect(daemon.ctx.plugins?.map(({ id }) => id).sort()).toEqual(
+        [...expected].sort(),
+      )
+      for (const plugin of daemon.ctx.plugins ?? []) {
+        expect(plugin).toMatchObject({ bundled: true, status: "active" })
+      }
+      for (const method of ["pty.open", "skills.list"]) {
+        expect(daemon.ctx.rpc.has(method)).toBe(withUi)
+        if (!withUi)
+          expect((await rpcCall(daemon, method)).error?.code).toBe(-32601)
+      }
+      const terminal = "/api/client-plugins/heph.terminal/dist"
+      expect(await rpc(daemon, "plugin.clientEntries")).toEqual(
+        withUi
+          ? [
+              {
+                id: "heph.terminal",
+                url: `${terminal}/client.js`,
+                styles: [`${terminal}/client.css`],
+              },
+            ]
+          : [],
+      )
+    },
+  )
+})
+
 describe("daemon plugin management", () => {
   it("resolves explicit paths before workspace packages and scans managed package names", async () => {
     const homeDir = tmpDir("plugin-home-")
@@ -865,7 +912,184 @@ describe("daemon plugin management", () => {
       path.join(bundled, "index.js"),
       "throw Error('wrong package')",
     )
-    expect(await resolvePluginComponent(id, { ...opts, dir })).toBe(component)
+    expect(await resolvePluginComponent(id, { ...opts, dir })).toBeTypeOf(
+      "function",
+    )
+  })
+
+  it("rejects a stylesheet symlink outside the plugin", async () => {
+    const homeDir = tmpDir("home-")
+    const dir = pluginFixture(path.join(homeDir, "browser"), "browser", {
+      host: undefined,
+      kind: "ui",
+      client: "client.js",
+      styles: ["escape.css"],
+    })
+    writeFileSync(path.join(dir, "client.js"), "")
+    const outside = path.join(homeDir, "private.css")
+    writeFileSync(outside, "")
+    symlinkSync(outside, path.join(dir, "escape.css"))
+    await expect(
+      resolvePluginComponent("browser", { homeDir, dir }),
+    ).rejects.toThrow(/escape.css/)
+  })
+
+  it.each(["@core/unlisted", "@core/worktree"])(
+    "requires a native manifest before loading untrusted %s",
+    async (id) => {
+      const workspaceDir = tmpDir("bundled-")
+      const bundled = path.join(workspaceDir, path.basename(id))
+      const dir = id === "@core/unlisted" ? bundled : tmpDir("external-")
+      if (dir === bundled) mkdirSync(dir)
+      else symlinkSync(dir, bundled)
+      writeFileSync(
+        path.join(dir, "package.json"),
+        JSON.stringify({ name: id, main: "index.mjs" }),
+      )
+      writeFileSync(
+        path.join(dir, "index.mjs"),
+        "export default ctx => ctx.store.workspaces.list()",
+      )
+      await expect(
+        resolvePluginComponent(id, { homeDir: tmpDir("home-"), workspaceDir }),
+      ).rejects.toThrow("Missing native heph-plugin.json")
+    },
+  )
+
+  it("allows heph.skills to resolve the workspace root from its sandbox", async () => {
+    const pluginsDir = tmpDir("bundled-")
+    const id = "heph.skills"
+    const dir = pluginFixture(path.join(pluginsDir, id), id, {
+      permissions: ["rpc"],
+    })
+    writeFileSync(
+      path.join(dir, "index.js"),
+      `export default ctx => {
+      ctx.rpc.register({method: "skills.root", handler: params => ctx.rpc.dispatch("workspace.resolveRoot", params)})
+    }`,
+    )
+    const daemon = await startTestDaemon({
+      pluginsDir,
+      extraPatches: [writeExtraPatch(id)],
+    })
+    const rootPath = tmpDir("workspace-")
+    const { workspaceId } = createGraph(daemon.store, rootPath)
+    expect(await rpc(daemon, "skills.root", { workspaceId })).toEqual({
+      workspaceId,
+      rootPath,
+    })
+  })
+
+  it.each([
+    [
+      "ctx.http.register({method:'GET',path:'/bad',handler(){}})",
+      'Permission "http" required by plugin "heph.probe"',
+    ],
+    ["ctx.store.workspaces.list()", "workspaces"],
+    [
+      'await ctx.rpc.dispatch("workspace.delete", {})',
+      'RPC method "workspace.delete" is not permitted for plugin "heph.probe"',
+    ],
+    [
+      'await ctx.rpc.dispatch("mcp.delete", {})',
+      'RPC method "mcp.delete" is not permitted for plugin "heph.probe"',
+    ],
+    [
+      'await ctx.commands.execute("example", {})',
+      'Permission "commands" required by plugin "heph.probe"',
+    ],
+  ])(
+    "restricts bundled manifest host access to %s",
+    async (operation, reason) => {
+      const pluginsDir = tmpDir("bundled-")
+      const dir = path.join(pluginsDir, "probe")
+      mkdirSync(dir)
+      const id = "heph.probe"
+      writeFileSync(
+        path.join(dir, "heph-plugin.json"),
+        JSON.stringify({
+          apiVersion: 1,
+          id,
+          name: id,
+          version: "1",
+          kind: "host",
+          host: "index.mjs",
+          permissions: ["rpc"],
+        }),
+      )
+      writeFileSync(
+        path.join(dir, "index.mjs"),
+        `export default {async apply(ctx){${operation}}}`,
+      )
+      const daemon = await startTestDaemon({
+        pluginsDir,
+        extraPatches: [writeExtraPatch(id)],
+      })
+      expect(await rpc(daemon, "plugin.list")).toContainEqual(
+        expect.objectContaining({
+          id,
+          status: "error",
+          error: expect.stringContaining(reason),
+        }),
+      )
+    },
+  )
+
+  it("streams plugin chunks and serves byte ranges from files", async () => {
+    const daemon = await startTestDaemon()
+    const filePath = path.join(tmpDir("files-"), "sample")
+    writeFileSync(filePath, "0123456789")
+    async function* chunks() {
+      yield Buffer.from("first")
+      yield Buffer.from("second")
+    }
+    daemon.ctx.http.register({
+      method: "GET",
+      path: "/chunks",
+      handler: () => ({ status: 200, stream: chunks() }),
+    })
+    daemon.ctx.http.register({
+      method: "GET",
+      path: "/file",
+      handler: () => ({ status: 200, filePath }),
+    })
+    const get = (url: string, range?: string) =>
+      fetch(daemon.url + url, {
+        headers: {
+          authorization: `Bearer ${daemon.token}`,
+          ...(range ? { range } : {}),
+        },
+      })
+    expect(await (await get("/chunks")).text()).toBe("firstsecond")
+    const full = await get("/file")
+    expect(full.status).toBe(200)
+    expect(full.headers.get("accept-ranges")).toBe("bytes")
+    expect(await full.text()).toBe("0123456789")
+    const partial = await get("/file", "bytes=2-5")
+    expect(partial.status).toBe(206)
+    expect(partial.headers.get("content-range")).toBe("bytes 2-5/10")
+    expect(await partial.text()).toBe("2345")
+    const invalid = await get("/file", "bytes=10-")
+    expect(invalid.status).toBe(416)
+    expect(invalid.headers.get("content-range")).toBe("bytes */10")
+  })
+
+  it("closes the plugin stream when the client disconnects", async () => {
+    const daemon = await startTestDaemon()
+    const stream = new PassThrough()
+    const closed = new Promise<void>((resolve) => stream.once("close", resolve))
+    daemon.ctx.http.register({
+      method: "GET",
+      path: "/live",
+      handler: () => ({ status: 200, stream }),
+    })
+    stream.write("first")
+    const response = await fetch(`${daemon.url}/live`, {
+      headers: { authorization: `Bearer ${daemon.token}` },
+    })
+    await response.body?.cancel()
+    await closed
+    expect(stream.destroyed).toBe(true)
   })
 
   it("rejects missing host entries even with a browser bundle", async () => {
@@ -887,6 +1111,8 @@ describe("daemon plugin management", () => {
       const id = "browser"
       const dir = pluginFixture(path.join(homeDir, "browser"), id, {
         kind: "ui",
+        permissions: ["ui"],
+        styles: ["style.css"],
         host: undefined,
         client: "client.js",
       })
@@ -900,9 +1126,11 @@ describe("daemon plugin management", () => {
             version: "1",
             kind: "hybrid",
             host: "host.js",
+            styles: ["style.css"],
             client: "client.js",
           }),
         )
+      writeFileSync(path.join(dir, "style.css"), "body{}")
       const clientFile = path.join(dir, "client.js")
       writeFileSync(clientFile, "export default 42")
       if (standalone) {
@@ -922,8 +1150,15 @@ describe("daemon plugin management", () => {
       expect(await rpc(daemon, "plugin.clientEntries")).toContainEqual({
         id,
         url,
+        styles: ["/api/client-plugins/browser/style.css"],
       })
       const headers = { authorization: `Bearer ${daemon.token}` }
+      const css = await fetch(
+        `${daemon.url}/api/client-plugins/browser/style.css`,
+        { headers },
+      )
+      expect(css.headers.get("content-type")).toMatch(/^text\/css/)
+      expect(await css.text()).toBe("body{}")
       expect(await (await fetch(daemon.url + url, { headers })).text()).toBe(
         "export default 42",
       )
@@ -1164,21 +1399,9 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
     expect(existsSync(marker)).toBe(true)
   })
 
-  it("lists workspace skills only for the requested workspace", async () => {
+  it("leaves skills.list to the skills plugin", async () => {
     const daemon = await startTestDaemon()
-    const root = tmpDir("heph-skills-")
-    const { workspaceId } = createGraph(daemon.store, root)
-    const dir = path.join(root, ".agents", "skills", "demo")
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(
-      path.join(dir, "SKILL.md"),
-      "---\nname: demo\ndescription: Demo skill\n---\n",
-    )
-    const skill = expect.objectContaining({ name: "demo", source: "workspace" })
-    expect(await rpc(daemon, "skills.list", { workspaceId })).toContainEqual(
-      skill,
-    )
-    expect(await rpc(daemon, "skills.list")).not.toContainEqual(skill)
+    expect((await rpcCall(daemon, "skills.list")).error?.code).toBe(-32601)
   })
 
   it("round-trips agent templates, persona lifecycle, workspace.update and channel membership", async () => {
@@ -1767,6 +1990,34 @@ describe("@heph/daemon workspace.listFiles & fs.listDirs", () => {
     expect(payload.error).toBeUndefined()
     return payload.result
   }
+
+  it("workspace.resolveRoot selects the active thread worktree", async () => {
+    const daemon = await startTestDaemon()
+    const rootPath = tmpDir("workspace-")
+    const { workspaceId, threadId } = createGraph(daemon.store, rootPath)
+    const wt = daemon.store.worktrees.create({
+      workspaceId,
+      repoPath: rootPath,
+      path: tmpDir("worktree-"),
+      branch: "test",
+    })
+    daemon.store.threads.bindWorktree(threadId, wt.id)
+    const method = "workspace.resolveRoot"
+    expect(await rpc(daemon, method, { workspaceId })).toEqual({
+      workspaceId,
+      rootPath,
+    })
+    expect(await rpc(daemon, method, { workspaceId, threadId })).toEqual({
+      workspaceId,
+      threadId,
+      rootPath: wt.path,
+      worktreeId: wt.id,
+    })
+    expect(
+      (await rpcCall(daemon, method, { workspaceId: "missing" })).error
+        ?.message,
+    ).toMatch(/workspace missing not found/)
+  })
 
   it("workspace.listDir lists one level in natural order and contains symlinks", async () => {
     const root = tmpDir("workspace-tree-")
@@ -2461,6 +2712,7 @@ cp -R "$TEST_THEME_DIR" "$7/plugins/palette"
     const dir = pluginFixture(
       path.join(homeDir, "plugins", "prefix", "node_modules", "sample"),
       "sample",
+      { permissions: ["rpc", "storage"] },
     )
     writeFileSync(
       path.join(dir, "index.js"),

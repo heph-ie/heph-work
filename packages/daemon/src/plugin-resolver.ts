@@ -9,14 +9,24 @@ import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
+  createSandboxedHostContext,
+  type HostContext,
   type HostPluginMeta,
   type HttpRequestHandler,
   isPureTheme,
   type PluginEntry,
   readNativeManifest,
 } from "@heph/kernel"
+import type { HephHostPlugin } from "@heph/plugin-sdk/host"
+import type { HephPluginManifest } from "@heph/plugin-sdk/schema"
 import type { Component, Context } from "cordis"
 import { registerSdkLoaderHook } from "./sdk-loader-hook.js"
+
+export const CORE_PLUGIN_IDS = Object.freeze([
+  "@core/worktree",
+  "@core/acp-runtime",
+  "@core/channel-bus",
+])
 
 /** The workspace `plugins/` dir, resolved relative to this build output. */
 export function workspacePluginsDir(from: string = import.meta.url): string {
@@ -80,16 +90,20 @@ export function resolvePluginDir(id: string, opts: PluginResolverOptions) {
   if (!basename || basename === "." || basename === "..") return
   const installed = path.join(opts.homeDir, "plugins")
   for (const root of [opts.workspaceDir ?? workspacePluginsDir(), installed]) {
-    const dir = path.resolve(root, basename)
-    if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return dir
+    const direct = path.resolve(root, basename)
+    if (statSync(direct, { throwIfNoEntry: false })?.isDirectory())
+      return direct
+    const match = packageDirs(root).find((dir) => {
+      if (root !== installed && !existsSync(path.join(dir, "heph-plugin.json")))
+        return false
+      try {
+        return readNativeManifest(dir).id === id
+      } catch {
+        return false
+      }
+    })
+    if (match) return match
   }
-  return packageDirs(installed).find((dir) => {
-    try {
-      return readNativeManifest(dir).id === id
-    } catch {
-      return false
-    }
-  })
 }
 
 // Resolve symlinks too, including links in intermediate path components.
@@ -126,16 +140,18 @@ function withClient(
   id: string,
   root: string,
   clientFile: string,
-  host?: Component,
-): Component {
+  styles?: string[],
+) {
   const prefix = `/api/client-plugins/${encodeURIComponent(id)}/`
-  const url =
+  const assetUrl = (file: string) =>
     prefix +
-    path
-      .relative(root, clientFile)
-      .split(path.sep)
-      .map(encodeURIComponent)
-      .join("/")
+    path.relative(root, file).split(path.sep).map(encodeURIComponent).join("/")
+  const url = assetUrl(clientFile)
+  const styleUrls = styles?.map((relative) => {
+    const file = pluginFile(root, relative)
+    if (!file) throw new Error(`Invalid stylesheet entry ${relative}`)
+    return assetUrl(file)
+  })
   const handler: HttpRequestHandler = async (req) => {
     try {
       const { pathname } = new URL(req.url ?? "/", "http://localhost")
@@ -156,18 +172,14 @@ function withClient(
     }
     return { status: 404, body: "not found" }
   }
-  return {
-    name: id,
-    async apply(ctx: Context, config: unknown) {
-      if (host) await ctx.plugin(host, config)
-      ctx.http.register({
-        method: "GET",
-        match: "prefix",
-        path: prefix,
-        handler,
-      })
-      ctx.clientPlugins.register({ id, url })
-    },
+  return (ctx: Context) => {
+    ctx.http.register({
+      method: "GET",
+      match: "prefix",
+      path: prefix,
+      handler,
+    })
+    ctx.clientPlugins.register({ id, url, styles: styleUrls })
   }
 }
 
@@ -178,26 +190,30 @@ export async function resolvePluginComponent(
   const dir = resolvePluginDir(pluginId, opts)
   if (!dir) return
   const root = realpathSync(dir)
-  let client: { clientFile: string } | undefined
+  let manifest: HephPluginManifest | undefined
   let declared: string | undefined
   if (
-    pluginId.startsWith("@core/") &&
-    path.dirname(dir) ===
-      (opts.workspaceDir ?? path.resolve(workspacePluginsDir())) &&
-    !existsSync(path.join(dir, "heph-plugin.json"))
+    CORE_PLUGIN_IDS.includes(pluginId) &&
+    root ===
+      path.join(
+        realpathSync(opts.workspaceDir ?? workspacePluginsDir()),
+        path.basename(pluginId),
+      ) &&
+    !existsSync(path.join(root, "heph-plugin.json"))
   ) {
-    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
+    const pkg = JSON.parse(
+      readFileSync(path.join(root, "package.json"), "utf8"),
+    )
     const target = pkg.exports?.["."]
     declared =
       typeof target === "string"
         ? target
         : (target?.import ?? target?.default ?? pkg.main)
   } else {
-    const manifest = readNativeManifest(dir)
+    manifest = readNativeManifest(root)
     if (manifest.id !== pluginId) throw new Error("Plugin manifest id mismatch")
     if (isPureTheme(manifest)) return () => {}
     declared = manifest.host
-    client = resolveNativeClientEntry(dir, manifest)
   }
   let host: Component | undefined
   if (declared) {
@@ -209,7 +225,30 @@ export async function resolvePluginComponent(
     registerSdkLoaderHook()
     host = resolveExport(await import(pathToFileURL(entry).href), pluginId)
   }
-  return client ? withClient(pluginId, root, client.clientFile, host) : host
+  if (!manifest) return host
+  const client = resolveNativeClientEntry(dir, manifest)
+  const registerClient =
+    client && withClient(pluginId, root, client.clientFile, manifest.styles)
+  const options = {
+    pluginId,
+    permissions: new Set(manifest.permissions ?? []),
+    hasClient: Boolean(client),
+  }
+  const plugin = host as HephHostPlugin | undefined
+  const apply = async (ctx: Context, config: unknown) => {
+    registerClient?.(ctx)
+    if (!plugin) return
+    const sandbox = createSandboxedHostContext(ctx as HostContext, options)
+    const cleanup =
+      typeof plugin === "function"
+        ? await plugin(sandbox, config)
+        : await plugin.apply(sandbox, config)
+    if (typeof cleanup === "function") ctx.effect(() => cleanup)
+  }
+  // Let Cordis check service dependencies before mounting the sandbox.
+  return host && "inject" in host
+    ? Object.assign(apply, { inject: host.inject })
+    : apply
 }
 
 export async function resolvePluginTree(

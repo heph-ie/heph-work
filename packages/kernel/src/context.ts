@@ -1,6 +1,6 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import type { PluginStorage } from "@heph/plugin-sdk/host"
+import type { HephHostContext, PluginStorage } from "@heph/plugin-sdk/host"
 import type { PluginRuntimeHealth } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { Component, Fiber } from "cordis"
@@ -299,4 +299,125 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
     await Promise.all(fibers.map(({ fiber }) => fiber.dispose()))
   }
   return ctx
+}
+
+const readOnlyCoreMethods = new Set([
+  "workspace.resolveRoot",
+  "workspace.list",
+  "channel.list",
+  "thread.list",
+  "worktree.listByWorkspace",
+  "daemon.info",
+  "daemon.health",
+  "theme.list",
+  "settings.get",
+])
+
+/** Forward through the registering fiber without exposing Cordis services. */
+export function createSandboxedHostContext(
+  scope: HostContext,
+  {
+    pluginId,
+    permissions,
+    hasClient,
+  }: {
+    pluginId: string
+    permissions: ReadonlySet<string>
+    hasClient?: boolean
+  },
+): HephHostContext {
+  const registeredMethods = new Set<string>()
+  function check(permission: string) {
+    if (!permissions.has(permission)) {
+      throw new Error(
+        `Permission "${permission}" required by plugin "${pluginId}"`,
+      )
+    }
+  }
+  function mcp() {
+    check("mcp")
+    return scope.mcpRegistry
+  }
+  function storage() {
+    check("storage")
+    return scope.storageFor(pluginId)
+  }
+  return {
+    http: {
+      register(spec) {
+        const kind = spec.kind === "ws" ? "ws" : "http"
+        check(kind)
+        scope.http.register({ ...spec, kind })
+      },
+    },
+    rpc: {
+      register(spec) {
+        check("rpc")
+        const registration = { ...spec }
+        scope.rpc.register(registration)
+        registeredMethods.add(registration.method)
+      },
+      dispatch(method, params) {
+        if (
+          !readOnlyCoreMethods.has(method) &&
+          !registeredMethods.has(method)
+        ) {
+          throw new Error(
+            `RPC method "${method}" is not permitted for plugin "${pluginId}"`,
+          )
+        }
+        return scope.rpc.dispatch(method, params)
+      },
+    },
+    commands: {
+      register(spec) {
+        check("commands")
+        scope.commands.register(spec)
+      },
+      execute(name, input) {
+        check("commands")
+        return scope.commands.execute(name, input)
+      },
+    },
+    mcpRegistry: {
+      register: (spec) => mcp().register({ ...spec }),
+      upsert: (spec) => mcp().upsert({ ...spec }, { scoped: true }),
+      remove: (id) => mcp().remove(id),
+      listAll: () => mcp().listAll(),
+      listForWorkspace: (id) => mcp().listForWorkspace(id),
+    },
+    artifacts: {
+      attach(input) {
+        check("artifacts")
+        return scope.artifacts.attach(input)
+      },
+      listByThread(id) {
+        check("artifacts")
+        return scope.artifacts.listByThread(id)
+      },
+    },
+    gates: {
+      registerHook(hook) {
+        check("gates")
+        return scope.gates.registerHook(hook)
+      },
+    },
+    clientPlugins: {
+      register(entry) {
+        if (!hasClient) check("ui")
+        scope.clientPlugins.register({ ...entry })
+      },
+    },
+    storage: {
+      get dataDir() {
+        return storage().dataDir
+      },
+      resolvePath: (...segments) => storage().resolvePath(...segments),
+      readJson: <T>(key: string) => storage().readJson<T>(key),
+      writeJson: (key, value) => storage().writeJson(key, value),
+      delete: (key) => storage().delete(key),
+    },
+    logger: (message, error) => scope.logger(message, error),
+    reportHealth: (update) => scope.reportPluginHealth(pluginId, update),
+  }
 }

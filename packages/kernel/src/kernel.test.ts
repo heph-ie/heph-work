@@ -14,6 +14,7 @@ import { type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   createHostContext,
+  createSandboxedHostContext,
   dumpConfig,
   type HostContext,
   loadPatchTree,
@@ -920,5 +921,207 @@ echo '{"name":"@scope/demo","version":"1.0.0","heph":{"apiVersion":1,"name":"dem
     const disabled: PluginEntry = tree.plugins["bundled/plugin"]
     expect(disabled.enabled).toBe(false)
     expect(manager.overlayPath("desktop")).toContain("desktop.cordis.patch.yml")
+  })
+})
+
+describe("sandboxed host context", () => {
+  const route = {
+    path: "/demo",
+    method: "GET",
+    handler: () => ({ status: 200 }),
+  }
+  const socket = { path: "/demo", kind: "ws" as const, handler: () => {} }
+  const command = {
+    name: "demo",
+    description: "demo",
+    handler: () => ({ ok: true }),
+  }
+  const server = { id: "demo", command: "demo" }
+  const client = { id: "demo", url: "/demo.js" }
+
+  it("only exposes SDK methods and checks each permission independently", async () => {
+    const homeDir = tmpDir("heph-home-")
+    const store = openStore(":memory:")
+    const scope = createHostContext({
+      homeDir,
+      store,
+      profile: "test",
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    expect(scope.store).toBe(store)
+    expect(scope.homeDir).toBe(homeDir)
+    const sandbox = (...permissions: string[]) =>
+      createSandboxedHostContext(scope, {
+        pluginId: "demo",
+        permissions: new Set(permissions),
+      })
+    const ctx = sandbox("rpc")
+    for (const key of [
+      "store",
+      "homeDir",
+      "storageFor",
+      "daemonEndpoint",
+      "effect",
+      "extend",
+      "provide",
+      "plugin",
+      "fiber",
+    ]) {
+      expect(key in ctx).toBe(false)
+      expect(Object.keys(ctx)).not.toContain(key)
+      expect(Reflect.get(ctx, key)).toBeUndefined()
+    }
+    for (const service of Object.values(ctx)) {
+      expect("ctx" in service).toBe(false)
+      expect("store" in service).toBe(false)
+    }
+    const rpc = { method: "demo", handler: () => 42 }
+    ctx.rpc.register(rpc)
+    scope.commands.register(command)
+    expect(await ctx.rpc.dispatch("demo", {})).toBe(42)
+    const other = sandbox("rpc")
+    expect(() => other.rpc.register(rpc)).toThrow("duplicate rpc method")
+    scope.rpc.register({
+      method: "workspace.resolveRoot",
+      handler: () => "/repo",
+    })
+    for (const restricted of [sandbox(), other]) {
+      expect(await restricted.rpc.dispatch("workspace.resolveRoot", {})).toBe(
+        "/repo",
+      )
+      for (const method of [
+        "demo",
+        "workspace.delete",
+        "mcp.delete",
+        "plugin.remove",
+        "daemon.restart",
+      ]) {
+        expect(() => restricted.rpc.dispatch(method, {})).toThrow(
+          new Error(
+            `RPC method "${method}" is not permitted for plugin "demo"`,
+          ),
+        )
+      }
+      expect(() => restricted.commands.execute("demo", { args: "" })).toThrow(
+        'Permission "commands" required by plugin "demo"',
+      )
+    }
+    expect(
+      await sandbox("commands").commands.execute("demo", { args: "" }),
+    ).toEqual({
+      ok: true,
+    })
+    const denied: [string, () => unknown][] = [
+      ["rpc", () => sandbox().rpc.register(rpc)],
+      ["http", () => ctx.http.register(route)],
+      ["http", () => sandbox("ws").http.register({ ...route, kind: "http" })],
+      ["ws", () => sandbox("http").http.register(socket)],
+      ["commands", () => ctx.commands.register(command)],
+      ["mcp", () => ctx.mcpRegistry.register(server)],
+      ["mcp", () => ctx.mcpRegistry.upsert(server)],
+      ["mcp", () => ctx.mcpRegistry.remove("demo")],
+      ["mcp", () => ctx.mcpRegistry.listAll()],
+      ["mcp", () => ctx.mcpRegistry.listForWorkspace("demo")],
+      [
+        "artifacts",
+        () =>
+          ctx.artifacts.attach({
+            workspaceId: "w",
+            threadId: "t",
+            kind: "file",
+            label: "demo",
+            uri: "demo",
+          }),
+      ],
+      ["artifacts", () => ctx.artifacts.listByThread("demo")],
+      ["gates", () => ctx.gates.registerHook(() => {})],
+      ["ui", () => ctx.clientPlugins.register(client)],
+      ["storage", () => ctx.storage.dataDir],
+      ["storage", () => ctx.storage.resolvePath("demo")],
+      ["storage", () => ctx.storage.readJson("demo")],
+      ["storage", () => ctx.storage.writeJson("demo", 1)],
+      ["storage", () => ctx.storage.delete("demo")],
+    ]
+    for (const [permission, call] of denied) {
+      expect(call).toThrow(
+        new Error(`Permission "${permission}" required by plugin "demo"`),
+      )
+    }
+    sandbox("ui").clientPlugins.register(client)
+    expect(scope.clientPlugins.list()).toEqual([client])
+    await scope.dispose()
+  })
+
+  it("keeps permitted registrations on their originating fiber", async () => {
+    const store = openStore(":memory:")
+    const graph = createGraph(store)
+    const events: string[] = []
+    const host = createHostContext({
+      homeDir: tmpDir("heph-home-"),
+      store,
+      profile: "test",
+      profilesDir: writeProfilesDir("test", "plugins: {}"),
+    })
+    host.mcpRegistry.upsert({ id: "dynamic", command: "original" })
+    const fiber = host.plugin((scope) => {
+      const ctx = createSandboxedHostContext(scope as HostContext, {
+        pluginId: "demo",
+        hasClient: true,
+        permissions: new Set([
+          "rpc",
+          "http",
+          "ws",
+          "commands",
+          "mcp",
+          "gates",
+          "storage",
+          "artifacts",
+        ]),
+      })
+      ctx.http.register(route)
+      ctx.http.register(socket)
+      ctx.commands.register(command)
+      ctx.mcpRegistry.register(server)
+      ctx.mcpRegistry.upsert({ ...server, id: "dynamic" })
+      ctx.gates.registerHook((event) => {
+        events.push(event.type)
+      })
+      ctx.clientPlugins.register(client)
+      ctx.storage.writeJson("key", 42)
+      ctx.rpc.register({
+        method: "demo",
+        handler: () => ctx.storage.readJson("key"),
+      })
+      ctx.reportHealth({ host: "active" })
+    })
+    await fiber
+    expect(host.http.has("GET", "/demo")).toBe(true)
+    expect(host.http.hasWs("/demo")).toBe(true)
+    expect(host.commands.list()).toHaveLength(1)
+    expect(host.mcpRegistry.listAll()).toEqual([
+      { ...server, id: "dynamic" },
+      server,
+    ])
+    expect(host.clientPlugins.list()).toEqual([client])
+    expect(await host.rpc.dispatch("demo", {})).toBe(42)
+    const gate = store.gates.raise({
+      ...graph,
+      kind: "question",
+      title: "Demo",
+      payload: {},
+    })
+    expect(events).toEqual(["gate.raised"])
+    await fiber.dispose()
+    store.gates.cancel(gate.id)
+    expect(events).toEqual(["gate.raised"])
+    expect(host.http.has("GET", "/demo")).toBe(false)
+    expect(host.http.hasWs("/demo")).toBe(false)
+    expect(host.commands.list()).toEqual([])
+    expect(host.mcpRegistry.listAll()).toEqual([
+      { id: "dynamic", command: "original" },
+    ])
+    expect(host.clientPlugins.list()).toEqual([])
+    expect(host.rpc.has("demo")).toBe(false)
+    await host.dispose()
   })
 })

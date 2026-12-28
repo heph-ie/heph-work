@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs"
-import { mkdir, readFile, stat } from "node:fs/promises"
+import { mkdir, open, readFile, stat } from "node:fs/promises"
 import {
   createServer,
   type Server as HttpServer,
@@ -17,12 +17,15 @@ import {
   type ServerResponse,
 } from "node:http"
 import path from "node:path"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 import type {
   CreateHostContextOptions,
   HostContext,
   HostPluginInfo,
+  HttpRouteResponse,
   Logger,
   PatchHelpers,
   PluginEntry,
@@ -79,7 +82,11 @@ import {
 } from "./external-apps.js"
 import { listDirectories, listWorkspaceFiles } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
-import { packageDirs, resolvePluginTree } from "./plugin-resolver.js"
+import {
+  CORE_PLUGIN_IDS,
+  packageDirs,
+  resolvePluginTree,
+} from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
 import {
   importSchema,
@@ -95,7 +102,6 @@ import {
   StoredMcpServerSchema,
   saveDaemonSettings,
 } from "./settings-store.js"
-import { listInstalledSkills } from "./skills-scan.js"
 import { collectThemes } from "./theme-loader.js"
 import {
   listWorkspaceDir,
@@ -106,11 +112,7 @@ import {
 } from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
-export const CORE_PLUGIN_IDS = [
-  "@core/worktree",
-  "@core/acp-runtime",
-  "@core/channel-bus",
-]
+export { CORE_PLUGIN_IDS } from "./plugin-resolver.js"
 
 function registerPluginManagement(
   ctx: HostContext,
@@ -122,7 +124,7 @@ function registerPluginManagement(
   const manager = new PluginManager({
     homeDir,
     profilesDir: opts.profilesDir ?? defaultProfilesDir(),
-    protectedIds: CORE_PLUGIN_IDS,
+    protectedIds: [...CORE_PLUGIN_IDS],
   })
   // Keep the original overlay separate from the effective tree, which also
   // includes bundled defaults and extra patches.
@@ -404,6 +406,71 @@ function artifactType(file: string, metadata: unknown) {
   return "application/octet-stream"
 }
 
+function byteRange(header: string, size: number) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header)
+  if (!match || (!match[1] && !match[2])) return
+  const start = match[1]
+    ? Number(match[1])
+    : Math.max(0, size - Number(match[2]))
+  const end =
+    match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1
+  if (start <= end) return { start, end }
+}
+
+async function sendPluginResponse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  response: HttpRouteResponse,
+) {
+  const { status, headers, body, stream, filePath } = response
+  if (filePath === undefined) {
+    res.writeHead(status, headers)
+    if (stream) {
+      const source = stream instanceof Readable ? stream : Readable.from(stream)
+      await pipeline(source, res)
+    } else {
+      res.end(body)
+    }
+    return
+  }
+
+  const file = await open(filePath, "r")
+  try {
+    const info = await file.stat()
+    if (!info.isFile()) return sendJson(res, 404, { error: "not a file" })
+    const { size } = info
+    for (const [name, value] of Object.entries(headers ?? {})) {
+      res.setHeader(name, value)
+    }
+    res.setHeader("Accept-Ranges", "bytes")
+    const header =
+      status === 200 && req.method === "GET" ? req.headers.range : undefined
+    const range = header === undefined ? undefined : byteRange(header, size)
+    if (header !== undefined && !range) {
+      res.setHeader("Content-Range", `bytes */${size}`)
+      res.setHeader("Content-Length", 0)
+      res.writeHead(416)
+      res.end()
+      return
+    }
+    if (range) {
+      res.setHeader(
+        "Content-Range",
+        `bytes ${range.start}-${range.end}/${size}`,
+      )
+    }
+    res.setHeader("Content-Length", range ? range.end - range.start + 1 : size)
+    res.writeHead(range ? 206 : status)
+    if (size === 0 || req.method === "HEAD") {
+      res.end()
+      return
+    }
+    await pipeline(file.createReadStream(range ?? { end: size - 1 }), res)
+  } finally {
+    await file.close()
+  }
+}
+
 async function serveMedia(
   res: ServerResponse,
   file: string,
@@ -661,23 +728,26 @@ export async function startDaemon(
     method: "workspace.list",
     handler: async () => store.workspaces.list(),
   })
-  ctx.rpc.register({
-    method: "skills.list",
-    inputSchema: z
-      .object({ workspaceId: z.string().min(1).optional() })
-      .optional(),
-    handler: async (params: unknown) => {
-      const workspaceId = (params as { workspaceId?: string } | undefined)
-        ?.workspaceId
-      const workspaceRoot = workspaceId
-        ? store.workspaces.get(workspaceId)?.rootPath
-        : undefined
-      return listInstalledSkills({ workspaceRoot })
-    },
-  })
   const workspaceScope = z.object({
     workspaceId: z.string().min(1),
     threadId: z.string().min(1).optional(),
+  })
+  ctx.rpc.register({
+    method: "workspace.resolveRoot",
+    inputSchema: workspaceScope,
+    handler: (params) => {
+      const { workspaceId, threadId } = params as z.infer<typeof workspaceScope>
+      const rootPath = resolveWorkspaceRoot(store, workspaceId, threadId)
+      const id = threadId && store.threads.get(threadId)?.worktreeId
+      const worktree = id && store.worktrees.get(id)
+      const worktreeId =
+        worktree &&
+        worktree.status === "active" &&
+        worktree.workspaceId === workspaceId
+          ? id
+          : undefined
+      return { rootPath, workspaceId, threadId, worktreeId }
+    },
   })
   const workspaceFile = workspaceScope.extend({
     path: z.string().min(1),
@@ -1421,8 +1491,7 @@ export async function startDaemon(
       authenticatedRequests.add(req)
       try {
         const response = await handler(req)
-        res.writeHead(response.status, response.headers)
-        res.end(response.body)
+        await sendPluginResponse(req, res, response)
       } finally {
         authenticatedRequests.delete(req)
       }
