@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { containedUnder, type ScopeEntry, scopeRoot } from "../scope.js"
-import type { Transcript } from "../types.js"
+import type { ScanProgress, Transcript } from "../types.js"
 import { lines, record, str, Turns, timestamp } from "./jsonl.js"
 
 function workspace(uris: unknown, scope: ScopeEntry[]) {
@@ -38,7 +38,8 @@ async function* summaries(home: string, selected?: string) {
     let conversations: Record<string, unknown>
     try {
       const limit = 32 * 1024 * 1024
-      if ((await file.stat()).size > limit) return
+      if ((await file.stat()).size > limit)
+        throw new Error("Oversized metadata")
       const chunks: Buffer[] = []
       for await (const chunk of file.createReadStream({
         autoClose: false,
@@ -46,7 +47,7 @@ async function* summaries(home: string, selected?: string) {
       }))
         chunks.push(chunk)
       const bytes = Buffer.concat(chunks)
-      if (bytes.length > limit) return
+      if (bytes.length > limit) throw new Error("Oversized metadata")
       conversations = record(JSON.parse(bytes.toString()).conversations)
     } finally {
       await file.close()
@@ -63,7 +64,7 @@ async function* summaries(home: string, selected?: string) {
     }
     return
   }
-  if (!stat.isFile()) return
+  if (!stat.isFile()) throw new Error("Invalid summaries file")
   const db = new DatabaseSync(path, { readOnly: true })
   try {
     const columns = new Set(
@@ -82,7 +83,7 @@ async function* summaries(home: string, selected?: string) {
         "non_top_level",
       ].every((name) => columns.has(name))
     )
-      return
+      throw new Error("Unsupported summaries schema")
     const query =
       db.prepare(`SELECT conversation_id, workspace_uris, title, last_modified_time
       FROM conversation_summaries
@@ -127,8 +128,11 @@ async function readTurns(brain: string, id: string, scan: boolean) {
   // Scope comes from metadata. Oversized tool records can safely be skipped.
   const budget = { remaining: 64 * 1024 * 1024, mtimeMs: 0 }
   for (const path of await transcripts(brain, id)) {
-    if (budget.remaining <= 0) break
-    for await (const step of lines(brain, path, budget)) {
+    if (budget.remaining <= 0) {
+      turns.skip()
+      break
+    }
+    for await (const step of lines(brain, path, budget, turns)) {
       const { source, type } = step
       latest = Math.max(latest, timestamp(step.created_at))
       if (
@@ -162,6 +166,7 @@ export async function antigravity(
   ],
   scope: ScopeEntry[],
   locator?: string,
+  progress?: ScanProgress,
 ): Promise<Transcript[]> {
   const selected = locator?.slice("antigravity:".length)
   if (
@@ -193,7 +198,10 @@ export async function antigravity(
           )
           if (!cwd) continue
           const data = await readTurns(brain, id, !selected)
-          if (!data) continue
+          if (!data) {
+            if (progress) progress.skippedCount++
+            continue
+          }
           const { turns, updated } = data
           const modified = str(row.last_modified_time)
             .replace(" ", "T")
@@ -209,15 +217,18 @@ export async function antigravity(
             cwd,
             title: str(row.title) || turns.firstUser || id,
             updatedAt,
+            coverage: turns.coverage,
             messageCount: turns.count,
             messages: turns.messages,
           })
         } catch {
-          // A missing transcript or malformed URI list affects only this row.
+          if (progress) progress.skippedCount++
         }
       }
-    } catch {
-      // Each installation is optional and may have an incompatible database.
+      if (progress) progress.available = true
+    } catch (error) {
+      if (progress && (error as NodeJS.ErrnoException).code !== "ENOENT")
+        progress.skippedCount++
     }
   }
   return [...results.values()]

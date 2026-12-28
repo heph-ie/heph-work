@@ -1,10 +1,10 @@
 import { realpath } from "node:fs/promises"
 import { sep } from "node:path"
+import { resolveGitToplevel } from "@heph/node-kit/git"
 import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
 import { z } from "zod"
 import { getUnifiedDiffForTop } from "./diff.js"
 import * as actions from "./git-actions.js"
-import { runGit } from "./git-exec.js"
 
 // Managed worktrees retain the original branch point even after local commits.
 async function defaultBase(ctx: HephHostContext, top: string) {
@@ -40,9 +40,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     method: "worktree.diff",
     handler: async (raw) => {
       const { worktreePath, baseRef } = diffInput.parse(raw)
-      const top = (
-        await runGit(worktreePath, ["rev-parse", "--show-toplevel"])
-      ).stdout.replace(/\r?\n$/, "")
+      const top = await resolveGitToplevel(worktreePath)
       return getUnifiedDiffForTop(top, baseRef ?? (await defaultBase(ctx, top)))
     },
   })

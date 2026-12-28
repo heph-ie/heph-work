@@ -29,9 +29,19 @@ export default defineHostPlugin((ctx) => {
           .object({ rootPath: z.string() })
           .parse(result).rootPath
       } catch (error) {
+        if (typeof error === "object" && error && "code" in error) {
+          if (error.code === "WORKSPACE_NOT_FOUND") return listInstalledSkills()
+          throw error
+        }
+        // Older hosts return plain errors for both missing workspaces and invalid threads.
+        const workspaces = z
+          .array(z.object({ id: z.string() }))
+          .safeParse(
+            await ctx.rpc.dispatch("workspace.list", {}).catch(() => undefined),
+          )
         if (
-          error instanceof Error &&
-          error.message === `workspace ${workspaceId} not found`
+          workspaces.success &&
+          !workspaces.data.some((w) => w.id === workspaceId)
         )
           return listInstalledSkills()
         throw error

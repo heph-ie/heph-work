@@ -1,10 +1,12 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PathWriteLock } from "@heph/kernel"
+import * as git from "@heph/node-kit/git"
 import type { HephHostContext, RpcMethodSpec } from "@heph/plugin-sdk/host"
 import { afterEach, expect, it, vi } from "vitest"
-import * as git from "./git-exec.js"
+import { getUnifiedDiffForTop } from "./diff.js"
 import register from "./host.js"
 
 const dirs: string[] = []
@@ -102,4 +104,19 @@ it("rejects a source advanced by a queued writer even without an explicit SHA", 
     sourceSha: await sha(child),
   })
   expect(await sha(main)).toBe(base)
+})
+
+it("filters committed child blobs against the branch point and never stores oversized new files", async () => {
+  const { child, runGit } = await fixture()
+  await writeFile(join(child, "committed"), "123456")
+  await runGit(child, ["add", "committed"])
+  await runGit(child, ["commit", "-m", "large"])
+  await writeFile(join(child, "untracked"), "abcdef")
+  await writeFile(join(child, "small"), "ok")
+  const diff = await getUnifiedDiffForTop(child, "main", { maxFileBytes: 5 })
+  expect(diff).toContain("small")
+  expect(diff).not.toContain("committed")
+  expect(diff).not.toContain("untracked")
+  const oid = (await runGit(child, ["hash-object", "untracked"])).stdout.trim()
+  await expect(runGit(child, ["cat-file", "-e", oid])).rejects.toThrow()
 })

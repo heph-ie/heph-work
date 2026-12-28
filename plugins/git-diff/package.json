@@ -9,6 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@heph/node-kit": "workspace:*",
     "@heph/plugin-sdk": "workspace:*",
     "@pierre/diffs": "^1.7.3",
     "zod": "^3.24.2"

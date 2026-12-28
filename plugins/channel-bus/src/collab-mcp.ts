@@ -9,6 +9,7 @@ import {
   type PermissionPolicy,
 } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
+import { z } from "zod"
 import type {
   ChannelWorktreeHost,
   SteeringSnapshot,
@@ -111,125 +112,82 @@ export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
     "Non-blocking snapshot of mid-turn Live Steering notes submitted by the human, plus the number of queued follow-up messages.",
 }
 
-/** Loose JSON schemas advertised to CLI agents by the stdio bridge. */
-export const COLLAB_TOOL_INPUT_SCHEMAS: Record<CollabToolName, object> = {
-  list_team_agents: { type: "object", properties: {} },
-  delegate_task: {
-    type: "object",
-    properties: {
-      targetAgent: { type: "string" },
-      task: { type: "string" },
-      title: { type: "string" },
-      isolation: { type: "string", enum: ["shared", "worktree"] },
-      mode: { type: "string", enum: ["async", "wait"] },
-      timeoutMs: { type: "number" },
-      permissionPolicy: {
-        type: "string",
-        enum: ["readonly", "ask", "accept_edits", "full_access", "inherit"],
-      },
-      relayNote: { type: "string" },
-      includeReferenceContext: { type: "boolean" },
-      clientRequestId: { type: "string" },
-    },
-    required: ["targetAgent", "task"],
-  },
-  task_status: {
-    type: "object",
-    properties: {
-      taskId: { type: "string" },
-    },
-    required: ["taskId"],
-  },
-  task_send: {
-    type: "object",
-    properties: {
-      childThreadId: { type: "string" },
-      message: { type: "string" },
-      mode: { type: "string", enum: ["steer", "queue", "auto"] },
-    },
-    required: ["childThreadId", "message"],
-  },
-  task_cancel: {
-    type: "object",
-    properties: {
-      taskId: { type: "string" },
-      reason: { type: "string" },
-    },
-    required: ["taskId"],
-  },
-  thread_read: {
-    type: "object",
-    properties: {
-      threadId: { type: "string" },
-      messageId: { type: "string" },
-      afterSequence: { type: "number" },
-      limit: { type: "number" },
-      textOffset: { type: "number" },
-      maxBytes: { type: "number" },
-    },
-  },
-  pending_request: {
-    type: "object",
-    properties: {
-      action: { type: "string", enum: ["read", "respond"] },
-      childThreadId: { type: "string" },
-      questionId: { type: "string" },
-      answer: { type: "string" },
-    },
-    required: ["action", "childThreadId", "questionId"],
-  },
-  ask_parent: {
-    type: "object",
-    properties: {
-      question: { type: "string" },
-      options: {
-        type: "array",
-        items: {
-          anyOf: [
-            { type: "string" },
-            {
-              type: "object",
-              properties: {
-                label: { type: "string" },
-                value: { type: "string" },
-                description: { type: "string" },
-              },
-              required: ["label"],
-            },
-          ],
-        },
-      },
-      context: {},
-    },
-    required: ["question"],
-  },
-  ask_human_gate: {
-    type: "object",
-    properties: {
-      question: { type: "string" },
-      title: { type: "string" },
-      options: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: { id: { type: "string" }, label: { type: "string" } },
-        },
-      },
-      context: {},
-    },
-    required: ["question"],
-  },
-  thread_post_artifact: {
-    type: "object",
-    properties: {
-      title: { type: "string" },
-      kind: { type: "string" },
-      uri: { type: "string" },
-      body: { type: "string" },
-    },
-    required: ["title"],
-  },
-  check_user_feedback: { type: "object", properties: {} },
+const nonblank = z.string().regex(/\S/, "must be a non-empty string")
+const inputs = {
+  list_team_agents: z.object({}),
+  delegate_task: z.object({
+    targetAgent: nonblank,
+    task: nonblank,
+    title: nonblank.optional(),
+    isolation: z.enum(["shared", "worktree"]).optional(),
+    mode: z.enum(["async", "wait"]).optional(),
+    timeoutMs: z.number().optional(),
+    permissionPolicy: z
+      .enum(["readonly", "ask", "accept_edits", "full_access", "inherit"])
+      .optional(),
+    relayNote: z.string().optional(),
+    includeReferenceContext: z.boolean().optional(),
+    clientRequestId: nonblank.optional(),
+  }),
+  task_status: z.object({ taskId: nonblank }),
+  task_send: z.object({
+    childThreadId: nonblank,
+    message: nonblank,
+    mode: z.enum(["steer", "queue", "auto"]).optional(),
+  }),
+  task_cancel: z.object({ taskId: nonblank, reason: z.string().optional() }),
+  thread_read: z.object({
+    threadId: nonblank.optional(),
+    messageId: nonblank.optional(),
+    afterSequence: z.number().optional(),
+    limit: z.number().optional(),
+    textOffset: z.number().optional(),
+    maxBytes: z.number().optional(),
+  }),
+  pending_request: z.object({
+    action: z.enum(["read", "respond"]),
+    childThreadId: nonblank,
+    questionId: nonblank,
+    answer: nonblank.optional(),
+  }),
+  ask_parent: z.object({
+    question: nonblank,
+    options: z.array(GateOptionSchema).optional(),
+    context: z.unknown().optional(),
+  }),
+  ask_human_gate: z.object({
+    question: nonblank,
+    title: z.string().optional(),
+    options: z
+      .array(
+        z.looseObject({
+          id: z.string().optional(),
+          label: z.string().optional(),
+        }),
+      )
+      .optional(),
+    context: z.unknown().optional(),
+  }),
+  thread_post_artifact: z.object({
+    title: nonblank,
+    kind: z.string().optional(),
+    uri: z.string().optional(),
+    body: z.string().optional(),
+  }),
+  check_user_feedback: z.object({}),
+} satisfies Record<CollabToolName, z.ZodObject>
+
+export const COLLAB_TOOL_INPUT_SCHEMAS = Object.fromEntries(
+  Object.entries(inputs).map(([name, schema]) => {
+    const { $schema, ...inputSchema } = z.toJSONSchema(schema, { io: "input" })
+    return [name, inputSchema]
+  }),
+) as Record<CollabToolName, object>
+
+function parseInput<T extends z.ZodObject>(schema: T, params: unknown) {
+  const result = schema.safeParse(params)
+  if (!result.success) throw new Error(z.prettifyError(result.error))
+  return result.data
 }
 
 /**
@@ -345,70 +303,6 @@ export type CollabToolHandler = (
   ctx: CollabSessionContext,
   params: unknown,
 ) => Promise<unknown>
-
-function asRecord(params: unknown): Record<string, unknown> {
-  if (typeof params !== "object" || params === null) {
-    throw new Error("tool params must be an object")
-  }
-  return params as Record<string, unknown>
-}
-
-function requireString(params: Record<string, unknown>, key: string): string {
-  const value = params[key]
-  if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`tool param "${key}" must be a non-empty string`)
-  }
-  return value
-}
-
-function optionalString(
-  params: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const value = params[key]
-  if (value === undefined) return undefined
-  if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`tool param "${key}" must be a non-empty string`)
-  }
-  return value
-}
-
-function optionalRawString(
-  params: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const value = params[key]
-  if (value === undefined) return undefined
-  if (typeof value !== "string") {
-    throw new Error(`tool param "${key}" must be a string`)
-  }
-  return value
-}
-
-function optionalEnum<const T extends string>(
-  params: Record<string, unknown>,
-  key: string,
-  allowed: readonly T[],
-): T | undefined {
-  const value = params[key]
-  if (value === undefined) return undefined
-  if (typeof value !== "string" || !allowed.includes(value as T)) {
-    throw new Error(`tool param "${key}" must be one of: ${allowed.join(", ")}`)
-  }
-  return value as T
-}
-
-function optionalFiniteNumber(
-  params: Record<string, unknown>,
-  key: string,
-): number | undefined {
-  const value = params[key]
-  if (value === undefined) return undefined
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error(`tool param "${key}" must be a finite number`)
-  }
-  return value
-}
 
 function requireLead(ctx: CollabSessionContext, tool: CollabToolName): void {
   if (ctx.isSubagent) {
@@ -573,50 +467,18 @@ async function delegateTask(
 ): Promise<unknown> {
   requireLead(ctx, "delegate_task")
   const turnId = requireActiveTurnId(ctx, "delegate_task")
-  const record = asRecord(params)
-  const targetAgent = requireString(record, "targetAgent")
-  const task = requireString(record, "task")
-  const title = optionalString(record, "title")
-  const isolation = optionalEnum(record, "isolation", ["shared", "worktree"])
-  const mode = optionalEnum(record, "mode", ["async", "wait"])
-  const rawTimeout = optionalFiniteNumber(record, "timeoutMs")
+  const record = parseInput(inputs.delegate_task, params)
+  const { timeoutMs: rawTimeout, ...args } = record
   const timeoutMs =
     rawTimeout !== undefined
       ? Math.max(0, Math.min(Math.trunc(rawTimeout), MAX_WAIT_TIMEOUT_MS))
       : undefined
-  const permissionPolicy = optionalEnum(record, "permissionPolicy", [
-    "readonly",
-    "ask",
-    "accept_edits",
-    "full_access",
-    "inherit",
-  ])
-  const relayNote = optionalRawString(record, "relayNote")
-  const includeReferenceContext = record.includeReferenceContext
-  if (
-    includeReferenceContext !== undefined &&
-    typeof includeReferenceContext !== "boolean"
-  ) {
-    throw new Error('tool param "includeReferenceContext" must be a boolean')
-  }
-  const clientRequestId = optionalString(record, "clientRequestId")
-
   return deps.engine.delegateTask({
     parentThreadId: ctx.threadId,
     parentTurnId: turnId,
     parentAgentProfileId: ctx.agentProfileId,
-    targetAgent,
-    task,
-    ...(title !== undefined ? { title } : {}),
-    ...(isolation !== undefined ? { isolation } : {}),
-    ...(mode !== undefined ? { mode } : {}),
+    ...args,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(permissionPolicy !== undefined ? { permissionPolicy } : {}),
-    ...(relayNote !== undefined ? { relayNote } : {}),
-    ...(includeReferenceContext !== undefined
-      ? { includeReferenceContext }
-      : {}),
-    ...(clientRequestId !== undefined ? { clientRequestId } : {}),
   })
 }
 
@@ -626,8 +488,8 @@ async function taskStatus(
   params: unknown,
 ): Promise<unknown> {
   requireLead(ctx, "task_status")
-  const record = asRecord(params)
-  const taskId = requireString(record, "taskId")
+  const record = parseInput(inputs.task_status, params)
+  const taskId = record.taskId
   return deps.engine.getDelegatedTaskView(ctx.threadId, taskId)
 }
 
@@ -638,10 +500,10 @@ async function taskSend(
 ): Promise<unknown> {
   requireLead(ctx, "task_send")
   requireActiveTurnId(ctx, "task_send")
-  const record = asRecord(params)
-  const childThreadId = requireString(record, "childThreadId")
-  const message = requireString(record, "message")
-  const mode = optionalEnum(record, "mode", ["steer", "queue", "auto"])
+  const record = parseInput(inputs.task_send, params)
+  const childThreadId = record.childThreadId
+  const message = record.message
+  const mode = record.mode
 
   requireOwnedChildTask(deps, ctx.threadId, childThreadId)
 
@@ -671,9 +533,9 @@ async function taskCancel(
 ): Promise<unknown> {
   requireLead(ctx, "task_cancel")
   requireActiveTurnId(ctx, "task_cancel")
-  const record = asRecord(params)
-  const taskId = requireString(record, "taskId")
-  const reason = optionalRawString(record, "reason")
+  const record = parseInput(inputs.task_cancel, params)
+  const taskId = record.taskId
+  const reason = record.reason
   return deps.engine.cancelDelegatedTask({
     parentThreadId: ctx.threadId,
     taskId,
@@ -686,23 +548,23 @@ async function threadRead(
   ctx: CollabSessionContext,
   params: unknown,
 ): Promise<unknown> {
-  const record = asRecord(params)
-  const targetThreadId = optionalString(record, "threadId") ?? ctx.threadId
-  const messageId = optionalString(record, "messageId")
-  const rawAfterSequence = optionalFiniteNumber(record, "afterSequence")
+  const record = parseInput(inputs.thread_read, params)
+  const targetThreadId = record.threadId ?? ctx.threadId
+  const messageId = record.messageId
+  const rawAfterSequence = record.afterSequence
   const afterSequence =
     rawAfterSequence !== undefined
       ? Math.max(0, Math.trunc(rawAfterSequence))
       : 0
-  const rawLimit = optionalFiniteNumber(record, "limit")
+  const rawLimit = record.limit
   const limit =
     rawLimit !== undefined
       ? Math.max(1, Math.min(Math.trunc(rawLimit), MAX_THREAD_READ_LIMIT))
       : DEFAULT_THREAD_READ_LIMIT
-  const rawTextOffset = optionalFiniteNumber(record, "textOffset")
+  const rawTextOffset = record.textOffset
   const textOffset =
     rawTextOffset !== undefined ? Math.max(0, Math.trunc(rawTextOffset)) : 0
-  const rawMaxBytes = optionalFiniteNumber(record, "maxBytes")
+  const rawMaxBytes = record.maxBytes
   const maxBytes =
     rawMaxBytes !== undefined
       ? Math.max(1, Math.min(Math.trunc(rawMaxBytes), MCP_RESULT_MAX_BYTES))
@@ -797,14 +659,8 @@ async function pendingRequest(
   params: unknown,
 ): Promise<unknown> {
   requireLead(ctx, "pending_request")
-  const record = asRecord(params)
-  const action = optionalEnum(record, "action", ["read", "respond"])
-  if (!action) {
-    throw new Error('tool param "action" must be "read" or "respond"')
-  }
-  const childThreadId = requireString(record, "childThreadId")
-  const questionId = requireString(record, "questionId")
-
+  const record = parseInput(inputs.pending_request, params)
+  const { action, childThreadId, questionId } = record
   requireOwnedChildTask(deps, ctx.threadId, childThreadId)
 
   const question = deps.store.delegatedQuestions.get(questionId)
@@ -839,7 +695,9 @@ async function pendingRequest(
   }
 
   requireActiveTurnId(ctx, "pending_request")
-  const answer = requireString(record, "answer")
+  const { answer } = record
+  if (answer === undefined)
+    throw new Error('tool param "answer" is required to respond')
   const answered = deps.engine.answerDelegatedQuestion({
     questionId,
     answer,
@@ -862,15 +720,9 @@ async function askParent(
 ): Promise<unknown> {
   requireSubagent(ctx, "ask_parent")
   const turnId = requireActiveTurnId(ctx, "ask_parent")
-  const record = asRecord(params)
-  const question = requireString(record, "question")
-  let options: GateOption[] | undefined
-  if (record.options !== undefined) {
-    if (!Array.isArray(record.options)) {
-      throw new Error('tool param "options" must be an array')
-    }
-    options = record.options.map((item) => GateOptionSchema.parse(item))
-  }
+  const record = parseInput(inputs.ask_parent, params)
+  const question = record.question
+  const { options } = record
   return deps.engine.askParentQuestion({
     childThreadId: ctx.threadId,
     childTurnId: turnId,
@@ -886,8 +738,8 @@ async function askHumanGate(
   params: unknown,
 ): Promise<unknown> {
   const turnId = requireActiveTurnId(ctx, "ask_human_gate")
-  const record = asRecord(params)
-  const question = requireString(record, "question")
+  const record = parseInput(inputs.ask_human_gate, params)
+  const question = record.question
   const title =
     typeof record.title === "string" && record.title.trim() !== ""
       ? record.title
@@ -901,7 +753,7 @@ async function askHumanGate(
     title,
     payload: {
       question,
-      ...(Array.isArray(record.options) ? { options: record.options } : {}),
+      ...(record.options !== undefined ? { options: record.options } : {}),
       ...(record.context !== undefined ? { context: record.context } : {}),
     },
   })
@@ -922,11 +774,11 @@ async function postArtifact(
   params: unknown,
 ): Promise<unknown> {
   const turnId = requireActiveTurnId(ctx, "thread_post_artifact")
-  const record = asRecord(params)
-  const title = requireString(record, "title")
-  const body = typeof record.body === "string" ? record.body : undefined
+  const record = parseInput(inputs.thread_post_artifact, params)
+  const title = record.title
+  const body = record.body
   let uri: string
-  if (typeof record.uri === "string" && record.uri !== "") {
+  if (record.uri) {
     uri = record.uri
   } else if (body !== undefined) {
     uri = `memo:${title}`
@@ -947,7 +799,7 @@ async function postArtifact(
     workspaceId: thread.workspaceId,
     threadId: thread.id,
     turnId,
-    kind: typeof record.kind === "string" ? record.kind : "artifact",
+    kind: record.kind ?? "artifact",
     label: title,
     uri,
     ...(body !== undefined ? { metadata: { body } } : {}),
@@ -986,7 +838,10 @@ export function createCollabMcpHandlers(
   deps: CollabMcpDeps,
 ): Record<CollabToolName, CollabToolHandler> {
   return {
-    list_team_agents: (ctx) => listTeamAgents(deps, ctx),
+    list_team_agents: async (ctx, params) => {
+      parseInput(inputs.list_team_agents, params)
+      return listTeamAgents(deps, ctx)
+    },
     delegate_task: (ctx, params) => delegateTask(deps, ctx, params),
     task_status: (ctx, params) => taskStatus(deps, ctx, params),
     task_send: (ctx, params) => taskSend(deps, ctx, params),
@@ -996,7 +851,10 @@ export function createCollabMcpHandlers(
     ask_parent: (ctx, params) => askParent(deps, ctx, params),
     ask_human_gate: (ctx, params) => askHumanGate(deps, ctx, params),
     thread_post_artifact: (ctx, params) => postArtifact(deps, ctx, params),
-    check_user_feedback: (ctx) => Promise.resolve(checkUserFeedback(deps, ctx)),
+    check_user_feedback: async (ctx, params) => {
+      parseInput(inputs.check_user_feedback, params)
+      return checkUserFeedback(deps, ctx)
+    },
   }
 }
 

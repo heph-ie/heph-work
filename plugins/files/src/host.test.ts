@@ -199,3 +199,39 @@ it("closes a descriptor that differs from the expected inode", async () => {
   })
   expect(file.fd).toBe(-1)
 })
+
+it("does not expose ignored files when the Git index is corrupt", async () => {
+  const { call, rootPath } = fixture()
+  execFileSync("git", ["init", "-q"], { cwd: rootPath })
+  writeFileSync(path.join(rootPath, ".gitignore"), "f10.ts\n")
+  writeFileSync(path.join(rootPath, ".git/index"), "broken")
+  await expect(call("listFiles", { query: "f10" })).rejects.toThrow(
+    "git ls-files failed",
+  )
+})
+
+it("rejects a swapped directory even if the symlink stays inside the root", async () => {
+  const { rootPath } = fixture()
+  const source = path.join(rootPath, "src")
+  const moved = path.join(rootPath, "moved")
+  const file = await open(path.join(source, "f.ts"))
+  vi.mocked(open).mockResolvedValueOnce(file)
+  const pending = openRegularFile(rootPath, "src/f.ts")
+  renameSync(source, moved)
+  symlinkSync(moved, source, "dir")
+  try {
+    await expect(pending).rejects.toMatchObject({ code: "EACCES" })
+    expect(file.fd).toBe(-1)
+  } finally {
+    await file.close()
+  }
+})
+
+it("fails closed when a damaged .git directory prevents discovery", async () => {
+  const { call, rootPath } = fixture()
+  mkdirSync(path.join(rootPath, ".git"))
+  writeFileSync(path.join(rootPath, ".gitignore"), "f10.ts\n")
+  await expect(call("listFiles", { query: "f10" })).rejects.toThrow(
+    "git ls-files failed",
+  )
+})

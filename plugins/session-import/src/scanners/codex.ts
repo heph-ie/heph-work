@@ -2,7 +2,7 @@ import { lstat, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { matchesScope, type ScopeEntry } from "../scope.js"
-import type { Transcript } from "../types.js"
+import type { ScanProgress, Transcript } from "../types.js"
 import {
   content,
   files,
@@ -44,6 +44,7 @@ export async function codex(
   dir: string | undefined,
   scope: ScopeEntry[],
   locator?: string,
+  progress?: ScanProgress,
 ) {
   const root = path.resolve(dir ?? path.join(homedir(), ".codex/sessions"))
   const parent = path.dirname(root)
@@ -51,7 +52,9 @@ export async function codex(
   const result: Transcript[] = []
   for (const base of new Set([root, path.join(parent, "archived_sessions")])) {
     if (!(await lstat(base).catch(() => undefined))?.isDirectory()) continue
-    const candidates = locator ? [locator] : files(base, pattern, 4)
+    const candidates = locator
+      ? [locator]
+      : files(base, pattern, 4, undefined, progress)
     for await (const name of candidates) {
       if (!pattern.test(name)) continue
       try {
@@ -65,6 +68,7 @@ export async function codex(
           base,
           name,
           locator ? "import" : "scan",
+          turns,
         )) {
           const payload = record(row.payload)
           if (row.type === "session_meta") {
@@ -104,12 +108,19 @@ export async function codex(
           kind = str(row.type)
           turns.add(role, body)
         }
-        if (!turns.count || !matchesScope(cwd, scope)) continue
+        if (cwd && !matchesScope(cwd, scope)) continue
+        if (!turns.count || !cwd) {
+          if (progress) progress.skippedCount++
+          continue
+        }
         id ||=
           path
             .basename(name)
             .match(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i)?.[0] ?? ""
-        if (!id) continue
+        if (!id) {
+          if (progress) progress.skippedCount++
+          continue
+        }
         result.push({
           source: "codex",
           locator: name,
@@ -119,11 +130,12 @@ export async function codex(
           updatedAt: new Date(
             updated || (await stat(name)).mtimeMs,
           ).toISOString(),
+          coverage: turns.coverage,
           messageCount: turns.count,
           messages: turns.messages,
         })
       } catch {
-        /* Ignore unreadable, truncated or unsupported rollouts. */
+        if (progress) progress.skippedCount++
       }
     }
   }

@@ -5,7 +5,13 @@ import { claude } from "./scanners/claude.js"
 import { codex } from "./scanners/codex.js"
 import { openCode } from "./scanners/opencode.js"
 import { canonical, type ScopeEntry, scopeRoot } from "./scope.js"
-import type { ImportResult } from "./types.js"
+import type {
+  ImportResult,
+  ScanProgress,
+  SessionSource,
+  Transcript,
+  TranscriptCoverage,
+} from "./types.js"
 
 const text = z.string().min(1)
 const project = z.object({
@@ -25,8 +31,34 @@ function homes(input: z.infer<typeof project>) {
 }
 const scan = project.extend({ limit: z.number().int().positive().optional() })
 const selection = project.extend({ items: z.array(z.unknown()).min(1) })
+interface SessionScanner {
+  source: SessionSource
+  read: (
+    input: z.infer<typeof project>,
+    scope: ScopeEntry[],
+    locator?: string,
+    progress?: ScanProgress,
+  ) => Promise<Transcript[]> | Transcript[]
+}
+
+const scanners: SessionScanner[] = [
+  {
+    source: "claude",
+    read: (input, ...args) => claude(input.claudeDir, ...args),
+  },
+  { source: "codex", read: (input, ...args) => codex(input.codexDir, ...args) },
+  {
+    source: "opencode",
+    read: (input, ...args) => openCode(input.opencodeDbPath, ...args),
+  },
+  {
+    source: "antigravity",
+    read: (input, ...args) => antigravity(homes(input), ...args),
+  },
+]
+
 const selectedItem = z.object({
-  source: z.enum(["claude", "codex", "opencode", "antigravity"]),
+  source: text,
   locator: text,
   externalSessionId: text.optional(),
 })
@@ -133,14 +165,24 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       const input = scan.parse(raw)
       const target = await resolveProject(ctx, input)
       const { workspaceId, scopePaths } = target
-      const rows = (
-        await Promise.all([
-          claude(input.claudeDir, scopePaths),
-          codex(input.codexDir, scopePaths),
-          openCode(input.opencodeDbPath, scopePaths),
-          antigravity(homes(input), scopePaths),
-        ])
-      ).flat()
+      const scans = await Promise.all(
+        scanners.map(async ({ source, read }) => {
+          const progress: ScanProgress = { available: false, skippedCount: 0 }
+          const rows = await read(input, scopePaths, undefined, progress)
+          const skippedCount = rows.reduce(
+            (total, row) => total + row.coverage.skippedCount,
+            progress.skippedCount,
+          )
+          const status: TranscriptCoverage["status"] = !progress.available
+            ? "unavailable"
+            : skippedCount
+              ? "partial"
+              : "ok"
+          return { rows, provider: { source, status, skippedCount } }
+        }),
+      )
+      const rows = scans.flatMap((scan) => scan.rows)
+      const providers = scans.map((scan) => scan.provider)
       const ledger = await reconcile(ctx, workspaceId)
       const seen = new Set<string>()
       const sessions = []
@@ -162,7 +204,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
         })
         if (sessions.length === input.limit) break
       }
-      return { ...target, sessions }
+      return { ...target, sessions, providers }
     },
   })
   ctx.rpc.register({
@@ -179,7 +221,10 @@ export default defineHostPlugin((ctx: HephHostContext) => {
         let skipped = 0
         for (const rawItem of input.items) {
           const parsed = selectedItem.safeParse(rawItem)
-          if (!parsed.success) {
+          const scanner =
+            parsed.success &&
+            scanners.find((s) => s.source === parsed.data.source)
+          if (!parsed.success || !scanner) {
             const invalid = rawItem as Partial<{
               source: string
               locator: string
@@ -193,16 +238,10 @@ export default defineHostPlugin((ctx: HephHostContext) => {
             continue
           }
           const item = parsed.data
-          const { source, locator } = item
+          const { source } = scanner
+          const { locator } = item
           try {
-            const [row] =
-              source === "claude"
-                ? await claude(input.claudeDir, scopePaths, locator)
-                : source === "codex"
-                  ? await codex(input.codexDir, scopePaths, locator)
-                  : source === "antigravity"
-                    ? await antigravity(homes(input), scopePaths, locator)
-                    : openCode(input.opencodeDbPath, scopePaths, locator)
+            const [row] = await scanner.read(input, scopePaths, locator)
             const scope = row && scopeRoot(row.cwd, scopePaths)
             if (
               !row?.messages.length ||

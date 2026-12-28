@@ -1,6 +1,6 @@
 import { lstat, realpath } from "node:fs/promises"
 import { join, win32 } from "node:path"
-import { runGit } from "./git-exec.js"
+import { getGitStatus, resolveGitToplevel, runGit } from "@heph/node-kit/git"
 
 interface Target {
   worktreePath: string
@@ -10,10 +10,8 @@ interface Selection extends Target {
 }
 
 export async function requireRoot(dir: string) {
-  const top = (
-    await runGit(dir, ["rev-parse", "--show-toplevel"])
-  ).stdout.replace(/\r?\n$/, "")
-  if (!top || (await realpath(dir)) !== (await realpath(top)))
+  const top = await resolveGitToplevel(dir)
+  if ((await realpath(dir)) !== top)
     throw new Error("Expected a Git worktree root")
   return top
 }
@@ -42,17 +40,6 @@ async function validatePaths(dir: string, paths: string[]) {
       if (stat?.isSymbolicLink()) throw new Error("Symlink traversal")
     }
   }
-}
-
-async function changes(dir: string) {
-  const { stdout } = await runGit(dir, [
-    "status",
-    "--porcelain=v1",
-    "--no-renames",
-    "-uall",
-    "-z",
-  ])
-  return stdout.split("\0").filter(Boolean)
 }
 
 export async function stage({ worktreePath: dir, paths = [] }: Selection) {
@@ -88,14 +75,8 @@ export async function discard({
 }: Target & { paths: string[] }) {
   if (!paths.length) throw new Error("Select files to discard")
   await validatePaths(dir, paths)
-  const rows = await changes(dir)
-  const untracked = rows
-    .filter((row) => row.startsWith("?? "))
-    .map((row) => row.slice(3))
-  const unstaged = rows
-    .filter((row) => row[1] !== " " && row[1] !== "?")
-    .map((row) => row.slice(3))
-  const tracked = paths.filter((p) => unstaged.includes(p))
+  const { unstaged, untracked } = await getGitStatus(dir)
+  const tracked = paths.filter((p) => unstaged.some((file) => file.path === p))
   const remove = paths.filter((p) => untracked.includes(p))
   if (paths.some((p) => !tracked.includes(p) && !remove.includes(p)))
     throw new Error("Expected changed files")
@@ -237,7 +218,7 @@ export async function merge(
         "--",
       ])
     }
-    if ((await changes(main)).length)
+    if ((await getGitStatus(main)).dirty)
       throw new Error("Main worktree has local changes")
     if (result.targetBranch !== current) await checkout(result.targetBranch)
     let integratedSha: string
@@ -255,10 +236,7 @@ export async function merge(
             ]),
         sourceSha,
       ])
-      if (
-        squash &&
-        (await changes(main)).some((row) => row[0] !== " " && row[0] !== "?")
-      )
+      if (squash && (await getGitStatus(main)).staged.length)
         await runGit(main, ["commit", "-m", `Squash merge ${mergedBranch}`])
       integratedSha = await head(main)
     } catch (err) {
@@ -267,7 +245,7 @@ export async function merge(
       ).stdout
         .split("\0")
         .filter(Boolean)
-      if (result.conflicts.length || (await changes(main)).length) {
+      if (result.conflicts.length || (await getGitStatus(main)).dirty) {
         await runGit(
           main,
           squash ? ["reset", "--merge", "HEAD"] : ["merge", "--abort"],

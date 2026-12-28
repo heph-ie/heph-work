@@ -2,7 +2,7 @@ import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { matchesScope, type ScopeEntry } from "../scope.js"
-import type { Transcript } from "../types.js"
+import type { ScanProgress, Transcript } from "../types.js"
 import {
   content,
   files,
@@ -17,13 +17,16 @@ export async function claude(
   dir: string | undefined,
   scope: ScopeEntry[],
   locator?: string,
+  progress?: ScanProgress,
 ) {
   const root = path.resolve(dir ?? path.join(homedir(), ".claude/projects"))
   // Try encoded buckets first. Subdirectories and aliases can have other encodings.
   const buckets = new Set(
     scope.map((p) => p.path.replace(/[^a-zA-Z0-9]/g, "-")),
   )
-  const candidates = locator ? [locator] : files(root, /\.jsonl$/, 1, buckets)
+  const candidates = locator
+    ? [locator]
+    : files(root, /\.jsonl$/, 1, buckets, progress)
   const result: Transcript[] = []
   candidate: for await (const name of candidates) {
     if (!name.endsWith(".jsonl")) continue
@@ -36,7 +39,7 @@ export async function claude(
       const turns = new Turns(!locator)
       // Scope validation must reach EOF, including metadata and sidechains.
       const checked = new Set<string>()
-      for await (const row of lines(root, name, "validate")) {
+      for await (const row of lines(root, name, "validate", turns)) {
         const directory = typeof row.cwd === "string" ? row.cwd : ""
         if (directory && !checked.has(directory)) {
           if (!matchesScope(directory, scope)) continue candidate
@@ -53,7 +56,10 @@ export async function claude(
         if (role === "user" || role === "assistant")
           turns.add(role, content(msg.content ?? row.content))
       }
-      if (!turns.count || !matchesScope(cwd, scope)) continue
+      if (!turns.count || !matchesScope(cwd, scope)) {
+        if (progress) progress.skippedCount++
+        continue
+      }
       id ||= path.basename(name, ".jsonl")
       result.push({
         source: "claude",
@@ -64,11 +70,12 @@ export async function claude(
         updatedAt: new Date(
           updated || (await stat(name)).mtimeMs,
         ).toISOString(),
+        coverage: turns.coverage,
         messageCount: turns.count,
         messages: turns.messages,
       })
     } catch {
-      /* A log may disappear or become unreadable during enumeration. */
+      if (progress) progress.skippedCount++
     }
   }
   return result

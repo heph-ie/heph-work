@@ -9,9 +9,14 @@ import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
 import * as actions from "./git-actions.js"
 import { WORKTREE_EFFECT, WorktreeManager } from "./worktree-manager.js"
 
+export {
+  GitError,
+  type GitOptions,
+  type GitResult,
+  runGit,
+} from "@heph/node-kit/git"
 export * from "./checkpoint.js"
 export * from "./git-actions.js"
-export * from "./git-exec.js"
 export * from "./worktree-manager.js"
 export * from "./write-lock.js"
 

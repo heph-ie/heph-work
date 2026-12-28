@@ -1,13 +1,7 @@
-import { randomUUID } from "node:crypto"
-import {
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, extname, isAbsolute, join, resolve } from "node:path"
+import { extname, isAbsolute, join, resolve } from "node:path"
+import { writeFileAtomicSync } from "@heph/node-kit/fs"
 import { BUILT_IN_PRESETS } from "./presets.js"
 
 export interface AgentPresetOverride {
@@ -30,16 +24,6 @@ export interface AcpAgentsConfigFile {
   customAgents: CustomAcpAgent[]
 }
 
-function atomicWrite(path: string, content: string) {
-  mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.${randomUUID()}.tmp`
-  try {
-    writeFileSync(tmp, content, { mode: 0o600, flag: "wx" })
-    renameSync(tmp, path)
-  } finally {
-    rmSync(tmp, { force: true })
-  }
-}
 function readOptional(path: string) {
   try {
     return readFileSync(path, "utf8")
@@ -60,7 +44,7 @@ export class AgentConfigStore {
   }
   save(config: AcpAgentsConfigFile) {
     if (!this.homeDir) throw new Error("Agent config requires a home directory")
-    atomicWrite(
+    writeFileAtomicSync(
       join(this.homeDir, "acp-agents.json"),
       `${JSON.stringify(config, null, 2)}\n`,
     )
@@ -199,7 +183,7 @@ export function writeNativeConfig(
     }
   }
   if (format === "toml") checkToml(content)
-  if (exists) atomicWrite(`${path}.bak`, old)
-  atomicWrite(path, content)
+  if (exists) writeFileAtomicSync(`${path}.bak`, old)
+  writeFileAtomicSync(path, content)
   return { path, backedUp: exists, bytes: Buffer.byteLength(content) }
 }

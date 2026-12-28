@@ -1,12 +1,18 @@
 import { randomUUID } from "node:crypto"
 import { lstatSync, realpathSync } from "node:fs"
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { mkdir, readFile } from "node:fs/promises"
 import { basename, dirname, resolve } from "node:path"
+import { writeFileAtomic } from "@heph/node-kit/fs"
+import {
+  GitError,
+  resolveGitCommonDir,
+  resolveGitToplevel,
+  runGit,
+} from "@heph/node-kit/git"
 import type { Worktree } from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
 import { status } from "./git-actions.js"
-import { GitError, runGit } from "./git-exec.js"
 import { PathWriteLock } from "./write-lock.js"
 
 export const WORKTREE_EFFECT = "worktree.remove"
@@ -67,19 +73,11 @@ function entry(path: string) {
   return lstatSync(path, { throwIfNoEntry: false })
 }
 
-async function commonDirectory(top: string) {
-  const dir = (
-    await runGit(top, ["rev-parse", "--git-common-dir"])
-  ).stdout.trim()
-  return realpathSync(resolve(top, dir))
-}
-
 const metadataLocks = new PathWriteLock()
 
 async function excludeManagedDir(common: string): Promise<void> {
   await metadataLocks.withWriteLock(common, "worktree.exclude", async () => {
     const file = resolve(common, "info", "exclude")
-    await mkdir(dirname(file), { recursive: true })
     const current = await readFile(file, "utf8").catch(
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return ""
@@ -88,13 +86,9 @@ async function excludeManagedDir(common: string): Promise<void> {
     )
     if (current.split(/\r?\n/).includes(".heph/")) return
     const separator = current === "" || current.endsWith("\n") ? "" : "\n"
-    const temp = `${file}.${randomUUID()}`
-    try {
-      await writeFile(temp, `${current + separator}.heph/\n`, { flag: "wx" })
-      await rename(temp, file)
-    } finally {
-      await rm(temp, { force: true })
-    }
+    await writeFileAtomic(file, `${current + separator}.heph/\n`, {
+      mode: 0o644,
+    })
   })
 }
 
@@ -110,9 +104,8 @@ async function canResume(
     return false
   try {
     return (
-      (await commonDirectory(path)) === common &&
-      (await runGit(path, ["rev-parse", "--show-toplevel"])).stdout.trim() ===
-        path &&
+      (await resolveGitCommonDir(path)) === common &&
+      (await resolveGitToplevel(path)) === path &&
       (
         await runGit(path, [
           "status",
@@ -182,14 +175,12 @@ export class WorktreeManager {
       if (this.activeWorktreeForTop(path)) {
         throw new Error("path already has an active worktree")
       }
-      const top = (
-        await runGit(input.repoPath, ["rev-parse", "--show-toplevel"])
-      ).stdout.trim()
+      const top = await resolveGitToplevel(input.repoPath)
       const baseRef = (
         await runGit(top, ["rev-parse", input.baseRef ?? "HEAD"])
       ).stdout.trim()
 
-      const common = await commonDirectory(top)
+      const common = await resolveGitCommonDir(top)
       await excludeManagedDir(common)
       const registered = (
         await runGit(top, ["worktree", "list", "--porcelain", "-z"])
@@ -255,7 +246,7 @@ export class WorktreeManager {
     worktreePath: string,
     options: { maxFileBytes?: number; checkpointId?: string } = {},
   ): Promise<CheckpointOutcome> {
-    const top = await this.toplevelOf(worktreePath)
+    const top = await resolveGitToplevel(worktreePath)
     const outcome = await this.locks.withWriteLock(
       top,
       "worktree.createCheckpoint",
@@ -400,8 +391,8 @@ export class WorktreeManager {
         }
         if (
           !entry(resolve(target, ".git"))?.isFile() ||
-          (await commonDirectory(target)) !==
-            (await commonDirectory(row.repoPath))
+          (await resolveGitCommonDir(target)) !==
+            (await resolveGitCommonDir(row.repoPath))
         ) {
           return {
             kind: "failed",
@@ -481,9 +472,5 @@ export class WorktreeManager {
 
   private worktreeIdForTop(top: string): string | undefined {
     return this.activeWorktreeForTop(top)?.id
-  }
-
-  private async toplevelOf(dir: string): Promise<string> {
-    return (await runGit(dir, ["rev-parse", "--show-toplevel"])).stdout.trim()
   }
 }

@@ -19,6 +19,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
+    "@heph/node-kit": "workspace:*",
     "@agentclientprotocol/sdk": "2.16.1",
     "@core/worktree": "workspace:*",
     "@heph/kernel": "workspace:*",

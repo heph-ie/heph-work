@@ -1,13 +1,9 @@
-import { execFile } from "node:child_process"
 import { type Dirent, realpathSync } from "node:fs"
-import { readdir, stat } from "node:fs/promises"
+import { lstat, readdir, realpath, stat } from "node:fs/promises"
 import path from "node:path"
-import { promisify } from "node:util"
+import { GitError, gitDiagnostic, runGit } from "@heph/node-kit/git"
 import { containedPath } from "./path-safety.js"
 
-const execFileAsync = promisify(execFile)
-
-const MAX_GIT_BUFFER_BYTES = 4 * 1024 * 1024
 const MAX_WALK_DEPTH = 6
 const MAX_WALK_FILES = 2000
 
@@ -46,19 +42,43 @@ function rankMatch(relPath: string, query: string): number {
   return 3
 }
 
+// Git reports an incomplete repository (e.g. missing HEAD) just like an
+// ordinary directory. Do not expose ignored files from such a workspace.
+async function hasGitMarker(rootDir: string) {
+  let dir = await realpath(rootDir)
+  while (true) {
+    try {
+      await lstat(path.join(dir, ".git"))
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) return false
+    dir = parent
+  }
+}
+
 async function listGitFiles(rootDir: string): Promise<string[] | null> {
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-      {
-        cwd: rootDir,
-        maxBuffer: MAX_GIT_BUFFER_BYTES,
-      },
+    const { stdout } = await runGit(rootDir, [
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+    ])
+    return stdout.split("\0").filter(Boolean)
+  } catch (error) {
+    // runGit fixes LC_ALL=C. Never walk past .gitignore on index,
+    // permission, safe.directory, timeout, or executable lookup failures.
+    if (
+      error instanceof GitError &&
+      error.stderr.startsWith("fatal: not a git repository (or any ") &&
+      !(await hasGitMarker(rootDir))
     )
-    return stdout.split("\0").filter((line) => line.length > 0)
-  } catch {
-    return null
+      return null
+    throw new Error(gitDiagnostic(error))
   }
 }
 
@@ -154,7 +174,7 @@ export async function listWorkspaceFiles(
   for (const relPath of selected) {
     // Git also reports deleted index entries and symlinks.
     try {
-      if (!(await stat(containedPath(rootDir, relPath))).isFile()) continue
+      containedPath(rootDir, relPath)
     } catch {
       continue
     }
