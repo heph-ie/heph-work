@@ -15,6 +15,8 @@ export interface DirectoryListResult {
   currentPath: string
   parentPath: string | null
   exists: boolean
+  reason?: string
+  truncated?: boolean
   dirs: DirectoryEntry[]
 }
 
@@ -33,12 +35,8 @@ function getParentPath(dir: string): string | null {
   return parent === dir ? null : parent
 }
 
-async function isDirectoryPath(targetPath: string): Promise<boolean> {
-  try {
-    return (await stat(targetPath)).isDirectory()
-  } catch {
-    return false
-  }
+function errorCode(error: unknown) {
+  return (error as NodeJS.ErrnoException).code ?? "UNKNOWN"
 }
 
 export async function listDirectories(
@@ -48,40 +46,30 @@ export async function listDirectories(
   const target =
     trimmed === "" ? os.homedir() : path.resolve(expandHome(trimmed))
 
-  let browseDir: string
-  let prefix: string
-  let exists: boolean
-  if (await isDirectoryPath(target)) {
-    browseDir = target
-    prefix = ""
-    exists = true
-  } else {
-    browseDir = path.dirname(target)
-    prefix = path.basename(target).toLowerCase()
-    exists = false
-    if (!(await isDirectoryPath(browseDir))) {
-      return {
-        currentPath: browseDir,
-        parentPath: getParentPath(browseDir),
-        exists: false,
-        dirs: [],
-      }
-    }
-  }
-
-  const parentPath = getParentPath(browseDir)
+  let exists = false
+  let browseDir = target
   let entries: Dirent[]
   try {
+    exists = await stat(target).then(
+      (info) => info.isDirectory(),
+      (error) => {
+        if (errorCode(error) === "ENOENT") return false
+        throw error
+      },
+    )
+    if (!exists) browseDir = path.dirname(target)
     entries = await readdir(browseDir, { withFileTypes: true })
-  } catch {
+  } catch (error) {
     return {
       currentPath: browseDir,
-      parentPath,
+      parentPath: getParentPath(browseDir),
       exists,
       dirs: [],
+      reason: errorCode(error),
     }
   }
 
+  const prefix = exists ? "" : path.basename(target).toLowerCase()
   const candidates = entries
     .filter((entry) => {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) {
@@ -107,15 +95,21 @@ export async function listDirectories(
     })
 
   const selectedDirs: Array<{ name: string; path: string }> = []
+  let truncated = false
   for (const entry of candidates) {
-    if (selectedDirs.length >= MAX_DIR_RESULTS) {
-      break
-    }
     const entryPath = path.join(browseDir, entry.name)
     const isDir =
       entry.isDirectory() ||
-      (entry.isSymbolicLink() && (await isDirectoryPath(entryPath)))
+      (entry.isSymbolicLink() &&
+        (await stat(entryPath).then(
+          (info) => info.isDirectory(),
+          () => false,
+        )))
     if (isDir) {
+      if (selectedDirs.length >= MAX_DIR_RESULTS) {
+        truncated = true
+        break
+      }
       selectedDirs.push({ name: entry.name, path: entryPath })
     }
   }
@@ -133,7 +127,8 @@ export async function listDirectories(
 
   return {
     currentPath: browseDir,
-    parentPath,
+    parentPath: getParentPath(browseDir),
+    ...(truncated && { truncated }),
     exists,
     dirs,
   }

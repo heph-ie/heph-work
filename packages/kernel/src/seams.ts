@@ -346,46 +346,85 @@ export interface McpServerSpec {
   workspaceId?: string
 }
 
+interface McpLayers {
+  user?: McpServerSpec
+  fallback?: McpServerSpec
+  plugins: { owner: string | Context; spec: McpServerSpec }[]
+}
+
+type McpLayer = { layer: "user_override" } | { scoped: true; owner?: string }
+
 export class McpRegistryService extends Service {
-  private readonly specs = new Map<string, McpServerSpec[]>()
+  private readonly specs = new Map<string, McpLayers>()
 
   constructor(ctx: Context) {
     super(ctx, "mcpRegistry")
   }
 
-  register(spec: McpServerSpec): void {
-    if (this.specs.has(spec.id)) {
+  register(spec: McpServerSpec, owner?: string): void {
+    const current = this.specs.get(spec.id)
+    if (current?.fallback || current?.plugins.length) {
       throw new Error(`duplicate mcp server "${spec.id}"`)
     }
-    this.upsert(spec, { scoped: true })
+    this.upsert(spec, { scoped: true, owner })
   }
 
-  upsert(spec: McpServerSpec, options?: { scoped: boolean }): void {
+  upsert(spec: McpServerSpec, options?: McpLayer): void {
     const { id } = spec
-    if (!options?.scoped) {
-      this.specs.set(id, [spec])
-      return
-    }
-    // Keep overrides reversible even when plugins unload out of order.
-    this.ctx.effect(() => {
-      const layers = this.specs.get(id) ?? []
-      layers.push(spec)
-      this.specs.set(id, layers)
-      return () => {
-        layers.splice(layers.indexOf(spec), 1)
-        if (!layers.length && this.specs.get(id) === layers) {
-          this.specs.delete(id)
+    const layers: McpLayers = this.specs.get(id) ?? { plugins: [] }
+    this.specs.set(id, layers)
+    if (!options) {
+      layers.fallback = spec
+    } else if ("layer" in options) {
+      layers.user = spec
+    } else {
+      this.ctx.effect(() => {
+        const entry = { owner: options.owner ?? this.ctx, spec }
+        layers.plugins.push(entry)
+        return () => {
+          const index = layers.plugins.indexOf(entry)
+          if (index !== -1) layers.plugins.splice(index, 1)
+          this.prune(id, layers)
         }
-      }
-    }, `mcpRegistry.upsert(${id})`)
+      }, `mcpRegistry.upsert(${id})`)
+    }
   }
 
-  remove(id: string): boolean {
-    return this.specs.delete(id)
+  private prune(id: string, layers: McpLayers) {
+    if (
+      !layers.user &&
+      !layers.fallback &&
+      !layers.plugins.length &&
+      this.specs.get(id) === layers
+    ) {
+      this.specs.delete(id)
+    }
+  }
+
+  remove(id: string, options?: McpLayer): boolean {
+    const layers = this.specs.get(id)
+    if (!layers) return false
+    if (options && "layer" in options) {
+      if (!layers.user) return false
+      delete layers.user
+    } else if (options) {
+      const owner = options.owner ?? this.ctx
+      const remaining = layers.plugins.filter((entry) => entry.owner !== owner)
+      if (remaining.length === layers.plugins.length) return false
+      layers.plugins = remaining
+    } else {
+      if (!layers.fallback) return false
+      delete layers.fallback
+    }
+    this.prune(id, layers)
+    return true
   }
 
   listAll(): McpServerSpec[] {
-    return [...this.specs.values()].map((layers) => layers[layers.length - 1])
+    return [...this.specs.values()].flatMap(
+      (layers) =>
+        layers.user ?? layers.plugins.at(-1)?.spec ?? layers.fallback ?? [],
+    )
   }
 
   /** Global specs plus the specs scoped to `workspaceId`. */

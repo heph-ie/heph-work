@@ -4,6 +4,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -27,7 +29,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
 import { seedLocalSessions } from "../../../tests/session-fixtures.js"
-import { resolveEnabledPlugins } from "./cli.js"
+import { parseCliArgs, resolveEnabledPlugins } from "./cli.js"
 import { CORE_PLUGIN_IDS, type DaemonHandle, startDaemon } from "./index.js"
 import {
   resolveNativeClientEntry,
@@ -213,6 +215,9 @@ describe("@heph/daemon static UI vs API auth split (BF-2)", () => {
     // Browser subresource requests carry no Authorization header.
     const asset = await fetch(`${daemon.url}/app.js`)
     expect(asset.status).toBe(200)
+    expect(asset.headers.get("content-type")).toBe(
+      "text/javascript; charset=utf-8",
+    )
     expect(await asset.text()).toContain("console.log")
 
     const unauthRpc = await fetch(`${daemon.url}/api/rpc`, {
@@ -491,6 +496,22 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
     expect(zotero?.command).toBe("zotero-mcp")
     expect(zotero?.args).toEqual(["serve"])
     expect(zotero && "env" in zotero).toBe(false)
+    await rpc(daemon, "mcp.upsert", { id: "zotero", command: "custom" })
+    expect(await rpc(daemon, "mcp.list")).toContainEqual(
+      expect.objectContaining({
+        id: "zotero",
+        command: "custom",
+        managed: true,
+      }),
+    )
+    await rpc(daemon, "mcp.delete", { id: "zotero" })
+    expect(await rpc(daemon, "mcp.list")).toContainEqual(
+      expect.objectContaining({
+        id: "zotero",
+        command: "zotero-mcp",
+        managed: false,
+      }),
+    )
   })
 
   it("rejects malformed hydration params through the input schema", async () => {
@@ -686,6 +707,111 @@ describe("@heph/daemon plugin ws routes", () => {
     expect(await reply).toBe("pong:ping")
     ws.close()
   })
+})
+
+it("keeps plugin positionals after boolean flags", () => {
+  expect(
+    parseCliArgs([
+      "--allow-remote",
+      "--help",
+      "plugin",
+      "add",
+      "foo",
+      "--no-enable",
+    ]).positionals,
+  ).toEqual(["plugin", "add", "foo"])
+})
+
+it("serves nested indexes and refuses escaped static links", async () => {
+  const staticDir = tmpDir("ui-")
+  mkdirSync(path.join(staticDir, "nested"))
+  writeFileSync(path.join(staticDir, "nested/index.html"), "inside")
+  symlinkSync(import.meta.filename, path.join(staticDir, "escaped"))
+  const daemon = await startTestDaemon({ staticDir })
+  expect(await (await fetch(`${daemon.url}/nested/`)).text()).toBe("inside")
+  expect((await fetch(`${daemon.url}/escaped`)).status).toBe(404)
+})
+
+it("preserves UTF-8 and binary multipart content", async () => {
+  const daemon = await startTestDaemon()
+  const { workspaceId, threadId } = createGraph(daemon.store)
+  const bytes = Buffer.from("a--boundaryZ\0尾")
+  const result = await fetch(
+    daemon.url +
+      "/api/attachments?" +
+      new URLSearchParams({ workspaceId, threadId, kind: "file" }),
+    {
+      method: "POST",
+      headers: {
+        authorization: "Bearer secret-tok",
+        "content-type": "multipart/form-data; boundary=boundary",
+      },
+      body: Buffer.concat([
+        Buffer.from(
+          '--boundary\r\nContent-Disposition: form-data; name="label"\r\n\r\n测试\r\n--boundary\r\nContent-Disposition: form-data; name="file"; filename="数据.bin"\r\n\r\n',
+        ),
+        bytes,
+        Buffer.from("\r\n--boundary--\r\n"),
+      ]),
+    },
+  )
+  expect(result.status).toBe(201)
+  const artifact = (await result.json()) as { uri: string }
+  expect(artifact).toMatchObject({
+    label: "测试",
+    metadata: { filename: "数据.bin" },
+  })
+  expect(readFileSync(fileURLToPath(artifact.uri))).toEqual(bytes)
+})
+
+it("rejects missing multipart files and malformed bodies", async () => {
+  const daemon = await startTestDaemon()
+  const { workspaceId, threadId } = createGraph(daemon.store)
+  for (const body of [
+    "invalid",
+    '--b\r\nContent-Disposition: form-data; name="label"\r\n\r\nx\r\n--b--\r\n',
+  ]) {
+    expect(
+      (
+        await fetch(
+          daemon.url +
+            "/api/attachments?" +
+            new URLSearchParams({
+              workspaceId,
+              threadId,
+              kind: "file",
+              label: "x",
+            }),
+          {
+            method: "POST",
+            headers: {
+              authorization: "Bearer secret-tok",
+              "content-type": "multipart/form-data; boundary=b",
+            },
+            body,
+          },
+        )
+      ).status,
+    ).toBe(400)
+  }
+})
+
+it("cleans staged uploads when attach fails", async () => {
+  const homeDir = tmpDir("upload-")
+  const daemon = await startTestDaemon({ homeDir })
+  vi.spyOn(daemon.ctx.artifacts, "attach").mockImplementationOnce(() => {
+    throw new Error("failed")
+  })
+  const response = await fetch(
+    `${daemon.url}/api/attachments?workspaceId=w&threadId=t&kind=file&label=x`,
+    {
+      method: "POST",
+      headers: { authorization: "Bearer secret-tok" },
+      body: "data",
+    },
+  )
+  expect(response.status).toBe(500)
+  expect(readdirSync(path.join(homeDir, "attachments"))).toEqual([])
 })
 
 describe("@heph/daemon attachments", () => {
@@ -1486,6 +1612,8 @@ describe("daemon plugin management", () => {
     for (const [range, method, status, body, length, contentRange] of [
       [undefined, "GET", 200, "sample", "6", null],
       ["bytes=1-3", "GET", 206, "amp", "3", "bytes 1-3/6"],
+      ["bytes=-90", "GET", 206, "sample", "6", "bytes 0-5/6"],
+      ["bytes=0-1,3-4", "GET", 416, "", "0", "bytes */6"],
       ["bytes=6-", "GET", 416, "", "0", "bytes */6"],
       [undefined, "HEAD", 200, "", "6", null],
     ] as const) {

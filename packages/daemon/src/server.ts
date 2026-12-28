@@ -3,14 +3,13 @@ import {
   constants,
   existsSync,
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
-import { mkdir, open, readFile, stat } from "node:fs/promises"
+import { mkdir, open, rm } from "node:fs/promises"
 import {
   createServer,
   type Server as HttpServer,
@@ -21,7 +20,7 @@ import path from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { isDeepStrictEqual } from "node:util"
+import { isDeepStrictEqual, MIMEType } from "node:util"
 import type {
   CreateHostContextOptions,
   HostContext,
@@ -40,6 +39,7 @@ import {
   PluginManager,
   readNativeManifest,
 } from "@heph/kernel"
+import { readVerifiedRegularFile, writeFileAtomic } from "@heph/node-kit/fs"
 import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
   type AgentAvatar,
@@ -56,6 +56,8 @@ import {
   openStore,
 } from "@heph/store"
 import type { Component } from "cordis"
+import mime from "mime-types"
+import parseRange from "range-parser"
 import { WebSocketServer } from "ws"
 import { z } from "zod"
 import {
@@ -405,14 +407,11 @@ export interface DaemonHandle {
 const RPC_BODY_LIMIT = 1024 * 1024
 const DEFAULT_ATTACHMENT_LIMIT = 25 * 1024 * 1024
 const MULTIPART_OVERHEAD_LIMIT = 64 * 1024
-const rasterTypes = new Map([
-  [".png", "image/png"],
-  [".jpg", "image/jpeg"],
-  [".jpeg", "image/jpeg"],
-  [".webp", "image/webp"],
-  [".gif", "image/gif"],
-  [".avif", "image/avif"],
-])
+const rasterTypes = new Map<string, string | false>(
+  ["png", "jpg", "jpeg", "webp", "gif", "avif"].map(
+    (ext) => [`.${ext}`, mime.lookup(ext)] as const,
+  ),
+)
 
 function localPath(uri: string) {
   try {
@@ -430,21 +429,20 @@ function artifactType(file: string, metadata: unknown) {
   if (raster) return raster
   if (metadata && typeof metadata === "object" && "mimeType" in metadata) {
     for (const type of rasterTypes.values()) {
-      if (metadata.mimeType === type) return type
+      if (type && metadata.mimeType === type) return type
     }
   }
   return "application/octet-stream"
 }
 
 function byteRange(header: string, size: number) {
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(header)
-  if (!match || (!match[1] && !match[2])) return
-  const start = match[1]
-    ? Number(match[1])
-    : Math.max(0, size - Number(match[2]))
-  const end =
-    match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1
-  if (start <= end) return { start, end }
+  if (!/^bytes=\d*-\d*$/i.test(header)) return
+  // range-parser rejects oversized suffixes. HTTP serves the full file.
+  const ranges = parseRange(
+    size,
+    header[6] === "-" && Number(header.slice(7)) > size ? "bytes=0-" : header,
+  )
+  if (Array.isArray(ranges) && ranges.length === 1) return ranges[0]
 }
 
 async function sendPluginResponse(
@@ -531,16 +529,17 @@ async function serveMedia(
 ) {
   let data: Buffer
   try {
-    const info = await stat(file)
-    if (!info.isFile()) return sendJson(res, 404, { error: "file not found" })
-    if (info.size > limit)
+    data = await readVerifiedRegularFile(
+      path.dirname(file),
+      path.basename(file),
+      limit,
+      "attachment_file",
+    )
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EFBIG")
       return sendJson(res, 413, { error: "file too large" })
-    data = await readFile(file)
-  } catch {
     return sendJson(res, 404, { error: "file not found" })
   }
-  if (data.length > limit)
-    return sendJson(res, 413, { error: "file too large" })
   if (type === "image/svg+xml")
     res.setHeader("content-security-policy", "sandbox")
   if (type === "application/octet-stream")
@@ -591,60 +590,67 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   })
 }
 
-interface MultipartBody {
-  fields: Record<string, string>
-  file?: {
-    filename: string | null
-    contentType: string | null
-    data: Buffer
+// Undici scans for the delimiter anywhere in the payload. If a token
+// occurs inside binary data, give only the delimiter lines a fresh name.
+function multipartResponse(body: Buffer, contentType: string) {
+  const type = new MIMEType(contentType)
+  const boundary = type.params.get("boundary")
+  if (!boundary || /[\r\n]/.test(boundary))
+    throw new TypeError("Invalid boundary")
+  const token = Buffer.from(`--${boundary}`)
+  const positions: number[] = []
+  let collision = false
+  for (
+    let i = body.indexOf(token);
+    i >= 0;
+    i = body.indexOf(token, i + token.length)
+  ) {
+    const end = i + token.length
+    if (
+      (i === 0 || (body[i - 2] === 13 && body[i - 1] === 10)) &&
+      ((body[end] === 13 && body[end + 1] === 10) ||
+        (body[end] === 45 && body[end + 1] === 45))
+    )
+      positions.push(i)
+    else collision = true
   }
+  if (collision) {
+    const next = randomBytes(24).toString("hex")
+    type.params.set("boundary", next)
+    const replacement = Buffer.from(`--${next}`)
+    const chunks: Buffer[] = []
+    let start = 0
+    for (const i of positions) {
+      chunks.push(body.subarray(start, i), replacement)
+      start = i + token.length
+    }
+    body = Buffer.concat([...chunks, body.subarray(start)])
+    contentType = type.toString()
+  }
+  return new Response(new Uint8Array(body), {
+    headers: { "content-type": contentType },
+  })
 }
 
-function parseMultipart(body: Buffer, contentType: string): MultipartBody {
-  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType)
-  if (!match) {
-    throw new RpcBadRequestError(400, "multipart body without boundary")
-  }
-  const boundary = `--${(match[1] ?? match[2]).trim()}`
-  const fields: Record<string, string> = {}
-  let file: MultipartBody["file"] | undefined
-  for (const segment of body.toString("latin1").split(boundary)) {
-    if (segment === "" || segment === "--" || segment === "--\r\n") {
-      continue
-    }
-    let part = segment
-    if (part.startsWith("\r\n")) {
-      part = part.slice(2)
-    }
-    if (part.endsWith("\r\n")) {
-      part = part.slice(0, -2)
-    }
-    const split = part.indexOf("\r\n\r\n")
-    if (split < 0) {
-      continue
-    }
-    const headerBlock = part.slice(0, split)
-    const data = part.slice(split + 4)
-    const disposition = /content-disposition:\s*form-data;([^\r\n]*)/i.exec(
-      headerBlock,
-    )
-    if (!disposition) {
-      continue
-    }
-    const nameMatch = /name="([^"]*)"/.exec(disposition[1])
-    const fileMatch = /filename="([^"]*)"/.exec(disposition[1])
-    if (fileMatch) {
-      const partType = /^content-type:\s*([^\r\n]+)/im.exec(headerBlock)
-      file = {
-        filename: fileMatch[1] || null,
-        contentType: partType ? partType[1].trim() : null,
-        data: Buffer.from(data, "latin1"),
+async function uploadForm(body: Buffer, contentType: string) {
+  try {
+    const form = await multipartResponse(body, contentType).formData()
+    const fields: Record<string, string> = Object.create(null)
+    let file: File | undefined
+    form.forEach((value, key) => {
+      if (typeof value === "string") fields[key] = value
+      else file = value
+    })
+    if (file)
+      return {
+        fields,
+        filename: file.name || null,
+        contentType: file.type,
+        data: Buffer.from(await file.arrayBuffer()),
       }
-    } else if (nameMatch) {
-      fields[nameMatch[1]] = data
-    }
+  } catch {
+    return undefined
   }
-  return { fields, file }
 }
 
 function safeExtension(filename: string | null): string {
@@ -653,15 +659,6 @@ function safeExtension(filename: string | null): string {
   }
   const ext = path.extname(filename).toLowerCase()
   return /^[.a-z0-9]{1,13}$/.test(ext) ? ext : ".bin"
-}
-
-const STATIC_CONTENT_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -804,7 +801,8 @@ async function bootDaemon(
       ),
     })
   }
-  for (const spec of currentSettings.mcpServers) ctx.mcpRegistry.upsert(spec)
+  for (const spec of currentSettings.mcpServers)
+    ctx.mcpRegistry.upsert(spec, { layer: "user_override" })
   const health = {
     status: "ok",
     profile: opts.profile,
@@ -1192,7 +1190,7 @@ async function bootDaemon(
       else next.mcpServers[index] = merged
       saveDaemonSettings(opts.homeDir, next)
       currentSettings = next
-      ctx.mcpRegistry.upsert(merged)
+      ctx.mcpRegistry.upsert(merged, { layer: "user_override" })
       return { ...redactMcpServer(merged), managed: true }
     },
   })
@@ -1209,7 +1207,10 @@ async function bootDaemon(
         saveDaemonSettings(opts.homeDir, next)
         currentSettings = next
       }
-      return { removed: ctx.mcpRegistry.remove(id) || changed }
+      return {
+        removed:
+          ctx.mcpRegistry.remove(id, { layer: "user_override" }) || changed,
+      }
     },
   })
   ctx.rpc.register({
@@ -1772,7 +1773,7 @@ async function bootDaemon(
       if (isAuthorized(req, token)) {
         ensureAuthCookie(req, res, token)
       }
-      if (serveStatic(url.pathname, res)) {
+      if (await serveStatic(url.pathname, res)) {
         return
       }
     }
@@ -1850,21 +1851,21 @@ async function bootDaemon(
     let filename: string | null = null
     let mimeType = normalizeMimeType(contentType)
     let data = body
-    const fields: Record<string, string> = {}
+    const fields: Record<string, string> = Object.create(null)
     for (const key of ["workspaceId", "threadId", "kind", "label"]) {
       const value = url.searchParams.get(key)
       if (value !== null) {
         fields[key] = value
       }
     }
-    if (contentType.startsWith("multipart/form-data")) {
-      const parsed = parseMultipart(body, contentType)
+    if (contentType.toLowerCase().startsWith("multipart/form-data")) {
+      const parsed = await uploadForm(body, contentType)
+      if (!parsed)
+        return sendJson(res, 400, { error: "invalid multipart upload" })
       Object.assign(fields, parsed.fields)
-      if (parsed.file !== undefined) {
-        filename = parsed.file.filename
-        mimeType = normalizeMimeType(parsed.file.contentType ?? undefined)
-        data = parsed.file.data
-      }
+      filename = parsed.filename
+      mimeType = normalizeMimeType(parsed.contentType)
+      data = parsed.data
     }
     for (const key of ["workspaceId", "threadId", "kind", "label"]) {
       if (!fields[key]) {
@@ -1875,22 +1876,27 @@ async function bootDaemon(
     const dir = path.join(opts.homeDir, "attachments")
     const name = `${randomBytes(16).toString("hex")}${safeExtension(filename)}`
     const filePath = path.join(dir, name)
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(filePath, data)
-    const artifact = ctx.artifacts.attach({
-      workspaceId: fields.workspaceId,
-      threadId: fields.threadId,
-      kind: fields.kind,
-      label: fields.label,
-      uri: pathToFileURL(filePath).href,
-      metadata: {
-        size: data.length,
-        filename,
-        ...(fields.kind === "image" && mimeType?.startsWith("image/")
-          ? { mimeType }
-          : {}),
-      },
-    })
+    await writeFileAtomic(filePath, data)
+    let artifact: ReturnType<typeof ctx.artifacts.attach>
+    try {
+      artifact = ctx.artifacts.attach({
+        workspaceId: fields.workspaceId,
+        threadId: fields.threadId,
+        kind: fields.kind,
+        label: fields.label,
+        uri: pathToFileURL(filePath).href,
+        metadata: {
+          size: data.length,
+          filename,
+          ...(fields.kind === "image" && mimeType?.startsWith("image/")
+            ? { mimeType }
+            : {}),
+        },
+      })
+    } catch (error) {
+      await rm(filePath, { force: true })
+      throw error
+    }
     sendJson(res, 201, artifact)
   }
 
@@ -1918,22 +1924,10 @@ async function bootDaemon(
     let mimeType: string | null
     let data: Buffer
     if (isMultipart) {
-      let parsed: MultipartBody
-      try {
-        parsed = parseMultipart(body, rawContentType)
-      } catch (error) {
-        if (error instanceof RpcBadRequestError) {
-          sendJson(res, error.status, { error: error.message })
-          return
-        }
-        throw error
-      }
-      if (parsed.file === undefined) {
-        sendJson(res, 400, { error: "missing avatar file" })
-        return
-      }
-      mimeType = normalizeMimeType(parsed.file.contentType ?? undefined)
-      data = parsed.file.data
+      const parsed = await uploadForm(body, rawContentType)
+      if (!parsed) return sendJson(res, 400, { error: "missing avatar file" })
+      mimeType = normalizeMimeType(parsed.contentType)
+      data = parsed.data
     } else {
       mimeType = normalizeMimeType(rawContentType)
       data = body
@@ -1973,7 +1967,7 @@ async function bootDaemon(
     }
   }
 
-  function serveStatic(pathname: string, res: ServerResponse): boolean {
+  async function serveStatic(pathname: string, res: ServerResponse) {
     if (opts.staticDir === undefined) {
       return false
     }
@@ -1985,21 +1979,27 @@ async function bootDaemon(
     }
     const candidates = [target, path.join(target, "index.html")]
     for (const candidate of candidates) {
-      if (
-        !existsSync(candidate) ||
-        !candidate.startsWith(`${root}${path.sep}`)
-      ) {
+      let data: Buffer
+      try {
+        data = await readVerifiedRegularFile(
+          root,
+          path.relative(root, candidate),
+          Number.MAX_SAFE_INTEGER,
+        )
+      } catch {
         continue
       }
       const ext = path.extname(candidate).toLowerCase()
       const headers: Record<string, string> = {
-        "content-type": STATIC_CONTENT_TYPES[ext] ?? "application/octet-stream",
+        "content-type": mime.contentType(ext) || "application/octet-stream",
       }
+      headers["x-content-type-options"] = "nosniff"
+      if (ext === ".svg") headers["content-security-policy"] = "sandbox"
       if (ext === ".html") {
         headers["cache-control"] = "no-store"
       }
       res.writeHead(200, headers)
-      res.end(readFileSync(candidate))
+      res.end(data)
       return true
     }
     return false

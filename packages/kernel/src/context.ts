@@ -392,9 +392,10 @@ export function createSandboxedHostContext(
       },
     },
     mcpRegistry: {
-      register: (spec) => mcp().register({ ...spec }),
-      upsert: (spec) => mcp().upsert({ ...spec }, { scoped: true }),
-      remove: (id) => mcp().remove(id),
+      register: (spec) => mcp().register({ ...spec }, pluginId),
+      upsert: (spec) =>
+        mcp().upsert({ ...spec }, { scoped: true, owner: pluginId }),
+      remove: (id) => mcp().remove(id, { scoped: true, owner: pluginId }),
       listAll: () => mcp().listAll(),
       listForWorkspace: (id) => mcp().listForWorkspace(id),
     },

@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
-import ts from "typescript"
+import { extractSpecifiers, walkSourceFiles } from "./lib/ts-import-scanner.mjs"
 
 const retiredPlugin = ["d", "sh-compat"].join("")
 const retiredScope = ["@deep", "seek-ai"].join("")
@@ -12,27 +12,6 @@ const DEP_FIELDS = [
   "peerDependencies",
   "optionalDependencies",
 ]
-const SOURCE_EXTENSIONS = new Set([
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-])
-const SKIPPED_DIRS = new Set([
-  "node_modules",
-  "dist",
-  "build",
-  "out",
-  "coverage",
-  "release",
-  "test-results",
-  "playwright-report",
-])
-
 function toPosix(p) {
   return p.split(path.sep).join("/")
 }
@@ -122,33 +101,6 @@ export function checkDependencyBoundaries(manifests) {
   return violations
 }
 
-function extractSpecifiers(entry) {
-  const file = ts.createSourceFile(
-    entry.filePath,
-    entry.text,
-    ts.ScriptTarget.Latest,
-  )
-  const specs = []
-  function visit(node) {
-    let literal
-    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
-      literal = node.moduleSpecifier
-    else if (ts.isExternalModuleReference(node)) literal = node.expression
-    else if (ts.isImportTypeNode(node)) literal = node.argument.literal
-    else if (
-      ts.isCallExpression(node) &&
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) &&
-          node.expression.text === "require"))
-    )
-      literal = node.arguments[0]
-    if (literal && ts.isStringLiteralLike(literal)) specs.push(literal.text)
-    ts.forEachChild(node, visit)
-  }
-  visit(file)
-  return specs
-}
-
 export function checkSourceImports(entries, manifests = []) {
   const paths = workspacePaths(manifests)
   const violations = []
@@ -192,40 +144,27 @@ export function collectWorkspaceManifests(rootDir) {
   return manifests
 }
 
-function walkSourceFiles(dir, manifests) {
-  const files = []
-  const stack = [dir]
-  while (stack.length > 0) {
-    const current = stack.pop()
-    for (const dirent of readdirSync(current, { withFileTypes: true })) {
-      if (dirent.name.startsWith(".") || SKIPPED_DIRS.has(dirent.name)) continue
-      const full = path.join(current, dirent.name)
-      if (dirent.isDirectory()) stack.push(full)
-      else if (manifests && dirent.name === "package.json") {
-        const relative = toPosix(path.relative(dir, current))
-        if (relative && !/^(packages|apps|plugins)\/[^/]+$/.test(relative)) {
-          try {
-            manifests.push({
-              ...JSON.parse(readFileSync(full, "utf8")),
-              path: relative,
-            })
-          } catch {
-            /* Only workspace manifests require valid JSON. */
-          }
-        }
-      } else if (SOURCE_EXTENSIONS.has(path.extname(dirent.name)))
-        files.push(full)
-    }
-  }
-  return files.sort()
-}
-
 export function collectSourceEntries(rootDir, extraManifests) {
   if (!existsSync(rootDir)) return []
   const paths = new Map(
     collectWorkspaceManifests(rootDir).map((m) => [m.path, m.name]),
   )
-  return walkSourceFiles(rootDir, extraManifests).map((abs) => {
+  return walkSourceFiles(rootDir, {
+    onManifest(full, current) {
+      if (!extraManifests) return
+      const relative = toPosix(path.relative(rootDir, current))
+      if (relative && !/^(packages|apps|plugins)\/[^/]+$/.test(relative)) {
+        try {
+          extraManifests.push({
+            ...JSON.parse(readFileSync(full, "utf8")),
+            path: relative,
+          })
+        } catch {
+          /* Only workspace manifests require valid JSON. */
+        }
+      }
+    },
+  }).map((abs) => {
     const filePath = toPosix(path.relative(rootDir, abs))
     const dir = filePath.split("/").slice(0, 2).join("/")
     return {

@@ -1,13 +1,6 @@
-import { randomUUID } from "node:crypto"
-import {
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { lstatSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import path from "node:path"
+import { writeFileAtomicSync } from "@heph/node-kit/fs"
 import type { PluginStorage } from "@heph/plugin-sdk/host"
 
 function rejectLink(file: string) {
@@ -75,13 +68,7 @@ export function createPluginStorage(
     },
     writeJson(key, value) {
       const file = jsonFile(key)
-      const temp = path.join(dataDir, `.${randomUUID()}.tmp`)
-      try {
-        writeFileSync(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 })
-        renameSync(temp, file)
-      } finally {
-        rmSync(temp, { force: true })
-      }
+      writeFileAtomicSync(file, JSON.stringify(value))
     },
     delete(key) {
       rmSync(jsonFile(key), { force: true })

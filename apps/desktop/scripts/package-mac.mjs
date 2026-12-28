@@ -5,6 +5,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -17,6 +18,9 @@ import {
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+
+import { parse } from "yaml"
+import { HephPluginManifestSchema } from "../../../packages/plugin-sdk/src/schema.ts"
 
 const APP_NAME = "Heph Work"
 const BUNDLE_ID = "ie.heph.heph-work"
@@ -31,8 +35,7 @@ const APP_VERSION = rootPkg.version ?? "2.0.0"
 const ARCH = process.arch === "arm64" ? "arm64" : "x64"
 
 const releaseDir = path.join(desktopDir, "release")
-const appBundlePath = path.join(releaseDir, `${APP_NAME}.app`)
-const dmgPath = path.join(releaseDir, `${APP_NAME}-${APP_VERSION}-${ARCH}.dmg`)
+const dmgName = `${APP_NAME}-${APP_VERSION}-${ARCH}.dmg`
 
 function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { stdio: "inherit", ...opts })
@@ -294,7 +297,13 @@ export function stageRuntime(runtimeDir, workspaceRoot) {
     }
   }
 
-  // Verify ZERO symlinks escape runtimeDir
+  verifySymlinks(runtimeDir)
+  console.log(
+    `Staged runtime (${workspacePackages.size} workspace packages, ${neededStoreKeys.size} pnpm store entries)`,
+  )
+}
+
+function verifySymlinks(runtimeDir) {
   const resolvedRuntime = realpathSync(runtimeDir)
   function verifyContainedSymlinks(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -303,8 +312,9 @@ export function stageRuntime(runtimeDir, workspaceRoot) {
       if (stat.isSymbolicLink()) {
         const target = realpathSync(full)
         if (
-          target !== resolvedRuntime &&
-          !target.startsWith(`${resolvedRuntime}${path.sep}`)
+          path.isAbsolute(readlinkSync(full)) ||
+          (target !== resolvedRuntime &&
+            !target.startsWith(`${resolvedRuntime}${path.sep}`))
         ) {
           throw new Error(
             `Symlink escapes packaged runtime: ${full} -> ${target}`,
@@ -316,10 +326,77 @@ export function stageRuntime(runtimeDir, workspaceRoot) {
     }
   }
   verifyContainedSymlinks(runtimeDir)
+}
 
-  console.log(
-    `Staged runtime (${workspacePackages.size} workspace packages, ${neededStoreKeys.size} pnpm store entries)`,
+function requireFile(file) {
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile())
+    throw new Error(`Missing staged file: ${file}`)
+}
+
+export function validateNativePlugin(dir) {
+  const file = path.join(dir, "heph-plugin.json")
+  requireFile(file)
+  const raw = JSON.parse(readFileSync(file, "utf8"))
+  delete raw.$schema
+  const plugin = HephPluginManifestSchema.parse(raw)
+  if (
+    (plugin.kind === "hybrid" && !plugin.host) ||
+    (["hybrid", "ui"].includes(plugin.kind) && !plugin.client)
   )
+    throw new Error(`Incomplete plugin entries: ${file}`)
+  for (const entry of [plugin.host, plugin.client, ...(plugin.styles ?? [])]) {
+    if (entry) requireFile(path.join(dir, entry))
+  }
+  return plugin.id
+}
+
+export function validateBundle(bundle) {
+  const resources = path.join(bundle, "Contents", "Resources")
+  for (const file of ["main.js", "preload.cjs", "browser-guest.cjs"])
+    requireFile(path.join(resources, "app/dist", file))
+  const runtime = path.join(resources, "runtime")
+  requireFile(path.join(runtime, "packages/daemon/dist/cli.js"))
+  requireFile(path.join(runtime, "plugins/workbench-ui/dist/web/index.html"))
+  for (const core of ["worktree", "acp-runtime", "channel-bus"]) {
+    requireFile(path.join(runtime, "plugins", core, "dist/index.js"))
+  }
+  const native = new Set()
+  for (const plugin of readdirSync(path.join(runtime, "plugins"))) {
+    const dir = path.join(runtime, "plugins", plugin)
+    if (existsSync(path.join(dir, "heph-plugin.json")))
+      native.add(validateNativePlugin(dir))
+  }
+  for (const profile of ["desktop", "web", "headless"]) {
+    const file = path.join(runtime, "profiles", `${profile}.cordis.patch.yml`)
+    requireFile(file)
+    const { plugins } = parse(readFileSync(file, "utf8"))
+    for (const [id, config] of Object.entries(plugins)) {
+      if (config.enabled && !native.has(id))
+        throw new Error(`Missing staged plugin: ${id}`)
+    }
+  }
+  verifySymlinks(bundle)
+}
+
+export function stageRelease(target, build) {
+  const work = mkdtempSync(path.join(path.dirname(target), ".release-"))
+  const staged = path.join(work, "new")
+  const backup = path.join(work, "previous")
+  try {
+    mkdirSync(staged)
+    build(staged)
+    if (existsSync(target)) renameSync(target, backup)
+    try {
+      renameSync(staged, target)
+    } catch (error) {
+      if (existsSync(backup)) renameSync(backup, target)
+      throw error
+    }
+    rmSync(backup, { recursive: true, force: true })
+  } finally {
+    // Retain the backup for manual recovery if rollback itself failed.
+    if (!existsSync(backup)) rmSync(work, { recursive: true, force: true })
+  }
 }
 
 function packageMac() {
@@ -354,9 +431,17 @@ function packageMac() {
     )
   }
 
-  // Clean previous release artifacts
-  rmSync(releaseDir, { recursive: true, force: true })
-  mkdirSync(releaseDir, { recursive: true })
+  stageRelease(releaseDir, (staged) =>
+    buildRelease(staged, electronAppSrc, desktopDist),
+  )
+  console.log(`\nPackaged successfully:`)
+  console.log(`  App: ${path.join(releaseDir, `${APP_NAME}.app`)}`)
+  console.log(`  DMG: ${path.join(releaseDir, dmgName)}`)
+}
+
+function buildRelease(stage, electronAppSrc, desktopDist) {
+  const appBundlePath = path.join(stage, `${APP_NAME}.app`)
+  const dmgPath = path.join(stage, dmgName)
 
   // 1. Clone Electron.app preserving frameworks and symlinks
   console.log(`Copying Electron.app -> ${appBundlePath}`)
@@ -433,13 +518,15 @@ function packageMac() {
   // 5. Stage self-contained daemon + plugins + web UI runtime
   stageRuntime(path.join(resourcesDir, "runtime"), repoRoot)
 
+  validateBundle(appBundlePath)
+
   // 6. Ad-hoc sign the modified bundle (required on Apple Silicon)
   console.log("Signing app bundle (ad-hoc)...")
   run("codesign", ["--force", "--deep", "--sign", "-", appBundlePath])
   run("codesign", ["--verify", "--deep", "--strict", appBundlePath])
 
   // 7. Create compressed .dmg with Applications drag-install link
-  const dmgStageDir = path.join(releaseDir, ".dmg-stage")
+  const dmgStageDir = path.join(stage, ".dmg-stage")
   rmSync(dmgStageDir, { recursive: true, force: true })
   mkdirSync(dmgStageDir, { recursive: true })
   try {
@@ -461,9 +548,7 @@ function packageMac() {
     rmSync(dmgStageDir, { recursive: true, force: true })
   }
 
-  console.log(`\nPackaged successfully:`)
-  console.log(`  App: ${appBundlePath}`)
-  console.log(`  DMG: ${dmgPath}`)
+  requireFile(dmgPath)
 }
 
 if (import.meta.main) packageMac()

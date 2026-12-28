@@ -1,25 +1,16 @@
-import { constants, realpathSync, statSync } from "node:fs"
-import { open } from "node:fs/promises"
+import { realpathSync } from "node:fs"
 import path from "node:path"
+import { isLexicallyContained, resolveContainedPath } from "@heph/node-kit/fs"
 import type { HephStore } from "@heph/store"
 
-function inside(root: string, target: string, allowRoot: boolean) {
-  const rel = path.relative(root, target)
-  if (
-    (!allowRoot && !rel) ||
-    path.isAbsolute(rel) ||
-    rel.split(path.sep)[0] === ".."
-  )
-    throw new Error("Path outside root")
-}
+export { openVerifiedRegularFile as openRegularFile } from "@heph/node-kit/fs"
 
 export function containedPath(root: string, input: string, allowRoot = false) {
-  if (!input || input.split(/[\\/]/).includes(".."))
-    throw new Error("Invalid path")
-  const target = path.resolve(root, input)
-  inside(root, target, allowRoot)
-  const real = realpathSync(target)
-  inside(realpathSync(root), real, allowRoot)
+  if (!isLexicallyContained(root, path.resolve(root, input)))
+    throw new Error("Path outside root")
+  const real = resolveContainedPath(root, input, "workspace_existing_target")
+  if (!allowRoot && real === realpathSync.native(root))
+    throw new Error("Path outside root")
   return real
 }
 
@@ -44,26 +35,4 @@ export function resolveWorkspaceRoot(
     return worktree.path
   }
   return thread.repoPath || workspace.rootPath
-}
-
-export async function openRegularFile(target: string) {
-  const expected = statSync(target)
-  if (!expected.isFile()) throw new Error("Expected regular file")
-  const file = await open(
-    target,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  )
-  try {
-    const actual = await file.stat()
-    if (
-      !actual.isFile() ||
-      actual.dev !== expected.dev ||
-      actual.ino !== expected.ino
-    )
-      throw new Error("File changed")
-    return { file, size: actual.size, mtimeMs: actual.mtimeMs }
-  } catch (error) {
-    await file.close()
-    throw error
-  }
 }

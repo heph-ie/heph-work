@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import path from "node:path"
 import ts from "typescript"
+import { extractSpecifiers, walkSourceFiles } from "./lib/ts-import-scanner.mjs"
 
 const ui = "packages/ui"
 const forbidden =
@@ -27,14 +28,10 @@ for (const field of [
 }
 
 function scan(dir, shared) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const file = path.join(dir, entry.name)
-    if (entry.isDirectory()) {
-      if (!["dist", "node_modules", "coverage"].includes(entry.name))
-        scan(file, shared)
-      continue
-    }
-    if (!/\.(?:[cm]?[jt]sx?|css)$/.test(file)) continue
+  for (const file of walkSourceFiles(dir, {
+    skip: (name) => ["dist", "node_modules", "coverage"].includes(name),
+    include: (name) => /\.(?:[cm]?[jt]sx?|css)$/.test(name),
+  })) {
     const source = readFileSync(file, "utf8")
     if (shared) {
       if (file.endsWith(".css")) {
@@ -44,31 +41,18 @@ function scan(dir, shared) {
           checkImport(file, match[1])
         continue
       }
-      const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest)
-      function visit(node) {
-        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-          if (node.tagName.getText(tree) === "select")
+      const imports = extractSpecifiers(
+        { filePath: file, text: source },
+        (node, tree) => {
+          if (
+            (ts.isJsxOpeningElement(node) ||
+              ts.isJsxSelfClosingElement(node)) &&
+            node.tagName.getText(tree) === "select"
+          )
             violations.push(`${file}: raw <select>`)
-        }
-        if (
-          ts.isImportDeclaration(node) ||
-          ts.isExportDeclaration(node) ||
-          ts.isExternalModuleReference(node) ||
-          ts.isImportTypeNode(node) ||
-          (ts.isCallExpression(node) &&
-            (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-              node.expression.getText(tree) === "require"))
-        ) {
-          const spec =
-            node.moduleSpecifier ??
-            node.argument?.literal ??
-            node.arguments?.[0] ??
-            node.expression
-          if (spec && ts.isStringLiteralLike(spec)) checkImport(file, spec.text)
-        }
-        ts.forEachChild(node, visit)
-      }
-      visit(tree)
+        },
+      )
+      for (const name of imports) checkImport(file, name)
     } else if (!file.includes(".test.")) {
       metrics.rawSelect += source.match(/<select\b/g)?.length ?? 0
       metrics.modalBackdrop +=

@@ -1,13 +1,6 @@
-import { randomUUID } from "node:crypto"
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
+import { writeFileAtomicSync } from "@heph/node-kit/fs"
 import { z } from "zod"
 
 export const StoredMcpServerSchema = z.object({
@@ -62,18 +55,10 @@ export function loadDaemonSettings(homeDir: string): DaemonSettings {
 
 export function saveDaemonSettings(homeDir: string, settings: DaemonSettings) {
   const next = settingsSchema.parse(settings)
-  mkdirSync(homeDir, { recursive: true })
-  const file = path.join(homeDir, "settings.json")
-  const tmp = `${file}.${randomUUID()}.tmp`
-  try {
-    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, {
-      mode: 0o600,
-      flag: "wx",
-    })
-    renameSync(tmp, file)
-  } finally {
-    rmSync(tmp, { force: true })
-  }
+  writeFileAtomicSync(
+    path.join(homeDir, "settings.json"),
+    `${JSON.stringify(next, null, 2)}\n`,
+  )
 }
 
 export function patchDaemonSettings(

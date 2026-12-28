@@ -5,7 +5,6 @@ import {
   realpathSync,
   statSync,
 } from "node:fs"
-import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
@@ -17,9 +16,14 @@ import {
   type PluginEntry,
   readNativeManifest,
 } from "@heph/kernel"
+import {
+  openVerifiedRegularFile,
+  resolveContainedPath,
+} from "@heph/node-kit/fs"
 import type { HephHostPlugin } from "@heph/plugin-sdk/host"
 import type { HephPluginManifest } from "@heph/plugin-sdk/schema"
 import type { Component, Context } from "cordis"
+import mime from "mime-types"
 import { registerSdkLoaderHook } from "./sdk-loader-hook.js"
 
 export const CORE_PLUGIN_IDS = Object.freeze([
@@ -109,8 +113,12 @@ export function resolvePluginDir(id: string, opts: PluginResolverOptions) {
 // Resolve symlinks too, including links in intermediate path components.
 function pluginFile(root: string, relative: string): string | undefined {
   try {
-    const file = realpathSync(path.resolve(root, relative))
-    if (file.startsWith(root + path.sep) && statSync(file).isFile()) return file
+    const file = resolveContainedPath(
+      root,
+      relative,
+      "workspace_existing_target",
+    )
+    if (statSync(file).isFile()) return file
   } catch {
     return undefined
   }
@@ -126,14 +134,21 @@ export function resolveNativeClientEntry(
   return { clientFile }
 }
 
-const clientTypes: Record<string, string> = {
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json",
-  ".svg": "image/svg+xml",
-  ".wasm": "application/wasm",
-  ".png": "image/png",
+const clientExtensions = new Set([
+  ".js",
+  ".mjs",
+  ".css",
+  ".json",
+  ".svg",
+  ".wasm",
+  ".png",
+])
+
+function clientType(file: string) {
+  const type =
+    clientExtensions.has(path.extname(file).toLowerCase()) && mime.lookup(file)
+  if (!type) return "application/octet-stream"
+  return type.startsWith("text/") ? `${type}; charset=utf-8` : type
 }
 
 function withClient(
@@ -161,11 +176,15 @@ function withClient(
         return {
           status: 200,
           headers: {
-            "content-type":
-              clientTypes[path.extname(file).toLowerCase()] ??
-              "application/octet-stream",
+            "content-type": clientType(file),
+            "x-content-type-options": "nosniff",
+            ...(path.extname(file).toLowerCase() === ".svg" && {
+              "content-security-policy": "sandbox",
+            }),
           },
-          body: await readFile(file),
+          fileHandle: (
+            await openVerifiedRegularFile(root, path.relative(root, file))
+          ).file,
         }
     } catch {
       // Malformed escapes and assets removed after lookup are unavailable.

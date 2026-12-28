@@ -4,6 +4,7 @@ import { existsSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { parseArgs } from "node:util"
 import {
   defaultProfilesDir,
   dumpConfig,
@@ -13,29 +14,27 @@ import {
 import { resolvePluginTree } from "./plugin-resolver.js"
 import { CORE_PLUGIN_IDS, startDaemon } from "./server.js"
 
-interface ParsedArgs {
-  flags: Record<string, string | boolean>
-  positionals: string[]
-}
-
-function parseArgs(argv: string[]): ParsedArgs {
-  const flags: Record<string, string | boolean> = {}
-  const positionals: string[] = []
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]
-    if (arg.startsWith("--")) {
-      const name = arg.slice(2)
-      const next = argv[i + 1]
-      if (next !== undefined && !next.startsWith("--")) {
-        flags[name] = next
-        i += 1
-      } else {
-        flags[name] = true
-      }
-      continue
-    }
-    positionals.push(arg)
-  }
+export function parseCliArgs(args: string[]) {
+  const { values: flags, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      home: { type: "string" },
+      "profiles-dir": { type: "string" },
+      "plugins-dir": { type: "string" },
+      profile: { type: "string" },
+      "ui-dir": { type: "string" },
+      config: { type: "string" },
+      host: { type: "string" },
+      port: { type: "string" },
+      token: { type: "string" },
+      db: { type: "string" },
+      "dump-config": { type: "boolean" },
+      "no-enable": { type: "boolean" },
+      "allow-remote": { type: "boolean" },
+      help: { type: "boolean" },
+    },
+  })
   return { flags, positionals }
 }
 
@@ -112,7 +111,11 @@ export async function resolveEnabledPlugins(
 }
 
 export async function main(argv: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(argv)
+  const { flags, positionals } = parseCliArgs(argv)
+  if (flags.help) {
+    printUsage()
+    return 0
+  }
   const homeDir =
     typeof flags.home === "string"
       ? path.resolve(flags.home)

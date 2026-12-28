@@ -1,5 +1,19 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs"
 import { join } from "node:path"
+
+import { writeFileAtomicSync } from "../packages/node-kit/src/fs.ts"
+import {
+  HephPluginManifestSchema,
+  HephThemeFileSchema,
+} from "../packages/plugin-sdk/src/schema.ts"
 
 const mappings = {
   "--bg-surface": ["editor.background"],
@@ -109,7 +123,13 @@ export function convertVsCodeTheme(rawTheme, opts = {}) {
     opts.appearance ?? type ?? inferAppearance(tokens["--bg-surface"])
   if (appearance !== "light" && appearance !== "dark")
     throw new Error("Invalid theme appearance")
-  return { schemaVersion: 1, id, appearance, tokens, terminal }
+  return HephThemeFileSchema.parse({
+    schemaVersion: 1,
+    id,
+    appearance,
+    tokens,
+    terminal,
+  })
 }
 
 if (import.meta.main) {
@@ -123,21 +143,46 @@ if (import.meta.main) {
   const { id, appearance } = theme
   const name = typeof raw.name === "string" && raw.name.trim() ? raw.name : id
   const path = `./themes/${id}.json`
-  const manifest = {
+  const manifest = HephPluginManifestSchema.parse({
     apiVersion: 1,
     id,
     name,
     version: "1.0.0",
     kind: "theme",
     themes: [{ id, label: name, appearance, path }],
-  }
-  mkdirSync(join(output, "themes"), { recursive: true })
-  for (const [file, data] of [
-    [path, theme],
-    ["heph-plugin.json", manifest],
-  ]) {
-    writeFileSync(join(output, file), `${JSON.stringify(data, null, 2)}\n`, {
-      flag: "wx",
-    })
+  })
+  const created = mkdirSync(output, { recursive: true })
+  const stage = mkdtempSync(join(output, ".import-"))
+  const themes = join(output, "themes")
+  const metadata = "heph-plugin.json"
+  let published = false
+  let createdThemes
+  try {
+    for (const [file, data] of [
+      [path, theme],
+      [metadata, manifest],
+    ]) {
+      writeFileAtomicSync(
+        join(stage, file),
+        `${JSON.stringify(data, null, 2)}\n`,
+        { mode: 0o644 },
+      )
+    }
+    // Publish without overwriting either file, with the manifest last.
+    createdThemes = mkdirSync(themes, { recursive: true })
+    linkSync(join(stage, path), join(output, path))
+    try {
+      linkSync(join(stage, metadata), join(output, metadata))
+      published = true
+    } catch (error) {
+      unlinkSync(join(output, path))
+      throw error
+    }
+  } finally {
+    rmSync(stage, { recursive: true, force: true })
+    if (!published) {
+      if (createdThemes) rmdirSync(themes)
+      if (created) rmdirSync(output)
+    }
   }
 }

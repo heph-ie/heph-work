@@ -412,6 +412,35 @@ describe("@heph/kernel host context", () => {
     await ctx.dispose()
   })
 
+  it("restores plugin MCP registrations when user overrides are deleted", async () => {
+    const store = openStore(":memory:")
+    const ctx = createHostContext({
+      store,
+      profile: "headless",
+      homeDir: tmpDir("heph-home-"),
+      profilesDir: writeProfilesDir("headless", "plugins: {}"),
+    })
+    const plugin = { id: "demo", command: "plugin" }
+    const user = { ...plugin, command: "user" }
+    const layer = { layer: "user_override" } as const
+    const fiber = ctx.plugin((scope) => scope.mcpRegistry.register(plugin))
+    await fiber
+    ctx.mcpRegistry.upsert(user, layer)
+    expect(ctx.mcpRegistry.listAll()).toEqual([user])
+    expect(ctx.mcpRegistry.remove(plugin.id, layer)).toBe(true)
+    expect(ctx.mcpRegistry.listAll()).toEqual([plugin])
+    expect(ctx.mcpRegistry.remove(plugin.id, layer)).toBe(false)
+    await fiber.dispose()
+    ctx.mcpRegistry.upsert(user, layer)
+    const reloaded = ctx.plugin((scope) => scope.mcpRegistry.register(plugin))
+    await reloaded
+    expect(ctx.mcpRegistry.listAll()).toEqual([user])
+    await reloaded.dispose()
+    ctx.mcpRegistry.remove(plugin.id, layer)
+    expect(ctx.mcpRegistry.listAll()).toEqual([])
+    await ctx.dispose()
+  })
+
   it("auto-unregisters http/ws routes, rpc methods and mcp servers on fiber disposal", async () => {
     const store = openStore(":memory:")
     const profilesDir = writeProfilesDir("headless", "plugins: {}\n")
@@ -680,7 +709,8 @@ describe("@heph/kernel plugin manager", () => {
       `#!/bin/sh
 set -eu
 test "$1 $2 $3 $4 $5 $6" = "clone --depth 1 --branch main https://github.com/org/example.git"
-mkdir -p "$7/plugins/demo"
+mkdir -p "$7/plugins/demo/themes"
+echo '{}' > "$7/plugins/demo/themes/blue.json"
 echo '${JSON.stringify(manifest)}' > "$7/plugins/demo/heph-plugin.json"
 echo '{"dependencies":{"test":"1"}}' > "$7/plugins/demo/package.json"
 touch "$7/unrelated"
@@ -750,8 +780,10 @@ ln -s demo "$7/plugins/link"
       `#!/bin/sh
 set -eu
 mkdir -p "$5"
+touch "$5/entry.js"
 echo '{"heph":{"id":"demo","apiVersion":1,"version":"1.0","kind":"host","name":"Demo","host":"entry.js"}}' > "$5/package.json"
 case "$4" in
+  */broken.git) rm "$5/entry.js";;
   */deps.git) echo '{"dependencies":{"lib":"1"},"heph":{"id":"demo","apiVersion":1,"version":"2.0","kind":"host","name":"Demo","host":"entry.js"}}' > "$5/package.json";;
 esac
 `,
@@ -781,6 +813,16 @@ touch npm-ran
         version: "2.0",
         requiresRestart: true,
       })
+      expect(existsSync(marker)).toBe(true)
+      await expect(
+        manager.install("github:org/broken", "test"),
+      ).rejects.toThrow()
+      // A malformed overlay fails after the directory swap.
+      writeFileSync(manager.overlayPath("broken"), "plugins: [")
+      await expect(
+        manager.install("github:org/empty", "broken"),
+      ).rejects.toThrow()
+      expect(manager.listOverlay("test").demo.version).toBe("2.0")
       expect(existsSync(marker)).toBe(true)
     } finally {
       if (previous === undefined) delete process.env.PATH
@@ -861,8 +903,9 @@ touch npm-ran
       path.join(bin, "npm"),
       `#!/bin/sh
 set -eu
-test "$1 $2 $3 $5 $6 $7" = "install --ignore-scripts --prefix --no-audit --no-fund @scope/demo@1"
+test "$1 $2 $3 $5 $6" = "install --ignore-scripts --prefix --no-audit --no-fund"
 mkdir -p "$4/node_modules/@scope/demo"
+if test "$7" = "@scope/demo@1"; then touch "$4/node_modules/@scope/demo/index.js"; fi
 echo '{"name":"@scope/demo","version":"1.0.0","heph":{"apiVersion":1,"name":"demo","id":"scope.demo","kind":"host","host":"index.js","version":"1.0.0"}}' > "$4/node_modules/@scope/demo/package.json"
 `,
       { mode: 0o755 },
@@ -882,6 +925,13 @@ echo '{"name":"@scope/demo","version":"1.0.0","heph":{"apiVersion":1,"name":"dem
       const prefix = path.resolve(dir, "../../..")
       expect(path.dirname(prefix)).toBe(path.join(homeDir, "plugins"))
       expect(existsSync(dir)).toBe(true)
+      await expect(
+        manager.install("npm:@scope/demo@2", "test"),
+      ).rejects.toThrow()
+      expect(existsSync(path.join(dir, "index.js"))).toBe(true)
+      expect(manager.listOverlay("test")[result.id].source).toBe(
+        "npm:@scope/demo@1",
+      )
       manager.remove(result.id, "test")
       expect(existsSync(prefix)).toBe(false)
     } finally {

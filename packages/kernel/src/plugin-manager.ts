@@ -9,11 +9,11 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  writeFileSync,
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
+import { resolveContainedPath, writeFileAtomicSync } from "@heph/node-kit/fs"
 import { stringify } from "yaml"
 import { isPureTheme, readNativeManifest } from "./native-manifest.js"
 import {
@@ -171,8 +171,86 @@ export class PluginManager {
     )
     if (options.path !== undefined && parsed.kind !== "git")
       throw new Error("Plugin subdirectory requires a git repository")
-    const acquired =
-      parsed.kind === "id" ? undefined : await this.acquire(parsed, options)
+    if (parsed.kind === "id") return this.record(spec, profile, options)
+    if (parsed.kind === "dir") {
+      const dir = path.resolve(parsed.dir)
+      return this.record(spec, profile, options, {
+        dir,
+        manifest: readNativeManifest(dir),
+      })
+    }
+
+    const root = this.managedRoot()
+    const temp = mkdtempSync(path.join(root, ".install-"))
+    const stage = path.join(temp, "plugin")
+    const backup = path.join(temp, "previous")
+    let committed = false
+    try {
+      const relative =
+        parsed.kind === "npm"
+          ? await this.acquireNpm(parsed.pkg, stage)
+          : await this.acquireGit(
+              parsed.url,
+              stage,
+              options.ref ?? parsed.ref,
+              options.path ?? parsed.path,
+            )
+      const dir = path.join(stage, relative)
+      if (realpathSync(dir) !== path.join(realpathSync(stage), relative))
+        throw new Error("Unsafe plugin directory")
+      const manifest = readNativeManifest(dir)
+      this.checkId(manifest.id)
+      for (const entry of [
+        manifest.host,
+        manifest.client,
+        ...(manifest.styles ?? []),
+        ...(manifest.themes?.map((theme) => theme.path) ?? []),
+      ]) {
+        if (entry) resolveContainedPath(dir, entry, "workspace_regular_file")
+      }
+
+      const target = path.join(
+        root,
+        parsed.kind === "npm" ? `.npm-${manifest.id}` : manifest.id,
+      )
+      const installed = path.join(target, relative)
+      const previous = lstatSync(target, { throwIfNoEntry: false })
+      if (previous) {
+        if (
+          !previous.isDirectory() ||
+          realpathSync(installed) !==
+            path.join(realpathSync(target), relative) ||
+          readNativeManifest(installed).id !== manifest.id
+        )
+          throw new Error("Unsafe plugin target")
+        renameSync(target, backup)
+      }
+      try {
+        renameSync(stage, target)
+        const result = this.record(spec, profile, options, {
+          dir: installed,
+          manifest,
+        })
+        committed = true
+        return result
+      } catch (error) {
+        if (!existsSync(stage)) renameSync(target, stage)
+        if (previous) renameSync(backup, target)
+        throw error
+      }
+    } finally {
+      // Retain the previous installation if rollback itself failed.
+      if (committed || !existsSync(backup))
+        rmSync(temp, { recursive: true, force: true })
+    }
+  }
+
+  private record(
+    spec: string,
+    profile: string,
+    options: InstallOptions,
+    acquired?: { dir: string; manifest: ReturnType<typeof readNativeManifest> },
+  ): PluginInstallResult {
     const id = acquired?.manifest.id ?? spec
     this.checkId(id)
     const tree = this.readOverlay(profile)
@@ -207,23 +285,6 @@ export class PluginManager {
     }
   }
 
-  private async acquire(
-    parsed: Exclude<PluginSpec, { kind: "id" }>,
-    options: InstallOptions,
-  ) {
-    if (parsed.kind === "dir") {
-      const dir = path.resolve(parsed.dir)
-      return { dir, manifest: readNativeManifest(dir) }
-    }
-    if (parsed.kind === "npm") return this.acquireNpm(parsed.pkg)
-    const subdir = options.path ?? parsed.path
-    return this.acquireGit(
-      parsed.url,
-      options.ref ?? parsed.ref,
-      subdir === undefined ? undefined : validateSubdir(subdir),
-    )
-  }
-
   private managedRoot(): string {
     const root = path.join(this.homeDir, "plugins")
     mkdirSync(root, { recursive: true })
@@ -232,88 +293,63 @@ export class PluginManager {
     return root
   }
 
-  private async acquireNpm(pkg: string) {
+  private async acquireNpm(pkg: string, target: string) {
     const name = /^((?:@[\w-][\w.-]*\/)?[\w][\w.-]*)(?:@[^@/]+)?$/.exec(
       pkg,
     )?.[1]
     if (!name) throw new Error("Invalid npm package spec")
     this.checkId(name)
-    const target = mkdtempSync(
-      path.join(this.managedRoot(), `${name.replace(/[@/]/g, "_")}-`),
-    )
-    try {
-      await execFileAsync("npm", [
-        "install",
-        "--ignore-scripts",
-        "--prefix",
-        target,
-        "--no-audit",
-        "--no-fund",
-        pkg,
-      ])
-      const dir = path.join(target, "node_modules", name)
-      const manifest = readNativeManifest(dir)
-      this.checkId(manifest.id)
-      return { dir, manifest }
-    } catch (error) {
-      rmSync(target, { recursive: true, force: true })
-      throw error
-    }
+    mkdirSync(target)
+    await execFileAsync("npm", [
+      "install",
+      "--ignore-scripts",
+      "--prefix",
+      target,
+      "--no-audit",
+      "--no-fund",
+      pkg,
+    ])
+    return path.join("node_modules", name)
   }
 
-  private async acquireGit(url: string, ref?: string, subdir?: string) {
-    const root = this.managedRoot()
-    const temp = mkdtempSync(path.join(root, ".install-"))
-    try {
-      const clone = path.join(temp, "repo")
-      const args = ["clone", "--depth", "1"]
-      if (ref) args.push("--branch", ref)
-      await execFileAsync("git", [...args, url, clone], { cwd: temp })
-      const src = path.join(clone, subdir ?? "")
-      if (realpathSync(src) !== path.join(realpathSync(clone), subdir ?? ""))
-        throw new Error("Unsafe plugin subdirectory")
-      const manifest = readNativeManifest(src)
-      this.checkId(manifest.id)
-      const target = path.join(root, manifest.id)
-      const stage = path.join(temp, "plugin")
-      cpSync(src, stage, {
-        recursive: true,
-        filter(file) {
-          if (path.basename(file) === ".git") return false
-          if (lstatSync(file).isSymbolicLink())
-            throw new Error("Unsafe symbolic link in plugin")
-          return true
-        },
-      })
-      const pkg = path.join(stage, "package.json")
-      if (manifest.kind !== "theme" && existsSync(pkg)) {
-        const { dependencies } = JSON.parse(readFileSync(pkg, "utf8"))
-        if (isPlainObject(dependencies) && Object.keys(dependencies).length)
-          await execFileAsync(
-            "npm",
-            ["install", "--ignore-scripts", "--no-audit", "--no-fund"],
-            { cwd: stage },
-          )
-      }
-      const backup = path.join(temp, "previous")
-      if (lstatSync(target, { throwIfNoEntry: false })) {
-        if (
-          !lstatSync(target).isDirectory() ||
-          readNativeManifest(target).id !== manifest.id
+  private async acquireGit(
+    url: string,
+    stage: string,
+    ref?: string,
+    subdir?: string,
+  ) {
+    if (subdir !== undefined) validateSubdir(subdir)
+    const temp = path.dirname(stage)
+    const clone = path.join(temp, "repo")
+    const args = ["clone", "--depth", "1"]
+    if (ref) args.push("--branch", ref)
+    await execFileAsync("git", [...args, url, clone], { cwd: temp })
+    const src = path.join(clone, subdir ?? "")
+    if (realpathSync(src) !== path.join(realpathSync(clone), subdir ?? ""))
+      throw new Error("Unsafe plugin subdirectory")
+    const manifest = readNativeManifest(src)
+    this.checkId(manifest.id)
+
+    cpSync(src, stage, {
+      recursive: true,
+      filter(file) {
+        if (path.basename(file) === ".git") return false
+        if (lstatSync(file).isSymbolicLink())
+          throw new Error("Unsafe symbolic link in plugin")
+        return true
+      },
+    })
+    const pkg = path.join(stage, "package.json")
+    if (manifest.kind !== "theme" && existsSync(pkg)) {
+      const { dependencies } = JSON.parse(readFileSync(pkg, "utf8"))
+      if (isPlainObject(dependencies) && Object.keys(dependencies).length)
+        await execFileAsync(
+          "npm",
+          ["install", "--ignore-scripts", "--no-audit", "--no-fund"],
+          { cwd: stage },
         )
-          throw new Error("Unsafe plugin target")
-        renameSync(target, backup)
-      }
-      try {
-        renameSync(stage, target)
-      } catch (error) {
-        if (existsSync(backup)) renameSync(backup, target)
-        throw error
-      }
-      return { dir: target, manifest }
-    } finally {
-      rmSync(temp, { recursive: true, force: true })
     }
+    return ""
   }
 
   setEnabled(
@@ -406,9 +442,6 @@ export class PluginManager {
     tree: { plugins: Record<string, PluginEntry> },
   ): void {
     const file = this.overlayPath(profile)
-    mkdirSync(path.dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, stringify(tree, { lineWidth: 0 }), "utf8")
-    renameSync(tmp, file)
+    writeFileAtomicSync(file, stringify(tree, { lineWidth: 0 }))
   }
 }
