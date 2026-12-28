@@ -802,6 +802,42 @@ it("opens a plugin resource directly in the resizable inspector", async () => {
   })
 })
 
+it("lets a client plugin hydrate imported threads only for the current daemon", async () => {
+  const { loadClientPlugins } = await import("../main.js")
+  const stores = createWorkbenchStores()
+  stores.daemon.set((s) => ({ ...s, endpoint: { url: "http://localhost" } }))
+  const kernel = createClientKernel(stores)
+  const url = `data:text/javascript,${encodeURIComponent(`
+    export default function apply(ctx) {
+      ctx.actions.register("refresh", () => ctx.actions.invoke("workbench.hydrate"))
+    }
+  `)}`
+  const call = vi.fn(async (method: string) => {
+    if (method === "plugin.clientEntries") return [{ id: "demo", url }]
+    if (method === "workspace.list") return [{ id: "ws" }]
+    if (method === "channel.list") return [{ id: "room" }]
+    if (method === "thread.list") return [{ id: "imported" }]
+    return []
+  })
+  const client = {
+    call,
+    resourceUrl: (path: string) => path,
+  } as unknown as DaemonRpcClient
+  let current = true
+  await loadClientPlugins(kernel, client, stores, () => current)
+  await kernel.actions.invoke("refresh")
+  expect(stores.thread.getSnapshot()).toEqual([{ id: "imported" }])
+
+  call.mockClear()
+  current = false
+  await kernel.actions.invoke("refresh")
+  expect(call).not.toHaveBeenCalled()
+  await kernel.dispose()
+  current = true
+  await kernel.actions.invoke("workbench.hydrate")
+  expect(call).not.toHaveBeenCalled()
+})
+
 it("exposes slot updates and scopes client styles to the plugin fiber", async () => {
   const { loadClientPlugins } = await import("../main.js")
   const stores = createWorkbenchStores()

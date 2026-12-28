@@ -8,7 +8,6 @@ import {
   Clock,
   Ellipsis,
   Folder,
-  FolderInput,
   PanelLeft,
   Pencil,
   Plus,
@@ -63,13 +62,11 @@ function focusName(input: HTMLInputElement | null) {
 
 export function Sidebar({
   collapsed,
-  onOpenSessionImport,
   onOpenCreateProject,
 
   onBackToApp,
 }: {
   collapsed?: boolean
-  onOpenSessionImport?: () => void
   onOpenCreateProject?: () => void
 
   onBackToApp?: () => void
@@ -518,18 +515,6 @@ export function Sidebar({
                 <span>{t.projects}</span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <span>{workspaces.length}</span>
-                  {onOpenSessionImport && (
-                    <button
-                      type="button"
-                      className="rounded p-1 hover:bg-hover hover:text-ink-primary"
-                      title={t.sessionImport.button}
-                      aria-label={t.sessionImport.button}
-                      data-testid="sidebar-import-session"
-                      onClick={onOpenSessionImport}
-                    >
-                      <FolderInput size={15} />
-                    </button>
-                  )}
                   {onOpenCreateProject ? (
                     <button
                       aria-label={t.newProject}

@@ -1,12 +1,5 @@
 /** @vitest-environment jsdom */
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { ReactNode } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, useApp } from "../app-context.js"
@@ -17,7 +10,6 @@ import { createWorkbenchStores } from "../stores.js"
 import { WorkbenchShell } from "../views/WorkbenchShell.js"
 import { ChatComposer } from "./ChatComposer.js"
 import { GlobalSearchModal } from "./GlobalSearchModal.js"
-import { SessionImportModal } from "./SessionImportModal.js"
 
 afterEach(cleanup)
 const createdAt = "2026-12-27T12:00:00Z"
@@ -109,52 +101,6 @@ it("searches across workspaces, scopes results and jumps to the selected thread"
   fireEvent.click(hit)
   expect(context().route).toEqual(target)
   expect(close).toHaveBeenCalledOnce()
-})
-
-it("filters local sessions, imports the selected transcript and refreshes messages", async () => {
-  const close = vi.fn()
-  const session = {
-    source: "codex",
-    filePath: "/a.jsonl",
-    cwd: "/demo",
-    title: "Plan",
-    messageCount: 1,
-    updatedAt: createdAt,
-  }
-  const { call, context, stores } = mount(
-    <SessionImportModal onClose={close} />,
-    {
-      "sessionImport.list": [
-        session,
-        { ...session, source: "claude", title: "Review", filePath: "/b.jsonl" },
-      ],
-      "sessionImport.import": target,
-      "workspace.list": [workspace],
-      "channel.list": [{ id: "ch" }],
-      "thread.list": [{ id: "th" }],
-      "message.listByThread": [{ id: "msg" }],
-    },
-  )
-  await screen.findByText("Review")
-  expect(call).toHaveBeenCalledWith("sessionImport.list", { limit: 50 })
-  fireEvent.change(
-    screen.getByPlaceholderText(en.sessionImport.filterPlaceholder),
-    { target: { value: "codex" } },
-  )
-  expect(screen.queryByText("Review")).toBeNull()
-  const action = screen.getByRole("button", {
-    name: en.sessionImport.importButton,
-  })
-  expect(action.title).toBe(en.sessionImport.importButton)
-  expect(action.textContent).toBe("")
-  fireEvent.click(action)
-  await waitFor(() => expect(close).toHaveBeenCalledOnce())
-  expect(call).toHaveBeenCalledWith("sessionImport.import", {
-    source: "codex",
-    filePath: "/a.jsonl",
-  })
-  expect(stores.message.getSnapshot()).toEqual([{ id: "msg" }])
-  expect(context().route).toEqual(target)
 })
 
 it("inserts a workspace skill and appends a quote to the focused draft", async () => {

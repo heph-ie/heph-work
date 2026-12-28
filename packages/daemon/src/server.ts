@@ -84,12 +84,6 @@ import {
 } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
 import {
-  importSchema,
-  importSession,
-  listSchema,
-  listSessions,
-} from "./session-import.js"
-import {
   loadDaemonSettings,
   patchDaemonSettings,
   redactDaemonSettings,
@@ -770,17 +764,135 @@ export async function startDaemon(
       hits: store.messages.search(params as z.infer<typeof search>),
     }),
   })
+  const externalSessions = `
+    FROM member_sessions m
+    JOIN threads t ON t.id = m.thread_id
+    JOIN agent_profiles a ON a.id = m.agent_profile_id
+    WHERE t.workspace_id = ? AND m.acp_session_id IS NOT NULL`
+  const listExternalSessions = store.db.prepare(`
+    SELECT t.id AS threadId, t.channel_id AS channelId,
+           a.provider_id AS providerId, m.acp_session_id AS externalSessionId
+    ${externalSessions}`)
+  const findExternalSession = store.db.prepare(`
+    SELECT t.id AS threadId, t.channel_id AS channelId, t.title
+    ${externalSessions} AND a.provider_id = ? AND m.acp_session_id = ?
+    LIMIT 1`)
   ctx.rpc.register({
-    method: "sessionImport.list",
-    inputSchema: listSchema,
-    handler: async (params) =>
-      listSessions(params as z.infer<typeof listSchema>),
+    method: "thread.listExternalSessions",
+    inputSchema: z.strictObject({ workspaceId: z.string().min(1) }),
+    handler: (params) =>
+      listExternalSessions.all((params as { workspaceId: string }).workspaceId),
+  })
+  const transcript = z.strictObject({
+    workspaceId: z.string().min(1),
+    providerId: z.string().min(1),
+    title: z.string().trim().min(1).max(200),
+    repoPath: z.string().refine(path.isAbsolute).optional(),
+    worktreeId: z.string().min(1).optional(),
+    externalSessionId: z.string().min(1).max(256).optional(),
+    messages: z
+      .array(
+        z.strictObject({
+          role: z.enum(["user", "assistant"]),
+          body: z.string().min(1),
+        }),
+      )
+      .min(1)
+      .max(500),
   })
   ctx.rpc.register({
-    method: "sessionImport.import",
-    inputSchema: importSchema,
-    handler: async (params) =>
-      importSession(store, params as z.infer<typeof importSchema>),
+    method: "thread.importTranscript",
+    internal: true,
+    inputSchema: transcript,
+    handler: (params) =>
+      store.orchestrator.transaction(() => {
+        const {
+          workspaceId,
+          providerId,
+          title,
+          repoPath,
+          worktreeId,
+          externalSessionId,
+          messages,
+        } = params as z.infer<typeof transcript>
+        const workspace = store.workspaces.get(workspaceId)
+        if (!workspace) throw new Error("Workspace not found")
+        if (externalSessionId) {
+          const existing = findExternalSession.get(
+            workspaceId,
+            providerId,
+            externalSessionId,
+          )
+          if (existing) {
+            return {
+              workspaceId,
+              ...existing,
+              title: existing.title ?? title,
+              importedMessages: 0,
+              alreadyImported: true,
+            }
+          }
+        }
+        const worktree = worktreeId
+          ? store.worktrees.get(worktreeId)
+          : undefined
+        if (
+          worktreeId &&
+          (worktree?.workspaceId !== workspaceId ||
+            worktree.status !== "active")
+        ) {
+          throw new Error("Active worktree not found in workspace")
+        }
+        const lead =
+          store.agents
+            .listByWorkspace(workspaceId)
+            .find((agent) => agent.providerId === providerId) ??
+          store.agents.create({
+            workspaceId,
+            name: providerId === "claude-code" ? "claude" : providerId,
+            providerId,
+            permissionPolicy: "ask",
+          })
+        const { id: channelId } = store.channels.create({
+          workspaceId,
+          name: title,
+          kind: "channel",
+          leadAgentId: lead.id,
+          memberAgentIds: [lead.id],
+        })
+        const { id: threadId } = store.threads.create({
+          channelId,
+          workspaceId,
+          title,
+          repoPath: repoPath ?? worktree?.path ?? workspace.rootPath,
+          worktreeId,
+        })
+        for (const { role, body } of messages) {
+          const human = role === "user"
+          store.messages.append({
+            threadId,
+            body,
+            authorType: human ? "human" : "agent",
+            authorLabel: human ? "you" : lead.name,
+            agentProfileId: human ? undefined : lead.id,
+          })
+        }
+        if (externalSessionId)
+          store.memberSessions.upsert({
+            threadId,
+            agentProfileId: lead.id,
+            acpSessionId: externalSessionId,
+            status: "idle",
+            lastSeenSequence: messages.length,
+          })
+        return {
+          workspaceId,
+          channelId,
+          threadId,
+          title,
+          importedMessages: messages.length,
+        }
+      }),
   })
   ctx.rpc.register({
     method: "fs.listDirs",

@@ -91,15 +91,12 @@ const chevron = <ChevronDown aria-hidden size={12} strokeWidth={1.75} />
 
 export function StartPageView({
   workspaceId,
-  onOpenSessionImport,
   onOpenCreateProject,
 }: {
   workspaceId?: string
-  onOpenSessionImport?: () => void
   onOpenCreateProject?: () => void
 }) {
-  const { stores, t, navigate, client, sidebarCollapsed } = useApp()
-  const channels = useStore(stores.channel)
+  const { stores, t, navigate, client } = useApp()
   const workspaces = useStore(stores.workspace)
   const workspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
@@ -213,16 +210,6 @@ export function StartPageView({
               + {t.newProject}
             </button>
           </>
-        )}
-        {onOpenSessionImport && (sidebarCollapsed || channels.length === 0) && (
-          <button
-            type="button"
-            className={`${pill} mt-3 text-ink-secondary hover:bg-hover`}
-            data-testid="start-import-session"
-            onClick={onOpenSessionImport}
-          >
-            {t.sessionImport.button}
-          </button>
         )}
       </div>
     </div>

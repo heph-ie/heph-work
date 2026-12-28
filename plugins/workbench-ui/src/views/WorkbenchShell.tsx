@@ -37,7 +37,6 @@ import {
   readStoredInspectorWidth,
 } from "../components/ResizableInspector.js"
 import { RightEdgeChrome } from "../components/RightEdgeChrome.js"
-import { SessionImportModal } from "../components/SessionImportModal.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { Sidebar } from "../components/Sidebar.js"
 import { SlotMount } from "../components/SlotMount.js"
@@ -261,7 +260,6 @@ function ShellContent() {
     channels,
     workspaces,
   )
-  const [sessionImportOpen, setSessionImportOpen] = useState(false)
   useEffect(() => {
     function openFile(path: string, line?: number) {
       const current = route?.kind === "channel" ? route : undefined
@@ -615,7 +613,6 @@ function ShellContent() {
       <Sidebar
         collapsed={sidebarCollapsed}
         onBackToApp={() => navigate(fallbackRoute())}
-        onOpenSessionImport={() => setSessionImportOpen(true)}
         onOpenCreateProject={() => setCreateProjectOpen(true)}
       />
       <div
@@ -696,7 +693,6 @@ function ShellContent() {
                     ? route.workspaceId
                     : workspaces[0]?.id
                 }
-                onOpenSessionImport={() => setSessionImportOpen(true)}
                 onOpenCreateProject={() => setCreateProjectOpen(true)}
               />
             ) : route?.kind === "channel" ? (
@@ -780,9 +776,6 @@ function ShellContent() {
           items={commandItems}
           onClose={() => setCommandMenuOpen(false)}
         />
-      )}
-      {sessionImportOpen && (
-        <SessionImportModal onClose={() => setSessionImportOpen(false)} />
       )}
       <Toaster controller={toast} />
       {createProjectOpen ? (

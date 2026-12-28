@@ -1,0 +1,312 @@
+import type { HephClientContext } from "@heph/plugin-sdk/client"
+import { Button, Dialog, isImeCompositionKey } from "@heph/ui"
+import { useEffect, useState, useSyncExternalStore } from "react"
+
+import type { ImportResult, SessionSource } from "./types.js"
+
+function errorCopy(
+  error: unknown,
+  fallback: "scan_failed" | "import_failed",
+  zh: boolean,
+) {
+  const code =
+    typeof error === "object" && error && "code" in error
+      ? error.code
+      : undefined
+  const message = String(error)
+  const copy = {
+    import_in_progress: zh
+      ? "正在导入会话，请稍后重试。"
+      : "An import is already in progress. Try again shortly.",
+    scan_failed: zh
+      ? "扫描会话失败，请重试。"
+      : "Couldn’t scan sessions. Try again.",
+    import_failed: zh
+      ? "导入会话失败，请重试。"
+      : "Couldn’t import sessions. Try again.",
+  }
+  for (const key of Object.keys(copy) as (keyof typeof copy)[]) {
+    if (code === key || message.includes(key)) return copy[key]
+  }
+  return copy[fallback]
+}
+
+const sources = {
+  claude: "Claude Code",
+  codex: "Codex",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+} satisfies Record<SessionSource, string>
+interface Session {
+  id: string
+  source: SessionSource
+  locator: string
+  externalSessionId: string
+  title: string
+  cwd: string
+  isWorktree: boolean
+  messageCount: number
+  updatedAt: string
+  status: "new" | "imported"
+}
+interface Project {
+  workspaceName: string
+  rootPath: string
+  sessions: Session[]
+}
+
+export function SessionImportModal({
+  ctx,
+  workspaceId,
+  close,
+}: {
+  ctx: HephClientContext
+  workspaceId: string
+  close: () => void
+}) {
+  const locale = useSyncExternalStore(
+    ctx.workbench.subscribe,
+    () => ctx.workbench.getSnapshot().locale,
+  )
+  const zh = locale === "zh-CN"
+  const [project, setProject] = useState<Project>()
+  const [error, setError] = useState<{
+    reason: unknown
+    fallback: "scan_failed" | "import_failed"
+  }>()
+  const [failedCount, setFailedCount] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [source, setSource] = useState("all")
+  const [query, setQuery] = useState("")
+  const [onlyNew, setOnlyNew] = useState(false)
+  const [selected, setSelected] = useState<string[]>([])
+  useEffect(() => {
+    let current = true
+    ctx.rpc.call<Project>("sessionImport.scanProject", { workspaceId }).then(
+      (result) => {
+        if (current) setProject(result)
+      },
+      (reason) => {
+        if (current) setError({ reason, fallback: "scan_failed" })
+      },
+    )
+    return () => {
+      current = false
+    }
+  }, [ctx, workspaceId])
+
+  async function importSessions(rows: Session[]) {
+    setBusy(true)
+    setError(undefined)
+    setFailedCount(0)
+    try {
+      const items = rows.map(({ source, locator, externalSessionId }) => ({
+        source,
+        locator,
+        externalSessionId,
+      }))
+      const { imported, failed } = await ctx.rpc.call<ImportResult>(
+        "sessionImport.importSelected",
+        { workspaceId, items },
+      )
+      const first = imported[0]
+      setFailedCount(failed.length)
+      const completed = new Set(
+        rows
+          .filter(
+            (row) =>
+              !failed.some(
+                (item) =>
+                  item.source === row.source && item.locator === row.locator,
+              ),
+          )
+          .map((row) => row.id),
+      )
+      setSelected((ids) => ids.filter((id) => !completed.has(id)))
+      if (first) {
+        try {
+          await ctx.actions.invoke("workbench.hydrate")
+        } catch (reason) {
+          setError({ reason, fallback: "import_failed" })
+          if (!failed.length) return
+        }
+      }
+      if (failed.length || !first) {
+        try {
+          setProject(
+            await ctx.rpc.call<Project>("sessionImport.scanProject", {
+              workspaceId,
+            }),
+          )
+        } catch (reason) {
+          setError({ reason, fallback: "scan_failed" })
+        }
+        if (failed.length) return
+      }
+      ctx.toast.show({
+        tone: first ? "done" : "info",
+        title: zh
+          ? `已导入 ${imported.length} 个会话`
+          : `Imported ${imported.length} session${imported.length === 1 ? "" : "s"}`,
+      })
+      if (first) {
+        close()
+        ctx.nav.openThread(first.channelId, first.threadId)
+      }
+    } catch (reason) {
+      setError({ reason, fallback: "import_failed" })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const needle = query.trim().toLowerCase()
+  const rows = project?.sessions.filter(
+    (row) =>
+      (source === "all" || row.source === source) &&
+      (!onlyNew || row.status === "new") &&
+      [row.title, row.cwd, row.externalSessionId].some((value) =>
+        value.toLowerCase().includes(needle),
+      ),
+  )
+  const batch =
+    project?.sessions.filter((row) => selected.includes(row.id)) ?? []
+  const search = zh ? "搜索会话" : "Search sessions"
+  const dates = new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  })
+  return (
+    <Dialog
+      open
+      size="lg"
+      onClose={() => {
+        if (!busy) close()
+      }}
+      closeLabel={zh ? "关闭" : "Close"}
+      title={zh ? "导入本地会话" : "Import local sessions"}
+      description={
+        project && (
+          <div className="session-import-project">
+            {project.workspaceName}
+            <div title={project.rootPath}>{project.rootPath}</div>
+          </div>
+        )
+      }
+      footer={
+        batch.length > 0 && (
+          <Button
+            variant="ink"
+            loading={busy}
+            data-testid="session-import-batch"
+            onClick={() => importSessions(batch)}
+          >
+            {zh ? "导入所选" : "Import selected"} ({batch.length})
+          </Button>
+        )
+      }
+    >
+      <div
+        className="session-import"
+        data-testid="session-import-modal"
+        aria-busy={busy || (!project && !error)}
+      >
+        <div className="session-import-filters">
+          {Object.entries({ all: zh ? "全部" : "All", ...sources }).map(
+            ([id, name]) => (
+              <button
+                type="button"
+                key={id}
+                aria-pressed={source === id}
+                onClick={() => setSource(id)}
+              >
+                {name}
+              </button>
+            ),
+          )}
+        </div>
+        <div className="session-import-search">
+          <input
+            type="search"
+            aria-label={search}
+            placeholder={search}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeCompositionKey(e)) e.stopPropagation()
+            }}
+          />
+          <label>
+            <input
+              type="checkbox"
+              checked={onlyNew}
+              onChange={(e) => setOnlyNew(e.target.checked)}
+            />
+            {zh ? "仅看未导入" : "Only new"}
+          </label>
+        </div>
+        {(error || failedCount > 0) && (
+          <div role="alert">
+            {failedCount > 0 &&
+              (zh
+                ? `有 ${failedCount} 个会话导入失败。`
+                : `Failed to import ${failedCount} session${failedCount === 1 ? "" : "s"}.`)}
+            {error && errorCopy(error.reason, error.fallback, zh)}
+          </div>
+        )}
+        {!project && !error && <p>{zh ? "正在扫描…" : "Scanning…"}</p>}
+        {rows?.length === 0 && (
+          <p>{zh ? "没有匹配的会话" : "No matching sessions"}</p>
+        )}
+        {rows?.map((row) => (
+          <div key={row.id} className="session-import-row">
+            {row.status === "new" && (
+              <input
+                type="checkbox"
+                aria-label={row.title}
+                disabled={busy}
+                checked={selected.includes(row.id)}
+                onChange={() =>
+                  setSelected((ids) =>
+                    ids.includes(row.id)
+                      ? ids.filter((id) => id !== row.id)
+                      : [...ids, row.id],
+                  )
+                }
+              />
+            )}
+            <div className="session-import-summary">
+              <div title={row.title}>{row.title}</div>
+              <div className="session-import-meta">
+                <span>{sources[row.source]}</span>
+                {row.isWorktree && (
+                  <span title={row.cwd}>{zh ? "工作树" : "Worktree"}</span>
+                )}
+                {zh
+                  ? `${row.messageCount} 条消息`
+                  : `${row.messageCount} message${row.messageCount === 1 ? "" : "s"}`}
+                <time dateTime={row.updatedAt}>
+                  {dates.format(new Date(row.updatedAt))}
+                </time>
+              </div>
+            </div>
+            {row.status === "imported" ? (
+              <span className="session-import-status">
+                {zh ? "已导入" : "Imported"}
+              </span>
+            ) : (
+              <Button
+                data-testid="session-import-action"
+                size="sm"
+                disabled={busy}
+                onClick={() => importSessions([row])}
+              >
+                {zh ? "导入" : "Import"}
+              </Button>
+            )}
+          </div>
+        ))}
+      </div>
+    </Dialog>
+  )
+}

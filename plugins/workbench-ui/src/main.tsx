@@ -86,6 +86,13 @@ export async function loadClientPlugins(
   const { endpoint } = stores.daemon.getSnapshot()
   if (!isCurrent() || endpoint === null) return
   const { nav, workbench, inspector, bottomPanel, actions } = kernel
+  await kernel.ctx.plugin((ctx) => {
+    ctx.effect(() =>
+      actions.register("workbench.hydrate", async () => {
+        if (isCurrent()) await hydrateStores(client, stores, isCurrent)
+      }),
+    )
+  })
   const services = {
     runtime: frontendRuntime,
     rpc,

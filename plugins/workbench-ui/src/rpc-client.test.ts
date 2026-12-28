@@ -564,7 +564,7 @@ describe("DaemonRpcClient against real startDaemon", () => {
   })
 })
 
-it("routes Git, files, search, session import and skills through the daemon RPC contract", async () => {
+it("routes Git, files, search and skills through the daemon RPC contract", async () => {
   const client = new DaemonRpcClient({
     endpoint: { url: "http://localhost", token: "test" },
   })
@@ -578,11 +578,6 @@ it("routes Git, files, search, session import and skills through the daemon RPC 
   const workspaceId = "ws"
   const file = { workspaceId, path: "notes.md" }
   const search = { workspaceId, query: "notes", limit: 5 }
-  const session = {
-    workspaceId,
-    source: "codex",
-    filePath: "/a.jsonl",
-  } as const
 
   await client.worktreeStatus({ worktreeId: "wt" })
   await client.worktreeGitStatus(worktreePath)
@@ -599,8 +594,6 @@ it("routes Git, files, search, session import and skills through the daemon RPC 
   await client.workspaceListExternalApps()
   await client.workspaceOpenIn({ ...file, app: "zed" })
   await client.messageSearch(search)
-  await client.sessionImportList()
-  await client.sessionImport(session)
   await client.skillsList(workspaceId)
 
   expect(call.mock.calls).toEqual([
@@ -618,8 +611,6 @@ it("routes Git, files, search, session import and skills through the daemon RPC 
     ["workspace.listExternalApps"],
     ["workspace.openIn", { ...file, app: "zed" }],
     ["message.search", search],
-    ["sessionImport.list", {}],
-    ["sessionImport.import", session],
     ["skills.list", { workspaceId }],
   ])
 })

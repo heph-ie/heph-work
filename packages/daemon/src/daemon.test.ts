@@ -4,7 +4,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -27,6 +26,7 @@ import type { Context } from "cordis"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
+import { seedLocalSessions } from "../../../tests/session-fixtures.js"
 import { resolveEnabledPlugins } from "./cli.js"
 import { CORE_PLUGIN_IDS, type DaemonHandle, startDaemon } from "./index.js"
 import {
@@ -871,7 +871,16 @@ describe("bundled profile assembly", () => {
       const clients = withUi
         ? ["heph.terminal", "heph.git-diff", "heph.files"]
         : []
-      if (profile === "desktop") clients.push("heph.open-in")
+      if (profile === "desktop")
+        clients.push("heph.open-in", "heph.session-import")
+      for (const method of [
+        "sessionImport.scanProject",
+        "sessionImport.importSelected",
+      ]) {
+        expect(daemon.ctx.rpc.has(method), method).toBe(profile === "desktop")
+        if (profile !== "desktop")
+          expect((await rpcCall(daemon, method)).error?.code).toBe(-32601)
+      }
       const expected = [...CORE_PLUGIN_IDS, ...clients]
       if (withUi) expected.push("heph.skills")
       expect(daemon.ctx.plugins?.map(({ id }) => id).sort()).toEqual(
@@ -955,6 +964,105 @@ describe("bundled profile assembly", () => {
       }
     },
   )
+
+  it("imports desktop sessions only for the selected project and tracks deletion", async () => {
+    const daemon = await startBundled("desktop")
+    const { store } = daemon
+    const home = tmpDir("sessions-")
+    const root = path.join(home, "repo")
+    mkdirSync(root)
+    const { workspaceId } = createGraph(store, root)
+    const { paths, body, file, transcript } = seedLocalSessions(home, root)
+    const wt = store.worktrees.create({
+      workspaceId,
+      repoPath: root,
+      path: path.join(root, ".worktrees", "feature"),
+      branch: "feature",
+    })
+    const subdir = path.join(wt.path, "src")
+    mkdirSync(subdir, { recursive: true })
+    writeFileSync(file, transcript.replaceAll(root, subdir))
+    const input = { workspaceId, ...paths }
+    type Item = {
+      source: string
+      locator: string
+      externalSessionId: string
+      status: string
+    }
+    async function scan() {
+      const result = (await rpc(
+        daemon,
+        "sessionImport.scanProject",
+        input,
+      )) as { sessions: Item[] }
+      return result.sessions
+    }
+    const items = await scan()
+    expect(items.map((x) => x.source).sort()).toEqual([
+      "antigravity",
+      "claude",
+      "codex",
+      "opencode",
+    ])
+    expect(items.every((x) => x.status === "new")).toBe(true)
+    const { imported } = (await rpc(daemon, "sessionImport.importSelected", {
+      ...input,
+      items,
+    })) as {
+      imported: { source: string; channelId: string; threadId: string }[]
+    }
+    const messages: Record<string, string[]> = {
+      antigravity: ["Summarize the report", "Report summary"],
+      claude: ["Draft a report", body],
+      codex: ["Codex notes"],
+      opencode: ["Explain this", "Explanation"],
+    }
+    expect(imported.map((x) => x.source).sort()).toEqual(Object.keys(messages))
+    for (const { channelId, threadId, source } of imported) {
+      const channel = store.channels.get(channelId)
+      expect(channel).toMatchObject({ workspaceId })
+      if (!channel) throw new Error("Missing imported channel")
+      expect(store.threads.get(threadId)).toMatchObject({
+        workspaceId,
+        channelId,
+      })
+      if (source === "claude") {
+        expect(store.threads.get(threadId)).toMatchObject({
+          worktreeId: wt.id,
+          repoPath: subdir,
+        })
+      }
+      expect(store.messages.listByThread(threadId).map((m) => m.body)).toEqual(
+        messages[source],
+      )
+      expect(
+        store.memberSessions.getByThreadAgent(threadId, channel.leadAgentId)
+          ?.acpSessionId,
+      ).toBe(source + "-id")
+    }
+    const statuses = async () =>
+      Object.fromEntries((await scan()).map((row) => [row.source, row.status]))
+    const expected = {
+      antigravity: "imported",
+      claude: "imported",
+      codex: "imported",
+      opencode: "imported",
+    }
+    expect(await statuses()).toEqual(expected)
+    const storage = daemon.ctx.storageFor("heph.session-import")
+    expect(storage.readJson("imported-sessions")).toBeDefined()
+    storage.delete("imported-sessions")
+    expect(await statuses()).toEqual(expected)
+    expect(
+      await rpc(daemon, "sessionImport.importSelected", {
+        ...input,
+        items,
+      }),
+    ).toMatchObject({ imported: [], skipped: items.length, failed: [] })
+    const { channelId, source } = imported[0]
+    await rpc(daemon, "channel.delete", { channelId })
+    expect(await statuses()).toEqual({ ...expected, [source]: "new" })
+  })
 
   it("serves sandboxed workspace previews with byte ranges and confines paths", async () => {
     const daemon = await startBundled("web")
@@ -2827,107 +2935,183 @@ describe("daily driver RPCs", () => {
       (await rpcCall(d, "message.search", { query: 123 })).error,
     ).toBeDefined()
   })
-  it("discovers and imports both CLI formats in order without touching originals", async () => {
-    const d = await startTestDaemon()
-    const cwd = tmpDir("project-")
-    const dirs = { claudeDir: tmpDir("claude-"), codexDir: tmpDir("codex-") }
-    const claude = path.join(dirs.claudeDir, "project", "chat.jsonl")
-    const codex = path.join(dirs.codexDir, "2026/12/27", "session.jsonl")
-    function fixture(file: string, rows: unknown[]) {
-      mkdirSync(path.dirname(file), { recursive: true })
-      const data = rows.map((row) => JSON.stringify(row)).join("\ninvalid\n")
-      writeFileSync(file, data)
-      return { data, mtime: statSync(file).mtimeMs }
+  it("blocks HTTP transcript imports and allows atomic imports via an authorized host", async () => {
+    const pluginsDir = tmpDir("bundled-")
+    const id = "heph.import-test"
+    const dir = pluginFixture(path.join(pluginsDir, id), id, {
+      permissions: ["rpc", "import"],
+    })
+    writeFileSync(
+      path.join(dir, "index.js"),
+      `export default ctx => {
+        ctx.rpc.register({method: "test.import", handler: params =>
+          ctx.rpc.dispatch("thread.importTranscript", params)})
+        ctx.rpc.register({method: "test.sessions", handler: params =>
+          ctx.rpc.dispatch("thread.listExternalSessions", params)})
+      }`,
+    )
+    const d = await startTestDaemon({
+      pluginsDir,
+      extraPatches: [writeExtraPatch(id)],
+    })
+    const { store } = d
+    const sequences: number[] = []
+    const unsubscribe = store.events.subscribe((event) =>
+      sequences.push(event.seq),
+    )
+    const rootPath = tmpDir("project-")
+    const { id: workspaceId } = store.workspaces.create({
+      name: "demo",
+      rootPath,
+    })
+    const input = {
+      workspaceId,
+      providerId: "claude-code",
+      title: "  History  ",
+      messages: [
+        { role: "user", body: "question" },
+        { role: "assistant", body: "answer" },
+      ],
+      externalSessionId: "native-123",
     }
-    const originals = [
-      fixture(claude, [
-        {
-          type: "user",
-          cwd,
-          timestamp: "2026-12-26T00:00:00Z",
-          message: { content: "Claude question" },
-        },
-        {
-          type: "user",
-          message: { content: [{ type: "tool_result", content: "ignored" }] },
-        },
-        {
-          type: "assistant",
-          message: { content: [{ type: "text", text: "answer" }] },
-        },
-      ]),
-      fixture(codex, [
-        {
-          type: "session_meta",
-          timestamp: "2026-12-27T00:00:00Z",
-          payload: { cwd },
-        },
-        {
-          type: "event_msg",
-          payload: { type: "user_message", message: "Codex question" },
-        },
-        {
-          type: "response_item",
-          payload: {
-            type: "message",
-            role: "user",
-            content: [{ type: "input_text", text: "Codex question" }],
-          },
-        },
-        {
-          type: "response_item",
-          payload: {
-            type: "message",
-            role: "assistant",
-            content: [{ type: "output_text", text: "answer" }],
-          },
-        },
-        {
-          type: "event_msg",
-          payload: { type: "agent_message", message: "answer" },
-        },
-      ]),
-    ]
-    const link = path.join(path.dirname(claude), "escape.jsonl")
-    symlinkSync(codex, link)
-    expect(await rpc(d, "sessionImport.list", dirs)).toMatchObject([
-      { filePath: codex, source: "codex", messageCount: 2, cwd },
-      { filePath: claude, source: "claude", messageCount: 2, cwd },
+    expect((await rpcCall(d, "thread.importTranscript", input)).error).toEqual({
+      code: -32601,
+      message: "Method not found",
+    })
+    const method = "test.import"
+    for (const invalid of [
+      { repoPath: "relative" },
+      { title: " " },
+      { messages: [] },
+      { extra: true },
+      { messages: [{ ...input.messages[0], extra: true }] },
+    ]) {
+      expect(
+        (await rpcCall(d, method, { ...input, ...invalid })).error,
+      ).toBeDefined()
+    }
+    const workspaceSequence = sequences.at(-1) as number
+    sequences.length = 0
+    store.db.exec(`CREATE TEMP TRIGGER fail_import AFTER INSERT ON member_sessions
+      WHEN NEW.acp_session_id = 'native-123'
+      BEGIN SELECT RAISE(ABORT, 'session failure'); END`)
+    expect((await rpcCall(d, method, input)).error).toBeDefined()
+    expect(sequences).toEqual([])
+    expect(store.agents.listByWorkspace(workspaceId)).toEqual([])
+    expect(store.channels.listByWorkspace(workspaceId)).toEqual([])
+    for (const table of ["threads", "messages", "member_sessions"]) {
+      expect(store.db.prepare(`SELECT * FROM ${table}`).all()).toEqual([])
+    }
+    store.db.exec("DROP TRIGGER fail_import")
+    const result = (await rpc(d, method, input)) as {
+      channelId: string
+      threadId: string
+    }
+    unsubscribe()
+    expect(sequences[0]).toBe(workspaceSequence + 1)
+    const { channelId, threadId } = result
+    expect(result).toEqual({
+      workspaceId,
+      channelId,
+      threadId,
+      title: "History",
+      importedMessages: 2,
+    })
+    expect(store.workspaces.get(workspaceId)?.rootPath).toBe(rootPath)
+    const [lead] = store.agents.listByWorkspace(workspaceId)
+    expect(lead).toMatchObject({
+      providerId: input.providerId,
+      permissionPolicy: "ask",
+    })
+    expect(store.channels.get(channelId)).toMatchObject({
+      workspaceId,
+      name: "History",
+      leadAgentId: lead.id,
+      memberAgentIds: [lead.id],
+    })
+    expect(store.threads.get(threadId)).toMatchObject({
+      workspaceId,
+      channelId,
+      title: "History",
+      repoPath: rootPath,
+    })
+    expect(store.messages.listByThread(threadId)).toMatchObject([
+      {
+        authorType: "human",
+        authorLabel: "you",
+        body: "question",
+        sequence: 1,
+      },
+      {
+        authorType: "agent",
+        authorLabel: lead.name,
+        agentProfileId: lead.id,
+        body: "answer",
+        sequence: 2,
+      },
     ])
     expect(
-      await rpc(d, "sessionImport.list", { ...dirs, limit: 1 }),
-    ).toHaveLength(1)
-    for (const filePath of [codex, link, path.relative(dirs.claudeDir, codex)])
-      expect(
-        (
-          await rpcCall(d, "sessionImport.import", {
-            ...dirs,
-            source: "claude",
-            filePath,
-          })
-        ).error,
-      ).toBeDefined()
-    for (const [index, filePath] of [claude, codex].entries()) {
-      const source = index ? "codex" : "claude"
-      const title = index ? "Codex question" : "Claude question"
-      const result = (await rpc(d, "sessionImport.import", {
-        ...dirs,
-        source,
-        filePath,
-      })) as { threadId: string; channelId: string; workspaceId: string }
-      expect(result).toMatchObject({ title, importedMessages: 2 })
-      expect(d.store.workspaces.get(result.workspaceId)?.rootPath).toBe(cwd)
-      expect(d.store.channels.get(result.channelId)?.leadAgentId).toBeTruthy()
-      expect(d.store.threads.get(result.threadId)?.title).toBe(title)
-      expect(d.store.messages.listByThread(result.threadId)).toMatchObject([
-        { authorType: "human", body: title, sequence: 1 },
-        { authorType: "agent", body: "answer", sequence: 2 },
-      ])
-      expect({
-        data: readFileSync(filePath, "utf8"),
-        mtime: statSync(filePath).mtimeMs,
-      }).toEqual(originals[index])
+      store.memberSessions.getByThreadAgent(threadId, lead.id),
+    ).toMatchObject({
+      acpSessionId: input.externalSessionId,
+      status: "idle",
+      lastSeenSequence: 2,
+    })
+
+    const list = () => rpc(d, "test.sessions", { workspaceId })
+    expect(await list()).toEqual([
+      {
+        threadId,
+        channelId,
+        providerId: input.providerId,
+        externalSessionId: input.externalSessionId,
+      },
+    ])
+    expect(await rpc(d, method, { ...input, title: "Retry" })).toEqual({
+      ...result,
+      importedMessages: 0,
+      alreadyImported: true,
+    })
+    expect(store.channels.listByWorkspace(workspaceId)).toHaveLength(1)
+    expect(store.messages.listByThread(threadId)).toHaveLength(2)
+    store.channels.delete(channelId)
+    expect(await list()).toEqual([])
+
+    const wt = store.worktrees.create({
+      workspaceId,
+      repoPath: rootPath,
+      path: tmpDir("worktree-"),
+      branch: "test",
+    })
+    const other = store.workspaces.create({
+      name: "other",
+      rootPath: tmpDir("other-"),
+    })
+    const worktreeInput = {
+      ...input,
+      worktreeId: wt.id,
+      repoPath: path.join(wt.path, "subdir"),
     }
-    expect(d.store.workspaces.list()).toHaveLength(1)
+    expect(
+      (await rpcCall(d, method, { ...worktreeInput, workspaceId: other.id }))
+        .error?.message,
+    ).toMatch(/worktree/)
+    const restored = (await rpc(d, method, worktreeInput)) as {
+      threadId: string
+    }
+    expect(restored.threadId).not.toBe(threadId)
+    expect(store.threads.get(restored.threadId)).toMatchObject({
+      worktreeId: wt.id,
+      repoPath: worktreeInput.repoPath,
+    })
+    store.worktrees.remove(wt.id)
+    expect(
+      (
+        await rpcCall(d, method, {
+          ...worktreeInput,
+          externalSessionId: "other",
+        })
+      ).error?.message,
+    ).toMatch(/worktree/)
   })
 })

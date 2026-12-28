@@ -47,6 +47,12 @@ export class RpcRouter {
       throw new RpcBadRequestError(400, "request does not match RpcRequest")
     }
     const { id, method, params } = request.data
+    if (this.rpc.isInternal(method)) {
+      return RpcResponseSchema.parse({
+        id,
+        error: { code: ERROR_METHOD_NOT_FOUND, message: "Method not found" },
+      })
+    }
     try {
       const result = await this.rpc.dispatch(method, params)
       return RpcResponseSchema.parse({ id, result })

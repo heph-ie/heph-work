@@ -128,25 +128,6 @@ export interface MessageSearchHit {
   createdAt: string
 }
 
-export type CliSessionSource = "claude" | "codex"
-
-export interface CliSessionSummary {
-  source: CliSessionSource
-  filePath: string
-  cwd: string
-  title: string
-  updatedAt: string
-  messageCount: number
-}
-
-export interface ImportCliSessionResult {
-  workspaceId: string
-  channelId: string
-  threadId: string
-  title: string
-  importedMessages: number
-}
-
 export interface InstalledSkill {
   name: string
   description: string
@@ -531,20 +512,6 @@ export class DaemonRpcClient {
     limit?: number
   }): Promise<{ hits: MessageSearchHit[] }> {
     return this.call("message.search", input)
-  }
-
-  sessionImportList(
-    input: { limit?: number } = {},
-  ): Promise<CliSessionSummary[]> {
-    return this.call("sessionImport.list", input)
-  }
-
-  sessionImport(input: {
-    source: CliSessionSource
-    filePath: string
-    workspaceId?: string
-  }): Promise<ImportCliSessionResult> {
-    return this.call("sessionImport.import", input)
   }
 
   skillsList(workspaceId?: string): Promise<InstalledSkill[]> {
