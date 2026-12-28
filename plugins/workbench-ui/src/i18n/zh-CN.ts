@@ -400,6 +400,8 @@ export const zhCN = {
   removeProject: "移除项目",
   confirmRemoveProject:
     "确定从 Heph Work 中移除此项目？（不会删除磁盘上的本地文件）",
+  permissionNotice: "权限",
+  delegatedNotice: "已委派",
   gateResolvedNotice: (decision: string) => `问题已${decision}`,
   readingWidth: "对话阅读宽度",
   readingWidthDesc:

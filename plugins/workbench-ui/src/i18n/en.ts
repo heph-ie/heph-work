@@ -409,6 +409,8 @@ export const en: Dictionary = {
   removeProject: "Remove project",
   confirmRemoveProject:
     "Remove this project from Heph Work? Files on disk will not be deleted.",
+  permissionNotice: "Permission",
+  delegatedNotice: "Delegated",
   gateResolvedNotice: (decision: string) => `Question ${decision}`,
   readingWidth: "Reading width",
   readingWidthDesc:

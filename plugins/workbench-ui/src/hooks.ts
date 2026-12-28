@@ -3,7 +3,9 @@ import type { UiService, UiSlotKind, UiSlotRegistry } from "./client-kernel.js"
 import type { Store } from "./stores.js"
 
 /** Binds a framework-agnostic store snapshot into React. */
-export function useStore<T>(store: Store<T>): T {
+export function useStore<T>(
+  store: Pick<Store<T>, "getSnapshot" | "subscribe">,
+): T {
   return useSyncExternalStore(store.subscribe, store.getSnapshot)
 }
 
