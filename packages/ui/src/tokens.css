@@ -24,17 +24,17 @@
 
   /* 90% pure neutral canvas & surfaces. */
   --bg-canvas: light-dark(#f5f5f5, #101012);
-  --bg-surface: light-dark(#ffffff, #202023);
-  --bg-tray: light-dark(#f8f8f9, #1b1b1e);
+  --bg-surface: light-dark(#ffffff, #1a1a1d);
+  --bg-tray: light-dark(#f8f8f9, #151518);
   --bg-subtle: light-dark(rgba(0, 0, 0, 0.032), rgba(255, 255, 255, 0.04));
   --bg-bubble: light-dark(#f3f3f4, #222226);
   --bg-hover: light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.06));
   --bg-active: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.085));
 
-  --ink-primary: light-dark(rgba(0, 0, 0, 0.88), rgba(255, 255, 255, 0.92));
-  --ink-secondary: light-dark(rgba(0, 0, 0, 0.64), rgba(255, 255, 255, 0.68));
-  --ink-muted: light-dark(rgba(0, 0, 0, 0.52), rgba(255, 255, 255, 0.52));
-  --ink-placeholder: light-dark(rgba(0, 0, 0, 0.3), rgba(255, 255, 255, 0.28));
+  --ink-primary: light-dark(rgba(0, 0, 0, 0.88), rgba(255, 255, 255, 0.95));
+  --ink-secondary: light-dark(rgba(0, 0, 0, 0.64), rgba(255, 255, 255, 0.76));
+  --ink-muted: light-dark(rgba(0, 0, 0, 0.52), rgba(255, 255, 255, 0.62));
+  --ink-placeholder: light-dark(rgba(0, 0, 0, 0.34), rgba(255, 255, 255, 0.38));
 
   --border-hairline: light-dark(rgba(0, 0, 0, 0.14), rgba(255, 255, 255, 0.2));
   --border-strong: light-dark(rgba(0, 0, 0, 0.2), rgba(255, 255, 255, 0.26));
@@ -152,6 +152,18 @@
   color-scheme: dark;
 }
 
+[data-theme="dark"] body {
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) body {
+    -webkit-font-smoothing: auto;
+    -moz-osx-font-smoothing: auto;
+  }
+}
+
 @theme static {
   --text-caption: 11px;
   --text-label: 12px;
@@ -229,8 +241,8 @@
   --radius-composer: var(--r-composer);
 
   --font-sans:
-    "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
+    -apple-system, BlinkMacSystemFont, "Inter Variable", "Inter", "Segoe UI",
+    system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
