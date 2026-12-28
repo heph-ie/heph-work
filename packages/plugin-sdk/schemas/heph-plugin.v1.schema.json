@@ -113,6 +113,7 @@
           "mcp",
           "storage",
           "locks",
+          "import",
           "artifacts",
           "gates",
           "ui"

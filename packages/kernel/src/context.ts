@@ -308,6 +308,7 @@ const readOnlyCoreMethods = new Set([
   "workspace.list",
   "channel.list",
   "thread.list",
+  "thread.listExternalSessions",
   "worktree.listByWorkspace",
   "daemon.info",
   "daemon.health",
@@ -360,7 +361,9 @@ export function createSandboxedHostContext(
         registeredMethods.add(registration.method)
       },
       dispatch(method, params) {
-        if (
+        if (method === "thread.importTranscript") {
+          check("import")
+        } else if (
           !readOnlyCoreMethods.has(method) &&
           !registeredMethods.has(method)
         ) {

@@ -183,6 +183,8 @@ export class HttpRouteRegistryService extends Service {
 }
 
 export interface RpcMethodSpec {
+  /** Only available via host dispatch, never via the external transport. */
+  internal?: boolean
   method: string
   /** Optional zod schema validated against `params` at dispatch time. */
   inputSchema?: ZodType
@@ -217,6 +219,10 @@ export class RpcRegistryService extends Service {
       },
       `rpc.register(${spec.method})`,
     )
+  }
+
+  isInternal(method: string): boolean {
+    return this.methods.get(method)?.internal === true
   }
 
   has(method: string): boolean {

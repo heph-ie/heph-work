@@ -987,7 +987,15 @@ describe("sandboxed host context", () => {
       method: "workspace.resolveRoot",
       handler: () => "/repo",
     })
-    for (const restricted of [sandbox(), other]) {
+    const method = "thread.importTranscript"
+    const params = { title: "Transcript" }
+    scope.rpc.register({ method, handler: (input) => input })
+    expect(() => other.rpc.dispatch(method, params)).toThrow(
+      'Permission "import" required by plugin "demo"',
+    )
+    const importer = sandbox("import")
+    expect(await importer.rpc.dispatch(method, params)).toEqual(params)
+    for (const restricted of [sandbox(), other, importer]) {
       expect(await restricted.rpc.dispatch("workspace.resolveRoot", {})).toBe(
         "/repo",
       )

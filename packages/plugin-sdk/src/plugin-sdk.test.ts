@@ -45,6 +45,10 @@ it.each(entries)("accepts $kind", (entry) => {
   const value = { ...plugin, ...entry }
   expect(manifest.parse(value)).toEqual(value)
 })
+it("accepts the import permission for host plugins", () => {
+  const value = { ...plugin, kind: "host", host, permissions: ["import"] }
+  expect(manifest.parse(value)).toEqual(value)
+})
 it("keeps the published schema synchronized", () =>
   expect(z.toJSONSchema(manifest)).toEqual(jsonSchema))
 it.each([

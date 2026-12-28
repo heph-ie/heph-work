@@ -786,7 +786,7 @@ export class Orchestrator {
   private readonly pool?: EffectWorkerPool
   private readonly effectHandler?: EffectHandler
   private eventSeq = 0
-  private txDepth = 0
+  private pending: ApplyOutcome[] | undefined
 
   constructor(
     db: DatabaseSync,
@@ -804,7 +804,7 @@ export class Orchestrator {
   }
 
   get inTransaction(): boolean {
-    return this.txDepth > 0
+    return this.pending !== undefined
   }
 
   sql(text: string): StatementSync {
@@ -834,37 +834,41 @@ export class Orchestrator {
       this.sql(statement).run({ ":ids": JSON.stringify(ids) })
   }
 
-  dispatch<T>(cmd: StoreCommand): CommitResult<T> {
-    const parsed = StoreCommandSchema.parse(cmd)
+  /** Group synchronous dispatches and publish only after the outer commit. */
+  transaction<T>(run: () => T extends PromiseLike<unknown> ? never : T): T {
+    const pending: ApplyOutcome[] = []
     this.db.exec("BEGIN IMMEDIATE")
-    this.txDepth = 1
-    let outcome: ApplyOutcome
+    const initialSequence = this.eventSeq
+    this.pending = pending
+    let result: T
     try {
-      outcome = this.apply(parsed)
-      for (const effect of outcome.effects) {
-        this.sql(
-          `INSERT INTO outbox_effects
-             (id, lane, kind, payload, status, attempts, created_at)
-           VALUES (?, ?, ?, ?, 'pending', 0, ?)`,
-        ).run(effect.id, effect.lane, effect.kind, jstr(effect.payload), now())
-      }
+      result = run()
       this.db.exec("COMMIT")
     } catch (error) {
-      this.txDepth = 0
-      try {
-        this.db.exec("ROLLBACK")
-      } catch {
-        // transaction already closed by SQLite
-      }
+      this.eventSeq = initialSequence
+      if (this.db.isTransaction) this.db.exec("ROLLBACK")
       throw error
+    } finally {
+      this.pending = undefined
     }
-    this.txDepth = 0
-    for (const event of outcome.events) {
-      this.hub.emit(event)
+    for (const outcome of pending) {
+      for (const event of outcome.events) this.hub.emit(event)
+      for (const effect of outcome.effects) this.dispatchEffect(effect)
     }
+    return result
+  }
+
+  dispatch<T>(cmd: StoreCommand): CommitResult<T> {
+    if (!this.pending) return this.transaction(() => this.dispatch<T>(cmd))
+    const outcome = this.apply(StoreCommandSchema.parse(cmd))
     for (const effect of outcome.effects) {
-      this.dispatchEffect(effect)
+      this.sql(
+        `INSERT INTO outbox_effects
+             (id, lane, kind, payload, status, attempts, created_at)
+           VALUES (?, ?, ?, ?, 'pending', 0, ?)`,
+      ).run(effect.id, effect.lane, effect.kind, jstr(effect.payload), now())
     }
+    this.pending.push(outcome)
     return {
       value: outcome.value as T,
       events: outcome.events,
