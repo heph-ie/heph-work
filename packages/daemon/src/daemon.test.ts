@@ -863,6 +863,72 @@ describe("bundled profile assembly", () => {
     })
   }
 
+  it("lists bundled metadata even when disabled at startup", async () => {
+    const homeDir = tmpDir("profile-home-")
+    const profilesDir = writeProfilesDir(
+      "headless",
+      "plugins: {heph.terminal: {enabled: false}}",
+    )
+    const daemon = await startTestDaemon({
+      homeDir,
+      profilesDir,
+      ...(await resolveEnabledPlugins(homeDir, "headless", profilesDir)),
+    })
+    expect(await rpc(daemon, "plugin.list")).toMatchObject([
+      {
+        id: "heph.terminal",
+        name: "Terminal",
+        bundled: true,
+        status: "disabled",
+      },
+    ])
+  })
+
+  it("lists localized metadata for core, bundled and external plugins", async () => {
+    const daemon = await startBundled("desktop")
+    const dir = tmpDir("local-plugin-")
+    const external = {
+      id: "sample",
+      name: "Sample",
+      nameZh: "示例",
+      description: "Sample plugin.",
+      descriptionZh: "示例插件。",
+      version: "1.2.3",
+      kind: "host",
+      author: "Sample Author",
+      homepage: "https://example.com/",
+    }
+    writeFileSync(
+      path.join(dir, "heph-plugin.json"),
+      JSON.stringify({ ...external, apiVersion: 1, host: "index.js" }),
+    )
+    await rpc(daemon, "plugin.install", { spec: `dir:${dir}`, noEnable: true })
+    expect(await rpc(daemon, "plugin.list")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining(external),
+        expect.objectContaining({
+          id: "@core/worktree",
+          name: "Git Worktree",
+          nameZh: "Git Worktree",
+          description:
+            "Manages isolated Git worktrees, write locks, and checkpoints.",
+          descriptionZh: "管理独立 Git Worktree 写隔离、路径写锁与检查点。",
+          version: "2.0.0",
+        }),
+        expect.objectContaining({
+          id: "heph.session-import",
+          name: "Session Import",
+          nameZh: "本地会话导入",
+          description:
+            "Scans and imports local Claude Code, Codex, OpenCode, and Antigravity sessions per project.",
+          descriptionZh:
+            "按项目路径扫描并导入本机 Claude Code、Codex、OpenCode 与 Antigravity 会话。",
+          version: "2.0.0",
+        }),
+      ]),
+    )
+  })
+
   it.each(["headless", "web", "desktop"] as const)(
     "loads only the expected bundled plugins for %s",
     async (profile) => {

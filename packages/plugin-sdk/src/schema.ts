@@ -207,6 +207,19 @@ export const HephCatalogSchema = z.strictObject({
   plugins: z.array(HephCatalogEntrySchema),
 })
 export type HephPluginManifest = z.infer<typeof HephPluginManifestSchema>
+export type InstalledPluginMetadata = Partial<
+  Pick<
+    HephPluginManifest,
+    | "name"
+    | "nameZh"
+    | "description"
+    | "descriptionZh"
+    | "version"
+    | "kind"
+    | "author"
+    | "homepage"
+  >
+>
 export type HephThemeFile = z.infer<typeof HephThemeFileSchema>
 export type HephCatalogEntry = z.infer<typeof HephCatalogEntrySchema>
 export type HephCatalog = z.infer<typeof HephCatalogSchema>

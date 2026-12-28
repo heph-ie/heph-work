@@ -18,7 +18,7 @@ function themeError(info: HostPluginInfo, error: unknown) {
 }
 
 // Only mutate the request's snapshot. Fixing a file clears its error on the next read.
-export function collectThemes(
+export function loadPluginMetadataAndThemes(
   info: HostPluginInfo,
   pendingRestart: boolean,
   themes: ResolvedPluginTheme[],
@@ -27,6 +27,18 @@ export function collectThemes(
   try {
     const manifest = readNativeManifest(info.dir)
     if (manifest.id !== info.id) throw new Error("Invalid plugin manifest id")
+    const { name, nameZh, description, descriptionZh, kind, author, homepage } =
+      manifest
+    Object.assign(info, {
+      name,
+      nameZh,
+      description,
+      descriptionZh,
+      kind,
+      author,
+      homepage,
+    })
+    info.version ??= manifest.version
     if (isPureTheme(manifest)) {
       pendingRestart = false
       info.status = info.enabled ? "active" : "disabled"

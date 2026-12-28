@@ -3,6 +3,8 @@
   "id": "heph.files",
   "name": "Files",
   "nameZh": "文件",
+  "description": "Browses workspace file trees and previews files with extensible viewers.",
+  "descriptionZh": "浏览工作区文件树并预览代码、文档与媒体文件。",
   "version": "2.0.0",
   "kind": "hybrid",
   "apiVersion": 1,

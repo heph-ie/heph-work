@@ -3,6 +3,8 @@
   "id": "heph.skills",
   "name": "Workspace Skills",
   "nameZh": "工作区技能",
+  "description": "Discovers and loads workspace skills for agents.",
+  "descriptionZh": "发现并加载工作区与用户目录中的 Agent 技能。",
   "version": "2.0.0",
   "kind": "host",
   "apiVersion": 1,

@@ -1,6 +1,7 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import type { HephHostContext, PluginStorage } from "@heph/plugin-sdk/host"
+import type { InstalledPluginMetadata } from "@heph/plugin-sdk/schema"
 import type { PluginRuntimeHealth } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { Component, Fiber } from "cordis"
@@ -40,7 +41,7 @@ export function initialPluginHealth(): PluginRuntimeHealth {
   }
 }
 
-export interface HostPluginInfo {
+export interface HostPluginInfo extends InstalledPluginMetadata {
   id: string
   enabled: boolean
   bundled?: boolean
@@ -49,7 +50,6 @@ export interface HostPluginInfo {
   error?: string
   dir?: string
   source?: string
-  version?: string
 }
 
 export interface HostPluginMeta {
@@ -232,12 +232,12 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
 
   const fibers: Array<{ info: HostPluginInfo; fiber: Fiber }> = []
   for (const info of pluginList) {
-    if (!info.enabled) continue
     const { id } = info
     try {
       const meta = opts.resolvePluginMeta?.(id)
       if (meta?.bundled) info.bundled = true
       if (meta?.dir) info.dir = meta.dir
+      if (!info.enabled) continue
       if (meta?.error !== undefined) throw new Error(meta.error)
       const component = meta?.component ?? opts.resolvePlugin?.(id)
       if (!component) {

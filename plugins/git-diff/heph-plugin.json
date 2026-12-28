@@ -3,6 +3,8 @@
   "id": "heph.git-diff",
   "name": "Git Changes",
   "nameZh": "变更",
+  "description": "Inspects Git changes, checkpoints, and worktree delivery.",
+  "descriptionZh": "查看 Git 变更差异、检查点回退与分支合并交付。",
   "version": "2.0.0",
   "kind": "hybrid",
   "apiVersion": 1,

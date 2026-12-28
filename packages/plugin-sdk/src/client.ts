@@ -8,6 +8,7 @@ import type {
   TurnEvent,
   Workspace,
 } from "@heph/protocol"
+import type { InstalledPluginMetadata } from "./schema.js"
 export interface ReadonlyWorkbenchSnapshot {
   readonly locale: "en" | "zh-CN"
   readonly appearance: "light" | "dark"
@@ -49,7 +50,7 @@ export interface MessageCard {
   name: string
   payload: unknown
 }
-export interface HostPluginEntry {
+export interface HostPluginEntry extends InstalledPluginMetadata {
   id: string
   enabled: boolean
   bundled?: boolean
@@ -58,7 +59,6 @@ export interface HostPluginEntry {
   error?: string
   dir?: string
   source?: string
-  version?: string
   adoptedBy?: string
   pendingRestart?: boolean
 }

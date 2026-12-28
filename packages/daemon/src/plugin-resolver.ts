@@ -259,7 +259,6 @@ export async function resolvePluginTree(
   const workspaceDir = path.resolve(pluginsDir ?? workspacePluginsDir())
   const plugins = new Map<string, HostPluginMeta>()
   for (const [id, entry] of Object.entries(entries)) {
-    if (entry.enabled === false) continue
     const explicit = typeof entry.dir === "string" ? entry.dir : undefined
     const info: HostPluginMeta = {}
     plugins.set(id, info)
@@ -268,6 +267,7 @@ export async function resolvePluginTree(
       if (!dir) continue
       info.bundled = path.dirname(dir) === workspaceDir
       info.dir = dir
+      if (entry.enabled === false) continue
       info.component = await resolvePluginComponent(id, {
         homeDir,
         workspaceDir,

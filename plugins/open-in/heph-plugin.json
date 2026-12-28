@@ -3,6 +3,8 @@
   "id": "heph.open-in",
   "name": "Open in External App",
   "nameZh": "外部应用打开",
+  "description": "Opens projects and files in Finder, Terminal, or external editors.",
+  "descriptionZh": "在访达、终端或外部编辑器中打开项目与文件。",
   "version": "2.0.0",
   "kind": "hybrid",
   "apiVersion": 1,

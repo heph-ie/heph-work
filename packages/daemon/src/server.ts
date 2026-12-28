@@ -91,11 +91,43 @@ import {
   StoredMcpServerSchema,
   saveDaemonSettings,
 } from "./settings-store.js"
-import { collectThemes } from "./theme-loader.js"
+import { loadPluginMetadataAndThemes } from "./theme-loader.js"
 import { resolveWorkspaceRoot } from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
 export { CORE_PLUGIN_IDS } from "./plugin-resolver.js"
+
+const corePluginMetadata = new Map([
+  [
+    "@core/worktree",
+    {
+      name: "Git Worktree",
+      nameZh: "Git Worktree",
+      description:
+        "Manages isolated Git worktrees, write locks, and checkpoints.",
+      descriptionZh: "管理独立 Git Worktree 写隔离、路径写锁与检查点。",
+    },
+  ],
+  [
+    "@core/acp-runtime",
+    {
+      name: "ACP Runtime",
+      nameZh: "ACP 运行时",
+      description: "Runs and pools ACP agent connections and CLI presets.",
+      descriptionZh: "托管 ACP Agent 连接池、外部 CLI 预设与权限策略。",
+    },
+  ],
+  [
+    "@core/channel-bus",
+    {
+      name: "Channel Bus",
+      nameZh: "协作总线",
+      description:
+        "Routes DM and channel threads, @handoffs, and decision gates.",
+      descriptionZh: "路由单聊与频道消息、@接力协作与人工决策门。",
+    },
+  ],
+])
 
 function registerPluginManagement(
   ctx: HostContext,
@@ -177,7 +209,17 @@ function registerPluginManagement(
           if (typeof entry?.[key] === "string") info[key] = entry[key]
         }
       }
-      const pendingRestart = collectThemes(info, !running || changed, themes)
+      const core = corePluginMetadata.get(id)
+      if (core) {
+        Object.assign(info, core)
+        info.kind = "host"
+        info.version ??= "2.0.0"
+      }
+      const pendingRestart = loadPluginMetadataAndThemes(
+        info,
+        !running || changed,
+        themes,
+      )
       return { ...info, pendingRestart }
     })
   }
