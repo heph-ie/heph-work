@@ -7,3 +7,5 @@ plugins:
     enabled: true
   heph.skills:
     enabled: true
+  heph.git-diff:
+    enabled: true

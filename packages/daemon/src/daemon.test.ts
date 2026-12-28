@@ -865,7 +865,7 @@ describe("bundled profile assembly", () => {
       })
       const withUi = profile !== "headless"
       const expected = withUi
-        ? [...CORE_PLUGIN_IDS, "heph.terminal", "heph.skills"]
+        ? [...CORE_PLUGIN_IDS, "heph.terminal", "heph.skills", "heph.git-diff"]
         : CORE_PLUGIN_IDS
       expect(daemon.ctx.plugins?.map(({ id }) => id).sort()).toEqual(
         [...expected].sort(),
@@ -873,11 +873,30 @@ describe("bundled profile assembly", () => {
       for (const plugin of daemon.ctx.plugins ?? []) {
         expect(plugin).toMatchObject({ bundled: true, status: "active" })
       }
-      for (const method of ["pty.open", "skills.list"]) {
-        expect(daemon.ctx.rpc.has(method)).toBe(withUi)
+      for (const method of [
+        "worktree.create",
+        "worktree.status",
+        "worktree.remove",
+        "worktree.revertCheckpoint",
+      ]) {
+        expect(daemon.ctx.rpc.has(method), method).toBe(true)
+      }
+      for (const method of [
+        "pty.open",
+        "skills.list",
+        "worktree.diff",
+        "worktree.stage",
+        "worktree.unstage",
+        "worktree.discard",
+        "worktree.commit",
+        "worktree.push",
+        "worktree.merge",
+      ]) {
+        expect(daemon.ctx.rpc.has(method), method).toBe(withUi)
         if (!withUi)
           expect((await rpcCall(daemon, method)).error?.code).toBe(-32601)
       }
+      const diff = "/api/client-plugins/heph.git-diff/dist"
       const terminal = "/api/client-plugins/heph.terminal/dist"
       expect(await rpc(daemon, "plugin.clientEntries")).toEqual(
         withUi
@@ -886,6 +905,11 @@ describe("bundled profile assembly", () => {
                 id: "heph.terminal",
                 url: `${terminal}/client.js`,
                 styles: [`${terminal}/client.css`],
+              },
+              {
+                id: "heph.git-diff",
+                url: `${diff}/client.js`,
+                styles: [`${diff}/client.css`],
               },
             ]
           : [],

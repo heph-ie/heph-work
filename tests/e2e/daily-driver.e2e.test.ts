@@ -108,6 +108,9 @@ test("review, discard and revert with recoverable safety snapshot", async ({
   await comment.fill("Clarify the delivery date")
   await comment.press("Enter")
   await expect(id("composer-input")).toContainText("Clarify the delivery date")
+  await review.getByLabel("Open in Files README.md").click()
+  await expect(id("inspector-files-panel")).toContainText("delivered")
+  await id("inspector-rail-diff").click()
   await review.getByLabel("Discard changes README.md").click()
   await page
     .getByRole("dialog")
