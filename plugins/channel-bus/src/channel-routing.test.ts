@@ -233,12 +233,15 @@ function makeFakeWorktree(
         threadExisted: store.threads.get(input.threadId) !== undefined,
       })
       nextId += 1
-      const id = `wt_${nextId}`
-      createdWorktreeIds.push(id)
-      return {
-        id,
+      const wt = store.worktrees.create({
+        workspaceId: input.workspaceId,
+        repoPath: input.repoPath,
         path: path.join(input.repoPath, ".heph", "worktrees", input.threadId),
-      }
+        branch: `heph/task-${nextId}`,
+      })
+      store.threads.bindWorktree(input.threadId, wt.id)
+      createdWorktreeIds.push(wt.id)
+      return wt
     },
     acquireWriteLock: (targetPath, ownerId) =>
       lock.acquire(targetPath, ownerId),
@@ -450,7 +453,7 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(fakeAcp.prompts[0].text).toContain("use delegate_task")
   })
 
-  it("does not auto-spawn child threads from postHumanMessage when @mentioning multiple writers in a Git workspace", async () => {
+  it("auto-spawns isolated child threads from postHumanMessage when @mentioning multiple writers in a Git workspace", async () => {
     const repoPath = await tmpGitRepo()
     const rig = await makeRig({
       repoPath,
@@ -469,17 +472,18 @@ describe("@core/channel-bus routing & quoted history", () => {
       body: "@claude @codex propose fixes",
     })
 
-    // Single-Lead routing: postHumanMessage wakes only Lead (claude) and
-    // appends a delegation directive naming codex (excluding Lead itself).
-    expect(result.spawnedChildThreads).toEqual([])
-    expect(fakeWt.createCalls).toHaveLength(0)
-    expect(result.dispatchedTurns).toHaveLength(1)
-    expect(result.dispatchedTurns[0].agentProfileId).toBe(rig.agents.claude.id)
-    expect(fakeAcp.prompts[0].text).toContain(
-      "Routing directive: the human mentioned @codex.",
+    expect(result.spawnedChildThreads).toHaveLength(2)
+    expect(fakeWt.createCalls).toHaveLength(2)
+    expect(
+      new Set(result.spawnedChildThreads.map((t) => t.activeAgentProfileId)),
+    ).toEqual(new Set([rig.agents.claude.id, rig.agents.codex.id]))
+    await waitUntil(() =>
+      result.spawnedChildThreads.every(
+        (t) =>
+          rig.store.delegatedTasks.getByChildThread(t.id)?.status ===
+          "completed",
+      ),
     )
-    expect(fakeAcp.prompts[0].text).toContain('isolation:"worktree"')
-    expect(fakeAcp.prompts[0].text).not.toContain("mentioned @claude")
   })
 
   it("serializes a delegated writer with the active Lead writer in a non-Git workspace under the write lock", async () => {
@@ -1479,7 +1483,7 @@ it("drops consumed and unread steering when the last turn exits", async () => {
     }
     acp.release("claude")
     await pending
-    expect(engine["steerCursorByTurn"].has(turn.id)).toBe(false)
+    expect(engine.takeSteeringSnapshot(threadId, turn.id).notes).toEqual([])
   }
 })
 
@@ -1511,4 +1515,177 @@ it("acknowledges only rendered context handoffs", async () => {
   expect(acp.prompts[0].text).toContain(handoffs[1].renderedText)
   expect(acp.prompts[0].text).not.toContain(handoffs[0].renderedText)
   expect(handoffs.map((h) => h.deliveryStatus)).toEqual(["pending", "inline"])
+})
+
+it("preserves queued approval and targets and bounds child provenance", async () => {
+  const rig = await makeRig()
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const policies: string[] = []
+  const open = acp.openSession
+  acp.openSession = async (opts) => {
+    policies.push(opts.permissionPolicy)
+    return open(opts)
+  }
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  const threadId = rig.thread.id
+  acp.hold("claude")
+  const first = engine.postHumanMessage({ threadId, body: "original request" })
+  await waitUntil(() => acp.started.length === 1)
+  await engine.postHumanMessage({
+    threadId,
+    body: "future request",
+    mode: "queue",
+    requireApproval: true,
+    mentionedAgentIds: [rig.agents.codex.id],
+  })
+  const task = await engine.delegateTask({
+    parentThreadId: threadId,
+    parentTurnId: rig.store.turns.listByThread(threadId)[0].id,
+    parentAgentProfileId: rig.agents.claude.id,
+    targetAgent: "reviewer1",
+    task: "review",
+    includeReferenceContext: true,
+  })
+  const bundle = rig.store.messages.listByThread(task.childThreadId)[0].body
+  acp.release("claude")
+  await first
+  expect(bundle).toContain("original request")
+  expect(bundle).not.toContain("future request")
+  expect(policies).toContain("ask")
+  expect(acp.prompts.some((p) => p.text.includes("mentioned @codex"))).toBe(
+    true,
+  )
+})
+it("delivers a pending fork prefix once", async () => {
+  const rig = await makeRig()
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  const threadId = rig.thread.id
+  rig.store.memberSessions.upsert({
+    threadId,
+    agentProfileId: rig.agents.claude.id,
+    status: "idle",
+    pendingForkPrefix: "fork-secret",
+  })
+  for (const body of ["first", "next"])
+    await engine.postHumanMessage({ threadId, body })
+  expect(acp.prompts.map((p) => p.text.includes("fork-secret"))).toEqual([
+    true,
+    false,
+  ])
+})
+it.each([true, false])(
+  "settles steering with feedback consumed=%s",
+  async (consumed) => {
+    const rig = await makeRig()
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    acp.hold("codex")
+    const task = await engine.delegateTask({
+      parentThreadId: rig.thread.id,
+      parentAgentProfileId: rig.agents.claude.id,
+      targetAgent: "codex",
+      task: "initial",
+    })
+    await waitUntil(() => acp.started.includes("codex"))
+    const sent = await engine.sendToDelegatedTask({
+      parentThreadId: rig.thread.id,
+      childThreadId: task.childThreadId,
+      message: "extra instruction",
+    })
+    if (consumed)
+      engine.takeSteeringSnapshot(
+        task.childThreadId,
+        rig.store.turns.listByThread(task.childThreadId)[0].id,
+      )
+    acp.release("codex")
+    expect(sent.handoffVersion).toBe(1)
+    await waitUntil(
+      () => rig.store.delegatedTasks.get(task.taskId)?.status === "completed",
+    )
+    expect(rig.store.delegatedTasks.get(task.taskId)?.handoffVersion).toBe(
+      consumed ? 1 : 2,
+    )
+    expect(acp.prompts.filter((p) => p.agentName === "codex")).toHaveLength(
+      consumed ? 1 : 2,
+    )
+  },
+)
+
+it.each(["completed", "failed"])(
+  "ignores stale %s after queued reactivation",
+  async (status) => {
+    const rig = await makeRig()
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    acp.hold("codex")
+    if (status === "failed") acp.failNextPrompt("codex")
+    const task = await engine.delegateTask({
+      parentThreadId: rig.thread.id,
+      parentAgentProfileId: rig.agents.claude.id,
+      targetAgent: "codex",
+      task: "initial",
+    })
+    await waitUntil(() => acp.started.includes("codex"))
+    rig.store.delegatedTasks.update(task.taskId, { status: "completed" })
+    await engine.sendToDelegatedTask({
+      parentThreadId: rig.thread.id,
+      childThreadId: task.childThreadId,
+      message: "continue",
+      mode: "queue",
+    })
+    acp.release("codex")
+    acp.hold("codex")
+    await waitUntil(() => acp.started.length === 2)
+    expect(rig.store.delegatedTasks.get(task.taskId)).toMatchObject({
+      status: "running",
+      handoffVersion: 2,
+    })
+    acp.release("codex")
+    await waitUntil(
+      () => rig.store.delegatedTasks.get(task.taskId)?.status === "completed",
+    )
+  },
+)
+
+it("serializes non-Git writer mentions while a readonly teammate can run", async () => {
+  const rig = await makeRig({
+    members: [
+      { name: "lead", lead: true },
+      { name: "a" },
+      { name: "b" },
+      { name: "reader", permissionPolicy: "readonly" },
+    ],
+  })
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const wt = makeFakeWorktree(rig.store)
+  const engine = makeEngine(rig, acp, wt)
+  acp.hold("a")
+  acp.hold("b")
+  const pending = engine.postHumanMessage({
+    threadId: rig.thread.id,
+    body: "review",
+    mentionedAgentIds: ["a", "b", "reader"].map((name) => rig.agents[name].id),
+  })
+  const writers = () =>
+    acp.started.filter((name) => name === "a" || name === "b")
+  await waitUntil(() => writers().length > 0 && acp.started.includes("reader"))
+  expect(writers()).toHaveLength(1)
+  acp.release(writers()[0])
+  await waitUntil(() => writers().length === 2)
+  acp.release(writers()[1])
+  const result = await pending
+  expect(result.spawnedChildThreads).toHaveLength(3)
+  expect(wt.createCalls).toHaveLength(0)
+  expect(
+    result.spawnedChildThreads.find(
+      (t) => t.activeAgentProfileId === rig.agents.reader.id,
+    )?.permissionPolicyCeiling,
+  ).toBe("readonly")
+  await waitUntil(() =>
+    result.spawnedChildThreads.every(
+      (t) =>
+        rig.store.delegatedTasks.getByChildThread(t.id)?.status === "completed",
+    ),
+  )
 })

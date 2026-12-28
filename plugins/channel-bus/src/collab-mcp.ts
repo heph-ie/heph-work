@@ -1080,9 +1080,16 @@ export class CollabMcpRuntime {
   }
 }
 
+type BridgeSession = Pick<
+  CollabSessionContext,
+  "threadId" | "agentProfileId" | "isSubagent"
+>
+
 export interface CollabBridgeEnv {
   daemonUrl: string
-  daemonToken: string
+  daemonToken?: string
+  collabToken?: string
+  mintCollabToken?: (session: BridgeSession) => string
 }
 
 /** Absolute path of the compiled stdio bridge entry (same dist dir). */
@@ -1096,11 +1103,7 @@ export function collabBridgeEntryPath(): string {
  * across turns on the same thread/agent session.
  */
 export function collabMcpServerSpec(
-  session: {
-    threadId: string
-    agentProfileId: string
-    isSubagent: boolean
-  },
+  session: BridgeSession,
   bridge: CollabBridgeEnv,
 ): {
   id: string
@@ -1108,6 +1111,7 @@ export function collabMcpServerSpec(
   args: string[]
   env: Record<string, string>
 } {
+  const scopedToken = bridge.collabToken ?? bridge.mintCollabToken?.(session)
   return {
     id: COLLAB_MCP_SERVER_ID,
     command: process.execPath,
@@ -1117,7 +1121,12 @@ export function collabMcpServerSpec(
       HEPH_AGENT_PROFILE_ID: session.agentProfileId,
       HEPH_IS_SUBAGENT: session.isSubagent ? "1" : "0",
       HEPH_DAEMON_URL: bridge.daemonUrl,
-      HEPH_TOKEN: bridge.daemonToken,
+      ...(scopedToken === undefined
+        ? { HEPH_TOKEN: bridge.daemonToken ?? "" }
+        : {
+            HEPH_COLLAB_ENDPOINT: `${bridge.daemonUrl}/api/collab`,
+            HEPH_COLLAB_TOKEN: scopedToken,
+          }),
     },
   }
 }

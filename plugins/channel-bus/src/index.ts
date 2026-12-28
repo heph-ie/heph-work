@@ -2,6 +2,7 @@ export * from "./channel-service.js"
 export {
   COLLAB_MCP_SERVER_ID,
   COLLAB_TOOLS,
+  type CollabBridgeEnv,
   type CollabEnginePort,
   type CollabMcpDeps,
   CollabMcpRuntime,

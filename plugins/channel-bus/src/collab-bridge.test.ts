@@ -1,0 +1,77 @@
+import { afterEach, expect, it, vi } from "vitest"
+import { createCollabInvoke } from "./collab-bridge.js"
+import { collabMcpServerSpec } from "./collab-mcp.js"
+
+const session = {
+  threadId: "child",
+  agentProfileId: "writer",
+  isSubagent: true,
+}
+const bridge = { daemonUrl: "http://localhost:8000", daemonToken: "master" }
+const params = { question: "Proceed?" }
+const payload = { tool: "ask_parent", ...session, params }
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+it("passes only the minted session credential and posts the bound identity", async () => {
+  const mintCollabToken = vi.fn(() => "scoped")
+  const { env } = collabMcpServerSpec(session, { ...bridge, mintCollabToken })
+  expect(mintCollabToken).toHaveBeenCalledWith(session)
+  expect(env).not.toHaveProperty("HEPH_TOKEN")
+  expect(Object.values(env)).not.toContain("master")
+  const post = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(Response.json({ result: "yes" }))
+  vi.stubGlobal("fetch", post)
+  await expect(createCollabInvoke(env)("ask_parent", params)).resolves.toBe(
+    "yes",
+  )
+  const [url, init] = post.mock.calls[0] ?? []
+  expect(url).toBe(`${bridge.daemonUrl}/api/collab`)
+  expect(init?.method).toBe("POST")
+  expect(new Headers(init?.headers).get("authorization")).toBe("Bearer scoped")
+  expect(JSON.parse(String(init?.body))).toEqual(payload)
+})
+
+it("never falls back to master auth on a missing or rejected scoped credential", async () => {
+  const mintCollabToken = vi.fn(() => "unused")
+  const { env } = collabMcpServerSpec(session, {
+    ...bridge,
+    mintCollabToken,
+    collabToken: "explicit",
+  })
+  expect(env.HEPH_COLLAB_TOKEN).toBe("explicit")
+  expect(mintCollabToken).not.toHaveBeenCalled()
+  expect(() =>
+    createCollabInvoke({ ...env, HEPH_COLLAB_TOKEN: "", HEPH_TOKEN: "master" }),
+  ).toThrow("HEPH_COLLAB_TOKEN")
+  const post = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(
+      Response.json({ error: { message: "denied" } }, { status: 403 }),
+    )
+  vi.stubGlobal("fetch", post)
+  await expect(createCollabInvoke(env)("ask_parent", params)).rejects.toThrow(
+    "denied",
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+})
+
+it("wraps legacy harness requests in collab.invoke RPC", async () => {
+  const { env } = collabMcpServerSpec(session, bridge)
+  const post = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(Response.json({ result: true }))
+  vi.stubGlobal("fetch", post)
+  await createCollabInvoke(env)("ask_parent", params)
+  const [url, init] = post.mock.calls[0] ?? []
+  expect(url).toBe(`${bridge.daemonUrl}/api/rpc`)
+  expect(new Headers(init?.headers).get("authorization")).toBe("Bearer master")
+  expect(JSON.parse(String(init?.body))).toEqual({
+    id: expect.any(String),
+    method: "collab.invoke",
+    params: payload,
+  })
+})

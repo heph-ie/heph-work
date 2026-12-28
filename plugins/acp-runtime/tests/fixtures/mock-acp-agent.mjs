@@ -83,6 +83,8 @@ rl.on("line", (line) => {
       break
     case "session/new":
       if (mcpLog) {
+        if ("HEPH_TOKEN" in process.env)
+          throw new Error("inherited daemon token")
         writeFileSync(mcpLog, JSON.stringify(msg.params?.mcpServers ?? []))
       }
       respond(msg.id, { sessionId })
@@ -204,7 +206,22 @@ async function runScenario(msg) {
       process.exit(3)
       return { stopReason: "end_turn" }
     }
+    case "background-done":
     case "background": {
+      if (scenario === "background-done") {
+        setTimeout(
+          () =>
+            notify("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc_bg_1",
+                status: "completed",
+              },
+            }),
+          100,
+        )
+      }
       notify("session/update", {
         sessionId,
         update: {

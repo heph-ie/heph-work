@@ -99,8 +99,6 @@ const READ_INTENTS: ReadonlySet<ToolIntent> = new Set([
   "search",
   "fetch",
   "think",
-  "switch_mode",
-  "other",
 ])
 const WRITE_INTENTS: ReadonlySet<ToolIntent> = new Set([
   "edit",
@@ -177,9 +175,6 @@ export function negotiateCapabilities(
   agentCapabilities: Record<string, unknown> | undefined,
 ): NegotiatedCapabilities {
   const caps = agentCapabilities ?? {}
-  const mcp = caps.mcpCapabilities as
-    | { http?: boolean; sse?: boolean }
-    | undefined
   const prompt = caps.promptCapabilities as
     | { embeddedContext?: boolean }
     | undefined
@@ -193,7 +188,8 @@ export function negotiateCapabilities(
     supportsNativeFork: Boolean(session?.fork),
     supportsStreamingDiff: Boolean(prompt?.embeddedContext),
     supportsModes: Boolean(session?.modes) || Boolean(session?.options),
-    supportsMcpAttach: Boolean(mcp && (mcp.http || mcp.sse)),
+    // ACP v1 includes stdio. Only HTTP and SSE need transport flags.
+    supportsMcpAttach: caps.mcpCapabilities !== false,
   }
 }
 
@@ -228,6 +224,16 @@ function pickOption(
   return options.find((option) => predicate(option.kind))
 }
 
+function oneShotOption(
+  options: AcpPermissionOption[],
+  action: "allow" | "reject",
+) {
+  return (
+    pickOption(options, (kind) => kind === `${action}_once`) ??
+    pickOption(options, (kind) => kind.startsWith(action))
+  )
+}
+
 /**
  * Decide without any human involvement by policy. Returns
  * `undefined` when the request must escalate to a human gate.
@@ -242,7 +248,7 @@ export function decideByPolicy(
     // Red Line #3: readonly members never write or run destructive
     // commands. Deny immediately — no gate, no human callback.
     if (WRITE_INTENTS.has(intent) || DESTRUCTIVE_INTENTS.has(intent)) {
-      const reject = pickOption(options, (kind) => kind.startsWith("reject"))
+      const reject = oneShotOption(options, "reject")
       return {
         outcome: reject ? "reject_once" : "cancelled",
         optionId: reject?.optionId,
@@ -252,7 +258,7 @@ export function decideByPolicy(
     // Read-ish intents fall through to the policy row below.
   }
   if (permissionPolicy === "full_access") {
-    const allow = pickOption(options, (kind) => kind.startsWith("allow"))
+    const allow = oneShotOption(options, "allow")
     if (allow) {
       return {
         outcome: "allow_once",
@@ -267,17 +273,14 @@ export function decideByPolicy(
       const cwd = scope?.cwd
       if (WRITE_INTENTS.has(intent) && cwd !== undefined) {
         const paths = extractToolCallPaths(scope?.toolCall)
-        if (paths === "unknown") {
+        if (paths === "unknown" || paths.length === 0) {
           return undefined
         }
-        if (
-          paths.length > 0 &&
-          !paths.every((target) => isPathWithinWorkspace(target, cwd))
-        ) {
+        if (!paths.every((target) => isPathWithinWorkspace(target, cwd))) {
           return undefined
         }
       }
-      const allow = pickOption(options, (kind) => kind.startsWith("allow"))
+      const allow = oneShotOption(options, "allow")
       if (allow) {
         return {
           outcome: "allow_once",
@@ -743,6 +746,8 @@ export function spawnAcpConnection(
   cwd: string,
 ): SpawnedConnection {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(preset.env ?? {}) }
+  // The daemon bearer must never be inherited by a CLI or its MCP children.
+  delete env.HEPH_TOKEN
   env.PATH = enrichedPath(preset.command, preset.extraDirs, env.PATH)
   const child = spawn(preset.command, preset.args, {
     cwd,
@@ -848,6 +853,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   sessionMeta: AcpSessionMeta
 
   private readonly textParts: string[] = []
+  private pendingUpdate?: ReturnType<ActiveSession["nextUpdate"]>
 
   private readonly onMetaChange?: (meta: AcpSessionMeta) => void
   /** Turn-scoped listener for escalated permission requests. */
@@ -896,9 +902,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     }
     const trustedIds = new Set(this.spec.autoApproveMcpServerIds ?? [])
     if (isTrustedMcpToolCall(request.raw, request.intent, trustedIds)) {
-      const allow =
-        pickOption(request.options, (kind) => kind === "allow_once") ??
-        pickOption(request.options, (kind) => kind.startsWith("allow"))
+      const allow = oneShotOption(request.options, "allow")
       if (allow) {
         return decisionToAcpResponse({
           outcome: "allow_once",
@@ -990,9 +994,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         // Settle FIRST with the policy fallback, then run the
         // zombie-gate cleanup: never leave the gate pending — it would
         // pin the idle sweeper and strand a stale Needs-you item.
-        const reject = pickOption(request.options, (kind) =>
-          kind.startsWith("reject"),
-        )
+        const reject = oneShotOption(request.options, "reject")
         finish({
           outcome: reject ? "reject_once" : "cancelled",
           optionId: reject?.optionId,
@@ -1214,6 +1216,31 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     return this.textParts.join("")
   }
 
+  // ACP v1 queue reads cannot be cancelled. A new turn adopts any
+  // outstanding read and takes ownership via the lifecycle generation.
+  async drainBackground(): Promise<void> {
+    const { generation } = this.lifecycleState
+    try {
+      while (this.backgroundTasks && !this.connection.signal.aborted) {
+        this.pendingUpdate ??= this.session.nextUpdate()
+        const msg = await this.pendingUpdate
+        if (generation !== this.lifecycleState.generation || this.closed) return
+        this.pendingUpdate = undefined
+        if (msg.kind === "stop") continue
+        const update = msg.update as Record<string, unknown>
+        if (
+          update.sessionUpdate === "tool_call" ||
+          update.sessionUpdate === "tool_call_update"
+        ) {
+          this.mapUpdate(update)
+        }
+      }
+    } catch {
+      if (generation === this.lifecycleState.generation && !this.closed)
+        await this.dispose()
+    }
+  }
+
   /**
    * One prompt turn: `session/prompt` on the wire, updates drained via
    * the session queue until the stop message. `onPermission` fires only
@@ -1251,7 +1278,9 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       })
       deadWire.catch(() => {})
       for (;;) {
-        const nextUpdatePromise = this.session.nextUpdate()
+        const nextUpdatePromise =
+          this.pendingUpdate ?? this.session.nextUpdate()
+        this.pendingUpdate = undefined
         // A promise losing the race must not surface a late unhandled
         // rejection; the winning path still observes it via the race.
         nextUpdatePromise.catch(() => {})
