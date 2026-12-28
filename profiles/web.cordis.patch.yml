@@ -9,3 +9,5 @@ plugins:
     enabled: true
   heph.git-diff:
     enabled: true
+  heph.files:
+    enabled: true

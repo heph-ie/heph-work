@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { expect, test } from "@playwright/test"
+import { test as base, expect } from "@playwright/test"
 import {
   type DaemonProcess,
   freePort,
@@ -15,17 +15,22 @@ import {
   tmpRoot,
 } from "./fixtures/daemon-harness.js"
 
+const test = base.extend<{ profile: "web" | "desktop" }>({
+  profile: ["web", { option: true }],
+})
+
 let root: string
 let repo: string
 let daemon: DaemonProcess
 let seed: SeedOutput
 let errors: string[]
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, profile }) => {
   root = tmpRoot("daily")
   repo = join(root, "repo")
   await initGitRepo(repo)
   daemon = await startDaemon({
+    profile,
     homeDir: join(root, "home"),
     port: await freePort(),
     presets: { "claude-code": { scenario: "default" } },
@@ -156,6 +161,28 @@ test("review, discard and revert with recoverable safety snapshot", async ({
   expect(git("show", `${safety}:README.md`)).toBe("recover me")
 })
 
+test.describe("desktop", () => {
+  test.use({ profile: "desktop" })
+
+  test("Files lists external applications", async ({ page }) => {
+    await page.getByTestId(`nav-channel-${seed.channel.id}`).click()
+    await page.getByTestId("inspector-toggle-button").click()
+    await page.getByTestId("inspector-rail-files").click()
+    const files = page.getByTestId("inspector-files-panel")
+    const openIn = files.getByTestId("files-open-in-menu")
+    await expect(openIn).toBeVisible()
+    await openIn.click()
+    await expect(
+      page.getByRole("menuitem", { name: /^(Finder|Explorer|Files)$/ }),
+    ).toBeVisible()
+    if (process.platform === "darwin") {
+      await expect(
+        page.getByRole("menuitem", { name: "Terminal", exact: true }),
+      ).toBeVisible()
+    }
+  })
+})
+
 test("filter files, preview code and mention its path", async ({ page }) => {
   mkdirSync(join(repo, "src"))
   writeFileSync(
@@ -166,8 +193,8 @@ test("filter files, preview code and mention its path", async ({ page }) => {
   await page.getByTestId("inspector-toggle-button").click()
   await page.getByTestId("inspector-rail-files").click()
   const files = page.getByTestId("inspector-files-panel")
-  await expect(files.getByTestId("files-open-in-menu")).toBeVisible()
   await expect(files.getByLabel("README.md")).toBeVisible()
+  await expect(files.getByTestId("files-open-in-menu")).toHaveCount(0)
   const folder = files.getByRole("treeitem", { name: "src", exact: true })
   const child = files.getByRole("treeitem", { name: "src/sample.ts" })
   await expect(child).toHaveCount(0)
