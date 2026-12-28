@@ -107,7 +107,8 @@ it("browses daemon folders and keeps the chosen path on install failure", async 
 
 it("protects core plugins and refreshes after toggling and removing user plugins", async () => {
   const call = await mount([core, user])
-  expect(screen.getByText("Built-in")).toBeTruthy()
+  const panel = within(screen.getByTestId("plugins-detail-panel"))
+  expect(panel.getByText("Built-in")).toBeTruthy()
   expect(screen.queryByTestId("plugin-toggle-core")).toBeNull()
   expect(screen.queryByTestId("plugin-remove-core")).toBeNull()
   click("plugin-row-sample")
@@ -179,7 +180,7 @@ it("shows the load failure and plugin metadata in the detail panel", async () =>
     {
       ...user,
       status: "error",
-      error: "Invalid entry",
+      error: "Invalid entry in /local",
       version: "1.2",
       dir: "/local",
       source: "npm:sample",
@@ -189,10 +190,25 @@ it("shows the load failure and plugin metadata in the detail panel", async () =>
   click("plugin-row-sample")
   const panel = within(screen.getByTestId("plugins-detail-panel"))
   expect(panel.getByTestId("plugin-error-detail").textContent).toBe(
-    "Invalid entry",
+    "Invalid entry in …",
   )
-  for (const value of ["1.2", "/local", "npm:sample", "adapter"])
+  expect(panel.queryByText(/\/local|adapter/)).toBeNull()
+  for (const value of ["1.2", "npm:sample"])
     expect(panel.getByText(value)).toBeTruthy()
+})
+
+it.each([
+  "dir:/private/plugins/sample",
+  "file:///private/plugins/sample",
+  "/private/plugins/sample",
+  "C:\\plugins\\sample",
+])("hides local installation paths for %s", async (source) => {
+  await mount([core, { ...user, source, dir: "/private/install" }])
+  click("plugin-row-sample")
+  const panel = screen.getByTestId("plugins-detail-panel")
+  expect(within(panel).getByText("Local")).toBeTruthy()
+  expect(panel.textContent).not.toContain(source)
+  expect(panel.textContent).not.toContain("/private/install")
 })
 
 it("uses the desktop restart bridge", async () => {

@@ -1,11 +1,8 @@
-import type {
-  HephCatalogEntry,
-  ResolvedPluginTheme,
-} from "@heph/plugin-sdk/schema"
+import type { HostPluginEntry as SdkHostPluginEntry } from "@heph/plugin-sdk/client"
+import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import type {
   ArtifactRef,
   DaemonEventEnvelope,
-  PluginRuntimeHealth,
   RpcResponse,
   StoreDomainEvent,
 } from "@heph/protocol"
@@ -143,20 +140,8 @@ export interface PluginChangeResult {
   requiresRestart?: boolean
 }
 
-export interface HostPluginEntry {
-  kind?: HephCatalogEntry["kind"]
+export interface HostPluginEntry extends SdkHostPluginEntry {
   previewColors?: string[]
-  id: string
-  enabled: boolean
-  bundled?: boolean
-  status?: "active" | "blocked" | "disabled" | "error"
-  health?: PluginRuntimeHealth
-  error?: string
-  dir?: string
-  source?: string
-  version?: string
-  adoptedBy?: string
-  pendingRestart?: boolean
 }
 
 /**

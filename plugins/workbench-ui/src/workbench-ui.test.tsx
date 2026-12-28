@@ -3400,6 +3400,86 @@ describe("Settings suite (Task 9)", () => {
     }
   })
 
+  it.each(["en", "zh-CN"] as const)(
+    "shows localized installed plugin metadata without internal state in %s",
+    async (locale) => {
+      const plugins = [
+        {
+          id: "@core/worktree",
+          bundled: true,
+          name: "Worktree",
+          nameZh: "工作树",
+          description: "Manages worktrees.",
+          descriptionZh: "管理工作树。",
+          version: "2.0.0",
+        },
+        {
+          id: "heph.files",
+          bundled: true,
+          name: "Files",
+          nameZh: "文件",
+          description: "Browse files.",
+          descriptionZh: "浏览文件。",
+          version: "2.0.0",
+        },
+        {
+          id: "example.notes",
+          name: "Notes",
+          nameZh: "笔记",
+          description: "Take notes.",
+          descriptionZh: "记录笔记。",
+          version: "1.2.3",
+          source: "http://github.com/example/notes.git",
+        },
+      ]
+      const client = mockClient()
+      client.call.mockImplementation(async (method: string) =>
+        method === "plugin.list"
+          ? plugins.map((plugin) => ({
+              ...plugin,
+              enabled: true,
+              dir: "/private/install",
+            }))
+          : [],
+      )
+      render(
+        <AppProvider
+          client={client}
+          stores={createWorkbenchStores()}
+          initialLocale={locale}
+        >
+          <SettingsPluginsView />
+        </AppProvider>,
+      )
+      const zh = locale === "zh-CN"
+      const sources = zh
+        ? ["内置核心", "内置插件", "example/notes"]
+        : ["Built-in core", "Built-in", "example/notes"]
+      for (const [index, plugin] of plugins.entries()) {
+        const row = await screen.findByTestId(`plugin-row-${plugin.id}`)
+        const name = zh ? plugin.nameZh : plugin.name
+        expect(row.textContent).toContain(name)
+        expect(row.textContent).toContain(plugin.version)
+        fireEvent.click(row)
+        const panel = screen.getByTestId("plugins-detail-panel")
+        for (const value of [
+          name,
+          plugin.id,
+          zh ? plugin.descriptionZh : plugin.description,
+          plugin.version,
+          sources[index],
+        ])
+          expect(within(panel).getByText(value)).toBeTruthy()
+        expect(
+          Array.from(panel.querySelectorAll("dt"), (node) => node.textContent),
+        ).toEqual(zh ? ["版本", "来源"] : ["Version", "Source"])
+        expect(panel.textContent).not.toMatch(
+          /\/private\/install|Client|客户端|已挂载|Mounted/,
+        )
+      }
+    },
+  )
+
   it.each([
     ["en", "Active", "Blocked", "Degraded", "Host failed", "Client failed"],
     [
@@ -3485,11 +3565,13 @@ describe("Settings suite (Task 9)", () => {
       expect(row("failed").textContent).toContain(clientFailed)
       fireEvent.click(row("browser"))
       const mounted = locale === "en" ? "Mounted" : "已挂载"
-      expect(detail()).toContain(locale === "en" ? en.pending : zhCN.pending)
+      expect(detail()).not.toContain(
+        locale === "en" ? en.pending : zhCN.pending,
+      )
       act(() => {
         ui.markClientPluginMounted("browser")
       })
-      expect(detail()).toContain(mounted)
+      expect(detail()).not.toContain(mounted)
       act(() =>
         stores.clientPluginErrors.set(() => ({
           "adapter/client": "Adapter unavailable",

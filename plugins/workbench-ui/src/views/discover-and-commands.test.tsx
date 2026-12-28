@@ -102,7 +102,16 @@ it("installs a catalog theme from its repository subdirectory without a restart"
       return { id: entry.id, requiresRestart: false }
     }
     if (method === "plugin.list" && installed)
-      return [{ ...entry, enabled: true }]
+      return [
+        {
+          ...entry,
+          enabled: true,
+          version: "1.0.0",
+          description: "A light theme.",
+          source: "https://github.com/org/themes.git",
+          dir: "/private/plugins/paper",
+        },
+      ]
     return []
   })
   const listThemes = vi.fn().mockResolvedValue({ themes: [] })
@@ -124,6 +133,17 @@ it("installs a catalog theme from its repository subdirectory without a restart"
   fireEvent.click(screen.getByRole("button", { name: "Install" }))
   await screen.findByText("Installed")
   expect(call).toHaveBeenCalledWith("plugin.install", source)
+  fireEvent.click(screen.getByRole("tab", { name: "Installed" }))
+  const panel = await screen.findByTestId("plugins-detail-panel")
+  for (const value of [
+    "Paper",
+    "paper",
+    "1.0.0",
+    "A light theme.",
+    "org/themes",
+  ])
+    expect(within(panel).getByText(value)).toBeTruthy()
+  expect(panel.textContent).not.toContain("/private/plugins/paper")
   expect(listThemes).toHaveBeenCalled()
   expect(screen.queryByTestId("restart-daemon-button")).toBeNull()
 })

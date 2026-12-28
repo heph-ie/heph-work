@@ -19,7 +19,6 @@ import {
   useEffect,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react"
 import { useApp } from "../app-context.js"
 import type { UiSlotRegistry } from "../client-kernel.js"
@@ -106,6 +105,7 @@ export function SettingsPluginsView({
   const {
     client,
     stores,
+    locale,
     t,
     toast,
     ui,
@@ -118,13 +118,6 @@ export function SettingsPluginsView({
   const tabs = useUiSlots(ui, "pluginManagerTab")
   const actions = useUiSlots(ui, "pluginManagerAction")
   const sections = useUiSlots(ui, "pluginManagerDetailSection")
-  const mountedClientPlugins = useSyncExternalStore(
-    useCallback(
-      (notify: () => void) => ui?.subscribe(notify) ?? (() => {}),
-      [ui],
-    ),
-    () => ui?.getMountedClientPlugins(),
-  )
   const clientErrors = new Map(
     Object.entries(useStore(stores.clientPluginErrors)),
   )
@@ -442,16 +435,33 @@ export function SettingsPluginsView({
     )
   const health = selectedPlugin?.health
   const selectedClientError = selectedPlugin && clientError(selectedPlugin)
-  function clientStatus() {
-    if (!selectedPlugin) return
-    if (selectedClientError != null || health?.client === "failed") return
-    if (
-      health?.client === "mounted" ||
-      mountedClientPlugins?.includes(selectedPlugin.id)
+  function pluginName(plugin: HostPluginEntry) {
+    return (
+      (locale === "zh-CN" ? plugin.nameZh : undefined) ??
+      plugin.name ??
+      plugin.id
     )
-      return t.pluginsMounted
-    if (health?.client === "pending") return t.pending
   }
+
+  function pluginSource(plugin: HostPluginEntry) {
+    if (plugin.id.startsWith("@core/")) return t.pluginBuiltInCore
+    if (plugin.bundled) return t.pluginBuiltIn
+    const source = plugin.source?.trim()
+    if (!source || /^(?:dir:|file:|[a-z]:[\\/]|[\\/])/i.test(source))
+      return t.pluginLocal
+    const github = /^https?:\/\/github\.com\/(.+)/i.exec(source)
+    return github ? github[1].replace(/\.git$/i, "") : source
+  }
+
+  function diagnostic(message: string) {
+    const dir = selectedPlugin?.dir
+    return dir ? message.replaceAll(dir, "…") : message
+  }
+
+  const selectedName = selectedPlugin && pluginName(selectedPlugin)
+  const description =
+    (locale === "zh-CN" ? selectedPlugin?.descriptionZh : undefined) ??
+    selectedPlugin?.description
   const selectedError = health?.error ?? selectedPlugin?.error
   const selectedMcp =
     tab === "mcp"
@@ -787,15 +797,15 @@ export function SettingsPluginsView({
                       onClick={() => setSelectedId(plugin.id)}
                       type="button"
                     >
-                      <span className="truncate font-mono text-[13px] font-medium text-ink-primary">
-                        {plugin.id}
+                      <span className="truncate text-[13px] font-medium text-ink-primary">
+                        {pluginName(plugin)}
                       </span>
                       {plugin.version && (
-                        <span className="mx-2 mr-auto text-[12px] text-ink-muted">
+                        <span className="mx-2 mr-auto shrink-0 text-[11.5px] text-ink-muted">
                           {plugin.version}
                         </span>
                       )}
-                      <span className="flex items-center gap-2">
+                      <span className="ml-2 flex shrink-0 items-center gap-2 whitespace-nowrap">
                         <PluginKindBadge
                           kind={plugin.kind ?? (theme ? "theme" : undefined)}
                           previewColors={
@@ -903,59 +913,75 @@ export function SettingsPluginsView({
           <SurfaceCard className="p-4" data-testid="plugins-detail-panel">
             {tab === "plugins" && selectedPlugin ? (
               <div className="flex flex-col gap-3">
-                <div className="font-mono text-[13px] font-semibold text-ink-primary">
-                  {selectedPlugin.id}
+                <div className="break-words">
+                  <h3 className="text-[14px] font-semibold text-ink-primary">
+                    {selectedName}
+                  </h3>
+                  {selectedName !== selectedPlugin.id && (
+                    <div className="font-mono text-[11.5px] text-ink-muted">
+                      {selectedPlugin.id}
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center justify-between text-[12px]">
-                  <span className="text-ink-muted">{t.statusLabel}</span>
-                  {pluginBadge(selectedPlugin)}
-                </div>
-                <dl className="space-y-2 text-[12px]">
+                {description && (
+                  <p className="break-words text-[12.5px] leading-relaxed text-ink-secondary">
+                    {description}
+                  </p>
+                )}
+                <dl className="space-y-2 border-t-[0.5px] border-hairline pt-3 text-[12px]">
                   {[
                     [t.pluginVersionLabel, selectedPlugin.version],
-                    [t.pluginSourceLabel, selectedPlugin.source],
-                    [t.pluginPathLabel, selectedPlugin.dir],
-                    [t.pluginAdapterLabel, selectedPlugin.adoptedBy],
-                    [
-                      t.pluginMissingServices,
-                      health?.missingServices.join(", "),
-                    ],
-                    [
-                      t.pluginGaps,
-                      health?.capabilityGaps
-                        .map((gap) =>
-                          [
-                            gap.side === "host" ? t.pluginHost : t.pluginClient,
-                            gap.capability,
-                            gap.reason,
-                          ]
-                            .filter(Boolean)
-                            .join(" · "),
-                        )
-                        .join("\n"),
-                    ],
-                    [t.pluginClient, clientStatus()],
+                    [t.pluginSourceLabel, pluginSource(selectedPlugin)],
                   ].map(
                     ([label, value]) =>
                       value && (
-                        <div key={label}>
-                          <dt className="text-ink-muted">{label}</dt>
-                          <dd className="whitespace-pre-wrap break-all font-mono">
+                        <div key={label} className="flex justify-between gap-3">
+                          <dt className="shrink-0 text-ink-muted">{label}</dt>
+                          <dd className="min-w-0 break-words text-right">
                             {value}
                           </dd>
                         </div>
                       ),
                   )}
                 </dl>
-                {(selectedError || selectedClientError != null) && (
+                {(selectedError ||
+                  selectedClientError != null ||
+                  !!health?.missingServices.length ||
+                  !!health?.capabilityGaps.length) && (
                   <div
                     data-testid="plugin-error-detail"
                     role="alert"
-                    className="whitespace-pre-wrap break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-[12px] text-status-fail-fg"
+                    className="space-y-1 whitespace-pre-wrap break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-[12px] text-status-fail-fg"
                   >
-                    {selectedError}
+                    {selectedError && <div>{diagnostic(selectedError)}</div>}
                     {selectedClientError != null && (
-                      <div>{selectedClientError}</div>
+                      <div>{diagnostic(selectedClientError)}</div>
+                    )}
+                    {!!health?.missingServices.length && (
+                      <div>
+                        <strong>{t.pluginMissingServices}</strong>{" "}
+                        {diagnostic(health.missingServices.join(", "))}
+                      </div>
+                    )}
+                    {!!health?.capabilityGaps.length && (
+                      <div>
+                        <strong>{t.pluginGaps}</strong>
+                        <div>
+                          {health.capabilityGaps
+                            .map((gap) =>
+                              [
+                                gap.side === "host"
+                                  ? t.pluginHost
+                                  : t.pluginClient,
+                                gap.capability,
+                                gap.reason && diagnostic(gap.reason),
+                              ]
+                                .filter(Boolean)
+                                .join(" · "),
+                            )
+                            .join("\n")}
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -984,41 +1010,40 @@ export function SettingsPluginsView({
                     <Contribution render={() => spec.render(selectedPlugin)} />
                   </ContributionBoundary>
                 ))}
-                {selectedPlugin.bundled ? (
-                  <StatusBadge kind="idle" label={t.pluginBuiltIn} />
-                ) : (
-                  <>
-                    <div className="flex items-center justify-between text-[13px]">
-                      {t.enabled}
-                      <Switch
-                        testId={`plugin-toggle-${selectedPlugin.id}`}
-                        ariaLabel={t.enabled}
-                        checked={selectedPlugin.enabled}
-                        disabled={blocked}
-                        onChange={(enabled) =>
-                          void changePlugin("plugin.setEnabled", {
+                {!selectedPlugin.bundled &&
+                  !selectedPlugin.id.startsWith("@core/") && (
+                    <>
+                      <div className="flex items-center justify-between text-[13px]">
+                        {t.enabled}
+                        <Switch
+                          testId={`plugin-toggle-${selectedPlugin.id}`}
+                          ariaLabel={t.enabled}
+                          checked={selectedPlugin.enabled}
+                          disabled={blocked}
+                          onChange={(enabled) =>
+                            void changePlugin("plugin.setEnabled", {
+                              id: selectedPlugin.id,
+                              enabled,
+                            })
+                          }
+                        />
+                      </div>
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={restarting}
+                        loading={pluginBusy}
+                        data-testid={`plugin-remove-${selectedPlugin.id}`}
+                        onClick={() =>
+                          void changePlugin("plugin.remove", {
                             id: selectedPlugin.id,
-                            enabled,
                           })
                         }
-                      />
-                    </div>
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={restarting}
-                      loading={pluginBusy}
-                      data-testid={`plugin-remove-${selectedPlugin.id}`}
-                      onClick={() =>
-                        void changePlugin("plugin.remove", {
-                          id: selectedPlugin.id,
-                        })
-                      }
-                    >
-                      {t.removePlugin}
-                    </Button>
-                  </>
-                )}
+                      >
+                        {t.removePlugin}
+                      </Button>
+                    </>
+                  )}
               </div>
             ) : tab === "mcp" && selectedMcp ? (
               <div className="flex flex-col gap-3">
