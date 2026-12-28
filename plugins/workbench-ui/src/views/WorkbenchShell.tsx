@@ -1,4 +1,3 @@
-import { Button } from "@heph/ui"
 import {
   CheckSquare,
   Clock,
@@ -8,7 +7,6 @@ import {
   Server,
   Settings,
   Sun,
-  Terminal,
 } from "lucide-react"
 import {
   useCallback,
@@ -18,9 +16,14 @@ import {
   useRef,
   useState,
 } from "react"
-import { type MainRoute, useApp } from "../app-context.js"
+import {
+  type MainRoute,
+  useApp,
+  usePluginInspector,
+  useWorkbenchSnapshot,
+} from "../app-context.js"
 import type { UiMount } from "../client-kernel.js"
-import { BottomTerminalDrawer } from "../components/BottomTerminalDrawer.js"
+import { BottomPanels } from "../components/BottomPanels.js"
 import {
   CreateEntityModal,
   type CreateEntityMode,
@@ -47,14 +50,17 @@ import {
   mainRootThreadId,
   resolveActiveWorkspaceId,
 } from "../lib/project-helpers.js"
-import { HEPH_OPEN_WORKSPACE_FILE_EVENT } from "../lib/ui-events.js"
+import {
+  dispatchOpenWorkspaceFile,
+  HEPH_OPEN_WORKSPACE_FILE_EVENT,
+} from "../lib/ui-events.js"
 import {
   type OnboardingGateState,
   onboardingGateReducer,
 } from "../lib/ui-lifecycles.js"
 import type { CommandItem } from "../primitives/CommandMenu.js"
 import { Toaster } from "../primitives/Toaster.js"
-import type { InspectorState } from "../routes.js"
+
 import { createStore } from "../stores.js"
 import { ChannelThreadView } from "./ChannelThreadView.js"
 import { OnboardingView } from "./OnboardingView.js"
@@ -85,8 +91,6 @@ function CmdIcon({ kind }: { kind: string }) {
       return <Globe aria-hidden size={14} strokeWidth={1.75} />
     case "server":
       return <Server aria-hidden size={14} strokeWidth={1.75} />
-    case "terminal":
-      return <Terminal aria-hidden size={14} strokeWidth={1.75} />
     default:
       return <Settings aria-hidden size={14} strokeWidth={1.75} />
   }
@@ -127,7 +131,7 @@ function SlotMainView({
   )
 }
 
-interface TerminalTarget {
+interface DiffTarget {
   threadId: string
   cwd: string
   title: string
@@ -165,12 +169,6 @@ function ShellContent() {
     navigate,
     inspector,
     setInspector,
-    bottomTerminal,
-    toggleBottomTerminal,
-    addBottomTerminalTab,
-    selectBottomTerminalTab,
-    closeBottomTerminalTab,
-    hideBottomTerminal,
     commandMenuOpen,
     setCommandMenuOpen,
     toast,
@@ -196,17 +194,19 @@ function ShellContent() {
     readStoredInspectorWidth(),
   )
   const [inspectorDragging, setInspectorDragging] = useState(false)
-  const [renderedInspector, setRenderedInspector] =
-    useState<NonNullable<InspectorState> | null>(inspector)
-  const [inspectorSettled, setInspectorSettled] = useState(inspector !== null)
+  const pluginInspector = usePluginInspector()
+  const currentInspector = useMemo(
+    () =>
+      inspector || pluginInspector ? { inspector, pluginInspector } : null,
+    [inspector, pluginInspector],
+  )
+  const [renderedInspector, setRenderedInspector] = useState(currentInspector)
+  const inspectorOpen = currentInspector !== null
+  const [inspectorSettled, setInspectorSettled] = useState(inspectorOpen)
   const inspectorSlotRef = useRef<HTMLDivElement>(null)
-  const inspectorOpen = inspector !== null
-
   useEffect(() => {
-    if (inspector !== null) {
-      setRenderedInspector(inspector)
-    }
-  }, [inspector])
+    if (currentInspector) setRenderedInspector(currentInspector)
+  }, [currentInspector])
 
   useEffect(() => {
     const el = inspectorSlotRef.current
@@ -264,7 +264,7 @@ function ShellContent() {
     }
   }, [inspectorOpen])
 
-  const activeInspector = inspector ?? renderedInspector
+  const activeInspector = currentInspector ?? renderedInspector
 
   const [createEntityModal, setCreateEntityModal] =
     useState<CreateEntityMode | null>(null)
@@ -280,20 +280,41 @@ function ShellContent() {
       detail: { path, line },
     }: WindowEventMap[typeof HEPH_OPEN_WORKSPACE_FILE_EVENT]) {
       const current = route?.kind === "channel" ? route : undefined
-      if (activeWorkspaceId && path)
-        setInspector({
-          kind: "files",
-          workspaceId: activeWorkspaceId,
-          channelId: current?.channelId,
-          threadId: current?.threadId,
-          filePath: path,
-          line,
-        })
+      if (!activeWorkspaceId || !path) return
+      const target = {
+        workspaceId: activeWorkspaceId,
+        channelId: current?.channelId,
+        threadId: current?.threadId,
+        line,
+      }
+      if (
+        !ui?.inspector.openResource(`heph://file/${path}`, { path, ...target })
+      )
+        setInspector({ kind: "files", filePath: path, ...target })
     }
     window.addEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, openFile)
     return () =>
       window.removeEventListener(HEPH_OPEN_WORKSPACE_FILE_EVENT, openFile)
-  }, [activeWorkspaceId, route, setInspector])
+  }, [activeWorkspaceId, route, setInspector, ui])
+  useEffect(
+    () =>
+      ui?.actions.register("workspace.openFile", (payload) => {
+        if (typeof payload === "string") dispatchOpenWorkspaceFile(payload)
+        else if (
+          payload &&
+          typeof payload === "object" &&
+          "path" in payload &&
+          typeof payload.path === "string"
+        )
+          dispatchOpenWorkspaceFile(
+            payload.path,
+            "line" in payload && typeof payload.line === "number"
+              ? payload.line
+              : undefined,
+          )
+      }),
+    [ui],
+  )
   // Remember the last skip across reconnects and visits to other endpoints.
   const [dismissedEndpoint, setDismissedEndpoint] = useState<string | null>(
     null,
@@ -375,13 +396,9 @@ function ShellContent() {
 
   const mainViews = useUiSlots(ui, "mainView")
   const isThreadRoute = route?.kind === "channel"
-  const inspectorTabs = useUiSlots(ui, "inspectorTab")
-  const [selectedInspector, setSelectedInspector] = useState<string | null>(
-    null,
-  )
-  const pluginInspector = inspectorTabs.find(
-    (tab) => tab.id === selectedInspector,
-  )
+  const snapshot = useWorkbenchSnapshot()
+  const commands = useUiSlots(ui, "command")
+  const bindings = useUiSlots(ui, "keybinding")
   const sidebarItems = useUiSlots(ui, "sidebarItem")
   const sidebarItem =
     route?.kind === "sidebar-item"
@@ -393,7 +410,7 @@ function ShellContent() {
       ? panels.find((panel) => panel.id === route.panelId)
       : undefined
 
-  const activeTerminalTarget = useMemo<TerminalTarget | null>(() => {
+  const activeDiffTarget = useMemo<DiffTarget | null>(() => {
     if (route?.kind !== "channel") {
       return null
     }
@@ -445,38 +462,30 @@ function ShellContent() {
     }
   }, [agents, channels, route, t.mainThread, threads, workspaces, worktrees])
 
-  const handleToggleBottomTerminal = useCallback(() => {
-    toggleBottomTerminal(activeTerminalTarget ?? undefined)
-  }, [activeTerminalTarget, toggleBottomTerminal])
-
-  const handleAddBottomTerminalTab = useCallback(() => {
-    const fallbackTab = bottomTerminal.tabs.at(-1)
-    const target: TerminalTarget | null =
-      activeTerminalTarget ??
-      (fallbackTab
-        ? {
-            threadId: fallbackTab.threadId,
-            cwd: fallbackTab.cwd,
-            title: fallbackTab.title,
-            workspaceId: bottomTerminal.workspaceId,
-            channelId: bottomTerminal.channelId,
-          }
-        : null)
-    if (target) {
-      addBottomTerminalTab(target)
-    }
-  }, [
-    activeTerminalTarget,
-    addBottomTerminalTab,
-    bottomTerminal.channelId,
-    bottomTerminal.tabs,
-    bottomTerminal.workspaceId,
-  ])
+  useEffect(
+    () =>
+      ui?.actions.register("diff.open", () => {
+        if (!activeDiffTarget) return
+        const { cwd, ...target } = activeDiffTarget
+        setInspector({ kind: "diff", worktreePath: cwd, ...target })
+      }),
+    [ui, activeDiffTarget, setInspector],
+  )
 
   const groupNav = locale === "zh-CN" ? "导航" : "Navigation"
   const groupAppearance = locale === "zh-CN" ? "外观" : "Appearance"
 
   const commandItems: CommandItem[] = [
+    ...commands
+      .filter((cmd) => !cmd.when || (snapshot && cmd.when(snapshot)))
+      .map((cmd) => ({
+        id: `plugin:${cmd.id}`,
+        label: cmd.label,
+        subtitle: cmd.description,
+        keywords: cmd.keywords,
+        shortcut: cmd.shortcut?.split("+"),
+        run: cmd.run,
+      })),
     ...gates
       .filter((gate) => gate.status === "pending")
       .map((gate) => ({
@@ -508,18 +517,6 @@ function ShellContent() {
       icon: <CmdIcon kind="plus" />,
       run: () => navigate({ kind: "start", workspaceId: activeWorkspaceId }),
     },
-    ...(activeTerminalTarget || bottomTerminal.tabs.length > 0
-      ? [
-          {
-            id: "panel:terminal",
-            label: t.toggleTerminal,
-            group: groupNav,
-            icon: <CmdIcon kind="terminal" />,
-            shortcut: ["⌃", "`"],
-            run: () => handleToggleBottomTerminal(),
-          },
-        ]
-      : []),
     {
       id: "create:project",
       label: t.newProject,
@@ -614,8 +611,6 @@ function ShellContent() {
     },
   ]
 
-  // ⌘K / Ctrl+K opens the command palette; Ctrl+` and ⌘J / Ctrl+J toggle
-  // the bottom terminal drawer on channel/dm views (or close when open).
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (
@@ -630,35 +625,27 @@ function ShellContent() {
         setCommandMenuOpen(!commandMenuOpen)
         return
       }
-      const isCtrlBacktick =
-        event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        (event.key === "`" || event.code === "Backquote")
-      const isModJ =
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "j"
-      if (
-        (isCtrlBacktick || isModJ) &&
-        (bottomTerminal.tabs.length > 0 || activeTerminalTarget !== null)
-      ) {
+      const editing =
+        event.target instanceof Element &&
+        event.target.closest(
+          'input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"]',
+        )
+      const binding = bindings.find(
+        (item) =>
+          (item.when !== "thread" || isThreadRoute) &&
+          (!editing || item.allowInInput) &&
+          matchesChord(event, item.chord),
+      )
+      if (binding && !event.defaultPrevented) {
         event.preventDefault()
-        handleToggleBottomTerminal()
+        void binding.run()
       }
     }
     window.addEventListener("keydown", onKey)
     return () => {
       window.removeEventListener("keydown", onKey)
     }
-  }, [
-    activeTerminalTarget,
-    bottomTerminal.tabs.length,
-    commandMenuOpen,
-    handleToggleBottomTerminal,
-    setCommandMenuOpen,
-  ])
+  }, [commandMenuOpen, bindings, isThreadRoute, setCommandMenuOpen])
 
   const slotMainView = mainViews.find((view) => view.id === slotMainViewId)
 
@@ -822,56 +809,8 @@ function ShellContent() {
               </>
             )}
           </div>
-          <div
-            className={isThreadRoute ? "contents" : "hidden"}
-            inert={!isThreadRoute}
-          >
-            <BottomTerminalDrawer
-              onAddTab={handleAddBottomTerminalTab}
-              onCloseTab={closeBottomTerminalTab}
-              onHide={hideBottomTerminal}
-              onSelectTab={selectBottomTerminalTab}
-              state={bottomTerminal}
-            />
-          </div>
+          <BottomPanels isThreadRoute={isThreadRoute} />
         </main>
-        {!compact && inspector === null && inspectorTabs.length > 0 ? (
-          <>
-            {pluginInspector && (
-              <SlotMount
-                key={pluginInspector.id}
-                className="ml-2 w-[380px] overflow-auto rounded-[var(--r-sheet)] bg-surface pt-[46px] shadow-sheet"
-                mount={pluginInspector.mount}
-              />
-            )}
-            <div className="ml-2 flex w-[52px] flex-col gap-1 pt-[46px]">
-              {inspectorTabs.map((tab) => {
-                const label = tab.getLabel?.() ?? tab.title
-                return (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    key={tab.id}
-                    aria-label={label}
-                    aria-pressed={selectedInspector === tab.id}
-                    onClick={() =>
-                      setSelectedInspector((current) =>
-                        current === tab.id ? null : tab.id,
-                      )
-                    }
-                    title={label}
-                  >
-                    {tab.iconMount ? (
-                      <SlotMount inline mount={tab.iconMount} />
-                    ) : (
-                      label.slice(0, 2)
-                    )}
-                  </Button>
-                )
-              })}
-            </div>
-          </>
-        ) : null}
         <div
           aria-hidden={!inspectorOpen || undefined}
           className={`${inspectorDragging ? "transition-none select-none" : "panel-slide-x"} flex h-full shrink-0 ${
@@ -891,7 +830,8 @@ function ShellContent() {
         >
           {activeInspector !== null ? (
             <ResizableInspector
-              inspector={activeInspector}
+              inspector={activeInspector.inspector}
+              pluginInspector={activeInspector.pluginInspector}
               onClose={() => setInspector(null)}
               onDraggingChange={setInspectorDragging}
               onWidthChange={setInspectorWidth}
@@ -923,4 +863,29 @@ function ShellContent() {
       ) : null}
     </div>
   )
+}
+
+function matchesChord(event: KeyboardEvent, chord: string) {
+  const parts = chord
+    .toLowerCase()
+    .split("+")
+    .map((part) => part.trim())
+  const key = parts.pop()
+  if (key !== event.key.toLowerCase() && key !== event.code?.toLowerCase())
+    return false
+  const modifiers = new Set(
+    parts.map((part) =>
+      part === "ctrl" ? "control" : part === "cmd" ? "meta" : part,
+    ),
+  )
+  if (modifiers.delete("mod")) modifiers.add(event.metaKey ? "meta" : "control")
+  for (const [name, pressed] of Object.entries({
+    control: event.ctrlKey,
+    meta: event.metaKey,
+    shift: event.shiftKey,
+    alt: event.altKey,
+  })) {
+    if (modifiers.delete(name) !== pressed) return false
+  }
+  return modifiers.size === 0
 }

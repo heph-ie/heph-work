@@ -19,21 +19,6 @@ export type MainRoute =
   | { kind: "settings-daemon" }
   | { kind: "settings-acp-agents" }
 
-export interface TerminalTabSession {
-  id: string
-  threadId: string
-  cwd: string
-  title: string
-}
-
-export interface BottomTerminalState {
-  open: boolean
-  tabs: TerminalTabSession[]
-  activeTabId: string | null
-  workspaceId?: string
-  channelId?: string
-}
-
 export type InspectorState =
   | {
       kind: "diff"

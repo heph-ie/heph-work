@@ -1,41 +1,27 @@
-import { resolveTerminalTheme } from "@heph/ui/theme"
+import type {
+  HephClientContext,
+  ReadonlyWorkbenchSnapshot,
+} from "@heph/plugin-sdk/client"
 import type { FitAddon } from "@xterm/addon-fit"
 import type { IDisposable, Terminal } from "@xterm/xterm"
-import { useEffect, useMemo, useRef } from "react"
-import { useApp } from "../app-context.js"
-import { useStore } from "../hooks.js"
-import { Button } from "../primitives/Button.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
+import { useEffect, useRef } from "react"
 
-/**
- * On-demand right Inspector or embedded bottom-drawer tab hosting the
- * auxiliary Shell PTY (daemon-owned, survives UI reconnects).
- */
 export function TerminalDrawer({
+  ctx,
+  snapshot,
+  active,
+  visible,
   threadId,
   cwd,
-  title,
-  workspaceId,
-  channelId,
-  worktreePath,
-  embedded = false,
-  active = true,
-  visible = true,
-  onClose,
 }: {
+  ctx: HephClientContext
+  snapshot: ReadonlyWorkbenchSnapshot
+  active: boolean
+  visible: boolean
   threadId: string
   cwd: string
-  title: string
-  workspaceId?: string
-  channelId?: string
-  worktreePath?: string
-  embedded?: boolean
-  active?: boolean
-  visible?: boolean
-  onClose: () => void
 }) {
-  const { client, preferences, t, stores, activeTerminalTheme, setInspector } =
-    useApp()
+  const { preferences, activeTerminalTheme: palette, appearance } = snapshot
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
@@ -52,11 +38,6 @@ export function TerminalDrawer({
   const cleanupRef = useRef<(() => void) | null>(null)
   const activeVisibleRef = useRef(active && visible)
   activeVisibleRef.current = active && visible
-  const appearance = useStore(stores.themeStore)
-  const palette = useMemo(
-    () => ({ ...resolveTerminalTheme(appearance), ...activeTerminalTheme }),
-    [appearance, activeTerminalTheme],
-  )
   const paletteRef = useRef(palette)
   useEffect(() => {
     paletteRef.current = palette
@@ -78,7 +59,7 @@ export function TerminalDrawer({
       const cols = Math.max(20, Math.floor(container.clientWidth / 8))
       const rows = Math.max(8, Math.floor(container.clientHeight / 16))
       const { terminalShell } = preferencesRef.current
-      const handle = await client.call<{ ptyId: string }>("pty.open", {
+      const handle = await ctx.rpc.call<{ ptyId: string }>("pty.open", {
         threadId,
         ...(terminalShell ? { shell: terminalShell } : {}),
         cwd,
@@ -86,7 +67,7 @@ export function TerminalDrawer({
         rows,
       })
       if (cancelled) {
-        void client.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
+        void ctx.rpc.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
         return
       }
       try {
@@ -95,17 +76,17 @@ export function TerminalDrawer({
           fontFamily: "JetBrains Mono, monospace",
           theme: paletteRef.current,
         })
+        terminalRef.current = terminal
         const fit = new XTermFitAddon()
         terminal.loadAddon(fit)
         terminal.open(container)
-        terminalRef.current = terminal
         fitAddonRef.current = fit
         fit.fit()
         if (activeVisibleRef.current) {
           terminal.focus()
         }
-        const socket = client.openPtySocket(handle.ptyId)
-        socket.onerror = () => {}
+        const socket = ctx.ws.open("/api/pty", { ptyId: handle.ptyId })
+        cleanupRef.current = () => socket.close()
         socket.onmessage = (event) => {
           terminal.write(String(event.data))
         }
@@ -138,10 +119,17 @@ export function TerminalDrawer({
           if (fitAddonRef.current === fit) {
             fitAddonRef.current = null
           }
-          void client.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
+          void ctx.rpc
+            .call("pty.close", { ptyId: handle.ptyId })
+            .catch(() => {})
         }
       } catch {
-        void client.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
+        cleanupRef.current?.()
+        cleanupRef.current = null
+        terminalRef.current?.dispose()
+        terminalRef.current = null
+        fitAddonRef.current = null
+        void ctx.rpc.call("pty.close", { ptyId: handle.ptyId }).catch(() => {})
       }
     }
     void mount().catch(() => {})
@@ -150,7 +138,7 @@ export function TerminalDrawer({
       cleanupRef.current?.()
       cleanupRef.current = null
     }
-  }, [client, cwd, threadId])
+  }, [ctx, cwd, threadId])
 
   useEffect(() => {
     if (!(active && visible)) {
@@ -205,75 +193,19 @@ export function TerminalDrawer({
     }
   }, [active, visible])
 
-  const content = (
-    <>
-      {!embedded ? (
-        <div className="truncate border-b border-hairline px-3.5 py-2 font-mono text-[11px] text-ink-muted">
-          {cwd}
-        </div>
-      ) : null}
+  return (
+    <div
+      className="ht-pane"
+      hidden={!active}
+      aria-hidden={!active || undefined}
+      data-testid="terminal-drawer"
+      style={{ backgroundColor: palette.background }}
+    >
       <div
-        className="min-h-0 flex-1 overflow-hidden px-2 py-1.5"
+        className="ht-screen"
         data-terminal-theme={appearance}
         ref={containerRef}
-        style={{
-          backgroundColor: palette.background,
-        }}
       />
-    </>
-  )
-
-  if (embedded) {
-    return (
-      <div
-        aria-hidden={!active || undefined}
-        className={
-          active ? "flex min-h-0 flex-1 flex-col bg-surface" : "hidden"
-        }
-        data-testid="terminal-drawer"
-      >
-        {content}
-      </div>
-    )
-  }
-
-  return (
-    <aside
-      className="flex h-full w-[380px] shrink-0 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet"
-      data-testid="terminal-drawer"
-    >
-      <div className="flex h-[46px] shrink-0 items-center justify-between border-b border-hairline px-3">
-        <SegmentedControl
-          ariaLabel="Inspector"
-          onChange={(next) => {
-            if (next === "diff") {
-              setInspector({
-                kind: "diff",
-                worktreePath: worktreePath ?? cwd,
-                title,
-                threadId,
-                workspaceId,
-                channelId,
-              })
-            }
-          }}
-          options={[
-            { value: "diff", label: t.diff },
-            { value: "terminal", label: t.terminal },
-          ]}
-          value="terminal"
-        />
-        <Button
-          aria-label={t.close}
-          data-testid="inspector-close"
-          onClick={onClose}
-          size="icon-sm"
-          variant="ghost"
-        >
-          ✕
-        </Button>
-      </div>
-      {content}
-    </aside>
+    </div>
   )
 }

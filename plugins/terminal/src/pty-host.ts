@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { EOL } from "node:os"
 import ptyModule from "@lydell/node-pty"
-import type { PtyHandle } from "./contract.js"
+
+export interface PtyHandle {
+  ptyId: string
+  threadId?: string
+  cwd: string
+  pid: number
+}
 
 const SCROLLBACK_BYTES = 64 * 1024
 

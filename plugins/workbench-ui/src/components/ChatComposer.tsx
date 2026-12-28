@@ -38,7 +38,10 @@ import {
   isActiveAgent,
   upsertEntity,
 } from "../lib/project-helpers.js"
-import { HEPH_INSERT_COMPOSER_QUOTE_EVENT } from "../lib/ui-events.js"
+import {
+  dispatchInsertComposerQuote,
+  HEPH_INSERT_COMPOSER_QUOTE_EVENT,
+} from "../lib/ui-events.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 import { RpcCallError } from "../rpc-client.js"
@@ -444,17 +447,17 @@ export function ChatComposer({
   placeholder?: string
   compact?: boolean
 }) {
-  const {
-    client,
-    stores,
-    ui,
-    toast,
-    preferences,
-    t,
-    setInspector,
-    toggleBottomTerminal,
-  } = useApp()
+  const { client, stores, ui, toast, preferences, t, setInspector } = useApp()
   const actions = useUiSlots(ui, "composerAction")
+  const slashCommands = useUiSlots(ui, "slashCommand")
+  const clientCommands = useMemo(() => {
+    const commands = new Map<string, (typeof slashCommands)[number]>()
+    for (const command of slashCommands) {
+      const name = command.name.replace(/^\//, "")
+      if (name && !commands.has(name)) commands.set(name, { ...command, name })
+    }
+    return commands
+  }, [slashCommands])
   const agents = useStore(stores.agent)
   const memberSessions = useStore(stores.memberSession)
   const gates = useStore(stores.gate)
@@ -492,9 +495,21 @@ export function ChatComposer({
       editor.focus()
     }
     window.addEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
-    return () =>
+    const unregister = ui?.actions.register(
+      "composer.insertText",
+      (payload) => {
+        const text =
+          payload && typeof payload === "object" && "text" in payload
+            ? payload.text
+            : payload
+        if (typeof text === "string") dispatchInsertComposerQuote(text)
+      },
+    )
+    return () => {
+      unregister?.()
       window.removeEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
-  }, [isSubagent])
+    }
+  }, [isSubagent, ui])
 
   const [fileIds, setFileIds] = useState(new Set<string>())
   const uploading =
@@ -1169,7 +1184,10 @@ export function ChatComposer({
       }
     }
     if (before.trimStart().startsWith("/") && !/\s/.test(before.trimStart())) {
-      add("plugin", t.skills.commandsGroupLabel, pluginCommands)
+      add("plugin", t.skills.commandsGroupLabel, [
+        ...clientCommands.values(),
+        ...pluginCommands.filter(({ name }) => !clientCommands.has(name)),
+      ])
     }
     add("agent", t.slashGroupAgent, sessionMeta?.availableCommands ?? [])
     add("skill", t.skills.groupLabel, installedSkills)
@@ -1183,7 +1201,6 @@ export function ChatComposer({
     )
     add("workbench", t.slashGroupWorkbench, [
       { name: "diff", description: t.slashCmdDiffDesc },
-      { name: "terminal", description: t.slashCmdTerminalDesc },
       { name: "clear", description: t.slashCmdClearDesc },
     ])
     return candidates
@@ -1191,6 +1208,7 @@ export function ChatComposer({
     slashQuery,
     before,
     pluginCommands,
+    clientCommands,
     dismissedSlashQuery,
     sessionMeta?.availableCommands,
     installedSkills,
@@ -1233,11 +1251,7 @@ export function ChatComposer({
             title: locationLabel || inspectPath,
           }
         : undefined
-      if (cmd.name === "terminal") {
-        toggleBottomTerminal(
-          target && inspectPath ? { ...target, cwd: inspectPath } : undefined,
-        )
-      } else if (target && inspectPath) {
+      if (target && inspectPath) {
         setInspector({ ...target, kind: "diff", worktreePath: inspectPath })
       }
     }
@@ -1418,6 +1432,20 @@ export function ChatComposer({
     )
     try {
       const name = /^\/(\S+)/.exec(trimmed)?.[1]
+      const local = name && clientCommands.get(name)
+      if (local) {
+        editorRef.current?.clear()
+        setBody("")
+        setBefore("")
+        setDismissedSlashQuery(null)
+        await local.run({
+          args: trimmed.slice(local.name.length + 1).trim(),
+          workspaceId: workspaceId || null,
+          channelId: channelId || null,
+          threadId: threadId || null,
+        })
+        return
+      }
       // Wait for discovery before routing even a pasted, immediately sent command.
       const request = commandRequest.current
       if (name && !request) throw new Error(t.connectPrompt)

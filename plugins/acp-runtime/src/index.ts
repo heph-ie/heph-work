@@ -8,7 +8,6 @@ import { WorktreeService } from "@core/worktree"
 import type { HostContext } from "@heph/kernel"
 import { rootContext } from "@heph/kernel"
 import { type Context, Service } from "cordis"
-import { type WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
 import {
   getLiveSessionSnapshot,
@@ -27,7 +26,6 @@ import type {
   AcpSessionConfigPatch,
   AcpSessionHandle,
   AcpSessionMeta,
-  PtyHandle,
 } from "./contract.js"
 import { ForkEngine, type ForkThreadResult } from "./logical-fork.js"
 import { probePresets, type ResolvedPreset, resolvePreset } from "./presets.js"
@@ -42,7 +40,6 @@ import {
   managedToolsDir,
   resolveExecutablePath,
 } from "./presets.js"
-import { PtyHost } from "./pty-host.js"
 import { type PoolTimings, SessionPool } from "./session-pool.js"
 
 export {
@@ -86,7 +83,6 @@ export {
   resolveExecutablePath,
   resolvePreset,
 } from "./presets.js"
-export { PtyHost, type PtyProcess } from "./pty-host.js"
 export {
   DEFAULT_TIMINGS,
   type OpenSessionOptions,
@@ -228,13 +224,11 @@ export interface AcpRuntimeConfig extends Partial<PoolTimings> {
 
 /**
  * `ctx.acp` — generic ACP client + CLI presets + readonly guard +
- * production guardrails + daemon-owned Shell PTYs, backed by `ctx.store`.
+ * production guardrails, backed by `ctx.store`.
  */
 export class AcpRuntimeService extends Service {
   readonly pool: SessionPool
-  readonly ptys: PtyHost
   readonly forks: ForkEngine
-  private readonly wss: WebSocketServer
   private readonly homeDir: string | undefined
   private readonly agents: AgentConfigStore
   private readonly defaults: Record<string, AgentPresetOverride>
@@ -296,8 +290,6 @@ export class AcpRuntimeService extends Service {
       attachmentsDir,
       acpConcurrency: config.acpConcurrency,
     })
-    this.ptys = new PtyHost()
-    this.wss = new WebSocketServer({ noServer: true })
     this.forks = new ForkEngine({
       store: ctx.store,
       pool: this.pool,
@@ -651,115 +643,6 @@ export class AcpRuntimeService extends Service {
         return this.forks.hydrateLazyForkSession(threadId, agentProfileId)
       },
     })
-    // Opens a daemon-owned Shell PTY (kept alive across UI reconnects,
-    // with scrollback ring buffer) and returns its handle so the client
-    // can attach to `/api/pty?ptyId=...` (BF-1).
-    this.ctx.rpc.register({
-      method: "pty.open",
-      inputSchema: z.object({
-        shell: z.string().optional(),
-        threadId: z.string().min(1).optional(),
-        cwd: z.string().min(1),
-        cols: z.number().int().min(1),
-        rows: z.number().int().min(1),
-      }),
-      handler: (params: unknown) => {
-        const { threadId, cwd, cols, rows, shell } = params as {
-          shell?: string
-          threadId?: string
-          cwd: string
-          cols: number
-          rows: number
-        }
-        return this.ptys.openShellPty({ threadId, cwd, cols, rows, shell })
-      },
-    })
-    // Explicit client-driven teardown (e.g. the Inspector was closed):
-    // kills the shell and frees the entry. Network drops do NOT call
-    // this — daemon-owned PTYs survive UI reconnects by design.
-    this.ctx.rpc.register({
-      method: "pty.close",
-      inputSchema: z.object({ ptyId: z.string().min(1) }),
-      handler: (params: unknown) => {
-        const { ptyId } = params as { ptyId: string }
-        this.ptys.close(ptyId)
-        return { ok: true }
-      },
-    })
-    // Auxiliary Shell PTY channel. The daemon authenticates the upgrade
-    // (Bearer token) before invoking this handler; `ptyId` selects the
-    // PTY to attach to. Inbound text frames are JSON control frames
-    // (`{"type":"resize",cols,rows}`) or raw stdin data.
-    this.ctx.http.register({
-      kind: "ws",
-      path: "/api/pty",
-      handler: (req, socket, head) => {
-        const url = new URL(req.url ?? "/", "http://localhost")
-        const ptyId = url.searchParams.get("ptyId") ?? ""
-        this.wss.handleUpgrade(req, socket, head, (ws) => {
-          this.servePtySocket(ws, ptyId)
-        })
-      },
-    })
-  }
-
-  private servePtySocket(ws: WebSocket, ptyId: string): void {
-    // Attach the error trap FIRST (NF-1): a socket that errors before or
-    // during attach — including the unknown-pty path below — must never
-    // let a late 'error' event crash the daemon.
-    ws.on("error", () => {})
-    let detach: (() => void) | undefined
-    try {
-      detach = this.ptys.attach(ptyId, (chunk) => {
-        if (ws.readyState === ws.OPEN) ws.send(chunk)
-      })
-    } catch (error) {
-      ws.close(4404, error instanceof Error ? error.message : "unknown pty")
-      return
-    }
-    ws.on("message", (data) => {
-      const raw = String(data)
-      // JSON control frames carry terminal sizing; anything that does not
-      // parse into `{ type: "resize" }` is treated as raw stdin.
-      if (raw.charCodeAt(0) === 0x7b) {
-        try {
-          const control = JSON.parse(raw) as {
-            type?: string
-            cols?: number
-            rows?: number
-          }
-          if (
-            control.type === "resize" &&
-            typeof control.cols === "number" &&
-            typeof control.rows === "number"
-          ) {
-            // NF-1: a resize on an exited/closed PTY must never escape
-            // as an uncaught exception — close the socket cleanly.
-            try {
-              this.ptys.resize(ptyId, control.cols, control.rows)
-            } catch {
-              ws.close(4404, "pty gone")
-              detach?.()
-            }
-            return
-          }
-        } catch {
-          // Fall through to stdin write.
-        }
-      }
-      // NF-1: `ws` emits 'message' synchronously and the daemon has no
-      // uncaughtException handler — a write after shell exit or
-      // `pty.close` would crash the whole daemon. Contain it.
-      try {
-        this.ptys.write(ptyId, raw)
-      } catch {
-        ws.close(4404, "pty gone")
-        detach?.()
-      }
-    })
-    ws.on("close", () => {
-      detach?.()
-    })
   }
 
   openSession(
@@ -1006,16 +889,6 @@ export class AcpRuntimeService extends Service {
     return this.pool.sweep()
   }
 
-  openShellPty(opts: {
-    shell?: string
-    threadId?: string
-    cwd: string
-    cols: number
-    rows: number
-  }): PtyHandle {
-    return this.ptys.openShellPty(opts)
-  }
-
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
@@ -1030,14 +903,6 @@ export class AcpRuntimeService extends Service {
     this.describeCache.clear()
     this.describeInflight.clear()
     await this.pool.disposeAll()
-    this.ptys.disposeAll()
-    // `WebSocketServer.close()` on a noServer instance does NOT close
-    // connected clients — terminate them explicitly so daemon shutdown
-    // is never blocked by a still-attached PTY socket.
-    for (const client of this.wss.clients) {
-      client.close()
-    }
-    this.wss.close()
   }
 }
 

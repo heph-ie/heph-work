@@ -93,6 +93,7 @@ export function Sidebar({
   } = useApp()
   const openInItems = useOpenInItems()
   const compactChrome = useContext(CompactChrome)
+  const projectMenuItems = useUiSlots(ui, "projectMenuItem")
   const sidebarItems = useUiSlots(ui, "sidebarItem")
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
@@ -633,6 +634,30 @@ export function Sidebar({
                           onSelect: () => setRenaming(ws.id),
                         },
                         ...openInItems({ workspaceId: ws.id, project: true }),
+                        ...projectMenuItems.flatMap((slot) =>
+                          slot
+                            .getItems({
+                              workspaceId: ws.id,
+                              rootPath: ws.rootPath,
+                              threadId:
+                                activeWorkspaceId === ws.id &&
+                                route?.kind === "channel"
+                                  ? (route.threadId ??
+                                    mainRootThreadId(
+                                      visibleThreads,
+                                      route.channelId,
+                                    ))
+                                  : undefined,
+                            })
+                            .map((item) => ({
+                              ...item,
+                              id: `${slot.id}:${item.id}`,
+                              onSelect: () =>
+                                void Promise.resolve()
+                                  .then(() => item.onSelect())
+                                  .catch(report),
+                            })),
+                        ),
                         {
                           id: "remove",
                           label: t.removeProject,

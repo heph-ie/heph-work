@@ -90,13 +90,6 @@ export interface AcpSessionHandle {
   mcpSkippedCount: number
 }
 
-export interface PtyHandle {
-  ptyId: string
-  threadId?: string
-  cwd: string
-  pid: number
-}
-
 /** Payload a human (or timeout fallback) resolves a permission gate with. */
 export interface GateResolution {
   outcome: PermissionOptionKind | "cancelled"

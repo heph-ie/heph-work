@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react"
 import type { UiService } from "./client-kernel.js"
 import { useStore } from "./hooks.js"
@@ -38,20 +39,13 @@ import {
   createToastController,
   type ToastController,
 } from "./primitives/Toaster.js"
-import type {
-  BottomTerminalState,
-  InspectorState,
-  MainRoute,
-  TerminalTabSession,
-} from "./routes.js"
+import type { InspectorState, MainRoute } from "./routes.js"
 import type { DaemonRpcClient } from "./rpc-client.js"
 import { createStore, type Store, type WorkbenchStores } from "./stores.js"
 
 export type {
-  BottomTerminalState,
   InspectorState,
   MainRoute,
-  TerminalTabSession,
 } from "./routes.js"
 
 export type SidebarMode = "main" | "settings"
@@ -188,38 +182,6 @@ export interface AppContextValue {
   inspector: InspectorState
   setInspector: (inspector: InspectorState) => void
   lastInspectorKind: "diff" | "files"
-  bottomTerminal: BottomTerminalState
-  openBottomTerminal: (opts: {
-    threadId: string
-    cwd: string
-    title: string
-    workspaceId?: string
-    channelId?: string
-  }) => void
-  toggleBottomTerminal: (opts?: {
-    threadId: string
-    cwd: string
-    title: string
-    workspaceId?: string
-    channelId?: string
-  }) => void
-  addBottomTerminalTab: (opts: {
-    threadId: string
-    cwd: string
-    title: string
-  }) => void
-  selectBottomTerminalTab: (tabId: string) => void
-  closeBottomTerminalTab: (tabId: string) => void
-  hideBottomTerminal: () => void
-  setBottomTerminal: (
-    next: {
-      threadId: string
-      cwd: string
-      title: string
-      workspaceId?: string
-      channelId?: string
-    } | null,
-  ) => void
   commandMenuOpen: boolean
   setCommandMenuOpen: (open: boolean) => void
   toast: ToastController
@@ -400,6 +362,9 @@ export function AppProvider({
     },
     [],
   )
+  useLayoutEffect(() => {
+    ui?.updatePresentation(preferences, activeTerminalTheme)
+  }, [ui, preferences, activeTerminalTheme])
   const [sidebarWidth, updateSidebarWidth] = useState(readSidebarWidth)
   const setSidebarWidth = useCallback((next: number) => {
     const width = clampSidebarWidth(next)
@@ -420,13 +385,6 @@ export function AppProvider({
     persistStreamWidth(normalized)
   }, [])
   const [inspector, setInspectorState] = useState<InspectorState>(null)
-  const [bottomTerminal, setBottomTerminalState] =
-    useState<BottomTerminalState>({
-      open: false,
-      tabs: [],
-      activeTabId: null,
-    })
-  const terminalTabSeqRef = useRef(0)
   const [lastInspectorKind, setLastInspectorKind] = useState<"diff" | "files">(
     "diff",
   )
@@ -489,229 +447,16 @@ export function AppProvider({
     stores.themeStore.set(() => themeMode)
   }, [themeMode, stores])
 
-  const openBottomTerminal = useCallback(
-    (opts: {
-      threadId: string
-      cwd: string
-      title: string
-      workspaceId?: string
-      channelId?: string
-    }) => {
-      setBottomTerminalState((prev) => {
-        const activeMatch = prev.tabs.find(
-          (tab) =>
-            tab.id === prev.activeTabId &&
-            tab.threadId === opts.threadId &&
-            tab.cwd === opts.cwd,
-        )
-        const existing =
-          activeMatch ??
-          prev.tabs.find(
-            (tab) => tab.threadId === opts.threadId && tab.cwd === opts.cwd,
-          )
-        if (existing) {
-          return {
-            ...prev,
-            open: true,
-            activeTabId: existing.id,
-            workspaceId: opts.workspaceId ?? prev.workspaceId,
-            channelId: opts.channelId ?? prev.channelId,
-          }
-        }
-        const tab: TerminalTabSession = {
-          id: `term_${++terminalTabSeqRef.current}`,
-          threadId: opts.threadId,
-          cwd: opts.cwd,
-          title: opts.title,
-        }
-        return {
-          open: true,
-          tabs: [...prev.tabs, tab],
-          activeTabId: tab.id,
-          workspaceId: opts.workspaceId ?? prev.workspaceId,
-          channelId: opts.channelId ?? prev.channelId,
-        }
-      })
+  const setInspector = useCallback(
+    (next: InspectorState) => {
+      if (next?.kind === "diff" || next?.kind === "files") {
+        setLastInspectorKind(next.kind)
+      }
+      ui?.inspector.close()
+      setInspectorState(next)
     },
-    [],
+    [ui],
   )
-
-  const hideBottomTerminal = useCallback(() => {
-    setBottomTerminalState((prev) =>
-      prev.open ? { ...prev, open: false } : prev,
-    )
-  }, [])
-
-  const toggleBottomTerminal = useCallback(
-    (opts?: {
-      threadId: string
-      cwd: string
-      title: string
-      workspaceId?: string
-      channelId?: string
-    }) => {
-      setBottomTerminalState((prev) => {
-        if (prev.open) {
-          return { ...prev, open: false }
-        }
-        if (prev.tabs.length > 0) {
-          if (opts) {
-            const activeMatch = prev.tabs.find(
-              (tab) =>
-                tab.id === prev.activeTabId &&
-                tab.threadId === opts.threadId &&
-                tab.cwd === opts.cwd,
-            )
-            const existing =
-              activeMatch ??
-              prev.tabs.find(
-                (tab) => tab.threadId === opts.threadId && tab.cwd === opts.cwd,
-              )
-            if (existing) {
-              return {
-                ...prev,
-                open: true,
-                activeTabId: existing.id,
-                workspaceId: opts.workspaceId ?? prev.workspaceId,
-                channelId: opts.channelId ?? prev.channelId,
-              }
-            }
-            const tab: TerminalTabSession = {
-              id: `term_${++terminalTabSeqRef.current}`,
-              threadId: opts.threadId,
-              cwd: opts.cwd,
-              title: opts.title,
-            }
-            return {
-              open: true,
-              tabs: [...prev.tabs, tab],
-              activeTabId: tab.id,
-              workspaceId: opts.workspaceId ?? prev.workspaceId,
-              channelId: opts.channelId ?? prev.channelId,
-            }
-          }
-          return {
-            ...prev,
-            open: true,
-            activeTabId: prev.activeTabId ?? prev.tabs[0]?.id ?? null,
-          }
-        }
-        if (!opts) {
-          return prev
-        }
-        const tab: TerminalTabSession = {
-          id: `term_${++terminalTabSeqRef.current}`,
-          threadId: opts.threadId,
-          cwd: opts.cwd,
-          title: opts.title,
-        }
-        return {
-          open: true,
-          tabs: [tab],
-          activeTabId: tab.id,
-          workspaceId: opts.workspaceId,
-          channelId: opts.channelId,
-        }
-      })
-    },
-    [],
-  )
-
-  const addBottomTerminalTab = useCallback(
-    (opts: { threadId: string; cwd: string; title: string }) => {
-      setBottomTerminalState((prev) => {
-        const hasSameTitle =
-          opts.title.length === 0 ||
-          prev.tabs.some((tab) => tab.title === opts.title)
-        let nextTitle = opts.title
-        if (hasSameTitle) {
-          let n = prev.tabs.length + 1
-          while (prev.tabs.some((tab) => tab.title === `Shell ${n}`)) {
-            n += 1
-          }
-          nextTitle = `Shell ${n}`
-        }
-        const tab: TerminalTabSession = {
-          id: `term_${++terminalTabSeqRef.current}`,
-          threadId: opts.threadId,
-          cwd: opts.cwd,
-          title: nextTitle,
-        }
-        return {
-          ...prev,
-          open: true,
-          tabs: [...prev.tabs, tab],
-          activeTabId: tab.id,
-        }
-      })
-    },
-    [],
-  )
-
-  const selectBottomTerminalTab = useCallback((tabId: string) => {
-    setBottomTerminalState((prev) => {
-      if (!prev.tabs.some((tab) => tab.id === tabId)) {
-        return prev
-      }
-      return {
-        ...prev,
-        open: true,
-        activeTabId: tabId,
-      }
-    })
-  }, [])
-
-  const closeBottomTerminalTab = useCallback((tabId: string) => {
-    setBottomTerminalState((prev) => {
-      const idx = prev.tabs.findIndex((tab) => tab.id === tabId)
-      if (idx === -1) {
-        return prev
-      }
-      const nextTabs = prev.tabs.filter((tab) => tab.id !== tabId)
-      if (nextTabs.length === 0) {
-        return {
-          open: false,
-          tabs: [],
-          activeTabId: null,
-        }
-      }
-      const nextActiveTabId =
-        prev.activeTabId === tabId
-          ? (nextTabs[Math.min(idx, nextTabs.length - 1)]?.id ?? null)
-          : prev.activeTabId
-      return {
-        ...prev,
-        tabs: nextTabs,
-        activeTabId: nextActiveTabId,
-      }
-    })
-  }, [])
-
-  const setBottomTerminal = useCallback(
-    (
-      next: {
-        threadId: string
-        cwd: string
-        title: string
-        workspaceId?: string
-        channelId?: string
-      } | null,
-    ) => {
-      if (next === null) {
-        hideBottomTerminal()
-      } else {
-        openBottomTerminal(next)
-      }
-    },
-    [hideBottomTerminal, openBottomTerminal],
-  )
-
-  const setInspector = useCallback((next: InspectorState) => {
-    if (next?.kind === "diff" || next?.kind === "files") {
-      setLastInspectorKind(next.kind)
-    }
-    setInspectorState(next)
-  }, [])
 
   const navigate = useCallback(
     (next: MainRoute) => {
@@ -752,14 +497,6 @@ export function AppProvider({
       inspector,
       setInspector,
       lastInspectorKind,
-      bottomTerminal,
-      openBottomTerminal,
-      toggleBottomTerminal,
-      addBottomTerminalTab,
-      selectBottomTerminalTab,
-      closeBottomTerminalTab,
-      hideBottomTerminal,
-      setBottomTerminal,
       commandMenuOpen,
       setCommandMenuOpen,
       toast: resolvedToast,
@@ -794,14 +531,6 @@ export function AppProvider({
       inspector,
       setInspector,
       lastInspectorKind,
-      bottomTerminal,
-      openBottomTerminal,
-      toggleBottomTerminal,
-      addBottomTerminalTab,
-      selectBottomTerminalTab,
-      closeBottomTerminalTab,
-      hideBottomTerminal,
-      setBottomTerminal,
       commandMenuOpen,
       resolvedToast,
     ],
@@ -821,4 +550,20 @@ export function useApp(): AppContextValue {
 /** Optional variant for primitives that can render standalone in tests. */
 export function useOptionalApp(): AppContextValue | null {
   return useContext(AppContext)
+}
+
+const noSubscribe = () => () => {}
+export function useWorkbenchSnapshot() {
+  const reader = useApp().ui?.workbench
+  return useSyncExternalStore(reader?.subscribe ?? noSubscribe, () =>
+    reader?.getSnapshot(),
+  )
+}
+
+export function usePluginInspector() {
+  const controller = useApp().ui?.inspector
+  return useSyncExternalStore(
+    controller?.subscribe ?? noSubscribe,
+    () => controller?.getState() ?? null,
+  )
 }

@@ -18,7 +18,6 @@ export default defineConfig({
           groups: [
             { name: "avatars", test: /@dicebear/ },
             { name: "composer", test: /@tiptap|prosemirror/ },
-            { name: "terminal", test: /@xterm/ },
             { name: "react", test: /node_modules\/react(-dom)?\// },
             { name: "icons", test: /lucide-react/ },
           ],

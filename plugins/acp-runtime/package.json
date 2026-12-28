@@ -24,15 +24,12 @@
     "@heph/kernel": "workspace:*",
     "@heph/protocol": "workspace:*",
     "@heph/store": "workspace:*",
-    "@lydell/node-pty": "1.2.0-beta.19",
     "cordis": "4.0.0-rc.16",
-    "ws": "^8.23.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@heph/daemon": "workspace:*",
     "@types/node": "^22.19.0",
-    "@types/ws": "^8.18.1",
     "typescript": "~5.9.3",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"

@@ -5,10 +5,10 @@ import * as React from "react"
 import { expect, it, vi } from "vitest"
 import { AppProvider, useApp } from "./app-context.js"
 import { createClientKernel } from "./client-kernel.js"
-import type { ClientFrontendRuntime } from "./main.js"
+
 import { loadClientPlugins } from "./main.js"
 import { DaemonRpcClient } from "./rpc-client.js"
-import type { Store } from "./stores.js"
+
 import { createWorkbenchStores } from "./stores.js"
 
 it("isolates import, validation and mount failures and clears stale errors", async () => {
@@ -22,12 +22,14 @@ it("isolates import, validation and mount failures and clears stale errors", asy
     broken: 'throw new Error("import failed")',
     invalid: "export default {}",
     adapter:
-      'export function apply(ctx, config) { config.reportPluginError("child", new Error("failed /entry?token=secret")) }',
+      'export function apply(ctx, config) { throw new Error("failed /entry?token=secret") }',
+    valid: "export function apply() {}",
     sync: 'export function apply() { throw new Error("sync failed") }',
     async: 'export async function apply() { throw new Error("async failed") }',
   }
   const entries = Object.entries(modules).map(([id, source]) => ({
     id,
+    styles: id === "valid" ? [] : ["/bad.css"],
     url: `data:text/javascript,${encodeURIComponent(source)}`,
   }))
   const client = {
@@ -41,14 +43,19 @@ it("isolates import, validation and mount failures and clears stale errors", asy
     await vi.waitFor(() => {
       expect(stores.clientPluginErrors.getSnapshot()).toEqual({
         broken: "import failed",
-        child: "failed /entry?token=[redacted]",
+        adapter: "failed /entry?token=[redacted]",
         invalid: expect.stringContaining("no apply"),
         sync: "sync failed",
         async: "async failed",
       })
     })
     await vi.waitFor(() =>
-      expect(kernel.ui.getMountedClientPlugins()).toEqual(["adapter"]),
+      expect(kernel.ui.getMountedClientPlugins()).toEqual(["valid"]),
+    )
+    await vi.waitFor(() =>
+      expect(
+        document.head.querySelector("[data-heph-plugin-style]"),
+      ).toBeNull(),
     )
     await load()
     expect(kernel.ui.getMountedClientPlugins()).toEqual([])
@@ -68,11 +75,13 @@ it("shares the host runtime, resource resolver and live display preferences", as
   const kernel = createClientKernel(stores)
   const capture = vi.fn()
   const source =
-    "export function apply(ctx, config) { config.client.capture(config, ctx.workbench, ctx.runtime, ctx.rpc) }"
+    "export function apply(ctx, config) { return ctx.rpc.call('capture', { config, ctx }) }"
   const url = `data:text/javascript,${encodeURIComponent(source)}`
   const client = {
-    call: vi.fn().mockResolvedValue([{ id: "probe", url }]),
-    capture,
+    call: vi
+      .fn()
+      .mockResolvedValueOnce([{ id: "probe", url, config: { mode: "probe" } }])
+      .mockImplementation(capture),
     resourceUrl: (path: string) => (path === url ? path : `resolved${path}`),
   } as unknown as DaemonRpcClient
   const media = Object.assign(new EventTarget(), { matches: true })
@@ -89,42 +98,37 @@ it("shares the host runtime, resource resolver and live display preferences", as
   try {
     await loadClientPlugins(kernel, client, stores, () => true)
     await vi.waitFor(() => expect(capture).toHaveBeenCalledOnce())
-    const config: {
-      frontendRuntime: ClientFrontendRuntime
-      localeStore: Store<string>
-      themeStore: Store<string>
-      resourceUrl: (path: string) => string
-    } = capture.mock.calls[0]?.[0]
-    expect(config.frontendRuntime.react).toBe(React)
-    const [, reader, runtime, rpc] = capture.mock.calls[0] ?? []
+    const { config, ctx } = capture.mock.calls[0][1]
+    expect(config).toEqual({ mode: "probe" })
+    const { workbench: reader, runtime, rpc } = ctx
+    expect(runtime.react).toBe(React)
     expect(reader.getSnapshot()).toMatchObject({
       locale: "en",
       appearance: "dark",
     })
-    expect(runtime).toBe(config.frontendRuntime)
+
     expect(Reflect.get(globalThis, "__HEPH_RUNTIME__")).toBe(runtime)
     expect(runtime.icons.Moon).toBeDefined()
     expect(runtime.sdk.defineClientPlugin).toBeTypeOf("function")
     await rpc.call("test.probe")
     expect(client.call).toHaveBeenCalledWith("test.probe")
     expect(window).not.toHaveProperty("frontendRuntime")
-    expect(config.localeStore).not.toHaveProperty("set")
-    expect(config.themeStore).not.toHaveProperty("set")
-    expect(config.resourceUrl("/asset")).toBe("resolved/asset")
-    expect(config.localeStore.getSnapshot()).toBe("en")
-    expect(config.themeStore.getSnapshot()).toBe("dark")
+
+    expect(ctx.resourceUrl("/asset")).toBe("resolved/asset")
+    expect(reader.getSnapshot().locale).toBe("en")
+    expect(reader.getSnapshot().appearance).toBe("dark")
     media.matches = false
     media.dispatchEvent(new Event("change"))
-    expect(config.themeStore.getSnapshot()).toBe("light")
+    expect(reader.getSnapshot().appearance).toBe("light")
     act(() => {
       hook.result.current.setLocale("zh-CN")
       hook.result.current.theme.setMode("dark")
     })
-    expect(config.localeStore.getSnapshot()).toBe("zh-CN")
+    expect(reader.getSnapshot().locale).toBe("zh-CN")
     media.dispatchEvent(new Event("change"))
-    expect(config.themeStore.getSnapshot()).toBe("dark")
+    expect(reader.getSnapshot().appearance).toBe("dark")
     act(() => hook.result.current.theme.setMode("system"))
-    expect(config.themeStore.getSnapshot()).toBe("light")
+    expect(reader.getSnapshot().appearance).toBe("light")
   } finally {
     hook.unmount()
     vi.unstubAllGlobals()
@@ -154,14 +158,15 @@ it("confirms async mounts only after success and releases them on disposal", asy
   const gate = Promise.withResolvers<void>()
   const source = `
     export async function apply(ctx, config) {
-      ctx.effect(() => config.markClientPluginMounted("nested"))
-      await config.client.ready
+      await ctx.rpc.call("ready")
     }
   `
   const url = `data:text/javascript,${encodeURIComponent(source)}`
   const client = {
-    call: vi.fn().mockResolvedValue([{ id: "parent", url }]),
-    ready: gate.promise,
+    call: vi
+      .fn()
+      .mockResolvedValueOnce([{ id: "parent", url }])
+      .mockReturnValue(gate.promise),
     resourceUrl: (path: string) => path,
   } as unknown as DaemonRpcClient
   const snapshots: (readonly string[])[] = []
@@ -170,11 +175,12 @@ it("confirms async mounts only after success and releases them on disposal", asy
   })
   try {
     await loadClientPlugins(kernel, client, stores, () => true)
-    await vi.waitFor(() => expect(snapshots).toEqual([["nested"]]))
+    await vi.waitFor(() => expect(client.call).toHaveBeenCalledWith("ready"))
+    expect(kernel.ui.getMountedClientPlugins()).toEqual([])
     gate.resolve()
     await kernel.start()
     await vi.waitFor(() =>
-      expect(kernel.ui.getMountedClientPlugins()).toEqual(["nested", "parent"]),
+      expect(kernel.ui.getMountedClientPlugins()).toEqual(["parent"]),
     )
   } finally {
     gate.resolve()
@@ -182,4 +188,30 @@ it("confirms async mounts only after success and releases them on disposal", asy
     off()
   }
   expect(snapshots.at(-1)).toEqual([])
+})
+
+it("opens authenticated sockets only on the daemon origin", () => {
+  const connect = vi.fn()
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      constructor(...args: unknown[]) {
+        connect(...args)
+      }
+    },
+  )
+  try {
+    const client = new DaemonRpcClient({
+      endpoint: { url: "https://remote.example", token: "secret" },
+    })
+    client.openWebSocket("/api/demo", { id: "a/b" })
+    expect(connect).toHaveBeenCalledWith(
+      "wss://remote.example/api/demo?id=a%2Fb",
+      ["bearer", "secret"],
+    )
+    expect(() => client.openWebSocket("//other.example/demo")).toThrow()
+    expect(connect).toHaveBeenCalledOnce()
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

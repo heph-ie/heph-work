@@ -119,7 +119,7 @@ function isLegacySection(
   return normalized !== null && normalized.kind !== route.kind
 }
 
-function settingsRoute(id: string) {
+export function settingsRoute(id: string) {
   const section = id.replace(/^settings-/, "")
   return Object.hasOwn(settingsAliases, section)
     ? settingsAliases[section as Section]

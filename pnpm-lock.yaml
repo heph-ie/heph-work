@@ -394,15 +394,9 @@ importers:
       '@heph/store':
         specifier: workspace:*
         version: link:../../packages/store
-      '@lydell/node-pty':
-        specifier: 1.2.0-beta.19
-        version: 1.2.0-beta.19
       cordis:
         specifier: 4.0.0-rc.16
         version: 4.0.0-rc.16
-      ws:
-        specifier: ^8.23.4
-        version: 8.23.4
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -413,9 +407,6 @@ importers:
       '@types/node':
         specifier: ^22.19.0
         version: 22.20.8
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.2
       typescript:
         specifier: ~5.9.3
         version: 5.9.3
@@ -466,6 +457,95 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@22.20.8)(jsdom@27.4.0)(vite@8.4.6(@types/node@22.20.8)(jiti@2.7.0)(yaml@2.9.1))
 
+  plugins/skills:
+    dependencies:
+      '@heph/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@heph/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@types/node':
+        specifier: ^22.19.0
+        version: 22.20.8
+      typescript:
+        specifier: ~5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@22.20.8)(jsdom@27.4.0)(vite@8.4.6(@types/node@22.20.8)(jiti@2.7.0)(yaml@2.9.1))
+
+  plugins/terminal:
+    dependencies:
+      '@heph/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+      '@lydell/node-pty':
+        specifier: 1.2.0-beta.19
+        version: 1.2.0-beta.19
+      '@xterm/addon-fit':
+        specifier: ^0.10.0
+        version: 0.10.0(@xterm/xterm@5.5.0)
+      '@xterm/xterm':
+        specifier: ^5.5.0
+        version: 5.5.0
+      ws:
+        specifier: ^8.23.4
+        version: 8.23.4
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@heph/daemon':
+        specifier: workspace:*
+        version: link:../../packages/daemon
+      '@heph/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      '@testing-library/react':
+        specifier: ^16.3.1
+        version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@types/node':
+        specifier: ^22.19.0
+        version: 22.20.8
+      '@types/react':
+        specifier: ^19.2.0
+        version: 19.3.4
+      '@types/react-dom':
+        specifier: ^19.2.0
+        version: 19.3.0(@types/react@19.3.4)
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+      '@vitejs/plugin-react':
+        specifier: ^6.4.0
+        version: 6.4.0(vite@8.4.6(@types/node@22.20.8)(jiti@2.7.0)(yaml@2.9.1))
+      jsdom:
+        specifier: ^27.4.0
+        version: 27.4.0
+      lucide-react:
+        specifier: ^1.96.0
+        version: 1.96.0(@types/react@19.3.4)(react@19.3.1)
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.3.1
+        version: 19.3.1(react@19.3.1)
+      typescript:
+        specifier: ~5.9.3
+        version: 5.9.3
+      vite:
+        specifier: ^8.4.6
+        version: 8.4.6(@types/node@22.20.8)(jiti@2.7.0)(yaml@2.9.1)
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@22.20.8)(jsdom@27.4.0)(vite@8.4.6(@types/node@22.20.8)(jiti@2.7.0)(yaml@2.9.1))
+
   plugins/workbench-ui:
     dependencies:
       '@dicebear/core':
@@ -504,12 +584,6 @@ importers:
       '@tiptap/starter-kit':
         specifier: ^3.35.3
         version: 3.35.3
-      '@xterm/addon-fit':
-        specifier: ^0.10.0
-        version: 0.10.0(@xterm/xterm@5.5.0)
-      '@xterm/xterm':
-        specifier: ^5.5.0
-        version: 5.5.0
       cordis:
         specifier: 4.0.0-rc.16
         version: 4.0.0-rc.16
@@ -2590,6 +2664,9 @@ packages:
     peerDependencies:
       zod: ^3.25.28 || ^4
 
+  zod@3.25.76:
+    resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
+
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
@@ -4493,6 +4570,8 @@ snapshots:
   zod-to-json-schema@3.25.2(zod@4.6.7):
     dependencies:
       zod: 4.6.7
+
+  zod@3.25.76: {}
 
   zod@4.6.7: {}
 

@@ -17,7 +17,6 @@ import {
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { dispatchOpenWorkspaceFile } from "../lib/ui-events.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
 import type { WorktreeGitStatus } from "../rpc-client.js"
 import { ChangedFilesTree } from "./ChangedFilesTree.js"
 
@@ -159,16 +158,8 @@ export function DiffDrawer(props: DrawerProps) {
   return <Review key={props.worktreePath} {...props} />
 }
 
-function Review({
-  worktreePath,
-  title,
-  threadId,
-  workspaceId,
-  channelId,
-  embedded = false,
-  onClose,
-}: DrawerProps) {
-  const { client, t, toast, openBottomTerminal } = useApp()
+function Review({ worktreePath, embedded = false, onClose }: DrawerProps) {
+  const { client, t, toast } = useApp()
   const g = t.gitDelivery
   const [status, setStatus] = useState<WorktreeGitStatus | null>(null)
   const [busy, setBusy] = useState(true)
@@ -558,31 +549,9 @@ function Review({
       data-testid="diff-drawer"
     >
       <div className="flex h-[46px] shrink-0 items-center justify-between border-b border-hairline px-3">
-        {threadId ? (
-          <SegmentedControl
-            ariaLabel="Inspector"
-            onChange={(next) => {
-              if (next === "terminal") {
-                openBottomTerminal({
-                  threadId,
-                  cwd: worktreePath,
-                  title,
-                  workspaceId,
-                  channelId,
-                })
-              }
-            }}
-            options={[
-              { value: "diff", label: t.diff },
-              { value: "terminal", label: t.terminal },
-            ]}
-            value="diff"
-          />
-        ) : (
-          <div className="truncate text-[13px] font-semibold text-ink-primary">
-            {t.diff}
-          </div>
-        )}
+        <div className="truncate text-[13px] font-semibold text-ink-primary">
+          {t.diff}
+        </div>
         <Button
           aria-label={t.close}
           data-testid="inspector-close"

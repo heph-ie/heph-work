@@ -1,19 +1,33 @@
-import { PanelRight, Settings, Terminal } from "lucide-react"
-import { useContext } from "react"
-import { useApp } from "../app-context.js"
-import { useStore } from "../hooks.js"
+import { PanelRight, Settings } from "lucide-react"
+import {
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react"
+import {
+  useApp,
+  usePluginInspector,
+  useWorkbenchSnapshot,
+} from "../app-context.js"
+import { useStore, useUiSlots } from "../hooks.js"
 import { isSubagentThread } from "../lib/project-helpers.js"
 import { Button } from "../primitives/Button.js"
 import { CompactChrome } from "./OverlayHost.js"
+import { SlotMount } from "./SlotMount.js"
+
+const noSubscription = () => () => {}
+const noPanel = () => null
 
 /**
- * Persistent top-right utility chrome (`[>_] [◫] [⚙]`) pinned to the outer
+ * Persistent top-right utility chrome (plugin actions, Inspector, Settings) pinned to the outer
  * `WorkbenchShell` so buttons never jump or remount when the right Inspector
  * opens or closes.
  */
 export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   const {
     stores,
+    ui,
     t,
     route,
     navigate,
@@ -21,11 +35,24 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     inspector,
     setInspector,
     lastInspectorKind,
-    bottomTerminal,
-    toggleBottomTerminal,
   } = useApp()
   const compact = useContext(CompactChrome)
 
+  const snapshot = useWorkbenchSnapshot()
+  const edgeActions = useUiSlots(ui, "rightEdgeAction").filter(
+    (action) => !action.isVisible || (snapshot && action.isVisible(snapshot)),
+  )
+  const tabs = useUiSlots(ui, "inspectorTab")
+  const firstTab = tabs.find(
+    (tab) => !tab.isVisible || (snapshot && tab.isVisible(snapshot)),
+  )
+  const pluginInspector = usePluginInspector()
+  // getActive() may read panel state changed outside React by a keybinding.
+  useSyncExternalStore(
+    ui?.bottomPanel.subscribe ?? noSubscription,
+    ui?.bottomPanel.getState ?? noPanel,
+  )
+  const inspectorOpen = inspector !== null || pluginInspector !== null
   const daemon = useStore(stores.daemon)
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
@@ -81,34 +108,33 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     }
   }
 
-  const showTerminalToggle =
-    isThreadRoute &&
-    ((activeThreadId !== undefined && inspectPath !== undefined) ||
-      bottomTerminal.tabs.length > 0)
-  const showInspectorToggle = isThreadRoute && activeThreadId !== undefined
+  const showInspectorToggle =
+    (isThreadRoute && activeThreadId !== undefined) ||
+    !!firstTab ||
+    !!pluginInspector
+  const chrome = useRef<HTMLDivElement>(null)
+  const extraButtons = compact
+    ? 0
+    : edgeActions.length + Number(!isThreadRoute && showInspectorToggle)
+  useLayoutEffect(() => {
+    const shell = chrome.current?.parentElement
+    if (!shell || !extraButtons) return
+    // Each additional icon occupies 32px plus the 4px flex gap.
+    shell.style.setProperty("--heph-edge-extra", `${extraButtons * 36}px`)
+    return () => {
+      shell.style.removeProperty("--heph-edge-extra")
+    }
+  }, [extraButtons])
   const daemonAlert =
     daemon.state === "offline" || daemon.state === "auth_failed"
 
-  function handleToggleTerminal() {
-    if (activeThreadId && inspectPath && channelId) {
-      toggleBottomTerminal({
-        threadId: activeThreadId,
-        cwd: inspectPath,
-        title: inspectorTitle,
-        workspaceId,
-        channelId,
-      })
-      return
-    }
-    toggleBottomTerminal()
-  }
-
   function handleToggleInspector() {
-    if (inspector !== null) {
+    if (inspectorOpen) {
       setInspector(null)
       return
     }
     if (!activeThreadId || !channelId || !workspaceId) {
+      if (firstTab) ui?.inspector.openTab(firstTab.id)
       return
     }
     if (lastInspectorKind === "files" || !inspectPath) {
@@ -142,31 +168,34 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   return (
     <div
       className="app-no-drag pointer-events-auto absolute right-[16px] top-[8px] z-30 flex h-[46px] items-center gap-1"
+      ref={chrome}
       data-testid="right-edge-chrome"
     >
-      {!compact && showTerminalToggle ? (
-        <Button
-          aria-label={t.terminal}
-          aria-pressed={bottomTerminal.open}
-          className={
-            bottomTerminal.open ? "bg-active text-ink-primary" : undefined
-          }
-          data-testid="inspector-terminal-button"
-          onClick={handleToggleTerminal}
-          size="icon"
-          title={t.toggleTerminal}
-          variant="ghost"
-        >
-          <Terminal aria-hidden size={16} strokeWidth={1.75} />
-        </Button>
-      ) : null}
+      {!compact &&
+        edgeActions.map((action) => {
+          const label = action.getLabel?.() ?? action.title
+          const active = action.getActive?.()
+          return (
+            <Button
+              key={action.id}
+              aria-label={label}
+              aria-pressed={active}
+              className={active ? "bg-active text-ink-primary" : undefined}
+              data-testid={action.testId}
+              onClick={() => action.onClick()}
+              size="icon"
+              title={label}
+              variant="ghost"
+            >
+              <SlotMount inline mount={action.iconMount} />
+            </Button>
+          )
+        })}
       {!compact && showInspectorToggle ? (
         <Button
           aria-label={t.openInInspector}
-          aria-pressed={inspector !== null}
-          className={
-            inspector !== null ? "bg-active text-ink-primary" : undefined
-          }
+          aria-pressed={inspectorOpen}
+          className={inspectorOpen ? "bg-active text-ink-primary" : undefined}
           data-testid="inspector-toggle-button"
           onClick={handleToggleInspector}
           size="icon"

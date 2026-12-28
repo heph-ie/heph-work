@@ -24,7 +24,7 @@ export function GlobalSearchModal({
   onClose,
 }: {
   activeWorkspaceId?: string
-  items?: CommandItem[]
+  items?: (CommandItem & { keywords?: readonly string[] })[]
   onClose: () => void
 }) {
   const { client, navigate, t } = useApp()
@@ -61,7 +61,9 @@ export function GlobalSearchModal({
     }
   }, [client, query, workspaceId, labels, t.requestFailed])
   const actions = items.filter((item) =>
-    item.label.toLowerCase().includes(query.toLowerCase()),
+    [item.label, item.subtitle, ...(item.keywords ?? [])].some((text) =>
+      text?.toLowerCase().includes(query.toLowerCase()),
+    ),
   )
   const rows = [
     ...hits.map((hit) => ({

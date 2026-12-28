@@ -21,11 +21,6 @@ import {
 } from "./bootstrap.js"
 import { createClientKernel } from "./client-kernel.js"
 import { AvatarPicker } from "./components/AvatarPicker.js"
-import {
-  BOTTOM_TERMINAL_HEIGHT_STORAGE_KEY,
-  BOTTOM_TERMINAL_MAX_HEIGHT,
-  BOTTOM_TERMINAL_MIN_HEIGHT,
-} from "./components/BottomTerminalDrawer.js"
 import { ChatComposer } from "./components/ChatComposer.js"
 import { CreateEntityModal } from "./components/CreateEntityModal.js"
 import { CreateProjectModal } from "./components/CreateProjectModal.js"
@@ -384,7 +379,7 @@ describe("CJK IME composition guard (Red Line #6)", () => {
 })
 
 describe("DM view", () => {
-  it("renders tool traces, the inspector/terminal toggles and the stop button", () => {
+  it("renders tool traces, the inspector toggle and the stop button", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, {
       channelKind: "dm",
@@ -404,7 +399,7 @@ describe("DM view", () => {
     expect(screen.getByText(/Ran 1 tool/)).toBeTruthy()
     expect(screen.getByTestId("thread-more-menu")).toBeTruthy()
     expect(screen.getByTestId("inspector-toggle-button")).toBeTruthy()
-    expect(screen.getByTestId("inspector-terminal-button")).toBeTruthy()
+    expect(screen.queryByTestId("inspector-terminal-button")).toBeNull()
   })
 })
 
@@ -1392,7 +1387,7 @@ describe("workbench UI regressions & interactions", () => {
     )
   })
 
-  it("shows Diff and Terminal via workspace fallback and displays agent name in ChannelThreadView", () => {
+  it("shows Diff via workspace fallback and displays agent name in ChannelThreadView", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withWorktree: false })
     stores.daemon.set(() => ({
@@ -1440,26 +1435,12 @@ describe("workbench UI regressions & interactions", () => {
     fireEvent.click(screen.getByTestId("inspector-toggle-button"))
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
-    fireEvent.click(screen.getByTestId("inspector-terminal-button"))
-    expect(
-      screen.getByTestId("bottom-terminal-drawer").getAttribute("data-open"),
-    ).toBe("true")
-    expect(screen.getAllByTestId("terminal-drawer")).toHaveLength(1)
     fireEvent.click(screen.getByTestId("inspector-close"))
-    fireEvent.click(screen.getByTestId("bottom-terminal-close"))
-    expect(
-      screen.getByTestId("bottom-terminal-drawer").getAttribute("data-open"),
-    ).toBe("false")
 
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
     fireEvent.click(screen.getByTestId("inspector-toggle-button"))
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
-    fireEvent.click(screen.getByTestId("inspector-terminal-button"))
-    expect(
-      screen.getByTestId("bottom-terminal-drawer").getAttribute("data-open"),
-    ).toBe("true")
-    expect(screen.getAllByTestId("terminal-drawer")).toHaveLength(2)
   })
 
   it("guards IME Enter in CreateEntityModal and creates a channel via RPC", async () => {
@@ -2592,7 +2573,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
   afterEach(() => {
     window.localStorage.clear()
   })
-  it("summarizes gate resolutions and preserves hidden terminal tabs away from threads", () => {
+  it("summarizes gate resolutions", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withWorktree: true })
     const uuid = "01234567-89ab-cdef-0123-456789abcdef"
@@ -2635,16 +2616,9 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(document.body.textContent).not.toContain("private")
     expect(document.body.textContent).not.toContain(uuid)
     expect(document.body.textContent).not.toContain('"outcome"')
-    fireEvent.click(screen.getByTestId("inspector-terminal-button"))
-    const tab = screen.getByTestId("terminal-drawer")
-    for (const route of ["nav-needs-you", "sidebar-settings-button"]) {
-      fireEvent.click(screen.getByTestId(route))
-      expect(screen.getByTestId("terminal-drawer")).toBe(tab)
-      expect(tab.closest(".hidden[inert]")).toBeTruthy()
-    }
   })
 
-  it("switches Diff/Files tabs, mounts plugin inspectorTab, clamps drag width [340, 760], and resizes BottomTerminalDrawer [160, 520]", async () => {
+  it("switches Diff/Files tabs, mounts plugin inspectorTab, clamps drag width [340, 760], and resizes a plugin bottom panel [160, 520]", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, {
       channelKind: "channel",
@@ -2746,62 +2720,35 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     fireEvent.click(screen.getByTestId("inspector-rail-plugin:metrics"))
     expect(screen.queryByTestId("resizable-inspector")).toBeNull()
 
-    // BottomTerminalDrawer opens from inspector-terminal-button, clamps [160, 520], and persists.
-    fireEvent.click(screen.getByTestId("inspector-terminal-button"))
-    const bottomTerminal = screen.getByTestId("bottom-terminal-drawer")
-    expect(bottomTerminal.getAttribute("data-open")).toBe("true")
-    expect(screen.getAllByTestId("terminal-drawer")).toHaveLength(1)
-    const termHandle = screen.getByTestId("bottom-terminal-resize-handle")
+    act(() => {
+      kernel.ui.register("bottomPanel", {
+        id: "logs",
+        title: "Logs",
+        minHeight: 160,
+        maxHeight: 520,
+        mount() {},
+      })
+      kernel.ui.bottomPanel.open("logs")
+    })
+    const panel = screen.getByTestId("bottom-panel-logs")
+    const handleY = screen.getByTestId("bottom-panel-resize-logs")
+    const storageKey = "heph.bottomPanelHeight.logs"
 
-    fireEvent.mouseDown(termHandle, { clientY: 600 })
+    fireEvent.mouseDown(handleY, { clientY: 600 })
     fireEvent.mouseMove(window, { clientY: 50 })
     fireEvent.mouseUp(window)
-    expect(bottomTerminal.getAttribute("data-height")).toBe(
-      String(BOTTOM_TERMINAL_MAX_HEIGHT),
-    )
-    expect(
-      window.localStorage.getItem(BOTTOM_TERMINAL_HEIGHT_STORAGE_KEY),
-    ).toBe(String(BOTTOM_TERMINAL_MAX_HEIGHT))
+    expect(panel.getAttribute("data-height")).toBe(String(520))
+    expect(window.localStorage.getItem(storageKey)).toBe(String(520))
 
-    fireEvent.mouseDown(termHandle, { clientY: 200 })
+    fireEvent.mouseDown(handleY, { clientY: 200 })
     fireEvent.mouseMove(window, { clientY: 900 })
     fireEvent.mouseUp(window)
-    expect(bottomTerminal.getAttribute("data-height")).toBe(
-      String(BOTTOM_TERMINAL_MIN_HEIGHT),
-    )
-    expect(
-      window.localStorage.getItem(BOTTOM_TERMINAL_HEIGHT_STORAGE_KEY),
-    ).toBe(String(BOTTOM_TERMINAL_MIN_HEIGHT))
+    expect(panel.getAttribute("data-height")).toBe(String(160))
+    expect(window.localStorage.getItem(storageKey)).toBe(String(160))
 
-    fireEvent.keyDown(termHandle, { key: "ArrowUp" })
-    expect(bottomTerminal.getAttribute("data-height")).toBe(
-      String(BOTTOM_TERMINAL_MIN_HEIGHT + 16),
-    )
-    expect(
-      window.localStorage.getItem(BOTTOM_TERMINAL_HEIGHT_STORAGE_KEY),
-    ).toBe(String(BOTTOM_TERMINAL_MIN_HEIGHT + 16))
-
-    // Multi-tab keep-alive: add 2nd tab, hide without unmounting, reopen, then close all tabs.
-    fireEvent.click(screen.getByTestId("bottom-terminal-add-tab"))
-    expect(screen.getAllByTestId("terminal-drawer")).toHaveLength(2)
-    expect(screen.getAllByTestId(/^terminal-tab-close-/)).toHaveLength(2)
-
-    fireEvent.click(screen.getByTestId("bottom-terminal-close"))
-    expect(
-      screen.getByTestId("bottom-terminal-drawer").getAttribute("data-open"),
-    ).toBe("false")
-    expect(screen.getAllByTestId("terminal-drawer")).toHaveLength(2)
-
-    fireEvent.click(screen.getByTestId("inspector-terminal-button"))
-    expect(
-      screen.getByTestId("bottom-terminal-drawer").getAttribute("data-open"),
-    ).toBe("true")
-    expect(screen.getAllByTestId("terminal-drawer")).toHaveLength(2)
-
-    for (const closeButton of screen.getAllByTestId(/^terminal-tab-close-/)) {
-      fireEvent.click(closeButton)
-    }
-    expect(screen.queryByTestId("bottom-terminal-drawer")).toBeNull()
+    fireEvent.keyDown(handleY, { key: "ArrowUp" })
+    expect(panel.getAttribute("data-height")).toBe(String(160 + 16))
+    expect(window.localStorage.getItem(storageKey)).toBe(String(160 + 16))
   })
 
   it("renders archived agent avatar/name in TurnStream while excluding it from ChatComposer", () => {
@@ -3028,7 +2975,6 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
         <RightEdgeChrome onBackToApp={() => {}} />
         <ChannelThreadView channelId="ch_1" threadId="th_dm_older" />
         <InspectorProbe />
-        <BottomTerminalProbe />
       </AppProvider>,
     )
     expect(screen.getByText("older dm message")).toBeTruthy()
@@ -3046,20 +2992,6 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.getByTestId("inspector-probe").textContent).toContain(
       '"workspaceId":"ws_1"',
     )
-
-    fireEvent.click(screen.getByTestId("inspector-terminal-button"))
-    const bottomTerminalState = JSON.parse(
-      screen.getByTestId("bottom-terminal-probe").textContent ?? "{}",
-    ) as {
-      open: boolean
-      tabs: Array<{ threadId: string }>
-      channelId?: string
-      workspaceId?: string
-    }
-    expect(bottomTerminalState.open).toBe(true)
-    expect(bottomTerminalState.tabs[0]?.threadId).toBe("th_dm_older")
-    expect(bottomTerminalState.channelId).toBe("ch_1")
-    expect(bottomTerminalState.workspaceId).toBe("ws_1")
   })
 })
 
@@ -5273,15 +5205,6 @@ describe("Wave 1 & 2 polish and interactive features", () => {
 function InspectorProbe() {
   const { inspector } = useApp()
   return <div data-testid="inspector-probe">{JSON.stringify(inspector)}</div>
-}
-
-function BottomTerminalProbe() {
-  const { bottomTerminal } = useApp()
-  return (
-    <div data-testid="bottom-terminal-probe">
-      {JSON.stringify(bottomTerminal)}
-    </div>
-  )
 }
 
 describe("Subagent delegation UI (Wave 3B)", () => {

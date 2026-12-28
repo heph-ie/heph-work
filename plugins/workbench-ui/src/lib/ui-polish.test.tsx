@@ -3,7 +3,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
-import { formatTerminalPath } from "../components/BottomTerminalDrawer.js"
 import { TurnStream } from "../components/TurnStream.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { DaemonRpcClient } from "../rpc-client.js"
@@ -46,14 +45,6 @@ it("keeps nested items under the correct numbered parent", () => {
   ])
   expect(lists[0].querySelector("li > ul > li")?.textContent).toBe("sub")
   expect(lists[1].querySelector("li > ol > li")?.textContent).toBe("child")
-})
-
-it("shortens terminal paths while keeping the project", () => {
-  expect(
-    formatTerminalPath("/Users/alice/Downloads/development/my-project"),
-  ).toBe("~/…/my-project")
-  expect(formatTerminalPath("/home/alice/src")).toBe("~/src")
-  expect(formatTerminalPath("/opt/tools")).toBe("/opt/tools")
 })
 
 function renderStream() {

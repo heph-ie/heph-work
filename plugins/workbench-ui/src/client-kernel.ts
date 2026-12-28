@@ -1,22 +1,50 @@
 import type {
+  BottomPanelSpec,
+  ClientCommandSpec,
+  ClientSlashCommandSpec,
+  HephClientContext,
+  InspectorTabSpec,
+  KeybindingSpec,
+  ProjectMenuItemSpec,
   ReadonlyWorkbenchReader,
   ReadonlyWorkbenchSnapshot,
+  RightEdgeActionSpec,
 } from "@heph/plugin-sdk/client"
+
+import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import type { Message, Turn, TurnEvent } from "@heph/protocol"
+import { resolveTerminalTheme } from "@heph/ui/theme"
 import type { Component, Context, Fiber } from "cordis"
 import { Context as CordisContext, Service } from "cordis"
+import { type DevicePreferences, readPreferences } from "./lib/preferences.js"
 import {
   isSubagentThread,
   resolveActiveWorkspaceId,
 } from "./lib/project-helpers.js"
+import {
+  createActionBus,
+  resolveInspectorTab,
+} from "./lib/resource-registry.js"
 import { LayoutState, NavService } from "./nav.js"
+import { createToastController } from "./primitives/Toaster.js"
 import type { HostPluginEntry } from "./rpc-client.js"
 import type { MessageCard } from "./stores.js"
 import {
+  createStore,
   createWorkbenchStores,
   type Store,
   type WorkbenchStores,
 } from "./stores.js"
+
+export type {
+  BottomPanelSpec,
+  ClientCommandSpec,
+  ClientSlashCommandSpec,
+  InspectorTabSpec,
+  KeybindingSpec,
+  ProjectMenuItemSpec,
+  RightEdgeActionSpec,
+}
 
 /**
  * Mounts into a layout slot; returns an optional unmount cleanup. The
@@ -59,11 +87,6 @@ export interface TopbarPillSpec extends UiSlotBase {
 }
 
 export interface MainViewSpec extends LabeledSlot {
-  title: string
-  mount: UiMount
-}
-
-export interface InspectorTabSpec extends LabeledSlot {
   title: string
   mount: UiMount
 }
@@ -137,6 +160,12 @@ export interface UiSlotRegistry {
   topbarPill: TopbarPillSpec
   mainView: MainViewSpec
   inspectorTab: InspectorTabSpec
+  bottomPanel: BottomPanelSpec
+  rightEdgeAction: RightEdgeActionSpec
+  projectMenuItem: ProjectMenuItemSpec
+  command: ClientCommandSpec
+  keybinding: KeybindingSpec
+  slashCommand: ClientSlashCommandSpec
   composerAction: ComposerActionSpec
   turnTail: UiSlotBase & {
     component: (props: {
@@ -156,6 +185,73 @@ export type UiSlotKind = keyof UiSlotRegistry & string
 
 const EMPTY_SNAPSHOT: readonly unknown[] = Object.freeze([])
 
+type PanelParams = Record<string, unknown>
+type PanelState = { panelId: string; params?: PanelParams } | null
+
+function createBottomPanelController() {
+  const state = createStore<PanelState>(null)
+  const close = () => state.set(() => null)
+  const open = (panelId: string, params?: PanelParams) =>
+    state.set(() => ({ panelId, params }))
+  const isOpen = (panelId?: string) => {
+    const current = state.getSnapshot()
+    return (
+      current !== null && (panelId === undefined || current.panelId === panelId)
+    )
+  }
+  return {
+    getState: state.getSnapshot,
+    subscribe: state.subscribe,
+    open,
+    close,
+    isOpen,
+    toggle(panelId: string, params?: PanelParams) {
+      if (isOpen(panelId)) close()
+      else open(panelId, params)
+    },
+  } satisfies HephClientContext["bottomPanel"] & { getState(): PanelState }
+}
+
+function createInspectorController(tabs: () => readonly InspectorTabSpec[]) {
+  type Inspector = HephClientContext["inspector"]
+  type Selection = NonNullable<ReturnType<Inspector["getState"]>> & {
+    requestedKind?: string
+  }
+  const state = createStore<Selection | null>(null)
+  const close = () => state.set(() => null)
+  function open(params?: Selection["params"], requestedKind?: string) {
+    const uri = typeof params?.uri === "string" ? params.uri : ""
+    const tab = resolveInspectorTab(tabs(), uri, requestedKind)
+    if (!tab) return false
+    state.set(() => ({ tabId: tab.id, params, requestedKind }))
+    return true
+  }
+  return {
+    getState: state.getSnapshot,
+    subscribe: state.subscribe,
+    close,
+    openTab(kind, params?: Selection["params"]) {
+      open(params, kind)
+    },
+    openResource(uri, params?: Selection["params"]) {
+      return open({ ...params, uri })
+    },
+    reconcile(removedId) {
+      const active = state.getSnapshot()
+      if (
+        active?.tabId === removedId &&
+        !open(active.params, active.requestedKind)
+      )
+        close()
+    },
+  } satisfies Inspector & { reconcile(removedId: string): void }
+}
+
+interface Presentation {
+  preferences: DevicePreferences
+  theme?: ResolvedPluginTheme["terminal"]
+}
+
 /**
  * Browser-side Cordis layout-slot service (extension seam 5). Every
  * registration is a reversible `ctx.effect`: disposing the plugin fork
@@ -167,8 +263,35 @@ export class UiService extends Service {
   private readonly snapshots = new Map<UiSlotKind, readonly unknown[]>()
   private readonly listeners = new Set<() => void>()
 
-  constructor(ctx: Context) {
+  readonly actions = createActionBus()
+  readonly toast = createToastController()
+  readonly bottomPanel = createBottomPanelController()
+  // Resource ties use insertion order, independent of the visual slot order.
+  readonly inspector = createInspectorController(
+    () =>
+      [
+        ...(this.slots.get("inspectorTab")?.values() ?? []),
+      ] as InspectorTabSpec[],
+  )
+  readonly workbench: ReadonlyWorkbenchReader
+  private readonly presentation = createStore<Presentation>({
+    preferences: readPreferences(),
+  })
+
+  constructor(ctx: Context, stores: WorkbenchStores, nav: NavService) {
     super(ctx, "ui")
+    this.workbench = createWorkbenchReader(stores, nav, this.presentation)
+  }
+
+  updatePresentation(
+    preferences: DevicePreferences,
+    theme: ResolvedPluginTheme["terminal"],
+  ) {
+    this.presentation.set((prev) =>
+      prev.preferences === preferences && prev.theme === theme
+        ? prev
+        : { preferences, theme },
+    )
   }
 
   register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void {
@@ -207,6 +330,9 @@ export class UiService extends Service {
           return
         }
         current.delete(spec.id)
+        if (kind === "bottomPanel" && this.bottomPanel.isOpen(spec.id))
+          this.bottomPanel.close()
+        if (kind === "inspectorTab") this.inspector.reconcile(spec.id)
         this.invalidate(kind)
       },
       `ui.register(${kind}:${spec.id})`,
@@ -295,6 +421,7 @@ function deepFreeze<T>(value: T): T {
 function createWorkbenchReader(
   stores: WorkbenchStores,
   nav: NavService,
+  presentation: Store<Presentation>,
 ): ReadonlyWorkbenchReader {
   let snapshot: ReadonlyWorkbenchSnapshot | undefined
   const listeners = new Set<() => void>()
@@ -311,6 +438,10 @@ function createWorkbenchReader(
     stores.channel,
     stores.thread,
     stores.turn,
+    stores.agent,
+    stores.worktree,
+    stores.daemon,
+    presentation,
   ])
     source.subscribe(invalidate)
 
@@ -342,16 +473,39 @@ function createWorkbenchReader(
           turn.status === "running" ||
           turn.status === "waiting_gate",
       )
+    const { preferences, theme } = presentation.getSnapshot()
+    const { monoFontSize, terminalShell, density } = preferences
+    const daemon = stores.daemon.getSnapshot()
+    const appearance = stores.themeStore.getSnapshot()
+    const worktree = selected?.worktreeId
+      ? stores.worktree
+          .getSnapshot()
+          .find((item) => item.id === selected.worktreeId)
+      : undefined
     // Freeze copies so that even nested arrays stay private to the host.
     snapshot = deepFreeze(
       structuredClone({
         locale: stores.localeStore.getSnapshot(),
-        appearance: stores.themeStore.getSnapshot(),
+        appearance,
         colorThemeId: stores.colorThemeStore.getSnapshot(),
         activeWorkspaceId:
           resolveActiveWorkspaceId(route, channels, workspaces) ?? null,
         activeChannelId,
         activeThreadId: selected?.id ?? requested ?? null,
+        activeThread: selected
+          ? {
+              id: selected.id,
+              channelId: selected.channelId,
+              title: selected.title,
+              repoPath: selected.repoPath,
+              worktreeId: selected.worktreeId,
+            }
+          : null,
+        activeWorktreePath: worktree?.path ?? null,
+        agents: stores.agent.getSnapshot(),
+        preferences: { monoFontSize, terminalShell, density },
+        activeTerminalTheme: { ...resolveTerminalTheme(appearance), ...theme },
+        daemon: { state: daemon.state, url: daemon.endpoint?.url ?? "" },
         channels,
         workspaces,
         activeTurns,
@@ -370,9 +524,13 @@ function createWorkbenchReader(
   })
 }
 
+type ClientServices = Pick<
+  UiService,
+  "workbench" | "inspector" | "actions" | "bottomPanel" | "toast"
+>
+
 declare module "cordis" {
-  interface Context {
-    workbench: ReadonlyWorkbenchReader
+  interface Context extends ClientServices {
     ui: UiService
     nav: NavService
     shellLayout: LayoutState
@@ -388,7 +546,7 @@ interface ClientContext extends Context {
   plugin(component: Component, ...args: unknown[]): Fiber
 }
 
-export interface ClientKernel {
+export interface ClientKernel extends ClientServices {
   ctx: ClientContext
   ui: UiService
   nav: NavService
@@ -409,9 +567,16 @@ export function createClientKernel(
   stores = createWorkbenchStores(),
 ): ClientKernel {
   const ctx = new CordisContext() as ClientContext
-  const ui = new UiService(ctx)
   const nav = new NavService(stores)
-  ctx.provide("workbench", createWorkbenchReader(stores, nav))
+  const ui = new UiService(ctx, stores, nav)
+  const services = {
+    workbench: ui.workbench,
+    inspector: ui.inspector,
+    actions: ui.actions,
+    bottomPanel: ui.bottomPanel,
+    toast: ui.toast,
+  }
+  for (const [key, value] of Object.entries(services)) ctx.provide(key, value)
   const layout = new LayoutState()
   ctx.provide("nav", nav)
   ctx.provide("shellLayout", layout)
@@ -430,6 +595,7 @@ export function createClientKernel(
     await Promise.all(pending.map((fiber) => fiber.dispose()))
   }
   return {
+    ...services,
     ctx,
     ui,
     nav,

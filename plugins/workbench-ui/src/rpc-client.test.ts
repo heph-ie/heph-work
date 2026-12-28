@@ -239,6 +239,8 @@ describe("DaemonRpcClient against real startDaemon", () => {
     expect(connection?.protocol).toBe(daemon.token)
     expect(connection?.socketState).toBe("open")
 
+    const events = vi.fn()
+    const unsubscribe = client.subscribeEvents(events)
     const graph = createGraph(daemon)
     const gate = raiseGate(daemon, graph, "Approve launch?")
     await waitFor(
@@ -247,6 +249,10 @@ describe("DaemonRpcClient against real startDaemon", () => {
       4000,
       "gate envelope",
     )
+    expect(events).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "workspace.created", seq: 1 }),
+    )
+    unsubscribe()
     // graph creation streamed 4 events; the gate is the 5th
     expect(client.getLastSeq()).toBe(5)
     expect(stores.daemon.getSnapshot().missedEvents).toBe(false)

@@ -353,7 +353,11 @@ function BrowserPane({
           })}
         </div>
         {embedded ? (
-          <div aria-hidden="true" className="w-[74px] shrink-0" />
+          <div
+            aria-hidden="true"
+            className="w-[74px] shrink-0"
+            style={{ marginRight: "var(--heph-edge-extra, 0px)" }}
+          />
         ) : null}
       </header>
       {activeTab ? (

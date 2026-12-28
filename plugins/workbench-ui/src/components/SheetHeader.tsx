@@ -1,7 +1,7 @@
 import { Clock, PanelLeft, Search } from "lucide-react"
 import type { ReactNode } from "react"
 import { useContext, useMemo } from "react"
-import { useApp } from "../app-context.js"
+import { useApp, usePluginInspector } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { createStore } from "../stores.js"
@@ -49,8 +49,12 @@ export function SheetHeader({
   const unconfigured = daemon.endpoint === null || daemon.state === "idle"
   const offline = daemon.state === "auth_failed" || daemon.state === "offline"
   const isThreadRoute = route?.kind === "channel"
-  const chromeReserveWidth =
-    inspector !== null ? "w-5" : isThreadRoute ? "w-[128px]" : "w-[56px]"
+  const inspectorOpen = usePluginInspector() !== null || inspector !== null
+  const chromeReserveWidth = inspectorOpen
+    ? "w-5"
+    : isThreadRoute
+      ? "w-[128px]"
+      : "w-[56px]"
 
   const macDesktop = isMacDesktop()
   return (
@@ -170,6 +174,11 @@ export function SheetHeader({
           <div
             aria-hidden
             className={`app-no-drag chrome-reserve h-full shrink-0 ${chromeReserveWidth}`}
+            style={
+              !inspectorOpen
+                ? { marginRight: "var(--heph-edge-extra, 0px)" }
+                : undefined
+            }
             data-testid="sheet-header-chrome-reserve"
           />
         </div>

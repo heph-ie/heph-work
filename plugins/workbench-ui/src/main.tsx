@@ -20,13 +20,12 @@ import {
   findWorkspaceChannels,
   mainRootThreadId,
 } from "./lib/project-helpers.js"
-import { initialRoute } from "./nav.js"
+import { initialRoute, settingsRoute } from "./nav.js"
 import { consumePluginRestart } from "./plugin-restart.js"
 import { DaemonRpcClient } from "./rpc-client.js"
 import {
   createStore,
   createWorkbenchStores,
-  type Store,
   type WorkbenchStores,
 } from "./stores.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
@@ -56,21 +55,10 @@ Object.assign(globalThis, { __HEPH_RUNTIME__: frontendRuntime })
 interface ClientPluginEntryDto {
   id: string
   url: string
+  styles?: string[]
   config?: unknown
 }
 
-function readonlyStore<T>({ getSnapshot, subscribe }: Store<T>) {
-  return Object.freeze({ getSnapshot, subscribe })
-}
-
-/**
- * Discover and mount browser client plugin entries (BF-4). Entries come
- * from the daemon's generic registry; each module is imported over the
- * authenticated URL and mounted as a Cordis component on the shared
- * client kernel, receiving the workbench client/stores/nav/layout via
- * its plugin config. Failures isolate per entry and never break the
- * shell. Plugin ids and URLs are opaque here.
- */
 export async function loadClientPlugins(
   kernel: ClientKernel,
   client: DaemonRpcClient,
@@ -89,9 +77,41 @@ export async function loadClientPlugins(
   }
   const { endpoint } = stores.daemon.getSnapshot()
   if (!isCurrent() || endpoint === null) return
-  const localeStore = readonlyStore(stores.localeStore)
-  const themeStore = readonlyStore(stores.themeStore)
-  const pluginStores = { ...stores, localeStore, themeStore }
+  const { nav, workbench, inspector, bottomPanel, actions } = kernel
+  const services = {
+    runtime: frontendRuntime,
+    rpc,
+    workbench,
+    inspector,
+    bottomPanel,
+    resourceUrl: (path) => client.resourceUrl(path),
+    ws: { open: (path, query) => client.openWebSocket(path, query) },
+    toast: {
+      show: (input) =>
+        kernel.toast.show({
+          ...input,
+          tone: input.tone === "info" ? "neutral" : input.tone,
+        }),
+    },
+    nav: {
+      openThread(channelId, threadId) {
+        nav.closeMainView()
+        nav.openThread({ channelId, threadId })
+      },
+      openStart() {
+        nav.closeMainView()
+        nav.setRoute({ kind: "start" })
+      },
+      openSettings(page) {
+        nav.closeMainView()
+        nav.setRoute(
+          settingsRoute(page ?? "preferences") ?? {
+            kind: "settings-preferences",
+          },
+        )
+      },
+    },
+  } satisfies Omit<sdk.HephClientContext, "ui" | "events" | "actions">
   for (const entry of entries) {
     if (!isCurrent()) return
     function report(error: unknown, id = entry.id) {
@@ -125,47 +145,63 @@ export async function loadClientPlugins(
       if (typeof apply !== "function") {
         throw new Error(`client plugin "${entry.id}" exposes no apply()`)
       }
-      const config = {
-        ...(typeof entry.config === "object" && entry.config !== null
-          ? entry.config
-          : {}),
-        client,
-        markClientPluginMounted: (id: string) =>
-          isCurrent() ? kernel.ui.markClientPluginMounted(id) : () => {},
-        reportPluginError: (id: string, error: unknown) => report(error, id),
-        stores: pluginStores,
-        frontendRuntime,
-        localeStore,
-        themeStore,
-        resourceUrl: (url: string) => client.resourceUrl(url),
-        nav: kernel.nav,
-        shellLayout: kernel.shellLayout,
-      }
-      const fiber = kernel.ctx.plugin(
-        {
-          name: entry.id,
-          apply(ctx: object, options: unknown) {
-            // Cordis reserves ctx.runtime for the fiber. Expose the SDK
-            // runtime only at the plugin boundary, preserving scoped effects.
-            const context = new Proxy(ctx, {
-              get(target, key) {
-                if (key === "runtime") return frontendRuntime
-                if (key === "rpc") return rpc
-                return Reflect.get(target, key)
-              },
+      const fiber = kernel.ctx.plugin({
+        name: entry.id,
+        apply(ctx) {
+          for (const path of entry.styles ?? []) {
+            const link = document.createElement("link")
+            link.rel = "stylesheet"
+            link.href = client.resourceUrl(path)
+            link.dataset.hephPluginStyle = entry.id
+            ctx.effect(() => {
+              document.head.append(link)
+              return () => link.remove()
             })
-            return apply(context, options)
-          },
+          }
+          // Keep plugin subscriptions tied to this fiber across daemon switches.
+          const scoped = <
+            T extends Pick<sdk.ReadonlyWorkbenchReader, "subscribe">,
+          >(
+            service: T,
+          ) => ({
+            ...service,
+            subscribe: (listener: () => void) =>
+              ctx.effect(() => service.subscribe(listener)),
+          })
+          const slots = ctx.ui as sdk.HephClientContext["ui"]
+          const context: sdk.HephClientContext = {
+            ...services,
+            inspector: scoped(inspector),
+            bottomPanel: scoped(bottomPanel),
+            workbench: Object.freeze(scoped(workbench)),
+            ui: {
+              register(kind, spec) {
+                slots.register(kind, spec)
+              },
+            },
+            events: {
+              subscribe: (listener) =>
+                ctx.effect(() => client.subscribeEvents(listener)),
+            },
+            actions: {
+              register: (name, handler) =>
+                ctx.effect(() => actions.register(name, handler)),
+              invoke: actions.invoke,
+            },
+          }
+          return apply(context, entry.config)
         },
-        config,
-      )
+      })
       void Promise.resolve(fiber)
         .then(() => {
           if (isCurrent() && fiber.isLive) {
             fiber.effect(() => kernel.ui.markClientPluginMounted(entry.id))
           }
         })
-        .catch(report)
+        .catch(async (error) => {
+          report(error)
+          await fiber.dispose()
+        })
     } catch (error) {
       report(error)
     }
@@ -311,6 +347,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
         nav={kernel.nav}
         shellLayout={kernel.shellLayout}
         stores={stores}
+        toast={kernel.toast}
         ui={kernel.ui}
       >
         <WorkbenchShell />

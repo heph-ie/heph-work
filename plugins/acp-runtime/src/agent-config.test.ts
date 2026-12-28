@@ -1,14 +1,13 @@
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, expect, it } from "vitest"
 import {
   AgentConfigStore,
   readNativeConfig,
   writeNativeConfig,
 } from "./agent-config-store.js"
 import { type AcpPreset, probePresets, resolvePreset } from "./presets.js"
-import { PtyHost } from "./pty-host.js"
 
 let home: string
 beforeEach(() => {
@@ -83,29 +82,6 @@ it("probes custom channels and applies overrides", async () => {
     /Disabled/,
   )
 })
-it("passes the login shell to the PTY backend", () => {
-  const backend = vi.fn(() => ({
-    pid: 1,
-    onData: vi.fn(),
-    onExit: vi.fn(),
-    kill: vi.fn(),
-    write: vi.fn(),
-    resize: vi.fn(),
-  }))
-  const host = new PtyHost(backend)
-  const opts = { cwd: home, cols: 80, rows: 24, shell: "/bin/zsh" }
-  host.openShellPty(opts)
-  expect(backend).toHaveBeenCalledWith(
-    opts.shell,
-    ["-l"],
-    home,
-    80,
-    24,
-    expect.anything(),
-  )
-  expect(() => host.openShellPty({ ...opts, shell: "bad\0shell" })).toThrow()
-})
-
 it("attaches environment overrides on ResolvedPreset without leaking them into argv", async () => {
   const { execFileSync } = await import("node:child_process")
   const preset = await resolvePreset("pi", {

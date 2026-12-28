@@ -7,12 +7,14 @@ import type {
   DaemonEventEnvelope,
   PluginRuntimeHealth,
   RpcResponse,
+  StoreDomainEvent,
 } from "@heph/protocol"
 import {
   ArtifactRefSchema,
   DaemonEventEnvelopeSchema,
   RpcRequestSchema,
   RpcResponseSchema,
+  StoreDomainEventSchema,
 } from "@heph/protocol"
 import type {
   ConnectionState,
@@ -672,17 +674,23 @@ export class DaemonRpcClient {
     return new URL(path, this.#endpoint.url).href
   }
 
-  /**
-   * Opens an authenticated auxiliary PTY WebSocket for an already-opened
-   * `pty.open` handle. Uses the same `["bearer", token]` subprotocol the
-   * daemon validates on every WS upgrade — a bare `new WebSocket(...`
-   * to `/api/pty` is rejected 401 by the upgrade auth.
-   */
-  openPtySocket(ptyId: string): WebSocket {
-    const wsUrl = `${this.#endpoint.url.replace(/^http/, "ws")}/api/pty?ptyId=${encodeURIComponent(ptyId)}`
-    // Wire format pinned by @heph/daemon: the subprotocol entry equal to
-    // the raw token is validated and echoed in the 101 handshake.
-    return new WebSocket(wsUrl, ["bearer", this.#endpoint.token])
+  openWebSocket(path: string, query?: Record<string, string>): WebSocket {
+    const endpoint = new URL(this.#endpoint.url)
+    const url = new URL(path, endpoint)
+    if (url.origin !== endpoint.origin || url.protocol !== endpoint.protocol)
+      throw new Error("Socket URL must share the daemon origin")
+    url.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:"
+    for (const [name, value] of Object.entries(query ?? {}))
+      url.searchParams.set(name, value)
+    return new WebSocket(url.href, ["bearer", this.#endpoint.token])
+  }
+
+  readonly #eventListeners = new Set<(event: StoreDomainEvent) => void>()
+  subscribeEvents(listener: (event: StoreDomainEvent) => void) {
+    this.#eventListeners.add(listener)
+    return () => {
+      this.#eventListeners.delete(listener)
+    }
   }
 
   /** Connection diagnostics for tests and status rendering. */
@@ -939,6 +947,16 @@ export class DaemonRpcClient {
     }
     this.#lastSeq = envelope.seq
     this.#onEnvelope?.(envelope)
+    if (!this.#eventListeners.size) return
+    const event = StoreDomainEventSchema.safeParse(envelope)
+    if (event.success)
+      for (const listener of this.#eventListeners) {
+        try {
+          listener(event.data)
+        } catch (error) {
+          console.error("Plugin event listener failed", error)
+        }
+      }
   }
 
   #startKeepalive(): void {

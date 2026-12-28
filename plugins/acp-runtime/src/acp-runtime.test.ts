@@ -35,7 +35,6 @@ import {
   resolveExecutablePath,
 } from "./index.js"
 import { extraBinaryDirs } from "./presets.js"
-import { PtyHost } from "./pty-host.js"
 
 const FIXTURE = fileURLToPath(
   new URL("../tests/fixtures/mock-acp-agent.mjs", import.meta.url),
@@ -661,68 +660,6 @@ describe("@core/acp-runtime", () => {
     await svc.dispose()
   })
 
-  it("notifies live and late PTY subscribers and expires exited handles", () => {
-    vi.useFakeTimers()
-    try {
-      let exit: (code: number) => void = () => {}
-      const host = new PtyHost(() => ({
-        pid: 1,
-        write: vi.fn(),
-        resize: vi.fn(),
-        kill: vi.fn(),
-        onData: vi.fn(),
-        onExit(listener) {
-          exit = listener
-        },
-      }))
-      const { ptyId } = host.openShellPty({ cwd: ".", cols: 80, rows: 24 })
-      const live = vi.fn(),
-        late = vi.fn()
-      host.attach(ptyId, live)
-      exit(0)
-      exit(0)
-      expect(host.list()).toEqual([])
-      host.attach(ptyId, late)
-      for (const listener of [live, late]) {
-        expect(listener).toHaveBeenCalledExactlyOnceWith(
-          `[process exited]${os.EOL}`,
-        )
-      }
-      vi.advanceTimersByTime(30_000)
-      expect(() => host.attach(ptyId, late)).toThrow(/unknown pty/)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it("keeps auxiliary Shell PTYs alive across listener detach/reattach with scrollback replay", async () => {
-    const rig = await buildRig()
-    const svc = makeService(rig, mockOverrides(["--scenario", "default"]))
-    expect(rig.ctx.http.hasWs("/api/pty")).toBe(true)
-    const pty = svc.openShellPty({
-      threadId: rig.threadId,
-      cwd: rig.cwd,
-      cols: 80,
-      rows: 24,
-    })
-    svc.ptys.write(pty.ptyId, "echo pty-replay-one\n")
-    await wait(700)
-    expect(svc.ptys.replayScrollback(pty.ptyId)).toContain("pty-replay-one")
-    // Reattach: the scrollback replays everything written so far.
-    const chunks: string[] = []
-    const detach = svc.ptys.attach(pty.ptyId, (chunk) => chunks.push(chunk))
-    expect(chunks.join("")).toContain("pty-replay-one")
-    detach()
-    // Detached: writes still land in the daemon-owned shell.
-    svc.ptys.write(pty.ptyId, "echo pty-replay-two\n")
-    await wait(700)
-    const reattachChunks: string[] = []
-    svc.ptys.attach(pty.ptyId, (chunk) => reattachChunks.push(chunk))
-    expect(reattachChunks.join("")).toContain("pty-replay-one")
-    expect(reattachChunks.join("")).toContain("pty-replay-two")
-    svc.ptys.close(pty.ptyId)
-  })
-
   it("rejects cleanly when the agent dies mid-turn, with no unhandled rejection", async () => {
     const rig = await buildRig()
     const svc = makeService(rig, {
@@ -844,7 +781,6 @@ describe("@core/acp-runtime", () => {
       blocks: [{ type: "text", text: "hi" }],
     })
     expect(result.text).toContain("hello from mock")
-    expect(ctx.http.hasWs("/api/pty")).toBe(true)
     await ctx.acp.dispose()
   })
 

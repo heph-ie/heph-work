@@ -14,6 +14,7 @@ import { AppProvider } from "../app-context.js"
 import { createClientKernel } from "../client-kernel.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { TurnStream } from "../components/TurnStream.js"
+import { dispatchOpenWorkspaceFile } from "../lib/ui-events.js"
 import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createStore, createWorkbenchStores } from "../stores.js"
@@ -286,6 +287,12 @@ function renderShell() {
   const client = {
     call: vi.fn(async () => ({})),
     workspaceListExternalApps: vi.fn(async () => []),
+    workspaceListDir: vi.fn(async () => []),
+    workspaceReadFile: vi.fn(async () => ({
+      kind: "text",
+      size: 4,
+      content: "Demo",
+    })),
     retry: vi.fn(),
   } as unknown as DaemonRpcClient
   render(
@@ -304,7 +311,16 @@ function renderShell() {
 
 it("shares compact host chrome with an active overlay and restores the toolbar on disposal", async () => {
   vi.stubGlobal("__HEPH_DESKTOP__", { isDesktop: true, platform: "darwin" })
-  const { ctx, shellLayout } = renderShell()
+  const { ctx, shellLayout, ui } = renderShell()
+  act(() => {
+    ui.register("rightEdgeAction", {
+      id: "logs",
+      title: "Logs",
+      testId: "logs-button",
+      iconMount() {},
+      onClick() {},
+    })
+  })
   const active = createStore(false)
   const unmount = vi.fn()
   const fork = ctx.plugin((sub) => {
@@ -323,7 +339,7 @@ it("shares compact host chrome with an active overlay and restores the toolbar o
   })
   const controls = [
     "thread-more-menu",
-    "inspector-terminal-button",
+    "logs-button",
     "inspector-toggle-button",
   ]
   for (const id of controls) expect(screen.getByTestId(id)).toBeTruthy()
@@ -422,9 +438,16 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
 it("routes plugin slash commands locally and cleans up action and result mounts", async () => {
   const stores = createWorkbenchStores()
   const kernel = createClientKernel(stores)
+  const run = vi.fn()
   const actionCleanup = vi.fn()
   const resultCleanup = vi.fn()
   kernel.ctx.plugin((ctx) => {
+    ctx.ui.register("slashCommand", {
+      id: "local",
+      name: "local",
+      description: "Local command",
+      run,
+    })
     ctx.ui.register("composerAction", {
       id: "annotate",
       title: "Annotate",
@@ -473,6 +496,18 @@ it("routes plugin slash commands locally and cleans up action and result mounts"
   )
   expect(screen.getByText("Annotate")).toBeTruthy()
   const input = screen.getByTestId("composer-input")
+  fireEvent.change(input, { target: { value: "/" } })
+  fireEvent.click(await screen.findByText("/local"))
+  fireEvent.change(input, { target: { value: "/local some text" } })
+  fireEvent.click(screen.getByTestId("composer-send"))
+  await waitFor(() =>
+    expect(run).toHaveBeenCalledWith({
+      args: "some text",
+      workspaceId: "ws",
+      channelId: "channel",
+      threadId: "thread",
+    }),
+  )
   fireEvent.change(input, { target: { value: "/" } })
   fireEvent.click(await screen.findByText("/lookup"))
   fireEvent.change(input, { target: { value: "/lookup two words" } })
@@ -559,4 +594,167 @@ it("limits initial catalog mounts and uses translated descriptions", async () =>
   expect(screen.queryByText("Sample")).toBeNull()
   fireEvent.click(more)
   expect(screen.getAllByText("示例")).toHaveLength(96)
+})
+
+it("toggles a thread panel from chrome and a shortcut and retains its DOM in settings", async () => {
+  const { ctx, nav } = renderShell()
+  const toggle = () => ctx.bottomPanel.toggle("demo")
+  const fiber = ctx.plugin((sub) => {
+    sub.ui.register("bottomPanel", {
+      id: "demo",
+      title: "Demo",
+      visibleWhen: "thread",
+      keepAlive: true,
+      mount(node) {
+        node.textContent = "Panel body"
+      },
+    })
+    sub.ui.register("rightEdgeAction", {
+      id: "demo",
+      title: "Demo panel",
+      iconMount(node) {
+        node.textContent = "D"
+      },
+      getActive: () => ctx.bottomPanel.isOpen("demo"),
+      onClick: toggle,
+    })
+    sub.ui.register("keybinding", {
+      id: "demo",
+      chord: "Mod+Shift+U",
+      when: "thread",
+      run: toggle,
+    })
+  })
+  await act(async () => {
+    await fiber
+  })
+  const button = screen.getByRole("button", { name: "Demo panel" })
+  fireEvent.click(button)
+  expect(button.getAttribute("aria-pressed")).toBe("true")
+  fireEvent.keyDown(screen.getByTestId("bottom-panel-resize-demo"), {
+    key: "ArrowUp",
+  })
+  expect(localStorage.getItem("heph.bottomPanelHeight.demo")).toBe("256")
+  const shortcut = { ctrlKey: true, shiftKey: true, key: "U" }
+  const input = document.createElement("input")
+  document.body.append(input)
+  fireEvent.keyDown(input, shortcut)
+  input.remove()
+  expect(ctx.bottomPanel.isOpen()).toBe(true)
+  fireEvent.keyDown(window, { ...shortcut, isComposing: true })
+  expect(ctx.bottomPanel.isOpen()).toBe(true)
+  fireEvent.keyDown(window, shortcut)
+  expect(ctx.bottomPanel.isOpen()).toBe(false)
+  fireEvent.keyDown(window, shortcut)
+  const body = screen.getByText("Panel body")
+  act(() => nav.setRoute({ kind: "settings-preferences" }))
+  expect(body.closest("[inert]")).toBeTruthy()
+  fireEvent.keyDown(window, shortcut)
+  act(() => nav.openThread({ channelId: "room" }))
+  expect(screen.getByText("Panel body")).toBe(body)
+  expect(body.closest("[inert]")).toBeNull()
+  await act(async () => {
+    await fiber.dispose()
+  })
+})
+
+it("routes workspace file events to extensions before the built-in file drawer", async () => {
+  const { ctx } = renderShell()
+  const fiber = ctx.plugin((sub) => {
+    sub.ui.register("inspectorTab", {
+      id: "markdown",
+      priority: "extension",
+      title: "Markdown",
+      patterns: ["*.md"],
+      mount(node, params) {
+        node.textContent = `Preview ${params?.path}`
+      },
+    })
+  })
+  await act(async () => {
+    await fiber
+    dispatchOpenWorkspaceFile("README.md", 24)
+  })
+  const panel = within(screen.getByTestId("resizable-inspector"))
+  panel.getByText("Preview README.md")
+  expect(panel.queryByRole("tree", { name: "Files" })).toBeNull()
+  expect(ctx.inspector.getState()?.params).toMatchObject({
+    uri: "heph://file/README.md",
+    path: "README.md",
+    line: 24,
+    workspaceId: "ws",
+    channelId: "room",
+  })
+  await act(async () => {
+    await fiber.dispose()
+  })
+  await act(async () => {
+    dispatchOpenWorkspaceFile("README.md")
+  })
+  const files = within(screen.getByTestId("inspector-files-panel"))
+  expect(files.getByTestId("files-tab-item").textContent).toContain("README.md")
+  expect(ctx.inspector.getState()).toBeNull()
+})
+
+it("opens a plugin resource directly in the resizable inspector", async () => {
+  const { ctx } = renderShell()
+  const fiber = ctx.plugin((sub) => {
+    sub.ui.register("inspectorTab", {
+      id: "demo",
+      title: "Demo",
+      patterns: ["heph://demo/**"],
+      mount(node, params) {
+        node.textContent = `Demo tab ${params?.tab}`
+      },
+    })
+  })
+  await act(async () => {
+    await fiber
+    expect(ctx.inspector.openResource("heph://demo/1", { tab: "a" })).toBe(true)
+  })
+  const panel = within(screen.getByTestId("resizable-inspector"))
+  panel.getByText("Demo tab a")
+  panel.getByTestId("inspector-resize-handle")
+  fireEvent.click(panel.getByTestId("inspector-close"))
+  expect(ctx.inspector.getState()).toBeNull()
+  await act(async () => {
+    await fiber.dispose()
+  })
+})
+
+it("scopes client styles to the plugin fiber", async () => {
+  const { loadClientPlugins } = await import("../main.js")
+  const stores = createWorkbenchStores()
+  stores.daemon.set((s) => ({ ...s, endpoint: { url: "http://localhost" } }))
+  const kernel = createClientKernel(stores)
+  const style = "/api/client-plugins/demo/style.css"
+  const client = {
+    call: async () => [
+      {
+        id: "demo",
+        url: `data:text/javascript,${encodeURIComponent(`
+          export default function apply(ctx) {
+            ctx.ui.register("command", { id:"probe", label:"Probe", run(){} })
+            ctx.actions.register("probe", () => 7)
+          }
+        `)}`,
+        styles: [style],
+      },
+    ],
+    resourceUrl: (path: string) =>
+      path === style ? `http://localhost${path}` : path,
+  } as unknown as DaemonRpcClient
+  await loadClientPlugins(kernel, client, stores, () => true)
+  await kernel.start()
+  const link = () =>
+    document.head.querySelector<HTMLLinkElement>(
+      'link[rel="stylesheet"][data-heph-plugin-style="demo"]',
+    )
+  expect(link()?.href).toBe(`http://localhost${style}`)
+  expect(kernel.ui.get("command")).toHaveLength(1)
+  expect(await kernel.actions.invoke("probe")).toBe(7)
+  await kernel.dispose()
+  expect(kernel.ui.get("command")).toHaveLength(0)
+  expect(await kernel.actions.invoke("probe")).toBeUndefined()
+  expect(link()).toBeNull()
 })
