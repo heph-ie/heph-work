@@ -8,6 +8,10 @@ import {
   type ClientPluginEntry,
   defineClientPlugin,
   defineHostPlugin,
+  type FileActionSpec,
+  type FileActionTarget,
+  type FilePreviewerSpec,
+  type FilePreviewTarget,
   type HttpRouteResponse,
   type ResourcePriority,
   type UiMount,
@@ -234,6 +238,32 @@ it("exposes v1.1 host and client contracts through the package entry", () => {
   defineClientPlugin((ctx) => {
     const mount: UiMount = () => {}
     const run = () => ctx.nav.openStart()
+    ctx.ui.register("fileAction", {
+      id: "open",
+      mount(node, target) {
+        expectTypeOf(target).toEqualTypeOf<FileActionTarget>()
+        node.title = target.path ?? target.workspaceId
+      },
+    })
+    ctx.ui.register("filePreviewer", {
+      id: "text",
+      patterns: ["*.txt"],
+      priority: "extension",
+      canPreview: (target) => target.file.kind === "text",
+      mount(node, target) {
+        expectTypeOf(target).toEqualTypeOf<FilePreviewTarget>()
+        node.textContent = target.file.content ?? target.path
+      },
+    })
+    expectTypeOf(ctx.ui.list("fileAction")).toEqualTypeOf<
+      readonly FileActionSpec[]
+    >()
+    expectTypeOf(ctx.ui.list("filePreviewer")).toEqualTypeOf<
+      readonly FilePreviewerSpec[]
+    >()
+    expectTypeOf(ctx.ui.subscribe).toEqualTypeOf<
+      (listener: () => void) => () => void
+    >()
     ctx.ui.register("inspectorTab", {
       id: "files",
       title: "Files",

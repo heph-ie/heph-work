@@ -122,6 +122,47 @@ export interface InspectorTabSpec extends LabeledSlot {
   mount: PanelMount
 }
 
+export interface FileActionTarget {
+  workspaceId: string
+  threadId?: string
+  path?: string
+  compact?: boolean
+  testId?: string
+}
+
+export interface FileActionSpec extends UiSlotBase {
+  mount: (
+    container: HTMLElement,
+    target: FileActionTarget,
+  ) => ReturnType<UiMount>
+}
+
+export interface FilePreviewTarget {
+  workspaceId: string
+  threadId?: string
+  path: string
+  line?: number
+  file: {
+    kind: "text" | "image" | "binary"
+    mimeType?: string
+    language?: string
+    content?: string
+    size: number
+    truncated?: boolean
+    previewUrl?: string
+  }
+}
+
+export interface FilePreviewerSpec extends UiSlotBase {
+  patterns?: readonly string[]
+  priority?: ResourcePriority
+  canPreview?: (target: FilePreviewTarget) => boolean
+  mount: (
+    container: HTMLElement,
+    target: FilePreviewTarget,
+  ) => ReturnType<UiMount>
+}
+
 export interface BottomPanelSpec extends UiSlotBase {
   title: string
   defaultHeight?: number
@@ -251,6 +292,8 @@ export interface UiSlotRegistry {
   sidebarItem: SidebarItemSpec
   topbarPill: TopbarPillSpec
   mainView: MainViewSpec
+  fileAction: FileActionSpec
+  filePreviewer: FilePreviewerSpec
   inspectorTab: InspectorTabSpec
   bottomPanel: BottomPanelSpec
   rightEdgeAction: RightEdgeActionSpec
@@ -276,7 +319,11 @@ export interface UiSlotRegistry {
 export type UiSlotKind = keyof UiSlotRegistry & string
 
 export interface HephClientContext {
-  ui: { register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void }
+  ui: {
+    register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void
+    list<K extends UiSlotKind>(kind: K): readonly UiSlotRegistry[K][]
+    subscribe(listener: () => void): () => void
+  }
   workbench: ReadonlyWorkbenchReader
   rpc: { call<T = unknown>(method: string, params?: unknown): Promise<T> }
   inspector: {

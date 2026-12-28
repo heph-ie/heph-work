@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream"
 import type {
   ArtifactRef,
   PluginRuntimeHealth,
@@ -18,12 +19,20 @@ export interface HttpRequest extends AsyncIterable<Uint8Array> {
   readonly url?: string
   readonly headers: Readonly<Record<string, string | string[] | undefined>>
 }
+export interface StreamableFileHandle {
+  stat(): Promise<{ isFile(): boolean; size: number }>
+  createReadStream(options?: { start?: number; end?: number }): Readable
+  close(): Promise<void>
+}
+
 export interface HttpRouteResponse {
   status: number
   headers?: Record<string, string>
   body?: string | Uint8Array
   stream?: AsyncIterable<Uint8Array>
   filePath?: string
+  /** Transfers ownership to the daemon. Takes precedence over filePath. */
+  fileHandle?: StreamableFileHandle
 }
 export interface RpcMethodSpec {
   method: string
