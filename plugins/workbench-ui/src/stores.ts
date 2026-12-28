@@ -123,7 +123,7 @@ export interface DaemonSnapshot {
   missedEvents: boolean
 }
 
-function upsertById<T extends { id: string }>(
+export function upsertById<T extends { id: string }>(
   list: readonly T[],
   next: T,
 ): readonly T[] {
@@ -142,7 +142,7 @@ function removeWhere<T>(
   })
 }
 
-function removeById<T extends { id: string }>(
+export function removeById<T extends { id: string }>(
   list: readonly T[],
   id: string,
 ): readonly T[] {

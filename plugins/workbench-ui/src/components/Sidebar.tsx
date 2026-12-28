@@ -42,6 +42,7 @@ import {
   upsertEntity,
   workspacePeerChannels,
 } from "../lib/project-helpers.js"
+import { useDangerConfirm } from "../lib/useDangerConfirm.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import {
   DropdownMenu,
@@ -71,6 +72,7 @@ export function Sidebar({
 
   onBackToApp?: () => void
 }) {
+  const confirm = useDangerConfirm()
   const {
     sidebarWidth,
     setSidebarWidth,
@@ -176,7 +178,8 @@ export function Sidebar({
     })
   }
   async function deleteChannel(channel: Channel, next: Channel) {
-    if (!window.confirm(t.confirmDeleteConversation)) return
+    if (!(await confirm(t.confirmDeleteConversation, t.deleteConversation)))
+      return
     const channelId = channel.id
     await client.call("channel.delete", { channelId })
     stores.channel.set((prev) => prev.filter((c) => c.id !== channelId))
@@ -248,8 +251,10 @@ export function Sidebar({
   }
 
   async function removeProject(ws: Workspace) {
-    if (!window.confirm(t.confirmRemoveProject)) return
-    const remaining = workspaces.filter((w) => w.id !== ws.id)
+    if (!(await confirm(t.confirmRemoveProject, t.removeProject))) return
+    const remaining = stores.workspace
+      .getSnapshot()
+      .filter((w) => w.id !== ws.id)
     stores.workspace.set(() => remaining)
     if (activeWorkspaceId === ws.id) {
       setInspector(null)
@@ -275,7 +280,7 @@ export function Sidebar({
   }
 
   async function deleteThread(thread: Thread, active: boolean) {
-    if (!window.confirm(t.confirmDeleteThread)) return
+    if (!(await confirm(t.confirmDeleteThread, t.deleteThread))) return
     stores.thread.set((prev) => prev.filter((th) => th.id !== thread.id))
     if (active)
       navigate({

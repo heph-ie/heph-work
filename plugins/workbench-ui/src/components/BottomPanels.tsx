@@ -1,13 +1,9 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react"
+import { useResizablePanel } from "@heph/ui"
+import { useCallback, useState, useSyncExternalStore } from "react"
 import { useApp } from "../app-context.js"
 import type { BottomPanelSpec } from "../client-kernel.js"
 import { useUiSlots } from "../hooks.js"
+import { TypedStorage } from "../lib/async-resource.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { SlotMount } from "./SlotMount.js"
 import { usePanelSelection } from "./usePanelSelection.js"
@@ -71,56 +67,21 @@ function PanelDrawer({
   const clamp = (value: number) =>
     Math.max(min, Math.min(max, Math.round(value)))
   const [height, setHeight] = useState(() => {
-    try {
-      const raw = window.localStorage.getItem(key)
-      if (raw !== null && Number.isFinite(Number(raw)))
-        return clamp(Number(raw))
-    } catch {
-      // Storage can be unavailable in private mode.
-    }
-    return clamp(panel.defaultHeight ?? 240)
+    const initial = clamp(panel.defaultHeight ?? 240)
+    return TypedStorage.get(
+      key,
+      (raw) => (Number.isFinite(Number(raw)) ? clamp(Number(raw)) : initial),
+      initial,
+    )
   })
-  const [dragging, setDragging] = useState(false)
-  const drag = useRef<AbortController | null>(null)
-  useEffect(() => {
-    if (!visible) setDragging(false)
-    return () => drag.current?.abort()
-  }, [visible])
-
-  function persist(value: number) {
-    try {
-      window.localStorage.setItem(key, String(value))
-    } catch {
-      // Resizing still works if storage is unavailable.
-    }
-  }
-
-  function startResize(event: React.MouseEvent<HTMLDivElement>) {
-    event.preventDefault()
-    drag.current?.abort()
-    drag.current = new window.AbortController()
-    const { signal } = drag.current
-    const startY = event.clientY
-    let next = height
-    setDragging(true)
-    window.addEventListener(
-      "mousemove",
-      (move) => {
-        next = clamp(height + startY - move.clientY)
-        setHeight(next)
-      },
-      { signal },
-    )
-    window.addEventListener(
-      "mouseup",
-      () => {
-        drag.current?.abort()
-        setDragging(false)
-        persist(next)
-      },
-      { signal },
-    )
-  }
+  const { dragging, gripProps } = useResizablePanel({
+    edge: "top",
+    size: height,
+    min,
+    max,
+    onResize: (value) => setHeight(clamp(value)),
+    onResizeEnd: (value) => TypedStorage.set(key, String(clamp(value))),
+  })
 
   return (
     <section
@@ -134,23 +95,10 @@ function PanelDrawer({
       style={{ height }}
     >
       <ResizeGrip
-        dragging={dragging}
+        {...gripProps}
         aria-label={panel.title}
-        orientation="horizontal"
-        aria-valuemax={max}
-        aria-valuemin={min}
-        aria-valuenow={height}
         className="top-0 right-2 left-2 z-20"
         data-testid={`bottom-panel-resize-${panel.id}`}
-        onKeyDown={(event) => {
-          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return
-          event.preventDefault()
-          const next = clamp(height + (event.key === "ArrowUp" ? 16 : -16))
-          setHeight(next)
-          persist(next)
-        }}
-        onMouseDown={startResize}
-        tabIndex={0}
       />
       <SlotMount className="h-full min-h-0" mount={mount} />
     </section>

@@ -1,3 +1,4 @@
+import { useResizablePanel } from "@heph/ui"
 import {
   ChevronDown,
   GitBranch,
@@ -10,6 +11,7 @@ import { Activity, useEffect, useRef, useState } from "react"
 import { useApp, useWorkbenchSnapshot } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { TypedStorage } from "../lib/async-resource.js"
 import { latestThreadId } from "../lib/project-helpers.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
 import {
@@ -46,29 +48,11 @@ export function clampInspectorWidth(
 }
 
 export function readStoredInspectorWidth(): number {
-  try {
-    const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY)
-    if (raw === null) {
-      return INSPECTOR_DEFAULT_WIDTH
-    }
-    const parsed = Number.parseFloat(raw)
-    return Number.isFinite(parsed)
-      ? clampInspectorWidth(parsed)
-      : INSPECTOR_DEFAULT_WIDTH
-  } catch {
-    return INSPECTOR_DEFAULT_WIDTH
-  }
-}
-
-function persistWidth(width: number): void {
-  try {
-    window.localStorage.setItem(
-      INSPECTOR_WIDTH_STORAGE_KEY,
-      String(clampInspectorWidth(width)),
-    )
-  } catch {
-    // Ignore storage quota or private-mode restrictions.
-  }
+  return TypedStorage.get(
+    INSPECTOR_WIDTH_STORAGE_KEY,
+    (raw) => clampInspectorWidth(Number.parseFloat(raw)),
+    INSPECTOR_DEFAULT_WIDTH,
+  )
 }
 
 type PluginInspectorState = {
@@ -187,13 +171,21 @@ export function ResizableInspector({
   )
   const ExpandIcon = expanded ? Minimize2 : Maximize2
   const expandLabel = expanded ? t.inspectorRestore : t.inspectorExpand
-  const [dragging, setDragging] = useState(false)
+  const { dragging, gripProps } = useResizablePanel({
+    edge: "left",
+    size: width,
+    min: INSPECTOR_MIN_WIDTH,
+    max: inspectorMaxWidth(viewport),
+    onResize(next) {
+      setExpanded(false)
+      setNormalWidth(Math.round(next))
+    },
+    onResizeEnd(next) {
+      TypedStorage.set(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(next)))
+    },
+  })
   const snapshot = useWorkbenchSnapshot()
   const lastSubagentRef = useRef<InspectorState>(inspector)
-
-  const widthRef = useRef(width)
-  widthRef.current = width
-  const dragCleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     onWidthChange?.(width)
@@ -205,7 +197,6 @@ export function ResizableInspector({
 
   useEffect(() => {
     return () => {
-      dragCleanupRef.current?.()
       onDraggingChange?.(false)
     }
   }, [onDraggingChange])
@@ -350,51 +341,6 @@ export function ResizableInspector({
     }
   }
 
-  function startResize(event: React.MouseEvent<HTMLDivElement>) {
-    event.preventDefault()
-    dragCleanupRef.current?.()
-    const startX = event.clientX
-    const startWidth = widthRef.current
-    setDragging(true)
-
-    const onMove = (moveEvent: MouseEvent) => {
-      const next = clampInspectorWidth(
-        startWidth + (startX - moveEvent.clientX),
-      )
-      widthRef.current = next
-      setExpanded(false)
-      setNormalWidth(next)
-    }
-    const cleanup = () => {
-      window.removeEventListener("mousemove", onMove)
-      window.removeEventListener("mouseup", onUp)
-      if (dragCleanupRef.current === cleanup) {
-        dragCleanupRef.current = null
-      }
-    }
-    const onUp = () => {
-      cleanup()
-      setDragging(false)
-      persistWidth(widthRef.current)
-    }
-    dragCleanupRef.current = cleanup
-    window.addEventListener("mousemove", onMove)
-    window.addEventListener("mouseup", onUp)
-  }
-
-  function onResizeKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
-      return
-    }
-    event.preventDefault()
-    const delta = event.key === "ArrowLeft" ? 16 : -16
-    const next = clampInspectorWidth(widthRef.current + delta)
-    widthRef.current = next
-    setExpanded(false)
-    setNormalWidth(next)
-    persistWidth(next)
-  }
-
   const hasSubagentContext =
     inspector?.kind === "subagent" ||
     parentDelegatedTasks.length > 0 ||
@@ -511,17 +457,10 @@ export function ResizableInspector({
     >
       {/* Left-edge drag divider: moving left widens the right inspector. */}
       <ResizeGrip
-        dragging={dragging}
+        {...gripProps}
         aria-label={t.inspectorResize}
-        orientation="vertical"
-        aria-valuemax={inspectorMaxWidth(viewport)}
-        aria-valuemin={INSPECTOR_MIN_WIDTH}
-        aria-valuenow={width}
         className="-left-1.5 bottom-2 top-2 z-20"
         data-testid="inspector-resize-handle"
-        onKeyDown={onResizeKeyDown}
-        onMouseDown={startResize}
-        tabIndex={0}
       />
 
       <aside className="flex h-full min-w-0 flex-1 overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">

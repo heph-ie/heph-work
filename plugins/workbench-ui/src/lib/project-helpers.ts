@@ -239,26 +239,10 @@ export function resolveActiveWorkspaceId(
   return workspaces[0]?.id
 }
 
-/** Upsert helper for optimistic store updates immediately after RPC calls. */
-export function upsertEntity<T extends { id: string }>(
-  list: readonly T[],
-  next: T,
-): readonly T[] {
-  const index = list.findIndex((item) => item.id === next.id)
-  return Object.freeze(index === -1 ? [...list, next] : list.with(index, next))
-}
-
-/** Remove helper for optimistic store updates immediately after delete RPCs. */
-export function removeEntity<T extends { id: string }>(
-  list: readonly T[],
-  id: string,
-): readonly T[] {
-  const index = list.findIndex((item) => item.id === id)
-  if (index === -1) {
-    return list
-  }
-  return Object.freeze(list.toSpliced(index, 1))
-}
+export {
+  removeById as removeEntity,
+  upsertById as upsertEntity,
+} from "../stores.js"
 
 /** Active (`!archivedAt`) member ids of a channel. */
 export function activeChannelMemberIds(

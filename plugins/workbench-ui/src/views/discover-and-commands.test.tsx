@@ -720,7 +720,7 @@ it("routes workspace file events to extensions before the Files plugin", async (
   panel.getByText("Preview README.md")
   expect(panel.queryByText(/Files plugin:/)).toBeNull()
   expect(ctx.inspector.getState()?.params).toMatchObject({
-    uri: "heph://file/README.md",
+    uri: "heph://file/README.md?workspaceId=ws&threadId=thread&line=24",
     path: "README.md",
     line: 24,
     workspaceId: "ws",
@@ -733,7 +733,7 @@ it("routes workspace file events to extensions before the Files plugin", async (
     })
   })
   expect(ctx.inspector.getState()?.params).toMatchObject({
-    uri: "heph://file/notes.md",
+    uri: "heph://file/notes.md?workspaceId=ws&threadId=thread&line=7",
     line: 7,
   })
   await act(async () => {
@@ -746,7 +746,7 @@ it("routes workspace file events to extensions before the Files plugin", async (
   expect(ctx.inspector.getState()).toMatchObject({
     tabId: builtinFiles.id,
     params: {
-      uri: "heph://file/README.md",
+      uri: "heph://file/README.md?workspaceId=ws&threadId=thread",
       path: "README.md",
       workspaceId: "ws",
       channelId: "room",

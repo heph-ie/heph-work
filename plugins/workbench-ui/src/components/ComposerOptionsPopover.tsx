@@ -1,11 +1,59 @@
+import { useFloatingLayer } from "@heph/ui"
 import { Check, ChevronUp, Search, SlidersHorizontal } from "lucide-react"
-import { useEffect, useId, useRef, useState } from "react"
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import type { AccessLevel } from "../lib/permissions.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import type { SelectOption } from "../primitives/Select.js"
 import { EffortGlyph, resolveEffortGlyph } from "./EffortGlyph.js"
+
+function usePickerLayer(
+  open: boolean,
+  setOpen: (open: boolean) => void,
+  triggerRef: RefObject<HTMLButtonElement | null>,
+  layerRef: RefObject<HTMLElement | null>,
+  gap = 8,
+) {
+  const onClose = useCallback(() => setOpen(false), [setOpen])
+  const close = useFloatingLayer({
+    open,
+    triggerRef,
+    layerRef,
+    placement: "top-end",
+    gap,
+    onClose,
+  })
+  useEffect(() => {
+    if (!open) return
+    const layer = layerRef.current
+    const initial =
+      layer?.querySelector<HTMLButtonElement>(
+        'button[aria-pressed="true"]:enabled',
+      ) ??
+      layer?.querySelector<HTMLButtonElement>("button:enabled") ??
+      layer
+    initial?.focus()
+    function dismiss(event: FocusEvent) {
+      if (
+        event.target instanceof Node &&
+        !layer?.contains(event.target) &&
+        !triggerRef.current?.contains(event.target)
+      )
+        close(false)
+    }
+    document.addEventListener("focusin", dismiss)
+    return () => document.removeEventListener("focusin", dismiss)
+  }, [open, layerRef, triggerRef, close])
+  return close
+}
 
 export interface PickerSelection<T extends string = string> {
   currentValue: T
@@ -178,30 +226,11 @@ export function ComposerPermissionsChip({
 }) {
   const { t } = useApp()
   const [open, setOpen] = useState(false)
-  const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDialogElement>(null)
   const current = selectedOption(accessSelect)
 
-  useEffect(() => {
-    if (!open) return
-    const dialog = panel.current
-    const initial =
-      dialog?.querySelector<HTMLButtonElement>(
-        'button[aria-pressed="true"]:enabled',
-      ) ?? dialog?.querySelector<HTMLButtonElement>("button:enabled")
-    initial?.focus()
-    function dismiss(event: Event) {
-      if (event.target instanceof Node && !root.current?.contains(event.target))
-        setOpen(false)
-    }
-    document.addEventListener("click", dismiss, true)
-    document.addEventListener("focusin", dismiss)
-    return () => {
-      document.removeEventListener("click", dismiss, true)
-      document.removeEventListener("focusin", dismiss)
-    }
-  }, [open])
+  const close = usePickerLayer(open, setOpen, trigger, panel)
 
   if (!current) return null
   const tooltip = current.description
@@ -209,7 +238,7 @@ export function ComposerPermissionsChip({
     : `${t.accessLevel}: ${current.label}`
 
   return (
-    <div className={`relative shrink-0 ${strip ? "ml-auto" : ""}`} ref={root}>
+    <div className={`relative shrink-0 ${strip ? "ml-auto" : ""}`}>
       <button
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -231,26 +260,14 @@ export function ComposerPermissionsChip({
       {open ? (
         <dialog
           aria-label={t.accessLevel}
-          className="absolute inset-auto right-0 bottom-full z-50 m-0 mb-2 rounded-[12px] border border-hairline bg-surface p-0 text-ink-primary shadow-popover"
-          onKeyDown={(event) => {
-            if (isImeCompositionKey(event)) return
-            if (event.key === "Escape") {
-              event.preventDefault()
-              event.stopPropagation()
-              setOpen(false)
-              trigger.current?.focus()
-            }
-          }}
+          className="fixed inset-auto z-50 m-0 rounded-[12px] border border-hairline bg-surface p-0 text-ink-primary shadow-popover"
           open
           ref={panel}
         >
           <ComposerPermissionsSection
             accessSelect={accessSelect}
             onAccessChange={onAccessChange}
-            onPicked={() => {
-              setOpen(false)
-              trigger.current?.focus()
-            }}
+            onPicked={close}
           />
         </dialog>
       ) : null}
@@ -275,12 +292,10 @@ export function ComposerOptionsPopover({
   const [open, setOpen] = useState(false)
   const [permissionsOpen, setPermissionsOpen] = useState(false)
   const [query, setQuery] = useState("")
-  const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDialogElement>(null)
   const modelsCol = useRef<HTMLDivElement>(null)
   const effortCol = useRef<HTMLDivElement>(null)
-  const permRoot = useRef<HTMLDivElement>(null)
   const permTrigger = useRef<HTMLButtonElement>(null)
   const permPanel = useRef<HTMLDivElement>(null)
 
@@ -320,43 +335,16 @@ export function ComposerOptionsPopover({
       setQuery("")
       return
     }
-    const dialog = panel.current
-    const initial =
-      dialog?.querySelector<HTMLButtonElement>(
-        'button[aria-pressed="true"]:enabled',
-      ) ?? dialog?.querySelector<HTMLButtonElement>("button:enabled")
-    if (initial) initial.focus()
-    else dialog?.focus()
-    function dismiss(event: Event) {
-      if (event.target instanceof Node && !root.current?.contains(event.target))
-        setOpen(false)
-    }
-    document.addEventListener("click", dismiss, true)
-    document.addEventListener("focusin", dismiss)
-    return () => {
-      document.removeEventListener("click", dismiss, true)
-      document.removeEventListener("focusin", dismiss)
-    }
   }, [open])
 
-  useEffect(() => {
-    if (!permissionsOpen) return
-    const initial =
-      permPanel.current?.querySelector<HTMLButtonElement>(
-        'button[aria-pressed="true"]:enabled',
-      ) ?? permPanel.current?.querySelector<HTMLButtonElement>("button:enabled")
-    initial?.focus()
-    function dismissPerm(event: Event) {
-      if (
-        event.target instanceof Node &&
-        !permRoot.current?.contains(event.target)
-      ) {
-        setPermissionsOpen(false)
-      }
-    }
-    document.addEventListener("click", dismissPerm, true)
-    return () => document.removeEventListener("click", dismissPerm, true)
-  }, [permissionsOpen])
+  const close = usePickerLayer(open, setOpen, trigger, panel)
+  const closePermissions = usePickerLayer(
+    permissionsOpen,
+    setPermissionsOpen,
+    permTrigger,
+    permPanel,
+    6,
+  )
 
   const filteredModels =
     modelSelect?.options.filter((opt) => {
@@ -475,7 +463,7 @@ export function ComposerOptionsPopover({
   )
 
   return (
-    <div className="relative min-w-0" ref={root}>
+    <div className="relative min-w-0">
       <button
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -524,23 +512,11 @@ export function ComposerOptionsPopover({
       {open ? (
         <dialog
           aria-label={t.composerOptions}
-          className={`absolute inset-auto right-0 bottom-full z-50 m-0 mb-2 overflow-visible rounded-[12px] border border-hairline bg-surface p-0 text-[12.5px] text-ink-primary shadow-popover ${
+          className={`fixed inset-auto z-50 m-0 overflow-visible rounded-[12px] border border-hairline bg-surface p-0 text-[12.5px] text-ink-primary shadow-popover ${
             docked ? "w-[min(436px,92vw)]" : "w-auto min-w-[240px]"
           }`}
           onKeyDown={(event) => {
             if (isImeCompositionKey(event)) return
-            if (event.key === "Escape") {
-              event.preventDefault()
-              event.stopPropagation()
-              if (permissionsOpen) {
-                setPermissionsOpen(false)
-                permTrigger.current?.focus()
-                return
-              }
-              setOpen(false)
-              trigger.current?.focus()
-              return
-            }
             if (permissionsOpen) return
             const target = event.target
             if (!(target instanceof HTMLElement)) return
@@ -576,10 +552,7 @@ export function ComposerOptionsPopover({
             <ComposerPermissionsSection
               accessSelect={accessSelect}
               onAccessChange={onAccessChange}
-              onPicked={() => {
-                setOpen(false)
-                trigger.current?.focus()
-              }}
+              onPicked={close}
             />
           ) : (
             <div className="flex flex-col">
@@ -681,7 +654,7 @@ export function ComposerOptionsPopover({
 
               {hasAccess && accessSelect && accessOpt ? (
                 <div className="flex items-center justify-end border-t border-hairline bg-subtle/45 px-2.5 py-1.5 rounded-b-[11px]">
-                  <div className="relative" ref={permRoot}>
+                  <div className="relative">
                     <button
                       aria-expanded={permissionsOpen}
                       aria-haspopup="menu"
@@ -701,16 +674,13 @@ export function ComposerOptionsPopover({
                     </button>
                     {permissionsOpen ? (
                       <div
-                        className="absolute right-0 bottom-full z-50 mb-1.5 rounded-[12px] border border-hairline bg-surface shadow-popover"
+                        className="fixed inset-auto z-50 rounded-[12px] border border-hairline bg-surface shadow-popover"
                         ref={permPanel}
                       >
                         <ComposerPermissionsSection
                           accessSelect={accessSelect}
                           onAccessChange={onAccessChange}
-                          onPicked={() => {
-                            setPermissionsOpen(false)
-                            permTrigger.current?.focus()
-                          }}
+                          onPicked={closePermissions}
                         />
                       </div>
                     ) : null}

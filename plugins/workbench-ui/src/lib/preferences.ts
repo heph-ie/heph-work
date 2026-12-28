@@ -1,3 +1,5 @@
+import { TypedStorage } from "./async-resource.js"
+
 export const PREFERENCES_STORAGE_KEY = "heph.preferences.v1"
 
 export type UiDensity = "compact" | "default" | "comfortable"
@@ -48,31 +50,27 @@ const choices: Record<string, readonly unknown[]> = {
 
 export function readPreferences(): DevicePreferences {
   const prefs = { ...DEFAULT_PREFERENCES }
-  try {
-    const raw = window.localStorage.getItem(PREFERENCES_STORAGE_KEY)
-    if (!raw) return prefs
-    const stored = JSON.parse(raw)
-    for (const [key, fallback] of Object.entries(prefs)) {
-      const value = stored?.[key]
-      if (
-        typeof value === typeof fallback &&
-        (!choices[key] || choices[key].includes(value))
-      ) {
-        Object.assign(prefs, { [key]: value })
+  return TypedStorage.get(
+    PREFERENCES_STORAGE_KEY,
+    (raw) => {
+      const stored = JSON.parse(raw)
+      for (const [key, fallback] of Object.entries(prefs)) {
+        const value = stored?.[key]
+        if (
+          typeof value === typeof fallback &&
+          (!choices[key] || choices[key].includes(value))
+        ) {
+          Object.assign(prefs, { [key]: value })
+        }
       }
-    }
-  } catch {
-    // Storage may be blocked or contain malformed JSON.
-  }
-  return prefs
+      return prefs
+    },
+    prefs,
+  )
 }
 
 export function writePreferences(prefs: DevicePreferences): void {
-  try {
-    window.localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(prefs))
-  } catch {
-    // Keep in-memory preferences when storage is unavailable.
-  }
+  TypedStorage.set(PREFERENCES_STORAGE_KEY, JSON.stringify(prefs))
 }
 
 export function formatClockTime(iso: string, timeFormat: TimeFormat): string {

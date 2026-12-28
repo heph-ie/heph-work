@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { decodeWorkspaceFileUri } from "@heph/plugin-sdk/client"
 import { act, renderHook } from "@testing-library/react"
 import * as React from "react"
 import { expect, it, vi } from "vitest"
@@ -91,6 +92,7 @@ it("shares the host runtime, resource resolver and live display preferences", as
       React.createElement(AppProvider, {
         client,
         stores,
+        ui: kernel.ui,
         initialLocale: "en",
         children,
       }),
@@ -101,6 +103,25 @@ it("shares the host runtime, resource resolver and live display preferences", as
     const { config, ctx } = capture.mock.calls[0][1]
     expect(config).toEqual({ mode: "probe" })
     const { workbench: reader, runtime, rpc } = ctx
+    expect(ctx.hasAction("missing")).toBe(false)
+    expect(await ctx.actions.invokeActionResult("missing")).toEqual({
+      status: "unsupported",
+    })
+    const open = vi.spyOn(kernel.ui.inspector, "openResource")
+    const path = "src/a #?%.ts"
+    const target = { workspaceId: "a#b", threadId: "t?" }
+    hook.result.current.openFiles({ ...target, filePath: path, line: 2 })
+    expect(decodeWorkspaceFileUri(open.mock.calls[0][0])).toEqual({
+      ...target,
+      path,
+      line: 2,
+    })
+    hook.result.current.openDiff({ ...target, worktreePath: path })
+    const diff = open.mock.calls[1][0]
+    expect(diff.startsWith("heph://diff/")).toBe(true)
+    expect(
+      decodeWorkspaceFileUri(diff.replace("heph://diff/", "heph://file/")),
+    ).toEqual({ ...target, path })
     expect(runtime.react).toBe(React)
     expect(reader.getSnapshot()).toMatchObject({
       locale: "en",

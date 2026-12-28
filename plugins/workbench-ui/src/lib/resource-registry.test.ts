@@ -8,6 +8,7 @@ import {
   matchResourcePattern,
   pluginActions,
   resolveInspectorTab,
+  targetMismatch,
 } from "./resource-registry.js"
 
 const uri = "heph://file/docs/README.md"
@@ -190,3 +191,35 @@ it.each(["composer.attachContext", "workbench.hydrate"])(
     expect(await plugin.invoke(name)).toBeUndefined()
   },
 )
+
+it("distinguishes unavailable, void, rejected and failed actions", async () => {
+  const core = createActionBus()
+  const bus = pluginActions(core)
+  expect(bus.hasAction("noop")).toBe(false)
+  expect(await bus.invokeActionResult("noop")).toEqual({
+    status: "unsupported",
+  })
+  const off = bus.register("noop", () => {})
+  expect(bus.hasAction("noop")).toBe(true)
+  expect(await bus.invokeActionResult("noop")).toEqual({
+    status: "ok",
+    value: undefined,
+  })
+  off()
+  expect(bus.hasAction("noop")).toBe(false)
+  core.register("composer.attachContext", () => targetMismatch())
+  expect(
+    await bus.invokeActionResult("composer.attachContext", {
+      target: { workspaceId: "w", threadId: "t" },
+    }),
+  ).toEqual({ status: "rejected", code: "target_mismatch" })
+  expect(await bus.invoke("composer.attachContext")).toEqual({
+    attached: false,
+  })
+  core.register("fail", () => {
+    throw new Error("oops")
+  })
+  expect(await bus.invokeActionResult("fail")).toMatchObject({
+    status: "failed",
+  })
+})

@@ -10,11 +10,13 @@ import {
   SurfaceCard,
 } from "@heph/ui"
 import { Copy, RefreshCw, RotateCw } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { useAsyncResource } from "../lib/async-resource.js"
 import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
+import { useDangerConfirm } from "../lib/useDangerConfirm.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import type { ConnectionState } from "../stores.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
@@ -159,6 +161,7 @@ function size(bytes: number) {
   )
 }
 function Diagnostics() {
+  const confirm = useDangerConfirm()
   const { client, t, locale } = useApp()
   const [paths, setPaths] = useState<{ homeDir: string; dbPath: string }>()
   const [stats, setStats] = useState<Stats>()
@@ -186,7 +189,16 @@ function Diagnostics() {
     }
   }, [client])
   async function clear(all: boolean) {
-    if (all && !window.confirm(`${t.clearAllAttachments}?`)) return
+    if (
+      all &&
+      !(await confirm(
+        locale === "en"
+          ? "Clear all cached attachments?"
+          : "清空所有附件缓存？",
+        t.clearAllAttachments,
+      ))
+    )
+      return
     setBusy(true)
     try {
       const { freedBytes } = await client.call<{ freedBytes: number }>(
@@ -474,25 +486,26 @@ const defaults = {
 }
 function Guardrails() {
   const { client, t, toast } = useApp()
-  const [values, setValues] = useState(defaults)
+  const settings = useAsyncResource(
+    useCallback(async () => {
+      const { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes } =
+        await client.call<typeof defaults>("settings.get")
+      if (
+        ![idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes].every(
+          Number.isInteger,
+        )
+      )
+        throw new Error(t.requestFailed)
+      return { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes }
+    }, [client, t.requestFailed]),
+  )
+  const [draft, setValues] = useState<typeof defaults>()
+  const values = draft ?? settings.data ?? defaults
   const [feedback, setFeedback] = useState("")
   const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    let active = true
-    void client
-      .call<typeof defaults>("settings.get")
-      .then((data) => {
-        if (active && data?.idleTimeoutMinutes != null) {
-          const { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes } = data
-          setValues({ idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes })
-        }
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [client])
+  const disabled = busy || settings.status !== "ready"
   async function save(next: typeof defaults) {
+    if (disabled) return
     setBusy(true)
     try {
       await client.call("settings.patch", next)
@@ -507,7 +520,7 @@ function Guardrails() {
   }
   const fields = [
     ["idleTimeoutMinutes", t.idleReapMinutes, 120],
-    ["maxAutoHops", t.maxAutoHopsLabel, 20],
+    ["maxAutoHops", t.maxAutoHopsLabel, 5],
     ["gateTimeoutMinutes", t.gateTimeoutMinutes, 120],
   ] as const
   return (
@@ -519,7 +532,7 @@ function Guardrails() {
             type="number"
             min={1}
             max={max}
-            disabled={busy}
+            disabled={disabled}
             className="max-w-20"
             value={Number.isNaN(values[name]) ? "" : values[name]}
             onChange={(e) => {
@@ -533,7 +546,7 @@ function Guardrails() {
         <Button
           size="sm"
           disabled={
-            busy ||
+            disabled ||
             fields.some(
               ([key, , max]) =>
                 !Number.isInteger(values[key]) ||
@@ -548,13 +561,13 @@ function Guardrails() {
         <Button
           size="sm"
           variant="ghost"
-          disabled={busy}
+          disabled={disabled}
           onClick={() => void save(defaults)}
         >
           {t.resetDefault}
         </Button>
         <span role="status" className="text-xs text-ink-muted">
-          {feedback}
+          {settings.status === "failed" ? String(settings.error) : feedback}
         </span>
       </div>
     </SettingsCard>

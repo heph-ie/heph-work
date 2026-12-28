@@ -341,6 +341,19 @@ function renderApp(
   )
 }
 
+function dragGrip(
+  grip: HTMLElement,
+  axis: "clientX" | "clientY",
+  start: number,
+  end: number,
+) {
+  grip.setPointerCapture = vi.fn()
+  fireEvent.pointerDown(grip, { pointerId: 1, button: 0, [axis]: start })
+  expect(grip.setPointerCapture).toHaveBeenCalledWith(1)
+  fireEvent.pointerMove(grip, { pointerId: 1, [axis]: end })
+  fireEvent.pointerUp(grip, { pointerId: 1 })
+}
+
 function pickSelectOption(testId: string, value: string) {
   fireEvent.click(screen.getByTestId(testId))
   const option = Array.from(
@@ -443,6 +456,22 @@ describe("composer actions", () => {
 
   const excerpt = { title: "Excerpt", text: "Body\n```\n@codex" }
   const image = new File(["image"], "selection.png", { type: "image/png" })
+
+  it("rejects typed context actions after switching threads", async () => {
+    const { ui, switchThread, client } = setup()
+    switchThread()
+    const result = await ui.actions.invokeActionResult(
+      "composer.attachContext",
+      {
+        ...excerpt,
+        kind: "file",
+        files: [image],
+        target: { workspaceId: "ws_1", threadId: "th_1" },
+      },
+    )
+    expect(result).toEqual({ status: "rejected", code: "target_mismatch" })
+    expect(client.uploadAttachment).not.toHaveBeenCalled()
+  })
 
   it("rejects invalid input and mismatched targets before uploading", async () => {
     const { client, attach } = setup()
@@ -2402,37 +2431,36 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
     renderApp(stores, client, <WorkbenchShell />)
     expect(screen.queryByTestId("daemon-chip")).toBeNull()
     expect(screen.queryByTestId("theme-toggle")).toBeNull()
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true)
-    try {
-      for (const [trigger, name, method, params] of [
-        [
-          "channel-more-ch_legacy",
-          en.deleteConversation,
-          "channel.delete",
-          { channelId: "ch_legacy" },
-        ],
-        [
-          "thread-more-th_task_1",
-          en.deleteThread,
-          "thread.delete",
-          { threadId: "th_task_1" },
-        ],
-        [
-          "project-more-ws_1",
-          en.removeProject,
-          "workspace.delete",
-          { workspaceId: "ws_1" },
-        ],
-      ] as const) {
-        const button = screen.getByTestId(trigger)
-        fireEvent.click(button)
-        fireEvent.click(screen.getByRole("menuitem", { name }))
-        await waitFor(() =>
-          expect(client.call).toHaveBeenCalledWith(method, params),
-        )
-      }
-    } finally {
-      confirm.mockRestore()
+    for (const [trigger, name, method, params] of [
+      [
+        "channel-more-ch_legacy",
+        en.deleteConversation,
+        "channel.delete",
+        { channelId: "ch_legacy" },
+      ],
+      [
+        "thread-more-th_task_1",
+        en.deleteThread,
+        "thread.delete",
+        { threadId: "th_task_1" },
+      ],
+      [
+        "project-more-ws_1",
+        en.removeProject,
+        "workspace.delete",
+        { workspaceId: "ws_1" },
+      ],
+    ] as const) {
+      const button = screen.getByTestId(trigger)
+      fireEvent.click(button)
+      fireEvent.click(screen.getByRole("menuitem", { name }))
+      expect(client.call).not.toHaveBeenCalledWith(method, params)
+      fireEvent.click(
+        within(screen.getByRole("dialog")).getByRole("button", { name }),
+      )
+      await waitFor(() =>
+        expect(client.call).toHaveBeenCalledWith(method, params),
+      )
     }
   })
   it("switches sidebar actions at 256px and opens Quick Add outside the scroll area", () => {
@@ -3134,9 +3162,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     // Drag left past max -> clamp to 760px and persist to localStorage.
     const handle = screen.getByTestId("inspector-resize-handle")
     const inspector = screen.getByTestId("resizable-inspector")
-    fireEvent.mouseDown(handle, { clientX: 900 })
-    fireEvent.mouseMove(window, { clientX: 200 })
-    fireEvent.mouseUp(window)
+    dragGrip(handle, "clientX", 900, 200)
     expect(inspector.getAttribute("data-width")).toBe(
       String(INSPECTOR_MAX_WIDTH),
     )
@@ -3145,9 +3171,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
 
     // Drag right past min -> clamp to 340px and persist to localStorage.
-    fireEvent.mouseDown(handle, { clientX: 500 })
-    fireEvent.mouseMove(window, { clientX: 1200 })
-    fireEvent.mouseUp(window)
+    dragGrip(handle, "clientX", 500, 1200)
     expect(inspector.getAttribute("data-width")).toBe(
       String(INSPECTOR_MIN_WIDTH),
     )
@@ -3179,15 +3203,11 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     const handleY = screen.getByTestId("bottom-panel-resize-logs")
     const storageKey = "heph.bottomPanelHeight.logs"
 
-    fireEvent.mouseDown(handleY, { clientY: 600 })
-    fireEvent.mouseMove(window, { clientY: 50 })
-    fireEvent.mouseUp(window)
+    dragGrip(handleY, "clientY", 600, 50)
     expect(panel.getAttribute("data-height")).toBe(String(520))
     expect(window.localStorage.getItem(storageKey)).toBe(String(520))
 
-    fireEvent.mouseDown(handleY, { clientY: 200 })
-    fireEvent.mouseMove(window, { clientY: 900 })
-    fireEvent.mouseUp(window)
+    dragGrip(handleY, "clientY", 200, 900)
     expect(panel.getAttribute("data-height")).toBe(String(160))
     expect(window.localStorage.getItem(storageKey)).toBe(String(160))
 
@@ -3687,7 +3707,7 @@ describe("Settings suite (Task 9)", () => {
     // Dirty idle worktree requires inline confirmation before removal.
     fireEvent.click(screen.getByTestId("worktree-remove-wt_dirty"))
     expect(
-      screen.getByTestId("worktree-confirm-wt_dirty").textContent,
+      (await screen.findByTestId("worktree-confirm-wt_dirty")).textContent,
     ).toContain("3 uncommitted changes")
     expect(client.call).not.toHaveBeenCalledWith("worktree.remove", {
       worktreeId: "wt_dirty",
@@ -3696,7 +3716,9 @@ describe("Settings suite (Task 9)", () => {
     expect(screen.queryByTestId("worktree-confirm-wt_dirty")).toBeNull()
 
     fireEvent.click(screen.getByTestId("worktree-remove-wt_dirty"))
-    fireEvent.click(screen.getByTestId("worktree-confirm-remove-wt_dirty"))
+    fireEvent.click(
+      await screen.findByTestId("worktree-confirm-remove-wt_dirty"),
+    )
     await waitFor(() => {
       expect(client.call).toHaveBeenCalledWith("worktree.remove", {
         worktreeId: "wt_dirty",
@@ -5426,40 +5448,36 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it("removes window drag listeners when ResizableInspector unmounts mid-drag", () => {
+  it("clears dragging state when ResizableInspector unmounts mid-drag", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel" })
     const client = mockClient()
 
-    // Unmounting ResizableInspector mid-drag removes window drag listeners.
-    const removeSpy = vi.spyOn(window, "removeEventListener")
-    try {
-      const inspRender = renderApp(
-        stores,
-        client,
-        <ResizableInspector
-          inspector={{
-            kind: "subagent",
-            taskId: "dt_wt",
-            childThreadId: "th_sub_1",
-            parentThreadId: "th_1",
-            worktreePath: "/tmp/demo",
-            title: "demo",
-            workspaceId: "ws_1",
-            channelId: "ch_1",
-          }}
-          onClose={() => {}}
-        />,
-      )
-      fireEvent.mouseDown(screen.getByTestId("inspector-resize-handle"), {
-        clientX: 400,
-      })
-      inspRender.unmount()
-      expect(removeSpy).toHaveBeenCalledWith("mousemove", expect.any(Function))
-      expect(removeSpy).toHaveBeenCalledWith("mouseup", expect.any(Function))
-    } finally {
-      removeSpy.mockRestore()
-    }
+    const onDraggingChange = vi.fn()
+    const inspRender = renderApp(
+      stores,
+      client,
+      <ResizableInspector
+        inspector={{
+          kind: "subagent",
+          taskId: "dt_wt",
+          childThreadId: "th_sub_1",
+          parentThreadId: "th_1",
+          worktreePath: "/tmp/demo",
+          title: "demo",
+          workspaceId: "ws_1",
+          channelId: "ch_1",
+        }}
+        onClose={() => {}}
+        onDraggingChange={onDraggingChange}
+      />,
+    )
+    const grip = screen.getByTestId("inspector-resize-handle")
+    grip.setPointerCapture = vi.fn()
+    fireEvent.pointerDown(grip, { pointerId: 1, button: 0, clientX: 400 })
+    expect(onDraggingChange).toHaveBeenLastCalledWith(true)
+    inspRender.unmount()
+    expect(onDraggingChange).toHaveBeenLastCalledWith(false)
   })
 
   it("preserves sibling worktree statuses on removal and respects isCurrent before gate.listPending", async () => {
@@ -5515,16 +5533,16 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("worktree-row-wt_a")).toBeNull()
     })
-    // Removing wt_a must not re-fetch wt_b status.
-    expect(statusCalls).toEqual(["wt_a", "wt_b"])
+    // Removing wt_a rechecks only its own status.
+    expect(statusCalls).toEqual(["wt_a", "wt_b", "wt_a"])
 
     // Explicit Refresh clears dirty confirmation banner and re-fetches wt_b.
     fireEvent.click(screen.getByTestId("worktree-remove-wt_b"))
-    expect(screen.getByTestId("worktree-confirm-wt_b")).toBeTruthy()
+    expect(await screen.findByTestId("worktree-confirm-wt_b")).toBeTruthy()
     fireEvent.click(screen.getByTestId("worktrees-refresh"))
     await waitFor(() => {
       expect(screen.queryByTestId("worktree-confirm-wt_b")).toBeNull()
-      expect(statusCalls).toEqual(["wt_a", "wt_b", "wt_b"])
+      expect(statusCalls).toEqual(["wt_a", "wt_b", "wt_a", "wt_b", "wt_b"])
     })
 
     // hydration.ts skips gate.listPending when isCurrent() turns false after gate.list fails.
@@ -6238,9 +6256,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     // Drag past max -> clamps cleanly to 760px.
     const handle = screen.getByTestId("inspector-resize-handle")
     const inspectorEl = screen.getByTestId("resizable-inspector")
-    fireEvent.mouseDown(handle, { clientX: 900 })
-    fireEvent.mouseMove(window, { clientX: 100 })
-    fireEvent.mouseUp(window)
+    dragGrip(handle, "clientX", 900, 100)
     expect(inspectorEl.getAttribute("data-width")).toBe("760")
 
     // Open in main navigates to the child thread and closes the drawer.

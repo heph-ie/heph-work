@@ -1,4 +1,6 @@
+import { encodeWorkspaceFileUri } from "@heph/plugin-sdk/client"
 import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
+import { ConfirmProvider } from "@heph/ui"
 import {
   createContext,
   type ReactNode,
@@ -20,6 +22,7 @@ import {
   type Locale,
   readStoredLocale,
 } from "./i18n/index.js"
+import { TypedStorage } from "./lib/async-resource.js"
 import {
   applyColorTheme,
   fixedAppearance,
@@ -64,15 +67,13 @@ export function clampSidebarWidth(width: number): number {
     : SIDEBAR_WIDTH_DEFAULT
 }
 function readSidebarWidth() {
-  try {
-    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)
-    if (raw?.trim()) return clampSidebarWidth(Number(raw))
-  } catch {
-    // Storage may be unavailable.
-  }
-  return SIDEBAR_WIDTH_DEFAULT
+  return TypedStorage.get(
+    SIDEBAR_WIDTH_STORAGE_KEY,
+    (raw) =>
+      raw.trim() ? clampSidebarWidth(Number(raw)) : SIDEBAR_WIDTH_DEFAULT,
+    SIDEBAR_WIDTH_DEFAULT,
+  )
 }
-
 export type StreamWidth = number | "full"
 
 export const STREAM_WIDTH_STORAGE_KEY = "heph.streamWidth"
@@ -91,48 +92,28 @@ export function clampStreamWidth(width: number): number {
 }
 
 function readStoredStreamWidth(): StreamWidth {
-  try {
-    const raw = window.localStorage.getItem(STREAM_WIDTH_STORAGE_KEY)
-    if (raw === "full") {
-      return "full"
-    }
-    if (raw !== null) {
-      const parsed = Number.parseFloat(raw)
-      if (Number.isFinite(parsed)) {
-        return clampStreamWidth(parsed)
-      }
-    }
-  } catch {
-    // Ignore storage restrictions.
-  }
-  return STREAM_WIDTH_DEFAULT
+  return TypedStorage.get<StreamWidth>(
+    STREAM_WIDTH_STORAGE_KEY,
+    (raw) =>
+      raw === "full" ? "full" : clampStreamWidth(Number.parseFloat(raw)),
+    STREAM_WIDTH_DEFAULT,
+  )
 }
-
-function persistStreamWidth(next: StreamWidth): void {
-  try {
-    window.localStorage.setItem(
-      STREAM_WIDTH_STORAGE_KEY,
-      next === "full" ? "full" : String(clampStreamWidth(next)),
-    )
-  } catch {
-    // Ignore storage restrictions.
-  }
+function persistStreamWidth(next: StreamWidth) {
+  TypedStorage.set(
+    STREAM_WIDTH_STORAGE_KEY,
+    next === "full" ? "full" : String(clampStreamWidth(next)),
+  )
 }
-
 export const THEME_STORAGE_KEY = "heph.theme"
 
 function readStoredThemeMode(): ThemeControl["mode"] {
-  try {
-    const raw = window.localStorage.getItem(THEME_STORAGE_KEY)
-    if (raw === "system" || raw === "light" || raw === "dark") {
-      return raw
-    }
-  } catch {
-    // Storage may be unavailable.
-  }
-  return "system"
+  return TypedStorage.get<ThemeControl["mode"]>(
+    THEME_STORAGE_KEY,
+    (raw) => (raw === "light" || raw === "dark" ? raw : "system"),
+    "system",
+  )
 }
-
 function systemThemeQuery() {
   return window.matchMedia?.("(prefers-color-scheme: dark)")
 }
@@ -189,7 +170,7 @@ export interface AppContextValue {
     channelId?: string
   }) => void
   openFiles: (params: {
-    workspaceId?: string
+    workspaceId: string
     threadId?: string
     channelId?: string
     worktreePath?: string
@@ -313,11 +294,7 @@ export function AppProvider({
     useState<ThemeControl["mode"]>(readStoredThemeMode)
   const setThemeMode = useCallback((next: ThemeControl["mode"]) => {
     setThemeModeState(next)
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next)
-    } catch {
-      // Keep in-memory theme when storage is unavailable.
-    }
+    TypedStorage.set(THEME_STORAGE_KEY, next)
   }, [])
   const [availableColorThemes, setThemes] = useState<ResolvedPluginTheme[]>([])
   const revision = useStore(stores.themeRevision)
@@ -384,11 +361,7 @@ export function AppProvider({
   const setSidebarWidth = useCallback((next: number) => {
     const width = clampSidebarWidth(next)
     updateSidebarWidth(width)
-    try {
-      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width))
-    } catch {
-      // Keep the in-memory value when persistence is disabled.
-    }
+    TypedStorage.set(SIDEBAR_WIDTH_STORAGE_KEY, String(width))
   }, [])
   const [streamWidth, setStreamWidthState] = useState<StreamWidth>(() =>
     readStoredStreamWidth(),
@@ -423,11 +396,7 @@ export function AppProvider({
     (next: Locale) => {
       stores.localeStore.set(() => next)
       setLocaleState(next)
-      try {
-        window.localStorage.setItem(LOCALE_STORAGE_KEY, next)
-      } catch {
-        // Keep in-memory locale when storage is unavailable.
-      }
+      TypedStorage.set(LOCALE_STORAGE_KEY, next)
       if (typeof document !== "undefined") {
         document.documentElement.lang = next
       }
@@ -465,7 +434,13 @@ export function AppProvider({
   const openDiff = useCallback(
     (params: Parameters<AppContextValue["openDiff"]>[0]) => {
       ui?.inspector.openResource(
-        `heph://diff/${encodeURIComponent(params.worktreePath)}`,
+        params.workspaceId
+          ? encodeWorkspaceFileUri({
+              workspaceId: params.workspaceId,
+              threadId: params.threadId || undefined,
+              path: params.worktreePath,
+            }).replace("heph://file/", "heph://diff/")
+          : `heph://diff/${encodeURIComponent(params.worktreePath)}`,
         params,
       )
     },
@@ -474,10 +449,18 @@ export function AppProvider({
 
   const openFiles = useCallback(
     ({ filePath, ...params }: Parameters<AppContextValue["openFiles"]>[0]) => {
-      ui?.inspector.openResource(`heph://file/${filePath}`, {
-        path: filePath,
-        ...params,
-      })
+      ui?.inspector.openResource(
+        encodeWorkspaceFileUri({
+          path: filePath,
+          workspaceId: params.workspaceId,
+          threadId: params.threadId,
+          line: params.line,
+        }),
+        {
+          path: filePath,
+          ...params,
+        },
+      )
     },
     [ui],
   )
@@ -588,7 +571,11 @@ export function AppProvider({
     ],
   )
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+  return (
+    <AppContext.Provider value={value}>
+      <ConfirmProvider>{children}</ConfirmProvider>
+    </AppContext.Provider>
+  )
 }
 
 export function useApp(): AppContextValue {

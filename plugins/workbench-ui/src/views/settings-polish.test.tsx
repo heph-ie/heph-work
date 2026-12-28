@@ -381,3 +381,120 @@ it("copies an unavailable agent's manual install hint and labels its tool option
     vi.unstubAllGlobals()
   }
 })
+
+it("protects daemon guardrails until hydrated and enforces five hops", async () => {
+  const initial = Promise.withResolvers<unknown>()
+  const call = mount(
+    <SettingsDaemonView />,
+    undefined,
+    vi.fn(async (method: string) =>
+      method === "settings.get" ? initial.promise : {},
+    ),
+  )
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
+  expect(save.disabled).toBe(true)
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: en.resetDefault })
+      .disabled,
+  ).toBe(true)
+  const settings = {
+    idleTimeoutMinutes: 9,
+    maxAutoHops: 4,
+    gateTimeoutMinutes: 19,
+  }
+  await act(async () => initial.resolve(settings))
+  const hops = screen.getByRole<HTMLInputElement>("spinbutton", {
+    name: en.maxAutoHopsLabel,
+  })
+  expect(hops.max).toBe("5")
+  expect(hops.value).toBe("4")
+  fireEvent.change(hops, { target: { value: "6" } })
+  expect(save.disabled).toBe(true)
+  fireEvent.change(hops, { target: { value: "5" } })
+  fireEvent.click(save)
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("settings.patch", {
+      ...settings,
+      maxAutoHops: 5,
+    }),
+  )
+})
+
+it("rechecks dirty state and tracks concurrent removals independently", async () => {
+  const stores = createWorkbenchStores()
+  stores.worktree.set(() =>
+    ["a", "b", "c"].map((id) => ({
+      id,
+      workspaceId: "ws",
+      repoPath: "/tmp/demo",
+      path: `/tmp/${id}`,
+      branch: id,
+      status: "active" as const,
+      createdAt: "2026-12-24T00:00:00Z",
+    })),
+  )
+  const pending = new Map(
+    ["a", "b"].map((id) => [id, Promise.withResolvers<unknown>()]),
+  )
+  let changed = false
+  const call = vi.fn(
+    async (method: string, params?: { worktreeId: string }) => {
+      const id = params?.worktreeId ?? ""
+      if (method === "worktree.status")
+        return {
+          worktreeId: id,
+          activeTurns: 0,
+          dirty: changed && id === "c",
+          changedFiles: 1,
+          isGit: true,
+        }
+      if (method === "worktree.remove") return pending.get(id)?.promise
+      return {}
+    },
+  )
+  mount(<SettingsWorkspacesView />, stores, call)
+  const remove = (id: string) =>
+    screen.getByTestId<HTMLButtonElement>(`worktree-remove-${id}`)
+  await waitFor(() => expect(remove("a").disabled).toBe(false))
+  changed = true
+  for (const id of ["a", "b", "c"]) fireEvent.click(remove(id))
+  expect(await screen.findByTestId("worktree-confirm-c")).toBeTruthy()
+  expect(call).not.toHaveBeenCalledWith("worktree.remove", { worktreeId: "c" })
+  expect(remove("a").disabled).toBe(true)
+  expect(remove("b").disabled).toBe(true)
+  await act(async () => pending.get("b")?.resolve({}))
+  expect(remove("a").disabled).toBe(true)
+  expect(screen.getByTestId("worktree-confirm-c")).toBeTruthy()
+  await act(async () => pending.get("a")?.resolve({}))
+})
+
+it("keeps guardrails locked after failed hydration and cancels cache clearing", async () => {
+  const call = mount(
+    <SettingsDaemonView />,
+    undefined,
+    vi.fn(async (method: string) => {
+      if (method === "settings.get") throw new Error("settings unavailable")
+      if (method === "storage.stats")
+        return {
+          dbBytes: 1,
+          attachmentsBytes: 2,
+          attachmentsCount: 1,
+          avatarsBytes: 1,
+          avatarsCount: 1,
+        }
+      return {}
+    }),
+  )
+  expect(await screen.findByText(/settings unavailable/)).toBeTruthy()
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: en.save }).disabled,
+  ).toBe(true)
+  fireEvent.click(screen.getByRole("button", { name: en.clearAllAttachments }))
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: en.cancel }),
+  )
+  await act(async () => {})
+  expect(call).not.toHaveBeenCalledWith("storage.clearAttachments", {
+    all: true,
+  })
+})

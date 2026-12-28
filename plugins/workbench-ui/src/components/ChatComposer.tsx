@@ -1,9 +1,5 @@
 import type { ComposerContextInput } from "@heph/plugin-sdk/client"
-import type {
-  AgentAvatar as AgentAvatarModel,
-  AgentProfile,
-  PermissionPolicy,
-} from "@heph/protocol"
+import type { AgentProfile } from "@heph/protocol"
 import {
   ArrowUp,
   Eye,
@@ -28,20 +24,10 @@ import { flushSync } from "react-dom"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
-import {
-  type AccessLevel,
-  accessLevelFromAgent,
-  agentFieldsFromAccessLevel,
-  isPermissionNativeMode,
-  mapAccessLevelToNativeMode,
-  readAgentSessionPrefs,
-  readDefaultAccessLevel,
-  writeAgentSessionPrefs,
-} from "../lib/permissions.js"
+import { type AccessLevel, readDefaultAccessLevel } from "../lib/permissions.js"
 import {
   collectDescendantTasks,
   isActiveAgent,
-  upsertEntity,
 } from "../lib/project-helpers.js"
 import {
   dispatchInsertComposerQuote,
@@ -49,7 +35,6 @@ import {
 } from "../lib/ui-events.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import type { SelectOption } from "../primitives/Select.js"
-import { RpcCallError } from "../rpc-client.js"
 import type { CommandResultMessage } from "../stores.js"
 import { ComposerContextChip } from "./ComposerContextChip.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
@@ -58,17 +43,21 @@ import {
   ComposerPermissionsChip,
 } from "./ComposerOptionsPopover.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
-import {
-  RichComposerEditor,
-  type RichComposerHandle,
-} from "./RichComposerEditor.js"
+import { RichComposerEditor } from "./RichComposerEditor.js"
 import { SlotMount } from "./SlotMount.js"
 
 const menuSurface =
   "absolute bottom-full left-0 right-0 z-30 mb-2 rounded-[10px] border border-hairline bg-surface p-1 shadow-popover max-h-[260px] overflow-y-auto"
 const menuHeading = "px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-ink-muted"
 
-const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
+import { targetMismatch } from "../lib/resource-registry.js"
+import {
+  type MentionCandidate,
+  type SlashCandidate,
+  useComposerAutocomplete,
+} from "./composer/useComposerAutocomplete.js"
+import { useComposerDraft } from "./composer/useComposerDraft.js"
+import { useComposerSessionMeta } from "./composer/useComposerSessionMeta.js"
 
 function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
   switch (level) {
@@ -203,205 +192,7 @@ function extractMentionedAgentIds(
   return ids
 }
 
-interface AgentMention {
-  kind: "agent"
-  id: string
-  providerId: string
-  label: string
-  avatar?: AgentAvatarModel
-  permissionPolicy: PermissionPolicy
-  description?: string
-}
-
-interface FileMention {
-  kind: "file"
-  id: string
-  label: string
-  name: string
-}
-
-type MentionCandidate = AgentMention | FileMention
-
-interface AcpConfigOptionValue {
-  value: string
-  name?: string
-  description?: string | null
-}
-
-interface AcpConfigOptionGroup {
-  group?: string
-  options?: AcpConfigOptionValue[]
-}
-
-interface AcpConfigOption {
-  id: string
-  name?: string
-  category?: string | null
-  currentValue?: string
-  options?: Array<AcpConfigOptionValue | AcpConfigOptionGroup>
-}
-
-interface AcpModelInfo {
-  modelId: string
-  name?: string
-}
-
-interface AcpModeInfo {
-  id: string
-  name?: string
-}
-
 let commandResultId = 0
-
-interface AcpCommandInfo {
-  name: string
-  description?: string
-}
-
-interface SlashCandidate extends AcpCommandInfo {
-  source: "agent" | "skill" | "mcp" | "workbench" | "plugin"
-  group: string
-}
-
-interface McpServer {
-  id: string
-  command: string
-  workspaceId?: string
-}
-
-interface AcpSessionMeta {
-  configOptions?: AcpConfigOption[]
-  models?: {
-    currentModelId?: string | null
-    availableModels?: AcpModelInfo[]
-  } | null
-  modes?: {
-    currentModeId?: string | null
-    availableModes?: AcpModeInfo[]
-  } | null
-  availableCommands?: AcpCommandInfo[]
-}
-
-interface DerivedSelect {
-  configId: string | null
-  currentValue: string
-  options: Array<{ value: string; label: string }>
-}
-
-interface InteractionModeSelect extends DerivedSelect {
-  hasDefaultToggle: boolean
-  defaultFallbackModeId?: string
-}
-
-function applyOptimisticSessionMeta(
-  prev: AcpSessionMeta,
-  kind: "model" | "mode" | "config",
-  select: DerivedSelect,
-  nextValue: string,
-): AcpSessionMeta {
-  if (select.configId !== null && Array.isArray(prev.configOptions)) {
-    return {
-      ...prev,
-      configOptions: prev.configOptions.map((opt) =>
-        opt.id === select.configId ? { ...opt, currentValue: nextValue } : opt,
-      ),
-    }
-  }
-  if (kind === "model" && prev.models) {
-    return {
-      ...prev,
-      models: { ...prev.models, currentModelId: nextValue },
-    }
-  }
-  if (kind === "mode" && prev.modes) {
-    return {
-      ...prev,
-      modes: { ...prev.modes, currentModeId: nextValue },
-    }
-  }
-  return prev
-}
-
-function buildSessionConfigPayload(
-  threadId: string,
-  agentProfileId: string,
-  kind: "model" | "mode" | "config",
-  select: DerivedSelect,
-  nextValue: string,
-) {
-  if (select.configId !== null) {
-    return {
-      threadId,
-      agentProfileId,
-      configId: select.configId,
-      value: nextValue,
-    }
-  }
-  if (kind === "model") {
-    return {
-      threadId,
-      agentProfileId,
-      modelId: nextValue,
-    }
-  }
-  return {
-    threadId,
-    agentProfileId,
-    modeId: nextValue,
-  }
-}
-
-function flattenConfigOptions(
-  raw: AcpConfigOption["options"],
-): Array<{ value: string; label: string }> {
-  if (!Array.isArray(raw)) {
-    return []
-  }
-  const result: Array<{ value: string; label: string }> = []
-  for (const item of raw) {
-    if (!item || typeof item !== "object") {
-      continue
-    }
-    if ("options" in item && Array.isArray(item.options)) {
-      for (const nested of item.options) {
-        if (nested && typeof nested.value === "string") {
-          result.push({
-            value: nested.value,
-            label: nested.name ?? nested.value,
-          })
-        }
-      }
-    } else if ("value" in item && typeof item.value === "string") {
-      result.push({ value: item.value, label: item.name ?? item.value })
-    }
-  }
-  return result
-}
-
-function pickCurrentValue(
-  candidate: string | null | undefined,
-  options: ReadonlyArray<{ value: string; label: string }>,
-): string {
-  if (
-    candidate !== null &&
-    candidate !== undefined &&
-    options.some((opt) => opt.value === candidate)
-  ) {
-    return candidate
-  }
-  return options[0]?.value ?? ""
-}
-
-function isAcpSessionMeta(value: unknown): value is AcpSessionMeta {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    ("configOptions" in value ||
-      "models" in value ||
-      "modes" in value ||
-      "availableCommands" in value)
-  )
-}
 
 export interface DraftSubmitPayload {
   body: string
@@ -471,13 +262,6 @@ function quoteContext({ title, text }: DraftContext) {
   return `${fence}quoted_reference\n${content}\n${fence}`
 }
 
-interface UploadedAttachment {
-  contextId?: string
-  id: string
-  file: File
-  artifactId?: string
-}
-
 export function ChatComposer({
   threadId,
   workspaceId,
@@ -520,6 +304,7 @@ export function ChatComposer({
     stores,
     ui,
     toast,
+    locale,
     preferences,
     streamWidth,
     t,
@@ -527,40 +312,30 @@ export function ChatComposer({
     setInspector,
   } = useApp()
   const actions = useUiSlots(ui, "composerAction")
-  const slashCommands = useUiSlots(ui, "slashCommand")
-  const clientCommands = useMemo(() => {
-    const commands = new Map<string, (typeof slashCommands)[number]>()
-    for (const command of slashCommands) {
-      const name = command.name.replace(/^\//, "")
-      if (name && !commands.has(name)) commands.set(name, { ...command, name })
-    }
-    return commands
-  }, [slashCommands])
   const agents = useStore(stores.agent)
   const memberSessions = useStore(stores.memberSession)
   const gates = useStore(stores.gate)
   const delegatedTasks = useStore(stores.delegatedTask)
   const worktrees = useStore(stores.worktree)
-  const daemon = useStore(stores.daemon)
-  const [body, setBody] = useState("")
-  const [before, setBefore] = useState("")
+
+  const {
+    editorRef,
+    body,
+    setBody,
+    fileIds,
+    setFileIds,
+    attachments,
+    setAttachments,
+    composerError,
+    setComposerError,
+    captureDraft,
+    restoreDraft,
+  } = useComposerDraft(workspaceId, threadId)
   const [dragging, setDragging] = useState(false)
   const [sending, setSending] = useState(false)
   const nextContext = useRef(0)
   const [contexts, setContexts] = useState<DraftContext[]>([])
-  const [attachments, setAttachments] = useState<UploadedAttachment[]>([])
-  const [composerError, setComposerError] = useState<string | null>(null)
-  const [mentionIndex, setMentionIndex] = useState(0)
-  const [dismissedQuery, setDismissedQuery] = useState<string | null>(null)
-  const [fileMentions, setFileMentions] = useState<FileMention[]>([])
-  const [slashIndex, setSlashIndex] = useState(0)
-  const [dismissedSlashQuery, setDismissedSlashQuery] = useState<string | null>(
-    null,
-  )
-  const [sessionMeta, setSessionMeta] = useState<AcpSessionMeta | null>(null)
-  const [metaRefreshTick, setMetaRefreshTick] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const editorRef = useRef<RichComposerHandle>(null)
   useEffect(() => {
     if (isSubagent) return
     function appendQuote({
@@ -591,9 +366,8 @@ export function ChatComposer({
       unregister?.()
       window.removeEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
     }
-  }, [isSubagent, ui])
+  }, [isSubagent, ui, editorRef])
 
-  const [fileIds, setFileIds] = useState(new Set<string>())
   const uploading =
     sending || (!draftMode && attachments.some((a) => !a.artifactId))
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
@@ -609,9 +383,6 @@ export function ChatComposer({
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
     .map((a) => ({ ...a, uploading: !draftMode && !a.artifactId }))
-  const fileReqRef = useRef(0)
-  const configReqRef = useRef(0)
-  const appliedPrefsRef = useRef<Set<string>>(new Set())
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -635,14 +406,6 @@ export function ChatComposer({
   const running = memberSessions.some(
     (session) => session.threadId === threadId && session.status === "running",
   )
-  const prevRunningRef = useRef(running)
-
-  useEffect(() => {
-    if (prevRunningRef.current && !running) {
-      setMetaRefreshTick((tick) => tick + 1)
-    }
-    prevRunningRef.current = running
-  }, [running])
 
   // Keep SessionMeta (Model/Mode selectors) pinned to the Lead agent;
   // @mentions delegate via Lead rather than retargeting the composer.
@@ -674,133 +437,47 @@ export function ChatComposer({
     ? activeAgents.find((a) => a.id === targetAgentId)
     : undefined
 
-  const provider = draftMode
-    ? (targetAgent?.providerId ?? draftProviderId)
-    : undefined
-  const cwd = draftMode ? workspacePath : undefined
-  const metaKey = draftMode
-    ? JSON.stringify([workspaceId, targetAgentId, provider, draftCandidateKey])
-    : targetAgentId
-      ? `${threadId}:${targetAgentId}`
-      : ""
-  const activeMetaKeyRef = useRef(metaKey)
-  const prevMetaKeyRef = useRef<string | null>(null)
-
-  useEffect(() => {
-    void metaRefreshTick
-    activeMetaKeyRef.current = metaKey
-    const keyChanged = prevMetaKeyRef.current !== metaKey
-    prevMetaKeyRef.current = metaKey
-    if (keyChanged) {
-      configReqRef.current += 1
-      setSessionMeta(null)
-    }
-    if (draftMode ? !provider : !targetAgentId) {
-      setSessionMeta(null)
-      return
-    }
-    const reqMetaKey = metaKey
-    const reqId = configReqRef.current
-    let cancelled = false
-    const request = draftMode
-      ? client
-          .call<AcpSessionMeta | null>("acp.getSessionOptions", {
-            providerId: provider,
-            cwd,
-          })
-          .catch((error) => {
-            if (!(error instanceof RpcCallError && error.code === -32601))
-              throw error
-            return client.call<AcpSessionMeta | null>("acp.describeOptions", {
-              providerId: provider,
-              cwd,
-            })
-          })
-      : client.call<AcpSessionMeta | null>("acp.getSessionMeta", {
-          threadId,
-          agentProfileId: targetAgentId,
-          hydrate: true,
-        })
-    void request
-      .then((res) => {
-        if (
-          !cancelled &&
-          activeMetaKeyRef.current === reqMetaKey &&
-          configReqRef.current === reqId
-        ) {
-          setSessionMeta(isAcpSessionMeta(res) ? res : null)
-        }
-      })
-      .catch(() => {
-        if (
-          !cancelled &&
-          activeMetaKeyRef.current === reqMetaKey &&
-          configReqRef.current === reqId
-        ) {
-          setSessionMeta(null)
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [
-    client,
-    draftMode,
-    provider,
-    cwd,
-    metaKey,
-    metaRefreshTick,
-    targetAgentId,
+  const {
+    availableCommands,
+    modelSelect,
+    modeSelect,
+    thoughtLevelSelect,
+    effectiveAccessLevel,
+    handleAccessLevelChange,
+    handleModelChange,
+    handleThoughtLevelChange,
+    handleModeChange,
+  } = useComposerSessionMeta({
     threadId,
-  ])
-
-  const modelSelect = useMemo<DerivedSelect | null>(() => {
-    if (!sessionMeta) {
-      return null
-    }
-    const configOpt = sessionMeta.configOptions?.find(
-      (opt) => opt.category === "model" || opt.id === "model",
-    )
-    if (configOpt) {
-      const options = flattenConfigOptions(configOpt.options)
-      if (options.length > 0) {
-        return {
-          configId: configOpt.id,
-          currentValue: pickCurrentValue(configOpt.currentValue, options),
-          options,
-        }
-      }
-    }
-    const avail = sessionMeta.models?.availableModels
-    if (Array.isArray(avail) && avail.length > 0) {
-      const options = avail.map((m) => ({
-        value: m.modelId,
-        label: m.name ?? m.modelId,
-      }))
-      return {
-        configId: null,
-        currentValue: pickCurrentValue(
-          sessionMeta.models?.currentModelId,
-          options,
-        ),
-        options,
-      }
-    }
-    return null
-  }, [sessionMeta])
-
-  const [draftAccessLevel, setDraftAccessLevel] = useState<{
-    key: string
-    level: AccessLevel
-  }>()
-  const effectiveAccessLevel: AccessLevel =
-    draftMode && draftAccessLevel?.key === metaKey
-      ? draftAccessLevel.level
-      : targetAgent
-        ? accessLevelFromAgent(targetAgent)
-        : ((draftMode ? draftDefaultAccessLevel : undefined) ??
-          readDefaultAccessLevel())
-
+    workspaceId,
+    workspacePath,
+    draftMode,
+    draftCandidateKey,
+    draftProviderId,
+    draftDefaultAccessLevel,
+    targetAgent,
+    running,
+    setComposerError,
+  })
+  const {
+    clientCommands,
+    endpoint,
+    commandRequest,
+    mentionCandidates,
+    agentMentions,
+    fileMentions,
+    slashCandidates,
+    index: selectedIndex,
+    setIndex,
+    setBefore,
+    handleCompletionKey,
+  } = useComposerAutocomplete({
+    activeAgents,
+    activeMemberIds,
+    threadId,
+    workspaceId,
+    availableCommands,
+  })
   const accessOptions = useMemo<readonly SelectOption<AccessLevel>[]>(
     () => [
       {
@@ -840,470 +517,6 @@ export function ChatComposer({
     ],
   )
 
-  const rawModeSelect = useMemo<DerivedSelect | null>(() => {
-    if (!sessionMeta) {
-      return null
-    }
-    const avail = sessionMeta.modes?.availableModes
-    if (Array.isArray(avail) && avail.length > 0) {
-      const options = avail.map((m) => ({
-        value: m.id,
-        label: m.name ?? m.id,
-      }))
-      return {
-        configId: null,
-        currentValue: pickCurrentValue(
-          sessionMeta.modes?.currentModeId,
-          options,
-        ),
-        options,
-      }
-    }
-    const configOpt = sessionMeta.configOptions?.find(
-      (opt) => opt.category === "mode" || opt.id === "mode",
-    )
-    if (configOpt) {
-      const options = flattenConfigOptions(configOpt.options)
-      if (options.length > 0) {
-        return {
-          configId: configOpt.id,
-          currentValue: pickCurrentValue(configOpt.currentValue, options),
-          options,
-        }
-      }
-    }
-    return null
-  }, [sessionMeta])
-
-  const modeSelect = useMemo<InteractionModeSelect | null>(() => {
-    if (!rawModeSelect) {
-      return null
-    }
-    const providerId = targetAgent?.providerId ?? ""
-    const isReadonlyTarget = targetAgent?.permissionPolicy === "readonly"
-    const rawOptions = rawModeSelect.options
-    const nonPermOptions = rawOptions.filter(
-      (opt) => !isPermissionNativeMode(providerId, opt.value),
-    )
-
-    if (isReadonlyTarget) {
-      const readonlyOptions = nonPermOptions.filter((opt) =>
-        READONLY_MODE_IDS.has(opt.value.trim().toLowerCase()),
-      )
-      if (readonlyOptions.length === 0) {
-        return null
-      }
-      return {
-        configId: rawModeSelect.configId,
-        currentValue: pickCurrentValue(
-          rawModeSelect.currentValue,
-          readonlyOptions,
-        ),
-        options: readonlyOptions,
-        hasDefaultToggle: false,
-      }
-    }
-
-    if (nonPermOptions.length === 0) {
-      return null
-    }
-
-    if (nonPermOptions.length === 1 && rawOptions.length > 1) {
-      const rawDefaultOpt = rawOptions.find(
-        (opt) => opt.value.trim().toLowerCase() === "default",
-      )
-      const defaultLabel = rawDefaultOpt?.label ?? t.cliDefaultOption
-      const options = [
-        { value: "default", label: defaultLabel },
-        ...nonPermOptions,
-      ]
-      const currentIsNonPerm = nonPermOptions.some(
-        (opt) => opt.value === rawModeSelect.currentValue,
-      )
-      return {
-        configId: rawModeSelect.configId,
-        currentValue: currentIsNonPerm ? rawModeSelect.currentValue : "default",
-        options,
-        hasDefaultToggle: true,
-        defaultFallbackModeId: rawDefaultOpt?.value ?? rawOptions[0]?.value,
-      }
-    }
-
-    return {
-      configId: rawModeSelect.configId,
-      currentValue: pickCurrentValue(
-        rawModeSelect.currentValue,
-        nonPermOptions,
-      ),
-      options: nonPermOptions,
-      hasDefaultToggle: false,
-    }
-  }, [
-    rawModeSelect,
-    t.cliDefaultOption,
-    targetAgent?.providerId,
-    targetAgent?.permissionPolicy,
-  ])
-
-  const thoughtLevelSelect = useMemo<
-    (DerivedSelect & { label: string }) | null
-  >(() => {
-    if (!sessionMeta || !Array.isArray(sessionMeta.configOptions)) {
-      return null
-    }
-    const configOpt = sessionMeta.configOptions.find(
-      (opt) =>
-        opt.category === "thought_level" ||
-        opt.id === "thought_level" ||
-        opt.category === "reasoning_effort" ||
-        opt.id === "effort" ||
-        opt.id === "reasoning_effort",
-    )
-    if (!configOpt) {
-      return null
-    }
-    const options = flattenConfigOptions(configOpt.options)
-    if (options.length === 0) {
-      return null
-    }
-    return {
-      configId: configOpt.id,
-      currentValue: pickCurrentValue(configOpt.currentValue, options),
-      options,
-      label: configOpt.name?.trim() || t.thinkingLevel,
-    }
-  }, [sessionMeta, t.thinkingLevel])
-
-  useEffect(() => {
-    if (draftMode || !sessionMeta || !targetAgent || !metaKey) {
-      return
-    }
-    if (appliedPrefsRef.current.has(metaKey)) {
-      return
-    }
-    appliedPrefsRef.current.add(metaKey)
-
-    const prefs = readAgentSessionPrefs(targetAgent.id)
-    const steps: Array<{
-      kind: "model" | "mode" | "config"
-      select: DerivedSelect
-      value: string
-    }> = []
-
-    if (
-      prefs.modelId &&
-      modelSelect &&
-      prefs.modelId !== modelSelect.currentValue &&
-      modelSelect.options.some((opt) => opt.value === prefs.modelId)
-    ) {
-      steps.push({
-        kind: "model",
-        select: modelSelect,
-        value: prefs.modelId,
-      })
-    }
-
-    const savedThought =
-      prefs.thoughtLevel ??
-      (thoughtLevelSelect?.configId
-        ? prefs.configValues?.[thoughtLevelSelect.configId]
-        : undefined)
-    if (
-      savedThought &&
-      thoughtLevelSelect &&
-      savedThought !== thoughtLevelSelect.currentValue &&
-      thoughtLevelSelect.options.some((opt) => opt.value === savedThought)
-    ) {
-      steps.push({
-        kind: "config",
-        select: thoughtLevelSelect,
-        value: savedThought,
-      })
-    }
-
-    if (rawModeSelect) {
-      const currentNativeLower = rawModeSelect.currentValue.trim().toLowerCase()
-      if (currentNativeLower === "default") {
-        const desiredNativeMode = mapAccessLevelToNativeMode(
-          targetAgent.providerId,
-          effectiveAccessLevel,
-          rawModeSelect.options.map((opt) => opt.value),
-        )
-        if (
-          desiredNativeMode &&
-          desiredNativeMode.trim().toLowerCase() !== currentNativeLower
-        ) {
-          steps.push({
-            kind: "mode",
-            select: rawModeSelect,
-            value: desiredNativeMode,
-          })
-        }
-      }
-    }
-
-    if (steps.length === 0) {
-      return
-    }
-
-    const reqMetaKey = metaKey
-    const startReqId = configReqRef.current
-    const agentProfileId = targetAgent.id
-    void (async () => {
-      for (const step of steps) {
-        if (
-          !mountedRef.current ||
-          activeMetaKeyRef.current !== reqMetaKey ||
-          configReqRef.current !== startReqId
-        ) {
-          return
-        }
-        const payload = buildSessionConfigPayload(
-          threadId,
-          agentProfileId,
-          step.kind,
-          step.select,
-          step.value,
-        )
-        try {
-          const res = await client.call<AcpSessionMeta | null>(
-            "acp.setSessionConfig",
-            payload,
-          )
-          if (
-            !mountedRef.current ||
-            activeMetaKeyRef.current !== reqMetaKey ||
-            configReqRef.current !== startReqId
-          ) {
-            return
-          }
-          if (isAcpSessionMeta(res)) {
-            setSessionMeta(res)
-          } else {
-            setSessionMeta((prev) =>
-              prev
-                ? applyOptimisticSessionMeta(
-                    prev,
-                    step.kind,
-                    step.select,
-                    step.value,
-                  )
-                : prev,
-            )
-          }
-        } catch {
-          // Best-effort initial preference/mode hydration; leave live meta intact.
-        }
-      }
-    })()
-  }, [
-    client,
-    draftMode,
-    effectiveAccessLevel,
-    metaKey,
-    modelSelect,
-    rawModeSelect,
-    sessionMeta,
-    targetAgent,
-    thoughtLevelSelect,
-    threadId,
-  ])
-
-  const mentionQuery = useMemo(() => {
-    const match = /(?:^|\s)@([\w./-]*)$/.exec(before)
-    return match ? match[1] : null
-  }, [before])
-
-  const agentMentions = useMemo<AgentMention[]>(() => {
-    if (mentionQuery === null || mentionQuery === dismissedQuery) {
-      return []
-    }
-    const needle = mentionQuery.toLowerCase()
-    return activeAgents
-      .filter((agent) => activeMemberIds.includes(agent.id))
-      .filter((agent) => agent.name.toLowerCase().includes(needle))
-      .map((agent) => ({
-        kind: "agent",
-        id: agent.id,
-        providerId: agent.providerId,
-        label: agent.name,
-        avatar: agent.avatar,
-        permissionPolicy: agent.permissionPolicy,
-        description: agent.description,
-      }))
-  }, [activeAgents, activeMemberIds, dismissedQuery, mentionQuery])
-
-  useEffect(() => {
-    if (mentionQuery === null || mentionQuery === dismissedQuery) {
-      setFileMentions([])
-      return
-    }
-    let cancelled = false
-    const reqId = fileReqRef.current + 1
-    fileReqRef.current = reqId
-    const timer = setTimeout(() => {
-      void client
-        .call<Array<{ path: string; name: string }>>("workspace.listFiles", {
-          workspaceId,
-          threadId: threadId || undefined,
-          query: mentionQuery,
-          limit: 8,
-        })
-        .then((res) => {
-          if (cancelled || fileReqRef.current !== reqId) {
-            return
-          }
-          if (Array.isArray(res)) {
-            setFileMentions(
-              res
-                .filter(
-                  (item): item is { path: string; name: string } =>
-                    item !== null &&
-                    typeof item === "object" &&
-                    typeof item.path === "string" &&
-                    typeof item.name === "string",
-                )
-                .map((item) => ({
-                  kind: "file" as const,
-                  id: item.path,
-                  label: item.path,
-                  name: item.name,
-                })),
-            )
-          } else {
-            setFileMentions([])
-          }
-        })
-        .catch(() => {
-          if (!cancelled && fileReqRef.current === reqId) {
-            setFileMentions([])
-          }
-        })
-    }, 150)
-    return () => {
-      cancelled = true
-      clearTimeout(timer)
-    }
-  }, [client, dismissedQuery, mentionQuery, threadId, workspaceId])
-
-  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
-    if (mentionQuery === null || mentionQuery === dismissedQuery) {
-      return []
-    }
-    return [...agentMentions, ...fileMentions]
-  }, [agentMentions, dismissedQuery, fileMentions, mentionQuery])
-
-  const [pluginCommands, setPluginCommands] = useState<AcpCommandInfo[]>([])
-  const commandRequest = useRef<Promise<AcpCommandInfo[]> | null>(null)
-  const endpoint = daemon.endpoint?.url
-  // biome-ignore lint/correctness/useExhaustiveDependencies: switchDaemon reuses the client
-  useEffect(() => {
-    async function loadCommands() {
-      try {
-        const commands = await client.call<AcpCommandInfo[]>("commands.list")
-        return Array.isArray(commands) ? commands : []
-      } catch (error) {
-        // Older daemons have no plugin commands. Other failures leave routing
-        // unknown, so a slash submission must not fall through to the agent.
-        if (error instanceof RpcCallError && error.code === -32601) return []
-        throw error
-      }
-    }
-    setPluginCommands([])
-    if (daemon.state !== "online" && daemon.state !== "idle") return
-    const request = loadCommands()
-    commandRequest.current = request
-    void request
-      .then((commands) => {
-        if (commandRequest.current === request) setPluginCommands(commands)
-      })
-      .catch(() => {})
-    return () => {
-      commandRequest.current = null
-    }
-  }, [client, endpoint, daemon.state])
-
-  const [installedSkills, setInstalledSkills] = useState<AcpCommandInfo[]>([])
-  const [mcpServers, setMcpServers] = useState<McpServer[]>([])
-  useEffect(() => {
-    let active = true
-    setInstalledSkills([])
-    setMcpServers([])
-    async function loadSkills() {
-      const skills = await client.skillsList(workspaceId)
-      if (active && Array.isArray(skills)) setInstalledSkills(skills)
-    }
-    async function loadServers() {
-      const servers = await client.call<McpServer[]>("mcp.list")
-      if (active && Array.isArray(servers))
-        setMcpServers(
-          servers.filter(
-            (server) =>
-              !server.workspaceId || server.workspaceId === workspaceId,
-          ),
-        )
-    }
-    void loadSkills().catch(() => {})
-    void loadServers().catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [client, workspaceId])
-
-  const slashQuery =
-    mentionQuery === null
-      ? (/(?:^|\s)\/([\w.:/-]*)$/.exec(before)?.[1] ?? null)
-      : null
-  const slashCandidates = useMemo<SlashCandidate[]>(() => {
-    if (slashQuery === null || slashQuery === dismissedSlashQuery) return []
-    const needle = slashQuery.toLowerCase()
-    const candidates: SlashCandidate[] = []
-    function add(
-      source: SlashCandidate["source"],
-      group: string,
-      commands: AcpCommandInfo[],
-    ) {
-      for (const { name, description } of commands) {
-        if (
-          name.toLowerCase().includes(needle) ||
-          description?.toLowerCase().includes(needle)
-        ) {
-          candidates.push({ source, group, name, description })
-        }
-      }
-    }
-    if (before.trimStart().startsWith("/") && !/\s/.test(before.trimStart())) {
-      add("plugin", t.skills.commandsGroupLabel, [
-        ...clientCommands.values(),
-        ...pluginCommands.filter(({ name }) => !clientCommands.has(name)),
-      ])
-    }
-    add("agent", t.slashGroupAgent, sessionMeta?.availableCommands ?? [])
-    add("skill", t.skills.groupLabel, installedSkills)
-    add(
-      "mcp",
-      t.slashGroupMcp,
-      mcpServers.map((server) => ({
-        name: `mcp:${server.id}`,
-        description: server.command,
-      })),
-    )
-    add("workbench", t.slashGroupWorkbench, [
-      { name: "clear", description: t.slashCmdClearDesc },
-    ])
-    return candidates
-  }, [
-    slashQuery,
-    before,
-    pluginCommands,
-    clientCommands,
-    dismissedSlashQuery,
-    sessionMeta?.availableCommands,
-    installedSkills,
-    mcpServers,
-    t,
-  ])
-
   function applyMention(mention: MentionCandidate) {
     editorRef.current?.replaceQueryBeforeCaret("@", {
       kind: mention.kind,
@@ -1331,162 +544,7 @@ export function ChatComposer({
       setContexts([])
       setComposerError(null)
     }
-    setSlashIndex(0)
-    setDismissedSlashQuery(null)
     editorRef.current?.focus()
-  }
-
-  function updateSessionConfig(
-    kind: "model" | "mode" | "config",
-    select: DerivedSelect,
-    nextValue: string,
-  ) {
-    if (draftMode) {
-      setSessionMeta((prev) =>
-        prev ? applyOptimisticSessionMeta(prev, kind, select, nextValue) : prev,
-      )
-      return
-    }
-    if (!targetAgentId) {
-      return
-    }
-    const reqMetaKey = metaKey
-    const reqId = configReqRef.current + 1
-    configReqRef.current = reqId
-    const prevMeta = sessionMeta
-    setComposerError(null)
-    setSessionMeta((prev) =>
-      prev ? applyOptimisticSessionMeta(prev, kind, select, nextValue) : prev,
-    )
-    const payload = buildSessionConfigPayload(
-      threadId,
-      targetAgentId,
-      kind,
-      select,
-      nextValue,
-    )
-    void client
-      .call<AcpSessionMeta | null>("acp.setSessionConfig", payload)
-      .then((res) => {
-        if (
-          activeMetaKeyRef.current === reqMetaKey &&
-          configReqRef.current === reqId &&
-          isAcpSessionMeta(res)
-        ) {
-          setSessionMeta(res)
-        }
-      })
-      .catch((cause: unknown) => {
-        if (
-          activeMetaKeyRef.current === reqMetaKey &&
-          configReqRef.current === reqId
-        ) {
-          setSessionMeta(prevMeta)
-          setComposerError(
-            cause instanceof Error && cause.message.trim().length > 0
-              ? cause.message
-              : t.requestFailed,
-          )
-        }
-      })
-  }
-
-  function handleAccessLevelChange(nextLevel: AccessLevel) {
-    if (draftMode) {
-      setDraftAccessLevel({ key: metaKey, level: nextLevel })
-      return
-    }
-    if (!targetAgent) {
-      return
-    }
-    const prevAgent = targetAgent
-    const patch = agentFieldsFromAccessLevel(nextLevel)
-    setComposerError(null)
-    stores.agent.set((prev) =>
-      upsertEntity(prev, {
-        ...prevAgent,
-        ...patch,
-      }),
-    )
-    void client
-      .call<AgentProfile>("agent.update", {
-        agentId: prevAgent.id,
-        ...patch,
-      })
-      .then((updated) => {
-        if (updated && typeof updated === "object" && "id" in updated) {
-          stores.agent.set((prev) => upsertEntity(prev, updated))
-        }
-      })
-      .catch((cause: unknown) => {
-        stores.agent.set((prev) => upsertEntity(prev, prevAgent))
-        setComposerError(
-          cause instanceof Error && cause.message.trim().length > 0
-            ? cause.message
-            : t.requestFailed,
-        )
-      })
-
-    if (rawModeSelect) {
-      const rawModeIds = rawModeSelect.options.map((opt) => opt.value)
-      const nativeModeId = mapAccessLevelToNativeMode(
-        prevAgent.providerId,
-        nextLevel,
-        rawModeIds,
-      )
-      if (nativeModeId && nativeModeId !== rawModeSelect.currentValue) {
-        updateSessionConfig("mode", rawModeSelect, nativeModeId)
-      }
-    }
-  }
-
-  function handleModelChange(nextValue: string) {
-    if (!modelSelect) {
-      return
-    }
-    if (!draftMode && targetAgentId) {
-      writeAgentSessionPrefs(targetAgentId, { modelId: nextValue })
-    }
-    updateSessionConfig("model", modelSelect, nextValue)
-  }
-
-  function handleThoughtLevelChange(nextValue: string) {
-    if (!thoughtLevelSelect) {
-      return
-    }
-    if (!draftMode && targetAgentId) {
-      writeAgentSessionPrefs(targetAgentId, {
-        thoughtLevel: nextValue,
-        ...(thoughtLevelSelect.configId
-          ? { configValues: { [thoughtLevelSelect.configId]: nextValue } }
-          : {}),
-      })
-    }
-    updateSessionConfig("config", thoughtLevelSelect, nextValue)
-  }
-
-  function handleModeChange(nextValue: string) {
-    if (!modeSelect || !rawModeSelect) {
-      return
-    }
-    if (modeSelect.hasDefaultToggle && nextValue === "default") {
-      const rawModeIds = rawModeSelect.options.map((opt) => opt.value)
-      const nativeModeId =
-        (targetAgent
-          ? mapAccessLevelToNativeMode(
-              targetAgent.providerId,
-              effectiveAccessLevel,
-              rawModeIds,
-            )
-          : undefined) ??
-        modeSelect.defaultFallbackModeId ??
-        rawModeSelect.options[0]?.value
-      if (nativeModeId) {
-        updateSessionConfig("mode", rawModeSelect, nativeModeId)
-      }
-      return
-    }
-    updateSessionConfig("mode", rawModeSelect, nextValue)
   }
 
   const sendInFlight = useRef(false)
@@ -1504,7 +562,7 @@ export function ChatComposer({
     if ((trimmed === "" && !staged) || uploading || sendInFlight.current) {
       return
     }
-    const snapshot = editorRef.current?.getSnapshot() ?? null
+    const recover = captureDraft(rawBody)
     const notes = new Set(
       contexts.flatMap(({ note }) =>
         note && !trimmed.includes(note) ? [note] : [],
@@ -1531,13 +589,24 @@ export function ChatComposer({
         editorRef.current?.clear()
         setBody("")
         setBefore("")
-        setDismissedSlashQuery(null)
-        await local.run({
+        const result: unknown = await local.run({
           args: trimmed.slice(local.name.length + 1).trim(),
           workspaceId: workspaceId || null,
           channelId: channelId || null,
           threadId: threadId || null,
         })
+        if (
+          result &&
+          typeof result === "object" &&
+          "ok" in result &&
+          result.ok === false
+        ) {
+          throw new Error(
+            "error" in result && typeof result.error === "string"
+              ? result.error
+              : t.requestFailed,
+          )
+        }
         return
       }
       // Wait for discovery before routing even a pasted, immediately sent command.
@@ -1566,8 +635,6 @@ export function ChatComposer({
       setBody("")
       setBefore("")
       setFileIds(new Set())
-      setDismissedQuery(null)
-      setDismissedSlashQuery(null)
       setAttachments((current) =>
         current.filter((a) => !sentAttachments.includes(a) || a.contextId),
       )
@@ -1586,8 +653,7 @@ export function ChatComposer({
         })
         if (stores.daemon.getSnapshot().endpoint?.url !== endpoint) return
         if (result.ok === false || result.error) {
-          toast.show({ title: result.error || t.requestFailed, tone: "fail" })
-          return
+          throw new Error(result.error || t.requestFailed)
         }
         const body =
           result.text || JSON.stringify(result.card?.payload, null, 2) || t.done
@@ -1636,24 +702,7 @@ export function ChatComposer({
       }
       return true
     } catch (cause) {
-      if (draftMode || (editorRef.current?.getText() ?? "").trim() === "") {
-        if (snapshot) {
-          editorRef.current?.restoreSnapshot(snapshot)
-        } else {
-          editorRef.current?.setText(rawBody)
-        }
-        setBody(rawBody)
-        setFileIds(new Set(sentFileIds))
-        setAttachments((current) =>
-          !draftMode && current.length
-            ? [
-                ...current,
-                ...sentAttachments.filter((a) => !current.includes(a)),
-              ]
-            : sentAttachments,
-        )
-      }
-      setComposerError(
+      recover(
         cause instanceof Error && cause.message.trim().length > 0
           ? cause.message
           : t.requestFailed,
@@ -1670,65 +719,7 @@ export function ChatComposer({
     if (isImeCompositionKey(event)) {
       return
     }
-    if (mentionCandidates.length > 0) {
-      if (event.key === "ArrowDown") {
-        event.preventDefault()
-        setMentionIndex((i) => (i + 1) % mentionCandidates.length)
-        return
-      }
-      if (event.key === "ArrowUp") {
-        event.preventDefault()
-        setMentionIndex(
-          (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
-        )
-        return
-      }
-      if (event.key === "Enter" || event.key === "Tab") {
-        event.preventDefault()
-        const selected =
-          mentionCandidates[
-            Math.min(mentionIndex, mentionCandidates.length - 1)
-          ] ?? mentionCandidates[0]
-        if (selected) {
-          applyMention(selected)
-        }
-        return
-      }
-      if (event.key === "Escape") {
-        event.preventDefault()
-        setDismissedQuery(mentionQuery)
-        return
-      }
-    }
-    if (slashCandidates.length > 0) {
-      if (event.key === "ArrowDown") {
-        event.preventDefault()
-        setSlashIndex((i) => (i + 1) % slashCandidates.length)
-        return
-      }
-      if (event.key === "ArrowUp") {
-        event.preventDefault()
-        setSlashIndex(
-          (i) => (i - 1 + slashCandidates.length) % slashCandidates.length,
-        )
-        return
-      }
-      if (event.key === "Enter" || event.key === "Tab") {
-        event.preventDefault()
-        const selected =
-          slashCandidates[Math.min(slashIndex, slashCandidates.length - 1)] ??
-          slashCandidates[0]
-        if (selected) {
-          applySlashCommand(selected)
-        }
-        return
-      }
-      if (event.key === "Escape") {
-        event.preventDefault()
-        setDismissedSlashQuery(slashQuery)
-        return
-      }
-    }
+    if (handleCompletionKey(event, applyMention, applySlashCommand)) return
     if (
       event.key === "Enter" &&
       (preferences.sendKey === "mod-enter"
@@ -1794,7 +785,16 @@ export function ChatComposer({
         setAttachments((prev) => prev.filter((a) => a.id !== id))
       }
     },
-    [client, draftMode, t.requestFailed, threadId, workspaceId],
+    [
+      client,
+      draftMode,
+      t.requestFailed,
+      threadId,
+      workspaceId,
+      editorRef,
+      setAttachments,
+      setComposerError,
+    ],
   )
 
   // Read the committed draft after uploads. Removing a chip or switching
@@ -1822,16 +822,16 @@ export function ChatComposer({
     const unregister = ui?.actions.register(
       "composer.attachContext",
       async (payload) => {
-        if (sending || sendInFlight.current || !isContextInput(payload))
-          return { attached: false }
+        if (!isContextInput(payload)) return { attached: false }
         const { target, files = [], submit: direct } = payload
         if (
           target &&
           (target.workspaceId !== workspaceId ||
             target.threadId !== (threadId || undefined))
         ) {
-          return { attached: false }
+          return targetMismatch()
         }
+        if (sending || sendInFlight.current) return { attached: false }
         const initial = direct ? currentDraft.current?.() : undefined
         const id = String(++nextContext.current)
         const stage = () => {
@@ -1880,7 +880,17 @@ export function ChatComposer({
       active = false
       unregister?.()
     }
-  }, [isSubagent, sending, ui, uploadFile, workspaceId, threadId])
+  }, [
+    isSubagent,
+    sending,
+    ui,
+    uploadFile,
+    workspaceId,
+    threadId,
+    editorRef,
+    setAttachments,
+    setComposerError,
+  ])
 
   function intake(files: File[]) {
     setComposerError(null)
@@ -2011,7 +1021,7 @@ export function ChatComposer({
                   {agentMentions.map((mention, index) => {
                     const selected =
                       index ===
-                      Math.min(mentionIndex, mentionCandidates.length - 1)
+                      Math.min(selectedIndex, mentionCandidates.length - 1)
                     return (
                       <button
                         aria-selected={selected}
@@ -2022,7 +1032,7 @@ export function ChatComposer({
                         }`}
                         key={`agent:${mention.id}`}
                         onClick={() => applyMention(mention)}
-                        onMouseEnter={() => setMentionIndex(index)}
+                        onMouseEnter={() => setIndex(index)}
                         role="option"
                         type="button"
                       >
@@ -2058,7 +1068,7 @@ export function ChatComposer({
                     const index = agentMentions.length + offset
                     const selected =
                       index ===
-                      Math.min(mentionIndex, mentionCandidates.length - 1)
+                      Math.min(selectedIndex, mentionCandidates.length - 1)
                     return (
                       <button
                         aria-selected={selected}
@@ -2069,7 +1079,7 @@ export function ChatComposer({
                         }`}
                         key={`file:${mention.id}`}
                         onClick={() => applyMention(mention)}
-                        onMouseEnter={() => setMentionIndex(index)}
+                        onMouseEnter={() => setIndex(index)}
                         role="option"
                         type="button"
                       >
@@ -2095,7 +1105,7 @@ export function ChatComposer({
             >
               {slashCandidates.map((cmd, index) => {
                 const selected =
-                  index === Math.min(slashIndex, slashCandidates.length - 1)
+                  index === Math.min(selectedIndex, slashCandidates.length - 1)
                 return (
                   <Fragment key={`${cmd.source}:${cmd.name}`}>
                     {slashCandidates[index - 1]?.source !== cmd.source && (
@@ -2116,7 +1126,7 @@ export function ChatComposer({
                       }
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => applySlashCommand(cmd)}
-                      onMouseEnter={() => setSlashIndex(index)}
+                      onMouseEnter={() => setIndex(index)}
                       role="option"
                       type="button"
                     >
@@ -2193,6 +1203,15 @@ export function ChatComposer({
                 role="alert"
               >
                 {composerError}
+                {restoreDraft && (
+                  <button
+                    className="ml-2 cursor-pointer underline"
+                    type="button"
+                    onClick={restoreDraft}
+                  >
+                    {locale === "zh-CN" ? "恢复草稿" : "Restore draft"}
+                  </button>
+                )}
               </div>
             ) : null}
 
@@ -2201,13 +1220,9 @@ export function ChatComposer({
               placeholder={placeholder ?? t.composerPlaceholder}
               onFilesChange={setFileIds}
               onChange={(text, prefix) => {
-                if (text !== body) setComposerError(null)
+                if (text !== body && !restoreDraft) setComposerError(null)
                 setBody(text)
                 setBefore(prefix)
-                setMentionIndex(0)
-                setDismissedQuery(null)
-                setSlashIndex(0)
-                setDismissedSlashQuery(null)
               }}
               onKeyDown={onComposerKeyDown}
               onPaste={intake}

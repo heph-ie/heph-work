@@ -4,6 +4,7 @@ import type {
   PermissionPolicy,
 } from "@heph/protocol"
 import type { Dictionary } from "../i18n/index.js"
+import { TypedStorage } from "./async-resource.js"
 
 export type AccessLevel = PermissionPolicy
 
@@ -49,48 +50,32 @@ export function accessLevelLabel(
 }
 
 export function readDefaultAccessLevel(): AccessLevel {
-  try {
-    const raw = window.localStorage.getItem(DEFAULT_ACCESS_LEVEL_STORAGE_KEY)
-    if (
-      raw === "readonly" ||
-      raw === "ask" ||
-      raw === "accept_edits" ||
-      raw === "full_access"
-    ) {
-      return raw
-    }
-  } catch {
-    // Ignore storage restrictions.
-  }
-  return "ask"
+  return TypedStorage.get<AccessLevel>(
+    DEFAULT_ACCESS_LEVEL_STORAGE_KEY,
+    (raw) =>
+      raw === "readonly" || raw === "accept_edits" || raw === "full_access"
+        ? raw
+        : "ask",
+    "ask",
+  )
 }
 
 export function writeDefaultAccessLevel(level: AccessLevel): void {
-  try {
-    window.localStorage.setItem(DEFAULT_ACCESS_LEVEL_STORAGE_KEY, level)
-  } catch {
-    // Ignore storage restrictions.
-  }
+  TypedStorage.set(DEFAULT_ACCESS_LEVEL_STORAGE_KEY, level)
 }
 
 const DEFAULT_HOST_TOOLS_KEY = "heph.defaultHostToolsPolicy"
 
 export function readDefaultHostToolsPolicy(): HostToolsPolicy {
-  try {
-    return window.localStorage.getItem(DEFAULT_HOST_TOOLS_KEY) === "host"
-      ? "host"
-      : "agent"
-  } catch {
-    return "agent"
-  }
+  return TypedStorage.get<HostToolsPolicy>(
+    DEFAULT_HOST_TOOLS_KEY,
+    (raw) => (raw === "host" ? "host" : "agent"),
+    "agent",
+  )
 }
 
 export function writeDefaultHostToolsPolicy(policy: HostToolsPolicy): void {
-  try {
-    window.localStorage.setItem(DEFAULT_HOST_TOOLS_KEY, policy)
-  } catch {
-    // Storage may be disabled.
-  }
+  TypedStorage.set(DEFAULT_HOST_TOOLS_KEY, policy)
 }
 
 function normalizeProvider(providerId: string): string {
@@ -219,23 +204,21 @@ export interface AgentSessionPrefs {
 }
 
 function readAllSessionPrefs(): Record<string, AgentSessionPrefs> {
-  try {
-    const raw = window.localStorage.getItem(AGENT_SESSION_PREFS_STORAGE_KEY)
-    if (!raw) {
+  return TypedStorage.get(
+    AGENT_SESSION_PREFS_STORAGE_KEY,
+    (raw) => {
+      const parsed = JSON.parse(raw) as unknown
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed)
+      ) {
+        return parsed as Record<string, AgentSessionPrefs>
+      }
       return {}
-    }
-    const parsed = JSON.parse(raw) as unknown
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed)
-    ) {
-      return parsed as Record<string, AgentSessionPrefs>
-    }
-  } catch {
-    // Ignore malformed or inaccessible storage.
-  }
-  return {}
+    },
+    {},
+  )
 }
 
 export function readAgentSessionPrefs(agentId: string): AgentSessionPrefs {
@@ -252,32 +235,25 @@ export function writeAgentSessionPrefs(
   if (!agentId) {
     return
   }
-  try {
-    const all = readAllSessionPrefs()
-    const prev = all[agentId] ?? {}
-    const nextConfigValues =
-      patch.configValues !== undefined
-        ? { ...(prev.configValues ?? {}), ...patch.configValues }
-        : prev.configValues
-    const merged: AgentSessionPrefs = {
-      ...prev,
-      ...patch,
-      ...(nextConfigValues ? { configValues: nextConfigValues } : {}),
-    }
-    // Strip explicit undefined values cleanly
-    for (const key of Object.keys(merged) as Array<keyof AgentSessionPrefs>) {
-      if (merged[key] === undefined) {
-        delete merged[key]
-      }
-    }
-    all[agentId] = merged
-    window.localStorage.setItem(
-      AGENT_SESSION_PREFS_STORAGE_KEY,
-      JSON.stringify(all),
-    )
-  } catch {
-    // Ignore storage quota or private-mode errors.
+  const all = readAllSessionPrefs()
+  const prev = all[agentId] ?? {}
+  const nextConfigValues =
+    patch.configValues !== undefined
+      ? { ...(prev.configValues ?? {}), ...patch.configValues }
+      : prev.configValues
+  const merged: AgentSessionPrefs = {
+    ...prev,
+    ...patch,
+    ...(nextConfigValues ? { configValues: nextConfigValues } : {}),
   }
+  // Strip explicit undefined values cleanly
+  for (const key of Object.keys(merged) as Array<keyof AgentSessionPrefs>) {
+    if (merged[key] === undefined) {
+      delete merged[key]
+    }
+  }
+  all[agentId] = merged
+  TypedStorage.set(AGENT_SESSION_PREFS_STORAGE_KEY, JSON.stringify(all))
 }
 
 export function copyAgentSessionPrefs(

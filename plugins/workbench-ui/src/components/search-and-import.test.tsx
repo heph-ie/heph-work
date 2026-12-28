@@ -146,7 +146,7 @@ it("opens a workspace file at the requested line in the shell inspector", () => 
   expect(kernel.ui.inspector.getState()).toMatchObject({
     tabId: "test.files",
     params: {
-      uri: "heph://file/src/main.ts",
+      uri: "heph://file/src/main.ts?workspaceId=ws&line=9",
       workspaceId: "ws",
       path: "src/main.ts",
       line: 9,

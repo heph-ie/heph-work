@@ -5,6 +5,7 @@ import * as react from "react"
 import * as jsxRuntime from "react/jsx-runtime"
 import * as reactDOM from "react-dom"
 import * as reactDOMClient from "react-dom/client"
+import { TypedStorage } from "./lib/async-resource.js"
 import { desktopServices } from "./lib/desktop-browser.js"
 
 import "./styles/tokens.css"
@@ -99,6 +100,8 @@ export async function loadClientPlugins(
   })
   const services = {
     runtime: frontendRuntime,
+    hasAction: actions.hasAction,
+    invokeActionResult: actions.invokeActionResult,
     rpc,
     workbench,
     inspector,
@@ -234,6 +237,8 @@ export async function loadClientPlugins(
                     kernel.ui.pluginActions.register(name, handler),
                   ),
                 invoke: actions.invoke,
+                hasAction: actions.hasAction,
+                invokeActionResult: actions.invokeActionResult,
               },
             }
             return Promise.race([deadline, apply(context, entry.config)])
@@ -269,16 +274,11 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
   const stores = createWorkbenchStores()
   const hydratedStore = createStore(false)
   const kernel = createClientKernel(stores)
-  let storedRoute: string | null = null
-  try {
-    storedRoute =
-      localStorage.getItem("heph-work.route") ??
-      localStorage.getItem("heph.route") ??
-      localStorage.getItem("heph-work.settingsSection") ??
-      localStorage.getItem("heph.settingsSection")
-  } catch {
-    // Deep links also work without access to browser storage.
-  }
+  const storedRoute =
+    TypedStorage.get("heph-work.route", String, null) ??
+    TypedStorage.get("heph.route", String, null) ??
+    TypedStorage.get("heph-work.settingsSection", String, null) ??
+    TypedStorage.get("heph.settingsSection", String, null)
   kernel.nav.setRoute(initialRoute(new URL(window.location.href), storedRoute))
   void kernel.start()
   const locale = detectLocale()

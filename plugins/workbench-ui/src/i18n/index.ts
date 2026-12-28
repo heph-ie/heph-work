@@ -1,3 +1,4 @@
+import { TypedStorage } from "../lib/async-resource.js"
 import { en } from "./en.js"
 import { type Dictionary, zhCN } from "./zh-CN.js"
 
@@ -17,17 +18,12 @@ export function dictionaryFor(locale: Locale): Dictionary {
 export const LOCALE_STORAGE_KEY = "heph.locale"
 
 export function readStoredLocale(): Locale | null {
-  try {
-    const raw = window.localStorage.getItem(LOCALE_STORAGE_KEY)
-    if (raw === "zh-CN" || raw === "en") {
-      return raw
-    }
-  } catch {
-    // Storage may be unavailable.
-  }
-  return null
+  return TypedStorage.get<Locale | null>(
+    LOCALE_STORAGE_KEY,
+    (raw) => (raw === "zh-CN" || raw === "en" ? raw : null),
+    null,
+  )
 }
-
 /**
  * Resolves the initial locale: stored user preference first, then
  * `navigator.language` (Chinese browsers get `zh-CN`, everything else `en`).

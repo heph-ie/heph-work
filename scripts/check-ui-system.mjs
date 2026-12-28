@@ -64,8 +64,10 @@ function scan(dir, shared) {
           callee.name.text === "confirm" &&
           ts.isIdentifier(callee.expression) &&
           ["window", "globalThis"].includes(callee.expression.text)
-        )
+        ) {
           metrics.windowConfirm++
+          violations.push(`${file}: forbidden ${callee.getText(tree)}()`)
+        }
       },
     )
     if (shared) {

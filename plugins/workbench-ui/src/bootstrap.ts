@@ -1,3 +1,4 @@
+import { TypedStorage } from "./lib/async-resource.js"
 /**
  * Daemon endpoint bootstrap + persistence (BF-6). Resolution order:
  *
@@ -17,58 +18,35 @@ export interface DaemonBootstrap {
 const STORAGE_KEY = "heph-work.daemon"
 
 export function persistEndpoint(endpoint: DaemonBootstrap): void {
-  if (typeof window === "undefined") {
-    return
-  }
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(endpoint))
-  } catch {
-    // Storage unavailable (private mode etc.): bootstrap still works
-    // from the URL / preload for this session.
-  }
+  TypedStorage.set(STORAGE_KEY, JSON.stringify(endpoint))
 }
-
 export function loadStoredEndpoint(): DaemonBootstrap | null {
-  if (typeof window === "undefined") {
-    return null
-  }
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
-    if (raw === null) {
-      return null
-    }
-    const parsed = JSON.parse(raw) as Partial<DaemonBootstrap>
-    if (
-      typeof parsed.url === "string" &&
-      parsed.url.length > 0 &&
-      typeof parsed.token === "string"
-    ) {
-      return {
-        url: parsed.url,
-        token: parsed.token,
-        label:
-          typeof parsed.label === "string" && parsed.label.length > 0
-            ? parsed.label
-            : undefined,
+  return TypedStorage.get(
+    STORAGE_KEY,
+    (raw) => {
+      const parsed = JSON.parse(raw) as Partial<DaemonBootstrap>
+      if (
+        typeof parsed.url === "string" &&
+        parsed.url.length > 0 &&
+        typeof parsed.token === "string"
+      ) {
+        return {
+          url: parsed.url,
+          token: parsed.token,
+          label:
+            typeof parsed.label === "string" && parsed.label.length > 0
+              ? parsed.label
+              : undefined,
+        }
       }
-    }
-  } catch {
-    // Corrupt entry: fall through to unconfigured.
-  }
-  return null
+      return null
+    },
+    null,
+  )
 }
-
-export function clearStoredEndpoint(): void {
-  if (typeof window === "undefined") {
-    return
-  }
-  try {
-    window.localStorage.removeItem(STORAGE_KEY)
-  } catch {
-    // Ignore storage failures.
-  }
+export function clearStoredEndpoint() {
+  TypedStorage.remove(STORAGE_KEY)
 }
-
 function injectedBootstrap(): DaemonBootstrap | null {
   const injected = (globalThis as { __HEPH_DAEMON__?: DaemonBootstrap })
     .__HEPH_DAEMON__

@@ -1,4 +1,6 @@
 import type {
+  ActionResult,
+  ComposerContextPayload,
   HephClientContext,
   InspectorTabSpec,
 } from "@heph/plugin-sdk/client"
@@ -51,7 +53,14 @@ export function resolveInspectorTab(
   return winner
 }
 
-type ActionBus = HephClientContext["actions"]
+type ActionBus = Required<HephClientContext["actions"]>
+
+// Preserve the legacy invoke() response while identifying this specific refusal.
+const mismatch = Object.freeze({ attached: false })
+export function targetMismatch() {
+  return mismatch
+}
+
 type Handler = Parameters<ActionBus["register"]>[1]
 
 export function createActionBus(): ActionBus {
@@ -69,6 +78,37 @@ export function createActionBus(): ActionBus {
         if (!handlers.length) actions.delete(name)
       }
     },
+    hasAction: (name) => actions.has(name),
+    async invokeActionResult<T>(
+      name: string,
+      payload?: unknown,
+    ): Promise<ActionResult<T>> {
+      const entry = actions.get(name)?.at(-1)
+      if (!entry) return { status: "unsupported" }
+      if (name === "composer.attachContext") {
+        const target = (payload as Partial<ComposerContextPayload> | null)
+          ?.target
+        if (
+          typeof target?.workspaceId !== "string" ||
+          !target.workspaceId.trim() ||
+          typeof target.threadId !== "string" ||
+          !target.threadId.trim()
+        )
+          return { status: "rejected", code: "target_mismatch" }
+      }
+      try {
+        const value = await entry.handler(payload)
+        if (value === mismatch)
+          return { status: "rejected", code: "target_mismatch" }
+        return { status: "ok", value: value as T }
+      } catch (error) {
+        return {
+          status: "failed",
+          code: "action_failed",
+          message: error instanceof Error ? error.message : String(error),
+        }
+      }
+    },
     async invoke<T>(name: string, payload?: unknown) {
       return (await actions.get(name)?.at(-1)?.handler(payload)) as
         | T
@@ -79,7 +119,7 @@ export function createActionBus(): ActionBus {
 
 export function pluginActions(core: ActionBus): ActionBus {
   return {
-    invoke: core.invoke,
+    ...core,
     register(name, handler) {
       if (/^(composer|workbench)\./.test(name)) {
         throw new Error(`Reserved action: ${name}`)
