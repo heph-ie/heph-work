@@ -22,6 +22,7 @@ export interface DevicePreferences {
   notifyTurnDone: boolean
   notifySubagentFail: boolean
   notificationSound: boolean
+  dockBadgeEnabled: boolean
 }
 
 export const DEFAULT_PREFERENCES: DevicePreferences = {
@@ -33,11 +34,12 @@ export const DEFAULT_PREFERENCES: DevicePreferences = {
   timeFormat: "12h",
   terminalShell: "",
   defaultAgentPresetId: "",
-  notificationsEnabled: false,
+  notificationsEnabled: true,
   notifyNeedsYou: true,
   notifyTurnDone: true,
   notifySubagentFail: true,
   notificationSound: true,
+  dockBadgeEnabled: true,
 }
 
 const choices: Record<string, readonly unknown[]> = {
@@ -112,11 +114,26 @@ export function playNotificationChime(kind: ChimeKind = "info"): void {
   }
 }
 
+// AppProvider also supports standalone views. While the shell is mounted,
+// its routed live events take precedence over provider snapshot alerts.
+let liveNotificationOwners = 0
+export function claimLiveNotifications() {
+  liveNotificationOwners++
+  return () => {
+    liveNotificationOwners--
+  }
+}
+
 export function dispatchDesktopNotification(
   title: string,
   body: string,
   opts?: { sound?: boolean; kind?: ChimeKind },
 ): void {
+  if (
+    liveNotificationOwners ||
+    (typeof document !== "undefined" && !document.hidden && document.hasFocus())
+  )
+    return
   if (opts?.sound) playNotificationChime(opts.kind)
   try {
     if (

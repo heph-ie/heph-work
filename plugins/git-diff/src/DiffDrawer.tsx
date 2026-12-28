@@ -7,9 +7,11 @@ import {
   ChevronsUpDown,
   Columns2,
   Copy,
+  Eraser,
   FileCode2,
   FolderTree,
   GitBranch,
+  MessageSquarePlus,
   RefreshCw,
   Rows3,
   Undo2,
@@ -24,6 +26,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react"
+import { annotationsFor, formatReviewBatch } from "./annotations-store.js"
 import { ChangedFilesTree } from "./ChangedFilesTree.js"
 
 const labels = {
@@ -43,7 +46,20 @@ const labels = {
     fileTree: "Changed files tree",
     diffUnavailable: "Diff unavailable",
     commentPlaceholder: "What should the agent change?",
-    insertComment: "Insert into chat",
+    save: "Save comment",
+    edit: "Edit",
+    resolve: "Resolve",
+    reopen: "Reopen",
+    remove: "Delete",
+    sent: "Sent",
+    resolved: "Resolved",
+    send: "Send",
+    insert: "Insert batch into composer",
+    clearResolved: "Clear resolved",
+    clearAll: "Clear all comments",
+    review: "Diff review",
+    unresolved: "Unresolved comments",
+    inserted: "Inserted into composer",
     copied: "Copied",
     failed: "Failed",
     filesChanged: (n: number) => `${n} file${n === 1 ? "" : "s"}`,
@@ -69,7 +85,20 @@ const labels = {
     fileTree: "变更文件树",
     diffUnavailable: "暂无差异预览",
     commentPlaceholder: "希望 Agent 如何修改？",
-    insertComment: "插入对话",
+    save: "保存评论",
+    edit: "编辑",
+    resolve: "解决",
+    reopen: "重新打开",
+    remove: "删除",
+    sent: "已发送",
+    resolved: "已解决",
+    send: "发送",
+    insert: "插入批量评论到输入框",
+    clearResolved: "清除已解决评论",
+    clearAll: "清除所有评论",
+    review: "差异审阅",
+    unresolved: "未解决评论",
+    inserted: "已插入输入框",
     copied: "已复制",
     failed: "已失败",
     filesChanged: (n: number) => `${n} 个文件`,
@@ -272,10 +301,8 @@ export function DiffDrawer(props: DrawerProps) {
 
 function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
   const { rpc: client, workbench, toast } = ctx
-  const { locale, appearance } = useSyncExternalStore(
-    workbench.subscribe,
-    workbench.getSnapshot,
-  )
+  const { locale, appearance, activeWorkspaceId, activeThreadId } =
+    useSyncExternalStore(workbench.subscribe, workbench.getSnapshot)
   const [theme, setTheme] = useState(
     () => document.documentElement.dataset.theme,
   )
@@ -402,6 +429,60 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
   }
 
   const allExpanded = fileKeys.every((key) => expandedKeys.has(key))
+
+  const store = annotationsFor(worktreePath)
+  const notes = useSyncExternalStore(store.subscribe, store.getSnapshot)
+  const batch = notes.filter((a) => a.status !== "resolved")
+  const hasResolved = batch.length < notes.length
+  const clearLabel = hasResolved ? t.clearResolved : t.clearAll
+  const [sending, setSending] = useState(false)
+  async function deliver(submit: boolean) {
+    const text = formatReviewBatch(batch)
+    if (!text || sending) return
+    setSending(true)
+    try {
+      const action = "composer.attachContext"
+      const available =
+        ctx.actions.hasAction?.(action) ?? ctx.hasAction?.(action)
+      const target =
+        activeWorkspaceId && activeThreadId
+          ? { workspaceId: activeWorkspaceId, threadId: activeThreadId }
+          : undefined
+      const result =
+        available === false
+          ? undefined
+          : await ctx.actions.invoke<{
+              attached: boolean
+              submitted?: boolean
+            }>(action, {
+              target,
+              title: t.review,
+              kind: "generic",
+              text,
+              submit,
+            })
+      if (result === undefined) {
+        if (
+          (ctx.actions.hasAction?.("composer.insertText") ??
+            ctx.hasAction?.("composer.insertText")) === false
+        )
+          throw new Error(t.insert)
+        await ctx.actions.invoke("composer.insertText", { text })
+        toast.show({ title: t.inserted, tone: "done" })
+        return
+      }
+      if (!result.attached || (submit && result.submitted !== true))
+        throw new Error(t.review)
+      if (submit) {
+        const unchanged = new Set(store.getSnapshot())
+        store.markSent(batch.filter((a) => unchanged.has(a)).map((a) => a.id))
+      }
+    } catch (error) {
+      toast.show({ title: t.failed, description: String(error), tone: "fail" })
+    } finally {
+      setSending(false)
+    }
+  }
   const content = (
     <>
       <div className="hgd-toolbar">
@@ -414,6 +495,42 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
         <span>{t.filesChanged(files.length)}</span>
         <span className="hgd-added">+{totalAdded}</span>
         <span className="hgd-removed">-{totalRemoved}</span>
+
+        {notes.length > 0 && (
+          <div className="hgd-note-row">
+            {batch.length > 0 && (
+              <>
+                <Button
+                  size="sm"
+                  disabled={sending}
+                  onClick={() => void deliver(true)}
+                >
+                  {t.send} {batch.length}
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title={t.insert}
+                  aria-label={t.insert}
+                  disabled={sending}
+                  onClick={() => void deliver(false)}
+                >
+                  <MessageSquarePlus size={15} />
+                </Button>
+              </>
+            )}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title={clearLabel}
+              aria-label={clearLabel}
+              disabled={sending}
+              onClick={hasResolved ? store.clearResolved : store.clearAll}
+            >
+              <Eraser size={15} />
+            </Button>
+          </div>
+        )}
         <div className="hgd-actions">
           {(["unified", "split"] as const).map((style) => {
             const label = style === "split" ? t.splitView : t.unifiedView
@@ -518,6 +635,10 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
         ) : (
           <div className="hgd-cards">
             {files.map((file, fileIdx) => {
+              const fileNotes = notes.filter((a) => a.filePath === file.path)
+              const count = fileNotes.filter(
+                (a) => a.status !== "resolved",
+              ).length
               const cardKey = fileKeys[fileIdx] ?? `${fileIdx}:${file.path}`
               const isOpen = expandedKeys.has(cardKey)
               return (
@@ -547,6 +668,11 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
                         </span>
                         <span className="hgd-truncate">{file.path}</span>
                       </span>
+                      {count > 0 && (
+                        <span className="hgd-pill" title={t.unresolved}>
+                          {count}
+                        </span>
+                      )}
                       {untracked.has(file.path) && (
                         <span title={t.untracked} className="hgd-untracked">
                           U
@@ -607,11 +733,8 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
                               : appearance
                           }
                           labels={t}
-                          onInsert={(text) =>
-                            void ctx.actions.invoke("composer.insertText", {
-                              text,
-                            })
-                          }
+                          store={store}
+                          notes={fileNotes}
                         />
                       </Suspense>
                     </div>

@@ -183,3 +183,168 @@ it("runs the selected quick action on Enter", () => {
   expect(second).toHaveBeenCalledOnce()
   expect(first).not.toHaveBeenCalled()
 })
+
+function paletteStores() {
+  const stores = createWorkbenchStores()
+  stores.channel.set(() => [
+    {
+      id: "ch",
+      workspaceId: "ws",
+      kind: "channel",
+      name: "Design",
+      leadAgentId: "ada",
+      memberAgentIds: ["ada"],
+      maxAutoHops: 5,
+    },
+  ])
+  stores.thread.set(() =>
+    Array.from({ length: 8 }, (_, i) => ({
+      id: `t${i}`,
+      workspaceId: "ws",
+      channelId: "ch",
+      title: `Draft ${i}`,
+      createdAt: new Date(Date.parse(createdAt) + 1000 * i).toISOString(),
+    })),
+  )
+  stores.gate.set(() => [
+    {
+      id: "gate",
+      workspaceId: "ws",
+      threadId: "t0",
+      kind: "permission",
+      status: "pending",
+      title: "Run build?",
+      createdAt,
+      payload: {},
+    },
+  ])
+  stores.turn.set(() => [
+    {
+      id: "run",
+      memberSessionId: "s",
+      agentProfileId: "ada",
+      threadId: "t1",
+      triggerSequence: 0,
+      status: "running",
+      handedOff: false,
+      createdAt,
+    },
+  ])
+  return stores
+}
+
+it("prioritizes gates, six active or recent threads and five quick actions, with independent digit jumps", () => {
+  const { context } = mount(<WorkbenchShell />, {}, paletteStores())
+  fireEvent.keyDown(window, { metaKey: true, key: "k" })
+  const input = screen.getByTestId("global-search-input")
+  const modal = screen.getByTestId("global-search-modal")
+  expect(
+    Array.from(modal.querySelectorAll("h3"), (el) => el.textContent),
+  ).toEqual([en.needsYou, en.globalSearch.recent, en.globalSearch.quick])
+  const results = Array.from(
+    modal.querySelectorAll("button[aria-current]"),
+    (el) => el.textContent,
+  )
+  expect(results[0]).toContain("Run build?")
+  expect(results.slice(1, 7).map((text) => text?.slice(0, 7))).toEqual([
+    "Draft 0",
+    "Draft 1",
+    "Draft 7",
+    "Draft 6",
+    "Draft 5",
+    "Draft 4",
+  ])
+  expect(results.slice(7).map((text) => text?.split("⌘")[0])).toEqual([
+    en.newThread,
+    en.newProject,
+    en.openDiff,
+    en.globalSearch.openFiles,
+    en.settings,
+  ])
+  fireEvent.keyDown(input, { key: "1", metaKey: true, isComposing: true })
+  expect(context().commandMenuOpen).toBe(true)
+  fireEvent.keyDown(input, { key: "1", metaKey: true })
+  expect(context().route).toEqual({ ...target, threadId: "t0" })
+  expect(context().commandMenuOpen).toBe(false)
+})
+
+it("filters commands and fuzzy thread matches without remote requests", () => {
+  const stores = paletteStores()
+  const kernel = createClientKernel(stores)
+  const run = vi.fn()
+  kernel.ui.register("command", {
+    id: "probe",
+    label: "Inspect project",
+    shortcut: "Ctrl+I",
+    run,
+  })
+  const { context, call } = mount(<WorkbenchShell />, {}, stores, kernel.ui)
+  fireEvent.keyDown(window, { ctrlKey: true, key: "k" })
+  const input = screen.getByTestId("global-search-input")
+  fireEvent.change(input, { target: { value: "> inspect" } })
+  expect(
+    screen.getByTestId("global-search-modal").querySelector("kbd")?.textContent,
+  ).toBe("Ctrl")
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(run).toHaveBeenCalledOnce()
+  fireEvent.keyDown(window, { ctrlKey: true, key: "k" })
+  const next = screen.getByTestId("global-search-input")
+  fireEvent.change(next, { target: { value: "@ dmo dsgn dr7" } })
+  expect(screen.queryByText("Inspect project")).toBeNull()
+  fireEvent.keyDown(next, { key: "Enter" })
+  expect(context().route).toEqual({ ...target, threadId: "t7" })
+  expect(
+    call.mock.calls.some(
+      ([method]) =>
+        method === "message.search" || method === "workspace.searchFiles",
+    ),
+  ).toBe(false)
+})
+
+it("opens quick file search with Ctrl+P and routes Enter through workspace.openFile", async () => {
+  const stores = paletteStores()
+  const kernel = createClientKernel(stores)
+  kernel.ui.register("inspectorTab", {
+    id: "heph.files/files",
+    kind: "files",
+    patterns: ["heph://file/**"],
+    title: "Files",
+    mount: () => {},
+  })
+  const { call, context } = mount(
+    <WorkbenchShell />,
+    {
+      "workspace.searchFiles": [
+        { path: "src/main.ts", name: "main.ts", dir: "src" },
+      ],
+    },
+    stores,
+    kernel.ui,
+  )
+  act(() =>
+    context().navigate({ kind: "channel", channelId: "ch", threadId: "t1" }),
+  )
+  fireEvent.keyDown(window, { ctrlKey: true, key: "p", keyCode: 229 })
+  expect(screen.queryByTestId("global-search-input")).toBeNull()
+  fireEvent.keyDown(window, { ctrlKey: true, key: "p" })
+  const input = screen.getByTestId("global-search-input") as HTMLInputElement
+  expect(input.value).toBe("# ")
+  fireEvent.change(input, { target: { value: "# main" } })
+  expect((await screen.findByText("main.ts")).parentElement?.title).toBe(
+    "src/main.ts",
+  )
+  expect(call).toHaveBeenCalledWith("workspace.searchFiles", {
+    workspaceId: "ws",
+    threadId: "t1",
+    query: "main",
+    limit: 50,
+  })
+  expect(call.mock.calls.some(([method]) => method === "message.search")).toBe(
+    false,
+  )
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(kernel.ui.inspector.getState()).toMatchObject({
+    tabId: "heph.files/files",
+    params: { workspaceId: "ws", threadId: "t1", path: "src/main.ts" },
+  })
+})

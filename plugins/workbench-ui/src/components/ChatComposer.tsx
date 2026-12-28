@@ -23,6 +23,7 @@ import {
 import { flushSync } from "react-dom"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { type AccessLevel, readDefaultAccessLevel } from "../lib/permissions.js"
 import {
@@ -210,6 +211,35 @@ type DraftContext = Pick<
   id: string
 }
 
+const workspaceFileType = "application/x-heph-workspace-file"
+
+function acceptsDrop(data: DataTransfer) {
+  return (
+    data.types?.includes(workspaceFileType) ||
+    data.types?.includes("Files") ||
+    data.files?.length
+  )
+}
+
+async function readDroppedText(file: File) {
+  if (file.size > 256 * 1024) throw Error("File too large")
+  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as ArrayBuffer)
+    reader.onerror = reader.onabort = reject
+    reader.readAsArrayBuffer(file)
+  })
+  // Reject embedded control bytes even when the data is valid UTF-8.
+  if (
+    new Uint8Array(bytes).some(
+      (byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 13,
+    )
+  ) {
+    throw Error("Binary file")
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+}
+
 function isContextInput(value: unknown): value is ComposerContextInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const { title, subtitle, kind, text, note, files, target, submit } =
@@ -331,6 +361,8 @@ export function ChatComposer({
     captureDraft,
     restoreDraft,
   } = useComposerDraft(workspaceId, threadId)
+  const dragDepth = useRef(0)
+  const [readingFiles, setReadingFiles] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [sending, setSending] = useState(false)
   const nextContext = useRef(0)
@@ -369,7 +401,9 @@ export function ChatComposer({
   }, [isSubagent, ui, editorRef])
 
   const uploading =
-    sending || (!draftMode && attachments.some((a) => !a.artifactId))
+    sending ||
+    readingFiles > 0 ||
+    (!draftMode && attachments.some((a) => !a.artifactId))
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
   const turns = useStore(stores.turn)
   const canSend = (body.trim() !== "" || staged) && !uploading
@@ -896,6 +930,82 @@ export function ChatComposer({
     setComposerError(null)
     for (const file of files) void uploadFile(file)
   }
+  function attachPath(path: string, content?: string) {
+    const id = String(++nextContext.current)
+    const title = path.split(/[\\/]/).pop() || path
+    const text = content ?? `@${path}`
+    const context = draftContext(id, {
+      kind: "file",
+      title,
+      subtitle: content === undefined ? path : undefined,
+      text,
+    })
+    setComposerError(null)
+    setContexts((current) =>
+      current.some(
+        (item) =>
+          item.kind === "file" &&
+          item.title === title &&
+          item.subtitle === context.subtitle &&
+          item.text === text,
+      )
+        ? current
+        : [...current, context],
+    )
+  }
+
+  async function dropFile(file: File) {
+    if (file.type.startsWith("image/")) {
+      intake([file])
+      return
+    }
+    setReadingFiles((n) => n + 1)
+    try {
+      const path = getDesktopBridge()?.getPathForFile?.(file)
+      if (path) return attachPath(path)
+      const text = await readDroppedText(file)
+      const current = currentDraft.current?.()
+      if (current?.workspaceId === workspaceId && current.threadId === threadId)
+        attachPath(file.name, text)
+    } catch {
+      toast.show({
+        title:
+          locale === "zh-CN"
+            ? `${file.name}：请选择不超过 256 KiB 的 UTF-8 文本文件`
+            : `${file.name}: Choose a UTF-8 text file up to 256 KiB`,
+        tone: "warn",
+      })
+    } finally {
+      setReadingFiles((n) => n - 1)
+    }
+  }
+
+  function dropWorkspaceFile(raw: string) {
+    try {
+      const item = JSON.parse(raw)
+      if (
+        item?.workspaceId === workspaceId &&
+        (!item.threadId || item.threadId === threadId) &&
+        (item.kind === "dir" || item.kind === "file") &&
+        typeof item.path === "string" &&
+        item.path.trim() &&
+        !item.path.includes("\0")
+      ) {
+        attachPath(item.path)
+        return
+      }
+    } catch {
+      // Other drag sources can also supply this MIME type.
+    }
+    toast.show({
+      title:
+        locale === "zh-CN"
+          ? "请从当前工作区的文件树拖放"
+          : "Drag from the active workspace file tree",
+      tone: "warn",
+    })
+  }
+
   const accessSelect = {
     currentValue: effectiveAccessLevel,
     options: accessOptions,
@@ -970,42 +1080,38 @@ export function ChatComposer({
         <fieldset
           data-testid="composer-dropzone"
           onDragEnter={(event) => {
-            if (
-              event.dataTransfer.types?.includes("Files") ||
-              event.dataTransfer.files?.length
-            ) {
-              event.preventDefault()
-              setDragging(true)
-            }
+            if (!acceptsDrop(event.dataTransfer)) return
+            event.preventDefault()
+            dragDepth.current++
+            setDragging(true)
           }}
           onDragOver={(event) => {
-            if (
-              event.dataTransfer.types?.includes("Files") ||
-              event.dataTransfer.files?.length
-            ) {
-              event.preventDefault()
-              event.dataTransfer.dropEffect = "copy"
-              setDragging(true)
-            }
-          }}
-          onDragLeave={(event) => {
-            if (
-              event.relatedTarget instanceof Node &&
-              event.currentTarget.contains(event.relatedTarget)
-            )
-              return
-            setDragging(false)
-          }}
-          onDrop={(event) => {
-            setDragging(false)
-            if (!event.dataTransfer.files?.length) return
+            if (!acceptsDrop(event.dataTransfer)) return
             event.preventDefault()
-            intake(Array.from(event.dataTransfer.files))
+            event.dataTransfer.dropEffect = "copy"
+          }}
+          onDragLeave={() => {
+            dragDepth.current = Math.max(0, dragDepth.current - 1)
+            if (!dragDepth.current) setDragging(false)
+          }}
+          onDropCapture={(event) => {
+            dragDepth.current = 0
+            setDragging(false)
+            const data = event.dataTransfer
+            if (!acceptsDrop(data)) return
+            // Handle before the rich editor inserts the text/plain fallback.
+            event.preventDefault()
+            event.stopPropagation()
+            if (data.types?.includes(workspaceFileType)) {
+              dropWorkspaceFile(data.getData(workspaceFileType))
+              return
+            }
+            for (const file of Array.from(data.files)) void dropFile(file)
           }}
           className="relative z-10 min-w-0 rounded-[18px] border border-hairline bg-surface shadow-[0_1px_2px_light-dark(rgba(0,0,0,0.04),rgba(0,0,0,0.28)),0_10px_28px_-12px_light-dark(rgba(0,0,0,0.12),rgba(0,0,0,0.55)),inset_0_1px_0_light-dark(rgba(255,255,255,0.85),rgba(255,255,255,0.06))] transition-[box-shadow,border-color] duration-[var(--t-fast)] focus-within:border-border-strong focus-within:shadow-[0_0_0_1px_var(--focus-ring),0_12px_30px_-12px_light-dark(rgba(0,0,0,0.14),rgba(0,0,0,0.6)),inset_0_1px_0_light-dark(rgba(255,255,255,0.9),rgba(255,255,255,0.08))] motion-reduce:transition-none"
         >
           {dragging && (
-            <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-[var(--r-composer)] border border-dashed border-accent bg-accent-soft/90 text-sm text-accent-text">
+            <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-[inherit] bg-surface/90 text-[13px] font-medium text-ink-secondary ring-1 ring-inset ring-accent/60">
               {t.dropFilesHint}
             </div>
           )}

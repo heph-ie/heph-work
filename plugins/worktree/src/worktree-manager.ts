@@ -13,13 +13,18 @@ import type { Worktree } from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
 import { status } from "./git-actions.js"
+import { parseProjectConfig, runWorktreeHook } from "./project-config.js"
+import {
+  applySharedDirectories,
+  applyWorktreeInclude,
+} from "./worktree-include.js"
 import { PathWriteLock } from "./write-lock.js"
 
 export const WORKTREE_EFFECT = "worktree.remove"
 
 export interface WorktreeManagerOptions {
-  store: HephStore
-  lock?: PathWriteLock
+  getSetupPolicy?: () => "auto" | "skip" | Promise<"auto" | "skip">
+  logger?: (message: string) => void
 }
 
 export interface CreateForThreadInput {
@@ -136,6 +141,7 @@ export class WorktreeManager {
     readonly store: HephStore,
     private readonly locks: PathWriteLock = new PathWriteLock(),
     private readonly maxFileBytes?: number,
+    private readonly options: WorktreeManagerOptions = {},
   ) {}
 
   acquireWriteLock(targetPath: string, ownerId: string): Promise<() => void> {
@@ -204,6 +210,8 @@ export class WorktreeManager {
         if (realpathSync(dirname(path)) !== dirname(path))
           throw new Error("Invalid managed root")
         branch = await this.addWorktree(top, path, slug, baseRef)
+        const primary = registered[0].slice("worktree ".length)
+        await this.prepare(primary, path, workspace.name)
       }
 
       const worktree = this.store.worktrees.create({
@@ -217,6 +225,71 @@ export class WorktreeManager {
       return worktree
     } finally {
       release()
+    }
+  }
+
+  private readonly setups = new Map<string, AbortController>()
+
+  private warn(message: string) {
+    const log = this.options.logger ?? console.warn
+    log(`[worktree] ${message}`)
+  }
+
+  private async bestEffort(label: string, task: () => Promise<void>) {
+    try {
+      await task()
+    } catch (error) {
+      this.warn(`${label}: ${String(error)}`)
+    }
+  }
+
+  private async prepare(root: string, path: string, name: string) {
+    await this.bestEffort("sharedDirectories", async () => {
+      const primary = parseProjectConfig(root)
+      for (const warning of primary.warnings) this.warn(warning)
+      const dirs = primary.config?.worktree?.sharedDirectories
+      if (!dirs?.length) return
+      const result = await applySharedDirectories(root, path, dirs)
+      for (const warning of result.warnings) this.warn(warning)
+    })
+    await this.bestEffort(".worktreeinclude", async () => {
+      const result = await applyWorktreeInclude(root, path)
+      for (const warning of result.warnings) this.warn(warning)
+    })
+    await this.bestEffort("setup", () => this.hook("setup", root, path, name))
+  }
+
+  private async hook(
+    kind: "setup" | "settle",
+    root: string,
+    path: string,
+    name: string,
+  ) {
+    const project = parseProjectConfig(kind === "setup" ? path : root)
+    for (const warning of project.warnings) this.warn(warning)
+    const config = project.config?.worktree
+    const script = config?.[kind]
+    if (!script || (await this.options.getSetupPolicy?.()) === "skip") return
+    const env = {
+      HEPH_ROOT_PATH: root,
+      HEPH_WORKTREE_PATH: path,
+      HEPH_WORKSPACE_NAME: name,
+    }
+    if (kind === "setup" && config?.setupPolicy === "async") {
+      const controller = new AbortController()
+      this.setups.set(path, controller)
+      void runWorktreeHook(script, env, path, 180_000, controller.signal)
+        .catch((error) => {
+          if (!controller.signal.aborted) this.warn(`setup: ${String(error)}`)
+        })
+        .finally(() => this.setups.delete(path))
+    } else {
+      await runWorktreeHook(
+        script,
+        env,
+        path,
+        kind === "setup" ? 180_000 : 60_000,
+      )
     }
   }
 
@@ -400,6 +473,19 @@ export class WorktreeManager {
             retryable: false,
           }
         }
+        this.setups.get(target)?.abort()
+        await this.bestEffort("settle", async () => {
+          const list = await runGit(row.repoPath, [
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+          ])
+          const primary = list.stdout
+            .split("\0", 1)[0]
+            .slice("worktree ".length)
+          await this.hook("settle", primary, target, workspace.name)
+        })
         try {
           await runGit(row.repoPath, ["worktree", "remove", "--force", target])
         } catch (error) {

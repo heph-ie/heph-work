@@ -199,9 +199,13 @@ it("persists send and notification choices from General", () => {
   fireEvent.click(
     screen.getByRole("switch", { name: "Enable desktop notifications" }),
   )
+  fireEvent.click(
+    screen.getByRole("switch", { name: "Show pending count on Dock icon" }),
+  )
   expect(readPreferences()).toMatchObject({
     sendKey: "mod-enter",
-    notificationsEnabled: true,
+    notificationsEnabled: false,
+    dockBadgeEnabled: false,
   })
 })
 

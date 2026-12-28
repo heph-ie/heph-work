@@ -1,8 +1,20 @@
 import { Button, isImeCompositionKey } from "@heph/ui"
 import { type DiffLineAnnotation, parsePatchFiles } from "@pierre/diffs"
 import { FileDiff } from "@pierre/diffs/react"
-import { CornerDownLeft } from "lucide-react"
+import {
+  CircleCheck,
+  CornerDownLeft,
+  Pencil,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react"
 import { useMemo, useState } from "react"
+import {
+  type Annotation,
+  type AnnotationsStore,
+  rangeLabel,
+} from "./annotations-store.js"
 import type { DiffLabels, ParsedDiffFile } from "./DiffDrawer.js"
 
 const css = `
@@ -29,14 +41,12 @@ const css = `
 [data-separator] {box-shadow: inset 0 0 0 .5px var(--border-hairline)}
 `
 
-function focusComment(input: HTMLInputElement | null) {
+type Draft = Pick<
+  Annotation,
+  "side" | "startLine" | "endLine" | "codeExcerpt" | "body"
+> & { id?: string }
+function focusComment(input: HTMLTextAreaElement | null) {
   input?.focus()
-}
-function inlineCode(value: string) {
-  const fence = "`".repeat(
-    1 + Math.max(0, ...Array.from(value.matchAll(/`+/g), (m) => m[0].length)),
-  )
-  return fence + value + fence
 }
 
 export default function RichDiff({
@@ -45,10 +55,12 @@ export default function RichDiff({
   wrap,
   themeType,
   labels: g,
-  onInsert,
+  store,
+  notes,
 }: {
   labels: DiffLabels
-  onInsert: (text: string) => void
+  store: AnnotationsStore
+  notes: readonly Annotation[]
   file: ParsedDiffFile
   diffStyle: "unified" | "split"
   wrap: boolean
@@ -61,22 +73,23 @@ export default function RichDiff({
         : undefined,
     [file],
   )
-  const [comment, setComment] = useState<DiffLineAnnotation<string> | null>(
-    null,
-  )
-  const [draft, setDraft] = useState("")
+
+  const [draft, setDraft] = useState<Draft | null>(null)
   if (!parsed?.hunks.length)
     return <span className="hgd-unavailable">{g.diffUnavailable}</span>
-  function insert() {
-    if (!comment || !draft.trim()) return
-    const reference = `${file.path}:${comment.lineNumber}`
-    onInsert(
-      `> ${inlineCode(reference)} (${inlineCode(comment.metadata)})\n> ${draft.trim()}`,
-    )
-    setComment(null)
+  function save() {
+    if (!draft?.body.trim()) return
+    if (draft.id) store.update(draft.id, draft.body)
+    else store.add({ ...draft, filePath: file.path })
+    setDraft(null)
   }
+  const rows: DiffLineAnnotation<Annotation | null>[] = notes
+    .filter((a) => a.id !== draft?.id)
+    .map((a) => ({ side: a.side, lineNumber: a.endLine, metadata: a }))
+  if (draft)
+    rows.push({ side: draft.side, lineNumber: draft.endLine, metadata: null })
   return (
-    <FileDiff<string>
+    <FileDiff<Annotation | null>
       fileDiff={parsed}
       options={{
         diffStyle,
@@ -99,56 +112,150 @@ export default function RichDiff({
               number.setAttribute("data-old-number", old)
           })
         },
-        onLineNumberClick({
-          annotationSide: side,
-          lineNumber,
-          lineElement,
-          lineType,
-        }) {
-          const prefix =
-            lineType === "change-addition"
-              ? "+"
-              : lineType === "change-deletion"
-                ? "-"
-                : " "
-          setComment({
+        onLineNumberClick({ annotationSide: side, lineNumber, event }) {
+          const added = side === "additions"
+          const extend = event.shiftKey && draft?.side === side && !draft.id
+          const startLine = extend
+            ? Math.min(draft.startLine, lineNumber)
+            : lineNumber
+          const endLine = extend
+            ? Math.max(draft.endLine, lineNumber)
+            : lineNumber
+          const lines = added ? parsed.additionLines : parsed.deletionLines
+          const excerpt: string[] = []
+          for (const hunk of parsed.hunks) {
+            let n = added ? hunk.additionStart : hunk.deletionStart
+            if (n > endLine) break
+            if (n > startLine && excerpt.length) excerpt.push("…")
+            for (const block of hunk.hunkContent) {
+              const index = added
+                ? block.additionLineIndex
+                : block.deletionLineIndex
+              const count = block.type === "context" ? block.lines : block[side]
+              const prefix = block.type === "context" ? " " : added ? "+" : "-"
+              for (
+                let i = Math.max(startLine - n, 0);
+                i < count && n + i <= endLine;
+                i++
+              ) {
+                excerpt.push(
+                  prefix + (lines[index + i] ?? "").replace(/\r?\n$/, ""),
+                )
+              }
+              n += count
+            }
+          }
+          setDraft({
             side,
-            lineNumber,
-            metadata:
-              prefix + (lineElement.textContent ?? "").replace(/\r?\n$/, ""),
+            startLine,
+            endLine,
+            codeExcerpt: excerpt.join("\n"),
+            body: extend ? draft.body : "",
           })
-          setDraft("")
         },
       }}
-      lineAnnotations={comment ? [comment] : []}
-      renderAnnotation={() => (
-        <div className="hgd-comment">
-          <input
-            className="hgd-input"
-            placeholder={g.commentPlaceholder}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (isImeCompositionKey(e)) return
-              if (e.key === "Escape") setComment(null)
-              if (e.key === "Enter") {
-                e.preventDefault()
-                insert()
+      lineAnnotations={rows}
+      renderAnnotation={({ metadata: a }) => {
+        if (!a)
+          return (
+            draft && (
+              <div className="hgd-comment" key={rangeLabel(draft)}>
+                <div className="hgd-note-row">
+                  <span className="hgd-pill">{rangeLabel(draft)}</span>
+                  <pre className="hgd-excerpt">{draft.codeExcerpt}</pre>
+                </div>
+                <div className="hgd-note-row">
+                  <textarea
+                    rows={2}
+                    className="hgd-input"
+                    placeholder={g.commentPlaceholder}
+                    aria-label={g.commentPlaceholder}
+                    value={draft.body}
+                    onChange={(e) =>
+                      setDraft({ ...draft, body: e.target.value })
+                    }
+                    onKeyDown={(e) => {
+                      if (isImeCompositionKey(e)) return
+                      if (e.key === "Escape") {
+                        e.stopPropagation()
+                        setDraft(null)
+                      }
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault()
+                        save()
+                      }
+                    }}
+                    ref={focusComment}
+                  />
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    title={g.cancel}
+                    aria-label={g.cancel}
+                    onClick={() => setDraft(null)}
+                  >
+                    <X size={14} />
+                  </Button>
+                  <Button
+                    size="icon-sm"
+                    title={g.save}
+                    aria-label={g.save}
+                    disabled={!draft.body.trim()}
+                    onClick={save}
+                  >
+                    <CornerDownLeft size={14} />
+                  </Button>
+                </div>
+              </div>
+            )
+          )
+        const resolved = a.status === "resolved"
+        const toggle = resolved ? g.reopen : g.resolve
+        return (
+          <div key={a.id} className="hgd-comment hgd-note-row">
+            <span className="hgd-pill" title={a.codeExcerpt}>
+              {rangeLabel(a)}
+            </span>
+            {a.status !== "open" && (
+              <span className="hgd-pill hgd-status">
+                {resolved ? g.resolved : g.sent}
+              </span>
+            )}
+            {!resolved && <span className="hgd-note-body">{a.body}</span>}
+            {!resolved && (
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label={g.edit}
+                title={g.edit}
+                onClick={() => setDraft(a)}
+              >
+                <Pencil size={13} />
+              </Button>
+            )}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={toggle}
+              title={toggle}
+              onClick={() =>
+                store.setStatus(a.id, resolved ? "open" : "resolved")
               }
-            }}
-            ref={focusComment}
-          />
-          <Button
-            size="icon-sm"
-            aria-label={g.insertComment}
-            title={g.insertComment}
-            disabled={!draft.trim()}
-            onClick={insert}
-          >
-            <CornerDownLeft size={14} />
-          </Button>
-        </div>
-      )}
+            >
+              {resolved ? <RotateCcw size={14} /> : <CircleCheck size={14} />}
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={g.remove}
+              title={g.remove}
+              onClick={() => store.remove(a.id)}
+            >
+              <Trash2 size={13} />
+            </Button>
+          </div>
+        )
+      }}
     />
   )
 }

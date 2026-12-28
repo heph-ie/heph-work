@@ -376,6 +376,20 @@ function BrowserPane({
             aria-expanded={dir ? expanded : undefined}
             aria-label={entry.path}
             title={entry.path}
+            draggable
+            onDragStart={({ dataTransfer }) => {
+              dataTransfer.effectAllowed = "copy"
+              dataTransfer.setData(
+                "application/x-heph-workspace-file",
+                JSON.stringify({
+                  workspaceId,
+                  threadId,
+                  path: entry.path,
+                  kind: entry.kind,
+                }),
+              )
+              dataTransfer.setData("text/plain", `@${entry.path}`)
+            }}
             className="flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left hover:bg-hover"
             style={{ paddingLeft: depth * 14 + 8 }}
             onClick={() =>

@@ -11,6 +11,7 @@ import {
   within,
 } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { annotationsFor, createAnnotationsStore } from "./annotations-store.js"
 import register from "./client.js"
 import { DiffDrawer, parseDiffFiles } from "./DiffDrawer.js"
 
@@ -86,6 +87,8 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  annotationsFor(worktreePath).clearAll()
+  invoke.mockReset()
   localStorage.removeItem("heph.diffStyle")
   localStorage.removeItem("heph.diffWrap")
 })
@@ -146,6 +149,8 @@ it("persists the split layout and wrapping and returns to unified scrolling", as
   expect(localStorage.getItem("heph.diffStyle")).toBe("split")
   expect(localStorage.getItem("heph.diffWrap")).toBe("true")
   cleanup()
+  annotationsFor(worktreePath).clearAll()
+  invoke.mockReset()
   drawer()
   await waitFor(() =>
     expect(renderedDiff()?.getAttribute("data-diff-type")).toBe("split"),
@@ -245,7 +250,7 @@ it("confirms discard before refreshing both status and diff", async () => {
       ),
     )
 })
-it("quotes the new line number even when only the diff is available", async () => {
+it("pins the new line number even when only the diff is available", async () => {
   setup({}, false)
   drawer()
   const gutter = await waitFor(() => {
@@ -260,20 +265,142 @@ it("quotes the new line number even when only the diff is available", async () =
   )
   fireEvent.change(input, { target: { value: "why?" } })
   const submit = screen.getByRole("button", {
-    name: "Insert into chat",
+    name: "Save comment",
   })
-  expect(submit.title).toBe("Insert into chat")
+  expect(submit.title).toBe("Save comment")
   expect(submit.textContent).toBe("")
   fireEvent.keyDown(input, { key: "Enter", isComposing: true })
   fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
   fireEvent.keyDown(input, { key: "Process" })
   expect(invoke).not.toHaveBeenCalled()
   fireEvent.keyDown(input, { key: "Enter" })
-  expect(invoke).toHaveBeenCalledWith("composer.insertText", {
-    text: "> `a.ts:42` (`+added`)\n> why?",
+
+  expect(screen.getByText("why?")).toBeTruthy()
+  expect(invoke).not.toHaveBeenCalled()
+  expect(createAnnotationsStore(worktreePath).getSnapshot()[0]).toMatchObject({
+    startLine: 42,
+    endLine: 42,
+    codeExcerpt: "+added",
   })
 })
 
+async function line(n: number, shiftKey = false, index = 0) {
+  const el = await waitFor(() => {
+    const number = renderedDiff(index)?.querySelector(
+      `[data-column-number="${n}"]`,
+    )
+    if (!number) throw new Error("Missing gutter")
+    return number
+  })
+  fireEvent.click(el, { shiftKey })
+}
+const editor = () =>
+  screen.getByPlaceholderText("What should the agent change?")
+function typeNote(value: string) {
+  fireEvent.change(editor(), { target: { value } })
+}
+it("extends a draft backwards, edits, resolves, reopens and deletes", async () => {
+  drawer()
+  await line(42)
+  typeNote("first")
+  await line(41, true)
+  expect(screen.getByText("L41–L42")).toBeTruthy()
+  expect(document.querySelector(".hgd-excerpt")?.textContent).toBe(
+    " same\n+added",
+  )
+  fireEvent.keyDown(editor(), { key: "Enter", shiftKey: true })
+  fireEvent.keyDown(editor(), { key: "Enter", metaKey: true })
+  click("Collapse all")
+  click("Expand all")
+  await screen.findByText("first")
+  click("Edit")
+  typeNote("cancelled")
+  fireEvent.keyDown(editor(), { key: "Escape" })
+  expect(screen.getByText("first")).toBeTruthy()
+  click("Edit")
+  typeNote("edited")
+  fireEvent.keyDown(editor(), { key: "Enter", isComposing: true })
+  click("Save comment")
+  expect(screen.getByText("edited")).toBeTruthy()
+  click("Resolve")
+  expect(screen.queryByText("edited")).toBeNull()
+  expect(screen.getByText("Resolved")).toBeTruthy()
+  click("Reopen")
+  expect(screen.getByTitle("Unresolved comments").textContent).toBe("1")
+  click("Delete")
+  expect(screen.queryByText("edited")).toBeNull()
+  expect(screen.queryByTitle("Unresolved comments")).toBeNull()
+})
+it("inserts then sends unresolved notes across files and keeps sent cards", async () => {
+  setup({}, true, `${diff}\n${diff.replaceAll("a.ts", "b.ts")}`)
+  Object.assign(snapshot, { activeWorkspaceId: "ws", activeThreadId: "thread" })
+  drawer()
+  await line(41)
+  typeNote("skip me")
+  click("Save comment")
+  click("Resolve")
+  await line(9)
+  typeNote("restore")
+  click("Save comment")
+  await line(42, false, 1)
+  typeNote("revise")
+  click("Save comment")
+  expect(createAnnotationsStore(worktreePath).getSnapshot()).toHaveLength(3)
+  invoke.mockResolvedValueOnce({ attached: true })
+  click("Insert batch into composer")
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Send 2" }).hasAttribute("disabled"),
+    ).toBe(false),
+  )
+  const text = invoke.mock.calls[0]?.[1].text
+  expect(text).toContain("### `a.ts` (L9)")
+  expect(text).toContain("-old")
+  expect(text).toContain("### `b.ts` (L42)")
+  expect(text).not.toContain("skip me")
+  const payload = {
+    target: { workspaceId: "ws", threadId: "thread" },
+    title: "Diff review",
+    kind: "generic",
+    text,
+  }
+  expect(invoke).toHaveBeenCalledWith("composer.attachContext", {
+    ...payload,
+    submit: false,
+  })
+  expect(screen.queryByText("Sent")).toBeNull()
+  invoke.mockResolvedValueOnce({ attached: true, submitted: true })
+  click("Send 2")
+  expect(await screen.findAllByText("Sent")).toHaveLength(2)
+  expect(invoke).toHaveBeenLastCalledWith("composer.attachContext", {
+    ...payload,
+    submit: true,
+  })
+  click("Clear resolved")
+  expect(screen.queryByText("Resolved")).toBeNull()
+  expect(screen.getByText("restore")).toBeTruthy()
+  click("Clear all comments")
+  expect(screen.queryByText("Sent")).toBeNull()
+})
+it("falls back to draft insertion when attachment is unavailable", async () => {
+  render(
+    <DiffDrawer
+      embedded
+      ctx={{ ...ctx, hasAction: (name) => name === "composer.insertText" }}
+      worktreePath={worktreePath}
+    />,
+  )
+  await line(42)
+  typeNote("draft")
+  click("Save comment")
+  await act(async () => {
+    click("Send 1")
+  })
+  expect(invoke).toHaveBeenCalledWith("composer.insertText", {
+    text: expect.stringContaining("draft"),
+  })
+  expect(screen.queryByText("Sent")).toBeNull()
+})
 it("registers the built-in tab and opens the current worktree from both commands", () => {
   expect(slots.inspectorTab).toMatchObject({
     id: "heph.git-diff/diff",
@@ -374,4 +501,31 @@ it("keeps layout controls usable with restricted storage", async () => {
     read.mockRestore()
     write.mockRestore()
   }
+})
+
+it("keeps failed submissions and concurrent edits open", async () => {
+  drawer()
+  await line(42)
+  typeNote("initial")
+  click("Save comment")
+  invoke.mockResolvedValueOnce({ attached: true, submitted: false })
+  await act(async () => {
+    click("Send 1")
+  })
+  expect(show).toHaveBeenCalledWith(expect.objectContaining({ tone: "fail" }))
+  expect(screen.queryByText("Sent")).toBeNull()
+  const pending = Promise.withResolvers<{
+    attached: boolean
+    submitted: boolean
+  }>()
+  invoke.mockReturnValueOnce(pending.promise)
+  click("Send 1")
+  click("Edit")
+  typeNote("changed")
+  click("Save comment")
+  await act(async () => {
+    pending.resolve({ attached: true, submitted: true })
+  })
+  expect(screen.getByText("changed")).toBeTruthy()
+  expect(screen.queryByText("Sent")).toBeNull()
 })

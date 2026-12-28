@@ -1,9 +1,10 @@
-import type { Workspace } from "@heph/protocol"
+import type { ProjectConfigSummary, Workspace } from "@heph/protocol"
 import {
   Button,
   EmptyState,
   Field,
   Input,
+  SegmentedControl,
   SettingsCard,
   StatusBadge,
 } from "@heph/ui"
@@ -19,6 +20,57 @@ import type { WorktreeStatus } from "../rpc-client.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
+type SetupPolicy = "auto" | "skip"
+type ConfigStatus = Omit<ProjectConfigSummary, "config">
+
+function ProjectBadges({ workspaceId }: { workspaceId: string }) {
+  const { client, locale, t } = useApp()
+  const [status, setStatus] = useState<ConfigStatus | null>()
+  useEffect(() => {
+    let active = true
+    void Promise.resolve().then(async () => {
+      if (!active) return
+      try {
+        const { hasHephJson, hasWorktreeInclude, includeCount, warnings } =
+          await client.call<ProjectConfigSummary>("workspace.projectConfig", {
+            workspaceId,
+          })
+        if (active)
+          setStatus({ hasHephJson, hasWorktreeInclude, includeCount, warnings })
+      } catch {
+        if (active) setStatus(null)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [client, workspaceId])
+  if (status === null)
+    return <StatusBadge kind="needs-you" label={t.statusUnavailable} />
+  if (!status) return null
+  return (
+    <>
+      {status.hasHephJson && <StatusBadge kind="idle" label="heph.json" />}
+      {status.hasWorktreeInclude && (
+        <StatusBadge
+          kind="idle"
+          label=".worktreeinclude"
+          count={status.includeCount}
+        />
+      )}
+      {!!status.warnings?.length && (
+        <span title={status.warnings.join("\n")}>
+          <StatusBadge
+            kind="needs-you"
+            label={locale === "zh-CN" ? "配置警告" : "Config warnings"}
+            count={status.warnings.length}
+          />
+        </span>
+      )}
+    </>
+  )
+}
+
 type StatusEntry =
   | { state: "loading" }
   | { state: "ok"; data: WorktreeStatus }
@@ -31,7 +83,7 @@ type StatusEntry =
  * active turns and confirming dirty removals.
  */
 export function SettingsWorkspacesView() {
-  const { client, stores, t, toast } = useApp()
+  const { client, stores, t, toast, locale } = useApp()
   const workspaces = useStore(stores.workspace)
   const worktrees = useStore(stores.worktree)
 
@@ -248,6 +300,24 @@ export function SettingsWorkspacesView() {
     })
   }
 
+  const zh = locale === "zh-CN"
+  const hooksLabel = zh ? "工作树初始化钩子" : "Worktree Setup Hooks"
+  const [policy, setPolicy] = useState<SetupPolicy>()
+  const [savingPolicy, setSavingPolicy] = useState(false)
+  async function savePolicy(next: SetupPolicy) {
+    if (savingPolicy || next === policy) return
+    setSavingPolicy(true)
+    setFeedback("")
+    try {
+      await client.call("settings.patch", { worktreeSetupPolicy: next })
+      setPolicy(next)
+      showSettingsSaved(toast, t.saved)
+    } catch (error) {
+      setFeedback(String(error))
+    } finally {
+      setSavingPolicy(false)
+    }
+  }
   const [prefix, setPrefix] = useState("heph/")
   const [feedback, setFeedback] = useState("")
   const [cleaning, setCleaning] = useState(false)
@@ -256,14 +326,20 @@ export function SettingsWorkspacesView() {
     void Promise.resolve()
       .then(() =>
         active
-          ? client.call<{ worktreeBranchPrefix: string }>("settings.get")
+          ? client.call<{
+              worktreeBranchPrefix: string
+              worktreeSetupPolicy: SetupPolicy
+            }>("settings.get")
           : undefined,
       )
       .then((data) => {
         if (active && typeof data?.worktreeBranchPrefix === "string")
           setPrefix(data.worktreeBranchPrefix)
+        if (active) setPolicy(data?.worktreeSetupPolicy)
       })
-      .catch(() => {})
+      .catch((error) => {
+        if (active) setFeedback(String(error))
+      })
     return () => {
       active = false
     }
@@ -334,6 +410,23 @@ export function SettingsWorkspacesView() {
           >
             {t.save}
           </Button>
+          {policy && (
+            <fieldset
+              disabled={savingPolicy}
+              className="flex items-center gap-2 text-xs text-ink-muted"
+            >
+              <span>{hooksLabel}</span>
+              <SegmentedControl<SetupPolicy>
+                ariaLabel={hooksLabel}
+                value={policy}
+                options={[
+                  { value: "auto", label: zh ? "自动" : "Auto" },
+                  { value: "skip", label: zh ? "跳过" : "Skip" },
+                ]}
+                onChange={(next) => void savePolicy(next)}
+              />
+            </fieldset>
+          )}
           <span className="text-xs text-ink-muted" role="status">
             {feedback}
           </span>
@@ -421,10 +514,14 @@ export function SettingsWorkspacesView() {
                     ) : (
                       <>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="truncate text-[13px] font-medium text-ink-primary">
                               {ws.name}
                             </span>
+                            <ProjectBadges
+                              key={refreshTick}
+                              workspaceId={ws.id}
+                            />
                           </div>
                           <div
                             className="truncate font-mono text-[11px] text-ink-muted"

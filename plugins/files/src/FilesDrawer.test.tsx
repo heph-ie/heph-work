@@ -129,6 +129,31 @@ function mount() {
   return { call, invoke, previewers, ui, workbench, snapshot, ...ctx.inspector }
 }
 
+it("drags folders and files with scoped paths and plain text fallbacks", async () => {
+  mount()
+  for (const [path, kind] of [
+    ["src", "dir"],
+    ["src/a.ts", "file"],
+  ] as const) {
+    const row = await screen.findByRole("treeitem", { name: path })
+    expect(row.draggable).toBe(true)
+    const data = new Map<string, string>()
+    const dataTransfer = { setData: data.set.bind(data), effectAllowed: "" }
+    fireEvent.dragStart(row, { dataTransfer })
+    expect(dataTransfer.effectAllowed).toBe("copy")
+    expect(data.get("text/plain")).toBe(`@${path}`)
+    expect(
+      JSON.parse(data.get("application/x-heph-workspace-file") ?? "null"),
+    ).toEqual({
+      workspaceId: "w",
+      threadId: "t",
+      path,
+      kind,
+    })
+    if (kind === "dir") fireEvent.click(row)
+  }
+})
+
 it("loads folders lazily and filters only after IME composition", async () => {
   const { call } = mount()
   const folder = await screen.findByText("src")

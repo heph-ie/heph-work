@@ -96,6 +96,7 @@ it("clamps preferences and reloads after restart", async () => {
     gateTimeoutMinutes: 130,
     defaultShell: "zsh",
     worktreeBranchPrefix: "dev/",
+    worktreeSetupPolicy: "skip",
   }
   const expected = {
     ...patch,
@@ -109,6 +110,19 @@ it("clamps preferences and reloads after restart", async () => {
   await daemon.stop()
   daemon = await boot()
   expect(await rpc("settings.get")).toEqual(expected)
+})
+it("preserves skipped hooks across unrelated patches and rejects invalid policies", async () => {
+  expect(await rpc("settings.get")).toMatchObject({
+    worktreeSetupPolicy: "auto",
+  })
+  await rpc("settings.patch", { worktreeSetupPolicy: "skip" })
+  await expect(
+    rpc("settings.patch", { worktreeSetupPolicy: "always" }),
+  ).rejects.toThrow()
+  expect(await rpc("settings.update", { defaultShell: "bash" })).toMatchObject({
+    effectiveSettings: { worktreeSetupPolicy: "skip" },
+  })
+  expect(loadDaemonSettings(homeDir).worktreeSetupPolicy).toBe("skip")
 })
 it("keeps MCP env private through edits, restart and removal", async () => {
   const env = { TOKEN: "sensitive" }

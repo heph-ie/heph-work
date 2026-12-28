@@ -176,6 +176,8 @@ async function auditSettings(page: Page) {
   const toaster = id("toaster")
   const cards = toaster.getByRole("status")
   await expect(toaster).toHaveCount(0)
+  await expect(master).toBeChecked()
+  await expect(sound).toBeChecked()
   await master.click()
   await expect(toaster).toBeVisible()
   await expect(cards).toHaveText(["Saved"])
@@ -184,7 +186,7 @@ async function auditSettings(page: Page) {
   await expect(cards).toHaveAttribute("data-toast-id", "settings-saved")
   await expect(cards).toHaveText(["Saved"])
   await reload("preferences")
-  await expect(master).toBeChecked()
+  await expect(master).not.toBeChecked()
   await expect(sound).not.toBeChecked()
 
   await visit("acp-agents")

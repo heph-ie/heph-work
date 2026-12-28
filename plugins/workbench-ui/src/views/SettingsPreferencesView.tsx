@@ -15,6 +15,7 @@ import { type ReactNode, useState } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
 import { dictionaryFor } from "../i18n/index.js"
 import { pairId, themeId, themePreview } from "../lib/color-themes.js"
+import { getDesktopBridge } from "../lib/desktop.js"
 import {
   DEFAULT_PREFERENCES,
   playNotificationChime,
@@ -453,6 +454,7 @@ function ChatPreferences() {
   )
 }
 function permissionStatus() {
+  if (getDesktopBridge()?.notify) return null
   return typeof Notification === "undefined" ? null : Notification.permission
 }
 
@@ -519,6 +521,13 @@ function NotificationPreferences() {
         ))}
       </SettingsCard>
       <SettingsCard>
+        <PreferenceRow label={t.dockBadgeEnabled}>
+          <Switch
+            ariaLabel={t.dockBadgeEnabled}
+            checked={preferences.dockBadgeEnabled}
+            onChange={(next) => savePreference("dockBadgeEnabled", next)}
+          />
+        </PreferenceRow>
         <PreferenceRow label={t.notificationSound}>
           <Button
             variant="secondary"

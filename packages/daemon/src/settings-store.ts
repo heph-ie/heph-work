@@ -22,18 +22,23 @@ const preferences = z.strictObject({
   maxAutoHops: bounded(20),
   gateTimeoutMinutes: bounded(120),
   worktreeBranchPrefix: z.string(),
+  worktreeSetupPolicy: z.enum(["auto", "skip"]),
   defaultShell: z.string(),
 })
 export const DaemonSettingsPatchSchema = preferences.partial()
-const settingsSchema = preferences.extend({
+// Defaults belong on the complete settings only. A partial patch must
+// preserve an existing "skip" preference when another field changes.
+export const DaemonSettingsSchema = preferences.extend({
+  worktreeSetupPolicy: preferences.shape.worktreeSetupPolicy.default("auto"),
   mcpServers: z.array(StoredMcpServerSchema),
 })
-export type DaemonSettings = z.infer<typeof settingsSchema>
+export type DaemonSettings = z.infer<typeof DaemonSettingsSchema>
 export const DEFAULT_DAEMON_SETTINGS: DaemonSettings = {
   idleTimeoutMinutes: 3,
   maxAutoHops: 5,
   gateTimeoutMinutes: 10,
   worktreeBranchPrefix: "heph/",
+  worktreeSetupPolicy: "auto",
   defaultShell: "",
   mcpServers: [],
 }
@@ -47,14 +52,14 @@ export function loadDaemonSettings(homeDir: string): DaemonSettings {
   } catch {
     throw new Error("Cannot read settings.json")
   }
-  return settingsSchema.parse({
+  return DaemonSettingsSchema.parse({
     ...DEFAULT_DAEMON_SETTINGS,
-    ...settingsSchema.partial().parse(raw),
+    ...DaemonSettingsSchema.partial().parse(raw),
   })
 }
 
 export function saveDaemonSettings(homeDir: string, settings: DaemonSettings) {
-  const next = settingsSchema.parse(settings)
+  const next = DaemonSettingsSchema.parse(settings)
   writeFileAtomicSync(
     path.join(homeDir, "settings.json"),
     `${JSON.stringify(next, null, 2)}\n`,

@@ -1,4 +1,23 @@
+import type { MainRoute } from "../routes.js"
+
+export type NotificationRoute = Extract<
+  MainRoute,
+  { kind: "channel" | "needs-you" }
+>
+
 export interface HephDesktopBridge {
+  notify?: (payload: {
+    title: string
+    body: string
+    silent: boolean
+    route: NotificationRoute
+  }) => Promise<void>
+  setBadgeCount?: (count: number) => Promise<void>
+  bounceDock?: () => Promise<void>
+  onNotificationClick?: (
+    listener: (payload: { route: NotificationRoute }) => void,
+  ) => () => void
+  getPathForFile?: (file: File) => string
   restartDaemon?: () => Promise<void>
   platform?: string
   isDesktop?: boolean

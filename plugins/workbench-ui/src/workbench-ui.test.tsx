@@ -418,8 +418,15 @@ describe("composer actions", () => {
     const client = mockClient()
     client.uploadAttachment.mockResolvedValue({ id: "art_1" })
     const { ui } = createClientKernel(stores)
+    const toast = createToastController()
     const composer = (threadId: string) => (
-      <AppProvider client={client} stores={stores} ui={ui} initialLocale="en">
+      <AppProvider
+        client={client}
+        stores={stores}
+        ui={ui}
+        toast={toast}
+        initialLocale="en"
+      >
         <ChatComposer
           memberAgentIds={["ag_1", "ag_2"]}
           leadAgentId="ag_1"
@@ -431,6 +438,7 @@ describe("composer actions", () => {
     )
     const { unmount, rerender } = render(composer("th_1"))
     return {
+      toast,
       switchThread: () => rerender(composer("th_2")),
       client,
       ui,
@@ -439,6 +447,97 @@ describe("composer actions", () => {
         ui.actions.invoke("composer.attachContext", payload),
     }
   }
+
+  it("deduplicates tree drops and keeps the ring across child transitions", async () => {
+    const { client } = setup()
+    const zone = screen.getByTestId("composer-dropzone")
+    const input = screen.getByTestId("composer-input")
+    const type = "application/x-heph-workspace-file"
+    const dataTransfer = {
+      types: [type, "text/plain"],
+      files: [],
+      getData: (mime: string) =>
+        mime === type
+          ? JSON.stringify({
+              workspaceId: "ws_1",
+              threadId: "th_1",
+              path: "src/demo.ts",
+              kind: "file",
+            })
+          : "@src/demo.ts",
+    }
+    fireEvent.dragEnter(zone, { dataTransfer })
+    fireEvent.dragEnter(input, { dataTransfer })
+    fireEvent.dragLeave(zone, { dataTransfer })
+    expect(screen.getByText(en.dropFilesHint)).toBeTruthy()
+    fireEvent.drop(input, { dataTransfer })
+    fireEvent.drop(zone, { dataTransfer })
+    expect(screen.queryByText(en.dropFilesHint)).toBeNull()
+    expect(screen.getAllByLabelText(en.previewContext("demo.ts"))).toHaveLength(
+      1,
+    )
+    expect(screen.getByText("src/demo.ts")).toBeTruthy()
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await waitFor(() =>
+      expect(client.call).toHaveBeenCalledWith(
+        "channels.postHumanMessage",
+        expect.objectContaining({
+          body: "```quoted_reference\ndemo.ts\n@src/demo.ts\n```",
+        }),
+      ),
+    )
+    expect(client.uploadAttachment).not.toHaveBeenCalled()
+  })
+
+  it("uses desktop paths for files while uploading dropped images", async () => {
+    const { client } = setup()
+    const getPathForFile = vi.fn(() => "/tmp/demo.csv")
+    vi.stubGlobal("__HEPH_DESKTOP__", { getPathForFile })
+    try {
+      const file = new File(["data"], "demo.csv")
+      fireEvent.drop(screen.getByTestId("composer-dropzone"), {
+        dataTransfer: { files: [file, image], types: ["Files"] },
+      })
+      expect(screen.getByText("/tmp/demo.csv")).toBeTruthy()
+      expect(getPathForFile).toHaveBeenCalledExactlyOnceWith(file)
+      await screen.findByTestId("remove-image-art_1")
+      expect(client.uploadAttachment).toHaveBeenCalledExactlyOnceWith(
+        image,
+        expect.objectContaining({ kind: "image" }),
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("quotes UTF-8 drops and warns on oversized, binary or malformed bytes", async () => {
+    const { client, toast } = setup()
+    const show = vi.spyOn(toast, "show")
+    fireEvent.drop(screen.getByTestId("composer-dropzone"), {
+      dataTransfer: {
+        types: ["Files"],
+        files: [
+          new File(["你好"], "hello.txt"),
+          new File(["a\0b"], "nul.bin"),
+          new File([new Uint8Array([1, 2, 3])], "binary.bin"),
+          new File([new Uint8Array([255])], "invalid.txt"),
+          new File(["x".repeat(256 * 1024 + 1)], "large.txt"),
+        ],
+      },
+    })
+    await screen.findByLabelText(en.previewContext("hello.txt"))
+    await waitFor(() => expect(show).toHaveBeenCalledTimes(4))
+    expect(client.uploadAttachment).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await waitFor(() =>
+      expect(client.call).toHaveBeenCalledWith(
+        "channels.postHumanMessage",
+        expect.objectContaining({
+          body: "```quoted_reference\nhello.txt\n你好\n```",
+        }),
+      ),
+    )
+  })
 
   it("acknowledges composer.insertText only while mounted", async () => {
     const { ui, unmount } = setup()
@@ -2798,9 +2897,12 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
       ).toBe("accept_edits")
       fireEvent.change(input, { target: { value: body } })
       const file = new File(["log"], "trace.txt", { type: "text/plain" })
-      fireEvent.drop(screen.getByTestId("composer-dropzone"), {
-        dataTransfer: { files: [file] },
-      })
+      fireEvent.change(
+        document.querySelector('input[type="file"]') as HTMLInputElement,
+        {
+          target: { files: [file] },
+        },
+      )
       expect(client.uploadAttachment).not.toHaveBeenCalled()
       fireEvent.click(screen.getByTestId("composer-send"))
       if (retry) {
@@ -4665,9 +4767,7 @@ describe("Batch 2 UI & functional fixes", () => {
 
     fireEvent.change(editor, { target: { value: "Review spec " } })
     const file = new File(["hello"], "spec.md", { type: "text/markdown" })
-    fireEvent.drop(screen.getByTestId("composer-dropzone"), {
-      dataTransfer: { files: [file], types: ["Files"] },
-    })
+    fireEvent.change(fileInput, { target: { files: [file] } })
     await screen.findByText("spec.md")
 
     fireEvent.click(screen.getByTestId("composer-options-trigger"))

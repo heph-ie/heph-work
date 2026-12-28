@@ -26,6 +26,7 @@ import {
   MessageSchema,
   MorandiAvatarToneSchema,
   normalizeGateOption,
+  ProjectConfigSchema,
   PromptBlockSchema,
   personaConfigHash,
   RpcRequestSchema,
@@ -1195,4 +1196,18 @@ it("retains structured notice fields and rejects incomplete variants", () => {
     MessageSchema.safeParse({ ...message, notice: { kind: "fork_created" } })
       .success,
   ).toBe(false)
+})
+
+it("bounds project actions and validates hook policy and icons", () => {
+  const action = { name: "Build", command: "pnpm build", icon: "build" }
+  expect(
+    ProjectConfigSchema.safeParse({ scripts: Array(50).fill(action) }).success,
+  ).toBe(true)
+  for (const config of [
+    { scripts: Array(51).fill(action) },
+    { scripts: [{ ...action, icon: "unknown" }] },
+    { worktree: { setupPolicy: "skip" } },
+    { worktree: { setup: "  " } },
+  ])
+    expect(ProjectConfigSchema.safeParse(config).success).toBe(false)
 })

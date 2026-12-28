@@ -48,6 +48,10 @@ const fileSchema = scopeSchema.extend({
     .refine((value) => !value.includes("\0")),
 })
 const directorySchema = scopeSchema.extend({ path: z.string().optional() })
+const quickOpenSchema = scopeSchema.extend({
+  query: z.string().max(1024).optional(),
+  limit: z.number().int().positive().optional(),
+})
 const searchSchema = scopeSchema.extend({
   query: z.string().optional(),
   limit: z.number().int().min(1).max(100).optional(),
@@ -133,6 +137,22 @@ export default defineHostPlugin((ctx: HephHostContext) => {
         input.query,
         input.limit,
       )
+    },
+  })
+  ctx.rpc.register({
+    method: "workspace.searchFiles",
+    handler: async (raw) => {
+      const input = quickOpenSchema.parse(raw)
+      const files = await listWorkspaceFiles(
+        await resolveRoot(input),
+        input.query,
+        Math.min(input.limit ?? 50, 50),
+        "fuzzy",
+      )
+      return files.map((file) => ({
+        ...file,
+        dir: path.posix.parse(file.path).dir,
+      }))
     },
   })
   ctx.rpc.register({

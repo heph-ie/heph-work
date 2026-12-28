@@ -1,6 +1,14 @@
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  Notification,
+  shell,
+} from "electron"
 import { installBrowserService } from "./browser-service.js"
 import { DaemonLauncher, defaultDaemonHomeDir } from "./daemon-launcher.js"
 import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
@@ -103,7 +111,7 @@ async function openWindow(): Promise<void> {
 
 app.whenReady().then(() => {
   let restarting: Promise<void> | undefined
-  ipcMain.handle("heph:restart-daemon", async (event) => {
+  function trustedWindow(event: Electron.IpcMainInvokeEvent) {
     const win = mainWindow
     if (
       !win ||
@@ -112,8 +120,52 @@ app.whenReady().then(() => {
       event.senderFrame !== win.webContents.mainFrame ||
       new URL(win.webContents.getURL()).origin !== launcher.url
     ) {
-      throw new Error("Unexpected daemon restart caller")
+      throw new Error("Unexpected desktop IPC caller")
     }
+    return win
+  }
+
+  ipcMain.handle("heph:notify", (event, payload) => {
+    const win = trustedWindow(event)
+    if (!Notification.isSupported()) return
+    const { title, body, silent, route } = payload
+    if (
+      typeof title !== "string" ||
+      typeof body !== "string" ||
+      typeof silent !== "boolean"
+    ) {
+      throw new TypeError("Invalid notification")
+    }
+    const notification = new Notification({ title, body, silent })
+    notification.once("click", () => {
+      if (
+        win !== mainWindow ||
+        win.isDestroyed() ||
+        new URL(win.webContents.getURL()).origin !== launcher.url
+      )
+        return
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+      win.webContents.send("heph:notification-click", { route })
+    })
+    notification.show()
+  })
+  ipcMain.handle("heph:badge", (event, count: number) => {
+    trustedWindow(event)
+    if (!Number.isSafeInteger(count) || count < 0)
+      throw new TypeError("Invalid badge count")
+    if (process.platform === "darwin")
+      app.dock?.setBadge(count > 0 ? String(count) : "")
+    if (process.platform === "linux") app.setBadgeCount(count)
+  })
+  ipcMain.handle("heph:dock-bounce", (event) => {
+    const win = trustedWindow(event)
+    if (process.platform === "darwin" && !win.isFocused())
+      app.dock?.bounce("informational")
+  })
+  ipcMain.handle("heph:restart-daemon", async (event) => {
+    const win = trustedWindow(event)
     restarting ??= launcher
       .restartDaemon()
       .then(({ url, token }) => {

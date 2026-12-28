@@ -1,11 +1,12 @@
-import { type Dirent, realpathSync } from "node:fs"
-import { lstat, readdir, realpath, stat } from "node:fs/promises"
+import { realpathSync } from "node:fs"
+import { lstat, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { GitError, gitDiagnostic, runGit } from "@heph/node-kit/git"
 import { containedPath } from "./path-safety.js"
 
-const MAX_WALK_DEPTH = 6
-const MAX_WALK_FILES = 2000
+const MAX_SEARCH_PATHS = 100_000
+const MAX_PATH_CHECKS = 500
 
 export const IGNORED_DIRS = new Set([
   ".git",
@@ -23,23 +24,27 @@ export interface WorkspaceFileEntry {
   name: string
 }
 
-function normalizeRelPath(raw: string): string {
-  return raw.replaceAll("\\", "/").replace(/^(\.\/)+/, "")
+function subsequence(value: string, query: string) {
+  let index = 0
+  for (const char of query) {
+    const next = value.indexOf(char, index)
+    if (next < 0) return false
+    index = next + char.length
+  }
+  return true
 }
 
-function rankMatch(relPath: string, query: string): number {
+function rankMatch(relPath: string, query: string, fuzzy: string) {
+  if (!query) return 0
   const lowerPath = relPath.toLowerCase()
-  const lowerBase = path.posix.basename(lowerPath)
-  if (lowerBase === query) {
-    return 0
-  }
-  if (lowerBase.startsWith(query)) {
-    return 1
-  }
-  if (lowerBase.includes(query)) {
-    return 2
-  }
-  return 3
+  const name = path.posix.basename(lowerPath)
+  if (name === query) return 0
+  if (name.startsWith(query)) return 1
+  if (name.includes(query)) return 2
+  if (fuzzy && subsequence(name, fuzzy)) return 3
+  if (lowerPath.includes(query)) return 4
+  if (fuzzy && subsequence(lowerPath, fuzzy)) return 5
+  return -1
 }
 
 // Git reports an incomplete repository (e.g. missing HEAD) just like an
@@ -59,59 +64,44 @@ async function hasGitMarker(rootDir: string) {
   }
 }
 
-async function listGitFiles(rootDir: string): Promise<string[] | null> {
+async function listGitFiles(rootDir: string): Promise<string[]> {
+  const args = [
+    "ls-files",
+    "-z",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+    "--exclude=node_modules/",
+  ]
+  const timeoutMs = 5000
   try {
-    const { stdout } = await runGit(rootDir, [
-      "ls-files",
-      "-z",
-      "--cached",
-      "--others",
-      "--exclude-standard",
-    ])
-    return stdout.split("\0").filter(Boolean)
+    const { stdout } = await runGit(rootDir, args, { timeoutMs })
+    return stdout.split("\0", MAX_SEARCH_PATHS)
   } catch (error) {
     // runGit fixes LC_ALL=C. Never walk past .gitignore on index,
     // permission, safe.directory, timeout, or executable lookup failures.
     if (
-      error instanceof GitError &&
-      error.stderr.startsWith("fatal: not a git repository (or any ") &&
-      !(await hasGitMarker(rootDir))
+      !(error instanceof GitError) ||
+      !error.stderr.startsWith("fatal: not a git repository (or any ") ||
+      (await hasGitMarker(rootDir))
     )
-      return null
-    throw new Error(gitDiagnostic(error))
+      throw new Error(gitDiagnostic(error))
   }
-}
 
-async function walkDirectory(
-  rootDir: string,
-  currentDir: string,
-  depth: number,
-  out: string[],
-): Promise<void> {
-  if (depth > MAX_WALK_DEPTH || out.length >= MAX_WALK_FILES) {
-    return
-  }
-  let entries: Dirent[]
+  // For plain folders, use Git's own nested ignore rules without writing
+  // a repository or index into the workspace.
+  const gitDir = await mkdtemp(path.join(tmpdir(), "heph-files-"))
   try {
-    entries = await readdir(currentDir, { withFileTypes: true })
-  } catch {
-    return
-  }
-  for (const entry of entries) {
-    if (out.length >= MAX_WALK_FILES) {
-      return
-    }
-    const entryPath = path.join(currentDir, entry.name)
-    if (entry.isDirectory()) {
-      if (IGNORED_DIRS.has(entry.name)) {
-        continue
-      }
-      if (depth < MAX_WALK_DEPTH) {
-        await walkDirectory(rootDir, entryPath, depth + 1, out)
-      }
-    } else if (entry.isFile()) {
-      out.push(path.relative(rootDir, entryPath))
-    }
+    await runGit(gitDir, ["init", "--bare", "--template=", "-q"], { timeoutMs })
+    const { stdout } = await runGit(rootDir, args, {
+      timeoutMs,
+      env: { GIT_DIR: gitDir, GIT_WORK_TREE: rootDir },
+    })
+    return stdout.split("\0", MAX_SEARCH_PATHS)
+  } catch (error) {
+    throw new Error(gitDiagnostic(error))
+  } finally {
+    await rm(gitDir, { recursive: true, force: true })
   }
 }
 
@@ -119,6 +109,7 @@ export async function listWorkspaceFiles(
   rootDir: string,
   query?: string,
   limit = 20,
+  mode: "substring" | "fuzzy" = "substring",
 ): Promise<WorkspaceFileEntry[]> {
   try {
     const stats = await stat(rootDir)
@@ -130,18 +121,15 @@ export async function listWorkspaceFiles(
   }
 
   const clampedLimit = Math.min(100, Math.max(1, Math.floor(limit)))
-  let rawPaths = await listGitFiles(rootDir)
-  if (rawPaths === null) {
-    rawPaths = []
-    await walkDirectory(rootDir, rootDir, 0, rawPaths)
-  }
-
-  const uniquePaths = new Set<string>()
-  for (const rawPath of rawPaths) {
-    const normalized = normalizeRelPath(rawPath)
+  const trimmedQuery = (query ?? "").trim().toLowerCase()
+  const fuzzy = mode === "fuzzy" ? trimmedQuery.replace(/\s+/g, "") : ""
+  const selected: { relPath: string; rank: number }[] = []
+  for (const relPath of new Set(await listGitFiles(rootDir))) {
+    if (!relPath || relPath.includes("\\")) continue
+    const rank = rankMatch(relPath, trimmedQuery, fuzzy)
     if (
-      normalized.length > 0 &&
-      !normalized
+      rank < 0 ||
+      relPath
         .split("/")
         .some(
           (part) =>
@@ -149,29 +137,14 @@ export async function listWorkspaceFiles(
             part === ".DS_Store" ||
             part === "Thumbs.db",
         )
-    ) {
-      uniquePaths.add(normalized)
-    }
+    )
+      continue
+    selected.push({ relPath, rank })
   }
-
-  const trimmedQuery = (query ?? "").trim().toLowerCase()
-  let selected: string[]
-  if (trimmedQuery.length > 0) {
-    selected = [...uniquePaths]
-      .filter((relPath) => relPath.toLowerCase().includes(trimmedQuery))
-      .sort((a, b) => {
-        const rankDiff = rankMatch(a, trimmedQuery) - rankMatch(b, trimmedQuery)
-        if (rankDiff !== 0) {
-          return rankDiff
-        }
-        return a.localeCompare(b)
-      })
-  } else {
-    selected = [...uniquePaths].sort((a, b) => a.localeCompare(b))
-  }
+  selected.sort((a, b) => a.rank - b.rank || a.relPath.localeCompare(b.relPath))
 
   const matches: WorkspaceFileEntry[] = []
-  for (const relPath of selected) {
+  for (const { relPath } of selected.slice(0, MAX_PATH_CHECKS)) {
     // Git also reports deleted index entries and symlinks.
     try {
       containedPath(rootDir, relPath)

@@ -113,7 +113,14 @@ test("review, discard and revert with recoverable safety snapshot", async ({
   const comment = review.getByPlaceholder("What should the agent change?")
   await comment.fill("Clarify the delivery date")
   await comment.press("Enter")
-  await expect(id("composer-input")).toContainText("Clarify the delivery date")
+  await expect(review).toContainText("Clarify the delivery date")
+  await expect(review.getByRole("button", { name: "Send 1" })).toBeVisible()
+  await review
+    .getByRole("button", { name: "Insert batch into composer" })
+    .click()
+  await expect(
+    page.getByRole("button", { name: "Preview context Diff review" }),
+  ).toBeVisible()
   await review.getByLabel("Open in Files README.md").click()
   await expect(id("inspector-files-panel")).toContainText("delivered")
   await id("inspector-rail-diff").click()

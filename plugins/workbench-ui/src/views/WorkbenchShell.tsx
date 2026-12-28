@@ -1,6 +1,8 @@
 import {
   CheckSquare,
   Clock,
+  Files,
+  GitCompare,
   Globe,
   PanelLeft,
   Plus,
@@ -42,6 +44,8 @@ import { Sidebar } from "../components/Sidebar.js"
 import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
+import { isImeCompositionKey } from "../lib/ime.js"
+import { useNotifications } from "../lib/notifications.js"
 import {
   findWorkspaceChannels,
   isSettingsRoute,
@@ -140,6 +144,7 @@ export function WorkbenchShell() {
 }
 
 function ShellContent() {
+  useNotifications()
   const compact = useContext(CompactChrome)
   const {
     stores,
@@ -407,6 +412,19 @@ function ShellContent() {
   const groupNav = locale === "zh-CN" ? "导航" : "Navigation"
   const groupAppearance = locale === "zh-CN" ? "外观" : "Appearance"
 
+  const [fileMode, setFileMode] = useState(false)
+  const worktrees = useStore(stores.worktree)
+  const current = route?.kind === "channel" ? route : undefined
+  const thread = threads.find((item) => item.id === current?.threadId)
+  const inspectorParams = {
+    workspaceId: activeWorkspaceId,
+    channelId: current?.channelId,
+    threadId: current?.threadId,
+    worktreePath:
+      worktrees.find((item) => item.id === thread?.worktreeId)?.path ??
+      thread?.repoPath ??
+      workspaces.find((item) => item.id === activeWorkspaceId)?.rootPath,
+  }
   const commandItems: CommandItem[] = [
     ...commands
       .filter((cmd) => !cmd.when || (snapshot && cmd.when(snapshot)))
@@ -455,6 +473,18 @@ function ShellContent() {
       group: t.create,
       icon: <CmdIcon kind="plus" />,
       run: () => setCreateProjectOpen(true),
+    },
+    {
+      id: "nav:diff",
+      label: t.openDiff,
+      icon: <GitCompare size={14} />,
+      run: () => ui?.inspector.openTab("diff", inspectorParams),
+    },
+    {
+      id: "nav:files",
+      label: t.globalSearch.openFiles,
+      icon: <Files size={14} />,
+      run: () => ui?.inspector.openTab("files", inspectorParams),
     },
     {
       id: "create:channel",
@@ -507,7 +537,8 @@ function ShellContent() {
     },
     {
       id: "settings:preferences",
-      label: t.generalAppearance,
+      label: t.settings,
+      subtitle: t.generalAppearance,
       group: t.settings,
       icon: <CmdIcon kind="settings" />,
       shortcut: ["⌘", ","],
@@ -545,18 +576,20 @@ function ShellContent() {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
+      if (isImeCompositionKey(event)) return
+      const key = event.key.toLowerCase()
       if (
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.key === "Process"
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (key === "k" || key === "p")
       ) {
-        return
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault()
-        setCommandMenuOpen(!commandMenuOpen)
+        setFileMode(key === "p")
+        setCommandMenuOpen(true)
         return
       }
+      if (commandMenuOpen) return
       const editing =
         event.target instanceof Element &&
         event.target.closest(
@@ -773,8 +806,13 @@ function ShellContent() {
       {commandMenuOpen && (
         <GlobalSearchModal
           activeWorkspaceId={activeWorkspaceId}
+          key={String(fileMode)}
+          initialValue={fileMode ? "# " : ""}
           items={commandItems}
-          onClose={() => setCommandMenuOpen(false)}
+          onClose={() => {
+            setCommandMenuOpen(false)
+            setFileMode(false)
+          }}
         />
       )}
       <Toaster controller={toast} />

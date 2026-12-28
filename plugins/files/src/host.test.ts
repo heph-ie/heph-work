@@ -107,6 +107,55 @@ it("uses git exclusions and filters indexed symlinks", async () => {
   expect(await call("listFiles", { query: "f2" })).toHaveLength(1)
 })
 
+it("quick opens scoped files by exact name, prefix, substring, fuzzy name then path", async () => {
+  const { call, rootPath, dispatch } = fixture()
+  execFileSync("git", ["init", "-q"], { cwd: rootPath })
+  mkdirSync(path.join(rootPath, "abc"))
+  for (const file of ["src/abc", "abc.ts", "myABC.ts", "a_b_c", "abc/index.ts"])
+    writeFileSync(path.join(rootPath, file), "")
+  execFileSync("git", ["add", "abc.ts"], { cwd: rootPath })
+  expect(await call("searchFiles", { query: "ABC" })).toEqual([
+    { path: "src/abc", name: "abc", dir: "src" },
+    { path: "abc.ts", name: "abc.ts", dir: "" },
+    { path: "myABC.ts", name: "myABC.ts", dir: "" },
+    { path: "a_b_c", name: "a_b_c", dir: "" },
+    { path: "abc/index.ts", name: "index.ts", dir: "abc" },
+  ])
+  expect(dispatch).toHaveBeenCalledWith("workspace.resolveRoot", scope)
+  expect(await call("searchFiles", { query: "src abc", limit: 1 })).toEqual([
+    { path: "src/abc", name: "abc", dir: "src" },
+  ])
+})
+
+it.each([true, false])(
+  "respects nested ignores and excludes dependency trees and links (Git %s)",
+  async (git) => {
+    const { call, rootPath } = fixture()
+    if (git) execFileSync("git", ["init", "-q"], { cwd: rootPath })
+    writeFileSync(path.join(rootPath, ".gitignore"), "private*\n")
+    writeFileSync(path.join(rootPath, "src/.gitignore"), "*.env\n")
+    for (const file of [
+      "private-hit",
+      "src/hit.env",
+      "node_modules/hit",
+      "src/hit.ts",
+    ])
+      writeFileSync(path.join(rootPath, file), "")
+    symlinkSync("f2.ts", path.join(rootPath, "hit-link"))
+    if (git) writeFileSync(path.join(rootPath, ".git/hit"), "")
+    expect(await call("searchFiles", { query: "hit" })).toEqual([
+      { path: "src/hit.ts", name: "hit.ts", dir: "src" },
+    ])
+  },
+)
+
+it("caps quick open even for an empty query or an oversized limit", async () => {
+  const { call, rootPath } = fixture()
+  for (let i = 0; i < 60; i++) writeFileSync(path.join(rootPath, String(i)), "")
+  expect(await call("searchFiles", { limit: 999 })).toHaveLength(50)
+  expect(await call("searchFiles")).toHaveLength(50)
+})
+
 it("reads text, images and binary files with scoped preview URLs", async () => {
   const { call } = fixture()
   expect(await call("readFile", { path: "f2.ts" })).toMatchObject({
@@ -205,6 +254,9 @@ it("does not expose ignored files when the Git index is corrupt", async () => {
   execFileSync("git", ["init", "-q"], { cwd: rootPath })
   writeFileSync(path.join(rootPath, ".gitignore"), "f10.ts\n")
   writeFileSync(path.join(rootPath, ".git/index"), "broken")
+  await expect(call("searchFiles", { query: "f10" })).rejects.toThrow(
+    "git ls-files failed",
+  )
   await expect(call("listFiles", { query: "f10" })).rejects.toThrow(
     "git ls-files failed",
   )
@@ -231,6 +283,9 @@ it("fails closed when a damaged .git directory prevents discovery", async () => 
   const { call, rootPath } = fixture()
   mkdirSync(path.join(rootPath, ".git"))
   writeFileSync(path.join(rootPath, ".gitignore"), "f10.ts\n")
+  await expect(call("searchFiles", { query: "f10" })).rejects.toThrow(
+    "git ls-files failed",
+  )
   await expect(call("listFiles", { query: "f10" })).rejects.toThrow(
     "git ls-files failed",
   )

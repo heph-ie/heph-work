@@ -1,12 +1,15 @@
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.artifacts` are known on the host context.
 import type { HostContext } from "@heph/kernel"
+import type { ProjectConfigSummary } from "@heph/protocol"
 import type { EffectHandler } from "@heph/store"
 import type { Context } from "cordis"
 import { Service } from "cordis"
 import { z } from "zod"
 import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
 import * as actions from "./git-actions.js"
+import { parseProjectConfig } from "./project-config.js"
+import { readWorktreeInclude } from "./worktree-include.js"
 import { WORKTREE_EFFECT, WorktreeManager } from "./worktree-manager.js"
 
 export {
@@ -17,8 +20,25 @@ export {
 } from "@heph/node-kit/git"
 export * from "./checkpoint.js"
 export * from "./git-actions.js"
+export { parseProjectConfig, runWorktreeHook } from "./project-config.js"
+export {
+  applySharedDirectories,
+  applyWorktreeInclude,
+} from "./worktree-include.js"
 export * from "./worktree-manager.js"
 export * from "./write-lock.js"
+
+export function inspectProjectConfig(repoPath: string): ProjectConfigSummary {
+  const project = parseProjectConfig(repoPath)
+  const include = readWorktreeInclude(repoPath)
+  return {
+    hasHephJson: project.present,
+    hasWorktreeInclude: include.present,
+    config: project.config,
+    includeCount: include.patterns.length,
+    warnings: [...project.warnings, ...include.warnings],
+  }
+}
 
 export interface CreateCheckpointRequest {
   worktreePath: string
@@ -44,7 +64,29 @@ export class WorktreeService extends Service {
       host.store,
       host.locks,
       config.maxFileBytes,
+      {
+        getSetupPolicy: async () => {
+          if (!host.rpc.has("settings.get")) return "auto"
+          const settings = await host.rpc.dispatch("settings.get", {})
+          return z
+            .object({
+              worktreeSetupPolicy: z.enum(["auto", "skip"]).default("auto"),
+            })
+            .parse(settings).worktreeSetupPolicy
+        },
+      },
     )
+    const projectInput = z.object({ workspaceId: z.string().min(1) })
+    host.rpc.register({
+      method: "workspace.projectConfig",
+      inputSchema: projectInput,
+      handler: (raw) => {
+        const { workspaceId } = projectInput.parse(raw)
+        const workspace = host.store.workspaces.get(workspaceId)
+        if (!workspace) throw new Error("Workspace not found")
+        return inspectProjectConfig(workspace.rootPath)
+      },
+    })
     this.ctx.effects?.register(WORKTREE_EFFECT, (effect) =>
       this.manager.handleEffect(effect),
     )

@@ -17,6 +17,20 @@ electron.contextBridge.exposeInMainWorld("__HEPH_DAEMON__", {
 electron.contextBridge.exposeInMainWorld("__HEPH_DESKTOP__", {
   platform: process.platform,
   isDesktop: true,
+  notify: (payload: unknown) =>
+    electron.ipcRenderer.invoke("heph:notify", payload),
+  setBadgeCount: (count: number) =>
+    electron.ipcRenderer.invoke("heph:badge", count),
+  bounceDock: () => electron.ipcRenderer.invoke("heph:dock-bounce"),
+  getPathForFile: (file: File) => electron.webUtils.getPathForFile(file),
+  onNotificationClick(listener: (payload: unknown) => void) {
+    const handle = (_event: Electron.IpcRendererEvent, payload: unknown) =>
+      listener(payload)
+    electron.ipcRenderer.on("heph:notification-click", handle)
+    return () => {
+      electron.ipcRenderer.off("heph:notification-click", handle)
+    }
+  },
   restartDaemon: () =>
     electron.ipcRenderer.invoke("heph:restart-daemon") as Promise<void>,
 })
