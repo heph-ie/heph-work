@@ -1,4 +1,5 @@
 import type { AgentAvatar as AgentAvatarModel } from "@heph/protocol"
+import { FileDiff } from "lucide-react"
 import { useApp } from "../app-context.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
@@ -71,6 +72,8 @@ export function ChildWorktreeCards({
             <StatusBadge kind={card.status} label={statusLabel[card.status]} />
             {card.worktreePath ? (
               <Button
+                aria-label={t.openDiff}
+                title={t.openDiff}
                 onClick={() =>
                   setInspector({
                     kind: "diff",
@@ -81,10 +84,10 @@ export function ChildWorktreeCards({
                     channelId: card.channelId,
                   })
                 }
-                size="sm"
-                variant="secondary"
+                size="icon-sm"
+                variant="ghost"
               >
-                {t.openDiff}
+                <FileDiff aria-hidden size={15} />
               </Button>
             ) : null}
           </div>

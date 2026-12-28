@@ -156,7 +156,7 @@ export function ThinkingState({
               ))}
               {overflowCount > 0 ? (
                 <span className="text-[11.5px] text-ink-muted">
-                  +{overflowCount} more
+                  +{overflowCount}
                 </span>
               ) : null}
             </div>

@@ -3,6 +3,7 @@ import {
   type DelegatedTask,
   normalizeGateOption,
 } from "@heph/protocol"
+import { ArrowUpRight } from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -10,7 +11,6 @@ import { isImeCompositionKey } from "../lib/ime.js"
 import { collectDescendantTasks } from "../lib/project-helpers.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
 import { ApprovalCard } from "./ApprovalCard.js"
 
 function DelegatedQuestionCard({ question }: { question: DelegatedQuestion }) {
@@ -58,7 +58,6 @@ function DelegatedQuestionCard({ question }: { question: DelegatedQuestion }) {
         <div className="min-w-0 text-[13px] font-medium leading-[1.45] text-ink-primary">
           {question.question}
         </div>
-        <StatusBadge kind="needs-you" label={t.waitingQuestion} />
       </div>
       <div className="flex flex-col gap-2.5 px-3.5 py-2.5">
         {options.length > 0 ? (
@@ -157,6 +156,8 @@ function BubbledSubagentHeader({
       </div>
 
       <Button
+        aria-label={t.openConversation}
+        title={t.openConversation}
         data-testid={`bubbled-${kind}-open-${id}`}
         onClick={() =>
           setInspector({
@@ -170,10 +171,10 @@ function BubbledSubagentHeader({
             ...(worktreePath ? { worktreePath } : {}),
           })
         }
-        size="sm"
+        size="icon-sm"
         variant="ghost"
       >
-        {t.openConversation} ↗
+        <ArrowUpRight aria-hidden size={15} />
       </Button>
     </div>
   )

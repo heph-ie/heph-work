@@ -8,7 +8,7 @@ import type {
   TurnEvent,
 } from "@heph/protocol"
 import { Dialog as Modal, SurfaceCard } from "@heph/ui"
-import { RotateCcw, Shield } from "lucide-react"
+import { ArrowDown, Check, Copy, RotateCcw, Shield } from "lucide-react"
 import {
   Component,
   Fragment,
@@ -292,15 +292,15 @@ function CheckpointRevert({
   return (
     <>
       <Button
-        className="h-6 gap-1 px-1.5 text-xs"
+        aria-label={git.revertCheckpoint}
+        title={git.revertCheckpoint}
         data-testid="checkpoint-revert-button"
         disabled={pending}
         onClick={() => setOpen(true)}
-        size="sm"
+        size="icon-sm"
         variant="ghost"
       >
         <RotateCcw aria-hidden size={13} />
-        {git.revertCheckpoint}
       </Button>
       {open && (
         <Modal
@@ -873,6 +873,7 @@ function ImageLightbox({
           type="button"
           className="cursor-pointer"
           aria-label={t.cancel}
+          title={t.cancel}
           onClick={close}
         >
           ×
@@ -1090,14 +1091,18 @@ function AgentMessageRow({
                 {[roleLabel, time].filter(Boolean).join(" · ")}
               </span>
             ) : null}
-            {status && !thinking ? (
+            {status === "failed" ||
+            status === "queued" ||
+            status === "needs-you" ? (
               <StatusBadge kind={status} label={statusLabel} />
             ) : null}
             {!thinking ? <TokenUsageChip turn={turn} /> : null}
           </div>
         </div>
         <button
-          className="shrink-0 cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
+          aria-label={copied ? t.copied : t.copy}
+          title={copied ? t.copied : t.copy}
+          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
           data-testid={`copy-msg-${message.id}`}
           onClick={() => {
             const write = navigator.clipboard?.writeText(message.body)
@@ -1119,7 +1124,11 @@ function AgentMessageRow({
           }}
           type="button"
         >
-          {copied ? t.copied : t.copy}
+          {copied ? (
+            <Check aria-hidden size={14} />
+          ) : (
+            <Copy aria-hidden size={14} />
+          )}
         </button>
       </div>
       {!thinking ? (
@@ -1486,14 +1495,15 @@ function statusDotForDelegation(status: string): string {
 }
 
 function parseDelegationSystemNotice(body: string): {
+  taskId: string
   text: string
   dotColor: string
 } | null {
-  const trimmed = body.trim()
+  const match = /^Delegated task ([0-9a-f-]{8,}) (.+)$/is.exec(body.trim())
+  if (!match) return null
+  const [, taskId, detail] = match
   const startedMatch =
-    /^Delegated task [0-9a-f-]{8,} to (@\S+) in child thread [0-9a-f-]{8,} \((.+)\)\.?$/i.exec(
-      trimmed,
-    )
+    /^to (@\S+) in child thread [0-9a-f-]{8,} \((.+)\)\.?$/i.exec(detail)
   if (startedMatch) {
     const agent = startedMatch[1]
     const rawLocation = startedMatch[2].trim()
@@ -1501,26 +1511,25 @@ function parseDelegationSystemNotice(body: string): {
       ? "isolated worktree"
       : rawLocation
     return {
+      taskId,
       text: `Delegated to ${agent} · ${location}`,
       dotColor: "var(--m-violet)",
     }
   }
-  const settledMatch =
-    /^Delegated task [0-9a-f-]{8,} \("([^"]+)"\) (\w+)\./i.exec(trimmed)
+  const settledMatch = /^\("([^"]+)"\) (\w+)\./i.exec(detail)
   if (settledMatch) {
     const title = settledMatch[1]
     const status = settledMatch[2]
     return {
+      taskId,
       text: `${title} · ${status}`,
       dotColor: statusDotForDelegation(status),
     }
   }
-  const waitingMatch =
-    /^Delegated task [0-9a-f-]{8,} \("([^"]+)"\) is waiting on a question/i.exec(
-      trimmed,
-    )
+  const waitingMatch = /^\("([^"]+)"\) is waiting on a question/i.exec(detail)
   if (waitingMatch) {
     return {
+      taskId,
       text: `${waitingMatch[1]} · waiting on question`,
       dotColor: "var(--status-warn-dot)",
     }
@@ -1528,7 +1537,13 @@ function parseDelegationSystemNotice(body: string): {
   return null
 }
 
-function SystemMessageRow({ message }: { message: Message }) {
+function SystemMessageRow({
+  message,
+  delegationNotice,
+}: {
+  message: Message
+  delegationNotice: ReturnType<typeof parseDelegationSystemNotice>
+}) {
   const { t } = useApp()
   const [expanded, setExpanded] = useState(false)
   const handoff = parseHandoffHeader(message.body)
@@ -1569,7 +1584,6 @@ function SystemMessageRow({ message }: { message: Message }) {
     )
   }
 
-  const delegationNotice = parseDelegationSystemNotice(message.body)
   if (delegationNotice) {
     return (
       <div
@@ -1821,6 +1835,7 @@ export function TurnStream({
   const delegatedTasks = allDelegatedTasks
     .filter((task) => task.parentThreadId === threadId)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  const delegatedTaskIds = new Set(delegatedTasks.map((task) => task.id))
   const pendingQuestionTaskIds = new Set(
     allDelegatedQuestions
       .filter((q) => q.parentThreadId === threadId && q.status === "pending")
@@ -2253,6 +2268,16 @@ export function TurnStream({
               </Fragment>
             )
           }
+          const delegationNotice =
+            message.authorType === "system"
+              ? parseDelegationSystemNotice(message.body)
+              : null
+          if (
+            delegationNotice &&
+            delegatedTaskIds.has(delegationNotice.taskId)
+          ) {
+            return <Fragment key={message.id}>{renderAnchored()}</Fragment>
+          }
           if (
             message.authorType === "human" ||
             message.authorType === "system"
@@ -2268,7 +2293,10 @@ export function TurnStream({
                       message={message}
                     />
                   ) : (
-                    <SystemMessageRow message={message} />
+                    <SystemMessageRow
+                      message={message}
+                      delegationNotice={delegationNotice}
+                    />
                   )}
                 </div>
                 {renderAnchored()}
@@ -2383,13 +2411,14 @@ export function TurnStream({
         {showJumpToBottom ? (
           <div className="pointer-events-none sticky bottom-3 z-20 -mt-9 flex justify-center">
             <button
-              className="pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-hairline bg-surface/95 px-3 py-1 text-[12px] font-medium text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs transition-colors hover:bg-hover hover:text-ink-primary"
+              aria-label={t.jumpToBottom}
+              title={t.jumpToBottom}
+              className="pointer-events-auto inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface/95 text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="jump-to-bottom"
               onClick={jumpToBottom}
               type="button"
             >
-              <span aria-hidden>↓</span>
-              <span>{t.jumpToBottom}</span>
+              <ArrowDown aria-hidden size={16} />
             </button>
           </div>
         ) : null}

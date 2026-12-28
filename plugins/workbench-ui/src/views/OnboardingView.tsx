@@ -241,9 +241,7 @@ export function OnboardingView({
                 </div>
               ) : (
                 <fieldset className="flex flex-col gap-3" disabled={submitting}>
-                  <legend className="mb-3 text-[13px] text-ink-secondary">
-                    {t.defaultAgentDesc}
-                  </legend>
+                  <legend className="sr-only">{t.defaultAgentDesc}</legend>
                   <div className="divide-y divide-hairline overflow-hidden rounded-[12px] shadow-hairline">
                     {BRANDED_PRESET_IDS.map((id) => {
                       const badge = cliBadge(id)

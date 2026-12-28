@@ -2,7 +2,6 @@ import type { DecisionGate } from "@heph/protocol"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { Button } from "../primitives/Button.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -67,11 +66,7 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
           <div className="truncate text-[13px] font-semibold text-ink-primary">
             {gate.title}
           </div>
-          <div className="mt-0.5 text-[12px] text-ink-secondary">
-            {gate.kind === "permission" ? "permission" : "question"}
-          </div>
         </div>
-        <StatusBadge kind="needs-you" label={t.pending} />
       </div>
       {fields.length > 0 ? (
         <div className="grid grid-cols-[82px_1fr] gap-y-1.5 px-[15px] py-2.5 text-[12px]">

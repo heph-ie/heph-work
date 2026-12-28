@@ -40,9 +40,7 @@ import {
 } from "../lib/project-helpers.js"
 import { HEPH_INSERT_COMPOSER_QUOTE_EVENT } from "../lib/ui-events.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { AgentIcon } from "../primitives/AgentIcon.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
 import { RpcCallError } from "../rpc-client.js"
 import type { CommandResultMessage } from "../stores.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
@@ -532,10 +530,6 @@ export function ChatComposer({
 
   const running = memberSessions.some(
     (session) => session.threadId === threadId && session.status === "running",
-  )
-  const pending = memberSessions.some(
-    (session) =>
-      session.threadId === threadId && session.status === "waiting_gate",
   )
   const prevRunningRef = useRef(running)
 
@@ -1203,23 +1197,6 @@ export function ChatComposer({
     mcpServers,
     t,
   ])
-
-  const connectedProviders = useMemo(() => {
-    if (provider && !leadAgent)
-      return [{ providerId: provider, label: provider }]
-    const seen = new Set<string>()
-    const result: Array<{ providerId: string; label: string }> = []
-    for (const id of activeMemberIds) {
-      const agent = activeAgents.find((a) => a.id === id)
-      const providerId = agent?.providerId ?? id
-      if (seen.has(providerId)) {
-        continue
-      }
-      seen.add(providerId)
-      result.push({ providerId, label: agent?.name ?? id })
-    }
-    return result
-  }, [activeAgents, activeMemberIds, provider, leadAgent])
 
   function applyMention(mention: MentionCandidate) {
     editorRef.current?.replaceQueryBeforeCaret("@", {
@@ -1991,8 +1968,6 @@ export function ChatComposer({
                 />
                 {uploading ? (
                   <span className="px-1 text-[11px] text-ink-muted">…</span>
-                ) : pending && !running ? (
-                  <StatusBadge kind="needs-you" label={t.waitingGate} />
                 ) : null}
                 {actions.map((action) => (
                   <SlotMount inline key={action.id} mount={action.mount} />
@@ -2049,29 +2024,12 @@ export function ChatComposer({
                     variant="ghost"
                   />
                 ) : null}
-                {draftMode && draftTargetSlot !== undefined ? (
-                  draftTargetSlot
-                ) : leadAgent ? (
-                  <span className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12.5px] font-medium text-ink-primary">
-                    <AgentAvatar
-                      avatar={leadAgent.avatar}
-                      name={leadAgent.name}
-                      providerId={leadAgent.providerId}
-                      ringBg="var(--bg-surface)"
-                      size="sm"
-                    />
-                    <span>
-                      {isSubagent
-                        ? `${t.subagent} · `
-                        : leadAgentId
-                          ? `${t.lead} · `
-                          : ""}
-                      {leadAgent.name}
-                    </span>
-                  </span>
-                ) : null}
+                {draftMode && draftTargetSlot !== undefined
+                  ? draftTargetSlot
+                  : null}
                 <button
                   aria-label={t.send}
+                  title={t.send}
                   className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
                     canSend
                       ? "cursor-pointer bg-accent text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.10)] hover:bg-accent-hover active:scale-[0.98]"
@@ -2095,63 +2053,46 @@ export function ChatComposer({
             </div>
           </div>
 
-          <div
-            className={`flex items-center justify-between gap-2 rounded-b-[var(--r-composer)] border-t border-hairline bg-tray text-[12.5px] text-ink-secondary ${
-              compact ? "px-3 py-1.5" : "px-4 py-2"
-            }`}
-          >
-            {inspectPath && locationLabel ? (
-              <button
-                className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
-                onClick={() =>
-                  setInspector({
-                    kind: "diff",
-                    worktreePath: inspectPath,
-                    title: locationLabel,
-                    threadId,
-                    workspaceId,
-                    channelId,
-                  })
-                }
-                type="button"
-              >
-                <Folder
-                  aria-hidden
-                  className="shrink-0"
-                  color="var(--m-teal)"
-                  size={15}
-                  strokeWidth={1.75}
-                />
-                <span className="truncate">
-                  {t.workIn}{" "}
-                  <strong className="font-mono font-medium text-ink-primary">
-                    {locationLabel}
-                  </strong>
-                </span>
-              </button>
-            ) : (
-              <span />
-            )}
-            {draftMode && draftFooterSlot}
-            {running && !compact ? (
-              <span className="truncate text-[11px] text-ink-muted">
-                {t.steerNote}
-              </span>
-            ) : null}
-            <div className="inline-flex shrink-0 items-center gap-2">
-              {!compact ? <span>{t.connectedAcp}</span> : null}
-              <span className="inline-flex items-center gap-1.5">
-                {connectedProviders.map((entry) => (
-                  <AgentIcon
-                    agentId={entry.providerId}
-                    key={entry.providerId}
-                    label={entry.label}
-                    size="14"
+          {(draftMode ? draftFooterSlot : worktreePath) ? (
+            <div
+              className={`flex items-center justify-between gap-2 rounded-b-[var(--r-composer)] border-t border-hairline bg-tray text-[12.5px] text-ink-secondary ${
+                compact ? "px-3 py-1.5" : "px-4 py-2"
+              }`}
+            >
+              {!draftMode && worktreePath && locationLabel ? (
+                <button
+                  title={worktreePath}
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
+                  onClick={() =>
+                    setInspector({
+                      kind: "diff",
+                      worktreePath,
+                      title: locationLabel,
+                      threadId,
+                      workspaceId,
+                      channelId,
+                    })
+                  }
+                  type="button"
+                >
+                  <Folder
+                    aria-hidden
+                    className="shrink-0"
+                    color="var(--m-teal)"
+                    size={15}
+                    strokeWidth={1.75}
                   />
-                ))}
-              </span>
+                  <span className="truncate">
+                    <strong className="font-mono font-medium text-ink-primary">
+                      {locationLabel}
+                    </strong>
+                  </span>
+                </button>
+              ) : (
+                draftFooterSlot
+              )}
             </div>
-          </div>
+          ) : null}
         </fieldset>
 
         <input
@@ -2164,11 +2105,6 @@ export function ChatComposer({
           ref={fileInputRef}
           type="file"
         />
-        {daemon.state === "offline" || daemon.state === "auth_failed" ? (
-          <div className="text-center text-[12px] text-ink-muted">
-            {daemon.state === "auth_failed" ? t.authFailed : t.connectPrompt}
-          </div>
-        ) : null}
       </div>
     </div>
   )

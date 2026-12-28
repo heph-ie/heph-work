@@ -98,7 +98,8 @@ export function StartPageView({
   onOpenSessionImport?: () => void
   onOpenCreateProject?: () => void
 }) {
-  const { stores, t, navigate, client } = useApp()
+  const { stores, t, navigate, client, sidebarCollapsed } = useApp()
+  const channels = useStore(stores.channel)
   const workspaces = useStore(stores.workspace)
   const workspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
@@ -213,7 +214,7 @@ export function StartPageView({
             </button>
           </>
         )}
-        {onOpenSessionImport && (
+        {onOpenSessionImport && (sidebarCollapsed || channels.length === 0) && (
           <button
             type="button"
             className={`${pill} mt-3 text-ink-secondary hover:bg-hover`}
@@ -475,6 +476,7 @@ function ProjectDraft({
                   type="button"
                   className="size-7 cursor-pointer rounded-md text-ink-secondary transition-colors hover:bg-hover"
                   aria-label={`${t.startPageAddTeammate} ${c.name}`}
+                  title={`${t.startPageAddTeammate} ${c.name}`}
                   aria-pressed={selected}
                   onClick={() =>
                     setSelection(selected ? others : [...selectedCandidates, c])

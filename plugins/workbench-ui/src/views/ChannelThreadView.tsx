@@ -36,7 +36,8 @@ export function ChannelThreadView({
   threadId: string
   onOpenCreateThread?: (workspaceId: string) => void
 }) {
-  const { client, stores, t, setInspector, navigate, toast } = useApp()
+  const { client, stores, t, setInspector, navigate, toast, sidebarCollapsed } =
+    useApp()
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
@@ -172,10 +173,6 @@ export function ChannelThreadView({
   const activeDelegationCount = threadDelegatedTasks.filter((task) =>
     isDelegatedTaskActive(task.status),
   ).length
-  const runningCount = thread
-    ? turns.filter((tr) => tr.threadId === thread.id && tr.status === "running")
-        .length + activeDelegationCount
-    : 0
   const pendingCount = thread
     ? gates.filter(
         (gate) =>
@@ -282,46 +279,6 @@ export function ChannelThreadView({
       <SheetHeader
         actions={
           <div className="flex items-center gap-1">
-            {runningCount > 0 || pendingCount > 0 ? (
-              <div
-                className="inline-flex shrink-0 items-center gap-0.5 text-[12px] text-ink-secondary tabular-nums"
-                data-testid="thread-status-summary"
-              >
-                {runningCount > 0 ? (
-                  <span className="inline-flex h-6 items-center gap-1.5 px-1.5">
-                    <span
-                      aria-hidden
-                      className="h-1.5 w-1.5 animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
-                      style={{ background: "var(--status-run-dot)" }}
-                    />
-                    <span className="whitespace-nowrap">
-                      {runningCount} {t.runningShort}
-                    </span>
-                  </span>
-                ) : null}
-                {runningCount > 0 && pendingCount > 0 ? (
-                  <span aria-hidden className="text-ink-muted">
-                    ·
-                  </span>
-                ) : null}
-                {pendingCount > 0 ? (
-                  <button
-                    className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 transition-colors hover:bg-hover hover:text-ink-primary"
-                    onClick={() => navigate({ kind: "needs-you" })}
-                    type="button"
-                  >
-                    <span
-                      aria-hidden
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ background: "var(--status-warn-dot)" }}
-                    />
-                    <span className="whitespace-nowrap">
-                      {pendingCount} {t.needYouShort}
-                    </span>
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
             {canMergeBack ? (
               <Button
                 aria-label={mergeLabel}
@@ -432,6 +389,7 @@ export function ChannelThreadView({
           <span className="truncate">{actionError}</span>
           <button
             aria-label={t.close}
+            title={t.close}
             className="shrink-0 cursor-pointer hover:opacity-75"
             onClick={() => setActionError(null)}
             type="button"
@@ -440,7 +398,7 @@ export function ChannelThreadView({
           </button>
         </div>
       ) : null}
-      {visibleChannelThreads.length > 1 ? (
+      {sidebarCollapsed && visibleChannelThreads.length > 1 ? (
         <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-hairline px-5 [scrollbar-width:none]">
           {visibleChannelThreads.map((candidate) => {
             const active = thread?.id === candidate.id

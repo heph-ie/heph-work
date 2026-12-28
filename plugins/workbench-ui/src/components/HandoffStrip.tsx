@@ -1,4 +1,3 @@
-import { useApp } from "../app-context.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 
 /**
@@ -15,7 +14,6 @@ export function HandoffStrip({
     toLabel: string
   }[]
 }) {
-  const { t } = useApp()
   if (chain.length === 0) {
     return null
   }
@@ -40,12 +38,10 @@ export function HandoffStrip({
             <span aria-hidden className="text-ink-muted">
               →
             </span>
-            <AgentIcon agentId={hop.toAgentId} label={hop.toLabel} size="14" />
             <span>{hop.toLabel}</span>
           </span>
         ))}
       </div>
-      <span className="shrink-0 text-ink-muted">{t.handoff}</span>
     </div>
   )
 }

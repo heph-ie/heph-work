@@ -696,7 +696,7 @@ export function Sidebar({
                           const items: DropdownMenuItem[] = [
                             {
                               id: "add",
-                              label: `+ ${t.addAgentToThread}`,
+                              label: t.addAgentToThread,
                               icon: (
                                 <UserPlus
                                   aria-hidden
@@ -879,6 +879,7 @@ export function Sidebar({
                                     <button
                                       type="button"
                                       aria-label={t.moreActions}
+                                      title={t.moreActions}
                                       aria-haspopup="menu"
                                       aria-expanded={compactMenu?.id === id}
                                       data-testid={`channel-compact-menu-${id}`}

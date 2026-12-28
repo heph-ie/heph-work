@@ -805,6 +805,7 @@ function ShellContent() {
             ) : (
               <>
                 <SheetHeader
+                  hideConnectBanner={gate.phase === "unconfigured"}
                   left={
                     <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
                       {t.appName}

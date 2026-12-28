@@ -212,7 +212,7 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
       refresh: false,
     }),
   )
-  fireEvent.click(screen.getByText("Refresh"))
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
   await waitFor(() =>
     expect(call).toHaveBeenCalledWith("plugin.discover", {
       query: "Sam",
@@ -250,8 +250,10 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
     call.mock.calls.some(([method]) => method === "plugin.sources.add"),
   ).toBe(false)
   fireEvent.click(dialog.getByText("Add source"))
-  fireEvent.click(await dialog.findByText("Remove"))
-  await waitFor(() => expect(dialog.queryByText("Remove")).toBeNull())
+  fireEvent.click(await dialog.findByRole("button", { name: "Remove" }))
+  await waitFor(() =>
+    expect(dialog.queryByRole("button", { name: "Remove" })).toBeNull(),
+  )
   expect(call).toHaveBeenCalledWith("plugin.sources.add", {
     name: "example.org",
     url,

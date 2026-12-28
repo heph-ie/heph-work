@@ -324,6 +324,7 @@ export function ConversationTeamStack({
           type="button"
           className={`${circle} text-xs`}
           aria-label={t.inThisConversation}
+          title={t.inThisConversation}
           onClick={() => setOpen({ id: leadId })}
         >
           +{members.length - 5}
@@ -363,9 +364,6 @@ export function ConversationTeamStack({
                       </span>
                     )}
                   </div>
-                  <div className="text-ink-secondary">
-                    {accessLevelLabel(agent.permissionPolicy, t)}
-                  </div>
                 </div>
               </div>
               {agent.description && (
@@ -373,7 +371,7 @@ export function ConversationTeamStack({
                   {agent.description}
                 </p>
               )}
-              {!isLead && (
+              {!isLead && members.length <= 1 && (
                 <button
                   type="button"
                   role="menuitem"

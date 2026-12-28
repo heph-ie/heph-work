@@ -9,7 +9,10 @@ import {
   CheckCircle2,
   CircleDashed,
   CircleSlash,
+  FileDiff,
   Loader2,
+  PanelRightOpen,
+  X,
   XCircle,
 } from "lucide-react"
 import { useState } from "react"
@@ -259,10 +262,13 @@ export function DelegatedTaskRows({
             collectDescendantTasks(task.childThreadId, delegatedTasks).some(
               (child) => pendingThreadIds.has(child.childThreadId),
             ))
+        const status =
+          hasPendingGate || pendingQuestionTaskIds.has(task.id)
+            ? "waiting_question"
+            : task.status
         const badge = hasPendingGate
           ? { kind: "needs-you" as const, label: t.awaitingApproval }
-          : delegatedTaskStatusMeta(task.status, t)
-        const hasPendingQuestion = pendingQuestionTaskIds.has(task.id)
+          : delegatedTaskStatusMeta(status, t)
         const snippet = settledSnippet(task)
         const resolvedChannelId =
           channelId ??
@@ -276,24 +282,14 @@ export function DelegatedTaskRows({
             key={task.id}
           >
             <div className="flex min-w-0 flex-1 items-center gap-3">
-              <TaskStatusRing
-                status={hasPendingGate ? "waiting_question" : task.status}
-              />
+              <span role="img" title={badge.label} aria-label={badge.label}>
+                <TaskStatusRing status={status} />
+              </span>
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-[13px] font-medium text-ink-primary">
                     {task.title}
                   </span>
-                  {hasPendingQuestion && task.status !== "waiting_question" ? (
-                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-status-warn-fg">
-                      <span
-                        aria-hidden
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ background: "var(--status-warn-dot)" }}
-                      />
-                      {t.waitingQuestion}
-                    </span>
-                  ) : null}
                 </div>
                 <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-ink-muted">
                   <AgentAvatar
@@ -324,17 +320,21 @@ export function DelegatedTaskRows({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              <span
-                data-testid={
-                  hasPendingGate
-                    ? `delegated-task-awaiting-approval-${task.id}`
-                    : undefined
-                }
-                className={`px-1 text-[11.5px] font-medium tabular-nums ${statusToneClass(badge.kind)}`}
-              >
-                {badge.label}
-              </span>
+              {(status === "waiting_question" || status === "failed") && (
+                <span
+                  data-testid={
+                    hasPendingGate
+                      ? `delegated-task-awaiting-approval-${task.id}`
+                      : undefined
+                  }
+                  className={`px-1 text-[11.5px] font-medium tabular-nums ${statusToneClass(badge.kind)}`}
+                >
+                  {badge.label}
+                </span>
+              )}
               <Button
+                aria-label={t.openSubagent}
+                title={t.openSubagent}
                 data-testid={`delegated-task-open-${task.id}`}
                 onClick={() =>
                   setInspector({
@@ -348,13 +348,15 @@ export function DelegatedTaskRows({
                     ...(worktreePath ? { worktreePath } : {}),
                   })
                 }
-                size="sm"
-                variant="secondary"
+                size="icon-sm"
+                variant="ghost"
               >
-                {t.openSubagent}
+                <PanelRightOpen aria-hidden size={15} />
               </Button>
               {worktreePath ? (
                 <Button
+                  aria-label={t.diff}
+                  title={t.diff}
                   data-testid={`delegated-task-diff-${task.id}`}
                   onClick={() =>
                     setInspector({
@@ -366,21 +368,23 @@ export function DelegatedTaskRows({
                       channelId: resolvedChannelId,
                     })
                   }
-                  size="sm"
+                  size="icon-sm"
                   variant="ghost"
                 >
-                  {t.diff}
+                  <FileDiff aria-hidden size={15} />
                 </Button>
               ) : null}
               {active ? (
                 <Button
+                  aria-label={t.cancelTask}
+                  title={t.cancelTask}
                   data-testid={`delegated-task-cancel-${task.id}`}
                   loading={cancellingIds.has(task.id)}
                   onClick={() => cancelTask(task.id)}
-                  size="sm"
+                  size="icon-sm"
                   variant="ghost"
                 >
-                  {t.cancelTask}
+                  <X aria-hidden size={15} />
                 </Button>
               ) : null}
             </div>

@@ -1,4 +1,4 @@
-import { PanelLeft, Search } from "lucide-react"
+import { Clock, PanelLeft, Search } from "lucide-react"
 import type { ReactNode } from "react"
 import { useContext, useMemo } from "react"
 import { useApp } from "../app-context.js"
@@ -16,10 +16,12 @@ import { CompactChrome } from "./OverlayHost.js"
 export function SheetHeader({
   left,
   actions,
+  hideConnectBanner = false,
   borderless = false,
 }: {
   left: ReactNode
   actions?: ReactNode
+  hideConnectBanner?: boolean
   borderless?: boolean
 }) {
   const {
@@ -89,7 +91,7 @@ export function SheetHeader({
         {!compact && (
           <>
             {left}
-            {unconfigured ? (
+            {!hideConnectBanner && unconfigured ? (
               <button
                 className="shrink-0 cursor-pointer rounded-[var(--r-sm)] bg-status-warn px-2 py-1 text-[12px] font-medium text-status-warn-fg"
                 data-testid="connect-banner"
@@ -145,19 +147,22 @@ export function SheetHeader({
                 {view.title}
               </button>
             ))}
-            {pendingGates.length > 0 && route?.kind !== "needs-you" ? (
+            {sidebarCollapsed && pendingGates.length > 0 ? (
               <button
-                className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-[5px] bg-status-warn px-[7px] text-[12px] font-medium text-status-warn-fg tabular-nums transition-opacity hover:opacity-90"
+                aria-label={`${t.needsYou} (${pendingGates.length})`}
+                title={`${t.needsYou} (${pendingGates.length})`}
+                className="relative inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-secondary hover:bg-hover hover:text-ink-primary"
                 data-testid="global-needs-you-badge"
                 onClick={() => navigate({ kind: "needs-you" })}
                 type="button"
               >
+                <Clock aria-hidden size={16} />
                 <span
                   aria-hidden
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{ background: "var(--status-warn-dot)" }}
-                />
-                {t.needsYou} {pendingGates.length}
+                  className="absolute -right-1 top-0 rounded-full bg-status-warn px-1 text-[10px] font-medium text-status-warn-fg tabular-nums"
+                >
+                  {pendingGates.length}
+                </span>
               </button>
             ) : null}
             {actions}
