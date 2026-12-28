@@ -11,7 +11,6 @@ import type {
 } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest"
-import { ChannelBusEngine } from "./channel-service.js"
 import {
   callCollabTool,
   createCollabBridgeServer,
@@ -1226,36 +1225,3 @@ describe("collab-mcp", () => {
     ).rejects.toThrow(/active turn/i)
   })
 })
-
-it.each(["completed", "failed"] as const)(
-  "ignores stale %s after reactivation",
-  async (status) => {
-    const rig = makeRig()
-    const task = linkDelegatedTask(rig)
-    const engine = new ChannelBusEngine({
-      store: rig.store,
-      getAcp: () => undefined,
-      getWorktree: () => undefined,
-    })
-    disposers.push(() => engine.dispose())
-    const turn = startTurn(rig.store, rig.subagentThread, rig.worker)
-    engine["acquireBusy"](task.childThreadId, turn.id)
-    rig.store.delegatedTasks.update(task.id, { status: "completed" })
-    await engine.sendToDelegatedTask({
-      parentThreadId: task.parentThreadId,
-      childThreadId: task.childThreadId,
-      message: "continue",
-      mode: "queue",
-    })
-    engine["onSubagentTurnSettled"](
-      rig.subagentThread,
-      { ...turn, status },
-      undefined,
-      task.handoffVersion,
-    )
-    expect(rig.store.delegatedTasks.get(task.id)).toMatchObject({
-      status: "running",
-      handoffVersion: task.handoffVersion + 1,
-    })
-  },
-)

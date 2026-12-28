@@ -182,6 +182,7 @@ interface PoolConn extends ConnectionLifecycle {
     hydratedBlocks: Array<Record<string, unknown>>,
     opts: SendPromptOptions,
   ): Promise<Omit<PromptResult, "durationMs">>
+  drainBackground?(): Promise<void>
   cancel(): void
   dispose(): Promise<void>
 }
@@ -780,6 +781,11 @@ export class SessionPool {
         throw error
       } finally {
         handle.status = projectAcpHandleStatus(conn.lifecycleState)
+        if (handle.status === "held") {
+          void conn.drainBackground?.().finally(() => {
+            handle.status = projectAcpHandleStatus(conn.lifecycleState)
+          })
+        }
       }
     })
   }

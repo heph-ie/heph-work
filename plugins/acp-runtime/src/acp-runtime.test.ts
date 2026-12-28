@@ -18,6 +18,7 @@ import {
   AcpSessionConnection,
   hydratePromptBlocks,
   isTrustedMcpToolCall,
+  negotiateCapabilities,
   selectPolicyModePatch,
 } from "./acp-client.js"
 import { NATIVE_CONFIG_SPECS } from "./agent-config-store.js"
@@ -148,6 +149,7 @@ function makeService(
   extra?: {
     gateTimeoutMs?: number
     cancelGraceMs?: number
+    idleTimeoutMs?: number
     sessionLoadTimeoutMs?: number
   },
 ): AcpRuntimeService {
@@ -345,7 +347,44 @@ describe("@core/acp-runtime", () => {
     expect(svc.pool.getHandle(handle.handleId)).toBeUndefined()
   })
 
-  it("forwards merged mcpServers when supported and skips cleanly when not", async () => {
+  it("prefers one-shot choices and gates unverifiable edits and unknown intents", () => {
+    const options = (
+      ["allow_always", "reject_always", "allow_once", "reject_once"] as const
+    ).map((kind) => ({ kind, optionId: kind, name: kind }))
+    for (const intent of ["other", "switch_mode"] as const) {
+      for (const policy of ["readonly", "accept_edits"] as const)
+        expect(decideByPolicy(intent, policy, options)).toBeUndefined()
+    }
+    expect(
+      decideByPolicy("edit", "accept_edits", options, {
+        cwd: process.cwd(),
+        toolCall: {},
+      }),
+    ).toBeUndefined()
+    expect(decideByPolicy("edit", "readonly", options)?.optionId).toBe(
+      "reject_once",
+    )
+    expect(decideByPolicy("read", "accept_edits", options)?.optionId).toBe(
+      "allow_once",
+    )
+    expect(decideByPolicy("read", "full_access", options)?.optionId).toBe(
+      "allow_once",
+    )
+  })
+
+  it("respects an explicit MCP opt-out", () => {
+    expect(
+      negotiateCapabilities({ mcpCapabilities: false }).supportsMcpAttach,
+    ).toBe(false)
+  })
+
+  it("forwards merged mcpServers with or without HTTP transport", async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv("HEPH_TOKEN", "master-test-token")
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
     for (const supportsMcp of ["true", "false"] as const) {
       const rig = await buildRig()
       const mcpLog = path.join(rig.homeDir, `mcp-${supportsMcp}.json`)
@@ -381,25 +420,19 @@ describe("@core/acp-runtime", () => {
         command: string
         args?: string[]
       }>
-      if (supportsMcp === "true") {
-        expect(handle.mcpSkippedCount).toBe(0)
-        expect(handle.capabilities.supportsMcpAttach).toBe(true)
-        const names = logged.map((spec) => spec.name).sort()
-        // Exactly one spec per id: explicit override wins over registry.
-        expect(names).toEqual(["cluster", "reg-mcp", "zotero"])
-        expect(logged.every((spec) => !("type" in spec))).toBe(true)
-        const zotero = logged.find((spec) => spec.name === "zotero")
-        expect(zotero?.command).toBe("zotero-mcp-override")
-        expect(zotero?.args).toEqual(["-x"])
-        const cluster = logged.find((spec) => spec.name === "cluster")
-        expect(cluster?.args).toEqual(["--verbose"])
-        const regMcp = logged.find((spec) => spec.name === "reg-mcp")
-        expect(regMcp?.command).toBe("registry-mcp")
-      } else {
-        expect(handle.capabilities.supportsMcpAttach).toBe(false)
-        expect(handle.mcpSkippedCount).toBe(3)
-        expect(logged).toEqual([])
-      }
+      expect(handle.mcpSkippedCount).toBe(0)
+      expect(handle.capabilities.supportsMcpAttach).toBe(true)
+      const names = logged.map((spec) => spec.name).sort()
+      // Exactly one spec per id: explicit override wins over registry.
+      expect(names).toEqual(["cluster", "reg-mcp", "zotero"])
+      expect(logged.every((spec) => !("type" in spec))).toBe(true)
+      const zotero = logged.find((spec) => spec.name === "zotero")
+      expect(zotero?.command).toBe("zotero-mcp-override")
+      expect(zotero?.args).toEqual(["-x"])
+      const cluster = logged.find((spec) => spec.name === "cluster")
+      expect(cluster?.args).toEqual(["--verbose"])
+      const regMcp = logged.find((spec) => spec.name === "reg-mcp")
+      expect(regMcp?.command).toBe("registry-mcp")
       await svc.dispose()
     }
   })
@@ -589,6 +622,28 @@ describe("@core/acp-runtime", () => {
     expect(turns).toHaveBeenCalledTimes(1)
   })
 
+  it("drains background completion before another prompt", async () => {
+    const rig = await buildRig()
+    const svc = makeService(
+      rig,
+      mockOverrides(["--scenario", "background-done"]),
+      { idleTimeoutMs: 5000 },
+    )
+    const handle = await svc.openSession({
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "full_access",
+      store: rig.store,
+    })
+    await svc.sendPrompt(handle.handleId, {
+      blocks: [{ type: "text", text: "watch" }],
+    })
+    expect(handle.status).toBe("held")
+    await vi.waitFor(() => expect(handle.status).toBe("connected"))
+    expect(svc.pool.entryFor(handle.handleId).backgroundTasks).toBe(0)
+    await svc.dispose()
+  })
+
   it("holds the connection at turn end while background work is active", async () => {
     const rig = await buildRig()
     const svc = makeService(rig, mockOverrides(["--scenario", "background"]))
@@ -612,6 +667,13 @@ describe("@core/acp-runtime", () => {
     svc.sweep()
     // Held with fresh background work: NOT reaped.
     expect(svc.pool.getHandle(handle.handleId)).toBeDefined()
+    // The foreground must adopt the pending read without losing the
+    // next turn's first update or stop marker.
+    const next = await svc.sendPrompt(handle.handleId, {
+      blocks: [{ type: "text", text: "watch again" }],
+    })
+    expect(next.text).toBe("spawned background work")
+    expect(handle.status).toBe("held")
     await svc.dispose()
   })
 
@@ -2725,14 +2787,6 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         toolCall: { rawInput: { opaquePatch: "something" } },
       }),
     ).toBeUndefined()
-
-    // Legacy/mock calls without locations/rawInput keep existing auto-approve
-    expect(
-      decideByPolicy("edit", "accept_edits", options, {
-        cwd: rootDir,
-        toolCall: {},
-      }),
-    ).toMatchObject({ outcome: "allow_once", optionId: "allow" })
   })
 
   it("acp.describeOptions probes, caches, deduplicates inflight calls, reuses live pool sessions, and handles errors gracefully", async () => {

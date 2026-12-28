@@ -1,5 +1,6 @@
 import type { DecisionGate, StoreDomainEvent } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
+import { ResolutionWaiter } from "./resolution-waiter.js"
 
 /**
  * Thrown when a pending question gate is cancelled (one-click Stop) or
@@ -10,11 +11,6 @@ export class GateCancelledError extends Error {
     super(`gate ${gateId} was cancelled before resolution`)
     this.name = "GateCancelledError"
   }
-}
-
-interface PendingQuestion {
-  resolve: (resolution: unknown) => void
-  reject: (error: Error) => void
 }
 
 export interface GateServiceOptions {
@@ -41,7 +37,9 @@ export interface GateServiceOptions {
  */
 export class GateService {
   private readonly store: HephStore
-  private readonly pending = new Map<string, Set<PendingQuestion>>()
+  private readonly pending = new ResolutionWaiter<unknown>(
+    (id) => new GateCancelledError(id),
+  )
   private readonly unsubscribe: () => void
 
   constructor(options: GateServiceOptions) {
@@ -53,24 +51,12 @@ export class GateService {
       }
       if (event.type === "gate.resolved" && payload.gate) {
         const gate = payload.gate
-        this.settle(gate.id, (pending) => pending.resolve(gate.resolution))
+        this.pending.resolve(gate.id, gate.resolution)
       } else if (event.type === "gate.cancelled" && payload.gateId) {
         const gateId = payload.gateId
-        this.settle(gateId, (pending) =>
-          pending.reject(new GateCancelledError(gateId)),
-        )
+        this.pending.reject(gateId, new GateCancelledError(gateId))
       }
     })
-  }
-
-  private settle(
-    gateId: string,
-    run: (pending: PendingQuestion) => void,
-  ): void {
-    const pending = this.pending.get(gateId)
-    if (!pending) return
-    this.pending.delete(gateId)
-    for (const waiter of pending) run(waiter)
   }
 
   /**
@@ -107,11 +93,7 @@ export class GateService {
     if (gate.status === "cancelled") {
       return Promise.reject(new GateCancelledError(gateId))
     }
-    return new Promise((resolve, reject) => {
-      const waiters = this.pending.get(gateId) ?? new Set<PendingQuestion>()
-      waiters.add({ resolve, reject })
-      this.pending.set(gateId, waiters)
-    })
+    return this.pending.wait(gateId)
   }
 
   /** All unresolved gates ("Needs you" queue), optionally per workspace. */
@@ -163,10 +145,6 @@ export class GateService {
   /** Rejects every still-pending question so no turn hangs on teardown. */
   dispose(): void {
     this.unsubscribe()
-    for (const gateId of this.pending.keys()) {
-      this.settle(gateId, (waiter) =>
-        waiter.reject(new GateCancelledError(gateId)),
-      )
-    }
+    this.pending.dispose()
   }
 }

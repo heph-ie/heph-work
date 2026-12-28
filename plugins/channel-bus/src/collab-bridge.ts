@@ -166,63 +166,69 @@ export function createCollabBridgeServer(
   }
 }
 
-function mustEnv(key: string): string {
-  const value = process.env[key]
-  if (value === undefined || value === "") {
-    throw new Error(`collab bridge requires env ${key}`)
+export function createCollabInvoke(
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): CollabInvoke {
+  function required(key: string): string {
+    const value = env[key]
+    if (!value) throw new Error(`collab bridge requires env ${key}`)
+    return value
   }
-  return value
-}
 
-/**
- * Session-scoped stdio entry: spawns per ACP session with env
- * (HEPH_THREAD_ID / HEPH_AGENT_PROFILE_ID / HEPH_IS_SUBAGENT /
- * HEPH_DAEMON_URL / HEPH_TOKEN) and forwards role-scoped collab tools
- * to the daemon's `collab.invoke` RPC over authenticated HTTP.
- * `HEPH_TURN_ID` is intentionally omitted so session fingerprints stay
- * stable across turns.
- */
-export async function runCollabBridgeStdio(): Promise<void> {
-  const threadId = mustEnv("HEPH_THREAD_ID")
-  const agentProfileId = mustEnv("HEPH_AGENT_PROFILE_ID")
-  const isSubagent = process.env.HEPH_IS_SUBAGENT === "1"
-  const daemonUrl = mustEnv("HEPH_DAEMON_URL")
-  const token = mustEnv("HEPH_TOKEN")
+  const threadId = required("HEPH_THREAD_ID")
+  const agentProfileId = required("HEPH_AGENT_PROFILE_ID")
+  const isSubagent = env.HEPH_IS_SUBAGENT === "1"
+  const scoped = env.HEPH_COLLAB_ENDPOINT !== undefined
+  const endpoint = scoped
+    ? required("HEPH_COLLAB_ENDPOINT")
+    : `${required("HEPH_DAEMON_URL")}/api/rpc`
+  const token = required(scoped ? "HEPH_COLLAB_TOKEN" : "HEPH_TOKEN")
 
-  const ac = new AbortController()
-  const abort = () => {
-    ac.abort()
-  }
-  process.stdin.once("end", abort)
-  process.stdin.once("close", abort)
-  process.once("SIGTERM", abort)
-
-  const invoke: CollabInvoke = async (tool, params) => {
-    const response = await fetch(`${daemonUrl}/api/rpc`, {
+  return async (tool, params) => {
+    const payload = { tool, threadId, agentProfileId, isSubagent, params }
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      signal: ac.signal,
-      body: JSON.stringify({
-        id: randomUUID(),
-        method: "collab.invoke",
-        params: { tool, threadId, agentProfileId, isSubagent, params },
-      }),
+      signal: signal ?? null,
+      body: JSON.stringify(
+        scoped
+          ? payload
+          : {
+              id: randomUUID(),
+              method: "collab.invoke",
+              params: payload,
+            },
+      ),
     })
     const body = (await response.json()) as {
       result?: unknown
-      error?: { message?: string }
+      error?: { message?: string } | string
     }
     if (!response.ok || body.error) {
       throw new Error(
-        body.error?.message ?? `collab.invoke failed (${response.status})`,
+        typeof body.error === "string"
+          ? body.error
+          : (body.error?.message ??
+              `collab.invoke failed (${response.status})`),
       )
     }
     return body.result
   }
+}
 
+export async function runCollabBridgeStdio(): Promise<void> {
+  const ac = new AbortController()
+  const invoke = createCollabInvoke(process.env, ac.signal)
+  const abort = () => ac.abort()
+  process.stdin.once("end", abort)
+  process.stdin.once("close", abort)
+  process.once("SIGTERM", abort)
+
+  const isSubagent = process.env.HEPH_IS_SUBAGENT === "1"
   const { server } = createCollabBridgeServer(invoke, { isSubagent })
   await server.connect(new StdioServerTransport())
 }

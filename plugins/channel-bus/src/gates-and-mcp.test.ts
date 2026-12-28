@@ -1165,3 +1165,61 @@ it.each(["resolve", "cancel", "dispose"])(
     expect(await outcomes).toMatchObject([expected, expected])
   },
 )
+
+it.each(["question", "gate"])(
+  "wakes the Lead after a wait exits on a pending %s",
+  async (reason) => {
+    const rig = await makeRig()
+    const acp = makeFakeAcp(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree())
+    disposers.push(() => engine.dispose())
+    acp.hold("codex")
+    const waiting = engine.delegateTask({
+      parentThreadId: rig.thread.id,
+      parentAgentProfileId: rig.agents.claude.id,
+      targetAgent: "codex",
+      task: "implement",
+      mode: "wait",
+    })
+    await waitUntil(() => acp.started.includes("codex"))
+    const task = must(rig.store.delegatedTasks.listActive()[0], "missing task")
+    const childThreadId = task.childThreadId
+    const question =
+      reason === "question"
+        ? engine.askParentQuestion({ childThreadId, question: "Proceed?" })
+        : undefined
+    const gate =
+      reason === "gate"
+        ? rig.store.gates.raise({
+            workspaceId: rig.thread.workspaceId,
+            threadId: childThreadId,
+            kind: "permission",
+            title: "Proceed?",
+            payload: {},
+          })
+        : undefined
+    const view = await waiting
+    expect(view.waitTimedOut).toBeUndefined()
+    expect(view.completionWake).toBe("always")
+    if (gate) {
+      expect(view.pendingGateId).toBe(gate.id)
+      rig.store.gates.resolve(gate.id, {}, "human")
+    } else {
+      engine.answerDelegatedQuestion({
+        questionId: must(view.pendingQuestionId, "missing question"),
+        answer: "yes",
+        answeredBy: "lead_agent",
+      })
+      await expect(question).resolves.toMatchObject({ status: "answered" })
+    }
+    acp.release("codex")
+    await waitUntil(() =>
+      acp.prompts.some(
+        (p) =>
+          p.agentName === "claude" &&
+          p.text.includes(task.id) &&
+          p.text.includes("completed"),
+      ),
+    )
+  },
+)

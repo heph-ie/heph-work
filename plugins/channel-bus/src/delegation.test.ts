@@ -1120,11 +1120,13 @@ describe("Single-Lead routing & delegation engine", () => {
         parentThreadId: rig.thread.id,
         childThreadId: task.childThreadId,
         message: "follow up one",
+        mode: "queue",
       }),
       engine.sendToDelegatedTask({
         parentThreadId: rig.thread.id,
         childThreadId: task.childThreadId,
         message: "follow up two",
+        mode: "queue",
       }),
     ])
     expect([s1.handoffVersion, s2.handoffVersion].sort()).toEqual([2, 3])
