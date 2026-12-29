@@ -1221,13 +1221,35 @@ describe("automation, to-do and usage persistence RPCs", () => {
       await rpc(daemon, "todos.store.create", {
         workspaceId,
         title: "Review",
-        prompt: "Inspect changes",
+        agentProfileId: daemon.store.agents.listByWorkspace(workspaceId)[0].id,
         isolation: "shared",
         status: "backlog",
         priority: "normal",
       }),
     )
     const { id } = todo
+    expect(todo).toMatchObject({
+      assigneeKind: "agent",
+      createdByKind: "human",
+      prompt: "",
+    })
+    const input = {
+      todoId: id,
+      authorKind: "human",
+      authorLabel: "Me",
+      body: "Please inspect changes",
+    }
+    const note = await rpc(daemon, "todos.store.addNote", input)
+    expect(note).toMatchObject(input)
+    expect(await rpc(daemon, "todos.store.listNotes", { todoId: id })).toEqual([
+      note,
+    ])
+    expect(
+      await rpc(daemon, "todos.store.list", {
+        workspaceId,
+        assigneeKind: "human",
+      }),
+    ).toEqual([])
     expect(await rpc(daemon, "todos.store.get", { id })).toEqual(todo)
     expect(
       await rpc(daemon, "todos.store.list", { workspaceId, status: "backlog" }),
@@ -1397,6 +1419,21 @@ describe("bundled profile assembly", () => {
       if (profile === "desktop")
         clients.push("heph.open-in", "heph.session-import")
       if (withUi) clients.push("heph.todos", "heph.automations", "heph.usage")
+      for (const name of [
+        "todo_list",
+        "todo_get",
+        "todo_create",
+        "todo_start",
+        "todo_add_note",
+        "todo_update_status",
+        "diff_list_annotations",
+        "diff_resolve_annotation",
+      ]) {
+        const owner = name.startsWith("todo_") ? "heph.todos" : "heph.git-diff"
+        expect(daemon.ctx.agentTools.get(name)?.pluginId, name).toBe(
+          withUi ? owner : undefined,
+        )
+      }
       for (const method of [
         "sessionImport.scanProject",
         "sessionImport.importSelected",

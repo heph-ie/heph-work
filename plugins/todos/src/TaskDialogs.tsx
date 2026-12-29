@@ -5,6 +5,7 @@ import type {
 import type {
   AutomationIsolation,
   WorkTodo,
+  WorkTodoNote,
   WorkTodoPriority,
   WorkTodoStatus,
 } from "@heph/protocol"
@@ -19,16 +20,95 @@ import {
   Textarea,
 } from "@heph/ui"
 import { Pencil, Plus } from "lucide-react"
-import { useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 import { PriorityIcon, type TaskProps } from "./TaskCard.js"
-import { Badge, Metadata, translate } from "./view.js"
+import {
+  Badge,
+  type CreateDraft,
+  openThread,
+  translate,
+  useLive,
+} from "./view.js"
 
 import "./editor.css"
+
+function assigneeValue(item?: WorkTodo) {
+  return item?.assigneeKind === "agent"
+    ? `agent:${item.agentProfileId ?? ""}`
+    : (item?.assigneeKind ?? "unassigned")
+}
+
+function assignment(value: string) {
+  if (value === "human" || value === "unassigned")
+    return { assigneeKind: value, agentProfileId: null } as const
+  return {
+    assigneeKind: "agent",
+    agentProfileId: value.slice("agent:".length),
+  } as const
+}
+
+function Assignee({
+  snapshot,
+  workspaceId,
+  value,
+  disabled,
+  onChange,
+}: {
+  snapshot: ReadonlyWorkbenchSnapshot
+  workspaceId: string
+  value: string
+  disabled: boolean
+  onChange: (value: string) => void
+}) {
+  const t = translate(snapshot)
+  const label = t("Assignee", "负责人")
+  const agents = snapshot.agents.filter(
+    (a) => a.workspaceId === workspaceId && !a.archivedAt,
+  )
+  return (
+    <div className="htd-assignee-field">
+      {label}
+      <Select
+        variant="ghost"
+        size="sm"
+        align="right"
+        ariaLabel={label}
+        value={value}
+        disabled={disabled}
+        placeholder={t("Unavailable agent", "智能体不可用")}
+        options={[
+          { value: "human", label: t("Me", "我") },
+          { value: "unassigned", label: t("Unassigned", "未分配") },
+          ...(agents.length
+            ? [
+                {
+                  value: "agents",
+                  label: t("Workspace agents", "工作区智能体"),
+                  disabled: true,
+                },
+              ]
+            : []),
+          ...agents.map((a) => ({ value: `agent:${a.id}`, label: a.name })),
+        ]}
+        onChange={onChange}
+      />
+    </div>
+  )
+}
+
+function priorityLabels(t: ReturnType<typeof translate>) {
+  return {
+    low: t("Low priority", "低优先级"),
+    normal: t("Normal priority", "普通优先级"),
+    high: t("High priority", "高优先级"),
+  }
+}
 
 export function Editor({
   ctx,
   snapshot,
   workspace,
+  draft,
   initialStatus = "backlog",
   item,
   close,
@@ -37,26 +117,26 @@ export function Editor({
   ctx: HephClientContext
   snapshot: ReadonlyWorkbenchSnapshot
   workspace: string
+  draft?: CreateDraft
   initialStatus?: WorkTodoStatus
   item?: WorkTodo
   close: () => void
   saved: () => void
 }) {
   const t = translate(snapshot)
-  const [name, setName] = useState(item?.title ?? "")
-  const [prompt, setPrompt] = useState(item?.prompt ?? "")
+  const [name, setName] = useState(item?.title ?? draft?.title ?? "")
+  const [prompt, setPrompt] = useState(item?.prompt ?? draft?.prompt ?? "")
   const [workspaceId, setWorkspace] = useState(
     item?.workspaceId ||
+      draft?.workspaceId ||
       workspace ||
       snapshot.activeWorkspaceId ||
       snapshot.workspaces[0]?.id ||
       "",
   )
-  const agents = snapshot.agents.filter(
-    (a) => a.workspaceId === workspaceId && !a.archivedAt,
-  )
-  const [agent, setAgent] = useState(item?.agentProfileId)
-  const agentProfileId = agent ?? agents[0]?.id
+  const [assignee, setAssignee] = useState(assigneeValue(item))
+  const { assigneeKind, agentProfileId } = assignment(assignee)
+  const [origin, setOrigin] = useState(draft)
   const [isolation, setIsolation] = useState<AutomationIsolation>(
     item?.isolation ?? "worktree",
   )
@@ -70,21 +150,31 @@ export function Editor({
   const [error, setError] = useState("")
   const valid = !!(
     name.trim() &&
-    prompt.trim() &&
-    agents.some((a) => a.id === agentProfileId)
+    workspaceId &&
+    (assigneeKind !== "agent" ||
+      snapshot.agents.some(
+        (a) =>
+          a.id === agentProfileId &&
+          a.workspaceId === workspaceId &&
+          !a.archivedAt,
+      ))
   )
   async function submit() {
     if (!valid || busy) return
     setBusy(true)
     setError("")
     const patch = {
-      agentProfileId,
+      assigneeKind,
+      agentProfileId: item ? agentProfileId : (agentProfileId ?? undefined),
       isolation,
       prompt: prompt.trim(),
       title: name.trim(),
       priority,
     }
-    const start = status === "running" && item?.status !== "running"
+    const start =
+      assigneeKind === "agent" &&
+      status === "running" &&
+      item?.status !== "running"
     try {
       const task = item
         ? await ctx.rpc.call<WorkTodo>("todos.update", {
@@ -95,6 +185,8 @@ export function Editor({
         : await ctx.rpc.call<WorkTodo>("todos.create", {
             ...patch,
             workspaceId,
+            sourceChannelId: origin?.sourceChannelId,
+            sourceThreadId: origin?.sourceThreadId,
             status: start ? "backlog" : status,
           })
       if (start) {
@@ -112,6 +204,7 @@ export function Editor({
       saved()
       if (!another) close()
       else {
+        setOrigin(undefined)
         setName("")
         setPrompt("")
         titleInput.current?.focus()
@@ -125,7 +218,6 @@ export function Editor({
   const title = item ? t("Edit task", "编辑任务") : t("Create task", "创建任务")
   const Icon = item ? Pencil : Plus
   const project = t("Project", "工作区")
-  const agentLabel = t("Agent", "智能体")
   const mode = t("Worktree", "工作树")
   const choice = t("Priority", "优先级")
   const state = t("Status", "状态")
@@ -142,11 +234,7 @@ export function Editor({
       : status === "cancelled"
         ? columns.done
         : columns[status]
-  const priorities = {
-    low: t("Low priority", "低优先级"),
-    normal: t("Normal priority", "普通优先级"),
-    high: t("High priority", "高优先级"),
-  }
+  const priorities = priorityLabels(t)
   const ghost = {
     variant: "ghost",
     size: "sm",
@@ -235,8 +323,8 @@ export function Editor({
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={t(
-                "Add details, steps or links...",
-                "补充任务细节、步骤或上下文...",
+                "Add context, acceptance criteria, or agent instructions...",
+                "补充背景、验收标准或给智能体的指令（可选）...",
               )}
             />
           </Field>
@@ -274,22 +362,13 @@ export function Editor({
               onChange={setPriority}
             />
           </div>
-          <div>
-            {agentLabel}
-            <Select
-              {...ghost}
-              ariaLabel={agentLabel}
-              value={agentProfileId ?? ""}
-              disabled={busy || !agents.length}
-              placeholder={
-                agents.length
-                  ? t("Choose agent", "选择智能体")
-                  : t("No agents", "暂无智能体")
-              }
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
-              onChange={setAgent}
-            />
-          </div>
+          <Assignee
+            snapshot={snapshot}
+            workspaceId={workspaceId}
+            value={assignee}
+            disabled={busy}
+            onChange={setAssignee}
+          />
           <div>
             {project}
             <Select
@@ -303,28 +382,32 @@ export function Editor({
                 label: w.name,
               }))}
               onChange={(id) => {
+                if (id === workspaceId) return
                 setWorkspace(id)
-                setAgent(undefined)
+                if (assigneeKind === "agent") setAssignee("unassigned")
+                setOrigin(undefined)
               }}
             />
           </div>
-          <div>
-            {mode}
-            <span>
-              {isolation === "worktree"
-                ? t("Isolated", "隔离")
-                : t("Shared", "共享")}
-              <Switch
-                size="sm"
-                ariaLabel={mode}
-                checked={isolation === "worktree"}
-                disabled={busy}
-                onChange={(isolated) =>
-                  setIsolation(isolated ? "worktree" : "shared")
-                }
-              />
-            </span>
-          </div>
+          {assigneeKind === "agent" && (
+            <div>
+              {mode}
+              <span>
+                {isolation === "worktree"
+                  ? t("Isolated", "隔离")
+                  : t("Shared", "共享")}
+                <Switch
+                  size="sm"
+                  ariaLabel={mode}
+                  checked={isolation === "worktree"}
+                  disabled={busy}
+                  onChange={(isolated) =>
+                    setIsolation(isolated ? "worktree" : "shared")
+                  }
+                />
+              </span>
+            </div>
+          )}
         </div>
       </div>
     </Dialog>
@@ -333,11 +416,13 @@ export function Editor({
 
 export function TaskDialog({
   item,
-  view: { pending, t, snapshot, error },
+  view,
   act,
   deleting,
   close,
 }: TaskProps & { deleting: boolean; close: () => void }) {
+  const { ctx, pending, t, snapshot, error, mutate } = view
+  const active = item.assigneeKind === "agent" && item.status === "running"
   const common = { open: true, onClose: close, closeLabel: t("Close", "关闭") }
   const remove = t("Delete", "删除")
   if (deleting)
@@ -366,26 +451,26 @@ export function TaskDialog({
   return (
     <Dialog
       {...common}
+      size="lg"
       title={t("Task details", "任务详情")}
       footer={
         <div className="htd-footer">
           <Button
             size="sm"
             variant="ghost"
-            disabled={pending}
+            disabled={pending || active}
             onClick={() => act("delete")}
           >
             {remove}
           </Button>
-          <Button size="sm" onClick={() => act("edit")}>
+          <Button
+            size="sm"
+            disabled={pending || active}
+            onClick={() => act("edit")}
+          >
             {t("Edit", "编辑")}
           </Button>
-          {item.channelId && item.threadId && (
-            <Button size="sm" onClick={() => act("thread")}>
-              {t("Open thread", "打开会话")}
-            </Button>
-          )}
-          {item.status !== "running" && (
+          {item.assigneeKind === "agent" && !active && (
             <Button
               size="sm"
               variant="ink"
@@ -395,7 +480,7 @@ export function TaskDialog({
               {t("Run", "运行")}
             </Button>
           )}
-          {item.status !== "done" && item.status !== "running" && (
+          {item.status !== "done" && !active && (
             <Button size="sm" disabled={pending} onClick={() => act("done")}>
               {t("Mark done", "标记完成")}
             </Button>
@@ -404,12 +489,342 @@ export function TaskDialog({
       }
     >
       <div className="htd-detail">
-        <Badge status={item.status} t={t} />
         <h2>{item.title}</h2>
-        <Metadata snapshot={snapshot} item={item} />
-        <p>{item.prompt}</p>
+        <div className="htd-facts">
+          <Badge status={item.status} t={t} />
+          <span>
+            <PriorityIcon priority={item.priority} />
+            {priorityLabels(t)[item.priority]}
+          </span>
+          <Assignee
+            snapshot={snapshot}
+            workspaceId={item.workspaceId}
+            value={assigneeValue(item)}
+            disabled={pending || active}
+            onChange={(value) =>
+              void mutate("todos.update", {
+                id: item.id,
+                patch: assignment(value),
+              })
+            }
+          />
+        </div>
+        <div className="htd-facts">
+          <span>
+            {snapshot.workspaces.find((w) => w.id === item.workspaceId)?.name ??
+              item.workspaceId}
+          </span>
+          <span>
+            {t("Created by", "创建者")}{" "}
+            {item.createdByKind === "agent"
+              ? (snapshot.agents.find((a) => a.id === item.createdByAgentId)
+                  ?.name ?? t("Agent", "智能体"))
+              : item.createdByKind === "automation"
+                ? t("Automation", "自动化")
+                : t("Me", "我")}
+          </span>
+          {item.sourceThreadId && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                close()
+                void openThread(ctx, {
+                  channelId: item.sourceChannelId,
+                  threadId: item.sourceThreadId,
+                })
+              }}
+            >
+              {t("From thread", "来源会话")}
+            </Button>
+          )}
+        </div>
+        {item.prompt && <p>{item.prompt}</p>}
+        {(item.threadId || item.worktreeId) && (
+          <section className="htd-section">
+            <div className="htd-facts">
+              <h3>{t("Execution & delivery", "执行与交付")}</h3>
+              {item.threadId && (
+                <Button size="sm" onClick={() => act("thread")}>
+                  {t("Open thread", "打开会话")}
+                </Button>
+              )}
+              {!item.worktreeId &&
+                item.sourceRef?.startsWith("Non-Git workspace.") && (
+                  <span>{t("Shared · non-Git", "共享 · 非 Git")}</span>
+                )}
+            </div>
+            {item.worktreeId && (
+              <Delivery
+                key={item.worktreeId}
+                worktreeId={item.worktreeId}
+                item={item}
+                view={view}
+                close={close}
+              />
+            )}
+            {item.threadId && item.assigneeKind === "agent" && !active && (
+              <Composer
+                label={t("Request changes", "请求修改")}
+                pending={pending}
+                send={(body) =>
+                  mutate("todos.requestChanges", { id: item.id, body })
+                }
+              />
+            )}
+          </section>
+        )}
+        <Activity key={item.id} view={view} todoId={item.id} />
         {error && <p role="alert">{error}</p>}
       </div>
     </Dialog>
+  )
+}
+
+function Composer({
+  label,
+  placeholder = label,
+  submitLabel = label,
+  pending,
+  send,
+}: {
+  label: string
+  placeholder?: string
+  submitLabel?: string
+  pending: boolean
+  send: (body: string) => Promise<boolean | undefined>
+}) {
+  const [text, setText] = useState("")
+  async function submit() {
+    if (!pending && text.trim() && (await send(text.trim()))) setText("")
+  }
+  return (
+    <div className="htd-composer">
+      <Input
+        size="sm"
+        aria-label={label}
+        placeholder={placeholder}
+        value={text}
+        readOnly={pending}
+        onChange={(event) => setText(event.target.value)}
+        onEnter={(event) => {
+          event.preventDefault()
+          void submit()
+        }}
+      />
+      <Button
+        size="sm"
+        variant={text.trim() ? "ink" : undefined}
+        disabled={pending || !text.trim()}
+        onClick={submit}
+      >
+        {submitLabel}
+      </Button>
+    </div>
+  )
+}
+
+function Activity({
+  view,
+  todoId,
+}: Pick<TaskProps, "view"> & { todoId: string }) {
+  const { t, ctx, snapshot, pending, mutate } = view
+  const notes = useLive(
+    useCallback(
+      () => ctx.rpc.call<WorkTodoNote[]>("todos.listNotes", { todoId }),
+      [ctx, todoId],
+    ),
+  )
+  return (
+    <section className="htd-section">
+      <h3>{t("Activity", "动态")}</h3>
+      {notes.error && <p role="alert">{notes.error}</p>}
+      {notes.data?.map((note) => (
+        <div className="htd-note" key={note.id}>
+          <div className="htd-facts">
+            <strong>
+              {note.authorKind === "human" ? t("Me", "我") : note.authorLabel}
+            </strong>
+            <time dateTime={note.createdAt}>
+              {new Date(note.createdAt).toLocaleString(snapshot.locale, {
+                dateStyle: "short",
+                timeStyle: "short",
+              })}
+            </time>
+          </div>
+          <p>{note.body}</p>
+        </div>
+      ))}
+      <Composer
+        label={t("Add a note", "添加备注")}
+        placeholder={t(
+          "Add a progress note or review comment...",
+          "写一条进展、想法或审阅意见...",
+        )}
+        submitLabel={t("Post", "发送")}
+        pending={pending}
+        send={async (body) => {
+          const saved = await mutate("todos.addNote", { todoId, body })
+          if (saved) notes.refresh()
+          return saved
+        }}
+      />
+    </section>
+  )
+}
+
+function summarize(diff: string) {
+  let files = 0
+  let additions = 0
+  let deletions = 0
+  let inHunk = false
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      files++
+      inHunk = false
+    } else if (line.startsWith("@@ ")) inHunk = true
+    else if (inHunk && line.startsWith("+")) additions++
+    else if (inHunk && line.startsWith("-")) deletions++
+  }
+  return { files, additions, deletions }
+}
+
+function Delivery({
+  item,
+  view: { ctx, t, pending },
+  worktreeId,
+  close,
+}: Pick<TaskProps, "item" | "view"> & {
+  worktreeId: string
+  close: () => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  const [merging, setMerging] = useState(false)
+  const [failure, setFailure] = useState("")
+  const { data, error, refresh } = useLive(
+    useCallback(async () => {
+      const status = await ctx.rpc.call<{
+        path: string
+        branch: string
+        dirty: boolean
+        isGit: boolean
+        activeTurns: number
+      }>("worktree.status", { worktreeId })
+      if (!status.isGit) return null
+      const diff = await ctx.rpc.call<string>("worktree.diff", {
+        worktreePath: status.path,
+      })
+      return { ...status, ...summarize(diff) }
+    }, [ctx, worktreeId]),
+  )
+  if (error) return <p role="alert">{error}</p>
+  if (!data)
+    return data === null ? (
+      <span>{t("Worktree unavailable", "工作树不可用")}</span>
+    ) : null
+  const worktreePath = data.path
+  const blocked =
+    pending ||
+    merging ||
+    data.dirty ||
+    data.activeTurns > 0 ||
+    (item.assigneeKind === "agent" && item.status === "running")
+  async function merge() {
+    if (blocked) return
+    setFailure("")
+    setMerging(true)
+    try {
+      const result = await ctx.rpc.call<{
+        ok: boolean
+        error?: string
+        conflicts?: string[]
+      }>("worktree.merge", { worktreePath })
+      if (!result.ok) {
+        const conflicts = result.conflicts?.join(", ")
+        setFailure(
+          conflicts
+            ? t(`Merge conflicts in ${conflicts}`, `合并冲突文件：${conflicts}`)
+            : result.error || t("Merge failed", "合并失败"),
+        )
+      } else ctx.toast.show({ tone: "done", title: t("Merged", "已合并") })
+    } catch (e) {
+      setFailure(String(e))
+    } finally {
+      setConfirming(false)
+      setMerging(false)
+      refresh()
+    }
+  }
+  return (
+    <>
+      <div className="htd-facts">
+        <span className="htd-stats">
+          +{data.additions} / -{data.deletions} ·{" "}
+          {t(
+            `${data.files} ${data.files === 1 ? "file" : "files"}`,
+            `${data.files} 个文件`,
+          )}
+        </span>
+        <Button
+          size="sm"
+          disabled={merging}
+          onClick={() => {
+            close()
+            ctx.inspector.openTab("diff", {
+              workspaceId: item.workspaceId,
+              channelId: item.channelId,
+              threadId: item.threadId,
+              worktreePath,
+            })
+          }}
+        >
+          {t("View Diff", "查看差异")}
+        </Button>
+        {confirming ? (
+          <>
+            <span>
+              {t(
+                `Merge ${data.branch} into the current project branch?`,
+                `将 ${data.branch} 合入项目当前分支？`,
+              )}
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={merging}
+              onClick={() => setConfirming(false)}
+            >
+              {t("Cancel", "取消")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ink"
+              disabled={blocked}
+              loading={merging}
+              onClick={merge}
+            >
+              {t("Confirm merge", "确认合并")}
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="sm"
+            disabled={blocked}
+            onClick={() => {
+              setFailure("")
+              setConfirming(true)
+            }}
+          >
+            {t("Merge", "合并")}
+          </Button>
+        )}
+        {data.dirty && (
+          <span>
+            {t("Commit changes before merging.", "请先提交更改再合并。")}
+          </span>
+        )}
+      </div>
+      {failure && <p role="alert">{failure}</p>}
+    </>
   )
 }

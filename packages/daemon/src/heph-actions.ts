@@ -93,18 +93,14 @@ export async function createTodo(
     throw new Error("Create a workspace agent before starting a task")
   const todo = await client.rpc<WorkTodo>("todos.create", {
     workspaceId,
+    assigneeKind: agent ? "agent" : "unassigned",
     agentProfileId: agent?.id,
     title: options.title,
-    prompt: options.prompt ?? options.title,
+    prompt: options.prompt ?? "",
     priority: options.priority ?? "normal",
     isolation: options.isolation ?? "worktree",
     status: "backlog",
   })
   if (!options.start) return todo
-  // An auto-running queue may already have claimed the new task.
-  const current = (
-    await client.rpc<WorkTodo[]>("todos.list", { workspaceId })
-  ).find((t) => t.id === todo.id)
-  if (current && current.status !== "backlog") return current
   return client.rpc<WorkTodo>("todos.start", { id: todo.id })
 }

@@ -11,13 +11,20 @@ import {
 import os from "node:os"
 import path from "node:path"
 import {
+  createPluginStorage,
   createSandboxedHostContext,
   type HostContext,
   PathWriteLock,
 } from "@heph/kernel"
 import { runGit } from "@heph/node-kit/git"
-import type { RpcMethodSpec } from "@heph/plugin-sdk/host"
+import type {
+  AgentToolCallerContext,
+  AgentToolSpec,
+  RpcMethodSpec,
+} from "@heph/plugin-sdk/host"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import manifest from "../heph-plugin.json" with { type: "json" }
+import type { Annotation } from "./annotations-store.js"
 import register from "./host.js"
 
 const tmpDirs: string[] = []
@@ -65,11 +72,16 @@ afterEach(() => {
   }
 })
 
-async function delivery() {
-  const root = tmpDir("heph-delivery-")
-  const repo = realpathSync(await initFixtureRepo(root))
+function createHost(root: string) {
+  const tools = new Map<string, AgentToolSpec>()
   const methods = new Map<string, RpcMethodSpec>()
   const scope = {
+    storageFor: (id: string) => createPluginStorage(root, id),
+    agentTools: {
+      register(spec: AgentToolSpec) {
+        tools.set(spec.name, spec)
+      },
+    },
     locks: new PathWriteLock(),
     rpc: {
       register(spec: RpcMethodSpec) {
@@ -86,10 +98,17 @@ async function delivery() {
   }
   register(
     createSandboxedHostContext(scope as unknown as HostContext, {
-      pluginId: "heph.git-diff",
-      permissions: new Set(["rpc", "locks"]),
+      pluginId: manifest.id,
+      permissions: new Set(manifest.permissions),
     }),
   )
+  return { scope, tools }
+}
+
+async function delivery() {
+  const root = tmpDir("heph-delivery-")
+  const repo = realpathSync(await initFixtureRepo(root))
+  const { scope } = createHost(root)
   return {
     repo,
     root,
@@ -307,5 +326,186 @@ describe("Git delivery", () => {
       if (prevTmp === undefined) delete process.env.TMPDIR
       else process.env.TMPDIR = prevTmp
     }
+  })
+})
+
+const comment = {
+  filePath: "src/app.ts",
+  side: "deletions",
+  startLine: 4,
+  endLine: 6,
+  codeExcerpt: "- old code",
+  body: "Please restore this",
+}
+
+function review(root = tmpDir("heph-review-")) {
+  const repo = path.join(realpathSync(root), "repo")
+  mkdirSync(repo, { recursive: true })
+  const { scope, tools } = createHost(root)
+  const resolveRoot = vi.fn(() => ({ rootPath: repo }))
+  scope.rpc.register({ method: "workspace.resolveRoot", handler: resolveRoot })
+  const caller: AgentToolCallerContext = {
+    workspaceId: "ws",
+    channelId: "channel",
+    threadId: "thread",
+    agentProfileId: "reviewer",
+    isSubagent: true,
+    permissionPolicy: "accept_edits",
+    signal: new AbortController().signal,
+    worktreePath: repo,
+  }
+  return {
+    root,
+    repo,
+    tools,
+    resolveRoot,
+    call: (method: string, args: Record<string, unknown> = {}) =>
+      scope.rpc.dispatch(`diff.annotations.${method}`, {
+        worktreePath: repo,
+        ...args,
+      }) as Promise<Annotation[]>,
+    async invoke(
+      name: string,
+      input: unknown,
+      overrides: Partial<AgentToolCallerContext> = {},
+    ) {
+      const spec = tools.get(name)
+      if (!spec?.parseInput) throw new Error(`Missing tool or parser: ${name}`)
+      return spec.handler(spec.parseInput(input), { ...caller, ...overrides })
+    },
+  }
+}
+
+describe("Diff annotations", () => {
+  it("persists across hosts, canonicalizes aliases and isolates worktrees", async () => {
+    const { root, repo, call } = review()
+    const alias = path.join(root, "alias")
+    symlinkSync(repo, alias, "dir")
+    const saved = await call("add", { ...comment, worktreePath: alias })
+    expect(saved).toEqual([
+      {
+        ...comment,
+        id: expect.any(String),
+        status: "open",
+        createdAt: expect.any(Number),
+        updatedAt: expect.any(Number),
+      },
+    ])
+    const reloaded = review(root)
+    expect(await reloaded.call("list")).toEqual(saved)
+    expect(await reloaded.call("list", { worktreePath: root })).toEqual([])
+    await expect(call("add", { ...comment, id: saved[0].id })).rejects.toThrow()
+    await expect(call("add", { ...comment, startLine: 8 })).rejects.toThrow()
+    await expect(
+      call("update", { id: saved[0].id, body: " " }),
+    ).rejects.toThrow()
+    expect(await call("list")).toEqual(saved)
+  })
+
+  it("marks only open notes sent, reopens edits and clears selectively", async () => {
+    const { call, root } = review()
+    const [{ id }] = await call("add", comment)
+    const [, { id: other }] = await call("add", {
+      ...comment,
+      side: "additions",
+    })
+    const resolution = {
+      status: "resolved",
+      resolutionNote: "Fixed",
+      resolvedByAgentId: "human",
+    }
+    await call("setStatus", { id, ...resolution })
+    expect(await call("markSent", { ids: [id, other] })).toMatchObject([
+      { id, ...resolution },
+      { id: other, status: "sent" },
+    ])
+    const [edited] = await call("update", { id, body: " New request " })
+    expect(edited).toMatchObject({ id, body: "New request", status: "open" })
+    expect(edited.resolutionNote).toBeUndefined()
+    expect(edited.resolvedByAgentId).toBeUndefined()
+    await call("setStatus", { id: other, status: "resolved" })
+    expect(await call("clear", { onlyResolved: true })).toEqual([edited])
+    expect(await call("remove", { id })).toEqual([])
+    await call("add", comment)
+    await call("clear")
+    expect(await review(root).call("list")).toEqual([])
+  })
+
+  it("only exposes list and resolve, filters by status and persists caller attribution", async () => {
+    const { root, repo, tools, call, invoke, resolveRoot } = review()
+    const list = "diff_list_annotations"
+    const resolve = "diff_resolve_annotation"
+    expect([...tools.keys()].sort()).toEqual([list, resolve])
+    expect(tools.get(list)).toMatchObject({
+      risk: "read",
+      roleScope: "all",
+      inputJsonSchema: { type: "object" },
+    })
+    expect(tools.get(resolve)).toMatchObject({
+      risk: "write",
+      roleScope: "all",
+      inputJsonSchema: { type: "object" },
+    })
+    const [first] = await call("add", comment)
+    const [, second] = await call("add", comment)
+    await call("add", comment)
+    const [, sent, open] = await call("markSent", { ids: [second.id] })
+    const resolutionNote = "Restored the original behavior."
+    const resolved = await invoke(resolve, { id: first.id, resolutionNote })
+    expect(resolved).toMatchObject({
+      id: first.id,
+      status: "resolved",
+      resolutionNote,
+      resolvedByAgentId: "reviewer",
+    })
+    expect(await invoke(list, {})).toEqual({
+      _untrustedData: true,
+      worktreePath: repo,
+      annotations: [sent, open],
+    })
+    expect(resolveRoot).not.toHaveBeenCalled()
+    expect(
+      await invoke(list, { status: "resolved" }, { worktreePath: undefined }),
+    ).toMatchObject({ annotations: [resolved] })
+    expect(resolveRoot).toHaveBeenCalledWith({
+      workspaceId: "ws",
+      threadId: "thread",
+    })
+    const all = [resolved, sent, open]
+    expect(await invoke(list, { status: "all" })).toMatchObject({
+      annotations: all,
+    })
+    await expect(invoke(list, { worktreePath: root })).rejects.toThrow()
+    await expect(
+      invoke(resolve, { id: first.id, resolvedByAgentId: "spoof" }),
+    ).rejects.toThrow()
+    await expect(invoke(list, { status: "bogus" })).rejects.toThrow()
+    await expect(
+      invoke(resolve, { id: "missing" }, { worktreePath: undefined }),
+    ).rejects.toThrow(/not found|unknown/i)
+    expect(resolveRoot).toHaveBeenCalledTimes(2)
+    expect(await review(root).call("list")).toEqual(all)
+  })
+
+  it("retains concurrent agent resolutions and UI additions via different aliases", async () => {
+    const { repo, root, call, invoke } = review()
+    const alias = path.join(root, "alias")
+    symlinkSync(repo, alias, "dir")
+    const [{ id }] = await call("add", comment)
+    const bodies = Array.from({ length: 12 }, (_, i) => `Comment ${i}`)
+    await Promise.all([
+      ...bodies.map((body) =>
+        call("add", { ...comment, body, worktreePath: alias }),
+      ),
+      invoke("diff_resolve_annotation", { id }),
+      call("markSent", { ids: [id], worktreePath: alias }),
+    ])
+    const [first, ...rest] = await review(root).call("list")
+    expect(first).toMatchObject({
+      id,
+      status: "resolved",
+      resolvedByAgentId: "reviewer",
+    })
+    expect(rest.map((a) => a.body).sort()).toEqual(bodies.sort())
   })
 })

@@ -53,7 +53,9 @@ import {
   type PermissionPolicy,
   PermissionPolicySchema,
   UsageAggregateInputSchema,
+  WorkTodoAssigneeKindSchema,
   WorkTodoCreateSchema,
+  WorkTodoNoteCreateSchema,
   WorkTodoPatchSchema,
   WorkTodoStatusSchema,
 } from "@heph/protocol"
@@ -218,17 +220,34 @@ function registerPersistenceRpc(ctx: HostContext, store: HephStore) {
 
   register(
     "todos.store.list",
-    byWorkspace.extend({ status: WorkTodoStatusSchema.optional() }).default({}),
+    byWorkspace
+      .extend({
+        status: WorkTodoStatusSchema.optional(),
+        assigneeKind: WorkTodoAssigneeKindSchema.optional(),
+      })
+      .default({}),
     (input) => store.todos.list(input),
   )
   register("todos.store.get", byId, ({ id }) => store.todos.get(id) ?? null)
-  register("todos.store.create", WorkTodoCreateSchema, (input) =>
-    store.todos.create(input),
+  register(
+    "todos.store.create",
+    WorkTodoCreateSchema.extend({
+      assigneeKind: WorkTodoAssigneeKindSchema.optional(),
+    }),
+    (input) => store.todos.create(input),
   )
   register(
     "todos.store.update",
     byId.extend({ patch: WorkTodoPatchSchema }),
     ({ id, patch }) => store.todos.update(id, patch),
+  )
+  register(
+    "todos.store.listNotes",
+    z.strictObject({ todoId: id }),
+    ({ todoId }) => store.todos.listNotes(todoId),
+  )
+  register("todos.store.addNote", WorkTodoNoteCreateSchema, (input) =>
+    store.todos.addNote(input),
   )
   register("todos.store.delete", byId, ({ id }) => store.todos.delete(id))
   register(

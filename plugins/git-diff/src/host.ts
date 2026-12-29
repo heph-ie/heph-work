@@ -3,6 +3,7 @@ import { sep } from "node:path"
 import { resolveGitToplevel } from "@heph/node-kit/git"
 import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
 import { z } from "zod"
+import { registerAnnotations } from "./annotations-host.js"
 import { getUnifiedDiffForTop } from "./diff.js"
 import * as actions from "./git-actions.js"
 
@@ -28,6 +29,7 @@ async function defaultBase(ctx: HephHostContext, top: string) {
 }
 
 export default defineHostPlugin((ctx: HephHostContext) => {
+  registerAnnotations(ctx)
   const target = z.object({ worktreePath: z.string().min(1) })
   const diffInput = target.extend({
     baseRef: z

@@ -41,6 +41,8 @@ import {
   TurnSchema,
   UsageAggregateInputSchema,
   UsageAggregateResultSchema,
+  WorkTodoCreateSchema,
+  WorkTodoNoteSchema,
   WorkTodoPatchSchema,
   WorkTodoSchema,
   WorktreeSchema,
@@ -1275,12 +1277,48 @@ describe("automation and unattended work contracts", () => {
       status: "review",
       priority: "normal",
     }
-    expect(WorkTodoSchema.parse(todo)).toEqual(todo)
+    expect(WorkTodoSchema.parse(todo)).toEqual({
+      ...todo,
+      assigneeKind: "unassigned",
+      createdByKind: "human",
+    })
     expect(
       WorkTodoSchema.safeParse({ ...todo, status: "skipped_precheck" }).success,
     ).toBe(false)
     expect(
       WorkTodoSchema.safeParse({ ...todo, priority: "urgent" }).success,
+    ).toBe(false)
+  })
+  it("defaults shared cards and validates activity notes", () => {
+    expect(
+      WorkTodoCreateSchema.parse({
+        workspaceId: "w",
+        title: "Review",
+        isolation: "shared",
+        priority: "normal",
+        status: "backlog",
+      }),
+    ).toMatchObject({
+      prompt: "",
+      assigneeKind: "unassigned",
+      createdByKind: "human",
+    })
+    const note = {
+      id: "n",
+      todoId: "t",
+      authorKind: "agent",
+      authorAgentId: "a",
+      authorLabel: "Codex",
+      body: "Ready",
+      createdAt: now,
+    }
+    expect(WorkTodoNoteSchema.parse(note)).toEqual(note)
+    expect(WorkTodoNoteSchema.safeParse({ ...note, body: " " }).success).toBe(
+      false,
+    )
+    expect(
+      WorkTodoNoteSchema.safeParse({ ...note, authorKind: "automation" })
+        .success,
     ).toBe(false)
   })
   it("allows clearing optional references and rejects changes to identity", () => {

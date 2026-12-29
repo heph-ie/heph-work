@@ -18,6 +18,7 @@ import {
   WrapText,
 } from "lucide-react"
 import {
+  type FocusEvent,
   lazy,
   Suspense,
   useEffect,
@@ -26,7 +27,11 @@ import {
   useState,
   useSyncExternalStore,
 } from "react"
-import { annotationsFor, formatReviewBatch } from "./annotations-store.js"
+import {
+  annotationsFor,
+  formatReviewBatch,
+  rangeLabel,
+} from "./annotations-store.js"
 import { ChangedFilesTree } from "./ChangedFilesTree.js"
 
 const labels = {
@@ -53,6 +58,7 @@ const labels = {
     remove: "Delete",
     sent: "Sent",
     resolved: "Resolved",
+    resolution: "Resolution",
     send: "Send",
     insert: "Insert batch into composer",
     clearResolved: "Clear resolved",
@@ -92,6 +98,7 @@ const labels = {
     remove: "删除",
     sent: "已发送",
     resolved: "已解决",
+    resolution: "解决说明",
     send: "发送",
     insert: "插入批量评论到输入框",
     clearResolved: "清除已解决评论",
@@ -328,10 +335,19 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
   const [error, setError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
+  const store = annotationsFor(worktreePath, client)
+  const syncError = useSyncExternalStore(store.subscribe, store.getError)
+  useEffect(() => {
+    const refresh = () => void store.refresh()
+    window.addEventListener("focus", refresh)
+    return () => window.removeEventListener("focus", refresh)
+  }, [store])
+
   const knownKeysRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     void refreshTick
+    void store.refresh()
     let cancelled = false
     setBusy(true)
     setError(null)
@@ -376,7 +392,7 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
     return () => {
       cancelled = true
     }
-  }, [client, refreshTick, worktreePath])
+  }, [client, refreshTick, store, worktreePath])
 
   const untracked = useMemo(() => new Set(status?.untracked), [status])
   const unstaged = useMemo(
@@ -430,7 +446,6 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
 
   const allExpanded = fileKeys.every((key) => expandedKeys.has(key))
 
-  const store = annotationsFor(worktreePath)
   const notes = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const batch = notes.filter((a) => a.status !== "resolved")
   const hasResolved = batch.length < notes.length
@@ -474,8 +489,12 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
       if (!result.attached || (submit && result.submitted !== true))
         throw new Error(t.review)
       if (submit) {
-        const unchanged = new Set(store.getSnapshot())
-        store.markSent(batch.filter((a) => unchanged.has(a)).map((a) => a.id))
+        const sent = new Map(batch.map((a) => [a.id, a.body]))
+        const ids = store
+          .getSnapshot()
+          .filter((a) => a.status === "open" && sent.get(a.id) === a.body)
+          .map((a) => a.id)
+        if (ids.length) store.markSent(ids)
       }
     } catch (error) {
       toast.show({ title: t.failed, description: String(error), tone: "fail" })
@@ -623,6 +642,24 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
         />
       )}
       <div className="hgd-body">
+        {syncError && (
+          <div role="alert" className="hgd-error">
+            <StatusBadge kind="failed" label={t.review} />
+            <span className="hgd-break">{syncError}</span>
+          </div>
+        )}
+        {/* Keep resolutions visible even if the agent removed the hunk. */}
+        {notes.map((note) =>
+          note.status === "resolved" && note.resolutionNote ? (
+            <div className="hgd-resolution" key={note.id}>
+              <span>{t.resolution}</span>
+              <code>
+                {note.filePath} {rangeLabel(note)}
+              </code>
+              <span>{note.resolutionNote}</span>
+            </div>
+          ) : null,
+        )}
         {error !== null ? (
           <div className="hgd-error">
             <StatusBadge kind="failed" label={t.failed} />
@@ -771,16 +808,29 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
     </>
   )
 
+  function refreshOnEntry(event: FocusEvent<HTMLElement>) {
+    if (!event.currentTarget.contains(event.relatedTarget)) void store.refresh()
+  }
+
   if (embedded) {
     return (
-      <div className="hgd-embedded" data-testid="diff-drawer">
+      <section
+        aria-label={t.review}
+        className="hgd-embedded"
+        onFocus={refreshOnEntry}
+        data-testid="diff-drawer"
+      >
         {content}
-      </div>
+      </section>
     )
   }
 
   return (
-    <aside className="hgd-sheet" data-testid="diff-drawer">
+    <aside
+      className="hgd-sheet"
+      onFocus={refreshOnEntry}
+      data-testid="diff-drawer"
+    >
       <div className="hgd-titlebar">
         <div className="hgd-title">{t.diff}</div>
         <Button

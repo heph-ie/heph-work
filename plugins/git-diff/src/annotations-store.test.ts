@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
-import { afterEach, expect, it, vi } from "vitest"
+import { expect, it, vi } from "vitest"
 import {
+  annotationsFor,
   createAnnotationsStore,
   formatReviewBatch,
 } from "./annotations-store.js"
@@ -13,65 +14,127 @@ const input = {
   body: "  simplify  ",
   codeExcerpt: "+const x = 1",
 }
-const key = "heph.diffAnnotations.v1:/one"
-afterEach(() => {
-  vi.restoreAllMocks()
-  sessionStorage.clear()
-})
-it("publishes stable snapshots and restores multiple files only in their worktree", () => {
-  const store = createAnnotationsStore("/one")
+const note = {
+  ...input,
+  body: "simplify",
+  id: "first",
+  status: "open" as const,
+  createdAt: 1,
+  updatedAt: 1,
+}
+const worktreePath = "/one"
+
+it("shares a stable snapshot only within a client and worktree", async () => {
+  const call = vi.fn().mockResolvedValue([note])
+  const client = { call }
+  const store = annotationsFor(worktreePath, client)
   const listener = vi.fn()
   const unsubscribe = store.subscribe(listener)
-  const first = store.add(input)
-  const snapshot = store.getSnapshot()
-  expect(store.getSnapshot()).toBe(snapshot)
+  await store.refresh()
   unsubscribe()
-  const second = store.add({ ...input, filePath: "b.ts" })
-  expect(listener).toHaveBeenCalledTimes(1)
-  expect(snapshot).toEqual([first])
-  expect(first.body).toBe("simplify")
-  expect(JSON.parse(sessionStorage.getItem(key) ?? "null")).toEqual([
-    first,
-    second,
-  ])
-  expect(createAnnotationsStore("/two").getSnapshot()).toEqual([])
-  expect(createAnnotationsStore("/one").getSnapshot()).toEqual([first, second])
-  store.clearAll()
-  expect(sessionStorage.getItem(key)).toBeNull()
-})
-it("protects resolved notes and reopens sent feedback on edits", () => {
-  const store = createAnnotationsStore("/one")
-  const a = store.add(input)
-  const b = store.add(input)
-  store.setStatus(b.id, "resolved")
-  store.markSent([a.id, b.id])
-  expect(store.getSnapshot().map((n) => n.status)).toEqual(["sent", "resolved"])
-  store.clearResolved()
-  store.update(a.id, " revised ")
-  expect(createAnnotationsStore("/one").getSnapshot()).toEqual([
-    expect.objectContaining({ id: a.id, status: "open", body: "revised" }),
-  ])
-  store.remove(a.id)
-  expect(store.getSnapshot()).toEqual([])
-})
-it("retains valid records from damaged storage and works without writes", () => {
-  sessionStorage.setItem(key, "{")
-  const store = createAnnotationsStore("/one")
-  expect(store.getSnapshot()).toEqual([])
-  const note = store.add(input)
-  sessionStorage.setItem(
-    key,
-    JSON.stringify([null, note, note, { ...note, id: "bad", endLine: 1 }]),
+  expect(call).toHaveBeenCalledWith("diff.annotations.list", { worktreePath })
+  expect(store.getSnapshot()).toEqual([note])
+  expect(annotationsFor(worktreePath, client).getSnapshot()).toBe(
+    store.getSnapshot(),
   )
-  expect(createAnnotationsStore("/one").getSnapshot()).toEqual([note])
-  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-    throw new Error("quota")
-  })
-  store.update(note.id, "offline")
-  expect(store.getSnapshot()[0]?.body).toBe("offline")
+  expect(annotationsFor("/two", client).getSnapshot()).toEqual([])
+  expect(annotationsFor(worktreePath, { call }).getSnapshot()).toEqual([])
+  await store.refresh()
+  expect(listener).toHaveBeenCalledTimes(1)
+})
+
+it("keeps optimistic edits over late hydration and sends mutations in order", async () => {
+  const call = vi.fn().mockResolvedValueOnce([note])
+  const store = createAnnotationsStore(worktreePath, { call })
+  const hydration = store.refresh()
+  const added = store.add(input)
+  expect(added.body).toBe("simplify")
+  store.update(added.id, " revised ")
+  expect(store.getSnapshot()).toEqual([
+    { ...added, body: "revised", updatedAt: expect.any(Number) },
+  ])
+  const saved = { ...added, body: "revised", updatedAt: 10 }
+  call.mockResolvedValueOnce([note, added]).mockResolvedValue([note, saved])
+  await hydration
+  expect(store.getSnapshot().map((a) => a.body)).toEqual([
+    "simplify",
+    "revised",
+  ])
+  await store.refresh()
+  expect(call.mock.calls).toEqual([
+    ["diff.annotations.list", { worktreePath }],
+    [
+      "diff.annotations.add",
+      { worktreePath, ...input, body: "simplify", id: added.id },
+    ],
+    [
+      "diff.annotations.update",
+      { worktreePath, id: added.id, body: "revised" },
+    ],
+    ["diff.annotations.list", { worktreePath }],
+  ])
+  expect(store.getSnapshot()).toEqual([note, saved])
+})
+
+it("protects resolutions from markSent, clears metadata on reopen and forwards deletes", async () => {
+  const resolved = {
+    ...note,
+    status: "resolved",
+    resolutionNote: "fixed",
+    resolvedByAgentId: "agent",
+  }
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce([resolved, { ...note, id: "second" }])
+    .mockResolvedValue([])
+  const store = createAnnotationsStore(worktreePath, { call })
+  await store.refresh()
+  store.markSent(["first", "second"])
+  expect(store.getSnapshot().map((a) => a.status)).toEqual(["resolved", "sent"])
+  store.setStatus("first", "open")
+  expect(store.getSnapshot()[0]?.resolutionNote).toBeUndefined()
+  expect(store.getSnapshot()[0]?.resolvedByAgentId).toBeUndefined()
+  store.setStatus("first", "resolved")
+  store.clearResolved()
+  expect(store.getSnapshot().map((a) => a.id)).toEqual(["second"])
+  store.remove("second")
+  expect(store.getSnapshot()).toEqual([])
+  store.clearAll()
+  await store.refresh()
+  expect(call.mock.calls.slice(1, -1)).toEqual([
+    ["diff.annotations.markSent", { worktreePath, ids: ["first", "second"] }],
+    [
+      "diff.annotations.setStatus",
+      { worktreePath, id: "first", status: "open" },
+    ],
+    [
+      "diff.annotations.setStatus",
+      { worktreePath, id: "first", status: "resolved" },
+    ],
+    ["diff.annotations.clear", { worktreePath, onlyResolved: true }],
+    ["diff.annotations.remove", { worktreePath, id: "second" }],
+    ["diff.annotations.clear", { worktreePath }],
+  ])
+})
+
+it("rolls back failed mutations and recovers on the next refresh", async () => {
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce([note])
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue([])
+  const store = createAnnotationsStore(worktreePath, { call })
+  await store.refresh()
+  store.remove(note.id)
+  expect(store.getSnapshot()).toEqual([])
+  await vi.waitFor(() => expect(store.getError()).toBe("offline"))
+  expect(store.getSnapshot()).toEqual([note])
+  await store.refresh()
+  expect(store.getError()).toBeUndefined()
+  expect(store.getSnapshot()).toEqual([])
 })
 it("groups by file, orders ranges, preserves fences and omits resolved comments", () => {
-  const a = createAnnotationsStore("/one").add(input)
+  const a = note
   const text = formatReviewBatch([
     a,
     { ...a, filePath: "b.ts", status: "sent" },

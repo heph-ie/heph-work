@@ -324,6 +324,7 @@ export const en: Dictionary = {
   close: "Close",
   requestFailed: "Request failed",
   noMatches: "No matches",
+  createTask: "Create task",
   copy: "Copy",
   copied: "Copied",
   thought: "Thought",

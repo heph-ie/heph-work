@@ -1,5 +1,12 @@
 import type { WorkTodo } from "@heph/protocol"
-import { ArrowUpRight, Check, GitBranch, Play, Trash2 } from "lucide-react"
+import {
+  ArrowUpRight,
+  Check,
+  GitBranch,
+  Play,
+  Trash2,
+  User,
+} from "lucide-react"
 import { Action, Badge, type useView } from "./view.js"
 
 export type TaskAction =
@@ -49,7 +56,12 @@ export function TaskCard({
   const agent =
     snapshot.agents.find((a) => a.id === item.agentProfileId)?.name ??
     item.agentProfileId ??
-    t("Unassigned", "未分配")
+    t("Agent", "智能体")
+  const creator =
+    item.createdByKind === "automation"
+      ? t("Automation", "自动化")
+      : (snapshot.agents.find((a) => a.id === item.createdByAgentId)?.name ??
+        t("Agent", "智能体"))
   const priority = {
     low: t("Low priority", "低优先级"),
     normal: t("Normal priority", "普通优先级"),
@@ -59,7 +71,15 @@ export function TaskCard({
   return (
     <article
       className="htd-card"
-      draggable={!list && !pending}
+      draggable={
+        !list &&
+        !pending &&
+        !(
+          item.assigneeKind === "agent" &&
+          status === "running" &&
+          item.threadId
+        )
+      }
       onDragStart={(e) => {
         onDrag()
         e.dataTransfer.setData("text/plain", item.id)
@@ -74,61 +94,84 @@ export function TaskCard({
           <PriorityIcon priority={item.priority} />
         </span>
       )}
-      <div className="htd-copy">
-        <button
-          type="button"
-          className="htd-link"
-          title={item.title}
-          onClick={() => act("detail")}
-        >
-          {item.title}
-        </button>
-        <p>{item.prompt}</p>
-      </div>
+
+      <button
+        type="button"
+        className="htd-link"
+        title={item.title}
+        onClick={() => act("detail")}
+      >
+        {item.title}
+      </button>
+      {item.prompt.trim() && <p className="htd-description">{item.prompt}</p>}
       {list && <span className="htd-workspace">{workspace}</span>}
-      <div className="htd-status">
-        {!list && status === "backlog" ? (
-          <span className="htd-project">
-            {item.isolation === "worktree" && <GitBranch size={12} />}
-            {workspace}
-          </span>
-        ) : (
-          <Badge status={status} t={t} />
-        )}
-      </div>
-      {list && <span className="htd-agent">{agent}</span>}
-      <div className="htd-actions">
-        {(status === "backlog" || status === "failed") && (
-          <Action
-            icon={Play}
-            label={t("Run", "运行")}
-            disabled={pending}
-            run={() => act("run")}
-          />
-        )}
-        {item.channelId && item.threadId && (
-          <Action
-            icon={ArrowUpRight}
-            label={t("Open thread", "打开会话")}
-            run={() => act("thread")}
-          />
-        )}
-        {status === "review" && (
-          <Action
-            icon={Check}
-            label={t("Mark done", "标记完成")}
-            disabled={pending}
-            run={() => act("done")}
-          />
-        )}
-        {list && (
-          <Action
-            icon={Trash2}
-            label={t("Delete", "删除")}
-            disabled={pending}
-            run={() => act("delete")}
-          />
-        )}
+      <div className="htd-card-footer">
+        <div className="htd-status">
+          {!list && status === "backlog" ? (
+            <span className="htd-project">
+              {item.assigneeKind === "agent" &&
+                item.isolation === "worktree" && <GitBranch size={12} />}
+              {workspace}
+            </span>
+          ) : (
+            <Badge status={status} t={t} />
+          )}
+          {item.createdByKind !== "human" && (
+            <span className="htd-creator">
+              {t(`by ${creator}`, `${creator} 创建`)}
+            </span>
+          )}
+        </div>
+        <div className="htd-controls">
+          {item.assigneeKind !== "unassigned" && (
+            <span className="htd-agent">
+              {item.assigneeKind === "human" ? (
+                <>
+                  <User size={12} aria-hidden />
+                  {t("Me", "我")}
+                </>
+              ) : (
+                agent
+              )}
+            </span>
+          )}
+          <div className="htd-actions">
+            {item.assigneeKind === "agent" && status !== "running" && (
+              <Action
+                icon={Play}
+                label={t("Run", "运行")}
+                disabled={pending}
+                run={() => act("run")}
+              />
+            )}
+            {(item.threadId || item.sourceThreadId) && (
+              <Action
+                icon={ArrowUpRight}
+                label={t("Open thread", "打开会话")}
+                run={() => act("thread")}
+              />
+            )}
+            {status === "review" && (
+              <Action
+                icon={Check}
+                label={t("Mark done", "标记完成")}
+                disabled={pending}
+                run={() => act("done")}
+              />
+            )}
+            {list && (
+              <Action
+                icon={Trash2}
+                label={t("Delete", "删除")}
+                disabled={
+                  pending ||
+                  (item.assigneeKind === "agent" && status === "running")
+                }
+                run={() => act("delete")}
+              />
+            )}
+          </div>
+        </div>
       </div>
     </article>
   )

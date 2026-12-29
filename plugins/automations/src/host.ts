@@ -125,6 +125,8 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
             isolation: item.isolation,
             priority: "normal",
             status: "backlog",
+            createdByKind: "automation",
+            assigneeKind: "agent",
             sourceRef: `automation:${item.id}`,
           })
         } catch (error) {

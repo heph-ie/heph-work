@@ -15,7 +15,6 @@
 .htd-tools,
 .htd-tabs,
 .htd-footer,
-.htd-auto,
 .htd-meta {
   display: flex;
   align-items: center;
@@ -28,8 +27,8 @@
   color: var(--ink-secondary);
   font-size: 12px;
 }
-.htd-auto {
-  margin-inline-start: 6px;
+.htd-owners {
+  margin-inline-end: auto;
 }
 .htd-tabs {
   justify-content: space-between;
@@ -123,7 +122,7 @@
 .htd-card {
   position: relative;
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto;
+  grid-template-columns: 14px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   padding: 12px 13px;
@@ -183,7 +182,6 @@
   background: var(--bg-hover);
   color: var(--ink-primary);
 }
-.htd-copy,
 .htd-status,
 .htd-agent,
 .htd-workspace,
@@ -194,9 +192,6 @@
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.htd-lane .htd-copy {
-  grid-column: 2 / -1;
-}
 .htd-link {
   display: block;
   text-align: start;
@@ -205,6 +200,15 @@
   font-weight: 600;
   line-height: 18px;
   color: var(--ink-primary);
+}
+.htd-lane .htd-link {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.htd-lane .htd-link,
+.htd-description,
+.htd-card-footer {
+  grid-column: 2 / -1;
 }
 .htd-link::after {
   content: "";
@@ -216,8 +220,21 @@
 .htd-link:focus-visible::after {
   outline: 1px solid var(--ink-muted);
 }
-.htd-copy p {
-  margin-top: 4px;
+.htd-lane .htd-link::after {
+  border-radius: 10px;
+}
+.htd-lane .htd-card .htd-link:focus-visible,
+.htd-lane .htd-card .htd-link:focus-visible::after {
+  outline: none;
+}
+.htd-lane .htd-card .htd-link:focus-visible {
+  box-shadow: none;
+}
+.htd-lane .htd-card .htd-link:focus-visible::after {
+  box-shadow: inset 0 0 0 1.5px var(--ink-muted);
+}
+.htd-description {
+  margin: 0;
   line-height: 1.45;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -226,8 +243,18 @@
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
-.htd-lane .htd-status {
-  grid-column: 2;
+.htd-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  min-height: 28px;
+}
+.htd-status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
 }
 
@@ -247,9 +274,35 @@
   color: var(--ink-muted);
   transition: opacity 0.15s;
 }
+.htd-controls {
+  display: flex;
+  align-items: center;
+  max-width: 60%;
+  gap: 4px;
+}
+.htd-list .htd-card-footer,
+.htd-list .htd-controls {
+  display: contents;
+}
+.htd-lane .htd-actions button {
+  width: 24px;
+  height: 24px;
+}
+.htd-lane .htd-actions {
+  align-items: center;
+}
 @media (hover: hover) {
   .htd-lane .htd-card:not(:hover, :focus-within) .htd-actions {
+    position: absolute;
+    right: 13px;
     opacity: 0;
+    pointer-events: none;
+  }
+  .htd-lane
+    .htd-card:is(:hover, :focus-within)
+    .htd-controls:has(.htd-actions:not(:empty))
+    .htd-agent {
+    display: none;
   }
 }
 .htd-list .htd-card {
@@ -257,7 +310,7 @@
   grid-template-columns: 14px minmax(180px, 1fr) minmax(85px, 14%) 136px minmax(
       80px,
       13%
-    ) 94px;
+    ) 112px;
   box-shadow: 0 0.5px var(--border-hairline);
 }
 
@@ -319,14 +372,55 @@
   box-shadow: var(--shadow-sheet);
 }
 
-.htd-list .htd-copy p {
-  -webkit-line-clamp: 1;
+.htd-list .htd-description {
+  display: none;
 }
 
-.htd-lane .htd-status > span {
+.htd-lane .htd-status > span:not(.htd-creator) {
   background: transparent;
   padding: 0;
   color: var(--ink-secondary);
   font-size: 11px;
   font-weight: 500;
+}
+
+.htd-agent {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  background: var(--bg-subtle);
+  border-radius: 5px;
+  padding: 2px 5px;
+  max-width: 100%;
+  justify-self: end;
+}
+.htd-agent svg {
+  display: inline;
+  vertical-align: -2px;
+  margin-inline-end: 3px;
+}
+.htd-creator {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.htd-creator::before {
+  content: "· ";
+}
+.htd-list .htd-actions {
+  grid-column: 6;
+}
+.htd-actions:empty {
+  display: none;
+}
+@container (width < 840px) {
+  .htd-board {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (width < 440px) {
+  .htd-board {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

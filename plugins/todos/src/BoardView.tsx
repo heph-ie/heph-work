@@ -1,6 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
-import { Button, SegmentedControl, Select, Switch } from "@heph/ui"
+import { Button, SegmentedControl, Select } from "@heph/ui"
 import {
   Check,
   CircleDashed,
@@ -13,7 +13,7 @@ import {
 import { useCallback, useEffect, useState } from "react"
 import { type TaskAction, TaskCard } from "./TaskCard.js"
 import { Editor, TaskDialog } from "./TaskDialogs.js"
-import { openThread, useLive, useView } from "./view.js"
+import { type CreateDraft, openThread, useLive, useView } from "./view.js"
 
 const ranks = { high: 0, normal: 1, low: 2 }
 function lane(status: WorkTodoStatus) {
@@ -25,27 +25,21 @@ function lane(status: WorkTodoStatus) {
 }
 type Modal =
   | { mode: "detail" | "edit" | "delete"; id: string }
-  | { mode: "create"; id?: never; status?: WorkTodoStatus }
+  | { mode: "create"; id?: never; draft?: CreateDraft; status?: WorkTodoStatus }
 export function BoardView({
   ctx,
   onReady,
 }: {
   ctx: HephClientContext
-  onReady?: (show: () => void) => () => void
+  onReady?: (show: (draft?: CreateDraft) => void) => () => void
 }) {
   const live = useLive(
-    useCallback(
-      () =>
-        Promise.all([
-          ctx.rpc.call<WorkTodo[]>("todos.list", {}),
-          ctx.rpc.call<{ autoRun: boolean }>("todos.queueConfig", {}),
-        ]),
-      [ctx],
-    ),
+    useCallback(() => ctx.rpc.call<WorkTodo[]>("todos.list", {}), [ctx]),
   )
   const view = useView(ctx, live.refresh)
-  const { t, snapshot, pending, mutate, error } = view
+  const { t, snapshot, mutate, error } = view
   const [tab, setTab] = useState("all")
+  const [owner, setOwner] = useState("all")
   const [mode, setMode] = useState("board")
   const [sort, setSort] = useState("priority")
   const [filter, setFilter] = useState(false)
@@ -59,14 +53,18 @@ export function BoardView({
     setDrag("")
     setOver("")
   }
-  const create = useCallback(() => setModal({ mode: "create" }), [])
+  const create = useCallback(
+    (draft?: CreateDraft) => setModal({ mode: "create", draft }),
+    [],
+  )
   useEffect(() => onReady?.(create), [create, onReady])
   const close = () => setModal(undefined)
-  const tasks = live.data?.[0] ?? []
+  const tasks = live.data ?? []
   const selected = tasks.find((item) => item.id === modal?.id)
   const count = [workspace, priority, agent].filter(Boolean).length
   const filtered = tasks.filter(
     (row) =>
+      (owner === "all" || row.assigneeKind === owner) &&
       (!workspace || row.workspaceId === workspace) &&
       (!agent || row.agentProfileId === agent) &&
       (!priority || row.priority === priority),
@@ -90,8 +88,8 @@ export function BoardView({
     ["review", t("IN REVIEW", "待审阅"), Eye],
     ["done", t("DONE", "已完成"), Check],
   ] as const
-  function move(id: string, status: WorkTodoStatus) {
-    return status === "running"
+  function move({ id, assigneeKind }: WorkTodo, status: WorkTodoStatus) {
+    return status === "running" && assigneeKind === "agent"
       ? mutate("todos.start", { id })
       : mutate("todos.update", { id, patch: { status } })
   }
@@ -99,13 +97,18 @@ export function BoardView({
     const { id } = item
     if (action === "thread") {
       close()
-      await openThread(ctx, item)
+      await openThread(
+        ctx,
+        item.threadId
+          ? item
+          : { channelId: item.sourceChannelId, threadId: item.sourceThreadId },
+      )
       return
     }
     if (action === "delete" && modal?.mode === "delete") {
       if (await mutate("todos.delete", { id })) close()
     } else if (action === "run" || action === "done") {
-      if (await move(id, action === "run" ? "running" : "done")) close()
+      if (await move(item, action === "run" ? "running" : "done")) close()
     } else setModal({ mode: action, id })
   }
   const list = mode === "list"
@@ -122,9 +125,8 @@ export function BoardView({
       />
     )
   }
-  const auto = t("Auto-run", "自动运行")
   const add = (
-    <Button size="sm" variant="ink" onClick={create}>
+    <Button size="sm" variant="ink" onClick={() => create()}>
       <Plus size={14} />
       {t("New task", "新建任务")}
     </Button>
@@ -133,6 +135,22 @@ export function BoardView({
   return (
     <div className="htd-page">
       <div className="htd-tools">
+        <div className="htd-owners">
+          <SegmentedControl
+            ariaLabel={t("Owner", "负责人")}
+            value={owner}
+            onChange={(value) => {
+              setOwner(value)
+              if (value !== "agent") setAgent("")
+            }}
+            options={[
+              { value: "all", label: t("All", "全部") },
+              { value: "human", label: t("Mine", "我的") },
+              { value: "agent", label: t("Agents", "智能体") },
+              { value: "unassigned", label: t("Unassigned", "未分配") },
+            ]}
+          />
+        </div>
         <Button
           variant="ghost"
           size="sm"
@@ -165,18 +183,6 @@ export function BoardView({
             { value: "list", label: t("List", "列表") },
           ]}
         />
-        <span className="htd-auto">
-          {auto}
-          <Switch
-            size="sm"
-            ariaLabel={auto}
-            checked={live.data?.[1].autoRun ?? false}
-            disabled={pending || !live.data}
-            onChange={(autoRun) =>
-              void mutate("todos.queueConfig", { autoRun })
-            }
-          />
-        </span>
       </div>
       {filter && (
         <div className="htd-tools">
@@ -212,7 +218,10 @@ export function BoardView({
             ariaLabel={t("Agent", "智能体")}
             size="sm"
             value={agent}
-            onChange={setAgent}
+            onChange={(id) => {
+              setAgent(id)
+              if (id) setOwner("all")
+            }}
             options={[
               { value: "", label: t("All agents", "所有智能体") },
               ...snapshot.agents
@@ -261,10 +270,7 @@ export function BoardView({
             <p>
               {tasks.length
                 ? t("Try another tab or filter.", "请切换标签或调整筛选条件。")
-                : t(
-                    "Create a task to give an agent work.",
-                    "创建任务并分配给智能体。",
-                  )}
+                : t("Create your first task.", "创建第一个任务。")}
             </p>
             {add}
           </div>
@@ -298,7 +304,7 @@ export function BoardView({
                     endDrag()
                     const item = tasks.find((task) => task.id === drag)
                     if (item && lane(item.status) !== status)
-                      void move(item.id, status)
+                      void move(item, status)
                   }}
                 >
                   <header>
@@ -328,6 +334,7 @@ export function BoardView({
           ctx={ctx}
           snapshot={snapshot}
           initialStatus={modal.mode === "create" ? modal.status : undefined}
+          draft={modal.mode === "create" ? modal.draft : undefined}
           workspace={workspace}
           item={selected}
           saved={live.refresh}

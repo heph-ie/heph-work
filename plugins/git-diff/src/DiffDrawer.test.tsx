@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { annotationsFor, createAnnotationsStore } from "./annotations-store.js"
+import { type Annotation, annotationsFor } from "./annotations-store.js"
 import register from "./client.js"
 import { DiffDrawer, parseDiffFiles } from "./DiffDrawer.js"
 
@@ -63,9 +63,39 @@ index 1234567..abcdef0 100644
  same
 -old
 +added`
+let notes: Annotation[] = []
 function setup(changes: Partial<typeof status> = {}, git = true, patch = diff) {
-  call.mockImplementation(async (method) => {
+  call.mockImplementation(async (method, params) => {
+    const input = params as Annotation & {
+      ids: string[]
+      onlyResolved?: boolean
+    }
     switch (method) {
+      case "diff.annotations.list":
+        return notes
+      case "diff.annotations.add":
+        notes = [
+          ...notes,
+          { ...input, status: "open", createdAt: 1, updatedAt: 1 },
+        ]
+        return notes
+      case "diff.annotations.update":
+      case "diff.annotations.setStatus":
+        notes = notes.map((a) => (a.id === input.id ? { ...a, ...input } : a))
+        return notes
+      case "diff.annotations.markSent":
+        notes = notes.map((a) =>
+          input.ids.includes(a.id) ? { ...a, status: "sent" } : a,
+        )
+        return notes
+      case "diff.annotations.remove":
+        notes = notes.filter((a) => a.id !== input.id)
+        return notes
+      case "diff.annotations.clear":
+        notes = notes.filter(
+          (a) => input.onlyResolved && a.status !== "resolved",
+        )
+        return notes
       case "worktree.status":
         if (!git) throw new Error("no git")
         return { ...status, ...changes }
@@ -82,12 +112,13 @@ beforeEach(() => {
     appearance: "light",
     activeWorktreePath: worktreePath,
   }
+  notes = []
+  Object.assign(ctx, { rpc: { call } })
   vi.clearAllMocks()
   setup()
 })
 afterEach(() => {
   cleanup()
-  annotationsFor(worktreePath).clearAll()
   invoke.mockReset()
   localStorage.removeItem("heph.diffStyle")
   localStorage.removeItem("heph.diffWrap")
@@ -149,7 +180,6 @@ it("persists the split layout and wrapping and returns to unified scrolling", as
   expect(localStorage.getItem("heph.diffStyle")).toBe("split")
   expect(localStorage.getItem("heph.diffWrap")).toBe("true")
   cleanup()
-  annotationsFor(worktreePath).clearAll()
   invoke.mockReset()
   drawer()
   await waitFor(() =>
@@ -277,7 +307,7 @@ it("pins the new line number even when only the diff is available", async () => 
 
   expect(screen.getByText("why?")).toBeTruthy()
   expect(invoke).not.toHaveBeenCalled()
-  expect(createAnnotationsStore(worktreePath).getSnapshot()[0]).toMatchObject({
+  expect(annotationsFor(worktreePath, ctx.rpc).getSnapshot()[0]).toMatchObject({
     startLine: 42,
     endLine: 42,
     codeExcerpt: "+added",
@@ -299,6 +329,62 @@ const editor = () =>
 function typeNote(value: string) {
   fireEvent.change(editor(), { target: { value } })
 }
+it.each([
+  ["en", "Resolution"],
+  ["zh-CN", "解决说明"],
+])(
+  "hydrates and refreshes agent resolutions on focus in %s",
+  async (locale, label) => {
+    snapshot.locale = locale
+    notes = [
+      {
+        id: "note",
+        filePath: "a.ts",
+        side: "additions",
+        startLine: 42,
+        endLine: 42,
+        codeExcerpt: "+added",
+        body: "Check the boundary",
+        status: "sent",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]
+    drawer()
+    await screen.findByText("Check the boundary")
+    expect(call).toHaveBeenCalledWith("diff.annotations.list", { worktreePath })
+    expect(screen.queryByText(label)).toBeNull()
+    notes = [
+      {
+        ...notes[0],
+        status: "resolved",
+        resolutionNote: "Added a boundary check",
+        resolvedByAgentId: "agent",
+      },
+    ]
+    fireEvent.focus(window)
+    expect(await screen.findByText("Added a boundary check")).toBeTruthy()
+    expect(screen.getByText(label)).toBeTruthy()
+    expect(screen.getByText("a.ts L42")).toBeTruthy()
+    expect(screen.queryByText("Check the boundary")).toBeNull()
+  },
+)
+it("shows annotation sync errors without hiding the diff and retries on refresh", async () => {
+  const rpc = call.getMockImplementation()
+  call.mockImplementation(async (method, params) => {
+    if (method === "diff.annotations.list")
+      throw new Error("Unable to read annotations")
+    return rpc?.(method, params)
+  })
+  drawer()
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Unable to read annotations",
+  )
+  await screen.findByText("topic")
+  setup()
+  click("Refresh")
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+})
 it("extends a draft backwards, edits, resolves, reopens and deletes", async () => {
   drawer()
   await line(42)
@@ -345,7 +431,7 @@ it("inserts then sends unresolved notes across files and keeps sent cards", asyn
   await line(42, false, 1)
   typeNote("revise")
   click("Save comment")
-  expect(createAnnotationsStore(worktreePath).getSnapshot()).toHaveLength(3)
+  expect(annotationsFor(worktreePath, ctx.rpc).getSnapshot()).toHaveLength(3)
   invoke.mockResolvedValueOnce({ attached: true })
   click("Insert batch into composer")
   await waitFor(() =>
@@ -463,7 +549,7 @@ it.each([undefined, "/pinned"])(
         "变更文件树",
       )
       await waitFor(() => expect(theme()).toContain("color-scheme: dark"))
-      expect(call).toHaveBeenLastCalledWith("worktree.diff", {
+      expect(call).toHaveBeenCalledWith("worktree.diff", {
         worktreePath: path ?? "/next",
       })
     } finally {

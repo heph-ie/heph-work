@@ -255,3 +255,22 @@
 .hgd-summary:hover {
   background: var(--bg-hover);
 }
+
+.hgd-resolution {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  font: 12px / 1.5 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+.hgd-resolution code {
+  font: 11px / 18px var(--font-mono);
+}
+.hgd-resolution span:last-child {
+  color: var(--ink-primary);
+}

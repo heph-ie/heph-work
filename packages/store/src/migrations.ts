@@ -549,6 +549,40 @@ const MIGRATIONS: Migration[] = [
   CREATE INDEX idx_work_todos_thread ON work_todos(thread_id);
   `,
   },
+  // v8: shared task ownership, provenance and activity.
+  {
+    sql: `
+  ALTER TABLE work_todos ADD COLUMN assignee_kind TEXT NOT NULL DEFAULT 'agent'
+    CHECK (assignee_kind IN ('human', 'unassigned', 'agent'));
+  ALTER TABLE work_todos ADD COLUMN created_by_kind TEXT NOT NULL DEFAULT 'human'
+    CHECK (created_by_kind IN ('human', 'agent', 'automation'));
+  ALTER TABLE work_todos ADD COLUMN created_by_agent_id TEXT
+    REFERENCES agent_profiles(id) ON DELETE SET NULL;
+  ALTER TABLE work_todos ADD COLUMN source_channel_id TEXT
+    REFERENCES channels(id) ON DELETE SET NULL;
+  ALTER TABLE work_todos ADD COLUMN source_thread_id TEXT
+    REFERENCES threads(id) ON DELETE SET NULL;
+
+  UPDATE work_todos
+  SET assignee_kind = CASE
+    WHEN agent_profile_id IS NOT NULL THEN 'agent'
+    ELSE 'unassigned'
+  END;
+
+  CREATE INDEX idx_work_todos_assignee ON work_todos(workspace_id, assignee_kind, status);
+
+  CREATE TABLE work_todo_notes (
+    id TEXT PRIMARY KEY NOT NULL,
+    todo_id TEXT NOT NULL REFERENCES work_todos(id) ON DELETE CASCADE,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human', 'agent')),
+    author_agent_id TEXT REFERENCES agent_profiles(id) ON DELETE SET NULL,
+    author_label TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX idx_work_todo_notes_todo ON work_todo_notes(todo_id, created_at);
+  `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

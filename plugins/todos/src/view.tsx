@@ -63,7 +63,7 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
       setPending(false)
     }
   }
-  return { snapshot, t, pending, mutate, error }
+  return { ctx, snapshot, t, pending, mutate, error }
 }
 export function Action({
   label,
@@ -90,38 +90,12 @@ export function Action({
   )
 }
 
-export function Metadata({
-  item,
-  snapshot,
-}: {
-  item: WorkTodo
-  snapshot: ReadonlyWorkbenchSnapshot
-}) {
-  const t = translate(snapshot)
-  return (
-    <div className="htd-meta">
-      <span>
-        {snapshot.workspaces.find((w) => w.id === item.workspaceId)?.name ??
-          item.workspaceId}
-      </span>
-      <span>
-        {snapshot.agents.find((a) => a.id === item.agentProfileId)?.name ??
-          item.agentProfileId ??
-          t("Unassigned", "未分配")}
-      </span>
-      <span>
-        {item.isolation === "worktree" &&
-        item.threadId &&
-        !item.worktreeId &&
-        item.sourceRef?.startsWith("Non-Git workspace.")
-          ? t("Shared · non-Git", "共享 · 非 Git")
-          : item.isolation === "worktree"
-            ? t("Worktree", "工作树")
-            : t("Shared", "共享")}
-      </span>
-    </div>
-  )
-}
+export type CreateDraft = Partial<
+  Pick<
+    WorkTodo,
+    "title" | "prompt" | "workspaceId" | "sourceChannelId" | "sourceThreadId"
+  >
+>
 
 const statuses: Record<WorkTodoStatus, [StatusKind, string, string]> = {
   backlog: ["idle", "Backlog", "待处理"],

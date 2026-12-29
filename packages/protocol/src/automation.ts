@@ -96,10 +96,42 @@ export const WorkTodoStatusSchema = z.enum([
 export type WorkTodoStatus = z.infer<typeof WorkTodoStatusSchema>
 export const WorkTodoPrioritySchema = z.enum(["low", "normal", "high"])
 export type WorkTodoPriority = z.infer<typeof WorkTodoPrioritySchema>
+export const WorkTodoAssigneeKindSchema = z.enum([
+  "human",
+  "unassigned",
+  "agent",
+])
+export type WorkTodoAssigneeKind = z.infer<typeof WorkTodoAssigneeKindSchema>
+export const WorkTodoCreatorKindSchema = z.enum([
+  "human",
+  "agent",
+  "automation",
+])
+export type WorkTodoCreatorKind = z.infer<typeof WorkTodoCreatorKindSchema>
+
+export const WorkTodoNoteCreateSchema = z.strictObject({
+  todoId: text,
+  authorKind: z.enum(["human", "agent"]),
+  authorAgentId: text.optional(),
+  authorLabel: text,
+  body: z.string().trim().min(1),
+})
+export type WorkTodoNoteCreate = z.infer<typeof WorkTodoNoteCreateSchema>
+export const WorkTodoNoteSchema = WorkTodoNoteCreateSchema.extend({
+  id: text,
+  createdAt: timestamp,
+})
+export type WorkTodoNote = z.infer<typeof WorkTodoNoteSchema>
+
 export const WorkTodoCreateSchema = z.strictObject({
   workspaceId: text,
-  title: text,
-  prompt: text,
+  title: z.string().trim().min(1),
+  prompt: z.string().default(""),
+  assigneeKind: WorkTodoAssigneeKindSchema.default("unassigned"),
+  createdByKind: WorkTodoCreatorKindSchema.default("human"),
+  createdByAgentId: text.optional(),
+  sourceChannelId: text.optional(),
+  sourceThreadId: text.optional(),
   agentProfileId: text.optional(),
   isolation: AutomationIsolationSchema,
   status: WorkTodoStatusSchema,
@@ -110,7 +142,7 @@ export const WorkTodoCreateSchema = z.strictObject({
   sourceRef: text.optional(),
   completedAt: timestamp.optional(),
 })
-export type WorkTodoCreate = z.infer<typeof WorkTodoCreateSchema>
+export type WorkTodoCreate = z.input<typeof WorkTodoCreateSchema>
 export const WorkTodoSchema = WorkTodoCreateSchema.extend(generated)
 export type WorkTodo = z.infer<typeof WorkTodoSchema>
 export const WorkTodoPatchSchema = WorkTodoCreateSchema.omit({
@@ -118,6 +150,13 @@ export const WorkTodoPatchSchema = WorkTodoCreateSchema.omit({
 })
   .partial()
   .extend({
+    // Zod applies defaults even inside optional fields. Patches must stay sparse.
+    prompt: z.string().optional(),
+    assigneeKind: WorkTodoAssigneeKindSchema.optional(),
+    createdByKind: WorkTodoCreatorKindSchema.optional(),
+    createdByAgentId: text.nullish(),
+    sourceChannelId: text.nullish(),
+    sourceThreadId: text.nullish(),
     agentProfileId: text.nullish(),
     channelId: text.nullish(),
     threadId: text.nullish(),

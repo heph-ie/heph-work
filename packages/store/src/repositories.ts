@@ -33,6 +33,8 @@ import {
   type WorkTodo,
   type WorkTodoCreate,
   WorkTodoCreateSchema,
+  type WorkTodoNoteCreate,
+  WorkTodoNoteSchema,
   type WorkTodoPatch,
   WorkTodoPatchSchema,
   WorkTodoSchema,
@@ -1443,6 +1445,11 @@ abstract class AutomationTable<
       ["agent_profiles", "agentProfileId" in entity && entity.agentProfileId],
       ["channels", "channelId" in entity && entity.channelId],
       ["worktrees", "worktreeId" in entity && entity.worktreeId],
+      [
+        "agent_profiles",
+        "createdByAgentId" in entity && entity.createdByAgentId,
+      ],
+      ["channels", "sourceChannelId" in entity && entity.sourceChannelId],
     ] as const
     for (const [table, id] of refs) {
       if (
@@ -1453,15 +1460,27 @@ abstract class AutomationTable<
       )
         throw new Error(`Invalid foreign key: ${table} outside workspace`)
     }
-    if ("threadId" in entity && entity.threadId) {
-      const row = this.store
-        .sql("SELECT channel_id FROM threads WHERE id = ? AND workspace_id = ?")
-        .get(entity.threadId, workspaceId)
-      if (!row || (entity.channelId && entity.channelId !== row.channel_id))
-        throw new Error(
-          "Invalid foreign key: thread outside workspace or channel",
-        )
-    }
+    if ("sourceThreadId" in entity && entity.sourceThreadId)
+      this.checkThread(
+        workspaceId,
+        entity.sourceThreadId,
+        entity.sourceChannelId,
+      )
+    if ("threadId" in entity && entity.threadId)
+      this.checkThread(workspaceId, entity.threadId, entity.channelId)
+  }
+  private checkThread(
+    workspaceId: string,
+    threadId: string,
+    channelId?: string,
+  ) {
+    const row = this.store
+      .sql("SELECT channel_id FROM threads WHERE id = ? AND workspace_id = ?")
+      .get(threadId, workspaceId)
+    if (!row || (channelId && channelId !== row.channel_id))
+      throw new Error(
+        "Invalid foreign key: thread outside workspace or channel",
+      )
   }
 }
 
@@ -1527,8 +1546,10 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
   list({
     workspaceId,
     status,
+    assigneeKind,
   }: {
     workspaceId?: string
+    assigneeKind?: WorkTodo["assigneeKind"]
     status?: WorkTodo["status"]
   } = {}) {
     const conditions: string[] = []
@@ -1541,21 +1562,96 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
       conditions.push("status = ?")
       params.push(status)
     }
+    if (assigneeKind !== undefined) {
+      conditions.push("assignee_kind = ?")
+      params.push(assigneeKind)
+    }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""
     return this.select(`${where} ORDER BY created_at, rowid`, ...params)
   }
   create(input: WorkTodoCreate) {
-    return this.save(WorkTodoCreateSchema.parse(input))
+    const assigneeKind =
+      input.assigneeKind ?? (input.agentProfileId ? "agent" : "unassigned")
+    return this.save(
+      WorkTodoCreateSchema.parse({
+        ...input,
+        assigneeKind,
+        agentProfileId:
+          assigneeKind === "agent" ? input.agentProfileId : undefined,
+      }),
+    )
   }
   update(id: string, patch: WorkTodoPatch) {
-    return this.save(WorkTodoPatchSchema.parse(patch), id)
+    const data = WorkTodoPatchSchema.parse(patch)
+    if (data.agentProfileId !== undefined)
+      data.assigneeKind ??= data.agentProfileId ? "agent" : "unassigned"
+    if (data.assigneeKind && data.assigneeKind !== "agent")
+      data.agentProfileId = null
+    return this.save(data, id)
   }
   delete(id: string) {
     return this.remove(id)
   }
+  listNotes(todoId: string) {
+    return this.store
+      .sql(`
+      SELECT id, todo_id AS todoId, author_kind AS authorKind,
+        author_agent_id AS authorAgentId, author_label AS authorLabel,
+        body, created_at AS createdAt
+      FROM work_todo_notes WHERE todo_id = ? ORDER BY created_at, rowid
+    `)
+      .all(todoId)
+      .map(({ authorAgentId, ...row }) =>
+        WorkTodoNoteSchema.parse(
+          authorAgentId === null ? row : { ...row, authorAgentId },
+        ),
+      )
+  }
+  addNote(input: WorkTodoNoteCreate) {
+    const note = WorkTodoNoteSchema.parse({
+      ...input,
+      id: randomUUID(),
+      createdAt: new Date().toISOString(),
+    })
+    const {
+      id,
+      todoId,
+      authorKind,
+      authorAgentId,
+      authorLabel,
+      body,
+      createdAt,
+    } = note
+    const result = this.store
+      .sql(`
+      INSERT INTO work_todo_notes
+        (id, todo_id, author_kind, author_agent_id, author_label, body, created_at)
+      SELECT ?, id, ?, ?, ?, ?, ? FROM work_todos
+      WHERE id = ? AND (? IS NULL OR EXISTS (
+        SELECT 1 FROM agent_profiles
+        WHERE workspace_id = work_todos.workspace_id AND id = ?
+      ))
+    `)
+      .run(
+        id,
+        authorKind,
+        authorAgentId ?? null,
+        authorLabel,
+        body,
+        createdAt,
+        todoId,
+        authorAgentId ?? null,
+        authorAgentId ?? null,
+      )
+    if (!result.changes)
+      throw new Error(
+        "Invalid foreign key: missing todo or author outside workspace",
+      )
+    return note
+  }
   findRunningByThread(threadId: string): WorkTodo | undefined {
     return this.select(
-      "WHERE thread_id = ? AND status = 'running' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+      "WHERE thread_id = ? AND assignee_kind = 'agent' AND status = 'running' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
       threadId,
     )[0]
   }

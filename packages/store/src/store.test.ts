@@ -6,6 +6,8 @@ import type { StoreDomainEvent } from "@heph/protocol"
 import { describe, expect, it } from "vitest"
 import { EffectWorkerPool, openStore } from "./index.js"
 
+import { runMigrations } from "./migrations.js"
+
 function setup() {
   const store = openStore(":memory:")
   const ws = store.workspaces.create({ name: "demo", rootPath: "/tmp/demo" })
@@ -1068,7 +1070,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 7,
+        user_version: 8,
       })
       expect(store.db.prepare("PRAGMA foreign_keys").get()).toEqual({
         foreign_keys: 1,
@@ -1773,7 +1775,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 7,
+        user_version: 8,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
@@ -2893,6 +2895,86 @@ describe("v7 automation persistence", () => {
     expect(store.automationRuns.listByAutomation(automation.id)).toEqual([])
   })
 
+  it("backfills v7 cards with and without an agent", () => {
+    const { store, todo } = fixture()
+    const assigned = store.todos.create(todo)
+    const unassigned = store.todos.create({
+      ...todo,
+      agentProfileId: undefined,
+    })
+    store.db.exec(`
+      DROP TABLE work_todo_notes;
+      DROP INDEX idx_work_todos_assignee;
+      ALTER TABLE work_todos DROP COLUMN assignee_kind;
+      ALTER TABLE work_todos DROP COLUMN created_by_kind;
+      ALTER TABLE work_todos DROP COLUMN created_by_agent_id;
+      ALTER TABLE work_todos DROP COLUMN source_channel_id;
+      ALTER TABLE work_todos DROP COLUMN source_thread_id;
+      PRAGMA user_version = 7;
+    `)
+    runMigrations(store.db)
+    expect(store.todos.list({ assigneeKind: "agent" })).toEqual([assigned])
+    expect(store.todos.list({ assigneeKind: "unassigned" })).toEqual([
+      unassigned,
+    ])
+  })
+
+  it("retains provenance, validates note authors and cascades activity", () => {
+    const { store, todo, ch, ws } = fixture()
+    store.threads.create({ workspaceId: ws.id, channelId: ch.id })
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const task = store.todos.create({
+      ...todo,
+      agentProfileId: undefined,
+      assigneeKind: "human",
+      prompt: undefined,
+      createdByKind: "agent",
+      createdByAgentId: todo.agentProfileId,
+      sourceChannelId: ch.id,
+      sourceThreadId: thread.id,
+    })
+    expect(task.prompt).toBe("")
+    expect(store.todos.update(task.id, { status: "running" })).toMatchObject({
+      ...task,
+      updatedAt: expect.any(String),
+      status: "running",
+    })
+    const human = store.todos.addNote({
+      todoId: task.id,
+      authorKind: "human",
+      authorLabel: "Me",
+      body: "Please review",
+    })
+    const note = {
+      todoId: task.id,
+      authorKind: "agent",
+      authorLabel: "Claude",
+      authorAgentId: todo.agentProfileId,
+      body: "Reviewed",
+    } as const
+    const agent = store.todos.addNote(note)
+    const other = store.workspaces.create({
+      name: "other",
+      rootPath: "/tmp/other",
+    })
+    const foreign = store.agents.create({
+      workspaceId: other.id,
+      name: "remote",
+      providerId: "codex",
+    })
+    expect(() =>
+      store.todos.addNote({ ...note, authorAgentId: foreign.id }),
+    ).toThrow(/outside workspace/)
+    expect(store.todos.listNotes(task.id)).toEqual([human, agent])
+    store.threads.delete(thread.id)
+    expect(store.todos.get(task.id)?.sourceThreadId).toBeUndefined()
+    store.todos.delete(task.id)
+    expect(store.todos.listNotes(task.id)).toEqual([])
+  })
+
   it("filters to-dos and detaches deleted threads before workspace deletion", () => {
     const { store, ws, ch, automation, run, todo } = fixture()
     const backlog = store.todos.create(todo)
@@ -2932,6 +3014,22 @@ describe("v7 automation persistence", () => {
     expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
   })
 
+  it("clears stale agent references when transferring ownership", () => {
+    const { store, todo } = fixture()
+    const task = store.todos.create({ ...todo, assigneeKind: "human" })
+    expect(task.agentProfileId).toBeUndefined()
+    expect(
+      store.todos.update(task.id, { agentProfileId: todo.agentProfileId }),
+    ).toMatchObject({
+      assigneeKind: "agent",
+      agentProfileId: todo.agentProfileId,
+    })
+    expect(
+      store.todos.update(task.id, { assigneeKind: "unassigned" })
+        .agentProfileId,
+    ).toBeUndefined()
+  })
+
   it("protects required agents but clears optional todo assignments", () => {
     const { store, ws, automation, todo } = fixture()
     const agent = store.agents.create({
@@ -2948,6 +3046,8 @@ describe("v7 automation persistence", () => {
     store.agents.remove(agent.id)
     expect(store.todos.get(task.id)).toEqual({
       ...task,
+      updatedAt: expect.any(String),
+      assigneeKind: "unassigned",
       agentProfileId: undefined,
     })
   })
@@ -2971,6 +3071,9 @@ describe("v7 automation persistence", () => {
       "channelId",
       "threadId",
       "agentProfileId",
+      "createdByAgentId",
+      "sourceChannelId",
+      "sourceThreadId",
       "worktreeId",
     ]) {
       expect(() => store.todos.create({ ...todo, [field]: "missing" })).toThrow(

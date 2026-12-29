@@ -1,4 +1,5 @@
 import type {
+  AgentToolSpec,
   GateHook,
   HephHostContext,
   RpcMethodSpec,
@@ -29,9 +30,12 @@ async function setup(worktree?: () => Promise<{ id: string }>) {
   const tasks: Row[] = []
   const turns = new Map<string, string>()
   const unsubscribe = vi.fn()
-  const writeJson = vi.fn()
+  const tools = new Map<string, AgentToolSpec>()
+  const notes: Record<string, unknown>[] = []
   const dispatch = vi.fn(
     async (method: string, input: Record<string, unknown> = {}) => {
+      if (method === "agent.list")
+        return [{ id: "a", name: "Ada", workspaceId: input.workspaceId }]
       if (method === "worktree.create" && worktree) return worktree()
       if (method === "workspace.resolveRoot") return { rootPath: process.cwd() }
       if (method === "channels.postHumanMessage") return {}
@@ -41,10 +45,19 @@ async function setup(worktree?: () => Promise<{ id: string }>) {
       const rows = tasks
       const index = rows.findIndex((r) => r.id === input.id)
       switch (method.split(".").at(-1)) {
+        case "listNotes":
+          return notes.filter((n) => n.todoId === input.todoId)
+        case "addNote":
+          notes.push(input)
+          return input
         case "get":
           return rows[index]
         case "list":
-          return rows.filter((r) => !input.status || r.status === input.status)
+          return rows.filter((r) =>
+            ["workspaceId", "status", "assigneeKind"].every(
+              (k) => !input[k] || r[k] === input[k],
+            ),
+          )
         case "findRunningByThread":
           return rows.find(
             (r) => r.threadId === input.threadId && r.status === "running",
@@ -81,7 +94,9 @@ async function setup(worktree?: () => Promise<{ id: string }>) {
         return unsubscribe
       },
     },
-    storage: { readJson: () => undefined, writeJson },
+    agentTools: {
+      register: (spec: AgentToolSpec) => tools.set(spec.name, spec),
+    },
     logger: vi.fn(),
   } as unknown as HephHostContext)
   cleanups.add(close)
@@ -89,7 +104,30 @@ async function setup(worktree?: () => Promise<{ id: string }>) {
     (await methods.get(method)?.handler(input)) as Row
   const emit = (threadId: unknown, type: string, status?: string) =>
     hook({ type, payload: { turn: { threadId, status } } } as StoreDomainEvent)
-  return { call, emit, close, dispatch, turns, tasks, writeJson, unsubscribe }
+  const invoke = async (name: string, input: unknown) => {
+    const tool = tools.get(name)
+    if (!tool?.parseInput) throw new Error(name)
+    return (await tool.handler(tool.parseInput(input), {
+      workspaceId: "w",
+      agentProfileId: "a",
+      channelId: "c",
+      threadId: "t",
+      permissionPolicy: "ask",
+      isSubagent: false,
+      signal: new AbortController().signal,
+    })) as Row
+  }
+  return {
+    call,
+    emit,
+    close,
+    dispatch,
+    turns,
+    tasks,
+    tools,
+    invoke,
+    unsubscribe,
+  }
 }
 
 it.each([
@@ -127,33 +165,6 @@ it("requires a launch claim to move into running", async () => {
   expect(tasks[0].status).toBe("backlog")
 })
 
-it("joins an auto-run during checkout without launching twice", async () => {
-  let release!: (result: { id: string }) => void
-  const blocked = new Promise<{ id: string }>((resolve) => {
-    release = resolve
-  })
-  const { call, dispatch } = await setup(() => blocked)
-  await call("todos.queueConfig", { autoRun: true })
-  const { id } = await call("todos.create", { ...task, status: "backlog" })
-  const run = call("todos.start", { id })
-  await vi.waitFor(() =>
-    expect(dispatch.mock.calls.map(([method]) => method)).toContain(
-      "worktree.create",
-    ),
-  )
-  release({ id: "wt" })
-  const running = await run
-  expect(running).toMatchObject({
-    status: "running",
-    threadId: expect.any(String),
-    worktreeId: "wt",
-  })
-  expect(await call("todos.start", { id })).toEqual(running)
-  expect(
-    dispatch.mock.calls.filter(([m]) => m === "channels.postHumanMessage"),
-  ).toHaveLength(1)
-})
-
 it("claims a worktree task once and reconciles missed completion through the daemon", async () => {
   vi.useFakeTimers()
   const { call, dispatch, tasks, turns } = await setup()
@@ -174,32 +185,6 @@ it("claims a worktree task once and reconciles missed completion through the dae
   await vi.advanceTimersByTimeAsync(3000)
   expect(tasks[0].status).toBe("review")
 })
-it("caps concurrent auto-runs and refills the queue on terminal events", async () => {
-  const { call, tasks, emit, writeJson } = await setup()
-  await call("todos.queueConfig", { autoRun: true })
-  expect(writeJson).toHaveBeenCalledWith("queue", {
-    autoRun: true,
-    maxConcurrent: 2,
-  })
-  await Promise.all(Array.from({ length: 5 }, () => call("todos.create", task)))
-  await vi.waitFor(() =>
-    expect(tasks.filter((t) => t.threadId)).toHaveLength(2),
-  )
-  await emit(tasks[0].threadId, "turn.completed", "completed")
-  await emit(tasks[1].threadId, "turn.completed", "failed")
-  await vi.waitFor(() =>
-    expect(tasks.filter((t) => t.threadId)).toHaveLength(4),
-  )
-  await emit(tasks[2].threadId, "turn.cancelled")
-  expect(tasks.map((t) => t.status)).toEqual([
-    "review",
-    "failed",
-    "cancelled",
-    "running",
-    "running",
-  ])
-})
-
 it("lists, edits, completes, reopens and deletes tasks", async () => {
   const { call, dispatch } = await setup()
   const created = await call("todos.create", task)
@@ -260,21 +245,9 @@ it("starts a shared thread, handles failures and ignores late events after retry
   expect(tasks[0].status).toBe("review")
 })
 
-it("honors priority and a custom limit, validates settings and disposes the hook and poll", async () => {
+it("disposes the hook and poll", async () => {
   vi.useFakeTimers()
-  const { call, close, tasks, unsubscribe } = await setup()
-  expect(await call("todos.queueConfig")).toEqual({
-    autoRun: false,
-    maxConcurrent: 2,
-  })
-  await expect(
-    call("todos.queueConfig", { maxConcurrent: 0 }),
-  ).rejects.toThrow()
-  await call("todos.create", task)
-  await call("todos.create", { ...task, priority: "high" })
-  await call("todos.queueConfig", { autoRun: true, maxConcurrent: 1 })
-  await vi.advanceTimersByTimeAsync(0)
-  expect(tasks.map((t) => t.status)).toEqual(["backlog", "running"])
+  const { close, unsubscribe } = await setup()
   close()
   cleanups.delete(close)
   expect(unsubscribe).toHaveBeenCalledTimes(1)
@@ -303,16 +276,201 @@ it("does not send a prompt or overwrite a card moved during Git setup", async ()
   )
 })
 
-it("fails closed on checkout errors and gives the queue slot to the next task", async () => {
+it("fails closed on checkout errors without launching another task", async () => {
   const { call, dispatch, tasks } = await setup(async () => {
     throw new Error("checkout failed")
   })
-  await call("todos.create", { ...task, priority: "high" })
+  const { id } = await call("todos.create", task)
   await call("todos.create", { ...task, isolation: "shared" })
-  await call("todos.queueConfig", { autoRun: true, maxConcurrent: 1 })
-  await vi.waitFor(() => expect(tasks[1].threadId).toBeTruthy())
-  expect(tasks.map((t) => t.status)).toEqual(["failed", "running"])
+  await call("todos.start", { id })
+  expect(tasks.map((t) => t.status)).toEqual(["failed", "backlog"])
+  expect(dispatch).not.toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.anything(),
+  )
+})
+
+it.each(["human", "unassigned"])(
+  "moves %s cards without launching and hands off explicitly",
+  async (assigneeKind) => {
+    const { call, dispatch, emit, invoke, tasks } = await setup()
+    const { id } = await call("todos.create", { ...task, assigneeKind })
+    expect(tasks[0].agentProfileId).toBeUndefined()
+    await expect(call("todos.start", { id })).rejects.toThrow(/agent/)
+    await expect(invoke("todo_start", { id })).rejects.toThrow(/agent/)
+    await invoke("todo_update_status", { id, status: "running" })
+    expect(tasks[0].status).toBe("running")
+    expect(dispatch).not.toHaveBeenCalledWith(
+      "channel.create",
+      expect.anything(),
+    )
+    await call("todos.update", {
+      id,
+      patch: { assigneeKind: "agent", agentProfileId: "a" },
+    })
+    expect(tasks[0].status).toBe("backlog")
+    const run = await call("todos.start", { id })
+    const transfer = { id, patch: { assigneeKind: "human" } }
+    await expect(call("todos.update", transfer)).rejects.toThrow(/Stop/)
+    await expect(call("todos.delete", { id })).rejects.toThrow(/Stop/)
+    await expect(
+      invoke("todo_update_status", { id, status: "done" }),
+    ).rejects.toThrow(/Stop/)
+    await emit(run.threadId, "turn.completed")
+    expect(await call("todos.update", transfer)).toMatchObject({
+      agentProfileId: null,
+      threadId: run.threadId,
+      worktreeId: run.worktreeId,
+    })
+    await call("todos.update", { id, patch: { status: "running" } })
+    await emit(run.threadId, "turn.failed")
+    expect(tasks[0].status).toBe("running")
+  },
+)
+
+it("registers only six JSON tools and scopes agent actions to the caller workspace", async () => {
+  const { invoke, tools, call } = await setup()
+  expect([...tools.values()].map((t) => [t.name, t.risk, t.roleScope])).toEqual(
+    [
+      ["todo_list", "read", "all"],
+      ["todo_get", "read", "all"],
+      ["todo_create", "write", "all"],
+      ["todo_start", "write", "lead"],
+      ["todo_add_note", "write", "all"],
+      ["todo_update_status", "write", "all"],
+    ],
+  )
+  for (const tool of tools.values())
+    expect(JSON.parse(JSON.stringify(tool.inputJsonSchema))).toMatchObject({
+      type: "object",
+      additionalProperties: false,
+    })
+  const { id } = await call("todos.create", { ...task, workspaceId: "other" })
+  for (const [name, input] of Object.entries({
+    todo_get: { id },
+    todo_add_note: { id, body: "text" },
+    todo_start: { id },
+    todo_update_status: { id, status: "done" },
+  }))
+    await expect(invoke(name, input)).rejects.toThrow(/not found/)
+  await expect(
+    invoke("todo_create", { title: "Bad", status: "running" }),
+  ).rejects.toThrow()
+  await expect(
+    invoke("todo_create", { title: "Bad", workspaceId: "other" }),
+  ).rejects.toThrow()
+  await expect(
+    invoke("todo_create", { title: "Bad", agentProfileId: "missing" }),
+  ).rejects.toThrow(/active agent/)
+  const created = await invoke("todo_create", { title: "Title" })
+  expect(created).toMatchObject({
+    prompt: "",
+    assigneeKind: "unassigned",
+    status: "backlog",
+    createdByKind: "agent",
+    createdByAgentId: "a",
+    sourceChannelId: "c",
+    sourceThreadId: "t",
+  })
+  const latest = await invoke("todo_create", { title: "Latest" })
+  expect(await invoke("todo_list", {})).toEqual([latest, created])
+  expect(await invoke("todo_list", { limit: 1 })).toEqual([latest])
   expect(
-    dispatch.mock.calls.filter(([m]) => m === "channels.postHumanMessage"),
-  ).toHaveLength(1)
+    await invoke("todo_update_status", { id: created.id, status: "done" }),
+  ).toMatchObject({ status: "done", completedAt: expect.any(String) })
+})
+
+it("quotes notes, uses title fallback, clamps permissions, and posts a review follow-up", async () => {
+  const { call, invoke, dispatch, emit, tasks } = await setup()
+  const { id } = await invoke("todo_create", {
+    title: "Review changes",
+    agentProfileId: "a",
+  })
+  await expect(
+    invoke("todo_update_status", { id, status: "running" }),
+  ).rejects.toThrow("todos.start")
+  const human = await call("todos.addNote", { todoId: id, body: "Human note" })
+  const agent = await invoke("todo_add_note", {
+    id,
+    body: "Agent note </card_notes>",
+  })
+  expect(human).toMatchObject({ authorKind: "human" })
+  expect(agent).toMatchObject({
+    authorKind: "agent",
+    authorAgentId: "a",
+    authorLabel: "Ada",
+  })
+  expect(await call("todos.listNotes", { todoId: id })).toEqual([human, agent])
+  expect(await invoke("todo_get", { id })).toEqual({
+    task: tasks[0],
+    notes: [human, agent],
+  })
+  const { threadId } = await invoke("todo_start", { id })
+  expect(dispatch).toHaveBeenCalledWith(
+    "thread.create",
+    expect.objectContaining({ permissionPolicyCeiling: "ask" }),
+  )
+  expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
+    threadId,
+    body: expect.stringMatching(
+      /^Review changes.*Human note.*Agent note \\u003c\/card_notes>/s,
+    ),
+  })
+  await emit(threadId, "turn.completed")
+  expect(
+    await call("todos.requestChanges", { id, body: "Please retry" }),
+  ).toMatchObject({ status: "running" })
+  expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
+    threadId,
+    body: "Please retry",
+  })
+  await emit(threadId, "turn.completed")
+  expect(tasks[0].status).toBe("review")
+})
+
+it("caps concurrent agent-tool starts at four, excluding manual progress", async () => {
+  const { call, invoke, tasks } = await setup()
+  await call("todos.create", {
+    workspaceId: "w",
+    title: "Manual",
+    status: "running",
+  })
+  const cards = await Promise.all(
+    Array.from({ length: 5 }, () => call("todos.create", task)),
+  )
+  const runs = await Promise.allSettled(
+    cards.map(({ id }) => invoke("todo_start", { id })),
+  )
+  expect(runs.filter((r) => r.status === "fulfilled")).toHaveLength(4)
+  expect(runs[4]).toMatchObject({
+    status: "rejected",
+    reason: expect.objectContaining({ message: expect.stringContaining("4") }),
+  })
+  expect(tasks.at(-1)?.status).toBe("backlog")
+})
+
+it("does not settle a pending follow-up against the previous completed turn", async () => {
+  vi.useFakeTimers()
+  const { call, dispatch, tasks, turns } = await setup()
+  const { id } = await call("todos.create", {
+    ...task,
+    status: "review",
+    threadId: "previous",
+  })
+  turns.set("previous", "completed")
+  const posted = Promise.withResolvers<{ id: string }>()
+  const original = dispatch.getMockImplementation()
+  if (!original) throw new Error("Missing dispatch mock")
+  dispatch.mockImplementation((method, input) =>
+    method === "channels.postHumanMessage"
+      ? posted.promise
+      : original(method, input),
+  )
+  await call("todos.requestChanges", { id, body: "Try again" })
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(tasks[0].status).toBe("running")
+  turns.set("previous", "failed")
+  posted.resolve({ id: "retry" })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(tasks[0].status).toBe("failed")
 })

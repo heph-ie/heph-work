@@ -260,6 +260,8 @@ it("persists enqueue separately, schedules a backlog task and clears the overrid
     isolation: "shared",
     priority: "normal",
     status: "backlog",
+    createdByKind: "automation",
+    assigneeKind: "agent",
     sourceRef: `automation:${id}`,
   })
   expect(runs).toMatchObject([

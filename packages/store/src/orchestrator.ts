@@ -1418,6 +1418,9 @@ export class Orchestrator {
             `cannot remove agent ${agent.name} because it is referenced by ${refs.join(", ")} — use archive instead`,
           )
         }
+        this.sql(
+          "UPDATE work_todos SET assignee_kind = 'unassigned', updated_at = ? WHERE agent_profile_id = ?",
+        ).run(new Date().toISOString(), agent.id)
         this.sql("DELETE FROM agent_profiles WHERE id = ?").run(agent.id)
         return {
           value: agent,

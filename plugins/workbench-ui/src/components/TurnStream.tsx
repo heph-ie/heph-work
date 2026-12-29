@@ -719,7 +719,10 @@ function ResultCards({
   )
 }
 
+type MessageAction = (body: string) => ReactNode
+
 function AssistantRow({
+  renderMessageAction,
   gates,
   markdownOptions,
   message,
@@ -737,6 +740,7 @@ function AssistantRow({
   latestCompleted = false,
   disclosure,
 }: {
+  renderMessageAction?: MessageAction
   gates: readonly DecisionGate[]
   markdownOptions: MarkdownOptions
   turnEvents: readonly TurnEvent[]
@@ -956,6 +960,7 @@ function AssistantRow({
           className={`-ml-1.5 mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-muted transition-opacity duration-150 motion-reduce:transition-none ${latest || latestCompleted || triggerMessage ? "opacity-100" : "opacity-0 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100"}`}
         >
           {body && <CopyMessage id={id} body={body} />}
+          {body.trim() && renderMessageAction?.(body)}
           <time dateTime={createdAt}>
             {formatClockTime(createdAt, preferences.timeFormat)}
           </time>
@@ -1070,11 +1075,13 @@ function hasLongHumanProse(body: string): boolean {
 }
 
 function HumanMessageRow({
+  renderMessageAction,
   markdownOptions,
   artifacts,
   message,
   agents,
 }: {
+  renderMessageAction?: MessageAction
   markdownOptions: MarkdownOptions
   artifacts: readonly ArtifactRef[]
 
@@ -1137,6 +1144,7 @@ function HumanMessageRow({
         </div>
         <div className="mt-1 flex items-center justify-end gap-1.5 text-[11.5px] text-ink-muted opacity-0 transition-opacity duration-150 group-hover/human:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
           <CopyMessage id={message.id} body={message.body} />
+          {message.body.trim() && renderMessageAction?.(message.body)}
           <time dateTime={message.createdAt}>
             {formatClockTime(message.createdAt, preferences.timeFormat)}
           </time>
@@ -1555,6 +1563,7 @@ function projectTimeline(
  * strips, and permission history inside tool traces.
  */
 export function TurnStream({
+  renderMessageAction,
   threadId,
   gates: suppliedGates,
   leadAgentId,
@@ -1564,6 +1573,7 @@ export function TurnStream({
   worktreePath,
   compact = false,
 }: {
+  renderMessageAction?: MessageAction
   threadId: string
   gates?: readonly DecisionGate[]
   leadAgentId?: string
@@ -2123,6 +2133,7 @@ export function TurnStream({
                       key={anchoredTurn.id}
                     >
                       <AssistantRow
+                        renderMessageAction={renderMessageAction}
                         disclosure={disclosure}
                         latest={latestAssistant === anchoredTurn}
                         latestCompleted={
@@ -2228,6 +2239,7 @@ export function TurnStream({
                 <div data-entry-key={message.id}>
                   {message.authorType === "human" ? (
                     <HumanMessageRow
+                      renderMessageAction={renderMessageAction}
                       artifacts={artifacts}
                       markdownOptions={markdownOptions}
                       agents={agents}
@@ -2277,6 +2289,7 @@ export function TurnStream({
                 />
               ) : null}
               <AssistantRow
+                renderMessageAction={renderMessageAction}
                 messageById={messageById}
                 disclosure={disclosure}
                 latest={latestAssistant === message}
@@ -2317,6 +2330,7 @@ export function TurnStream({
               key={turn.id}
             >
               <AssistantRow
+                renderMessageAction={renderMessageAction}
                 disclosure={disclosure}
                 latest={latestAssistant === turn}
                 latestCompleted={turn.id === latestCompletedTurnId}

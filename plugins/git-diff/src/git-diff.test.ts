@@ -36,6 +36,7 @@ async function fixture() {
   const methods = new Map<string, RpcMethodSpec>()
   register({
     locks,
+    agentTools: { register: vi.fn() },
     rpc: {
       register(spec: RpcMethodSpec) {
         methods.set(spec.method, spec)

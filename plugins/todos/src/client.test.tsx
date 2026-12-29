@@ -15,6 +15,8 @@ import register from "./client.js"
 const task: WorkTodo = {
   workspaceId: "project",
   agentProfileId: "agent",
+  assigneeKind: "agent",
+  createdByKind: "human",
   id: "todo",
   title: "Triage",
   prompt: "Check issues",
@@ -61,7 +63,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
   }
   const responses: Record<string, unknown> = {
     "todos.list": rows,
-    "todos.queueConfig": { autoRun: false, maxConcurrent: 2 },
+    "todos.listNotes": [],
     "todos.create": task,
     "todos.start": { ...task, ...thread, status: "running" },
     "todos.update": { ...task, ...thread, status: "done" },
@@ -70,8 +72,10 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
     async (method: string, _params?: unknown) => responses[method],
   )
   const openThread = vi.fn()
+  const openTab = vi.fn()
   const show = vi.fn()
   const subscribe = () => () => {}
+  const actions = new Map<string, (payload: unknown) => unknown>()
   await register({
     ui: {
       register<K extends keyof typeof slots>(
@@ -86,7 +90,8 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
     workbench: { getSnapshot: () => snapshot, subscribe },
     events: { subscribe },
     nav: { openThread },
-    actions: { invoke: vi.fn() },
+    inspector: { openTab },
+    actions: { invoke: vi.fn(), register: actions.set.bind(actions) },
     toast: { show },
     rpc: { call },
   } as unknown as HephClientContext)
@@ -100,7 +105,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
       container.remove()
     }
   })
-  return { slots, responses, call, openThread, show }
+  return { actions, slots, responses, call, openThread, openTab, show }
 }
 
 function select(name: string, choice: string) {
@@ -210,6 +215,7 @@ it("creates from the empty board on Cmd+Enter, ignoring CJK composition in both 
   )
   fireEvent.click(screen.getAllByRole("button", { name: "New task" })[0])
   const dialog = within(screen.getByRole("dialog"))
+  select("Assignee", "Casey")
   const title = dialog.getByRole("textbox", { name: "Title" })
   const prompt = dialog.getByRole("textbox", { name: "Description" })
   fireEvent.change(title, { target: { value: task.title } })
@@ -240,6 +246,7 @@ it("creates from the empty board on Cmd+Enter, ignoring CJK composition in both 
       title: task.title,
       prompt: task.prompt,
       workspaceId: task.workspaceId,
+      assigneeKind: "agent",
       agentProfileId: task.agentProfileId,
       isolation: task.isolation,
       priority: task.priority,
@@ -274,6 +281,7 @@ it("edits title and priority without changing workspace or status", async () => 
       title,
       priority: "high",
       prompt: task.prompt,
+      assigneeKind: "agent",
       agentProfileId: task.agentProfileId,
       isolation: task.isolation,
     },
@@ -308,14 +316,87 @@ it("requires an in-app confirmation before deleting", async () => {
   expect(confirm).not.toHaveBeenCalled()
 })
 
-it("changes auto-run without overriding the concurrency limit", async () => {
-  const { call, responses } = await fixture()
-  responses["todos.queueConfig"] = { autoRun: true, maxConcurrent: 2 }
-  fireEvent.click(
-    screen.getByRole("switch", { name: "Auto-run", checked: false }),
+it.each(["human", "unassigned"] as const)(
+  "moves %s cards without launching a turn",
+  async (assigneeKind) => {
+    const manual = {
+      ...task,
+      id: "manual",
+      title: "Plan",
+      prompt: "",
+      agentProfileId: undefined,
+      assigneeKind,
+      sourceChannelId: "source",
+      sourceThreadId: "origin",
+      createdByKind: "agent" as const,
+      createdByAgentId: "agent",
+    }
+    const { call, openThread } = await fixture([task, manual])
+    fireEvent.click(
+      screen.getByText(assigneeKind === "human" ? "Mine" : "Unassigned"),
+    )
+    expect(screen.queryByText(task.title)).toBeNull()
+    const card = screen.getByRole("article")
+    expect(card.querySelector("p")).toBeNull()
+    within(card).getByText("by Casey")
+    expect(within(card).queryByRole("button", { name: "Run" })).toBeNull()
+    fireEvent.click(within(card).getByRole("button", { name: "Open thread" }))
+    await waitFor(() =>
+      expect(openThread).toHaveBeenCalledWith("source", "origin"),
+    )
+    fireEvent.dragStart(card, { dataTransfer: { setData: vi.fn() } })
+    fireEvent.drop(column("IN PROGRESS"))
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("todos.update", {
+        id: "manual",
+        patch: { status: "running" },
+      }),
+    )
+    expect(call).not.toHaveBeenCalledWith("todos.start", expect.anything())
+    fireEvent.click(screen.getByText("Agents"))
+    screen.getByText(task.title)
+  },
+)
+
+it("opens a chat draft with provenance and allows a title-only task", async () => {
+  const { actions, call } = await fixture([])
+  const draft = {
+    title: "From chat",
+    prompt: "Details",
+    workspaceId: "other",
+    sourceChannelId: "source",
+    sourceThreadId: "origin",
+  }
+  await act(async () => {
+    actions.get("todos.openCreateModal")?.(draft)
+  })
+  screen.getByDisplayValue(draft.title)
+  fireEvent.change(screen.getByDisplayValue(draft.prompt), {
+    target: { value: "" },
+  })
+  expect(screen.queryByRole("switch", { name: "Worktree" })).toBeNull()
+  select("Assignee", "Me")
+  fireEvent.click(screen.getByRole("button", { name: /^Create task/ }))
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "todos.create",
+      expect.objectContaining({ ...draft, prompt: "", assigneeKind: "human" }),
+    ),
   )
-  await screen.findByRole("switch", { checked: true })
-  expect(call).toHaveBeenCalledWith("todos.queueConfig", { autoRun: true })
+})
+
+it("retains Me across projects and clears the previous project's agent", async () => {
+  await fixture([])
+  fireEvent.click(screen.getByText("New task"))
+  select("Assignee", "Me")
+  select("Project", "Research")
+  const assignee = screen.getByRole("combobox", { name: "Assignee" })
+  expect(assignee.textContent).toBe("Me")
+  select("Assignee", "Morgan")
+  screen.getByRole("switch", { name: "Worktree" })
+  select("Project", "Example")
+  expect(assignee.textContent).toBe("Unassigned")
+  expect(screen.queryByRole("switch", { name: "Worktree" })).toBeNull()
 })
 
 it("sorts within lanes and counts active workspace, priority and agent filters", async () => {
@@ -333,7 +414,8 @@ it("sorts within lanes and counts active workspace, priority and agent filters",
     {
       ...task,
       id: "unassigned",
-      title: "Unassigned",
+      title: "No owner",
+      assigneeKind: "unassigned",
       agentProfileId: undefined,
     },
   ])
@@ -347,7 +429,7 @@ it("sorts within lanes and counts active workspace, priority and agent filters",
   select("Workspace", "Example")
   expect(screen.queryByText("Other workspace")).toBeNull()
   select("Agent", "Casey")
-  expect(screen.queryByText("Unassigned")).toBeNull()
+  expect(screen.queryByText("No owner")).toBeNull()
   select("Priority", "Normal")
   screen.getByRole("button", { name: /Filter\s*3/ })
   screen.getByRole("tab", { name: /All tasks\s*1/ })
@@ -390,6 +472,7 @@ it.each([
       }),
     )
     const dialog = within(screen.getByRole("dialog", { name: /Create task/ }))
+    select("Assignee", "Casey")
     dialog.getByText(`Goes to the ${label} column`)
     expect(dialog.getByRole("combobox", { name: "Status" }).textContent).toBe(
       label,
@@ -436,7 +519,7 @@ it("updates the destination and keeps metadata for another task in the split edi
   select("Status", "In Review")
   editor.getByText("Goes to the In Review column")
   select("Project", "Research")
-  fireEvent.click(editor.getByRole("combobox", { name: "Agent" }))
+  fireEvent.click(editor.getByRole("combobox", { name: "Assignee" }))
   expect(screen.queryByRole("option", { name: "Casey" })).toBeNull()
   expect(screen.queryByRole("option", { name: "Retired" })).toBeNull()
   fireEvent.click(screen.getByRole("option", { name: "Morgan" }))
@@ -465,6 +548,7 @@ it("updates the destination and keeps metadata for another task in the split edi
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
   const metadata = {
     workspaceId: "other",
+    assigneeKind: "agent",
     agentProfileId: "peer",
     priority: "high",
     status: "review",
@@ -486,6 +570,7 @@ it("refreshes the committed task and reports a failed start without resubmitting
   fireEvent.click(
     screen.getByRole("button", { name: "Add task to IN PROGRESS" }),
   )
+  select("Assignee", "Casey")
   fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
     target: { value: task.title },
   })
@@ -499,4 +584,113 @@ it("refreshes the committed task and reports a failed start without resubmitting
   expect(
     call.mock.calls.filter(([method]) => method === "todos.create"),
   ).toHaveLength(1)
+})
+
+it("loads delivery stats on demand, confirms a merge and opens the bound diff", async () => {
+  const worktreeId = "tree"
+  const worktreePath = "/example/feature"
+  const { call, responses, openTab } = await fixture([
+    { ...review, worktreeId },
+  ])
+  responses["worktree.status"] = {
+    isGit: true,
+    activeTurns: 0,
+    dirty: false,
+    branch: "feature",
+    path: worktreePath,
+  }
+  responses["worktree.diff"] =
+    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n-old\n+new\n+more"
+  responses["worktree.merge"] = { ok: true }
+  expect(call).not.toHaveBeenCalledWith("worktree.status", { worktreeId })
+  fireEvent.click(screen.getByText(task.title))
+  const dialog = within(screen.getByRole("dialog"))
+  await dialog.findByText("+2 / -1 · 1 file")
+  expect(call).toHaveBeenCalledWith("worktree.status", { worktreeId })
+  expect(call).toHaveBeenCalledWith("worktree.diff", { worktreePath })
+  fireEvent.click(dialog.getByText("Merge"))
+  expect(call).not.toHaveBeenCalledWith("worktree.merge", expect.anything())
+  fireEvent.click(dialog.getByText("Confirm merge"))
+  await dialog.findByText("Merge")
+  expect(call).toHaveBeenCalledWith("worktree.merge", { worktreePath })
+  fireEvent.click(dialog.getByText("View Diff"))
+  expect(openTab).toHaveBeenCalledWith("diff", {
+    ...thread,
+    workspaceId: task.workspaceId,
+    worktreePath,
+  })
+})
+
+it("shows notes, guards composition and transfers ownership without dropping the origin", async () => {
+  const source = { sourceChannelId: "source", sourceThreadId: "origin" }
+  const { call, responses, openThread } = await fixture([
+    { ...review, ...source },
+  ])
+  const note = {
+    id: "1",
+    authorKind: "agent",
+    authorLabel: "Casey",
+    body: "Ready",
+    createdAt: task.createdAt,
+  }
+  responses["todos.listNotes"] = [note]
+  fireEvent.click(screen.getByText(task.title))
+  const dialog = within(screen.getByRole("dialog"))
+  await dialog.findByText("Ready")
+  const input = dialog.getByRole("textbox", { name: "Add a note" })
+  expect(input.getAttribute("placeholder")).toBe(
+    "Add a progress note or review comment...",
+  )
+  dialog.getByRole("button", { name: "Post" })
+  fireEvent.change(input, { target: { value: "  已阅 " } })
+  for (const signal of [
+    { isComposing: true },
+    { keyCode: 229 },
+    { key: "Process" },
+  ])
+    fireEvent.keyDown(input, { key: "Enter", ...signal })
+  expect(call).not.toHaveBeenCalledWith("todos.addNote", expect.anything())
+  responses["todos.listNotes"] = [
+    note,
+    { ...note, id: "2", authorKind: "human", body: "已阅" },
+  ]
+  fireEvent.keyDown(input, { key: "Enter", metaKey: true })
+  await dialog.findByText("已阅")
+  expect(call).toHaveBeenCalledWith("todos.addNote", {
+    todoId: task.id,
+    body: "已阅",
+  })
+  responses["todos.list"] = [
+    { ...review, ...source, assigneeKind: "human", agentProfileId: undefined },
+  ]
+  select("Assignee", "Me")
+  await waitFor(() => expect(dialog.queryByText("Run")).toBeNull())
+  expect(call).toHaveBeenCalledWith("todos.update", {
+    id: task.id,
+    patch: { assigneeKind: "human", agentProfileId: null },
+  })
+  dialog.getByText("Open thread")
+  fireEvent.click(dialog.getByText("From thread"))
+  await waitFor(() =>
+    expect(openThread).toHaveBeenCalledWith("source", "origin"),
+  )
+})
+
+it("requests a follow-up and locks assignment until the turn settles", async () => {
+  const { call, responses } = await fixture([review])
+  fireEvent.click(screen.getByText(task.title))
+  const dialog = within(screen.getByRole("dialog"))
+  const input = dialog.getByRole("textbox", { name: "Request changes" })
+  fireEvent.change(input, { target: { value: "Fix tests" } })
+  responses["todos.list"] = [{ ...review, status: "running" }]
+  fireEvent.keyDown(input, { key: "Enter" })
+  await waitFor(() => expect(dialog.queryByText("Request changes")).toBeNull())
+  expect(call).toHaveBeenCalledWith("todos.requestChanges", {
+    id: task.id,
+    body: "Fix tests",
+  })
+  expect(
+    dialog.getByRole("combobox", { name: "Assignee" }).hasAttribute("disabled"),
+  ).toBe(true)
+  expect(dialog.queryByText("Mark done")).toBeNull()
 })

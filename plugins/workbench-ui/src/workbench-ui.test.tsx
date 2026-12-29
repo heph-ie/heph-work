@@ -884,6 +884,38 @@ describe("composer actions", () => {
 })
 
 describe("DM view", () => {
+  it("offers message tasks only with the board action and passes the source thread", () => {
+    const stores = createWorkbenchStores()
+    seedStores(stores)
+    const { ui } = createClientKernel(stores)
+    const nav = new NavService(stores)
+    const client = mockClient()
+    const view = () => (
+      <AppProvider client={client} nav={nav} stores={stores} ui={ui}>
+        <ChannelThreadView channelId="ch_1" threadId="th_1" />
+      </AppProvider>
+    )
+    const { rerender } = render(view())
+    expect(screen.queryByLabelText(en.createTask)).toBeNull()
+    const open = vi.fn()
+    ui.actions.register("todos.openCreateModal", open)
+    rerender(view())
+    const buttons = screen.getAllByLabelText(en.createTask)
+    expect(buttons).toHaveLength(2)
+    fireEvent.click(
+      within(screen.getByTestId("human-msg-msg_1")).getByLabelText(
+        en.createTask,
+      ),
+    )
+    expect(open).toHaveBeenCalledWith({
+      title: "please fix the bug",
+      prompt: "please fix the bug",
+      workspaceId: "ws_1",
+      sourceChannelId: "ch_1",
+      sourceThreadId: "th_1",
+    })
+  })
+
   it("renders tool traces, the inspector toggle and the stop button", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, {

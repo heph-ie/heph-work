@@ -316,6 +316,7 @@ export const zhCN = {
   close: "关闭",
   requestFailed: "请求失败",
   noMatches: "无匹配项",
+  createTask: "转为任务",
   copy: "复制",
   copied: "已复制",
   thought: "已思考",
