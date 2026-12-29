@@ -43,8 +43,21 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
   const snapshot = {
     locale,
     activeWorkspaceId: "project",
-    workspaces: [{ id: "project", name: "Example", rootPath: "/example" }],
-    agents: [{ id: "agent", workspaceId: "project", name: "Casey" }],
+    workspaces: [
+      { id: "project", name: "Example", rootPath: "/example" },
+      { id: "other", name: "Research", rootPath: "/research" },
+    ],
+    agents: [
+      { id: "agent", workspaceId: "project", name: "Casey" },
+      {
+        id: "retired",
+        workspaceId: "other",
+        name: "Retired",
+        archivedAt: "2026-12-01T12:00:00Z",
+      },
+      { id: "lead", workspaceId: "other", name: "Alex" },
+      { id: "peer", workspaceId: "other", name: "Morgan" },
+    ],
   }
   const responses: Record<string, unknown> = {
     "todos.list": rows,
@@ -57,6 +70,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
     async (method: string, _params?: unknown) => responses[method],
   )
   const openThread = vi.fn()
+  const show = vi.fn()
   const subscribe = () => () => {}
   await register({
     ui: {
@@ -73,7 +87,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
     events: { subscribe },
     nav: { openThread },
     actions: { invoke: vi.fn() },
-    toast: { show: vi.fn() },
+    toast: { show },
     rpc: { call },
   } as unknown as HephClientContext)
   const spec = slots.mainView.find((item) => item.id === "heph.todos.board")
@@ -86,7 +100,12 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
       container.remove()
     }
   })
-  return { slots, responses, call, openThread }
+  return { slots, responses, call, openThread, show }
+}
+
+function select(name: string, choice: string) {
+  fireEvent.click(screen.getByRole("combobox", { name }))
+  fireEvent.click(screen.getByRole("option", { name: choice }))
 }
 
 function column(label: string) {
@@ -110,7 +129,7 @@ it("registers the sidebar, board and commands and opens a localized editor", asy
   await act(async () => {
     await slots.command.find((entry) => entry.id === "heph.todos.new")?.run()
   })
-  screen.getByRole("dialog", { name: "新建任务" })
+  screen.getByRole("dialog", { name: /创建任务/ })
 })
 
 it("groups all six statuses, filters by completion and keeps the tab in list mode", async () => {
@@ -186,11 +205,13 @@ it.each([
 
 it("creates from the empty board on Cmd+Enter, ignoring CJK composition in both fields", async () => {
   const { call, responses } = await fixture([])
-  screen.getByText("No tasks yet")
+  expect(screen.getAllByRole("button", { name: /^Add task to / })).toHaveLength(
+    4,
+  )
   fireEvent.click(screen.getAllByRole("button", { name: "New task" })[0])
   const dialog = within(screen.getByRole("dialog"))
   const title = dialog.getByRole("textbox", { name: "Title" })
-  const prompt = dialog.getByRole("textbox", { name: "Prompt" })
+  const prompt = dialog.getByRole("textbox", { name: "Description" })
   fireEvent.change(title, { target: { value: task.title } })
   fireEvent.change(prompt, { target: { value: task.prompt } })
   const globalShortcut = vi.fn()
@@ -222,6 +243,7 @@ it("creates from the empty board on Cmd+Enter, ignoring CJK composition in both 
       agentProfileId: task.agentProfileId,
       isolation: task.isolation,
       priority: task.priority,
+      status: "backlog",
     }),
   )
 })
@@ -233,14 +255,18 @@ it("edits title and priority without changing workspace or status", async () => 
     within(screen.getByRole("dialog")).getByRole("button", { name: "Edit" }),
   )
   const editor = within(screen.getByRole("dialog"))
+  expect(editor.queryByRole("switch", { name: "Create another" })).toBeNull()
+  expect(
+    editor.getByRole("combobox", { name: "Project" }).hasAttribute("disabled"),
+  ).toBe(true)
   const title = "Triage urgent issues"
   fireEvent.change(editor.getByRole("textbox", { name: "Title" }), {
     target: { value: title },
   })
   fireEvent.click(editor.getByRole("combobox", { name: "Priority" }))
-  fireEvent.click(screen.getByRole("option", { name: "High" }))
+  fireEvent.click(screen.getByRole("option", { name: "High priority" }))
   responses["todos.list"] = [{ ...review, title, priority: "high" }]
-  fireEvent.click(editor.getByRole("button", { name: "Save" }))
+  fireEvent.click(editor.getByRole("button", { name: /^Save/ }))
   await within(column("IN REVIEW")).findByText(title)
   expect(call).toHaveBeenCalledWith("todos.update", {
     id: task.id,
@@ -275,7 +301,9 @@ it("requires an in-app confirmation before deleting", async () => {
   responses["todos.list"] = []
   const confirmation = within(screen.getByRole("dialog"))
   fireEvent.click(confirmation.getByRole("button", { name: "Delete" }))
-  await screen.findByText("No tasks yet")
+  await waitFor(() => expect(screen.queryByRole("article")).toBeNull())
+  fireEvent.click(screen.getByRole("tab", { name: "List" }))
+  screen.getByText("No tasks yet")
   expect(call).toHaveBeenCalledWith("todos.delete", { id: task.id })
   expect(confirm).not.toHaveBeenCalled()
 })
@@ -309,10 +337,6 @@ it("sorts within lanes and counts active workspace, priority and agent filters",
       agentProfileId: undefined,
     },
   ])
-  function select(name: string, choice: string) {
-    fireEvent.click(screen.getByRole("combobox", { name }))
-    fireEvent.click(screen.getByRole("option", { name: choice }))
-  }
   const first = () => within(column("TODO")).getAllByRole("article")[0]
   within(first()).getByText("Release")
   select("Sort by", "Newest")
@@ -329,4 +353,150 @@ it("sorts within lanes and counts active workspace, priority and agent filters",
   screen.getByRole("tab", { name: /All tasks\s*1/ })
   within(first()).getByText(task.title)
   expect(screen.queryByText("Release")).toBeNull()
+})
+
+it("keeps board, editor, details and list separate from terminal classes", async () => {
+  await fixture()
+  function checkNamespace() {
+    expect(document.querySelector('[class^="ht-"], [class*=" ht-"]')).toBeNull()
+  }
+  const page = document.querySelector(".htd-page")
+  for (const name of ["tools", "tabs", "board", "add-card"]) {
+    expect(page?.querySelector(`.htd-${name}`)).toBeTruthy()
+  }
+  fireEvent.click(screen.getByRole("button", { name: "New task" }))
+  checkNamespace()
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+  fireEvent.click(screen.getByRole("tab", { name: "List" }))
+  expect(page?.querySelector(".htd-list")).toBeTruthy()
+  fireEvent.click(screen.getByText(task.title))
+  checkNamespace()
+})
+
+it.each([
+  ["Todo", "backlog"],
+  ["In Progress", "running"],
+  ["In Review", "review"],
+  ["Done", "done"],
+] as const)(
+  "quick-add targets %s and starts only requested runs",
+  async (label, status) => {
+    const { call, responses } = await fixture([])
+    responses["todos.create"] = { ...task, id: "new-id" }
+    const lane = column(label.toUpperCase())
+    fireEvent.click(
+      within(lane).getByRole("button", {
+        name: `Add task to ${label.toUpperCase()}`,
+      }),
+    )
+    const dialog = within(screen.getByRole("dialog", { name: /Create task/ }))
+    dialog.getByText(`Goes to the ${label} column`)
+    expect(dialog.getByRole("combobox", { name: "Status" }).textContent).toBe(
+      label,
+    )
+    fireEvent.change(dialog.getByRole("textbox", { name: "Title" }), {
+      target: { value: task.title },
+    })
+    fireEvent.change(dialog.getByRole("textbox", { name: "Description" }), {
+      target: { value: task.prompt },
+    })
+    fireEvent.click(dialog.getByRole("button", { name: /^Create task/ }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    const writes = call.mock.calls.filter(
+      ([method]) => method === "todos.create" || method === "todos.start",
+    )
+    expect(writes).toEqual([
+      [
+        "todos.create",
+        expect.objectContaining({
+          status: status === "running" ? "backlog" : status,
+        }),
+      ],
+      ...(status === "running" ? [["todos.start", { id: "new-id" }]] : []),
+    ])
+  },
+)
+
+it("updates the destination and keeps metadata for another task in the split editor", async () => {
+  const { call, responses } = await fixture([])
+  fireEvent.click(screen.getByRole("button", { name: "New task" }))
+  const modal = screen.getByRole("dialog")
+  const editor = within(modal)
+  const title = editor.getByRole<HTMLInputElement>("textbox", { name: "Title" })
+  const prompt = editor.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Description",
+  })
+  expect(title.closest(".htd-editor-main")).toBeTruthy()
+  expect(prompt.closest(".htd-editor-main")).toBeTruthy()
+  expect(
+    editor
+      .getByRole("combobox", { name: "Status" })
+      .closest(".htd-editor-rail"),
+  ).toBeTruthy()
+  select("Status", "In Review")
+  editor.getByText("Goes to the In Review column")
+  select("Project", "Research")
+  fireEvent.click(editor.getByRole("combobox", { name: "Agent" }))
+  expect(screen.queryByRole("option", { name: "Casey" })).toBeNull()
+  expect(screen.queryByRole("option", { name: "Retired" })).toBeNull()
+  fireEvent.click(screen.getByRole("option", { name: "Morgan" }))
+  select("Priority", "High priority")
+  fireEvent.click(
+    editor.getByRole("switch", { name: "Worktree", checked: true }),
+  )
+  fireEvent.click(
+    editor.getByRole("switch", { name: "Create another", checked: false }),
+  )
+  fireEvent.change(title, { target: { value: task.title } })
+  fireEvent.change(prompt, { target: { value: task.prompt } })
+  responses["todos.list"] = [review]
+  fireEvent.keyDown(prompt, { key: "Enter", ctrlKey: true })
+  await within(column("IN REVIEW")).findByText(task.title)
+  expect(screen.getByRole("dialog")).toBe(modal)
+  expect(title.value).toBe("")
+  expect(prompt.value).toBe("")
+  await waitFor(() => expect(document.activeElement).toBe(title))
+  fireEvent.click(
+    editor.getByRole("switch", { name: "Create another", checked: true }),
+  )
+  fireEvent.change(title, { target: { value: "Next" } })
+  fireEvent.change(prompt, { target: { value: "Follow up" } })
+  fireEvent.click(editor.getByRole("button", { name: /^Create task/ }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  const metadata = {
+    workspaceId: "other",
+    agentProfileId: "peer",
+    priority: "high",
+    status: "review",
+    isolation: "shared",
+  }
+  expect(
+    call.mock.calls.filter(([method]) => method === "todos.create"),
+  ).toEqual([
+    ["todos.create", { ...metadata, title: task.title, prompt: task.prompt }],
+    ["todos.create", { ...metadata, title: "Next", prompt: "Follow up" }],
+  ])
+})
+
+it("refreshes the committed task and reports a failed start without resubmitting", async () => {
+  const { responses, call, show } = await fixture([])
+  const failed = { ...task, status: "failed" }
+  responses["todos.start"] = failed
+  responses["todos.list"] = [failed]
+  fireEvent.click(
+    screen.getByRole("button", { name: "Add task to IN PROGRESS" }),
+  )
+  fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+    target: { value: task.title },
+  })
+  fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+    target: { value: task.prompt },
+  })
+  fireEvent.click(screen.getByRole("button", { name: /^Create task/ }))
+  await within(column("IN REVIEW")).findByText(task.title)
+  expect(show).toHaveBeenCalledWith(expect.objectContaining({ tone: "fail" }))
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(
+    call.mock.calls.filter(([method]) => method === "todos.create"),
+  ).toHaveLength(1)
 })

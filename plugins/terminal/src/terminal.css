@@ -23,6 +23,10 @@
 .ht-tabs {
   gap: 2px;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.ht-tabs::-webkit-scrollbar {
+  display: none;
 }
 .ht-tab {
   flex-shrink: 0;

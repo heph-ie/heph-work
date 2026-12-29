@@ -92,6 +92,68 @@ async function setup(worktree?: () => Promise<{ id: string }>) {
   return { call, emit, close, dispatch, turns, tasks, writeJson, unsubscribe }
 }
 
+it.each([
+  ["backlog", "backlog"],
+  ["running", "backlog"],
+  ["review", "review"],
+  ["done", "done"],
+])(
+  "creates %s as %s and owns the completion timestamp",
+  async (status, expected) => {
+    vi.useFakeTimers()
+    const { call, tasks, dispatch } = await setup()
+    const created = await call("todos.create", {
+      ...task,
+      status,
+      completedAt: "2020-01-01T00:00:00.000Z",
+    })
+    expect(created.status).toBe(expected)
+    expect(created.completedAt).toBe(
+      expected === "done" ? new Date().toISOString() : undefined,
+    )
+    expect(tasks).toEqual([created])
+    expect(dispatch.mock.calls.map(([method]) => method)).not.toContain(
+      "channel.create",
+    )
+  },
+)
+
+it("requires a launch claim to move into running", async () => {
+  const { call, tasks } = await setup()
+  const { id } = await call("todos.create", task)
+  await expect(
+    call("todos.update", { id, patch: { status: "running" } }),
+  ).rejects.toThrow("todos.start")
+  expect(tasks[0].status).toBe("backlog")
+})
+
+it("joins an auto-run during checkout without launching twice", async () => {
+  let release!: (result: { id: string }) => void
+  const blocked = new Promise<{ id: string }>((resolve) => {
+    release = resolve
+  })
+  const { call, dispatch } = await setup(() => blocked)
+  await call("todos.queueConfig", { autoRun: true })
+  const { id } = await call("todos.create", { ...task, status: "backlog" })
+  const run = call("todos.start", { id })
+  await vi.waitFor(() =>
+    expect(dispatch.mock.calls.map(([method]) => method)).toContain(
+      "worktree.create",
+    ),
+  )
+  release({ id: "wt" })
+  const running = await run
+  expect(running).toMatchObject({
+    status: "running",
+    threadId: expect.any(String),
+    worktreeId: "wt",
+  })
+  expect(await call("todos.start", { id })).toEqual(running)
+  expect(
+    dispatch.mock.calls.filter(([m]) => m === "channels.postHumanMessage"),
+  ).toHaveLength(1)
+})
+
 it("claims a worktree task once and reconciles missed completion through the daemon", async () => {
   vi.useFakeTimers()
   const { call, dispatch, tasks, turns } = await setup()

@@ -1,0 +1,103 @@
+[data-heph-modal]:has(> div > .htd-editor) {
+  min-width: min(760px, calc(100vw - 32px));
+}
+:where([data-heph-modal]) > div:has(> .htd-editor) {
+  padding: 0;
+}
+[data-heph-modal]:has(> div > .htd-editor) > header {
+  padding-block: 14px;
+  align-items: center;
+}
+[data-heph-modal] > footer:has(> .htd-editor-footer) {
+  border-top: 0.5px solid var(--border-hairline);
+  padding-block: 14px;
+}
+.htd-editor-heading,
+.htd-editor-footer,
+.htd-editor-footer > span,
+.htd-editor-rail > div,
+.htd-editor-rail > div > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.htd-editor-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  background: var(--bg-subtle);
+  border-radius: 8px;
+}
+.htd-editor-heading small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.htd-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 256px;
+  border-top: 0.5px solid var(--border-hairline);
+}
+.htd-editor-main,
+.htd-editor-rail {
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  padding: 20px;
+  min-width: 0;
+}
+.htd-editor-main textarea {
+  min-height: 156px;
+  resize: vertical;
+}
+.htd-editor-main [role="alert"] {
+  color: var(--status-fail-fg);
+  overflow-wrap: anywhere;
+}
+.htd-editor-rail {
+  padding: 18px;
+  background: var(--bg-tray);
+  border-inline-start: 0.5px solid var(--border-hairline);
+  color: var(--ink-muted);
+  font-size: 12px;
+  gap: 12px;
+}
+.htd-editor-rail > div {
+  justify-content: space-between;
+  min-width: 0;
+  min-height: 28px;
+}
+.htd-editor-rail > div > div,
+.htd-editor-rail [role="combobox"] {
+  min-width: 0;
+}
+.htd-editor-rail > div > span {
+  padding-inline-end: 8px;
+  color: var(--ink-secondary);
+}
+.htd-editor-footer {
+  width: 100%;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.htd-editor-footer > span:last-child {
+  margin-inline-start: auto;
+}
+.htd-editor-footer kbd {
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  padding: 1px 4px;
+  font: 11px var(--font-mono);
+}
+@media (width < 640px) {
+  .htd-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .htd-editor-rail {
+    border-inline-start: none;
+    border-top: 0.5px solid var(--border-hairline);
+  }
+}

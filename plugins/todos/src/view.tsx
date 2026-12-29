@@ -99,7 +99,7 @@ export function Metadata({
 }) {
   const t = translate(snapshot)
   return (
-    <div className="ht-meta">
+    <div className="htd-meta">
       <span>
         {snapshot.workspaces.find((w) => w.id === item.workspaceId)?.name ??
           item.workspaceId}

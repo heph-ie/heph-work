@@ -1,7 +1,15 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
 import { Button, SegmentedControl, Select, Switch } from "@heph/ui"
-import { Kanban, ListFilter, Plus } from "lucide-react"
+import {
+  Check,
+  CircleDashed,
+  Eye,
+  Kanban,
+  ListFilter,
+  LoaderCircle,
+  Plus,
+} from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { type TaskAction, TaskCard } from "./TaskCard.js"
 import { Editor, TaskDialog } from "./TaskDialogs.js"
@@ -17,7 +25,7 @@ function lane(status: WorkTodoStatus) {
 }
 type Modal =
   | { mode: "detail" | "edit" | "delete"; id: string }
-  | { mode: "create"; id?: never }
+  | { mode: "create"; id?: never; status?: WorkTodoStatus }
 export function BoardView({
   ctx,
   onReady,
@@ -77,10 +85,10 @@ export function BoardView({
       return Date.parse(b[key]) - Date.parse(a[key])
     })
   const columns = [
-    ["backlog", t("TODO", "待办")],
-    ["running", t("IN PROGRESS", "执行中")],
-    ["review", t("IN REVIEW", "待审阅")],
-    ["done", t("DONE", "已完成")],
+    ["backlog", t("TODO", "待办"), CircleDashed],
+    ["running", t("IN PROGRESS", "执行中"), LoaderCircle],
+    ["review", t("IN REVIEW", "待审阅"), Eye],
+    ["done", t("DONE", "已完成"), Check],
   ] as const
   function move(id: string, status: WorkTodoStatus) {
     return status === "running"
@@ -123,8 +131,8 @@ export function BoardView({
   )
   const sortLabel = t("Sort by", "排序")
   return (
-    <div className="ht-page">
-      <div className="ht-tools">
+    <div className="htd-page">
+      <div className="htd-tools">
         <Button
           variant="ghost"
           size="sm"
@@ -133,7 +141,7 @@ export function BoardView({
         >
           <ListFilter size={14} />
           {t("Filter", "筛选")}
-          {count > 0 && <span className="ht-count">{count}</span>}
+          {count > 0 && <span className="htd-count">{count}</span>}
         </Button>
         <span>{sortLabel}</span>
         <Select
@@ -157,7 +165,7 @@ export function BoardView({
             { value: "list", label: t("List", "列表") },
           ]}
         />
-        <span className="ht-auto">
+        <span className="htd-auto">
           {auto}
           <Switch
             size="sm"
@@ -171,7 +179,7 @@ export function BoardView({
         </span>
       </div>
       {filter && (
-        <div className="ht-tools">
+        <div className="htd-tools">
           <Select
             ariaLabel={t("Workspace", "工作区")}
             size="sm"
@@ -214,8 +222,9 @@ export function BoardView({
           />
         </div>
       )}
-      <div className="ht-tabs">
+      <div className="htd-tabs">
         <SegmentedControl
+          ariaLabel={t("Task status", "任务状态")}
           variant="minimal"
           value={tab}
           onChange={setTab}
@@ -241,8 +250,8 @@ export function BoardView({
       </div>
       {(error || live.error) && <p role="alert">{error || live.error}</p>}
       {live.data &&
-        (!rows.length ? (
-          <div className="ht-empty">
+        (list && !rows.length ? (
+          <div className="htd-empty">
             <Kanban size={24} strokeWidth={1.5} />
             <strong>
               {tasks.length
@@ -260,16 +269,16 @@ export function BoardView({
             {add}
           </div>
         ) : list ? (
-          <div className="ht-list">{rows.map(card)}</div>
+          <div className="htd-list">{rows.map(card)}</div>
         ) : (
-          <div className="ht-board">
-            {columns.map(([status, label]) => {
+          <div className="htd-board">
+            {columns.map(([status, label, Icon]) => {
               const items = rows.filter((item) => lane(item.status) === status)
               return (
                 <section
                   aria-label={label}
                   key={status}
-                  className="ht-lane"
+                  className="htd-lane"
                   data-over={over === status}
                   onDragOver={(e) => {
                     if (drag) {
@@ -293,10 +302,22 @@ export function BoardView({
                   }}
                 >
                   <header>
+                    <Icon size={14} data-status={status} aria-hidden="true" />
                     <h3>{label}</h3>
-                    <span className="ht-count">{items.length}</span>
+                    <span className="htd-count">{items.length}</span>
                   </header>
                   {items.map(card)}
+                  <button
+                    type="button"
+                    className="htd-add-card"
+                    aria-label={t(
+                      `Add task to ${label}`,
+                      `在「${label}」中新建任务`,
+                    )}
+                    onClick={() => setModal({ mode: "create", status })}
+                  >
+                    <Plus size={15} />
+                  </button>
                 </section>
               )
             })}
@@ -306,6 +327,7 @@ export function BoardView({
         <Editor
           ctx={ctx}
           snapshot={snapshot}
+          initialStatus={modal.mode === "create" ? modal.status : undefined}
           workspace={workspace}
           item={selected}
           saved={live.refresh}

@@ -6,6 +6,7 @@ import type {
   AutomationIsolation,
   WorkTodo,
   WorkTodoPriority,
+  WorkTodoStatus,
 } from "@heph/protocol"
 import {
   Button,
@@ -14,16 +15,21 @@ import {
   Input,
   isImeCompositionKey,
   Select,
+  Switch,
   Textarea,
 } from "@heph/ui"
-import { useState } from "react"
-import type { TaskProps } from "./TaskCard.js"
+import { Pencil, Plus } from "lucide-react"
+import { useRef, useState } from "react"
+import { PriorityIcon, type TaskProps } from "./TaskCard.js"
 import { Badge, Metadata, translate } from "./view.js"
+
+import "./editor.css"
 
 export function Editor({
   ctx,
   snapshot,
   workspace,
+  initialStatus = "backlog",
   item,
   close,
   saved,
@@ -31,6 +37,7 @@ export function Editor({
   ctx: HephClientContext
   snapshot: ReadonlyWorkbenchSnapshot
   workspace: string
+  initialStatus?: WorkTodoStatus
   item?: WorkTodo
   close: () => void
   saved: () => void
@@ -56,6 +63,9 @@ export function Editor({
   const [priority, setPriority] = useState<WorkTodoPriority>(
     item?.priority ?? "normal",
   )
+  const titleInput = useRef<HTMLInputElement>(null)
+  const [another, setAnother] = useState(false)
+  const [status, setStatus] = useState(item?.status ?? initialStatus)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const valid = !!(
@@ -67,55 +77,136 @@ export function Editor({
     if (!valid || busy) return
     setBusy(true)
     setError("")
-    const base = { agentProfileId, isolation, prompt: prompt.trim() }
+    const patch = {
+      agentProfileId,
+      isolation,
+      prompt: prompt.trim(),
+      title: name.trim(),
+      priority,
+    }
+    const start = status === "running" && item?.status !== "running"
     try {
-      const patch = { ...base, title: name.trim(), priority }
-      if (item) await ctx.rpc.call("todos.update", { id: item.id, patch })
-      else
-        await ctx.rpc.call("todos.create", {
-          ...patch,
-          workspaceId,
-          status: "backlog",
-        })
+      const task = item
+        ? await ctx.rpc.call<WorkTodo>("todos.update", {
+            id: item.id,
+            patch:
+              start || status === item.status ? patch : { ...patch, status },
+          })
+        : await ctx.rpc.call<WorkTodo>("todos.create", {
+            ...patch,
+            workspaceId,
+            status: start ? "backlog" : status,
+          })
+      if (start) {
+        // Creation already committed. A failed launch must not invite duplicate submissions.
+        try {
+          const result = await ctx.rpc.call<WorkTodo>("todos.start", {
+            id: task.id,
+          })
+          if (result.status === "failed")
+            throw new Error(t("Task failed to start", "任务启动失败"))
+        } catch (e) {
+          ctx.toast.show({ tone: "fail", title: String(e) })
+        }
+      }
       saved()
-      close()
+      if (!another) close()
+      else {
+        setName("")
+        setPrompt("")
+        titleInput.current?.focus()
+      }
     } catch (e) {
       setError(String(e))
+    } finally {
       setBusy(false)
     }
   }
-  const title = item ? t("Edit task", "编辑任务") : t("New task", "新建任务")
-  const project = t("Workspace", "工作区")
+  const title = item ? t("Edit task", "编辑任务") : t("Create task", "创建任务")
+  const Icon = item ? Pencil : Plus
+  const project = t("Project", "工作区")
   const agentLabel = t("Agent", "智能体")
-  const mode = t("Isolation", "隔离方式")
+  const mode = t("Worktree", "工作树")
   const choice = t("Priority", "优先级")
+  const state = t("Status", "状态")
+  const repeat = t("Create another", "继续创建")
+  const columns = {
+    backlog: t("Todo", "待办"),
+    running: t("In Progress", "执行中"),
+    review: t("In Review", "待审阅"),
+    done: t("Done", "已完成"),
+  }
+  const column =
+    status === "failed"
+      ? columns.review
+      : status === "cancelled"
+        ? columns.done
+        : columns[status]
+  const priorities = {
+    low: t("Low priority", "低优先级"),
+    normal: t("Normal priority", "普通优先级"),
+    high: t("High priority", "高优先级"),
+  }
+  const ghost = {
+    variant: "ghost",
+    size: "sm",
+    align: "right",
+    disabled: busy,
+  } as const
   return (
     <Dialog
       open
       size="lg"
-      title={title}
+      title={
+        <span className="htd-editor-heading">
+          <span className="htd-editor-icon">
+            <Icon size={16} aria-hidden />
+          </span>
+          <span>
+            {title}
+            <small>
+              {t(`Goes to the ${column} column`, `将添加到「${column}」列`)}
+            </small>
+          </span>
+        </span>
+      }
       onClose={() => {
         if (!busy) close()
       }}
       closeLabel={t("Close", "关闭")}
       footer={
-        <>
-          <Button onClick={close} disabled={busy}>
-            {t("Cancel", "取消")}
-          </Button>
-          <Button
-            variant="ink"
-            loading={busy}
-            disabled={!valid}
-            onClick={submit}
-          >
-            {item ? t("Save", "保存") : t("Create", "创建")}
-          </Button>
-        </>
+        <div className="htd-editor-footer">
+          {!item && (
+            <span>
+              <Switch
+                size="sm"
+                ariaLabel={repeat}
+                checked={another}
+                onChange={setAnother}
+                disabled={busy}
+              />
+              {repeat}
+            </span>
+          )}
+          <span>
+            <Button variant="ghost" onClick={close} disabled={busy}>
+              {t("Cancel", "取消")}
+            </Button>
+            <Button
+              variant="ink"
+              loading={busy}
+              disabled={!valid}
+              onClick={submit}
+            >
+              {item ? t("Save", "保存") : title}
+              <kbd aria-hidden>⌘↵</kbd>
+            </Button>
+          </span>
+        </div>
       }
     >
       <div
-        className="ht-editor"
+        className="htd-editor"
         onKeyDownCapture={(event) => {
           if (isImeCompositionKey(event)) {
             event.stopPropagation()
@@ -127,26 +218,85 @@ export function Editor({
           }
         }}
       >
-        <Field label={t("Title", "标题")}>
-          <Input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="ht-title"
-            placeholder={t("Task title", "任务标题")}
-          />
-        </Field>
-        <Field label={t("Prompt", "提示词")}>
-          <Textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-          />
-        </Field>
-        <div className="ht-grid">
+        <div className="htd-editor-main">
+          <Field label={t("Title", "标题")}>
+            <Input
+              autoFocus
+              ref={titleInput}
+              readOnly={busy}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t("What needs to happen?", "需要完成什么？")}
+            />
+          </Field>
+          <Field label={t("Description", "描述")}>
+            <Textarea
+              readOnly={busy}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder={t(
+                "Add details, steps or links...",
+                "补充任务细节、步骤或上下文...",
+              )}
+            />
+          </Field>
+          {error && <p role="alert">{error}</p>}
+        </div>
+        <div className="htd-editor-rail">
+          <div>
+            {state}
+            <Select<WorkTodoStatus>
+              {...ghost}
+              ariaLabel={state}
+              value={status}
+              placeholder={
+                status === "failed"
+                  ? t("Failed", "失败")
+                  : t("Cancelled", "已取消")
+              }
+              options={(["backlog", "running", "review", "done"] as const).map(
+                (value) => ({ value, label: columns[value] }),
+              )}
+              onChange={setStatus}
+            />
+          </div>
+          <div>
+            {choice}
+            <Select<WorkTodoPriority>
+              {...ghost}
+              ariaLabel={choice}
+              value={priority}
+              options={(["low", "normal", "high"] as const).map((value) => ({
+                value,
+                label: priorities[value],
+                icon: <PriorityIcon priority={value} />,
+              }))}
+              onChange={setPriority}
+            />
+          </div>
+          <div>
+            {agentLabel}
+            <Select
+              {...ghost}
+              ariaLabel={agentLabel}
+              value={agentProfileId ?? ""}
+              disabled={busy || !agents.length}
+              placeholder={
+                agents.length
+                  ? t("Choose agent", "选择智能体")
+                  : t("No agents", "暂无智能体")
+              }
+              options={agents.map((a) => ({ value: a.id, label: a.name }))}
+              onChange={setAgent}
+            />
+          </div>
           <div>
             {project}
             <Select
+              {...ghost}
               ariaLabel={project}
-              disabled={!!item}
+              disabled={busy || !!item || !snapshot.workspaces.length}
+              placeholder={t("Choose project", "选择工作区")}
               value={workspaceId}
               options={snapshot.workspaces.map((w) => ({
                 value: w.id,
@@ -159,42 +309,23 @@ export function Editor({
             />
           </div>
           <div>
-            {agentLabel}
-            <Select
-              ariaLabel={agentLabel}
-              value={agentProfileId ?? ""}
-              placeholder={t("Choose agent", "选择智能体")}
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
-              onChange={setAgent}
-            />
-          </div>
-          <div>
-            {choice}
-            <Select<WorkTodoPriority>
-              ariaLabel={choice}
-              value={priority}
-              options={[
-                { value: "low", label: t("Low", "低") },
-                { value: "normal", label: t("Normal", "普通") },
-                { value: "high", label: t("High", "高") },
-              ]}
-              onChange={setPriority}
-            />
-          </div>
-          <div>
             {mode}
-            <Select<AutomationIsolation>
-              ariaLabel={mode}
-              value={isolation}
-              options={[
-                { value: "worktree", label: t("Worktree", "工作树") },
-                { value: "shared", label: t("Shared", "共享") },
-              ]}
-              onChange={setIsolation}
-            />
+            <span>
+              {isolation === "worktree"
+                ? t("Isolated", "隔离")
+                : t("Shared", "共享")}
+              <Switch
+                size="sm"
+                ariaLabel={mode}
+                checked={isolation === "worktree"}
+                disabled={busy}
+                onChange={(isolated) =>
+                  setIsolation(isolated ? "worktree" : "shared")
+                }
+              />
+            </span>
           </div>
         </div>
-        {error && <p role="alert">{error}</p>}
       </div>
     </Dialog>
   )
@@ -237,7 +368,7 @@ export function TaskDialog({
       {...common}
       title={t("Task details", "任务详情")}
       footer={
-        <div className="ht-footer">
+        <div className="htd-footer">
           <Button
             size="sm"
             variant="ghost"
@@ -272,7 +403,7 @@ export function TaskDialog({
         </div>
       }
     >
-      <div className="ht-detail">
+      <div className="htd-detail">
         <Badge status={item.status} t={t} />
         <h2>{item.title}</h2>
         <Metadata snapshot={snapshot} item={item} />

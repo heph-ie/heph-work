@@ -47,6 +47,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   // A user may move or delete a card while Git is creating its worktree.
   // Only the current claim can bind a thread and send the prompt.
   const pending = new Map<string, WorkTodo>()
+  const autoStarts = new WeakMap<WorkTodo, Promise<WorkTodo>>()
   async function claim(id: string) {
     const task = await updateTask(id, {
       status: "running",
@@ -106,7 +107,12 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
           .map((t) => claim(t.id).catch(report)),
       )
     })
-    for (const task of tasks) if (task) void start(task).catch(report)
+    for (const task of tasks) {
+      if (!task) continue
+      const launch = start(task)
+      autoStarts.set(task, launch)
+      void launch.catch(report)
+    }
   }
 
   type Outcome = "completed" | "cancelled" | "failed"
@@ -160,10 +166,17 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
 
   rpc("todos.list", (input) => call("todos.store.list", input))
   rpc("todos.create", async (input) => {
+    const fields = z.record(z.unknown()).parse(input)
+    // Only a launch claim can enter running and bind a new thread.
+    const status =
+      fields.status === "review" || fields.status === "done"
+        ? fields.status
+        : "backlog"
     const data = WorkTodoCreateSchema.parse({
       priority: "normal",
-      ...z.record(z.unknown()).parse(input),
-      status: "backlog",
+      ...fields,
+      status,
+      completedAt: status === "done" ? now() : undefined,
     })
     const task = await call<WorkTodo>("todos.store.create", data)
     await drain()
@@ -171,22 +184,28 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   })
   rpc("todos.start", async (input) => {
     const { id } = byId.parse(input)
-    return start(
-      await serial(async () => {
-        const task = await call<WorkTodo>("todos.store.get", { id })
-        if (!task || task.status === "running")
-          throw new Error("Task is not runnable")
-        return claim(id)
-      }),
-    )
+    const result = await serial(async () => {
+      const task = await call<WorkTodo | null>("todos.store.get", { id })
+      if (task && task.status !== "running") return { claimed: await claim(id) }
+      // The queue may have claimed the new card before the editor starts it.
+      // Join its launch outside the serial section so it can bind its thread.
+      const current = pending.get(id)
+      const launching = current && autoStarts.get(current)
+      if (launching) return { existing: launching }
+      if (task?.threadId) return { existing: task }
+      throw new Error("Task is not runnable")
+    })
+    return result.claimed ? start(result.claimed) : result.existing
   })
   rpc("todos.update", async (input) => {
     const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
     const data = WorkTodoPatchSchema.parse(patch)
+    if (data.status === "running")
+      throw new Error("Use todos.start to run a task")
     if (data.status) data.completedAt = data.status === "done" ? now() : null
     const task = await serial(async () => {
       const updated = await updateTask(id, data)
-      if (data.status && data.status !== "running") pending.delete(id)
+      if (data.status) pending.delete(id)
       return updated
     })
     await drain()
