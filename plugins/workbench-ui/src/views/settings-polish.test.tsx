@@ -425,7 +425,7 @@ it("protects daemon guardrails until hydrated and enforces five hops", async () 
   )
 })
 
-it("rechecks dirty state and tracks concurrent removals independently", async () => {
+it("rechecks dirty state and serializes reviewed removals", async () => {
   const stores = createWorkbenchStores()
   stores.worktree.set(() =>
     ["a", "b", "c"].map((id) => ({
@@ -453,6 +453,21 @@ it("rechecks dirty state and tracks concurrent removals independently", async ()
           changedFiles: 1,
           isGit: true,
         }
+      if (method === "worktree.inspectRemoval") {
+        const dirty = changed && id === "c"
+        return {
+          canRemove: !dirty,
+          blockers: dirty ? ["dirty"] : [],
+          dirtyCount: dirty ? 1 : 0,
+          untrackedCount: 0,
+          unpushedCount: 0,
+          threadIds: [],
+          activeTurnIds: [],
+          activeTaskIds: [],
+          pendingGateIds: [],
+          queuedDeliveryIds: [],
+        }
+      }
       if (method === "worktree.remove") return pending.get(id)?.promise
       return {}
     },
@@ -461,16 +476,27 @@ it("rechecks dirty state and tracks concurrent removals independently", async ()
   const remove = (id: string) =>
     screen.getByTestId<HTMLButtonElement>(`worktree-remove-${id}`)
   await waitFor(() => expect(remove("a").disabled).toBe(false))
+  const confirm = () =>
+    screen.getByRole<HTMLButtonElement>("button", { name: en.confirmRemove })
+  fireEvent.click(remove("c"))
+  await screen.findByTestId("worktree-confirm-c")
   changed = true
-  for (const id of ["a", "b", "c"]) fireEvent.click(remove(id))
-  expect(await screen.findByTestId("worktree-confirm-c")).toBeTruthy()
+  fireEvent.click(confirm())
+  await screen.findByText(/Removal blocked/)
+  expect(confirm().disabled).toBe(true)
   expect(call).not.toHaveBeenCalledWith("worktree.remove", { worktreeId: "c" })
-  expect(remove("a").disabled).toBe(true)
-  expect(remove("b").disabled).toBe(true)
-  await act(async () => pending.get("b")?.resolve({}))
-  expect(remove("a").disabled).toBe(true)
-  expect(screen.getByTestId("worktree-confirm-c")).toBeTruthy()
-  await act(async () => pending.get("a")?.resolve({}))
+  fireEvent.click(screen.getByRole("button", { name: en.cancel }))
+  for (const id of ["a", "b"]) {
+    fireEvent.click(remove(id))
+    await screen.findByTestId(`worktree-confirm-${id}`)
+    fireEvent.click(confirm())
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("worktree.remove", { worktreeId: id }),
+    )
+    expect(confirm().disabled).toBe(true)
+    await act(async () => pending.get(id)?.resolve({}))
+    expect(screen.queryByTestId(`worktree-row-${id}`)).toBeNull()
+  }
 })
 
 it("keeps guardrails locked after failed hydration and cancels cache clearing", async () => {

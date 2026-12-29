@@ -1,6 +1,7 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from "lucide-react"
 import { useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
+import { Button } from "./Button.js"
 
 export interface SubscribableStore<T> {
   getSnapshot(): T
@@ -31,6 +32,7 @@ function createStore<T>(initial: T): SubscribableStore<T> {
 export type ToastTone = "neutral" | "done" | "warn" | "fail"
 
 export interface ToastItem {
+  action?: { label: string; onClick: () => void }
   id: string
   title: string
   description?: string
@@ -103,7 +105,7 @@ export function createToastController(): ToastController {
       } while (timers.has(id))
     }
     const { title, description, tone = "neutral", durationMs = 2800 } = input
-    const item = { id, title, description, tone }
+    const item = { id, title, description, tone, action: input.action }
     const previous = timers.get(id)
     clearTimeout(previous?.handle)
     const timer: ToastTimer = {
@@ -182,6 +184,18 @@ export function Toaster({
                 </div>
               ) : null}
             </div>
+            {item.action && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  controller.dismiss(item.id)
+                  item.action?.onClick()
+                }}
+              >
+                {item.action.label}
+              </Button>
+            )}
             <button
               aria-label={dismissLabel}
               className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-body leading-none text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"

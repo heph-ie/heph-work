@@ -1,18 +1,21 @@
 import { sep } from "node:path"
 import type { HostContext } from "@heph/kernel"
-import { runGit } from "@heph/node-kit/git"
+import {
+  parsePorcelainStatusV2,
+  resolveGitToplevel,
+  runGit,
+} from "@heph/node-kit/git"
 import type { Worktree } from "@heph/protocol"
 import { z } from "zod"
 
-async function inspectGit(tree: Worktree) {
+async function inspectCheckout(path: string) {
   const git = async (...args: string[]) =>
     (
-      await runGit(tree.path, args, {
+      await runGit(path, args, {
         timeoutMs: 5000,
         env: { GIT_OPTIONAL_LOCKS: "0" },
       })
     ).stdout
-  const baseRef = tree.baseRef ?? "HEAD"
   const status = await git(
     "status",
     "--porcelain=v2",
@@ -20,21 +23,28 @@ async function inspectGit(tree: Worktree) {
     "-z",
     "--untracked-files=all",
   )
-  let headSha = "",
-    branch = "",
-    dirtyCount = 0,
-    untrackedCount = 0
-  const records = status.split("\0")
-  for (let i = 0; i < records.length; i++) {
-    const line = records[i]
-    if (line.startsWith("# branch.oid ")) headSha = line.slice(13)
-    else if (line.startsWith("# branch.head ")) branch = line.slice(14)
-    else if (line.startsWith("? ")) untrackedCount++
-    else if (/^[12u] /.test(line)) {
-      dirtyCount++
-      if (line.startsWith("2 ")) i++
-    }
+  const parsed = parsePorcelainStatusV2(status)
+  const { branch, untracked } = parsed
+  const headSha =
+    status
+      .split("\0")
+      .find((line) => line.startsWith("# branch.oid "))
+      ?.slice(13) ?? ""
+  const dirtyCount = parsed.entries.length - untracked.length
+  const untrackedCount = untracked.length
+  const isDetached = branch === "(detached)"
+  const summary = {
+    branch: isDetached ? null : branch,
+    headSha: headSha === "(initial)" ? "" : headSha,
+    isDetached,
+    dirtyCount,
+    untrackedCount,
   }
+  return { git, parsed, summary }
+}
+async function inspectGit(tree: Worktree) {
+  const { git, parsed, summary } = await inspectCheckout(tree.path)
+  const baseRef = tree.baseRef ?? "HEAD"
   const [counts, stat, local, paths] = await Promise.all([
     git("rev-list", "--left-right", "--count", `${baseRef}...HEAD`, "--"),
     git("diff", "--no-ext-diff", "--no-renames", "--numstat", baseRef, "--"),
@@ -49,14 +59,14 @@ async function inspectGit(tree: Worktree) {
     additions += Number(plus) || 0
     deletions += Number(minus) || 0
   }
-  const isDetached = branch === "(detached)"
   return {
-    branch: isDetached ? null : branch,
-    headSha,
+    ...summary,
     baseRef,
-    isDetached,
-    dirtyCount,
-    untrackedCount,
+    modifiedPaths: parsed.entries
+      .filter((entry) => entry.status !== "??")
+      .slice(0, 20)
+      .map((entry) => entry.path),
+    untrackedPaths: parsed.untracked.slice(0, 20),
     ahead,
     behind,
     additions,
@@ -70,15 +80,50 @@ async function inspectGit(tree: Worktree) {
 
 export function registerInspection(host: HostContext) {
   const pending = new Map<string, ReturnType<typeof inspectGit>>()
-  const inputSchema = z.object({ worktreeId: z.string().min(1) })
+  const managed = z.object({ worktreeId: z.string().min(1) })
+  const shared = z.object({
+    workspaceId: z.string().min(1),
+    threadId: z.string().optional(),
+    probe: z.boolean().optional(),
+  })
   for (const method of ["worktree.inspect", "worktree.inspectRemoval"]) {
+    const inputSchema =
+      method === "worktree.inspect" ? z.union([managed, shared]) : managed
     host.rpc.register({
       method,
       inputSchema,
       handler: async (raw) => {
-        const { worktreeId } = inputSchema.parse(raw)
+        const params = inputSchema.parse(raw)
         const { store } = host
-        const tree = store.worktrees.get(worktreeId)
+        if ("workspaceId" in params) {
+          const workspace = store.workspaces.get(params.workspaceId)
+          if (!workspace) throw new Error("Workspace not found")
+          const thread = params.threadId
+            ? store.threads.get(params.threadId)
+            : undefined
+          if (params.threadId && thread?.workspaceId !== workspace.id)
+            throw new Error("Thread unavailable")
+          const path = thread?.repoPath ?? workspace.rootPath
+          const root = await resolveGitToplevel(path).catch(() => null)
+          const owner = host.locks.describe(root ?? path)
+          const lock = {
+            locked: !!owner,
+            activeWriterThreadId: owner
+              ? (store.turns.get(owner)?.threadId ?? null)
+              : null,
+          }
+          if (!root || params.probe) return { isGit: !!root, ...lock }
+          const { parsed, summary } = await inspectCheckout(root)
+          return {
+            isGit: true,
+            ...summary,
+            baseRef: parsed.upstream ?? "HEAD",
+            ahead: parsed.ahead,
+            behind: parsed.behind,
+            ...lock,
+          }
+        }
+        const tree = store.worktrees.get(params.worktreeId)
         if (tree?.status !== "active") throw new Error("No active worktree")
         let inspection = pending.get(tree.id)
         if (!inspection) {
@@ -93,7 +138,12 @@ export function registerInspection(host: HostContext) {
         const activeWriterThreadId = owner
           ? (store.turns.get(owner)?.threadId ?? null)
           : null
-        const result = { ...git, activeWriterThreadId }
+        const result = {
+          ...git,
+          isGit: true,
+          locked: !!owner,
+          activeWriterThreadId,
+        }
         if (method === "worktree.inspect") return result
         const bound = "SELECT id FROM threads WHERE worktree_id=?"
         const ids = (query: string) =>

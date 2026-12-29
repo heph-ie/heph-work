@@ -8,13 +8,15 @@ import type {
   DelegatedTask,
   MemberSession,
   Message,
+  MessageDelivery,
   Thread,
+  ThreadRuntimeHold,
   Turn,
   TurnEvent,
   Workspace,
   Worktree,
 } from "@heph/protocol"
-import type { DaemonRpcClient } from "./rpc-client.js"
+import { type DaemonRpcClient, RpcCallError } from "./rpc-client.js"
 import type { WorkbenchStores } from "./stores.js"
 
 interface Snapshot {
@@ -65,6 +67,13 @@ export async function hydrateStores(
     // Minimal RPC fixtures return [] or undefined for unimplemented methods.
     if (snapshot === undefined || Array.isArray(snapshot)) {
       await hydrateLegacy(client, stores, current)
+      if (current())
+        await hydrateActivity(
+          client,
+          stores,
+          stores.thread.getSnapshot(),
+          current,
+        )
       return
     }
     if (
@@ -72,6 +81,8 @@ export async function hydrateStores(
       !snapshot.daemonInstanceId
     )
       throw new Error("Invalid workbench snapshot")
+    await hydrateActivity(client, stores, snapshot.threads, current)
+    if (!current()) return
     stores.workspace.set(() => Object.freeze(snapshot.workspaces))
     stores.agent.set(() => Object.freeze(snapshot.agentProfiles))
     stores.channel.set(() => Object.freeze(snapshot.channels))
@@ -254,4 +265,42 @@ export function watchSynchronization(
     if (online && endpoint && (opened || missedEvents))
       refresh(endpoint.url, opened)
   })
+}
+
+// Plugin state lives outside workbench.snapshot. Keep the socket fence open
+// across these reads and bound fan-out for workspaces with many old threads.
+async function hydrateActivity(
+  client: DaemonRpcClient,
+  stores: WorkbenchStores,
+  threads: readonly Thread[],
+  current: () => boolean,
+) {
+  async function list<T>(
+    method: string,
+    params: Record<string, string>,
+  ): Promise<T[]> {
+    try {
+      const rows = await client.call<T[]>(method, params)
+      return Array.isArray(rows) ? rows : []
+    } catch (error) {
+      if (error instanceof RpcCallError && error.code === -32601) return []
+      throw error
+    }
+  }
+  const deliveries: MessageDelivery[][] = []
+  let next = 0
+  const [holds] = await Promise.all([
+    list<ThreadRuntimeHold>("acp.listActiveHolds", {}),
+    ...Array.from({ length: Math.min(8, threads.length) }, async () => {
+      while (current() && next < threads.length) {
+        const i = next++
+        deliveries[i] = await list<MessageDelivery>("delivery.list", {
+          threadId: threads[i].id,
+        })
+      }
+    }),
+  ])
+  if (!current()) return
+  stores.activeHolds.set(() => holds.filter((h) => h.backgroundTaskCount > 0))
+  stores.messageDeliveries.set(() => deliveries.flat())
 }

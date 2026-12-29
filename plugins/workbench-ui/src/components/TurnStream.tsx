@@ -82,8 +82,9 @@ function statusOfTurn(turn: Turn | undefined): StatusKind | null {
     case "failed":
       return "failed"
     case "queued":
-    case "cancelled":
       return "queued"
+    case "cancelled":
+      return "idle"
     default:
       return "idle"
   }
@@ -1811,15 +1812,14 @@ export function TurnStream({
       .filter((q) => q.parentThreadId === threadId && q.status === "pending")
       .map((q) => q.taskId),
   )
-  const legacyChildThreads =
-    delegatedTasks.length > 0
-      ? []
-      : threads.filter(
-          (th) =>
-            th.parentThreadId === threadId &&
-            th.relationshipToParent !== "subagent" &&
-            th.relationshipToParent !== "fork",
-        )
+  const represented = new Set(delegatedTasks.map((task) => task.childThreadId))
+  const legacyChildThreads = threads.filter(
+    (th) =>
+      th.parentThreadId === threadId &&
+      !represented.has(th.id) &&
+      th.relationshipToParent !== "fork" &&
+      th.relationshipToParent !== "subagent",
+  )
 
   const renderedTurnIds = new Set(threadTurns.map((turn) => turn.id))
   const tasksByTurnId = new Map<string, DelegatedTask[]>()

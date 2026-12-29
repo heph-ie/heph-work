@@ -172,6 +172,20 @@ afterEach(() => {
 })
 
 describe("@core/worktree", () => {
+  it("probes non-Git workspaces and inspects shared checkout HEAD", async () => {
+    const h = await setup()
+    const probe = (workspaceId: string) =>
+      h.ctx.rpc.dispatch("worktree.inspect", { workspaceId, probe: true })
+    expect(await probe(h.workspaceId)).toMatchObject({ isGit: false })
+    const ws = h.ctx.store.workspaces.create({ name: "Repo", rootPath: h.repo })
+    expect(await probe(ws.id)).toMatchObject({ isGit: true })
+    expect(
+      await h.ctx.rpc.dispatch("worktree.inspect", { workspaceId: ws.id }),
+    ).toMatchObject({ branch: "main", headSha: h.baseSha, isGit: true })
+    await expect(
+      h.ctx.rpc.dispatch("worktree.inspectRemoval", { workspaceId: ws.id }),
+    ).rejects.toThrow()
+  })
   it("inspects detached commits, queued work and nested checkouts before removal", async () => {
     const h = await setup()
     const wt = await h.ctx.worktree.createForThread({
@@ -254,6 +268,8 @@ describe("@core/worktree", () => {
     expect(await inspect("worktree.inspectRemoval")).toMatchObject({
       canRemove: false,
       blockers: ["dirty", "untracked"],
+      modifiedPaths: ["src/app.ts"],
+      untrackedPaths: ["notes/new.ts"],
     })
     await h.ctx.worktree.removeWorktree(wt.id)
     expect(existsSync(wt.path)).toBe(false)

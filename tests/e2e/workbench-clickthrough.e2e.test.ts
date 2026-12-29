@@ -336,7 +336,11 @@ async function auditConversation(page: Page) {
     .getByTestId(/^thread-more-/)
     .click()
   const actions = page.getByRole("menu")
-  await expect(actions.getByRole("menuitem")).toHaveCount(1)
+  await expect(actions.getByRole("menuitem")).toHaveText([
+    "Pin",
+    "Archive",
+    "Delete thread",
+  ])
   await expect(actions).toBeVisible()
   expect((await actions.boundingBox())?.width).toBeLessThan(170)
   await actions.getByRole("menuitem", { name: "Delete thread" }).click()

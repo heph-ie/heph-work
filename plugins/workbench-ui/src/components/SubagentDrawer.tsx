@@ -2,6 +2,7 @@ import { ArrowUpRight, FileDiff, Square, X } from "lucide-react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
+import { useMarkRead } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
@@ -46,6 +47,7 @@ export function SubagentDrawer({
   onClose,
 }: SubagentDrawerProps) {
   const { stores, t, navigate, openDiff } = useApp()
+  useMarkRead(childThreadId)
   const delegatedTasks = useStore(stores.delegatedTask)
   const agents = useStore(stores.agent)
   const threads = useStore(stores.thread)
@@ -91,18 +93,12 @@ export function SubagentDrawer({
   const isActive = task ? isDelegatedTaskActive(task.status) : false
   const childGates = gates.filter((gate) => gate.threadId === childThreadId)
   const hasChildTurns = turns.some((turn) => turn.threadId === childThreadId)
-  const hasActiveChildTurn = turns.some(
-    (tr) =>
-      tr.threadId === childThreadId &&
-      (tr.status === "running" ||
-        tr.status === "queued" ||
-        tr.status === "waiting_gate"),
-  )
-  const canStop = isActive || hasActiveChildTurn
-  const { stop: stopTask, stopping } = useStopExecution(
-    childThreadId,
-    isActive ? task?.id : undefined,
-  )
+  const {
+    stop: stopTask,
+    stopping,
+    stopTitle,
+    canStop,
+  } = useStopExecution(childThreadId, isActive ? task?.id : undefined)
   return (
     <div
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
@@ -159,10 +155,10 @@ export function SubagentDrawer({
               <FileDiff size={14} />
             </Button>
           ) : null}
-          {canStop ? (
+          {isActive || canStop || stopping ? (
             <Button
-              aria-label={t.stop}
-              title={t.stop}
+              aria-label={stopping ? t.stopping : t.stop}
+              title={stopTitle}
               data-testid="subagent-stop"
               loading={stopping}
               onClick={stopTask}

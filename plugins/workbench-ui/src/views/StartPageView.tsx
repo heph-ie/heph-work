@@ -5,8 +5,9 @@ import type {
   Workspace,
   Worktree,
 } from "@heph/protocol"
+import { Button, Input, isImeCompositionKey, useAsyncResource } from "@heph/ui"
 import { ChevronDown, Folder, GitBranch } from "lucide-react"
-import { type ReactNode, useReducer, useRef, useState } from "react"
+import { type ReactNode, useId, useReducer, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
   ChatComposer,
@@ -196,7 +197,7 @@ function ProjectDraft({
   phase: StartDraftPhase
   dispatch: (event: DraftEvent) => void
 }) {
-  const { client, stores, t, navigate, preferences, toast } = useApp()
+  const { client, stores, t, navigate, preferences, toast, locale } = useApp()
   const workspaceId = workspace.id
   const profiles = useStore(stores.agent).filter(
     (a) => !a.workspaceId || a.workspaceId === workspaceId,
@@ -229,6 +230,17 @@ function ProjectDraft({
   const [open, setOpen] = useState(false)
   const [useWorktree, setUseWorktree] = useState(false)
 
+  const baseId = useId()
+  const [baseRef, setBaseRef] = useState("HEAD")
+  const zh = locale === "zh-CN"
+  const probe = useAsyncResource(
+    () =>
+      client.call<{ isGit: boolean }>("worktree.inspect", {
+        workspaceId,
+        probe: true,
+      }),
+    { key: workspaceId },
+  )
   const progressRef = useRef<Progress | null>(null)
 
   async function submit(payload: DraftSubmitPayload) {
@@ -299,24 +311,22 @@ function ProjectDraft({
       progress.thread = thread
       stores.thread.set((prev) => upsertEntity(prev, thread))
       if (useWorktree && !progress.worktree) {
-        try {
-          progress.worktree = await client.call<Worktree>("worktree.create", {
-            workspaceId,
-            repoPath: workspace.rootPath,
-            threadId: thread.id,
-            baseRef: "HEAD",
-          })
-        } catch (error) {
-          if (!/not a git|non-git/i.test(String(error))) throw error
-          setUseWorktree(false)
-          toast.show({ title: t.nonGitWorktreeHint, tone: "warn" })
-        }
+        progress.worktree = await client.call<Worktree>("worktree.create", {
+          workspaceId,
+          repoPath: workspace.rootPath,
+          threadId: thread.id,
+          baseRef: baseRef.trim() || "HEAD",
+        })
       }
       const worktree = progress.worktree
       if (worktree) {
         stores.worktree.set((prev) => upsertEntity(prev, worktree))
         stores.thread.set((prev) =>
-          upsertEntity(prev, { ...thread, worktreeId: worktree.id }),
+          upsertEntity(prev, {
+            ...thread,
+            worktreeId: worktree.id,
+            repoPath: worktree.path,
+          }),
         )
       }
       const attachmentArtifactIds: string[] = []
@@ -473,19 +483,59 @@ function ProjectDraft({
       )}
     </fieldset>
   )
+  const locked = phase === "submitting" || !!progressRef.current?.worktree
   const toggle = (
-    <button
-      type="button"
-      data-testid="start-worktree-toggle"
-      aria-pressed={useWorktree}
-      disabled={phase !== "editing" && !!progressRef.current?.worktree}
-      title={useWorktree ? t.startPageWorktreeOn : t.startPageWorktreeOff}
-      className="mr-auto inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary disabled:cursor-not-allowed disabled:opacity-50 aria-pressed:bg-[var(--m-teal)]/15 aria-pressed:text-[var(--m-teal)]"
-      onClick={() => setUseWorktree(!useWorktree)}
-    >
-      <GitBranch aria-hidden size={14} strokeWidth={1.75} />
-      {t.startPageWorktree}
-    </button>
+    <div className="mr-auto flex flex-wrap items-center gap-1 text-xs text-ink-secondary">
+      {probe.data?.isGit === false ? (
+        <span data-testid="start-worktree-toggle">
+          {zh
+            ? "本地目录 · 写入将自动串行加锁"
+            : "Local · writes run one at a time"}
+        </span>
+      ) : (
+        <>
+          <Button
+            size="sm"
+            variant={useWorktree ? "ghost" : "secondary"}
+            disabled={locked}
+            aria-pressed={!useWorktree}
+            onClick={() => setUseWorktree(false)}
+          >
+            {zh ? "本地目录" : "Local"}
+          </Button>
+          <Button
+            size="sm"
+            data-testid="start-worktree-toggle"
+            variant={useWorktree ? "secondary" : "ghost"}
+            aria-pressed={useWorktree}
+            disabled={locked || !probe.data?.isGit}
+            title={probe.error ? t.statusUnavailable : t.startPageWorktreeOn}
+            onClick={() => setUseWorktree(!useWorktree)}
+          >
+            <GitBranch aria-hidden size={14} strokeWidth={1.75} />
+            {zh ? "新建工作树" : "New Worktree"}
+          </Button>
+          {useWorktree && (
+            <label htmlFor={baseId} className="flex items-center gap-1">
+              {zh ? "基准引用" : "Base Ref"}
+              <Input
+                id={baseId}
+                size="sm"
+                className="max-w-28 font-mono"
+                value={baseRef}
+                placeholder="HEAD"
+                disabled={locked}
+                onChange={(e) => setBaseRef(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeCompositionKey(e) || e.key === "Enter")
+                    e.stopPropagation()
+                }}
+              />
+            </label>
+          )}
+        </>
+      )}
+    </div>
   )
   return (
     <div className="w-full max-w-[820px]">

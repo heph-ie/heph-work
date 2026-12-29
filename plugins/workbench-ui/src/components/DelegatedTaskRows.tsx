@@ -5,11 +5,11 @@ import type {
   Worktree,
 } from "@heph/protocol"
 import { FileDiff, PanelRightOpen, X } from "lucide-react"
-import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import type { Dictionary } from "../i18n/index.js"
 import { collectDescendantTasks } from "../lib/project-helpers.js"
+import { useStopExecution } from "../lib/useStopExecution.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
@@ -87,17 +87,13 @@ export function DelegatedTaskRows({
   channelId,
   pendingQuestionTaskIds: pendingQuestionTaskIdsProp,
 }: DelegatedTaskRowsProps) {
-  const { client, stores, t, openDiff, setInspector } = useApp()
+  const { stores, t, openDiff, setInspector } = useApp()
   const storeAgents = useStore(stores.agent)
   const storeWorktrees = useStore(stores.worktree)
   const storeThreads = useStore(stores.thread)
   const gates = useStore(stores.gate)
   const delegatedTasks = useStore(stores.delegatedTask)
   const storeQuestions = useStore(stores.delegatedQuestion)
-  const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  )
-
   if (tasks.length === 0) {
     return null
   }
@@ -114,27 +110,6 @@ export function DelegatedTaskRows({
     new Set(
       storeQuestions.filter((q) => q.status === "pending").map((q) => q.taskId),
     )
-
-  function cancelTask(taskId: string) {
-    setCancellingIds((prev) => {
-      const next = new Set(prev)
-      next.add(taskId)
-      return next
-    })
-    void client
-      .call("delegation.cancel", { taskId })
-      .catch(() => {})
-      .finally(() => {
-        setCancellingIds((prev) => {
-          if (!prev.has(taskId)) {
-            return prev
-          }
-          const next = new Set(prev)
-          next.delete(taskId)
-          return next
-        })
-      })
-  }
 
   return (
     <div
@@ -261,23 +236,32 @@ export function DelegatedTaskRows({
                   <FileDiff aria-hidden size={15} />
                 </Button>
               ) : null}
-              {active ? (
-                <Button
-                  aria-label={t.cancelTask}
-                  title={t.cancelTask}
-                  data-testid={`delegated-task-cancel-${task.id}`}
-                  loading={cancellingIds.has(task.id)}
-                  onClick={() => cancelTask(task.id)}
-                  size="icon-sm"
-                  variant="ghost"
-                >
-                  <X aria-hidden size={15} />
-                </Button>
-              ) : null}
+              {active ? <CancelTask task={task} /> : null}
             </div>
           </div>
         )
       })}
     </div>
+  )
+}
+
+function CancelTask({ task }: { task: DelegatedTask }) {
+  const { t } = useApp()
+  const { stop, stopping, stopTitle } = useStopExecution(
+    task.childThreadId,
+    task.id,
+  )
+  return (
+    <Button
+      aria-label={stopping ? t.stopping : t.cancelTask}
+      title={stopTitle === t.stop ? t.cancelTask : stopTitle}
+      data-testid={`delegated-task-cancel-${task.id}`}
+      loading={stopping}
+      onClick={stop}
+      size="icon-sm"
+      variant="ghost"
+    >
+      <X aria-hidden size={15} />
+    </Button>
   )
 }

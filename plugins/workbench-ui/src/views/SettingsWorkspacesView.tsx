@@ -11,8 +11,8 @@ import {
 import { Pencil, RefreshCw, Trash2 } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
+import { WorktreeRemovalDialog } from "../components/WorktreeRemovalDialog.js"
 import { useStore } from "../hooks.js"
-import { useKeyedMutation } from "../lib/async-resource.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { removeEntity, upsertEntity } from "../lib/project-helpers.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
@@ -80,7 +80,7 @@ type StatusEntry =
  * Workspaces & Worktrees view: inline IME-guarded project rename
  * (`workspace.update`, read-only `rootPath`) and active Git worktree
  * inspection/removal (`worktree.status` + `worktree.remove`) guarding
- * active turns and confirming dirty removals.
+ * active turns and reviewing removal blockers.
  */
 export function SettingsWorkspacesView() {
   const { client, stores, t, toast, locale } = useApp()
@@ -93,10 +93,8 @@ export function SettingsWorkspacesView() {
   const [wsError, setWsError] = useState<string | null>(null)
 
   const [statuses, setStatuses] = useState<Record<string, StatusEntry>>({})
-  const [confirmingWtId, setConfirmingWtId] = useState<string | null>(null)
-  const removals = useKeyedMutation<string>()
+  const [reviewIds, setReviewIds] = useState<string[]>([])
   const confirm = useDangerConfirm()
-  const [wtError, setWtError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
   const lastRefreshTickRef = useRef(refreshTick)
   const statusesRef = useRef(statuses)
@@ -125,7 +123,7 @@ export function SettingsWorkspacesView() {
     lastRefreshTickRef.current = refreshTick
 
     if (isExplicitRefresh) {
-      setConfirmingWtId(null)
+      setReviewIds([])
     }
 
     if (activeWorktrees.length === 0) {
@@ -263,43 +261,6 @@ export function SettingsWorkspacesView() {
     }
   }
 
-  async function executeRemove(
-    worktreeId: string,
-    mode: "request" | "confirmed" | "clean" = "request",
-  ) {
-    await removals.run(worktreeId, async () => {
-      setWtError(null)
-      try {
-        const latest = await client.call<WorktreeStatus>("worktree.status", {
-          worktreeId,
-        })
-        setStatuses((prev) => ({
-          ...prev,
-          [worktreeId]: { state: "ok", data: latest },
-        }))
-        if (latest.activeTurns !== 0 || !latest.isGit) return
-        if (latest.dirty !== false) {
-          if (mode === "clean") return
-          const entry = statuses[worktreeId]
-          if (
-            mode !== "confirmed" ||
-            entry?.state !== "ok" ||
-            latest.changedFiles !== entry.data.changedFiles
-          ) {
-            setConfirmingWtId(worktreeId)
-            return
-          }
-        }
-        await client.call("worktree.remove", { worktreeId })
-        stores.worktree.set((prev) => removeEntity(prev, worktreeId))
-        setConfirmingWtId((prev) => (prev === worktreeId ? null : prev))
-      } catch (cause) {
-        if (mode === "clean") throw cause
-        setWtError(cause instanceof Error ? cause.message : String(cause))
-      }
-    })
-  }
-
   const zh = locale === "zh-CN"
   const hooksLabel = zh ? "工作树初始化钩子" : "Worktree Setup Hooks"
   const [policy, setPolicy] = useState<SetupPolicy>()
@@ -320,7 +281,7 @@ export function SettingsWorkspacesView() {
   }
   const [prefix, setPrefix] = useState("heph/")
   const [feedback, setFeedback] = useState("")
-  const [cleaning, setCleaning] = useState(false)
+
   useEffect(() => {
     let active = true
     void Promise.resolve()
@@ -353,34 +314,19 @@ export function SettingsWorkspacesView() {
       entry.data.activeTurns === 0
     )
   })
-  async function cleanIdle() {
-    if (
-      !(await confirm(
-        t.cleanCleanWorktrees,
-        t.confirmRemove,
-        <span className="whitespace-pre-wrap">
-          {clean.map((w) => w.path).join("\n")}
-        </span>,
-      ))
-    )
-      return
-    setCleaning(true)
-    try {
-      for (const { id } of clean) await executeRemove(id, "clean")
-    } catch (error) {
-      setWtError(String(error))
-    } finally {
-      setCleaning(false)
-      refreshStatuses()
-    }
-  }
-
+  const review = activeWorktrees.filter((w) => reviewIds.includes(w.id))
   return (
     <SettingsPage
       layout="wide"
       id="settings-workspaces-view"
       title={t.workspaces}
     >
+      {review.length > 0 && (
+        <WorktreeRemovalDialog
+          trees={review}
+          onClose={() => setReviewIds([])}
+        />
+      )}
       <SettingsCard title={t.worktreeDefaults}>
         <div className="flex flex-wrap items-center gap-2 px-4 py-3">
           <Field label={t.worktreeBranchPrefix}>
@@ -434,10 +380,7 @@ export function SettingsWorkspacesView() {
             <Button
               size="sm"
               variant="secondary"
-              disabled={
-                cleaning || removals.pendingKeys.size > 0 || !!confirmingWtId
-              }
-              onClick={() => void cleanIdle()}
+              onClick={() => setReviewIds(clean.map((w) => w.id))}
             >
               {t.cleanCleanWorktrees}
             </Button>
@@ -588,14 +531,6 @@ export function SettingsWorkspacesView() {
             </Button>
           ) : null}
         </div>
-        {wtError ? (
-          <div
-            className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
-            data-testid="worktree-error"
-          >
-            {wtError}
-          </div>
-        ) : null}
         {activeWorktrees.length === 0 ? (
           <div data-testid="worktrees-empty">
             <EmptyState title={t.noActiveWorktrees} />
@@ -607,12 +542,6 @@ export function SettingsWorkspacesView() {
               const entry = statuses[wt.id] ?? { state: "loading" }
               const status = entry.state === "ok" ? entry.data : null
               const blocked = status !== null && status.activeTurns > 0
-              const confirming =
-                confirmingWtId === wt.id && status !== null && !blocked
-              const removing = removals.isPending(wt.id)
-              const removeDisabled =
-                cleaning || !status?.isGit || blocked || removing
-
               return (
                 <div
                   className="flex flex-col gap-2 border-b border-hairline px-4 py-3 last:border-b-0"
@@ -668,50 +597,19 @@ export function SettingsWorkspacesView() {
                     </div>
                     <Button
                       data-testid={`worktree-remove-${wt.id}`}
-                      disabled={removeDisabled}
+                      disabled={!status?.isGit || blocked}
                       title={
                         blocked
                           ? t.activeTurnsBlocked(status.activeTurns)
                           : undefined
                       }
-                      loading={removing}
-                      onClick={() => void executeRemove(wt.id)}
+                      onClick={() => setReviewIds([wt.id])}
                       size="sm"
                       variant="destructive"
                     >
                       {t.remove}
                     </Button>
                   </div>
-
-                  {confirming ? (
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg"
-                      data-testid={`worktree-confirm-${wt.id}`}
-                    >
-                      <span>{t.dirtyWorktreeWarning(status.changedFiles)}</span>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          data-testid={`worktree-confirm-cancel-${wt.id}`}
-                          onClick={() => setConfirmingWtId(null)}
-                          size="sm"
-                          variant="ghost"
-                        >
-                          {t.cancel}
-                        </Button>
-                        <Button
-                          data-testid={`worktree-confirm-remove-${wt.id}`}
-                          loading={removing}
-                          onClick={() => {
-                            void executeRemove(wt.id, "confirmed")
-                          }}
-                          size="sm"
-                          variant="destructive"
-                        >
-                          {t.confirmRemove}
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
                 </div>
               )
             })}

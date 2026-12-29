@@ -9,7 +9,9 @@ import type {
   DelegatedTask,
   MemberSession,
   Message,
+  MessageDelivery,
   Thread,
+  ThreadRuntimeHold,
   Turn,
   TurnEvent,
   Workspace,
@@ -17,6 +19,7 @@ import type {
 } from "@heph/protocol"
 import { StoreDomainEventSchema } from "@heph/protocol"
 import type { Locale } from "./i18n/index.js"
+import { indexActivity } from "./lib/thread-activity.js"
 
 export type WorkbenchEvent =
   DaemonEventEnvelope | { type: "plugins.themesChanged" }
@@ -167,6 +170,12 @@ export interface WorkbenchStores {
   colorThemeStore: Store<string>
   themeRevision: Store<number>
   clientPluginErrors: Store<Record<string, string>>
+  messageDeliveries: Store<readonly MessageDelivery[]>
+  activity: Pick<
+    Store<ReturnType<typeof indexActivity>>,
+    "getSnapshot" | "subscribe"
+  >
+  activeHolds: Store<readonly ThreadRuntimeHold[]>
   stopping: Store<readonly string[]>
   daemon: Store<DaemonSnapshot>
   workspace: Store<readonly Workspace[]>
@@ -214,10 +223,54 @@ export function createWorkbenchStores(): WorkbenchStores {
   const gate = createStore<readonly DecisionGate[]>(EMPTY_ENTITIES)
   const worktree = createStore<readonly Worktree[]>(EMPTY_ENTITIES)
   const artifact = createStore<readonly ArtifactRef[]>(EMPTY_ENTITIES)
+  const messageDeliveries = createStore<readonly MessageDelivery[]>([])
+  const activeHolds = createStore<readonly ThreadRuntimeHold[]>([])
   const stopping = createStore<readonly string[]>([])
   const delegatedTask = createStore<readonly DelegatedTask[]>(EMPTY_ENTITIES)
   const delegatedQuestion =
     createStore<readonly DelegatedQuestion[]>(EMPTY_ENTITIES)
+
+  // Rebuild lazily once per change, shared by every mounted activity consumer.
+  let activityIndex: ReturnType<typeof indexActivity> | undefined
+  const listeners = new Set<() => void>()
+  for (const source of [
+    thread,
+    memberSession,
+    message,
+    turn,
+    gate,
+    delegatedTask,
+    delegatedQuestion,
+    messageDeliveries,
+    activeHolds,
+  ]) {
+    source.subscribe(() => {
+      activityIndex = undefined
+      for (const listener of listeners) listener()
+    })
+  }
+  const activity = {
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    getSnapshot() {
+      activityIndex ??= indexActivity({
+        threads: thread.getSnapshot(),
+        sessions: memberSession.getSnapshot(),
+        messages: message.getSnapshot(),
+        turns: turn.getSnapshot(),
+        gates: gate.getSnapshot(),
+        tasks: delegatedTask.getSnapshot(),
+        questions: delegatedQuestion.getSnapshot(),
+        deliveries: messageDeliveries.getSnapshot(),
+        holds: activeHolds.getSnapshot(),
+      })
+      return activityIndex
+    },
+  }
 
   function removeThreads(ids: Set<string>, workspaceId?: string): void {
     const turnIds = new Set(
@@ -230,6 +283,8 @@ export function createWorkbenchStores(): WorkbenchStores {
       item.workspaceId === workspaceId ||
       ids.has(item.parentThreadId) ||
       ids.has(item.childThreadId)
+    removeWhere(activeHolds, (h) => ids.has(h.threadId))
+    removeWhere(messageDeliveries, (d) => ids.has(d.threadId))
     removeWhere(turnEvent, (e) => turnIds.has(e.turnId))
     removeWhere(turn, (t) => ids.has(t.threadId))
     removeWhere(memberSession, (s) => ids.has(s.threadId))
@@ -291,6 +346,25 @@ export function createWorkbenchStores(): WorkbenchStores {
     }
     const { type, payload } = validated as { type: string; payload: unknown }
     switch (type) {
+      case "delivery.updated": {
+        const { delivery } = payload as { delivery: MessageDelivery }
+        messageDeliveries.set((prev) =>
+          prev.some(
+            (d) => d.id === delivery.id && d.revision >= delivery.revision,
+          )
+            ? prev
+            : upsertById(prev, delivery),
+        )
+        return
+      }
+      case "acp.hold_changed": {
+        const { hold } = payload as { hold: ThreadRuntimeHold }
+        activeHolds.set((prev) => {
+          const rest = prev.filter((h) => h.handleId !== hold.handleId)
+          return hold.backgroundTaskCount > 0 ? [...rest, hold] : rest
+        })
+        return
+      }
       case "workspace.deleted": {
         const { workspaceId } = payload as { workspaceId: string }
         const belongs = (item: { workspaceId?: string }) =>
@@ -420,6 +494,21 @@ export function createWorkbenchStores(): WorkbenchStores {
         // snapshot (events.ts) and drops it from the projection.
         const snapshot = (payload as { worktree: Worktree }).worktree
         if (type === "worktree.removed") {
+          const root = workspace
+            .getSnapshot()
+            .find((w) => w.id === snapshot.workspaceId)?.rootPath
+          thread.set((prev) =>
+            prev.map((t) =>
+              t.worktreeId === snapshot.id
+                ? {
+                    ...t,
+                    worktreeId: undefined,
+                    originCwd: t.originCwd ?? snapshot.path,
+                    repoPath: root,
+                  }
+                : t,
+            ),
+          )
           worktree.set((prev) => removeById(prev, snapshot.id))
           return
         }
@@ -482,6 +571,8 @@ export function createWorkbenchStores(): WorkbenchStores {
     gate.set(() => EMPTY_ENTITIES)
     worktree.set(() => EMPTY_ENTITIES)
     artifact.set(() => EMPTY_ENTITIES)
+    activeHolds.set(() => [])
+    messageDeliveries.set(() => [])
     stopping.set(() => [])
     delegatedTask.set(() => EMPTY_ENTITIES)
     delegatedQuestion.set(() => EMPTY_ENTITIES)
@@ -499,6 +590,7 @@ export function createWorkbenchStores(): WorkbenchStores {
       missedEvents: false,
     }),
     workspace,
+    activity,
     agent,
     channel,
     thread,
@@ -515,6 +607,8 @@ export function createWorkbenchStores(): WorkbenchStores {
     worktree,
     artifact,
     stopping,
+    activeHolds,
+    messageDeliveries,
     delegatedTask,
     delegatedQuestion,
     beginHydration,

@@ -1,0 +1,287 @@
+/** @vitest-environment jsdom */
+import type { MessageDelivery } from "@heph/protocol"
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react"
+import { afterEach, expect, it, vi } from "vitest"
+import { AppProvider } from "../app-context.js"
+import { en } from "../i18n/en.js"
+import { createToastController } from "../primitives/Toaster.js"
+import type { DaemonRpcClient } from "../rpc-client.js"
+import { createWorkbenchStores } from "../stores.js"
+import { ChatComposer } from "./ChatComposer.js"
+
+afterEach(cleanup)
+
+const item: MessageDelivery = {
+  id: "q1",
+  threadId: "thread",
+  channelId: "channel",
+  body: "first",
+  kind: "queue",
+  status: "queued",
+  position: 0,
+  revision: 2,
+  requestId: "req",
+  agentProfileId: "agent",
+  createdAt: "2026-01-01T00:00:00Z",
+  updatedAt: "2026-01-01T00:00:00Z",
+}
+
+function setup(...rows: MessageDelivery[]) {
+  const stores = createWorkbenchStores()
+  stores.messageDeliveries.set(() => rows)
+  stores.agent.set(() => [
+    {
+      id: "agent",
+      name: "Pilot",
+      workspaceId: "ws",
+      providerId: "codex",
+      permissionPolicy: "ask",
+      createdAt: item.createdAt,
+    },
+  ])
+  const call = vi.fn(
+    async (_method: string, _params: unknown): Promise<unknown> => ({}),
+  )
+  const toast = createToastController()
+  render(
+    <AppProvider
+      stores={stores}
+      toast={toast}
+      client={{ call } as unknown as DaemonRpcClient}
+    >
+      <ChatComposer
+        threadId="thread"
+        memberAgentIds={["agent"]}
+        workspaceId="ws"
+      />
+    </AppProvider>,
+  )
+  return { stores, call, toast }
+}
+function button(name: string) {
+  return screen.getByRole("button", { name })
+}
+
+it("edits with the original revision and guards CJK confirmation Enter", async () => {
+  const { call, stores } = setup(item)
+  fireEvent.click(button(en.queueEdit))
+  const editor = screen.getByRole("textbox", { name: en.queueEdit })
+  fireEvent.change(editor, { target: { value: "下一步" } })
+  act(() => stores.messageDeliveries.set(() => [{ ...item, revision: 3 }]))
+  fireEvent.keyDown(editor, { key: "Enter", keyCode: 229 })
+  expect(call).not.toHaveBeenCalledWith("delivery.edit", expect.anything())
+  await act(async () => {
+    fireEvent.keyDown(editor, { key: "Enter" })
+  })
+  expect(call).toHaveBeenCalledWith("delivery.edit", {
+    threadId: "thread",
+    id: "q1",
+    revision: 2,
+    body: "下一步",
+  })
+})
+
+it("preserves both the unsent draft and a racing edit when a worker claims it", () => {
+  const { stores, toast, call } = setup(item)
+  const composer = screen.getByTestId("composer-input") as HTMLInputElement
+  fireEvent.change(composer, { target: { value: "other draft" } })
+  fireEvent.click(button(en.queueEdit))
+  fireEvent.change(screen.getByRole("textbox", { name: en.queueEdit }), {
+    target: { value: "edited" },
+  })
+  act(() =>
+    stores.messageDeliveries.set(() => [
+      { ...item, status: "claimed", revision: 3 },
+    ]),
+  )
+  expect(toast.store.getSnapshot().at(-1)?.title).toBe(en.queueStarted)
+  expect(composer.value).toBe("other draft\nedited")
+  expect(call).not.toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.anything(),
+  )
+})
+
+it("orders the entire queue, collapses overflow and withdraws a specific row", async () => {
+  const { call } = setup(
+    { ...item, id: "q3", body: "third", position: 3 },
+    { ...item, id: "q2", body: "second", position: 1 },
+    { ...item, attachments: ["image"] },
+    { ...item, id: "other", threadId: "other", body: "hidden" },
+  )
+  expect(screen.queryByText("third")).toBeNull()
+  expect(screen.getByLabelText(en.queueAttachments)).toBeTruthy()
+  expect(screen.getAllByText("Pilot").length).toBeGreaterThanOrEqual(2)
+  await act(async () => {
+    fireEvent.click(button(en.queuePromote))
+  })
+  expect(call).toHaveBeenCalledWith("delivery.reorder", {
+    threadId: "thread",
+    ids: ["q2", "q1", "q3"],
+  })
+  fireEvent.click(button(`${en.showMore} (+1)`))
+  expect(screen.getByText("third")).toBeTruthy()
+  expect(screen.queryByText("hidden")).toBeNull()
+  await act(async () => {
+    fireEvent.click(
+      screen.getAllByRole("button", { name: en.queueWithdraw })[2],
+    )
+  })
+  expect(call).toHaveBeenCalledWith("delivery.cancel", {
+    threadId: "thread",
+    id: "q3",
+  })
+})
+
+it.each([
+  [en.queueResume, "resume"],
+  [en.queueDiscard, "discard"],
+])("offers %s only when paused", async (label, op) => {
+  const { call, stores } = setup(item)
+  expect(screen.queryByText(en.queuePaused)).toBeNull()
+  act(() => stores.messageDeliveries.set(() => [{ ...item, status: "paused" }]))
+  expect(screen.getByText(en.queuePaused)).toBeTruthy()
+  await act(async () => {
+    fireEvent.click(button(label))
+  })
+  expect(call).toHaveBeenCalledWith(`delivery.${op}`, { threadId: "thread" })
+})
+
+it("separates unread, fetched and expired note receipts and only requeues expired notes", async () => {
+  const note = { ...item, kind: "note" as const }
+  const { stores, call } = setup(note)
+  expect(screen.getByText(en.notePending)).toBeTruthy()
+  act(() =>
+    stores.messageDeliveries.set(() => [{ ...note, status: "fetched" }]),
+  )
+  expect(screen.getByText(en.noteFetched)).toBeTruthy()
+  expect(screen.queryByText(en.queueRequeue)).toBeNull()
+  act(() =>
+    stores.messageDeliveries.set(() => [{ ...note, status: "expired" }]),
+  )
+  expect(screen.getByText(en.noteExpired)).toBeTruthy()
+  await act(async () => {
+    fireEvent.click(button(en.queueRequeue))
+  })
+  expect(call).toHaveBeenCalledWith("delivery.promote", {
+    threadId: "thread",
+    id: "q1",
+  })
+})
+
+it("queues by default during a turn and reports Stop separately without losing a draft", async () => {
+  const { stores, call, toast } = setup(item)
+  act(() =>
+    stores.turn.set(() => [
+      {
+        id: "turn",
+        threadId: "thread",
+        memberSessionId: "session",
+        agentProfileId: "agent",
+        triggerMessageId: "m",
+        triggerSequence: 1,
+        status: "running",
+        handedOff: false,
+        createdAt: item.createdAt,
+      },
+    ]),
+  )
+  const editor = screen.getByTestId("composer-input") as HTMLInputElement
+  fireEvent.change(editor, { target: { value: "next" } })
+  call.mockResolvedValueOnce({ outcome: "queued" })
+  fireEvent.click(button(en.queueMessage))
+  expect(call).toHaveBeenCalledWith("channels.postHumanMessage", {
+    threadId: "thread",
+    body: "next",
+    deliveryMode: "queue",
+  })
+  await waitFor(() =>
+    expect(toast.store.getSnapshot().at(-1)?.title).toBe(en.queued),
+  )
+  fireEvent.change(editor, { target: { value: "working draft" } })
+  call.mockResolvedValueOnce({
+    stoppedTurns: 1,
+    cancelledTasks: 2,
+    pausedDeliveries: 1,
+  })
+  fireEvent.click(screen.getByTestId("composer-stop"))
+  await waitFor(() =>
+    expect(toast.store.getSnapshot().at(-1)?.title).toBe(
+      en.stopReceipt(1, 2, 1),
+    ),
+  )
+  expect(editor.value).toBe("working draft")
+})
+
+it("reconciles a rejected edit before the dispatch event arrives", async () => {
+  const { call, toast } = setup(item)
+  fireEvent.click(button(en.queueEdit))
+  fireEvent.change(screen.getByRole("textbox", { name: en.queueEdit }), {
+    target: { value: "late edit" },
+  })
+  call
+    .mockRejectedValueOnce(new Error("conflict"))
+    .mockResolvedValueOnce([{ ...item, status: "dispatched", revision: 3 }])
+  await act(async () => {
+    fireEvent.click(button(en.save))
+  })
+  expect(call).toHaveBeenCalledWith("delivery.list", { threadId: "thread" })
+  expect(toast.store.getSnapshot().at(-1)?.title).toBe(en.queueStarted)
+  expect((screen.getByTestId("composer-input") as HTMLInputElement).value).toBe(
+    "late edit",
+  )
+})
+
+it("does not duplicate a successful edit dispatched while saving", async () => {
+  const { call, toast, stores } = setup(item)
+  fireEvent.click(button(en.queueEdit))
+  fireEvent.change(screen.getByRole("textbox", { name: en.queueEdit }), {
+    target: { value: "edited" },
+  })
+  const save = Promise.withResolvers<void>()
+  call.mockReturnValueOnce(save.promise)
+  fireEvent.click(button(en.save))
+  act(() =>
+    stores.messageDeliveries.set(() => [
+      { ...item, status: "dispatched", body: "edited", revision: 4 },
+    ]),
+  )
+  await act(async () => save.resolve())
+  expect(toast.store.getSnapshot()).toHaveLength(0)
+  expect((screen.getByTestId("composer-input") as HTMLInputElement).value).toBe(
+    "",
+  )
+})
+
+it("exposes the queue impact, blocks duplicate Stops and retries a failure", async () => {
+  const { call, toast } = setup(item)
+  const pending = Promise.withResolvers<void>()
+  call.mockReturnValueOnce(pending.promise)
+  const stop = screen.getByTestId("composer-stop") as HTMLButtonElement
+  expect(stop.title).toBe(en.stopScope(0, 1))
+  fireEvent.click(stop)
+  expect(stop.disabled).toBe(true)
+  expect(stop.title).toBe(en.stopping)
+  fireEvent.click(stop)
+  await act(async () => pending.reject(new Error("daemon unavailable")))
+  const failure = toast.store.getSnapshot().at(-1)
+  expect(failure?.title).toBe("daemon unavailable")
+  expect(stop.disabled).toBe(false)
+  call.mockResolvedValueOnce({
+    stoppedTurns: 0,
+    cancelledTasks: 0,
+    pausedDeliveries: 1,
+  })
+  await act(async () => failure?.action?.onClick())
+  expect(
+    call.mock.calls.filter(([method]) => method === "channels.stopThread"),
+  ).toHaveLength(2)
+  expect(toast.store.getSnapshot().at(-1)?.title).toBe(en.stopReceipt(0, 0, 1))
+})

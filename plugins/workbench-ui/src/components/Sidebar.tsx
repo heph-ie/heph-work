@@ -1,9 +1,10 @@
 import type { Channel, Thread, Workspace } from "@heph/protocol"
-import { Button } from "@heph/ui"
+import { Button, Input } from "@heph/ui"
 import {
   ArrowLeft,
   Blocks,
   Bot,
+  Check,
   ChevronRight,
   Clock,
   Ellipsis,
@@ -18,7 +19,7 @@ import {
   Trash2,
   UserPlus,
 } from "lucide-react"
-import { useContext, useEffect, useRef, useState } from "react"
+import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
   clampSidebarWidth,
@@ -29,6 +30,7 @@ import {
   useApp,
 } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { sidebarLabels } from "../i18n/sidebar.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
@@ -37,27 +39,30 @@ import {
   isActiveAgent,
   isSubagentThread,
   mainRootThreadId,
-  nestedMainThreads,
   resolveActiveWorkspaceId,
-  threadSubagentSummary,
   upsertEntity,
-  workspacePeerChannels,
 } from "../lib/project-helpers.js"
+import {
+  type Filter,
+  lastHumanSends,
+  type SidebarRow,
+  type Sort,
+  sidebarRows,
+} from "../lib/sidebar-rows.js"
+import { isHumanGate } from "../lib/thread-activity.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
+import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
-import { RpcCallError } from "../rpc-client.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
+import { ThreadRow } from "./ThreadRow.js"
 
-function focusMenu(menu: HTMLDivElement | null) {
-  menu?.focus()
-}
 function focusName(input: HTMLInputElement | null) {
   input?.select()
 }
@@ -82,6 +87,7 @@ export function Sidebar({
     ui,
     nav,
     shellLayout,
+    locale,
     t,
     setInspector,
     toast,
@@ -96,11 +102,60 @@ export function Sidebar({
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
-  const turns = useStore(stores.turn)
   const agents = useStore(stores.agent)
   const gates = useStore(stores.gate)
-  const delegatedTasks = useStore(stores.delegatedTask)
-  const delegatedQuestions = useStore(stores.delegatedQuestion)
+  const activity = useActivityInput()
+  const worktrees = useStore(stores.worktree)
+  const messages = useStore(stores.message)
+  const sends = useMemo(() => lastHumanSends(messages), [messages])
+  const labels = sidebarLabels[locale]
+  const [filter, setFilter] = useState<Filter>("active")
+  const [sort, setSort] = useState<Sort>("recent")
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60000)
+    return () => clearInterval(timer)
+  }, [])
+  const selected = route?.kind === "channel" ? route.channelId : undefined
+  const projectRows = useMemo(
+    () =>
+      Map.groupBy(
+        sidebarRows(channels, threads, sends, activity, filter, sort, selected),
+        (row) => row.channel.workspaceId,
+      ),
+    [channels, threads, sends, activity, filter, sort, selected],
+  )
+  const finished = useMemo(() => {
+    const ids = new Set<string>()
+    for (const rows of projectRows.values())
+      for (const row of rows) {
+        if (
+          row.nested ||
+          row.main ||
+          row.archived ||
+          row.run ||
+          row.target.pinnedAt ||
+          row.channel.id === selected ||
+          row.summary.busy ||
+          !row.thread
+        )
+          continue
+        if (activity.turns.get(row.thread.id)?.at(-1)?.status !== "completed")
+          continue
+        if (
+          Array.from(row.summary.threadIds).some(
+            (id) => activity.threads.get(id)?.pinnedAt,
+          )
+        )
+          continue
+        ids.add(row.channel.id)
+      }
+    return ids
+  }, [projectRows, selected, activity])
+  const latestFinished = useRef(finished)
+  useEffect(() => {
+    latestFinished.current = finished
+  }, [finished])
   const [renaming, setRenaming] = useState<string | null>(null)
 
   const visibleThreads = threads.filter((th) => !isSubagentThread(th))
@@ -116,11 +171,6 @@ export function Sidebar({
     id: string
     left: number
     top: number
-  } | null>(null)
-  const [compactMenu, setCompactMenu] = useState<{
-    id: string
-    top: number
-    left: number
   } | null>(null)
   const isCompact = sidebarWidth < SIDEBAR_COMPACT_THRESHOLD
   const stopDrag = useRef<(() => void) | null>(null)
@@ -191,7 +241,7 @@ export function Sidebar({
     }
   }
 
-  const pendingGates = gates.filter((gate) => gate.status === "pending")
+  const pendingGates = gates.filter(isHumanGate)
   const activeWorkspaceId = resolveActiveWorkspaceId(
     route,
     channels,
@@ -214,21 +264,6 @@ export function Sidebar({
       ...prev,
       [workspaceId]: !isProjectExpanded(workspaceId),
     }))
-  }
-
-  function channelIsRunning(channelId: string): boolean {
-    const ids = new Set(
-      threads.filter((th) => th.channelId === channelId).map((th) => th.id),
-    )
-    return turns.some(
-      (turn) => ids.has(turn.threadId) && turn.status === "running",
-    )
-  }
-
-  function threadIsRunning(threadId: string): boolean {
-    return turns.some(
-      (turn) => turn.threadId === threadId && turn.status === "running",
-    )
   }
 
   function more(id: string, items: DropdownMenuItem[]) {
@@ -297,24 +332,92 @@ export function Sidebar({
     }
   }
 
-  async function setLead(channel: Channel, agentId: string) {
-    const channelId = channel.id
-    if (!channel.memberAgentIds.includes(agentId)) {
-      const updated = await client.call<Channel>("channel.addMember", {
-        channelId,
-        agentId,
+  async function organize(
+    row: SidebarRow,
+    change: { archived: boolean } | { pinned: boolean },
+  ) {
+    const method = "archived" in change ? "setArchived" : "setPinned"
+    if (row.nested) {
+      const updated = await client.call<Thread>(`thread.${method}`, {
+        threadId: row.target.id,
+        ...change,
+      })
+      stores.thread.set((prev) => upsertEntity(prev, updated))
+    } else {
+      const updated = await client.call<Channel>(`channel.${method}`, {
+        channelId: row.target.id,
+        ...change,
       })
       stores.channel.set((prev) => upsertEntity(prev, updated))
     }
-    const params = { channelId, leadAgentId: agentId }
-    const updated = await client
-      .call<Channel>("channel.setLead", params)
-      .catch((error) => {
-        if (error instanceof RpcCallError && error.code === -32601)
-          return client.call<Channel>("channel.reassignLead", params)
-        throw error
+  }
+  function openRow(row: SidebarRow) {
+    navigate({
+      kind: "channel",
+      channelId: row.channel.id,
+      threadId: row.thread?.id ?? "",
+    })
+  }
+  async function archive(row: SidebarRow, rows: SidebarRow[]) {
+    const siblings = rows.filter(
+      (other) =>
+        other.nested === row.nested &&
+        (!row.nested || other.channel.id === row.channel.id),
+    )
+    const index = siblings.indexOf(row)
+    const next =
+      siblings[index + 1] ??
+      siblings[index - 1] ??
+      rows.find(
+        (other) =>
+          other !== row && (row.nested || other.channel.id !== row.channel.id),
+      )
+    await organize(row, { archived: !row.archived })
+    if (
+      selected === row.channel.id &&
+      (!row.nested ||
+        (route?.kind === "channel" && route.threadId === row.target.id))
+    ) {
+      setInspector(null)
+      if (next) openRow(next)
+      else navigate({ kind: "start", workspaceId: row.channel.workspaceId })
+    }
+    requestAnimationFrame(() => {
+      const id = next
+        ? `nav-${next.nested ? "thread" : "channel"}-${next.target.id}`
+        : "sidebar-filter"
+      Array.from(
+        asideRef.current?.querySelectorAll<HTMLElement>("[data-testid]") ?? [],
+      )
+        .find((el) => el.dataset.testid === id)
+        ?.focus()
+    })
+  }
+  async function archiveFinished(rows: SidebarRow[]) {
+    if (!(await confirm(`${labels.finished} (${rows.length})`, labels.archive)))
+      return
+    const archived: SidebarRow[] = []
+    for (const row of rows) {
+      if (!latestFinished.current.has(row.channel.id)) continue
+      try {
+        await organize(row, { archived: true })
+        archived.push(row)
+      } catch (error) {
+        report(error)
+      }
+    }
+    if (archived.length)
+      toast.show({
+        title: `${labels.archived} · ${archived.length}`,
+        durationMs: 8000,
+        action: {
+          label: labels.undo,
+          onClick: () => {
+            for (const row of archived)
+              void organize(row, { archived: false }).catch(report)
+          },
+        },
       })
-    stores.channel.set((prev) => upsertEntity(prev, updated))
   }
 
   const settingsEntries = [
@@ -521,7 +624,41 @@ export function Sidebar({
               <div className="flex items-center justify-between px-2.5 pb-[2px] pt-2 text-[12.5px] font-medium text-ink-muted">
                 <span>{t.projects}</span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
-                  <span>{workspaces.length}</span>
+                  <DropdownMenu
+                    triggerTestId="sidebar-filter"
+                    ariaLabel={labels.filter}
+                    align="right"
+                    trigger={
+                      <span className="inline-flex items-center gap-1">
+                        {labels[filter]}
+                        <SlidersHorizontal size={12} aria-hidden />
+                      </span>
+                    }
+                    triggerClassName="h-6 rounded px-1 text-[11px] hover:bg-hover"
+                    items={[
+                      ...(
+                        [
+                          "active",
+                          "needs",
+                          "unread",
+                          "archived",
+                          "runs",
+                        ] as const
+                      ).map((id) => ({
+                        id,
+                        label: labels[id],
+                        icon: filter === id ? <Check size={12} /> : undefined,
+                        onSelect: () => setFilter(id),
+                      })),
+                      ...(["recent", "created"] as const).map((id) => ({
+                        id,
+                        label: labels[id],
+                        icon: sort === id ? <Check size={12} /> : undefined,
+                        separatorBefore: id === "recent",
+                        onSelect: () => setSort(id),
+                      })),
+                    ]}
+                  />
                   {onOpenCreateProject ? (
                     <button
                       aria-label={t.newProject}
@@ -540,12 +677,17 @@ export function Sidebar({
               {workspaces.map((ws) => {
                 const expanded = isProjectExpanded(ws.id)
 
-                const peers = workspacePeerChannels(channels, ws.id)
+                const peers = channels.filter((ch) => ch.workspaceId === ws.id)
+                const rows = projectRows.get(ws.id) ?? []
+                const candidates = rows.filter(
+                  (row) => !row.nested && finished.has(row.channel.id),
+                )
                 return (
                   <div className="flex flex-col gap-0.5" key={ws.id}>
                     <div className="group flex h-[32px] items-center gap-1 rounded-[8px] pl-1.5 pr-1 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
                       {renaming === ws.id ? (
-                        <input
+                        <Input
+                          size="sm"
                           aria-label={t.renameProject}
                           defaultValue={ws.name}
                           ref={focusName}
@@ -623,6 +765,12 @@ export function Sidebar({
                           ),
                           onSelect: () => setRenaming(ws.id),
                         },
+                        {
+                          id: "archive-finished",
+                          label: labels.finished,
+                          disabled: !candidates.length,
+                          onSelect: () => void archiveFinished(candidates),
+                        },
                         ...projectMenuItems.flatMap((slot) =>
                           slot
                             .getItems({
@@ -663,28 +811,23 @@ export function Sidebar({
 
                     {expanded ? (
                       <div className="flex flex-col gap-0.5 pl-2.5">
-                        {peers.map((channel) => {
+                        {rows.map((entry) => {
+                          const { channel, thread, nested, target, temporary } =
+                            entry
                           const id = channel.id
-                          const rootId = mainRootThreadId(visibleThreads, id)
-                          const summary = threadSubagentSummary(
-                            rootId,
-                            delegatedTasks,
-                            gates,
-                            delegatedQuestions,
-                          )
-                          const root = visibleThreads.find(
-                            (th) => th.id === rootId,
-                          )
-                          const title = conversationDisplayTitle(
-                            channel,
-                            root,
-                            agents,
-                            t.mainThread,
-                          )
+                          const title = nested
+                            ? (thread?.title ?? target.id.slice(0, 8))
+                            : conversationDisplayTitle(
+                                channel,
+                                thread,
+                                agents,
+                                t.mainThread,
+                              )
                           const active =
                             route?.kind === "channel" &&
-                            route.channelId === id &&
-                            (!route.threadId || route.threadId === rootId)
+                            selected === id &&
+                            (route.threadId === thread?.id ||
+                              (!nested && !route.threadId))
                           const activeMembers = agents.filter(
                             (a) =>
                               isActiveAgent(a) &&
@@ -701,425 +844,209 @@ export function Sidebar({
                               Number(b.id === channel.leadAgentId) -
                               Number(a.id === channel.leadAgentId),
                           )
-                          const sole =
-                            channel.kind === "dm" &&
-                            channel.memberAgentIds.length === 1
-                              ? channel.memberAgentIds[0]
-                              : undefined
                           const next = peers.find((c) => c.id !== id)
                           let row: HTMLButtonElement | null = null
-                          const items: DropdownMenuItem[] = [
+                          const organization: DropdownMenuItem[] = [
                             {
-                              id: "add",
-                              label: t.addAgentToThread,
-                              icon: (
-                                <UserPlus
-                                  aria-hidden
-                                  size={14}
-                                  strokeWidth={1.75}
-                                />
-                              ),
-                              onSelect: () => {
-                                if (!row) return
-                                const rect = row.getBoundingClientRect()
-                                setQuickAdd({
-                                  id,
-                                  left: Math.max(
-                                    4,
-                                    Math.min(
-                                      rect.right - 24,
-                                      window.innerWidth - 284,
-                                    ),
-                                  ),
-                                  top: Math.max(
-                                    4,
-                                    Math.min(
-                                      rect.bottom,
-                                      window.innerHeight -
-                                        Math.min(
-                                          420,
-                                          window.innerHeight * 0.7,
-                                        ) -
-                                        4,
-                                    ),
-                                  ),
-                                })
-                              },
+                              id: "pin",
+                              label: target.pinnedAt
+                                ? labels.unpin
+                                : labels.pin,
+                              onSelect: () =>
+                                void organize(entry, {
+                                  pinned: !target.pinnedAt,
+                                }).catch(report),
                             },
                             {
-                              id: "rename",
-                              separatorBefore: true,
-                              label: t.renameConversation,
-                              icon: (
-                                <Pencil
-                                  aria-hidden
-                                  size={14}
-                                  strokeWidth={1.75}
-                                />
-                              ),
-                              onSelect: () => setEditing(id),
-                            },
-                            {
-                              id: "delete",
-                              label: t.deleteConversation,
-                              icon: (
-                                <Trash2
-                                  aria-hidden
-                                  size={14}
-                                  strokeWidth={1.75}
-                                />
-                              ),
-                              destructive: true,
-                              disabled: !next,
-                              onSelect: () => {
-                                if (next)
-                                  void deleteChannel(channel, next).catch(
-                                    report,
-                                  )
-                              },
+                              id: "archive",
+                              label: entry.archived
+                                ? labels.unarchive
+                                : labels.archive,
+                              onSelect: () =>
+                                void archive(entry, rows).catch(report),
                             },
                           ]
-                          return (
-                            <div key={id}>
-                              <div
-                                className={`group relative flex h-[32px] items-center rounded-[8px] px-2.5 ${active ? "bg-active text-ink-primary" : "hover:bg-hover hover:text-ink-primary"}`}
-                              >
-                                {editing === id ? (
-                                  <input
-                                    ref={focusName}
-                                    aria-label={t.renameConversation}
-                                    className="min-w-0 flex-1 rounded bg-surface px-1 text-[14px] shadow-hairline"
-                                    defaultValue={title}
-                                    onBlur={() => setEditing(null)}
-                                    onKeyDown={(event) => {
-                                      if (isImeCompositionKey(event)) return
-                                      if (event.key === "Escape")
-                                        setEditing(null)
-                                      const name =
-                                        event.currentTarget.value.trim()
-                                      if (event.key !== "Enter" || !name) return
-                                      setEditing(null)
-                                      if (name !== channel.name)
-                                        void client
-                                          .call<Channel>("channel.rename", {
-                                            channelId: id,
-                                            name,
-                                          })
-                                          .then((updated) =>
-                                            stores.channel.set((prev) =>
-                                              upsertEntity(prev, updated),
-                                            ),
-                                          )
-                                          .catch(report)
-                                    }}
-                                  />
-                                ) : (
-                                  <>
-                                    <div className="h-full min-w-0 flex-1">
-                                      <button
-                                        type="button"
-                                        title={title}
-                                        className="flex h-full w-full items-center justify-between gap-1 text-left"
-                                        ref={(node) => {
-                                          row = node
-                                        }}
-                                        data-agent-id={sole}
-                                        data-active={active}
-                                        data-testid={`nav-channel-${id}`}
-                                        onClick={() => openChannel(channel)}
-                                      >
-                                        <span
-                                          data-testid={
-                                            sole
-                                              ? `nav-agent-${sole}`
-                                              : undefined
-                                          }
-                                          className="truncate text-[14px]"
-                                        >
-                                          {title}
-                                        </span>
-                                        <span
-                                          aria-hidden
-                                          className="hidden w-6 shrink-0 group-data-[compact=true]/sidebar:block"
-                                        />
-                                        <span className="relative flex min-w-5 shrink-0 items-center transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[aria-expanded=true]]:opacity-0 group-data-[compact=true]/sidebar:hidden">
-                                          {summary.hasNeedsYou && (
-                                            <span
-                                              title={t.needsYou}
-                                              className="mr-2 size-1.5 rounded-full bg-[var(--status-warn-dot)]"
-                                            />
-                                          )}
-                                          {summary.runningCount > 0 && (
-                                            <span
-                                              className="mr-2 rounded-[5px] bg-status-run px-1 text-[11px] text-status-run-fg"
-                                              data-testid={`sidebar-subagents-${rootId}`}
-                                              title={t.subagentsRunning(
-                                                summary.runningCount,
-                                              )}
-                                            >
-                                              {summary.runningCount}
-                                            </span>
-                                          )}
-                                          {members.slice(0, 3).map((a) => (
-                                            <span
-                                              key={a.id}
-                                              className="relative -ml-1.5 flex size-5 items-center justify-center rounded-full ring-[1.5px] ring-canvas first:ml-0"
-                                            >
-                                              <AgentAvatar
-                                                size="sm"
-                                                className="scale-90"
-                                                name={a.name}
-                                                avatar={a.avatar}
-                                                providerId={a.providerId}
-                                              />
-                                              {a.id === channel.leadAgentId && (
-                                                <span className="absolute left-0 top-0 size-1.5 rounded-full bg-[#9986b5] ring-1 ring-canvas" />
-                                              )}
-                                            </span>
-                                          ))}
-                                          {members.length > 3 && (
-                                            <span className="ml-1 text-[10px]">
-                                              +{members.length - 3}
-                                            </span>
-                                          )}
-                                          {channelIsRunning(id) && (
-                                            <span className="absolute bottom-0 right-0 size-1.5 animate-pulse rounded-full bg-[#7da88c]" />
-                                          )}
-                                        </span>
-                                      </button>
-                                    </div>
-                                    <div className="absolute right-1 group-data-[compact=true]/sidebar:hidden">
-                                      {more(`channel-more-${id}`, items)}
-                                    </div>
-                                    <button
-                                      type="button"
-                                      aria-label={t.moreActions}
-                                      title={t.moreActions}
-                                      aria-haspopup="menu"
-                                      aria-expanded={compactMenu?.id === id}
-                                      data-testid={`channel-compact-menu-${id}`}
-                                      className="absolute right-1 hidden size-6 rounded hover:bg-active group-data-[compact=true]/sidebar:block"
-                                      onClick={(event) => {
-                                        const rect =
-                                          event.currentTarget.getBoundingClientRect()
-                                        setCompactMenu({
-                                          id,
-                                          left: Math.max(
-                                            10,
-                                            Math.min(
-                                              rect.left,
-                                              window.innerWidth - 238,
-                                            ),
-                                          ),
-                                          top: Math.max(
-                                            4,
-                                            Math.min(
-                                              rect.bottom,
-                                              window.innerHeight -
-                                                170 -
-                                                members.length * 32,
-                                            ),
-                                          ),
-                                        })
-                                      }}
-                                    >
-                                      …
-                                    </button>
-                                    {quickAdd?.id === id &&
-                                      createPortal(
-                                        <div
-                                          className="fixed z-50"
-                                          style={{
-                                            left: quickAdd.left,
-                                            top: quickAdd.top,
-                                          }}
-                                        >
-                                          <QuickAddAgentPopover
-                                            channel={channel}
-                                            className=""
-                                            onClose={() => setQuickAdd(null)}
+                          const items: DropdownMenuItem[] =
+                            nested && thread
+                              ? [
+                                  ...organization,
+                                  {
+                                    id: "delete",
+                                    label: t.deleteThread,
+                                    destructive: true,
+                                    onSelect: () =>
+                                      void deleteThread(thread, active),
+                                  },
+                                ]
+                              : [
+                                  ...(isCompact
+                                    ? members.map((agent) => ({
+                                        id: `member-${agent.id}`,
+                                        label: agent.name,
+                                        description:
+                                          agent.id === channel.leadAgentId
+                                            ? t.lead
+                                            : undefined,
+                                        icon: (
+                                          <AgentAvatar
+                                            size="xs"
+                                            name={agent.name}
+                                            avatar={agent.avatar}
+                                            providerId={agent.providerId}
                                           />
-                                        </div>,
-                                        document.body,
-                                      )}
-                                    {compactMenu?.id === id &&
-                                      createPortal(
-                                        // biome-ignore lint/a11y/noStaticElementInteractions: dismiss menu on backdrop press
-                                        <div
-                                          className="fixed inset-0 z-50"
-                                          role="presentation"
-                                          onMouseDown={(e) => {
-                                            if (e.target === e.currentTarget)
-                                              setCompactMenu(null)
-                                          }}
-                                          onKeyDown={(e) => {
-                                            if (e.key === "Escape")
-                                              setCompactMenu(null)
-                                          }}
-                                        >
-                                          <div
-                                            role="menu"
-                                            tabIndex={-1}
-                                            ref={focusMenu}
-                                            style={{
-                                              top: compactMenu.top,
-                                              left: compactMenu.left,
-                                            }}
-                                            className="fixed max-h-[95vh] w-[228px] max-w-[calc(100vw-20px)] overflow-auto rounded-[10px] border border-hairline bg-surface p-1.5 text-[13px] text-ink-primary shadow-popover"
-                                          >
-                                            <div className="px-2 py-1 text-[11px] text-ink-muted">
-                                              {t.inThisConversation}
-                                            </div>
-                                            {members.map((a) => (
-                                              <button
-                                                key={a.id}
-                                                type="button"
-                                                role="menuitem"
-                                                className="flex h-8 w-full items-center gap-2 rounded px-2 hover:bg-hover"
-                                                onClick={() => {
-                                                  setCompactMenu(null)
-                                                  if (
-                                                    a.id === channel.leadAgentId
-                                                  )
-                                                    openChannel(channel)
-                                                  else
-                                                    void setLead(
-                                                      channel,
-                                                      a.id,
-                                                    ).catch(report)
-                                                }}
-                                              >
-                                                <AgentAvatar
-                                                  size="sm"
-                                                  name={a.name}
-                                                  avatar={a.avatar}
-                                                  providerId={a.providerId}
-                                                />
-                                                <span className="truncate">
-                                                  {a.name}
-                                                </span>
-                                                {a.id ===
-                                                  channel.leadAgentId && (
-                                                  <span className="ml-auto rounded-full bg-accent-soft px-2 text-[11px] text-accent-text">
-                                                    {t.lead}
-                                                  </span>
-                                                )}
-                                              </button>
-                                            ))}
-                                            {items.map((item) => (
-                                              <button
-                                                key={item.id}
-                                                type="button"
-                                                role="menuitem"
-                                                disabled={item.disabled}
-                                                className={`block h-8 w-full rounded px-2 text-left hover:bg-hover disabled:opacity-40 ${item.separatorBefore ? "border-t border-hairline" : ""} ${item.destructive ? "text-status-fail-fg" : ""}`}
-                                                onClick={() => {
-                                                  setCompactMenu(null)
-                                                  item.onSelect()
-                                                }}
-                                              >
-                                                {item.label}
-                                              </button>
-                                            ))}
-                                          </div>
-                                        </div>,
-                                        document.body,
-                                      )}
-                                  </>
-                                )}
-                              </div>
-                              {nestedMainThreads(visibleThreads, id).map(
-                                (thread) => {
-                                  const active =
-                                    route?.kind === "channel" &&
-                                    route.channelId === id &&
-                                    route.threadId === thread.id
-                                  const running = threadIsRunning(thread.id)
-                                  const summary = threadSubagentSummary(
-                                    thread.id,
-                                    delegatedTasks,
-                                    gates,
-                                    delegatedQuestions,
-                                  )
-                                  return (
-                                    <div
-                                      className={`group relative flex h-[30px] items-center rounded-[8px] transition-colors ${active ? "bg-active font-medium text-ink-primary" : "text-ink-secondary hover:bg-hover hover:text-ink-primary has-[[aria-expanded='true']]:bg-hover has-[[aria-expanded='true']]:text-ink-primary"}`}
-                                      key={thread.id}
-                                    >
-                                      <button
-                                        className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-between bg-transparent pl-5 pr-7 text-left text-[13px]"
-                                        data-active={active}
-                                        data-testid={`nav-thread-${thread.id}`}
-                                        onClick={() =>
-                                          navigate({
-                                            kind: "channel",
-                                            channelId: id,
-                                            threadId: thread.id,
-                                          })
-                                        }
-                                        type="button"
-                                      >
-                                        <span className="truncate">
-                                          ↳{" "}
-                                          {thread.title ??
-                                            thread.id.slice(0, 8)}
-                                        </span>
-                                        <span className="flex shrink-0 items-center gap-1.5 transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[aria-expanded='true']]:opacity-0">
-                                          {summary.hasNeedsYou ? (
-                                            <span
-                                              aria-hidden
-                                              className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                              style={{
-                                                background:
-                                                  "var(--status-warn-dot)",
-                                              }}
-                                              title={t.needsYou}
-                                            />
-                                          ) : null}
-                                          {summary.runningCount > 0 ? (
-                                            <span
-                                              className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[5px] bg-status-run px-1 text-[10.5px] font-medium leading-none text-status-run-fg tabular-nums"
-                                              data-testid={`sidebar-subagents-${thread.id}`}
-                                              title={t.subagentsRunning(
-                                                summary.runningCount,
-                                              )}
-                                            >
-                                              {summary.runningCount}
-                                            </span>
-                                          ) : running ? (
-                                            <span
-                                              aria-hidden
-                                              className="h-1.5 w-1.5 shrink-0 animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
-                                              style={{
-                                                background:
-                                                  "var(--status-run-dot)",
-                                              }}
-                                            />
-                                          ) : null}
-                                        </span>
-                                      </button>
-                                      <div className="absolute right-1 top-1/2 flex -translate-y-1/2">
-                                        {more(`thread-more-${thread.id}`, [
-                                          {
-                                            id: "delete",
-                                            label: t.deleteThread,
-                                            icon: (
-                                              <Trash2
-                                                aria-hidden
-                                                size={14}
-                                                strokeWidth={1.75}
-                                              />
-                                            ),
-                                            destructive: true,
-                                            onSelect: () =>
-                                              void deleteThread(thread, active),
-                                          },
-                                        ])}
-                                      </div>
-                                    </div>
-                                  )
-                                },
+                                        ),
+                                        disabled: true,
+                                        onSelect: () => {},
+                                      }))
+                                    : []),
+                                  ...organization,
+                                  {
+                                    id: "add",
+                                    label: t.addAgentToThread,
+                                    icon: (
+                                      <UserPlus
+                                        aria-hidden
+                                        size={14}
+                                        strokeWidth={1.75}
+                                      />
+                                    ),
+                                    onSelect: () => {
+                                      if (!row) return
+                                      const rect = row.getBoundingClientRect()
+                                      setQuickAdd({
+                                        id,
+                                        left: Math.max(
+                                          4,
+                                          Math.min(
+                                            rect.right - 24,
+                                            window.innerWidth - 284,
+                                          ),
+                                        ),
+                                        top: Math.max(
+                                          4,
+                                          Math.min(
+                                            rect.bottom,
+                                            window.innerHeight -
+                                              Math.min(
+                                                420,
+                                                window.innerHeight * 0.7,
+                                              ) -
+                                              4,
+                                          ),
+                                        ),
+                                      })
+                                    },
+                                  },
+                                  {
+                                    id: "rename",
+                                    separatorBefore: true,
+                                    label: t.renameConversation,
+                                    icon: (
+                                      <Pencil
+                                        aria-hidden
+                                        size={14}
+                                        strokeWidth={1.75}
+                                      />
+                                    ),
+                                    onSelect: () => setEditing(id),
+                                  },
+                                  {
+                                    id: "delete",
+                                    label: t.deleteConversation,
+                                    icon: (
+                                      <Trash2
+                                        aria-hidden
+                                        size={14}
+                                        strokeWidth={1.75}
+                                      />
+                                    ),
+                                    destructive: true,
+                                    disabled: !next,
+                                    onSelect: () => {
+                                      if (next)
+                                        void deleteChannel(channel, next).catch(
+                                          report,
+                                        )
+                                    },
+                                  },
+                                ]
+                          return (
+                            <div key={target.id}>
+                              {temporary && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setFilter("runs")}
+                                >
+                                  <ArrowLeft size={12} />
+                                  {labels.back}
+                                </Button>
                               )}
+                              {!nested && editing === id ? (
+                                <Input
+                                  size="sm"
+                                  ref={focusName}
+                                  aria-label={t.renameConversation}
+                                  className="min-w-0 flex-1 rounded bg-surface px-1 text-[14px] shadow-hairline"
+                                  defaultValue={title}
+                                  onBlur={() => setEditing(null)}
+                                  onKeyDown={(event) => {
+                                    if (isImeCompositionKey(event)) return
+                                    if (event.key === "Escape") setEditing(null)
+                                    const name =
+                                      event.currentTarget.value.trim()
+                                    if (event.key !== "Enter" || !name) return
+                                    setEditing(null)
+                                    if (name !== channel.name)
+                                      void client
+                                        .call<Channel>("channel.rename", {
+                                          channelId: id,
+                                          name,
+                                        })
+                                        .then((updated) =>
+                                          stores.channel.set((prev) =>
+                                            upsertEntity(prev, updated),
+                                          ),
+                                        )
+                                        .catch(report)
+                                  }}
+                                />
+                              ) : (
+                                <ThreadRow
+                                  row={entry}
+                                  title={title}
+                                  members={members}
+                                  active={active}
+                                  tree={worktrees.find(
+                                    (w) => w.id === thread?.worktreeId,
+                                  )}
+                                  now={now}
+                                  compact={isCompact}
+                                  buttonRef={(node) => {
+                                    row = node
+                                  }}
+                                  onOpen={() => openRow(entry)}
+                                  items={items}
+                                />
+                              )}
+                              {!nested &&
+                                quickAdd?.id === id &&
+                                createPortal(
+                                  <div
+                                    className="fixed z-50"
+                                    style={{
+                                      left: quickAdd.left,
+                                      top: quickAdd.top,
+                                    }}
+                                  >
+                                    <QuickAddAgentPopover
+                                      channel={channel}
+                                      className=""
+                                      onClose={() => setQuickAdd(null)}
+                                    />
+                                  </div>,
+                                  document.body,
+                                )}
                             </div>
                           )
                         })}

@@ -8,7 +8,7 @@ import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { isImeCompositionKey } from "../lib/ime.js"
-import { collectDescendantTasks } from "../lib/project-helpers.js"
+import { useThreadActivity } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { ApprovalCard } from "./ApprovalCard.js"
@@ -193,24 +193,14 @@ export function PendingApprovalDock({
   includeDescendants?: boolean
 }) {
   const { stores, streamWidth } = useApp()
-  const gates = useStore(stores.gate)
   const tasks = useStore(stores.delegatedTask)
-  const questions = useStore(stores.delegatedQuestion)
-  const descendants = includeDescendants
-    ? collectDescendantTasks(threadId, tasks)
-    : []
+  const {
+    tasks: descendants,
+    humanGates: pendingGates,
+    pendingQuestions,
+  } = useThreadActivity(threadId, includeDescendants ? "tree" : "self")
   const taskByChildThreadId = new Map(
     descendants.map((task) => [task.childThreadId, task]),
-  )
-  const inScope = (id: string) => id === threadId || taskByChildThreadId.has(id)
-  const pendingGates = gates.filter(
-    (g) => g.status === "pending" && inScope(g.threadId),
-  )
-  const pendingQuestions = questions.filter(
-    (q) =>
-      q.status === "pending" &&
-      (inScope(q.childThreadId) ||
-        (includeDescendants && q.parentThreadId === threadId)),
   )
   if (!pendingGates.length && !pendingQuestions.length) return null
   return (

@@ -183,7 +183,12 @@ export class WorktreeManager {
       }
       const top = await resolveGitToplevel(input.repoPath)
       const baseRef = (
-        await runGit(top, ["rev-parse", input.baseRef ?? "HEAD"])
+        await runGit(top, [
+          "rev-parse",
+          "--verify",
+          "--end-of-options",
+          `${input.baseRef ?? "HEAD"}^{commit}`,
+        ])
       ).stdout.trim()
 
       const common = await resolveGitCommonDir(top)

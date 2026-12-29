@@ -132,15 +132,18 @@ export function serializeDoc(doc: DocNode, end = doc.content.size) {
   )
 }
 
-function setText(editor: Editor, text: string) {
+function setText(editor: Editor, text: string, append = false) {
   editor
     .chain()
     .setContent({
       type: "doc",
-      content: text.split(/\r?\n/).map((line) => ({
-        type: "paragraph",
-        content: line ? [{ type: "text", text: line }] : [],
-      })),
+      content: [
+        ...(append && !editor.isEmpty ? (editor.getJSON().content ?? []) : []),
+        ...text.split(/\r?\n/).map((line) => ({
+          type: "paragraph",
+          content: line ? [{ type: "text", text: line }] : [],
+        })),
+      ],
     })
     .command(({ tr, commands }) =>
       commands.setTextSelection(tr.doc.content.size - 1),
@@ -151,6 +154,7 @@ function setText(editor: Editor, text: string) {
 export interface RichComposerHandle {
   getText(): string
   setText(text: string): void
+  appendText(text: string): void
   getSnapshot(): ReturnType<Editor["getJSON"]> | null
   restoreSnapshot(snapshot: ReturnType<Editor["getJSON"]> | null): void
   clear(): void
@@ -294,6 +298,9 @@ export function RichComposerEditor({ ref, ...props }: Props) {
           : "",
       setText: (text) => {
         if (editor) setText(editor, text)
+      },
+      appendText: (text) => {
+        if (editor) setText(editor, text, true)
       },
       getSnapshot: () => (editor ? editor.getJSON() : null),
       restoreSnapshot: (snapshot) => {

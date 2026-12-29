@@ -658,7 +658,7 @@ describe("composer actions", () => {
     })
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
-      deliveryMode: "auto",
+      deliveryMode: "queue",
       body: "Review\n\nFix spacing\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
       attachmentArtifactIds: ["art_2", "art_1"],
     })
@@ -876,7 +876,7 @@ describe("composer actions", () => {
     await waitFor(() => expect(screen.queryByText(excerpt.title)).toBeNull())
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
-      deliveryMode: "auto",
+      deliveryMode: "queue",
       body: "Explain\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
       attachmentArtifactIds: ["art_1"],
     })
@@ -2848,7 +2848,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         failOnce = false
         throw new Error("channel unavailable")
       }
-      if (method === "worktree.create") throw new Error("not a git repository")
+      if (method === "worktree.inspect") return { isGit: false }
       return { ...params, id: method.split(".")[0], createdAt: NOW }
     })
     client.uploadAttachment.mockResolvedValue({ id: "artifact" })
@@ -3034,7 +3034,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
     expect(posted).toBe(true)
   })
 
-  it("adds a second teammate and posts despite non-Git worktree failure", async () => {
+  it("adds a second teammate and posts locally after typed non-Git detection", async () => {
     const stores = createWorkbenchStores()
     seedProjectGraph(stores)
     const client = draftClient()
@@ -3045,7 +3045,9 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
     )
     fireEvent.click(screen.getByTestId("start-agent-picker"))
     fireEvent.click(screen.getByLabelText(`${en.startPageAddTeammate} codex`))
-    fireEvent.click(screen.getByTestId("start-worktree-toggle"))
+    expect(
+      await screen.findByText("Local · writes run one at a time"),
+    ).toBeTruthy()
     fireEvent.change(screen.getByTestId("composer-input"), {
       target: { value: "Review" },
     })
@@ -3064,9 +3066,9 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         memberAgentIds: ["ag_lead", "ag_peer"],
       }),
     )
-    expect(client.call).toHaveBeenCalledWith(
+    expect(client.call).not.toHaveBeenCalledWith(
       "worktree.create",
-      expect.objectContaining({ threadId: "thread" }),
+      expect.anything(),
     )
   })
   it("sets the default CLI from Settings and persists it", async ({
@@ -3721,7 +3723,7 @@ describe("Settings suite (Task 9)", () => {
     expect(stores.workspace.getSnapshot()[0].name).toBe("demo-renamed")
   })
 
-  it("Review Focus #5: blocks active worktree removal, confirms dirty removal, and removes clean idle worktree", async () => {
+  it("Review Focus #5: blocks active worktree removal, blocks dirty removal, and removes clean idle worktree", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores)
     stores.applyEnvelope(
@@ -3766,6 +3768,22 @@ describe("Settings suite (Task 9)", () => {
 
     const client = mockClient()
     client.call.mockImplementation(async (method: string, params: unknown) => {
+      if (method === "worktree.inspectRemoval") {
+        const { worktreeId } = params as { worktreeId: string }
+        const dirty = ["wt_dirty", "wt_b"].includes(worktreeId)
+        return {
+          threadIds: ["th_1"],
+          activeTaskIds: [],
+          activeTurnIds: [],
+          pendingGateIds: [],
+          queuedDeliveryIds: [],
+          dirtyCount: dirty ? 3 : 0,
+          untrackedCount: 0,
+          unpushedCount: 0,
+          canRemove: !dirty,
+          blockers: dirty ? ["dirty"] : [],
+        }
+      }
       if (method === "worktree.status") {
         const { worktreeId } = params as { worktreeId: string }
         if (worktreeId === "wt_busy") {
@@ -3823,30 +3841,23 @@ describe("Settings suite (Task 9)", () => {
       worktreeId: "wt_busy",
     })
 
-    // Dirty idle worktree requires inline confirmation before removal.
     fireEvent.click(screen.getByTestId("worktree-remove-wt_dirty"))
     expect(
       (await screen.findByTestId("worktree-confirm-wt_dirty")).textContent,
-    ).toContain("3 uncommitted changes")
+    ).toContain("Modified files 3")
+    expect(
+      screen
+        .getByRole("button", { name: en.confirmRemove })
+        .hasAttribute("disabled"),
+    ).toBe(true)
     expect(client.call).not.toHaveBeenCalledWith("worktree.remove", {
       worktreeId: "wt_dirty",
     })
-    fireEvent.click(screen.getByTestId("worktree-confirm-cancel-wt_dirty"))
+    fireEvent.click(screen.getByRole("button", { name: en.cancel }))
     expect(screen.queryByTestId("worktree-confirm-wt_dirty")).toBeNull()
-
-    fireEvent.click(screen.getByTestId("worktree-remove-wt_dirty"))
-    fireEvent.click(
-      await screen.findByTestId("worktree-confirm-remove-wt_dirty"),
-    )
-    await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith("worktree.remove", {
-        worktreeId: "wt_dirty",
-      })
-      expect(screen.queryByTestId("worktree-row-wt_dirty")).toBeNull()
-    })
-
-    // Clean idle worktree removes cleanly without extra confirmation.
     fireEvent.click(screen.getByTestId("worktree-remove-wt_clean"))
+    await screen.findByTestId("worktree-confirm-wt_clean")
+    fireEvent.click(screen.getByRole("button", { name: en.confirmRemove }))
     await waitFor(() => {
       expect(client.call).toHaveBeenCalledWith("worktree.remove", {
         worktreeId: "wt_clean",
@@ -4809,7 +4820,7 @@ describe("Batch 2 UI & functional fixes", () => {
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
       body: "Review spec file:///tmp/spec.md",
-      deliveryMode: "auto",
+      deliveryMode: "queue",
       attachmentArtifactIds: ["art_9"],
     })
   })
@@ -5623,6 +5634,22 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     const statusCalls: string[] = []
     const client = mockClient()
     client.call.mockImplementation(async (method: string, params: unknown) => {
+      if (method === "worktree.inspectRemoval") {
+        const { worktreeId } = params as { worktreeId: string }
+        const dirty = ["wt_dirty", "wt_b"].includes(worktreeId)
+        return {
+          threadIds: ["th_1"],
+          activeTaskIds: [],
+          activeTurnIds: [],
+          pendingGateIds: [],
+          queuedDeliveryIds: [],
+          dirtyCount: dirty ? 3 : 0,
+          untrackedCount: 0,
+          unpushedCount: 0,
+          canRemove: !dirty,
+          blockers: dirty ? ["dirty"] : [],
+        }
+      }
       if (method === "worktree.status") {
         const { worktreeId } = params as { worktreeId: string }
         statusCalls.push(worktreeId)
@@ -5647,11 +5674,13 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       expect(statusCalls).toEqual(["wt_a", "wt_b"])
     })
     fireEvent.click(screen.getByTestId("worktree-remove-wt_a"))
+    await screen.findByTestId("worktree-confirm-wt_a")
+    fireEvent.click(screen.getByRole("button", { name: en.confirmRemove }))
     await waitFor(() => {
       expect(screen.queryByTestId("worktree-row-wt_a")).toBeNull()
     })
-    // Removing wt_a rechecks only its own status.
-    expect(statusCalls).toEqual(["wt_a", "wt_b", "wt_a"])
+    // Removal uses inspectRemoval and preserves the sibling status.
+    expect(statusCalls).toEqual(["wt_a", "wt_b"])
 
     // Explicit Refresh clears dirty confirmation banner and re-fetches wt_b.
     fireEvent.click(screen.getByTestId("worktree-remove-wt_b"))
@@ -5659,7 +5688,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     fireEvent.click(screen.getByTestId("worktrees-refresh"))
     await waitFor(() => {
       expect(screen.queryByTestId("worktree-confirm-wt_b")).toBeNull()
-      expect(statusCalls).toEqual(["wt_a", "wt_b", "wt_a", "wt_b", "wt_b"])
+      expect(statusCalls).toEqual(["wt_a", "wt_b", "wt_b"])
     })
 
     // hydration.ts skips gate.listPending when isCurrent() turns false after gate.list fails.
@@ -6203,7 +6232,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     const dot = () =>
       screen
         .getByTestId("running-subagents-pill")
-        .querySelector("[aria-hidden]")
+        .querySelector('[role="img"][aria-label]')
         ?.getAttribute("style")
     expect(dot()).toContain("--status-warn-dot")
     expect(
@@ -6791,9 +6820,9 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     fireEvent.click(
       screen.getByRole("menuitem", { name: en.renameConversation }),
     )
-    const inputMain = screen.getByLabelText(
-      en.renameConversation,
-    ) as HTMLInputElement
+    const inputMain = screen.getByRole("textbox", {
+      name: en.renameConversation,
+    }) as HTMLInputElement
     fireEvent.change(inputMain, { target: { value: "Main" } })
     fireEvent.keyDown(inputMain, { key: "Enter" })
     await waitFor(() => {
@@ -6808,9 +6837,9 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     fireEvent.click(
       screen.getByRole("menuitem", { name: en.renameConversation }),
     )
-    const inputLower = screen.getByLabelText(
-      en.renameConversation,
-    ) as HTMLInputElement
+    const inputLower = screen.getByRole("textbox", {
+      name: en.renameConversation,
+    }) as HTMLInputElement
     fireEvent.change(inputLower, { target: { value: "main" } })
     fireEvent.keyDown(inputLower, { key: "Enter" })
     await waitFor(() => {
@@ -7547,7 +7576,7 @@ it("keeps Stop and pull notes available while the initial message RPC is in flig
   expect(
     screen.getByRole("option", { name: /Steer/ }).getAttribute("aria-disabled"),
   ).toBe("true")
-  fireEvent.click(screen.getByRole("option", { name: /Note/ }))
+  fireEvent.click(screen.getByRole("option", { name: /Send note/ }))
   fireEvent.click(screen.getByTestId("composer-send"))
   expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
     threadId: "th_1",

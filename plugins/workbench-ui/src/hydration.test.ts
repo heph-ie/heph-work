@@ -47,7 +47,10 @@ it("buffers live events and replays only beyond the snapshot fence", async () =>
   stores.applyEnvelope(event(6))
   expect(stores.workspace.getSnapshot()).toEqual([])
   await pending
-  expect(call).toHaveBeenCalledExactlyOnceWith("workbench.snapshot", {})
+  expect(call.mock.calls).toEqual([
+    ["workbench.snapshot", {}],
+    ["acp.listActiveHolds", {}],
+  ])
   expect(stores.workspace.getSnapshot().map((w) => w.name)).toEqual(["6"])
   expect(stores.memberSession.getSnapshot()).toEqual(snapshot.memberSessions)
   expect(stores.contextHandoff.getSnapshot()).toEqual(snapshot.contextHandoffs)
@@ -114,4 +117,67 @@ it("replays all buffered events for unknown methods and propagates real failures
   stores.applyEnvelope(event(3))
   await expect(failed).rejects.toThrow("auth failed")
   expect(stores.workspace.getSnapshot()[0]?.name).toBe("3")
+})
+
+it("reconciles per-thread deliveries and hold releases across hydration and reset", async () => {
+  const stores = createWorkbenchStores()
+  const threadId = "th"
+  const delivery = {
+    id: "d",
+    threadId,
+    channelId: "ch",
+    kind: "queue",
+    status: "queued",
+    revision: 1,
+    position: 1,
+    body: "draft",
+    requestId: "req",
+    createdAt: "now",
+    updatedAt: "now",
+  }
+  const hold = {
+    threadId,
+    agentProfileId: "a",
+    handleId: "h",
+    heldSince: "now",
+    backgroundTaskCount: 1,
+  }
+  const call = vi.fn(async (method: string) =>
+    method === "workbench.snapshot"
+      ? { ...snapshot, threads: [{ id: threadId }] }
+      : method === "delivery.list"
+        ? [delivery]
+        : [hold],
+  )
+  const pending = hydrateStores({ call } as unknown as DaemonRpcClient, stores)
+  stores.applyEnvelope({
+    ...event(6),
+    type: "delivery.updated",
+    payload: { delivery: { ...delivery, revision: 2, status: "paused" } },
+  })
+  stores.applyEnvelope({
+    ...event(7),
+    type: "acp.hold_changed",
+    payload: { hold: { ...hold, backgroundTaskCount: 0 } },
+  })
+  await pending
+  expect(call).toHaveBeenCalledWith("delivery.list", { threadId })
+  expect(stores.activeHolds.getSnapshot()).toEqual([])
+  stores.applyEnvelope({
+    ...event(8),
+    type: "acp.hold_changed",
+    payload: { hold },
+  })
+  stores.applyEnvelope({
+    ...event(9),
+    type: "delivery.updated",
+    payload: { delivery },
+  })
+  expect(stores.activeHolds.getSnapshot()).toEqual([hold])
+  expect(stores.messageDeliveries.getSnapshot()).toEqual([
+    { ...delivery, revision: 2, status: "paused" },
+  ])
+  stores.resetEphemeral()
+  expect(stores.activeHolds.getSnapshot()).toEqual([])
+  expect(stores.messageDeliveries.getSnapshot()).toEqual([])
 })

@@ -5,6 +5,11 @@ import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
+import {
+  activityPriority,
+  selectThreadActivity,
+} from "../lib/thread-activity.js"
+import { useActivityInput } from "../lib/useThreadActivity.js"
 
 function highlight(text: string, query: string) {
   const i = text.toLowerCase().indexOf(query.toLowerCase())
@@ -136,40 +141,24 @@ export function GlobalSearchModal({
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
-  const sessions = useStore(stores.memberSession)
-  const turns = useStore(stores.turn)
-  const gates = useStore(stores.gate)
-  const history = useStore(stores.message)
+  const input = useActivityInput()
   const ranked = useMemo(() => {
     const names = new Map(workspaces.map((w) => [w.id, w.name]))
     const rooms = new Map(channels.map((c) => [c.id, c.name]))
-    const activity = new Map<string, number>()
-    const priority = new Map<string, number>()
-    function record(id: string, date: string, status?: string) {
-      activity.set(id, Math.max(activity.get(id) ?? 0, Date.parse(date) || 0))
-      const rank = status === "waiting_gate" ? 2 : status === "running" ? 1 : 0
-      if (rank) priority.set(id, Math.max(rank, priority.get(id) ?? 0))
-    }
-    for (const session of sessions)
-      record(session.threadId, session.updatedAt, session.status)
-    for (const turn of turns)
-      record(turn.threadId, turn.completedAt ?? turn.createdAt, turn.status)
-    for (const message of history) record(message.threadId, message.createdAt)
-    for (const gate of gates)
-      if (gate.status === "pending") priority.set(gate.threadId, 2)
     return threads
-      .map((thread) => ({
-        thread,
-        workspace: names.get(thread.workspaceId),
-        room: rooms.get(thread.channelId),
-        rank: priority.get(thread.id) ?? 0,
-        time: Math.max(
-          Date.parse(thread.createdAt) || 0,
-          activity.get(thread.id) ?? 0,
-        ),
-      }))
+      .map((thread) => {
+        const { status, latestAt } = selectThreadActivity(input, thread.id)
+        return {
+          thread,
+          workspace: names.get(thread.workspaceId),
+          room: rooms.get(thread.channelId),
+          rank: activityPriority.indexOf(status),
+          state: status,
+          time: Date.parse(latestAt ?? thread.createdAt) || 0,
+        }
+      })
       .sort((a, b) => b.rank - a.rank || b.time - a.time)
-  }, [workspaces, channels, threads, sessions, turns, history, gates])
+  }, [workspaces, channels, threads, input])
   const rows: Row[] = []
   function addCommand(item: CommandItem, section: string) {
     rows.push({
@@ -190,12 +179,19 @@ export function GlobalSearchModal({
       if (item.id.startsWith("gate:")) addCommand(item, t.needsYou)
   const jumps: Row[] = []
   if (!mode || mode === "@") {
-    for (const { thread, workspace, room, rank } of ranked) {
+    for (const { thread, workspace, room, state } of ranked) {
       if (workspaceId && thread.workspaceId !== workspaceId) continue
       const title = thread.title || room || t.newThread
       if (!matches([workspace, room, title].join(" "), query)) continue
-      const status =
-        rank === 2 ? t.waitingGate : rank === 1 ? t.running : t.idle
+      const status = {
+        needs_you: t.waitingGate,
+        unseen_failed: t.failed,
+        running: t.running,
+        waiting: t.activityWaiting,
+        held: t.backgroundWork,
+        unread_done: t.unreadReply,
+        idle: t.idle,
+      }[state]
       const row = {
         id: `thread:${thread.id}`,
         section: raw ? labels.threads : labels.recent,
@@ -208,8 +204,10 @@ export function GlobalSearchModal({
         content: (
           <span className="flex items-center gap-2">
             <span
+              role="img"
+              aria-label={status}
               title={status}
-              className={`size-1.5 shrink-0 rounded-full ${rank === 2 ? "bg-[var(--status-warn-dot)]" : rank === 1 ? "bg-[var(--status-run-dot)]" : "bg-ink-muted/40"}`}
+              className={`size-1.5 shrink-0 rounded-full ${state === "unseen_failed" ? "bg-[var(--status-fail-dot)]" : state === "needs_you" ? "bg-[var(--status-warn-dot)]" : state === "running" ? "bg-[var(--status-run-dot)]" : "bg-ink-muted/40"}`}
             />
             <span className="truncate font-medium">{title}</span>
             {workspace && (

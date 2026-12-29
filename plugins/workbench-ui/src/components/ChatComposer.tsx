@@ -26,25 +26,24 @@ import { useStore, useUiSlots } from "../hooks.js"
 import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { type AccessLevel, readDefaultAccessLevel } from "../lib/permissions.js"
-import {
-  collectDescendantTasks,
-  isActiveAgent,
-} from "../lib/project-helpers.js"
+import { isActiveAgent } from "../lib/project-helpers.js"
 import {
   dispatchInsertComposerQuote,
   HEPH_INSERT_COMPOSER_QUOTE_EVENT,
 } from "../lib/ui-events.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
+import { useThreadActivity } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 import type { CommandResultMessage } from "../stores.js"
+import { BackgroundStrip } from "./BackgroundStrip.js"
 import { ComposerContextChip } from "./ComposerContextChip.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
 import {
   ComposerOptionsPopover,
   ComposerPermissionsChip,
 } from "./ComposerOptionsPopover.js"
-import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
+import { QueueStrip } from "./QueueStrip.js"
 import { RichComposerEditor } from "./RichComposerEditor.js"
 import { SlotMount } from "./SlotMount.js"
 
@@ -343,8 +342,8 @@ export function ChatComposer({
   const actions = useUiSlots(ui, "composerAction")
   const agents = useStore(stores.agent)
   const memberSessions = useStore(stores.memberSession)
-  const gates = useStore(stores.gate)
-  const delegatedTasks = useStore(stores.delegatedTask)
+  const activity = useThreadActivity(threadId)
+  const [backgroundOpen, setBackgroundOpen] = useState(false)
   const worktrees = useStore(stores.worktree)
 
   const {
@@ -411,11 +410,25 @@ export function ChatComposer({
       turn.threadId === threadId &&
       (turn.status === "running" || turn.status === "waiting_gate"),
   )
-  const showStop = !draftMode && !isSubagent && !!activeTurn
-  const { stop, stopping } = useStopExecution(threadId)
+  const { stop, stopping, stopTitle, canStop } = useStopExecution(threadId)
+  const showStop = !draftMode && !isSubagent && (canStop || stopping)
   const [noteTurn, setNoteTurn] = useState<string>()
   const plainText = !staged && !attachments.length && !fileIds.size
   const note = !!activeTurn && noteTurn === activeTurn.id && plainText
+  const deliveryMode = note ? "note" : activeTurn ? "queue" : "auto"
+  const sendLabel = note ? t.pullNote : activeTurn ? t.queueMessage : t.send
+
+  const restoreQueueEdit = useCallback(
+    (text: string) => {
+      const editor = editorRef.current
+      if (!editor) return
+      // Preserve any new draft, including file and agent mention chips.
+      editor.appendText(text)
+      setNoteTurn(undefined)
+      editor.focus()
+    },
+    [editorRef],
+  )
   useEffect(
     () =>
       client.subscribeEvents?.((event) => {
@@ -461,27 +474,9 @@ export function ChatComposer({
   // @mentions delegate via Lead rather than retargeting the composer.
   const targetAgentId = leadAgent?.id
 
-  const descendantTasks = useMemo(
-    () => collectDescendantTasks(threadId, delegatedTasks),
-    [delegatedTasks, threadId],
-  )
-  const activeDelegatedTasks = useMemo(
-    () =>
-      descendantTasks
-        .filter((task) => isDelegatedTaskActive(task.status))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-    [descendantTasks],
-  )
-  const hasWaitingChildGate = useMemo(() => {
-    const childIds = new Set(descendantTasks.map((task) => task.childThreadId))
-    return gates.some(
-      (gate) => gate.status === "pending" && childIds.has(gate.threadId),
-    )
-  }, [descendantTasks, gates])
-  const hasWaitingQuestion = activeDelegatedTasks.some(
-    (task) => task.status === "waiting_question",
-  )
-  const latestActiveTask = activeDelegatedTasks.at(-1)
+  const latestActiveTask = activity.activeTasks
+    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .at(-1)
 
   const targetAgent = targetAgentId
     ? activeAgents.find((a) => a.id === targetAgentId)
@@ -745,7 +740,7 @@ export function ChatComposer({
         }>("channels.postHumanMessage", {
           threadId,
           body: messageBody,
-          deliveryMode: note ? "note" : "auto",
+          deliveryMode,
           ...(!note && mentionedAgentIds.length > 0
             ? { mentionedAgentIds }
             : {}),
@@ -1080,11 +1075,29 @@ export function ChatComposer({
             : `${streamWidth === "full" ? 720 : Math.min(streamWidth, 720)}px`,
         }}
       >
-        {activeDelegatedTasks.length > 0 && latestActiveTask ? (
+        {!draftMode && (
+          <BackgroundStrip
+            threadId={threadId}
+            expanded={backgroundOpen}
+            onToggle={() => setBackgroundOpen((value) => !value)}
+          />
+        )}
+        {!draftMode && (
+          <QueueStrip
+            key={threadId}
+            threadId={threadId}
+            onRestore={restoreQueueEdit}
+          />
+        )}
+        {!draftMode && activity.backgroundCount > 0 ? (
           <button
             className="relative z-0 mx-3 -mb-2.5 flex cursor-pointer items-center gap-1.5 rounded-t-[12px] border border-b-0 border-hairline bg-tray px-3 pt-1.5 pb-3.5 text-[12px] text-ink-secondary transition-colors hover:text-ink-primary motion-reduce:transition-none"
             data-testid="running-subagents-pill"
             onClick={() => {
+              if (!latestActiveTask) {
+                setBackgroundOpen((value) => !value)
+                return
+              }
               const taskWorktree = latestActiveTask.worktreeId
                 ? worktrees.find((wt) => wt.id === latestActiveTask.worktreeId)
                 : undefined
@@ -1104,16 +1117,29 @@ export function ChatComposer({
             type="button"
           >
             <span
-              aria-hidden
+              role="img"
+              aria-label={
+                activity.humanGateCount
+                  ? t.needsYou
+                  : activity.askParentCount
+                    ? t.waitingQuestion
+                    : activity.holds.length
+                      ? t.backgroundWork
+                      : t.running
+              }
               className="h-1.5 w-1.5 shrink-0 motion-safe:animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
               style={{
                 background:
-                  hasWaitingQuestion || hasWaitingChildGate
+                  activity.humanGateCount > 0
                     ? "var(--status-warn-dot)"
                     : "var(--status-run-dot)",
               }}
             />
-            <span>{t.subagentsRunning(activeDelegatedTasks.length)}</span>
+            <span>
+              {activity.holds.length
+                ? t.queueBackground(activity.backgroundCount)
+                : t.subagentsRunning(activity.backgroundCount)}
+            </span>
           </button>
         ) : null}
 
@@ -1394,17 +1420,17 @@ export function ChatComposer({
                   <span className="px-1 text-[11px] text-ink-muted">…</span>
                 ) : null}
                 {!draftMode && activeTurn && (
-                  <Select<"auto" | "note" | "steer">
+                  <Select<"queue" | "note" | "steer">
                     ariaLabel={t.delivery}
                     variant="ghost"
                     size="sm"
                     placement="top"
-                    value={note ? "note" : "auto"}
+                    value={note ? "note" : "queue"}
                     onChange={(v) =>
                       setNoteTurn(v === "note" ? activeTurn.id : undefined)
                     }
                     options={[
-                      { value: "auto", label: t.queueMessage },
+                      { value: "queue", label: t.queueMessage },
                       {
                         value: "note",
                         label: t.pullNote,
@@ -1445,20 +1471,24 @@ export function ChatComposer({
                 {showStop ? (
                   <button
                     type="button"
-                    aria-label={t.stopTurn}
-                    title={t.stopTurn}
+                    aria-label={stopTitle}
+                    title={stopTitle}
                     data-testid="composer-stop"
                     className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-status-fail text-status-fail-fg transition-colors hover:bg-[var(--status-fail-bg-hover)] motion-reduce:transition-none"
                     onClick={stop}
                     disabled={stopping}
                   >
-                    <Square aria-hidden size={12} fill="currentColor" />
+                    {stopping ? (
+                      "…"
+                    ) : (
+                      <Square aria-hidden size={12} fill="currentColor" />
+                    )}
                   </button>
                 ) : null}
                 {(!showStop || canSend) && (
                   <button
-                    aria-label={t.send}
-                    title={t.send}
+                    aria-label={sendLabel}
+                    title={sendLabel}
                     className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors motion-reduce:transition-none duration-[var(--t-fast)] ${
                       canSend
                         ? "cursor-pointer bg-accent text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.10)] hover:bg-accent-hover"

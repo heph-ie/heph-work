@@ -19,6 +19,8 @@ import { isMacDesktop } from "../lib/desktop.js"
 import { formatRelativeTime } from "../lib/format.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { upsertEntity } from "../lib/project-helpers.js"
+import { selectThreadActivity } from "../lib/thread-activity.js"
+import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { SegmentedControl } from "../primitives/SegmentedControl.js"
@@ -249,8 +251,13 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   const [resolvingGateId, setResolvingGateId] = useState<string | null>(null)
   const [resolveError, setResolveError] = useState<string | null>(null)
 
+  const activity = useActivityInput()
   const pendingGates = useMemo(() => {
-    const rawPending = gates.filter((gate) => gate.status === "pending")
+    const rawPending = selectThreadActivity(
+      activity,
+      [...activity.gates.keys()],
+      "self",
+    ).humanGates
     if (deferredIds.length === 0) {
       return rawPending
     }
@@ -261,7 +268,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       .map((id) => byId.get(id))
       .filter((gate): gate is DecisionGate => gate !== undefined)
     return [...active, ...deferred]
-  }, [deferredIds, gates])
+  }, [deferredIds, activity])
 
   const resolvedGates = useMemo(
     () =>

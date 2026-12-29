@@ -1,5 +1,6 @@
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { useThreadActivity } from "./useThreadActivity.js"
 
 interface StopReceipt {
   stoppedTurns: number
@@ -9,6 +10,9 @@ interface StopReceipt {
 
 export function useStopExecution(threadId: string, taskId?: string) {
   const { client, stores, t, toast } = useApp()
+  const { activeTasks, queued, activeTurn, humanGateCount, askParentCount } =
+    useThreadActivity(threadId, "stop")
+  const count = queued.filter((d) => d.status !== "paused").length
   const key = taskId ? `task:${taskId}` : `thread:${threadId}`
   const pending = stores.stopping
   const stopping = useStore(pending).includes(key)
@@ -33,10 +37,26 @@ export function useStopExecution(threadId: string, taskId?: string) {
       toast.show({
         title: error instanceof Error ? error.message : t.requestFailed,
         tone: "fail",
+        action: { label: t.retry, onClick: stop },
       })
     } finally {
       pending.set((prev) => prev.filter((k) => k !== key))
     }
   }
-  return { stopping, stop }
+  const stopTitle = stopping
+    ? t.stopping
+    : activeTasks.length || count
+      ? t.stopScope(activeTasks.length, count)
+      : t.stop
+  return {
+    stopping,
+    stop,
+    stopTitle,
+    canStop:
+      activeTurn ||
+      activeTasks.length > 0 ||
+      count > 0 ||
+      humanGateCount > 0 ||
+      askParentCount > 0,
+  }
 }

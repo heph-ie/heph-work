@@ -11,16 +11,20 @@ import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { ConversationTeamStack } from "../components/ConversationTeamStack.js"
-import { isDelegatedTaskActive } from "../components/DelegatedTaskRows.js"
+import { InlineConversationTitle } from "../components/InlineConversationTitle.js"
 import { PendingApprovalDock } from "../components/PendingApprovalDock.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { TurnStream } from "../components/TurnStream.js"
+import { WorktreeBranchPopover } from "../components/WorktreeBranchPopover.js"
 import { useStore } from "../hooks.js"
 import {
   activeChannelMemberIds,
+  conversationDisplayTitle,
   isSubagentThread,
+  mainRootThreadId,
 } from "../lib/project-helpers.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
+import { useMarkRead } from "../lib/useThreadActivity.js"
 import { Button } from "../primitives/Button.js"
 import {
   DropdownMenu,
@@ -105,8 +109,6 @@ export function ChannelThreadView({
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
-  const delegatedTasks = useStore(stores.delegatedTask)
-  const delegatedQuestions = useStore(stores.delegatedQuestion)
   const [actionError, setActionError] = useState<string | null>(null)
   const [mergingBack, setMergingBack] = useState(false)
   const mergingBackRef = useRef(false)
@@ -124,7 +126,13 @@ export function ChannelThreadView({
     visibleChannelThreads.at(-1) ??
     channelThreads.at(-1)
   const activeThreadId = thread?.id
-  const { stop, stopping } = useStopExecution(activeThreadId ?? threadId)
+  useMarkRead(activeThreadId ?? threadId)
+  const {
+    stop,
+    stopping,
+    stopTitle,
+    canStop: hasActiveWork,
+  } = useStopExecution(activeThreadId ?? threadId)
 
   useEffect(() => {
     void channelId
@@ -240,52 +248,13 @@ export function ChannelThreadView({
   }
 
   const inspectPath = worktree?.path ?? thread?.repoPath ?? workspace?.rootPath
-  const dmName =
-    channel.kind === "dm"
-      ? agents.find((agent) => agent.id === activeLeadId)?.name
-      : undefined
-  const roomLabel = dmName || channel.name.trim() || t.mainThread
-  const isChildOrNamedTask =
-    thread !== undefined &&
-    (thread.parentThreadId !== undefined ||
-      (thread.title !== undefined &&
-        thread.title.toLowerCase() !== "main" &&
-        thread.title !== t.mainThread &&
-        thread.title !== roomLabel))
+  const nested =
+    thread &&
+    (thread.parentThreadId ||
+      thread.id !== mainRootThreadId(visibleChannelThreads, channel.id))
   const inspectorTitle =
-    (isChildOrNamedTask ? thread?.title : undefined) ?? roomLabel
-  const threadDelegatedTasks = thread
-    ? delegatedTasks.filter((task) => task.parentThreadId === thread.id)
-    : []
-  const childThreadIds = new Set(
-    threadDelegatedTasks.map((task) => task.childThreadId),
-  )
-  const activeDelegationCount = threadDelegatedTasks.filter((task) =>
-    isDelegatedTaskActive(task.status),
-  ).length
-  const pendingCount = thread
-    ? gates.filter(
-        (gate) =>
-          (gate.threadId === thread.id || childThreadIds.has(gate.threadId)) &&
-          gate.status === "pending",
-      ).length +
-      delegatedQuestions.filter(
-        (q) =>
-          (q.parentThreadId === thread.id || q.childThreadId === thread.id) &&
-          q.status === "pending",
-      ).length
-    : 0
-  const hasActiveWork = thread
-    ? turns.some(
-        (tr) =>
-          tr.status === "running" ||
-          tr.status === "queued" ||
-          tr.status === "waiting_gate",
-      ) ||
-      activeDelegationCount > 0 ||
-      pendingCount > 0
-    : false
-
+    (nested && thread.title?.trim()) ||
+    conversationDisplayTitle(channel, thread, agents, t.mainThread)
   const moreMenuItems: DropdownMenuItem[] = []
   if (onOpenCreateThread) {
     moreMenuItems.push({
@@ -330,14 +299,14 @@ export function ChannelThreadView({
                 <GitMerge aria-hidden size={14} strokeWidth={1.75} />
               </Button>
             ) : null}
-            {thread && hasActiveWork ? (
+            {thread && (hasActiveWork || stopping) ? (
               <Button
-                aria-label={t.stop}
+                aria-label={stopping ? t.stopping : t.stop}
                 data-testid="stop-button"
                 onClick={stop}
                 loading={stopping}
                 size="icon"
-                title={t.stop}
+                title={stopTitle}
                 variant="destructive"
               >
                 <Square aria-hidden size={14} fill="currentColor" />
@@ -390,10 +359,22 @@ export function ChannelThreadView({
                   </span>
                 </>
               ) : null}
-              <span className="truncate font-semibold text-ink-primary">
-                {isChildOrNamedTask && thread?.title ? thread.title : roomLabel}
-              </span>
+              <InlineConversationTitle
+                key={thread?.id ?? channel.id}
+                title={inspectorTitle}
+                channelId={channel.id}
+                threadId={nested ? thread.id : undefined}
+              />
             </div>
+            {thread && inspectPath && (
+              <WorktreeBranchPopover
+                key={`branch-${thread.id}`}
+                tree={worktree}
+                thread={thread}
+                path={inspectPath}
+                title={inspectorTitle}
+              />
+            )}
             <ConversationTeamStack
               key={thread?.id ?? channel.id}
               channel={channel}
