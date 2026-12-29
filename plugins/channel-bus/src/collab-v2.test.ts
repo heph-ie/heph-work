@@ -29,6 +29,7 @@ import {
   SUBAGENT_COLLAB_TOOLS,
 } from "./collab-mcp.js"
 import { GateService } from "./gate-service.js"
+import { registerInspectAgent } from "./inspect-agent.js"
 import {
   clampPermissionPolicy,
   PermissionEscalationError,
@@ -1425,4 +1426,67 @@ it("discovers tools before a turn, enforcing role and delegated/thread ceilings 
     "demo_lead_read",
     "demo_all_read",
   ])
+})
+
+it("inspects self or an active workspace agent with model-dependent safe options", async () => {
+  const rig = makeRig()
+  registerInspectAgent(rig.ctx)
+  const handler = vi.fn((params: unknown) => ({
+    models: {
+      currentModelId: "small",
+      availableModels: [{ modelId: "small", name: "Small" }],
+    },
+    configOptions: [
+      { id: "mode", options: [{ value: "full_access" }] },
+      {
+        id: "effort",
+        options: [
+          { value: (params as { modelId?: string }).modelId ? "low" : "high" },
+        ],
+      },
+    ],
+  }))
+  rig.ctx.rpc.register({ method: "acp.describeOptions", handler })
+  startTurn(rig.store, rig.leadThread, rig.lead)
+  const inspect = (params: object) =>
+    rig.runtime.invokeTool(
+      "inspect_agent",
+      { threadId: rig.leadThread.id, agentProfileId: rig.lead.id },
+      params,
+    )
+  const result = await inspect({})
+  expect(result).toMatchObject({
+    agents: expect.arrayContaining([
+      expect.objectContaining({
+        id: rig.lead.id,
+        isSelf: true,
+        permissionPolicy: "full_access",
+      }),
+    ]),
+    inspected: {
+      agentProfileId: rig.lead.id,
+      currentModel: "small",
+      availableModels: [{ modelId: "small", name: "Small" }],
+      configOptions: [{ id: "effort", options: [{ value: "high" }] }],
+    },
+  })
+  expect((result as { agents: unknown[] }).agents).toHaveLength(3)
+  expect(
+    await inspect({ agentProfileId: rig.worker.id, model: "small" }),
+  ).toMatchObject({
+    inspected: {
+      agentProfileId: rig.worker.id,
+      configOptions: [{ id: "effort", options: [{ value: "low" }] }],
+    },
+  })
+  expect(handler).toHaveBeenLastCalledWith({
+    providerId: "codex",
+    cwd: rig.store.workspaces.get(rig.workspaceId)?.rootPath,
+    modelId: "small",
+  })
+  for (const agent of [rig.archivedAgent, rig.otherWorkspaceAgent])
+    await expect(inspect({ agentProfileId: agent.id })).rejects.toThrow(
+      /unavailable/,
+    )
+  expect(handler).toHaveBeenCalledTimes(2)
 })

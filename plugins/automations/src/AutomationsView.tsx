@@ -71,6 +71,11 @@ function RunHistory({
             ? t("Manual", "手动")
             : t("Schedule", "定时")}
           <time dateTime={run.startedAt}>{timestamp(run.startedAt, t)}</time>
+          {run.model && (
+            <span className="ha-run-model" title={run.model}>
+              {run.model}
+            </span>
+          )}
           {run.channelId && run.threadId && (
             <Button
               size="sm"

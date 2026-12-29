@@ -28,6 +28,7 @@
 }
 .ha-title-strip,
 .ha-tray,
+.ha-option,
 .ha-isolation,
 .ha-advanced {
   display: flex;
@@ -79,6 +80,7 @@
   color: var(--ink-muted);
   font-size: 11px;
 }
+.ha-option > div,
 .ha-tray > div {
   min-width: 0;
   max-width: 65%;

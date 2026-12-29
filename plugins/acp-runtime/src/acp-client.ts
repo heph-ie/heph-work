@@ -13,6 +13,7 @@ import {
 } from "@agentclientprotocol/sdk"
 import type {
   DecisionGate,
+  ExecutionConfig,
   PermissionPolicy,
   PromptBlock,
 } from "@heph/protocol"
@@ -1180,8 +1181,82 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     }
   }
 
+  // Explicit choices must be acknowledged before the pool publishes a handle.
+  async applyExecutionConfig({
+    model,
+    configOptions,
+  }: ExecutionConfig): Promise<void> {
+    const modelOption = this.sessionMeta.configOptions.find(
+      (opt) => opt.category === "model" || opt.id === "model",
+    )
+    const apply = async (
+      key: string,
+      value: string,
+      patch: AcpSessionConfigPatch,
+    ) => {
+      try {
+        await this.applyConfigPatch(patch, true)
+      } catch (cause) {
+        throw new Error(
+          `ACP rejected ${key}=${value}: ${cause instanceof Error ? cause.message : String(cause)}`,
+          { cause },
+        )
+      }
+    }
+    if (model !== undefined) {
+      if (
+        modelOption &&
+        modelOption.category !== "mode" &&
+        modelOption.options.some((opt) => opt.value === model)
+      ) {
+        await apply("model", model, { configId: modelOption.id, value: model })
+      } else if (
+        this.sessionMeta.models?.availableModels.some(
+          (opt) => opt.modelId === model,
+        )
+      ) {
+        await apply("model", model, { modelId: model })
+      } else {
+        throw new Error(`Unsupported ACP model: ${model}`)
+      }
+    }
+    // Model selection can replace both the options and their allowed values.
+    for (const [configId, value] of Object.entries(configOptions ?? {})) {
+      const option = this.sessionMeta.configOptions.find(
+        (opt) => opt.id === configId,
+      )
+      if (
+        option?.category === "mode" ||
+        option?.category === "model" ||
+        !option?.options.some((opt) => opt.value === value)
+      ) {
+        throw new Error(`Unsupported ACP option: ${configId}=${value}`)
+      }
+      await apply(configId, value, { configId, value })
+    }
+  }
+
+  verifyExecutionConfig({ model, configOptions }: ExecutionConfig): void {
+    const { models, configOptions: options } = this.sessionMeta
+    if (model !== undefined) {
+      const actual =
+        options.find((opt) => opt.category === "model" || opt.id === "model")
+          ?.currentValue ?? models?.currentModelId
+      if (actual !== model)
+        throw new Error(
+          `ACP requested model ${model}, got ${actual ?? "unknown"}`,
+        )
+    }
+    for (const [id, value] of Object.entries(configOptions ?? {})) {
+      if (options.find((opt) => opt.id === id)?.currentValue !== value) {
+        throw new Error(`ACP did not retain ${id}=${value}`)
+      }
+    }
+  }
+
   async applyConfigPatch(
     patch: AcpSessionConfigPatch,
+    strict = false,
   ): Promise<AcpSessionMeta> {
     this.touchActivity()
     let updated = false
@@ -1198,17 +1273,24 @@ export class AcpSessionConnection extends ConnectionLifecycle {
           configId: patch.configId,
           value: patch.value,
         })
-        const nextConfigOptions =
+        const confirmed =
           isRecord(result) && Array.isArray(result.configOptions)
-            ? parseConfigOptions(result.configOptions)
-            : this.sessionMeta.configOptions.map((opt) =>
-                opt.id === patch.configId
-                  ? { ...opt, currentValue: patch.value }
-                  : opt,
-              )
+        const nextConfigOptions = confirmed
+          ? parseConfigOptions(result.configOptions)
+          : this.sessionMeta.configOptions.map((opt) =>
+              opt.id === patch.configId
+                ? { ...opt, currentValue: patch.value }
+                : opt,
+            )
         const nextOption = nextConfigOptions.find(
           (opt) => opt.id === patch.configId,
         )
+        if (
+          strict &&
+          (!confirmed || nextOption?.currentValue !== patch.value)
+        ) {
+          throw new Error("provider did not confirm the requested value")
+        }
         const effectiveValue = nextOption?.currentValue ?? patch.value
         const isModel =
           patch.configId === "model" ||
@@ -1263,24 +1345,37 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         updated = true
       }
       if (patch.modelId !== undefined) {
-        await this.connection.agent.request<unknown, Record<string, unknown>>(
-          "session/set_model",
-          {
-            sessionId: this.acpSessionId,
-            modelId: patch.modelId,
-          },
-        )
+        const result = await this.connection.agent.request<
+          unknown,
+          Record<string, unknown>
+        >("session/set_model", {
+          sessionId: this.acpSessionId,
+          modelId: patch.modelId,
+        })
+        // Legacy set_model normally returns {}. Honor richer replies when present.
+        if (strict && isRecord(result)) {
+          const reported =
+            result.currentModelId ??
+            result.modelId ??
+            (isRecord(result.models) ? result.models.currentModelId : undefined)
+          if (reported !== undefined && reported !== patch.modelId) {
+            throw new Error(`provider reported model ${reported}`)
+          }
+        }
         this.sessionMeta = {
           ...this.sessionMeta,
           models: {
             currentModelId: patch.modelId,
             availableModels: this.sessionMeta.models?.availableModels ?? [],
           },
-          configOptions: this.sessionMeta.configOptions.map((opt) =>
-            opt.category === "model" || opt.id === "model"
-              ? { ...opt, currentValue: patch.modelId }
-              : opt,
-          ),
+          configOptions:
+            strict && isRecord(result) && Array.isArray(result.configOptions)
+              ? parseConfigOptions(result.configOptions)
+              : this.sessionMeta.configOptions.map((opt) =>
+                  opt.category === "model" || opt.id === "model"
+                    ? { ...opt, currentValue: patch.modelId }
+                    : opt,
+                ),
         }
         updated = true
       }

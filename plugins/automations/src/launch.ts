@@ -16,6 +16,10 @@ export function launch(
     workspaceId: item.workspaceId,
     agentProfileId: item.agentProfileId,
     isolation: item.isolation,
+    executionConfig:
+      item.model || item.configOptions
+        ? { model: item.model, configOptions: item.configOptions }
+        : undefined,
     title: `[Auto] ${item.name}`,
     body: item.prompt,
     signal,

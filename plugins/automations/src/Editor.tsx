@@ -2,7 +2,11 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
-import type { Automation, AutomationIsolation } from "@heph/protocol"
+import {
+  type Automation,
+  type AutomationIsolation,
+  projectAcpOptions,
+} from "@heph/protocol"
 import {
   Button,
   createTranslator,
@@ -92,6 +96,49 @@ function nextLabel(iso: string, timezone: string, t: Translate) {
   return [day, time, "·", timeZone].join(" ")
 }
 
+function OptionPicker({
+  label,
+  value,
+  choices,
+  onChange,
+  t,
+  loading,
+}: {
+  label: string
+  value: string
+  choices: { value: string; label: string }[]
+  onChange: (value: string) => void
+  t: Translate
+  loading: boolean
+}) {
+  const options = [
+    { value: "", label: t("Provider default", "提供商默认") },
+    ...choices,
+  ]
+  if (value && !choices.some((choice) => choice.value === value)) {
+    options.push({
+      value,
+      label: loading
+        ? value
+        : t(`${value} (unavailable)`, `${value}（不可用）`),
+    })
+  }
+  return (
+    <div className="ha-option">
+      {label}
+      <Select
+        size="sm"
+        variant="subtle"
+        ariaLabel={label}
+        value={value}
+        disabled={!value && !choices.length}
+        options={options}
+        onChange={onChange}
+      />
+    </div>
+  )
+}
+
 export function Editor({
   ctx,
   snapshot,
@@ -128,6 +175,38 @@ export function Editor({
     item?.isolation ?? "worktree",
   )
   const [action, setAction] = useState<Action>(item?.action ?? "run_thread")
+  const [model, setModel] = useState(item?.model ?? "")
+  const [config, setConfig] = useState(item?.configOptions ?? {})
+  function changeModel(next: string) {
+    setModel(next)
+    setConfig({})
+  }
+  function changeAgent(next?: string) {
+    setAgent(next)
+    changeModel("")
+  }
+  const providerId = agents.find((a) => a.id === agentProfileId)?.providerId
+  const cwd = snapshot.workspaces.find((w) => w.id === workspaceId)?.rootPath
+  const runThread = action === "run_thread"
+  const probe = useAsyncResource(
+    async () =>
+      projectAcpOptions(
+        await ctx.rpc.call("acp.describeOptions", {
+          providerId,
+          cwd,
+          modelId: model || undefined,
+        }),
+      ),
+    {
+      key: JSON.stringify([providerId, cwd, model]),
+      enabled: runThread && !!providerId && !!cwd,
+    },
+  )
+  const reasoning = probe.data?.configOptions ?? []
+  const optionIds = new Set([
+    ...reasoning.map((o) => o.id),
+    ...Object.keys(config),
+  ])
   const capabilities = useAsyncResource(
     () =>
       ctx.rpc.call<{ canEnqueueTodo: boolean }>("automations.capabilities", {}),
@@ -166,6 +245,8 @@ export function Editor({
     const empty = item ? null : undefined
     const patch = {
       agentProfileId,
+      model: (runThread && model) || empty,
+      configOptions: runThread && Object.keys(config).length ? config : empty,
       isolation,
       prompt: prompt.trim(),
       name: name.trim(),
@@ -293,7 +374,7 @@ export function Editor({
                 value={agentProfileId ?? ""}
                 placeholder={t("Choose agent", "选择智能体")}
                 options={agents.map((a) => ({ value: a.id, label: a.name }))}
-                onChange={setAgent}
+                onChange={changeAgent}
               />
               <span>{t("⌘↵ to save", "⌘↵ 保存")}</span>
             </div>
@@ -314,9 +395,54 @@ export function Editor({
               }))}
               onChange={(id) => {
                 setWorkspace(id)
-                setAgent(undefined)
+                changeAgent()
               }}
             />
+            {runThread && agentProfileId && (
+              <>
+                <OptionPicker
+                  label={t("Model", "模型")}
+                  t={t}
+                  value={model}
+                  choices={
+                    probe.data?.availableModels.map((m) => ({
+                      value: m.modelId,
+                      label: m.name,
+                    })) ?? []
+                  }
+                  loading={probe.status === "loading"}
+                  onChange={changeModel}
+                />
+                {Array.from(optionIds, (id) => {
+                  const option = reasoning.find((o) => o.id === id)
+                  return (
+                    <OptionPicker
+                      key={id}
+                      t={t}
+                      label={
+                        optionIds.size === 1
+                          ? t("Effort", "推理强度")
+                          : (option?.name ?? id)
+                      }
+                      value={config[id] ?? ""}
+                      choices={
+                        option?.options.map((o) => ({
+                          value: o.value,
+                          label: o.name,
+                        })) ?? []
+                      }
+                      loading={probe.status === "loading"}
+                      onChange={(value) => {
+                        const next = { ...config }
+                        if (value) next[id] = value
+                        else delete next[id]
+                        setConfig(next)
+                      }}
+                    />
+                  )
+                })}
+              </>
+            )}
             <div className="ha-isolation">
               {isolated}
               <Switch

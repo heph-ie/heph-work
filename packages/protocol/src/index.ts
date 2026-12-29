@@ -1,3 +1,4 @@
+export * from "./acp-options.js"
 export * from "./automation.js"
 export * from "./capabilities.js"
 export * from "./entities.js"

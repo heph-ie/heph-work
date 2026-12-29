@@ -220,6 +220,7 @@ function persistenceMethods(
   if (manifest.id === "heph.usage") return new Set(["usage.aggregate"])
   const launch = [
     "workspace.list",
+    "agent.list",
     "channel.create",
     "thread.create",
     "worktree.create",
@@ -232,7 +233,6 @@ function persistenceMethods(
   if (manifest.id === "heph.todos")
     return new Set([
       ...launch,
-      "agent.list",
       "todos.store.listNotes",
       "todos.store.addNote",
       "todos.store.list",

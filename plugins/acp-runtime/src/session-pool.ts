@@ -3,6 +3,8 @@ import type { ActiveSession, ClientConnection } from "@agentclientprotocol/sdk"
 import { KeyedSerialExecutor } from "@heph/node-kit"
 import type { PermissionPolicy } from "@heph/protocol"
 import {
+  type ExecutionConfig,
+  ExecutionConfigSchema,
   isAcpConnectionReapable,
   type McpServerSpec,
   McpServerSpecSchema,
@@ -189,6 +191,7 @@ interface PoolConn extends ConnectionLifecycle {
 }
 
 interface PoolEntry {
+  firstPromptConfig?: ExecutionConfig
   cancelEpoch: number
   handle: AcpSessionHandle
   conn: PoolConn
@@ -245,7 +248,7 @@ class ForkedSessionConn extends ConnectionLifecycle implements PoolConn {
   }
 }
 
-export interface OpenSessionOptions {
+export interface OpenSessionOptions extends ExecutionConfig {
   providerId: string
   cwd: string
   permissionPolicy: PermissionPolicy
@@ -415,7 +418,13 @@ export class SessionPool {
       ),
     ].sort(compareCodeUnits)
     const fingerprint = mcpFingerprint(mcpServers, autoApproveMcpServerIds)
-    if (opts.resumeSessionId !== undefined) {
+    const config = ExecutionConfigSchema.parse({
+      model: opts.model,
+      configOptions: opts.configOptions,
+    })
+    const explicit =
+      config.model !== undefined || config.configOptions !== undefined
+    if (opts.resumeSessionId !== undefined && !explicit) {
       for (const entry of this.entries.values()) {
         if (
           entry.conn instanceof AcpSessionConnection &&
@@ -593,7 +602,11 @@ export class SessionPool {
       const cachedMeta =
         (key ? this.metaByThreadAgent.get(key) : undefined) ??
         this.metaByProvider.get(opts.providerId)
-      if (opts.resumeSessionId !== undefined && cachedMeta !== undefined) {
+      if (
+        !explicit &&
+        opts.resumeSessionId !== undefined &&
+        cachedMeta !== undefined
+      ) {
         conn.sessionMeta = mergeMissingSessionMeta(conn.sessionMeta, cachedMeta)
       }
       target.current = conn
@@ -640,11 +653,13 @@ export class SessionPool {
           }
         }
       }
+      if (explicit) await conn.applyExecutionConfig(config)
       await this.enforcePolicyMode(
         conn,
         opts.permissionPolicy,
         userOverrodeMode,
       )
+      if (explicit) conn.verifyExecutionConfig(config)
       const handle: AcpSessionHandle = {
         handleId,
         providerId: opts.providerId,
@@ -662,6 +677,7 @@ export class SessionPool {
         mcpSkippedCount: forwardMcp ? 0 : mcpServers.length,
       }
       const entry: PoolEntry = {
+        firstPromptConfig: explicit ? config : undefined,
         cancelEpoch: 0,
         handle,
         conn,
@@ -793,6 +809,11 @@ export class SessionPool {
       const { conn, handle } = entry
       if (entry.cancelEpoch !== startEpoch || conn.closed)
         throw new Error("acp prompt cancelled or session closed")
+      // Metadata can change while the turn waits in the ACP lane.
+      if (entry.firstPromptConfig && conn instanceof AcpSessionConnection) {
+        conn.verifyExecutionConfig(entry.firstPromptConfig)
+        entry.firstPromptConfig = undefined
+      }
       const startedAt = Date.now()
       const generation = conn.beginTurn(opts, startedAt)
       handle.status = projectAcpHandleStatus(conn.lifecycleState)

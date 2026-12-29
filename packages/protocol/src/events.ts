@@ -71,7 +71,7 @@ export const StoreDomainEventSchema = z.discriminatedUnion("type", [
   event("turn.started", { turn: TurnSchema }),
   event("turn.updated", { turn: TurnSchema }),
   event("turn_event.appended", { turnEvent: TurnEventSchema }),
-  event("turn.completed", { turn: TurnSchema }),
+  event("turn.completed", { turn: TurnSchema, error: z.string().optional() }),
   event("gate.raised", { gate: DecisionGateSchema }),
   event("gate.resolved", { gate: DecisionGateSchema }),
   event("gate.cancelled", { gateId: z.string().min(1) }),

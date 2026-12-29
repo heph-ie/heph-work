@@ -1729,3 +1729,39 @@ it("serializes non-Git writer mentions while a readonly teammate can run", async
     ),
   )
 })
+
+it("binds execution choices to the attempt and never retries rejected configuration", async () => {
+  const rig = await makeRig({
+    kind: "dm",
+    members: [{ name: "claude", lead: true, permissionPolicy: "readonly" }],
+  })
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  const opened: OpenSessionOptions[] = []
+  acp.openSession = async (opts) => {
+    opened.push(opts)
+    throw new Error("Unsupported ACP model: small")
+  }
+  const executionAttemptId = crypto.randomUUID()
+  const expectedAgentId = rig.agents.claude.id
+  const executionConfig = { model: "small", configOptions: { effort: "low" } }
+  await expect(
+    engine.postHumanMessage({
+      threadId: rig.thread.id,
+      body: "scheduled",
+      executionAttemptId,
+      expectedAgentId,
+      executionConfig,
+    }),
+  ).rejects.toThrow("Unsupported ACP model: small")
+  expect(rig.store.messages.get(executionAttemptId)?.executionConfig).toEqual({
+    ...executionConfig,
+    agentProfileId: expectedAgentId,
+  })
+  expect(opened).toHaveLength(1)
+  expect(opened[0]).toMatchObject({
+    ...executionConfig,
+    permissionPolicy: "readonly",
+  })
+  expect(acp.started).toHaveLength(0)
+})

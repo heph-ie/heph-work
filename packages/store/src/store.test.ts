@@ -1123,7 +1123,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 10,
+        user_version: 11,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1855,7 +1855,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 10,
+        user_version: 11,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
@@ -2975,6 +2975,64 @@ describe("v7 automation persistence", () => {
     return { store, ws, ch, input, automation, run, todo }
   }
 
+  const downgrade = `
+    ALTER TABLE automations DROP COLUMN model;
+    ALTER TABLE automations DROP COLUMN config_options_json;
+    ALTER TABLE automation_runs DROP COLUMN model;
+    ALTER TABLE messages DROP COLUMN execution_config_json;
+    PRAGMA user_version = 10;
+  `
+
+  it("migrates v10 schedules and snapshots model independently of later edits", () => {
+    const { store, automation, input, run } = fixture()
+    store.db.exec(downgrade)
+    runMigrations(store.db)
+    expect(store.automations.get(automation.id)).toEqual(automation)
+    const configOptions = { effort: "low" }
+    const item = store.automations.create({
+      ...input,
+      model: "  small ",
+      configOptions,
+    })
+    expect(store.automations.get(item.id)).toMatchObject({
+      model: "small",
+      configOptions,
+    })
+    const history = store.automationRuns.create({
+      ...run,
+      automationId: item.id,
+      model: item.model,
+    })
+    store.automations.update(item.id, { configOptions: { thinking: "high" } })
+    expect(store.automations.get(item.id)?.configOptions).toEqual({
+      thinking: "high",
+    })
+    store.automations.update(item.id, { model: null, configOptions: null })
+    expect(store.automations.get(item.id)).not.toHaveProperty("model")
+    expect(store.automations.get(item.id)).not.toHaveProperty("configOptions")
+    expect(store.automationRuns.get(history.id)?.model).toBe("small")
+    for (const key of [
+      "mode",
+      "permissionPolicy",
+      "sandbox",
+      "approval",
+      "env",
+      "args",
+    ])
+      expect(() =>
+        store.automations.update(item.id, {
+          configOptions: { [key]: "full_access" },
+        }),
+      ).toThrow()
+    expect(() => store.automations.update(item.id, { model: " " })).toThrow()
+    expect(() =>
+      store.automations.update(item.id, {
+        action: "enqueue_todo",
+        model: "small",
+      }),
+    ).toThrow(/enqueue_todo/)
+  })
+
   it("round trips schedules, clears optional fields and cascades run history", () => {
     const { store, ws, ch, automation, run } = fixture()
     expect(store.automations.list()).toEqual([automation])
@@ -3027,6 +3085,7 @@ describe("v7 automation persistence", () => {
       agentProfileId: undefined,
     })
     store.db.exec(`
+      ${downgrade}
       ALTER TABLE automations DROP COLUMN action;
       ALTER TABLE automation_runs DROP COLUMN worktree_id;
       DROP TABLE work_todo_notes;

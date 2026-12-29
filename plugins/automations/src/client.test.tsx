@@ -39,7 +39,9 @@ async function fixture(locale = "en") {
     locale,
     activeWorkspaceId: "project",
     workspaces: [{ id: "project", name: "Example", rootPath: "/example" }],
-    agents: [{ id: "agent", workspaceId: "project", name: "Casey" }],
+    agents: [
+      { id: "agent", workspaceId: "project", name: "Casey", providerId: "cli" },
+    ],
   }
   const responses: Record<string, unknown> = {
     "automations.capabilities": { canEnqueueTodo: false },
@@ -260,9 +262,83 @@ it("creates a manual automation, disables it and runs it on demand", async () =>
   )
 })
 
+async function choose(name: string, choice: string) {
+  fireEvent.click(await screen.findByRole("combobox", { name }))
+  fireEvent.click(await screen.findByRole("option", { name: choice }))
+}
+
+it("probes the selected model before offering and saving its reasoning options", async () => {
+  const { mount, call, responses } = await fixture()
+  const models = { availableModels: [{ modelId: "small", name: "Small" }] }
+  responses["acp.describeOptions"] = { models }
+  await mount()
+  expect(call).not.toHaveBeenCalledWith(
+    "acp.describeOptions",
+    expect.anything(),
+  )
+  click("New automation")
+  tab("Manual")
+  fill("Name", automation.name)
+  fill("Prompt", automation.prompt)
+  await waitFor(() =>
+    expect(
+      screen.getByRole("combobox", { name: "Model" }).hasAttribute("disabled"),
+    ).toBe(false),
+  )
+  expect(call).toHaveBeenCalledWith("acp.describeOptions", {
+    providerId: "cli",
+    cwd: "/example",
+  })
+  expect(screen.queryByRole("combobox", { name: "Effort" })).toBeNull()
+  responses["acp.describeOptions"] = {
+    models,
+    configOptions: [
+      { id: "permission_mode", options: [{ value: "full_access" }] },
+      { id: "reasoning_effort", options: [{ value: "low", name: "Low" }] },
+    ],
+  }
+  await choose("Model", "Small")
+  await choose("Effort", "Low")
+  expect(call).toHaveBeenCalledWith("acp.describeOptions", {
+    providerId: "cli",
+    cwd: "/example",
+    modelId: "small",
+  })
+  click("Create")
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "automations.create",
+      expect.objectContaining({
+        model: "small",
+        configOptions: { reasoning_effort: "low" },
+      }),
+    ),
+  )
+})
+
+it("keeps unavailable overrides visible and explicitly clears them on reset", async () => {
+  const { mount, call, responses } = await fixture()
+  responses["automations.list"] = [
+    { ...automation, model: "retired", configOptions: { effort: "low" } },
+  ]
+  responses["acp.describeOptions"] = { available: false }
+  await mount()
+  click("Edit")
+  await screen.findByText("retired (unavailable)")
+  await screen.findByText("low (unavailable)")
+  await choose("Model", "Provider default")
+  click("Save")
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("automations.update", {
+      id: automation.id,
+      patch: expect.objectContaining({ model: null, configOptions: null }),
+    }),
+  )
+})
+
 it("shows skipped prechecks and navigates to completed runs in history", async () => {
   const { mount, call, responses, openThread } = await fixture()
-  responses["automations.list"] = [automation]
+  responses["automations.list"] = [{ ...automation, model: "configured-model" }]
   const run = { automationId: automation.id, startedAt: "2026-12-01T12:00:00Z" }
   responses["automations.listRuns"] = [
     {
@@ -272,10 +348,19 @@ it("shows skipped prechecks and navigates to completed runs in history", async (
       error: "No changes",
       trigger: "schedule",
     },
-    { ...run, id: "ok", status: "completed", trigger: "manual", ...thread },
+    {
+      ...run,
+      id: "ok",
+      model: "historical-model",
+      status: "completed",
+      trigger: "manual",
+      ...thread,
+    },
   ]
   await mount()
+  screen.getByText("configured-model")
   click("History")
+  await screen.findByText("historical-model")
   await screen.findByText("No changes")
   expect(call).toHaveBeenCalledWith(
     "automations.listRuns",

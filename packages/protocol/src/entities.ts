@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { ExecutionConfigSchema } from "./automation.js"
 import { PromptBlockSchema } from "./rpc.js"
 
 export const PermissionPolicySchema = z.enum([
@@ -212,6 +213,9 @@ export const MessageNoticeSchema = z.discriminatedUnion("kind", [
 export type MessageNotice = z.infer<typeof MessageNoticeSchema>
 
 export const MessageSchema = z.object({
+  executionConfig: ExecutionConfigSchema.extend({
+    agentProfileId: z.string().min(1),
+  }).optional(),
   id: z.string().min(1),
   threadId: z.string().min(1),
   sequence: z.number().int().min(1),

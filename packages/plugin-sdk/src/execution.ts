@@ -1,5 +1,6 @@
 import type {
   AutomationIsolation,
+  ExecutionConfig,
   PermissionPolicy,
   PostHumanMessageResult,
 } from "@heph/protocol"
@@ -22,6 +23,7 @@ export async function workspaceRoot(ctx: HephHostContext, workspaceId: string) {
 }
 
 interface ExecutionRequest {
+  executionConfig?: ExecutionConfig
   attemptId: string
   agentProfileId: string
   body: string
@@ -43,6 +45,7 @@ export async function postExecutionMessage(
     body: input.body,
     expectedAgentId: input.agentProfileId,
     executionAttemptId: input.attemptId,
+    executionConfig: input.executionConfig,
   })) as PostHumanMessageResult
   const { outcome, messageId } = result
   const turnId = result.turnId ?? result.dispatchedTurns?.[0]?.id

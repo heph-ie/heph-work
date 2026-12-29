@@ -173,6 +173,62 @@ afterEach(async () => {
 })
 
 describe("@core/acp-runtime", () => {
+  it.each([
+    ["config", "low"],
+    ["legacy", "high"],
+  ])(
+    "configures the %s provider before the first prompt",
+    async (scenario, expected) => {
+      const rig = await buildRig()
+      const svc = makeService(rig, mockOverrides(["--scenario", scenario]))
+      const handle = await svc.openSession({
+        providerId: "mock",
+        cwd: rig.cwd,
+        permissionPolicy: "ask",
+        store: rig.store,
+        model: "small",
+        ...(scenario === "config" ? { configOptions: { effort: "low" } } : {}),
+      })
+      const result = await svc.sendPrompt(handle.handleId, {
+        blocks: [{ type: "text", text: "hi" }],
+        onEvent: () => {},
+      })
+      expect(result.text).toBe(`small ${expected}`)
+    },
+  )
+
+  it.each([
+    ["config", "rejected", undefined, /model=rejected/],
+    ["config", "ignored", undefined, /model=ignored/],
+    ["legacy", "ignored", undefined, /reported model premium/],
+    ["config", "small", { effort: "rejected" }, /effort=rejected/],
+    ["default", "small", undefined, /Unsupported ACP model/],
+    ["config", "premium", { effort: "low" }, /effort=low/],
+    ["unsafe", "small", { effort: "low" }, /effort=low/],
+    ["config", "small", { mode: "full_access" }, /mode/],
+  ] as const)(
+    "fails session open without prompting for %s %s %j",
+    async (scenario, model, configOptions, error) => {
+      const rig = await buildRig()
+      const log = path.join(rig.cwd, "prompts")
+      const svc = makeService(
+        rig,
+        mockOverrides(["--scenario", scenario, "--prompt-log", log]),
+      )
+      await expect(
+        svc.openSession({
+          providerId: "mock",
+          cwd: rig.cwd,
+          permissionPolicy: "readonly",
+          store: rig.store,
+          model,
+          configOptions,
+        }),
+      ).rejects.toThrow(error)
+      expect(existsSync(log)).toBe(false)
+    },
+  )
+
   it("negotiates capabilities and streams TurnEvents from a prompt turn", async () => {
     const rig = await buildRig()
     const svc = makeService(rig, mockOverrides(["--scenario", "default"]))

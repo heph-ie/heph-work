@@ -45,6 +45,13 @@ async function setup(
   const turns = new Map<string, string>()
   const dispatch = vi.fn(
     async (method: string, input: Record<string, unknown> = {}) => {
+      if (method === "agent.list")
+        return [
+          { id: "reviewer", workspaceId: "w" },
+          { id: "a", workspaceId: "w" },
+          { id: "archived", workspaceId: "w", archivedAt: "2026-12-01" },
+          { id: "foreign", workspaceId: "other" },
+        ]
       if (method === "todos.create") return createTodo()
       if (method === "workspace.resolveRoot") return { rootPath: process.cwd() }
       if (method === "channels.postHumanMessage") {
@@ -229,6 +236,8 @@ it("manual override bypasses the precheck, persists the launch, and preserves la
   const { call, emit, items, runs, dispatch } = await setup()
   const { id } = await call("automations.create", {
     ...automation,
+    model: "small",
+    configOptions: { effort: "low" },
     precheckCmd: "exit 1",
   })
   const first = await call("automations.runNow", { id })
@@ -236,9 +245,11 @@ it("manual override bypasses the precheck, persists the launch, and preserves la
     threadId: first.threadId,
     body: automation.prompt,
     executionAttemptId: first.executionAttemptId,
+    executionConfig: { model: "small", configOptions: { effort: "low" } },
     expectedAgentId: automation.agentProfileId,
   })
   expect(first).toMatchObject({
+    model: "small",
     trigger: "manual",
     status: "running",
     channelId: expect.any(String),
@@ -483,6 +494,7 @@ it("exposes only lead automation tools and previews a scoped cron creation", asy
   ).toEqual([
     ["automation_list", "read", "lead"],
     ["automation_create", "confirm", "lead"],
+    ["automation_update", "confirm", "lead"],
     ["automation_toggle", "confirm", "lead"],
     ["automation_run_now", "confirm", "lead"],
   ])
@@ -527,6 +539,8 @@ it("exposes only lead automation tools and previews a scoped cron creation", asy
     {
       id: items[0].id,
       action: "run_thread",
+      model: null,
+      configOptions: null,
       updatedAt: "2026-12-01T01:00:00.000Z",
       name: "Triage",
       scheduleKind: "cron",
@@ -548,6 +562,7 @@ it("checks workspace for both confirmation and execution even if approval is ski
     workspaceId: "other",
   })
   for (const [name, input] of [
+    ["automation_update", { id, patch: { enabled: false } }],
     ["automation_toggle", { id, enabled: false }],
     ["automation_run_now", { id }],
   ] as const) {
@@ -561,6 +576,130 @@ it("checks workspace for both confirmation and execution even if approval is ski
   }
   expect(items[0].enabled).toBe(true)
   expect(runs).toHaveLength(0)
+})
+
+it("reviews model, options and fast schedules, then lists overrides without secrets", async () => {
+  const { findTool } = await setup()
+  const create = findTool("automation_create")
+  const input = {
+    ...request,
+    cronExpression: "* * * * *",
+    model: " small ",
+    configOptions: { effort: "low" },
+  }
+  const approval = await create.prepare?.(input, caller)
+  if (!approval) throw new Error("Missing approval")
+  expect(approval.confirm?.detail).toContain("Runs every 1 min")
+  expect(approval.confirm?.detail).toContain("Model: small")
+  expect(approval.confirm?.detail).toContain("effort: low")
+  input.configOptions.effort = "high"
+  await approval.execute()
+  const rows = await findTool("automation_list").handler({}, caller)
+  expect(rows).toMatchObject([
+    { model: "small", configOptions: { effort: "low" } },
+  ])
+  expect(JSON.stringify(rows)).not.toContain("secret")
+  expect(() =>
+    create.parseInput?.({
+      ...input,
+      configOptions: { permissionPolicy: "full_access" },
+    }),
+  ).toThrow()
+  await expect(
+    create.handler({ ...input, action: "enqueue_todo" }, caller),
+  ).rejects.toThrow(/enqueue_todo/)
+})
+
+it("shows only effective changes, binds reviewed options and clears overrides on null", async () => {
+  const { findTool, call, items } = await setup()
+  const { id } = await call("automations.create", {
+    ...automation,
+    enabled: false,
+    precheckCmd: "echo secret",
+  })
+  const update = findTool("automation_update")
+  const patch = {
+    model: "mini",
+    configOptions: { effort: "low" },
+    prompt: automation.prompt,
+    enabled: true,
+    scheduleKind: "interval",
+    intervalMinutes: 2,
+  }
+  const prepared = await update.prepare?.({ id, patch }, caller)
+  if (!prepared) throw new Error("Missing approval")
+  const detail = prepared.confirm?.detail
+  expect(detail).toContain("Model: Default → mini")
+  expect(detail).toContain("effort: Default → low")
+  expect(detail).toContain("Enabled: false → true")
+  expect(detail).toContain("Runs every 2 min")
+  expect(detail).not.toMatch(/secret|Find bugs|Isolation|Agent|Action/)
+  patch.configOptions.effort = "high"
+  expect(await prepared.execute()).toMatchObject({
+    id,
+    model: "mini",
+    configOptions: { effort: "low" },
+    intervalMinutes: 2,
+    enabled: true,
+  })
+  expect(
+    await update.handler({ id, patch: { name: "Renamed" } }, caller),
+  ).toMatchObject({
+    name: "Renamed",
+    model: "mini",
+    configOptions: { effort: "low" },
+  })
+  await expect(
+    update.handler({ id, patch: { action: "enqueue_todo" } }, caller),
+  ).rejects.toThrow(/enqueue_todo/)
+  expect(
+    await update.handler(
+      {
+        id,
+        patch: {
+          model: null,
+          configOptions: null,
+          scheduleKind: "manual",
+          precheckCommand: null,
+        },
+      },
+      caller,
+    ),
+  ).toMatchObject({
+    model: null,
+    configOptions: null,
+    scheduleKind: "manual",
+    cronExpression: null,
+  })
+  expect(items[0]).toMatchObject({ precheckCmd: null })
+})
+
+it("rejects invalid updates, foreign or archived agents, and stale revisions", async () => {
+  const { findTool, call, items } = await setup()
+  const { id } = await call("automations.create", automation)
+  const update = findTool("automation_update")
+  for (const patch of [
+    {},
+    { lastStatus: "failed" },
+    { updatedAt: "now" },
+    { name: automation.name },
+    { scheduleKind: "interval" },
+    { cronExpression: "invalid" },
+    { agentProfileId: "foreign" },
+    { agentProfileId: "archived" },
+  ]) {
+    await expect(update.handler({ id, patch }, caller)).rejects.toThrow()
+  }
+  for (const patch of [{ updatedAt: "changed" }, { prompt: "edited" }]) {
+    const prepared = await update.prepare?.(
+      { id, patch: { agentProfileId: "reviewer" } },
+      caller,
+    )
+    if (!prepared) throw new Error("Missing approval")
+    items[0] = { ...items[0], ...patch }
+    await expect(prepared.execute()).rejects.toThrow(/changed during approval/)
+  }
+  expect(items[0].agentProfileId).toBe("a")
 })
 
 it("names the target and state before toggling and running manually", async () => {

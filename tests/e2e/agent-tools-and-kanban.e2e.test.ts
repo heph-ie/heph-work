@@ -33,7 +33,7 @@ test.beforeEach(async ({ page, profile }) => {
     homeDir: join(root, "home"),
     port: await freePort(),
     presets: {
-      "claude-code": { scenario: "default" },
+      "claude-code": { scenario: "config" },
       codex: { scenario: "slow", args: ["--delay", "180000"] },
     },
   })
@@ -134,6 +134,7 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
     "diff_list_annotations",
     "terminal_list",
     "terminal_read",
+    "inspect_agent",
     "automation_list",
     "skills_list",
     "skills_read",
@@ -148,6 +149,7 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
     "todo_update_status",
     "diff_resolve_annotation",
     "automation_create",
+    "automation_update",
     "automation_toggle",
     "automation_run_now",
   ]
@@ -231,9 +233,62 @@ test("accept_edits can finish tasks but still requires confirmation for automati
   expect(await invoke("automation_list", {}, "editor")).toEqual([])
 })
 
-test("full_access creates a manual automation without a gate", async () => {
+test("scheduled execution applies the inspected model before prompting and surfaces rejection", async () => {
   await startTurn()
-  const created = await invoke("automation_create", automation())
+  const target = { agentProfileId: seed.agentIds.claude, model: "small" }
+  expect(await invoke("inspect_agent", target)).toMatchObject({
+    inspected: {
+      currentModel: "small",
+      configOptions: [
+        expect.objectContaining({
+          id: "effort",
+          options: expect.arrayContaining([
+            expect.objectContaining({ value: "low" }),
+          ]),
+        }),
+      ],
+    },
+  })
+  const { id } = await invoke<{ id: string }>("automation_create", {
+    ...automation(),
+    ...target,
+    isolation: "worktree",
+    configOptions: { effort: "low" },
+  })
+  const latest = async () =>
+    (
+      await daemon.rpc<{ status: string; error?: string; model?: string }[]>(
+        "automations.listRuns",
+        { automationId: id },
+      )
+    )[0]
+  const { threadId } = await daemon.rpc<{ threadId: string }>(
+    "automations.runNow",
+    { id },
+  )
+  await expect
+    .poll(latest)
+    .toMatchObject({ status: "completed", model: "small" })
+  expect(await daemon.rpc("turn.listByThread", { threadId })).toMatchObject([
+    { completedReply: "small low" },
+  ])
+  await invoke("automation_update", {
+    id,
+    patch: { model: "rejected", configOptions: null },
+  })
+  await daemon.rpc("automations.runNow", { id })
+  await expect.poll(latest).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("model=rejected"),
+  })
+})
+
+test("full_access creates and updates a manual automation without a gate", async () => {
+  await startTurn()
+  const created = await invoke<{ id: string }>(
+    "automation_create",
+    automation(),
+  )
   expect(created).toMatchObject({
     name: "Release audit",
     scheduleKind: "manual",
@@ -241,6 +296,14 @@ test("full_access creates a manual automation without a gate", async () => {
     isolation: "shared",
   })
   expect(await invoke("automation_list")).toEqual([created])
+  const patch = {
+    model: "mini",
+    configOptions: { effort: "low" },
+    agentProfileId: seed.agentIds.editor,
+  }
+  const edited = await invoke("automation_update", { id: created.id, patch })
+  expect(edited).toMatchObject({ id: created.id, ...patch })
+  expect(await invoke("automation_list")).toEqual([edited])
   expect(await gates()).toEqual([])
 })
 

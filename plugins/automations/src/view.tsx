@@ -126,6 +126,7 @@ export function Metadata({
           item.agentProfileId ??
           t("Unassigned", "未分配")}
       </span>
+      {item.model && <span title={item.model}>{item.model}</span>}
       <span>
         {item.isolation === "worktree"
           ? t("Worktree", "工作树")

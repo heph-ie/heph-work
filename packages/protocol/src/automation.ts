@@ -22,8 +22,33 @@ const text = z.string().min(1)
 const timestamp = z.iso.datetime({ offset: true })
 const generated = { id: text, createdAt: timestamp, updatedAt: timestamp }
 
+export function isReasoningOptionId(id: string) {
+  return /^(?:effort|thought[-_]?level|reasoning|(?:model[-_]?)?reasoning[-_]?effort|thinking(?:[-_]?(?:level|effort))?)$/i.test(
+    id,
+  )
+}
+
+const model = z.string().trim().min(1).max(256)
+const configOptions = z
+  .record(
+    z
+      .string()
+      .refine(isReasoningOptionId, "Only reasoning options are allowed"),
+    z.string().trim().min(1).max(128),
+  )
+  .refine(
+    (options) => Object.keys(options).length <= 8,
+    "Too many execution options",
+  )
+export const ExecutionConfigSchema = z.strictObject({
+  model: model.optional(),
+  configOptions: configOptions.optional(),
+})
+export type ExecutionConfig = z.infer<typeof ExecutionConfigSchema>
+
 export const AutomationActionSchema = z.enum(["run_thread", "enqueue_todo"])
 export const AutomationCreateSchema = z.strictObject({
+  ...ExecutionConfigSchema.shape,
   action: AutomationActionSchema.default("run_thread"),
   workspaceId: text,
   name: text,
@@ -40,6 +65,12 @@ export const AutomationCreateSchema = z.strictObject({
   lastStatus: AutomationRunStatusSchema.optional(),
 })
 export type AutomationCreate = z.input<typeof AutomationCreateSchema>
+export function assertAutomationExecution(
+  input: Pick<AutomationCreate, "action" | "model" | "configOptions">,
+) {
+  if (input.action === "enqueue_todo" && (input.model || input.configOptions))
+    throw new Error("enqueue_todo does not support model or configOptions")
+}
 export const AutomationSchema = AutomationCreateSchema.extend(generated)
 export type Automation = z.infer<typeof AutomationSchema>
 // Agent-facing projection excludes prompts and executable prechecks.
@@ -54,6 +85,8 @@ export type AutomationSummary = Pick<
   | "scheduleKind"
   | "enabled"
 > & {
+  model: string | null
+  configOptions: Record<string, string> | null
   cronExpression: string | null
   intervalMinutes: number | null
   lastStatus: AutomationRunStatus | null
@@ -64,6 +97,8 @@ export const AutomationPatchSchema = AutomationCreateSchema.omit({
 })
   .partial()
   .extend({
+    model: model.nullish(),
+    configOptions: configOptions.nullish(),
     action: AutomationActionSchema.optional(),
     cronExpr: text.nullish(),
     timezone: text.nullish(),
@@ -90,6 +125,7 @@ const executionFields = {
 export const AutomationRunCreateSchema = z.strictObject({
   ...executionFields,
   worktreeId: text.optional(),
+  model: model.optional(),
   automationId: text,
   workspaceId: text,
   channelId: text.optional(),

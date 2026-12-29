@@ -15,6 +15,7 @@ import {
   AutomationPatchSchema,
   type AutomationRun,
   type AutomationRunPatch,
+  assertAutomationExecution,
   type Turn,
 } from "@heph/protocol"
 import { z } from "zod"
@@ -92,6 +93,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         status,
         finishedAt: now(),
         executionTurnId: run.executionTurnId,
+        model: run.model,
         ...(error ? { error } : {}),
       }),
     )
@@ -162,6 +164,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
           row = await updateRun(row.id, {
             channelId,
             threadId,
+            model: item.model,
             worktreeId,
             executionPhase: "dispatching",
             executionMessageId: attemptId,
@@ -195,6 +198,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       attemptId?: string
       post?: ExecutionPost
       error?: string
+      failedTurn?: { id: string; error: string }
       startup?: boolean
     } = {},
   ) {
@@ -227,7 +231,17 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         turn?.status === "failed" ||
         turn?.status === "cancelled"
       ) {
-        return finishRun({ ...row, executionTurnId: turn.id }, turn.status)
+        return finishRun(
+          {
+            ...row,
+            executionTurnId: turn.id,
+            model: turn.tokenUsage?.modelId ?? row.model,
+          },
+          turn.status,
+          options.failedTurn?.id === turn.id
+            ? options.failedTurn.error
+            : undefined,
+        )
       }
       if (options.startup)
         return finishRun(row, "failed", "Daemon stopped during execution")
@@ -255,9 +269,19 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     const type: string = event.type
     if (!["turn.completed", "turn.failed", "turn.cancelled"].includes(type))
       return
-    const payload = event.payload as { turn?: Turn; threadId?: string }
+    const payload = event.payload as {
+      turn?: Turn
+      threadId?: string
+      error?: string
+    }
     const id = payload.turn?.threadId ?? payload.threadId
-    if (id) return inspect(id)
+    if (id)
+      return inspect(id, {
+        failedTurn:
+          payload.turn && payload.error
+            ? { id: payload.turn.id, error: payload.error }
+            : undefined,
+      })
   }
 
   rpc("automations.capabilities", () => ({
@@ -289,6 +313,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   async function create(input: unknown) {
     const data = AutomationCreateSchema.parse(input)
+    assertAutomationExecution(data)
     return arm(
       await call<Automation>("automations.store.create", {
         ...data,
@@ -312,7 +337,20 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
       const data = AutomationPatchSchema.parse(patch)
       if (expected) await verify(expected)
-      const nextRunAt = nextRun({ ...(expected ?? (await get(id))), ...data })
+      const item = expected ?? (await get(id))
+      const merged = { ...item, ...data }
+      assertAutomationExecution({
+        action: merged.action,
+        model: merged.model ?? undefined,
+        configOptions: merged.configOptions ?? undefined,
+      })
+      const nextRunAt =
+        item.enabled === merged.enabled &&
+        item.scheduleKind === merged.scheduleKind &&
+        item.cronExpr === merged.cronExpr &&
+        item.timezone === merged.timezone
+          ? item.nextRunAt
+          : nextRun(merged)
       return arm(await update(id, { ...data, nextRunAt: nextRunAt ?? null }))
     })
   rpc("automations.update", (input) => edit(input))
@@ -334,7 +372,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       call<Automation[]>("automations.store.list", { workspaceId }),
     get: (id, workspaceId) => serial(() => get(id, workspaceId)),
     create,
-    toggle: (item, enabled) => edit({ id: item.id, patch: { enabled } }, item),
+    update: (item, patch) => edit({ id: item.id, patch }, item),
     async runNow(item) {
       // Admit against the reviewed revision under the edit lock. Launch outside it.
       await serial(() => verify(item))

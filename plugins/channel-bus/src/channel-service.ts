@@ -17,6 +17,8 @@ import {
   type DelegatedTaskIsolation,
   type DelegatedTaskStatus,
   delegatedTaskToLifecycleState,
+  type ExecutionConfig,
+  ExecutionConfigSchema,
   formatAgentPersonaBlock,
   type GateOption,
   isTerminalDelegatedTaskStatus as isTerminalTaskStatus,
@@ -57,6 +59,7 @@ import {
   recoverStaleDelegations,
 } from "./delegation-reactors.js"
 import { GateService } from "./gate-service.js"
+import { registerInspectAgent } from "./inspect-agent.js"
 import { extractMentions } from "./mention-parser.js"
 import {
   clampPermissionPolicy,
@@ -114,6 +117,7 @@ export interface ChannelBusEngineOptions {
 }
 
 export interface PostHumanMessageInput {
+  executionConfig?: ExecutionConfig
   expectedAgentId?: string
   executionAttemptId?: string
   threadId: string
@@ -429,7 +433,18 @@ export class ChannelBusEngine implements CollabEnginePort {
       const lead = this.resolveLeadAgent(current, channel)
       if (input.expectedAgentId && lead.id !== input.expectedAgentId)
         throw new Error("Execution agent changed")
+      if (
+        input.executionConfig &&
+        (!input.executionAttemptId ||
+          !input.expectedAgentId ||
+          channel.kind !== "dm")
+      )
+        throw new Error("Execution configuration requires a bound DM attempt")
       const message = this.store.messages.append({
+        executionConfig: input.executionConfig && {
+          ...input.executionConfig,
+          agentProfileId: lead.id,
+        },
         executionAttemptId: input.executionAttemptId,
         threadId: thread.id,
         authorType: "human",
@@ -469,7 +484,9 @@ export class ChannelBusEngine implements CollabEnginePort {
             (turn.status === "running" || turn.status === "waiting_gate"),
         )
       const queued =
-        input.mode === "queue" || (!!input.expectedAgentId && !active)
+        !!input.executionConfig ||
+        input.mode === "queue" ||
+        (!!input.expectedAgentId && !active)
       if (queued) this.queueIntent(intent)
       else this.addSteering(message)
       return { message, queued, turnId: active?.id }
@@ -1884,9 +1901,14 @@ export class ChannelBusEngine implements CollabEnginePort {
           }
         }
         const collab = this.getCollab()
+        const config = trigger.executionConfig
+        if (config && config.agentProfileId !== activeAgent.id)
+          throw new Error("Execution agent changed")
         const openSessionOpts = (
           resumeSessionId?: string,
         ): OpenSessionOptions => ({
+          model: config?.model,
+          configOptions: config?.configOptions,
           providerId: activeAgent.providerId,
           cwd: opts.cwd,
           permissionPolicy: effectivePermissionPolicy,
@@ -1936,7 +1958,8 @@ export class ChannelBusEngine implements CollabEnginePort {
           )
           resumedLive =
             resumed && handle.acpSessionId === activeSession.acpSessionId
-        } catch {
+        } catch (error) {
+          if (config) throw error
           handle = await acp.openSession(openSessionOpts())
         }
         const opened = await this.enqueue(thread.id, () => {
@@ -2600,6 +2623,7 @@ export class ChannelBusService extends Service {
     if (host.store.delegatedTasks.listActive().length > 0) {
       recoverStaleDelegations(host.store)
     }
+    registerInspectAgent(host)
     const collabDeps: CollabMcpDeps = {
       agentTools: host.agentTools,
       audit: (record) => host.logger(JSON.stringify(record)),
@@ -2624,6 +2648,7 @@ export class ChannelBusService extends Service {
     this.ctx.rpc.register({
       method: "channels.postHumanMessage",
       inputSchema: z.object({
+        executionConfig: ExecutionConfigSchema.optional(),
         executionAttemptId: z.uuid().optional(),
         expectedAgentId: z.string().min(1).optional(),
         threadId: z.string().min(1),

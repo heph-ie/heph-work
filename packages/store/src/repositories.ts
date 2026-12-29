@@ -30,6 +30,7 @@ import {
   AutomationRunPatchSchema,
   AutomationRunSchema,
   AutomationSchema,
+  assertAutomationExecution,
   type WorkTodo,
   type WorkTodoCreate,
   WorkTodoCreateSchema,
@@ -678,6 +679,7 @@ export class MessagesRepo {
   constructor(private readonly store: HephStore) {}
 
   append(input: {
+    executionConfig?: Message["executionConfig"]
     executionAttemptId?: string
     threadId: string
     authorType: Message["authorType"]
@@ -1421,7 +1423,9 @@ abstract class AutomationTable<
     this.fields = (Object.keys(schema.shape) as (keyof T & string)[]).map(
       (key) => [
         key,
-        key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
+        key === "configOptions"
+          ? "config_options_json"
+          : key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
       ],
     )
   }
@@ -1435,7 +1439,11 @@ abstract class AutomationTable<
         for (const [key, column] of this.fields) {
           if (row[column] !== null)
             value[String(key)] =
-              column === "enabled" ? row[column] === 1 : row[column]
+              column === "config_options_json"
+                ? JSON.parse(String(row[column]))
+                : column === "enabled"
+                  ? row[column] === 1
+                  : row[column]
         }
         return this.schema.parse(value)
       })
@@ -1471,11 +1479,13 @@ abstract class AutomationTable<
         data.updatedAt = now
       }
       const entity = this.schema.parse(data)
+      if ("scheduleKind" in entity) assertAutomationExecution(entity)
       this.checkReferences(entity)
       const columns = this.fields.map(([, column]) => column)
       const params = this.fields.map(([key]) => {
         const value: unknown = entity[key]
         if (value === undefined) return null
+        if (key === "configOptions") return JSON.stringify(value)
         return typeof value === "boolean" ? Number(value) : String(value)
       })
       if (previous) {

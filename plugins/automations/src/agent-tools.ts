@@ -4,13 +4,18 @@ import {
   type HephHostContext,
 } from "@heph/plugin-sdk/host"
 import {
+  type AgentProfile,
   type Automation,
   AutomationActionSchema,
   type AutomationCreate,
+  type AutomationPatch,
   type AutomationRun,
   type AutomationSummary,
+  assertAutomationExecution,
+  ExecutionConfigSchema,
 } from "@heph/protocol"
-import { z } from "zod/v4"
+import { Cron } from "croner"
+import { z } from "zod"
 import { nextRun } from "./schedule.js"
 
 const text = z.string().trim().min(1)
@@ -34,23 +39,24 @@ function intervalFor(data: AutomationCreate) {
 const list = z.strictObject({})
 const byId = z.strictObject({ id: text })
 const toggle = byId.extend({ enabled: z.boolean() })
-const create = z
-  .strictObject({
-    name: text,
-    action: z.enum(AutomationActionSchema.options).default("run_thread"),
-    prompt: z.string().min(1),
-    agentProfileId: text,
-    isolation: z.enum(["shared", "worktree"]),
-    scheduleKind: z.enum(["manual", "cron", "interval"]),
-    cronExpression: text.optional().describe("Required for cron schedules"),
-    intervalMinutes: z
-      .literal(steps)
-      .optional()
-      .describe("Required for interval schedules, aligned to midnight UTC"),
-    timezone: text.optional(),
-    enabled: z.boolean().default(true),
-    precheckCommand: z.string().min(1).optional(),
-  })
+const creation = z.strictObject({
+  ...ExecutionConfigSchema.shape,
+  name: text,
+  action: AutomationActionSchema.default("run_thread"),
+  prompt: z.string().min(1),
+  agentProfileId: text,
+  isolation: z.enum(["shared", "worktree"]),
+  scheduleKind: z.enum(["manual", "cron", "interval"]),
+  cronExpression: text.optional().describe("Required for cron schedules"),
+  intervalMinutes: z
+    .literal(steps)
+    .optional()
+    .describe("Required for interval schedules, aligned to midnight UTC"),
+  timezone: text.optional(),
+  enabled: z.boolean().default(true),
+  precheckCommand: z.string().min(1).optional(),
+})
+const create = creation
   .refine(
     (data) => (data.scheduleKind === "cron") === !!data.cronExpression,
     "Supply cronExpression exactly for cron schedules",
@@ -61,6 +67,21 @@ const create = z
       (!data.intervalMinutes || !data.timezone || data.timezone === "UTC"),
     "Supply intervalMinutes exactly for interval schedules, which use UTC",
   )
+
+const update = byId.extend({
+  patch: creation
+    .partial()
+    .extend({
+      action: AutomationActionSchema.optional(),
+      enabled: z.boolean().optional(),
+      model: creation.shape.model.nullable(),
+      configOptions: creation.shape.configOptions.nullable(),
+      cronExpression: text.nullish(),
+      timezone: text.nullish(),
+      precheckCommand: text.nullish(),
+    })
+    .refine((patch) => Object.keys(patch).length > 0, "Empty patch"),
+})
 
 function input<T extends z.ZodType>(schema: T) {
   return {
@@ -90,9 +111,102 @@ function fields(
   }
 }
 
+function frequency(data: AutomationCreate) {
+  if (data.scheduleKind !== "cron" || !data.cronExpr) return []
+  const [first, second] = new Cron(data.cronExpr.trim(), {
+    paused: true,
+    timezone: data.timezone,
+  }).nextRuns(2)
+  if (!second) return []
+  const seconds = (second.getTime() - first.getTime()) / 1000
+  if (seconds >= 300) return []
+  return [
+    `Runs every ${seconds % 60 ? `${seconds} sec` : `${seconds / 60} min`}`,
+  ]
+}
+
+function overrides(data: AutomationCreate) {
+  return [
+    ...(data.model ? [`Model: ${data.model}`] : []),
+    ...Object.entries(data.configOptions ?? {}).map(
+      ([key, value]) => `${key}: ${value}`,
+    ),
+  ]
+}
+
+function reviewUpdate(
+  item: Automation,
+  patch: z.output<typeof update>["patch"],
+) {
+  const {
+    scheduleKind = patch.intervalMinutes ? "interval" : item.scheduleKind,
+    cronExpression = scheduleKind === "cron" ? item.cronExpr : undefined,
+    timezone = scheduleKind === "cron" ? item.timezone : undefined,
+    precheckCommand = item.precheckCmd,
+    model = item.model,
+    configOptions = item.configOptions,
+    ...rest
+  } = patch
+  const raw = create.parse({
+    name: item.name,
+    action: item.action,
+    prompt: item.prompt,
+    agentProfileId: item.agentProfileId,
+    isolation: item.isolation,
+    enabled: item.enabled,
+    ...rest,
+    scheduleKind,
+    cronExpression: cronExpression ?? undefined,
+    timezone: timezone ?? undefined,
+    precheckCommand: precheckCommand ?? undefined,
+    model: model ?? undefined,
+    configOptions: configOptions ?? undefined,
+  })
+  const data = fields(raw, item.workspaceId)
+  assertAutomationExecution(data)
+  nextRun(data)
+  const changes: AutomationPatch = {}
+  const detail: string[] = []
+  const labels = {
+    name: "Name",
+    action: "Action",
+    prompt: "Prompt",
+    agentProfileId: "Agent",
+    isolation: "Isolation",
+    enabled: "Enabled",
+    scheduleKind: "Schedule",
+    cronExpr: "Cron",
+    timezone: "Timezone",
+    precheckCmd: "Precheck command",
+    model: "Model",
+  }
+  for (const key of Object.keys(labels) as (keyof typeof labels)[]) {
+    if ((item[key] ?? null) === (data[key] ?? null)) continue
+    Object.assign(changes, { [key]: data[key] ?? null })
+    detail.push(
+      `${labels[key]}: ${item[key] ?? "Default"} → ${data[key] ?? "Default"}`,
+    )
+  }
+  const options = new Set([
+    ...Object.keys(item.configOptions ?? {}),
+    ...Object.keys(data.configOptions ?? {}),
+  ])
+  for (const key of options) {
+    const from = item.configOptions?.[key]
+    const to = data.configOptions?.[key]
+    if (from === to) continue
+    changes.configOptions = data.configOptions ?? null
+    detail.push(`${key}: ${from ?? "Default"} → ${to ?? "Default"}`)
+  }
+  if (!detail.length) throw new Error("No changes to approve")
+  return { changes, detail: [...detail, ...frequency(data)].join("\n") }
+}
+
 function describe(item: Automation): AutomationSummary {
   return {
     id: item.id,
+    model: item.model ?? null,
+    configOptions: item.configOptions ?? null,
     action: item.action,
     updatedAt: item.updatedAt,
     name: item.name,
@@ -111,7 +225,7 @@ interface Operations {
   list(workspaceId: string): Promise<Automation[]>
   get(id: string, workspaceId: string): Promise<Automation>
   create(data: AutomationCreate): Promise<Automation>
-  toggle(target: Automation, enabled: boolean): Promise<Automation>
+  update(target: Automation, patch: AutomationPatch): Promise<Automation>
   runNow(target: Automation): Promise<AutomationRun>
 }
 
@@ -136,6 +250,17 @@ function prepared<T extends z.ZodType>(
 }
 
 export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
+  async function validateAgent(workspaceId: string, id: string) {
+    const agents = (await ctx.rpc.dispatch("agent.list", {
+      workspaceId,
+    })) as AgentProfile[]
+    if (
+      !agents.some(
+        (a) => a.id === id && a.workspaceId === workspaceId && !a.archivedAt,
+      )
+    )
+      throw new Error("Select an active agent in this workspace")
+  }
   ctx.agentTools.register(
     defineAgentTool({
       name: "automation_list",
@@ -160,9 +285,11 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
         "Create a manual, UTC interval or recurring cron automation in this workspace. Optional precheckCommand runs in a shell before scheduled runs.",
       risk: "confirm",
       roleScope: "lead",
-      ...prepared(create, (raw, caller) => {
+      ...prepared(create, async (raw, caller) => {
         const { workspaceId } = workspace.parse(caller)
-        const data = fields(raw, workspaceId)
+        const data = fields(create.parse(raw), workspaceId)
+        assertAutomationExecution(data)
+        await validateAgent(workspaceId, data.agentProfileId)
         const next = nextRun(data)
         const interval = intervalFor(data)
         const prompt =
@@ -173,13 +300,16 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
           title: `Create automation “${data.name}”`,
           detail: [
             `Schedule: ${data.cronExpr ? `cron ${data.cronExpr} (${data.timezone ?? "local"})` : "manual"}`,
-            ...(interval ? [`Interval: every ${interval} minutes`] : []),
+            ...(interval && interval >= 5
+              ? [`Interval: every ${interval} minutes`]
+              : frequency(data)),
             `Enabled: ${data.enabled}`,
             ...(next ? [`Next run: ${next}`] : []),
             `Action: ${data.action}`,
             "Revision: new",
             `Agent: ${data.agentProfileId}`,
             `Isolation: ${data.isolation}`,
+            ...overrides(data),
             ...(data.precheckCmd
               ? [`precheckCommand: ${data.precheckCmd}`]
               : []),
@@ -189,6 +319,31 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
         return {
           confirm,
           execute: async () => describe(await ops.create(data)),
+        }
+      }),
+    }),
+  )
+  ctx.agentTools.register(
+    defineAgentTool({
+      name: "automation_update",
+      description:
+        "Edit an existing workspace automation by id. Omitted fields stay unchanged. Set model or configOptions to null for defaults. configOptions replaces the entire map.",
+      risk: "confirm",
+      roleScope: "lead",
+      ...prepared(update, async (raw, caller) => {
+        const { workspaceId } = workspace.parse(caller)
+        const { id, patch } = update.parse(raw)
+        const item = structuredClone(await ops.get(id, workspaceId))
+        const { changes, detail } = reviewUpdate(item, patch)
+        if (changes.agentProfileId)
+          await validateAgent(workspaceId, changes.agentProfileId)
+        return {
+          confirm: { title: `Update automation “${item.name}”`, detail },
+          execute: async () => {
+            if (changes.agentProfileId)
+              await validateAgent(workspaceId, changes.agentProfileId)
+            return describe(await ops.update(item, changes))
+          },
         }
       }),
     }),
@@ -208,7 +363,7 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
             title: `${enabled ? "Enable" : "Disable"} automation “${item.name}”`,
             detail: targetDetail(item),
           },
-          execute: async () => describe(await ops.toggle(item, enabled)),
+          execute: async () => describe(await ops.update(item, { enabled })),
         }
       }),
     }),
@@ -241,6 +396,7 @@ function targetDetail(item: Automation) {
     `Action: ${item.action}`,
     `Agent: ${item.agentProfileId}`,
     `Isolation: ${item.isolation}`,
+    ...overrides(item),
     ...(item.precheckCmd ? [`Scheduled precheck: ${item.precheckCmd}`] : []),
     `Prompt: ${item.prompt}`,
   ].join("\n")

@@ -216,6 +216,9 @@ export function mapMessage(row: Row): Message {
     body: String(row.body),
     rootRequestId: opt(row.root_request_id),
     hopCount: Number(row.hop_count),
+    executionConfig: jparse<Message["executionConfig"]>(
+      row.execution_config_json,
+    ),
     notice: jparse<Message["notice"]>(row.notice_json),
     attachments: jparse<Message["attachments"]>(row.attachments),
     artifactIds: jparse<Message["artifactIds"]>(row.artifact_ids),
@@ -1961,6 +1964,7 @@ export class Orchestrator {
           ).next,
         )
         const message = MessageSchema.parse({
+          executionConfig: command.executionConfig,
           id: command.executionAttemptId ?? randomUUID(),
           threadId: thread.id,
           sequence,
@@ -1985,6 +1989,7 @@ export class Orchestrator {
           body: message.body,
           root_request_id: message.rootRequestId ?? null,
           hop_count: message.hopCount,
+          execution_config_json: jstr(message.executionConfig),
           notice_json: jstr(message.notice),
           attachments: jstr(message.attachments),
           artifact_ids: jstr(message.artifactIds),
@@ -2118,7 +2123,10 @@ export class Orchestrator {
           this.event("member_session.upserted", thread.workspaceId, {
             memberSession: this.mustMemberSession(turn.memberSessionId),
           }),
-          this.event("turn.completed", thread.workspaceId, { turn: finished }),
+          this.event("turn.completed", thread.workspaceId, {
+            turn: finished,
+            ...(command.type === "turn.fail" ? { error: command.message } : {}),
+          }),
         )
         return { value: finished, events, effects: this.effectsOf(command) }
       }

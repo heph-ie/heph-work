@@ -53,6 +53,31 @@ let settlePrompt = null
 const sessionId = "mock-session-1"
 let forkCounter = 0
 
+let model = "premium"
+let effort = "high"
+const choices = (...values) => values.map((value) => ({ value, name: value }))
+function configOptions() {
+  return [
+    {
+      id: "engine",
+      category: "model",
+      name: "Model",
+      currentValue: model,
+      options: choices("premium", "small", "rejected", "ignored"),
+    },
+    {
+      id: "effort",
+      category: scenario === "unsafe" ? "mode" : "thought_level",
+      name: "Effort",
+      currentValue: effort,
+      options:
+        model === "small"
+          ? choices("low", "high", "rejected")
+          : choices("high"),
+    },
+  ]
+}
+
 const rl = readline.createInterface({ input: process.stdin })
 rl.on("line", (line) => {
   if (!line.trim()) return
@@ -87,7 +112,42 @@ rl.on("line", (line) => {
           throw new Error("inherited daemon token")
         writeFileSync(mcpLog, JSON.stringify(msg.params?.mcpServers ?? []))
       }
-      respond(msg.id, { sessionId })
+      if (scenario === "config" || scenario === "unsafe") {
+        respond(msg.id, { sessionId, configOptions: configOptions() })
+      } else if (scenario === "legacy") {
+        respond(msg.id, {
+          sessionId,
+          models: {
+            currentModelId: model,
+            availableModels: [
+              { modelId: "small", name: "Small" },
+              { modelId: "ignored", name: "Ignored" },
+            ],
+          },
+        })
+      } else respond(msg.id, { sessionId })
+      break
+    case "session/set_model":
+      if (msg.params.modelId === "ignored") {
+        respond(msg.id, { currentModelId: model })
+        break
+      }
+      model = msg.params.modelId
+      respond(msg.id, {})
+      break
+    case "session/set_config_option":
+      if (msg.params.value === "rejected") {
+        write({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32000, message: "not entitled" },
+        })
+        break
+      }
+      if (msg.params.configId === "engine" && msg.params.value !== "ignored")
+        model = msg.params.value
+      if (msg.params.configId === "effort") effort = msg.params.value
+      respond(msg.id, { configOptions: configOptions() })
       break
     case "session/load":
       respond(msg.id, { sessionId })
@@ -150,6 +210,16 @@ rl.on("line", (line) => {
 
 async function runScenario(msg) {
   switch (scenario) {
+    case "config":
+    case "legacy":
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `${model} ${effort}` },
+        },
+      })
+      return { stopReason: "end_turn" }
     case "permission": {
       const outcome = await request("session/request_permission", {
         sessionId,

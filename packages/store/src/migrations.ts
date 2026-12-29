@@ -605,6 +605,14 @@ const MIGRATIONS: Migration[] = [
     sql: `CREATE INDEX IF NOT EXISTS idx_worktrees_active_path
           ON worktrees(path) WHERE status = 'active';`,
   },
+  {
+    sql: `
+      ALTER TABLE automations ADD COLUMN model TEXT;
+      ALTER TABLE automations ADD COLUMN config_options_json TEXT CHECK (config_options_json IS NULL OR json_valid(config_options_json));
+      ALTER TABLE automation_runs ADD COLUMN model TEXT;
+      ALTER TABLE messages ADD COLUMN execution_config_json TEXT;
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {
