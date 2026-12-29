@@ -82,7 +82,7 @@ it("selects Full for full reading width", () => {
   expect(screen.getByRole("tab", { name: "Full", selected: true })).toBeTruthy()
 })
 
-it("saves a shell from the custom Select and shows Saved", async () => {
+it("applies preset shells immediately without a success toast", async () => {
   const call = mount(<SettingsPreferencesView />)
   const shell = screen.getByRole("combobox", { name: "Default terminal shell" })
   expect(screen.getAllByText(en.sendShortcut)).toHaveLength(1)
@@ -93,8 +93,42 @@ it("saves a shell from the custom Select and shows Saved", async () => {
   expect(call).toHaveBeenCalledWith("settings.patch", {
     defaultShell: "/bin/bash",
   })
-  expect(shell.getAttribute("data-value")).toBe("/bin/bash")
-  expect(await screen.findByText("Saved")).toBeTruthy()
+  await waitFor(() =>
+    expect(shell.getAttribute("data-value")).toBe("/bin/bash"),
+  )
+  expect(screen.queryByText(en.saved)).toBeNull()
+})
+
+it("preserves the shell draft on error and only updates local state after a successful retry", async () => {
+  const call = vi.fn(async (method: string): Promise<unknown> => {
+    if (method === "settings.patch") throw new Error("Shell unavailable")
+    return {}
+  })
+  mount(<SettingsPreferencesView />, createWorkbenchStores(), call)
+  fireEvent.click(
+    screen.getByRole("combobox", { name: en.terminalDefaultShell }),
+  )
+  fireEvent.click(screen.getByRole("option", { name: en.shellCustom }))
+  const path = screen.getByRole("textbox", { name: en.shellCustom })
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  fireEvent.change(path, { target: { value: "/bin/fish" } })
+  fireEvent.keyDown(path, { key: "Enter", isComposing: true })
+  fireEvent.keyDown(path, { key: "Enter", keyCode: 229 })
+  expect(call).not.toHaveBeenCalledWith("settings.patch", expect.anything())
+  fireEvent.keyDown(path, { key: "Enter" })
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Shell unavailable",
+  )
+  expect(screen.getByDisplayValue("/bin/fish")).toBe(path)
+  expect(readPreferences().terminalShell).toBe("")
+  call.mockResolvedValueOnce({})
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() => expect(readPreferences().terminalShell).toBe("/bin/fish"))
+  expect(screen.queryByRole("alert")).toBeNull()
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  fireEvent.change(path, { target: { value: "/usr/bin/fish" } })
+  fireEvent.click(screen.getByRole("button", { name: en.cancel }))
+  expect(screen.getByDisplayValue("/bin/fish")).toBe(path)
 })
 
 it("shares the popover surface across mention and slash menus", () => {
@@ -140,8 +174,8 @@ it.each([
 
   ["acp-agents", "form", SettingsAcpAgentsView],
 
-  ["workspaces", "wide", SettingsWorkspacesView],
-  ["plugins", "wide", SettingsPluginsView],
+  ["workspaces", "form", SettingsWorkspacesView],
+  ["plugins", "split", SettingsPluginsView],
   ["daemon", "form", SettingsDaemonView],
 ] as const)(
   "renders %s in the shared scrolling %s layout",
@@ -195,11 +229,16 @@ it("keeps credentials masked while adding a custom agent in a portal", async () 
 
 it("renders separate keyboard badges for chat shortcuts", () => {
   mount(<SettingsPreferencesView />)
+  const shortcuts = screen.getByText(en.shortcuts)
+  expect(shortcuts.closest("details")?.open).toBe(false)
+  fireEvent.click(shortcuts)
+  expect(shortcuts.closest("details")?.open).toBe(true)
   for (const key of ["⌘", "K", "Esc"])
     expect(screen.getByText(key).tagName).toBe("KBD")
 })
 
-it("persists send and notification choices from General", () => {
+it("persists send and notification choices without success toasts", () => {
+  vi.stubGlobal("__HEPH_DESKTOP__", { setBadgeCount: vi.fn() })
   mount(<SettingsPreferencesView />)
   fireEvent.click(screen.getByRole("tab", { name: "⌘ / Ctrl + Enter" }))
   fireEvent.click(
@@ -208,6 +247,7 @@ it("persists send and notification choices from General", () => {
   fireEvent.click(
     screen.getByRole("switch", { name: "Show pending count on Dock icon" }),
   )
+  expect(screen.queryByText(en.saved)).toBeNull()
   expect(readPreferences()).toMatchObject({
     sendKey: "mod-enter",
     notificationsEnabled: false,
@@ -222,16 +262,13 @@ it("saves default access without requiring a project", async () => {
   fireEvent.click(screen.getByTestId("default-permission-policy"))
   fireEvent.click(screen.getByRole("option", { name: "Read-only" }))
   expect(readDefaultAccessLevel()).toBe("readonly")
-  const advanced = screen.getByText(en.advancedDefaults)
-  expect(advanced.closest("details")?.open).toBe(false)
-  fireEvent.click(advanced)
   expect(screen.getByText(en.hostToolsPolicyDesc)).toBeTruthy()
   fireEvent.click(
-    screen.getByRole("combobox", { name: "Default tool execution" }),
+    screen.getByRole("combobox", { name: en.defaultHostToolsPolicy }),
   )
   fireEvent.click(screen.getByRole("option", { name: "Host managed" }))
   expect(readDefaultHostToolsPolicy()).toBe("host")
-  expect(screen.getByText("Saved")).toBeTruthy()
+  expect(screen.queryByText("Saved")).toBeNull()
 })
 
 it("restarts the active daemon from System and reports manual recovery", async () => {
@@ -298,7 +335,7 @@ it("masks environment variables individually, resets edits and saves a key/value
   expect(value.type).toBe("password")
   fireEvent.click(button("Remove"))
   expect(screen.queryByDisplayValue("TOKEN")).toBeNull()
-  fireEvent.click(button("Reset"))
+  fireEvent.click(button("Cancel"))
   expect(screen.getByDisplayValue("TOKEN")).toBeTruthy()
   fireEvent.click(button("Add variable"))
   fireEvent.change(screen.getAllByPlaceholderText("Key")[1], {
@@ -378,7 +415,7 @@ it("copies an unavailable agent's manual install hint and labels its tool option
     expect(screen.getByText(installHint).tagName).toBe("CODE")
     fireEvent.click(screen.getByRole("button", { name: "Copy" }))
     expect(writeText).toHaveBeenCalledWith(installHint)
-    expect(await screen.findByText("Copied")).toBeTruthy()
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy()
     const policy = within(
       screen.getByRole("tablist", { name: "Tool execution" }),
     )
@@ -401,12 +438,8 @@ it("protects daemon guardrails until hydrated and enforces five hops", async () 
       method === "settings.get" ? initial.promise : {},
     ),
   )
-  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
-  expect(save.disabled).toBe(true)
-  expect(
-    screen.getByRole<HTMLButtonElement>("button", { name: en.resetDefault })
-      .disabled,
-  ).toBe(true)
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  expect(screen.queryByRole("button", { name: en.resetDefault })).toBeNull()
   const settings = {
     idleTimeoutMinutes: 9,
     maxAutoHops: 4,
@@ -418,7 +451,15 @@ it("protects daemon guardrails until hydrated and enforces five hops", async () 
   })
   expect(hops.max).toBe("5")
   expect(hops.value).toBe("4")
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  fireEvent.change(hops, { target: { value: "3" } })
+  fireEvent.click(screen.getByRole("button", { name: en.resetDefault }))
+  expect(hops.value).toBe("5")
+  expect(call).not.toHaveBeenCalledWith("settings.patch", expect.anything())
+  fireEvent.click(screen.getByRole("button", { name: en.cancel }))
+  expect(hops.value).toBe("4")
   fireEvent.change(hops, { target: { value: "6" } })
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
   expect(save.disabled).toBe(true)
   fireEvent.change(hops, { target: { value: "5" } })
   fireEvent.click(save)
@@ -428,10 +469,22 @@ it("protects daemon guardrails until hydrated and enforces five hops", async () 
       maxAutoHops: 5,
     }),
   )
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: en.save })).toBeNull(),
+  )
+  expect(hops.value).toBe("5")
 })
 
 it("rechecks dirty state and serializes reviewed removals", async () => {
   const stores = createWorkbenchStores()
+  stores.workspace.set(() => [
+    {
+      id: "ws",
+      name: "demo",
+      rootPath: "/tmp/demo",
+      createdAt: "2026-12-24T00:00:00Z",
+    },
+  ])
   stores.worktree.set(() =>
     ["a", "b", "c"].map((id) => ({
       id,
@@ -450,6 +503,7 @@ it("rechecks dirty state and serializes reviewed removals", async () => {
   const call = vi.fn(
     async (method: string, params?: { worktreeId: string }) => {
       const id = params?.worktreeId ?? ""
+      if (method === "worktree.inspect") return { isGit: true }
       if (method === "worktree.status")
         return {
           worktreeId: id,
@@ -478,6 +532,7 @@ it("rechecks dirty state and serializes reviewed removals", async () => {
     },
   )
   mount(<SettingsWorkspacesView />, stores, call)
+  fireEvent.click(screen.getByTestId("workspace-toggle-ws"))
   const remove = (id: string) =>
     screen.getByTestId<HTMLButtonElement>(`worktree-remove-${id}`)
   await waitFor(() => expect(remove("a").disabled).toBe(false))
@@ -510,6 +565,32 @@ it("rechecks dirty state and serializes reviewed removals", async () => {
   }
 })
 
+it("retains the guardrails draft on a failed write and cancels to saved values", async () => {
+  mount(
+    <SettingsDaemonView />,
+    undefined,
+    vi.fn(async (method: string) => {
+      if (method === "settings.patch") throw new Error("settings write failed")
+      if (method === "settings.get")
+        return { idleTimeoutMinutes: 9, maxAutoHops: 4, gateTimeoutMinutes: 10 }
+      return {}
+    }),
+  )
+  const idle = screen.getByRole<HTMLInputElement>("spinbutton", {
+    name: en.idleReapMinutes,
+  })
+  await waitFor(() => expect(idle.value).toBe("9"))
+  fireEvent.change(idle, { target: { value: "8" } })
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "settings write failed",
+  )
+  expect(idle.value).toBe("8")
+  fireEvent.click(screen.getByRole("button", { name: en.cancel }))
+  expect(idle.value).toBe("9")
+  expect(screen.queryByRole("alert")).toBeNull()
+})
+
 it("keeps guardrails locked after failed hydration and cancels cache clearing", async () => {
   const call = mount(
     <SettingsDaemonView />,
@@ -528,8 +609,11 @@ it("keeps guardrails locked after failed hydration and cancels cache clearing", 
     }),
   )
   expect(await screen.findByText(/settings unavailable/)).toBeTruthy()
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
   expect(
-    screen.getByRole<HTMLButtonElement>("button", { name: en.save }).disabled,
+    screen.getByRole<HTMLInputElement>("spinbutton", {
+      name: en.maxAutoHopsLabel,
+    }).disabled,
   ).toBe(true)
   fireEvent.click(screen.getByRole("button", { name: en.clearAllAttachments }))
   fireEvent.click(
@@ -558,6 +642,8 @@ it("distinguishes log failures from empty logs and retries the selected level", 
       return { entries: [] }
     }),
   )
+  expect(call).not.toHaveBeenCalledWith("daemon.logs", expect.anything())
+  fireEvent.click(screen.getByRole("button", { name: en.daemonLogs }))
   await screen.findByText("—")
   expect(screen.queryByRole("alert")).toBeNull()
   fireEvent.click(screen.getByRole("tab", { name: en.logFilterWarn }))
@@ -654,15 +740,14 @@ it("keeps the editor open while saving and leaves inherited tools and concurrent
   )
   fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
   const name = screen.getByLabelText(en.agentName)
-  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
   fireEvent.change(name, { target: { value: "Draft" } })
   fireEvent.change(name, { target: { value: "Scout" } })
-  expect(save.disabled).toBe(true)
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
   act(() =>
     stores.agent.set(() => [{ ...scout, permissionPolicy: "readonly" }]),
   )
   fireEvent.change(name, { target: { value: "  Reviewer  " } })
-  fireEvent.click(save)
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
   expect(call).toHaveBeenCalledWith("agent.update", {
     agentId: "scout",
     name: "Reviewer",
@@ -691,12 +776,11 @@ it("allows an explicit tool policy even when it matches the local creation defau
     name: en.hostToolsInherited,
     selected: true,
   })
-  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
   fireEvent.click(host)
   fireEvent.click(inherit)
-  expect(save.disabled).toBe(true)
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
   fireEvent.click(host)
-  fireEvent.click(save)
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
   expect(call).toHaveBeenCalledWith("agent.update", {
     agentId: "scout",
@@ -717,16 +801,15 @@ it("clears saved engine defaults only if the provider change is kept", async () 
     ),
   )
   fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
-  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
   function chooseProvider(name: string) {
     fireEvent.click(screen.getByRole("combobox", { name: en.agentPreset }))
     fireEvent.click(screen.getByRole("option", { name }))
   }
   chooseProvider("Pi")
   chooseProvider("Codex")
-  expect(save.disabled).toBe(true)
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
   chooseProvider("Pi")
-  fireEvent.click(save)
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
   expect(call).toHaveBeenCalledWith("agent.update", {
     agentId: "scout",
@@ -736,7 +819,7 @@ it("clears saved engine defaults only if the provider change is kept", async () 
   })
 })
 
-it("creates, edits, archives and restores a global agent with native model and effort defaults", async () => {
+it("creates, edits, archives, restores and deletes a global agent with native model and effort defaults", async () => {
   const agent = {
     id: "a",
     name: "Scout",
@@ -772,7 +855,7 @@ it("creates, edits, archives and restores a global agent with native model and e
   fireEvent.click(screen.getByTestId("cli-options-thought-select"))
   fireEvent.click(screen.getByRole("option", { name: "high" }))
   fireEvent.click(screen.getByRole("button", { name: en.create }))
-  await screen.findByText("reasoner · high")
+  await screen.findByText(/Codex · reasoner ·/)
   expect(call).toHaveBeenCalledWith(
     "agent.create",
     expect.objectContaining({
@@ -795,16 +878,49 @@ it("creates, edits, archives and restores a global agent with native model and e
     agentId: "a",
     description: "Code review",
   })
-  fireEvent.click(screen.getByRole("button", { name: "Archive Scout" }))
-  fireEvent.click(screen.getByRole("button", { name: en.archiveAgent }))
+  function confirmAction(name: string) {
+    fireEvent.click(
+      screen.getByRole("button", { name: `${en.moreActions} Scout` }),
+    )
+    fireEvent.click(screen.getByRole("menuitem", { name }))
+    fireEvent.click(screen.getByRole("button", { name }))
+  }
+  confirmAction(en.archiveAgent)
   tryDismissWhilePending()
   await screen.findByText(en.noAgents)
   expect(call).toHaveBeenCalledWith("agent.archive", { agentId: "a" })
   fireEvent.click(screen.getByRole("switch", { name: en.showArchived }))
-  fireEvent.click(screen.getByRole("button", { name: "Unarchive Scout" }))
-  fireEvent.click(screen.getByRole("button", { name: en.unarchiveAgent }))
-  await screen.findByRole("button", { name: "Archive Scout" })
+  confirmAction(en.unarchiveAgent)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(screen.queryByText(en.archivedProfile)).toBeNull()
   expect(call).toHaveBeenCalledWith("agent.unarchive", { agentId: "a" })
+  confirmAction(en.deleteAgent)
+  await screen.findByText(en.noAgents)
+  expect(call).toHaveBeenCalledWith("agent.remove", { agentId: "a" })
+})
+
+it("groups project profiles under their workspace and omits empty projects", () => {
+  const stores = createWorkbenchStores()
+  stores.workspace.set(() =>
+    ["Alpha", "Empty"].map((name) => ({
+      id: name,
+      name,
+      rootPath: `/tmp/${name}`,
+      createdAt: scout.createdAt,
+    })),
+  )
+  stores.agent.set(() => [
+    scout,
+    { ...scout, id: "local", name: "Reviewer", workspaceId: "Alpha" },
+  ])
+  mount(<SettingsAgentsView />, stores)
+  expect(
+    screen
+      .getAllByRole("heading", { level: 2 })
+      .map((node) => node.textContent),
+  ).toEqual([en.globalProfiles, "Alpha"])
+  expect(screen.getByText("Scout")).toBeTruthy()
+  expect(screen.getByText("Reviewer")).toBeTruthy()
 })
 
 it("acknowledges a mounted close dialog, cancels on Escape and defaults to minimizing", async () => {

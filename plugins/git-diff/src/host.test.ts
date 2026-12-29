@@ -306,7 +306,12 @@ describe("Git delivery", () => {
   })
   it("compares managed worktrees to their stored branch point unless overridden", async () => {
     const { repo, root, scope, call } = await delivery()
-    const worktreePath = path.join(root, ".heph", "worktrees", "child")
+    const worktreePath = path.join(
+      root,
+      "worktrees",
+      "repo-0123456789ab",
+      "child",
+    )
     await git(repo, ["worktree", "add", "-b", "child", worktreePath])
     const baseRef = (await git(repo, ["rev-parse", "HEAD"])).trim()
     const resolveRoot = vi.fn(() => ({

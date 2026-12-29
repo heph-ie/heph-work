@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { lstatSync, realpathSync } from "node:fs"
-import { mkdir, readFile } from "node:fs/promises"
-import { basename, dirname, resolve } from "node:path"
+import { mkdir } from "node:fs/promises"
+import { basename, dirname, isAbsolute, resolve } from "node:path"
 import {
   canonicalizeExistingAncestor,
   isLexicallyContained,
-  writeFileAtomic,
 } from "@heph/node-kit/fs"
 import {
   GitError,
@@ -13,7 +12,11 @@ import {
   resolveGitToplevel,
   runGit,
 } from "@heph/node-kit/git"
-import type { Worktree } from "@heph/protocol"
+import {
+  DEFAULT_WORKTREE_BRANCH_PREFIX,
+  normalizeWorktreeBranchPrefix,
+  type Worktree,
+} from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
 import { status } from "./git-actions.js"
@@ -33,7 +36,13 @@ import { PathWriteLock } from "./write-lock.js"
 export const WORKTREE_EFFECT = "worktree.remove"
 
 export interface WorktreeManagerOptions {
-  getSetupPolicy?: () => "auto" | "skip" | Promise<"auto" | "skip">
+  worktreesRoot: string
+  locks?: PathWriteLock
+  maxFileBytes?: number
+  getSettings?: () => Promise<{
+    worktreeBranchPrefix?: string
+    worktreeSetupPolicy?: "auto" | "skip"
+  }>
   getTerminals?: () => Promise<{ cwd: string; ptyId: string }[]>
   logger?: (message: string) => void
 }
@@ -72,46 +81,39 @@ function canonical(targetPath: string): string {
   }
 }
 
-/** `<workspaceRoot>/.heph/worktrees/<threadId>` — managed, git-excluded. */
-export function managedWorktreePath(
-  workspaceRoot: string,
-  threadId: string,
-): string {
-  const root = realpathSync(workspaceRoot)
-  const parent = resolve(root, ".heph", "worktrees")
-  const target = resolve(parent, threadId)
-  if (
-    !threadId ||
-    basename(target) !== threadId ||
-    dirname(target) !== parent ||
-    [dirname(parent), parent].some((dir) => entry(dir)?.isSymbolicLink())
-  ) {
-    throw new Error("Invalid managed worktree path")
-  }
-  return target
-}
-
 function entry(path: string) {
   return lstatSync(path, { throwIfNoEntry: false })
 }
 
-const metadataLocks = new PathWriteLock()
-
-async function excludeManagedDir(common: string): Promise<void> {
-  await metadataLocks.withWriteLock(common, "worktree.exclude", async () => {
-    const file = resolve(common, "info", "exclude")
-    const current = await readFile(file, "utf8").catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return ""
-        throw error
-      },
-    )
-    if (current.split(/\r?\n/).includes(".heph/")) return
-    const separator = current === "" || current.endsWith("\n") ? "" : "\n"
-    await writeFileAtomic(file, `${current + separator}.heph/\n`, {
-      mode: 0o644,
-    })
-  })
+/** Keep readable names distinct across clones and stable across workspace aliases. */
+export function managedWorktreePath(
+  workspaceRoot: string,
+  threadId: string,
+  worktreesRoot: string,
+): string {
+  const root = realpathSync(workspaceRoot)
+  const storage = resolve(worktreesRoot)
+  if (
+    !isAbsolute(worktreesRoot) ||
+    dirname(storage) === storage ||
+    dirname(root) === root ||
+    !/^[a-zA-Z0-9_-]+$/.test(threadId)
+  )
+    throw new Error("Invalid managed worktree path")
+  const slug =
+    basename(root)
+      .replace(/[^A-Za-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "project"
+  const hash = createHash("sha256").update(root).digest("hex").slice(0, 12)
+  const parent = resolve(storage, `${slug}-${hash}`)
+  const target = resolve(parent, threadId)
+  if (
+    canonicalizeExistingAncestor(dirname(storage)) !== dirname(storage) ||
+    [storage, parent, target].some((path) => entry(path)?.isSymbolicLink())
+  )
+    throw new Error("Invalid managed worktree path")
+  return target
 }
 
 // Adopt only an exact clean checkout from an interrupted provision. Never
@@ -159,12 +161,27 @@ interface RemovalOptions {
 }
 
 export class WorktreeManager {
+  private readonly locks: PathWriteLock
+
   constructor(
     readonly store: HephStore,
-    private readonly locks: PathWriteLock = new PathWriteLock(),
-    private readonly maxFileBytes?: number,
-    private readonly options: WorktreeManagerOptions = {},
-  ) {}
+    private readonly options: WorktreeManagerOptions,
+  ) {
+    this.locks = options.locks ?? new PathWriteLock()
+  }
+
+  private managedPath(root: string, id: string) {
+    return managedWorktreePath(root, id, this.options.worktreesRoot)
+  }
+
+  assertManagedPath(tree: Worktree) {
+    const workspace = this.store.workspaces.get(tree.workspaceId)
+    if (
+      !workspace ||
+      this.managedPath(workspace.rootPath, basename(tree.path)) !== tree.path
+    )
+      throw new Error("Unverified managed worktree path")
+  }
 
   acquireWriteLock(targetPath: string, ownerId: string): Promise<() => void> {
     return this.locks.acquire(targetPath, ownerId)
@@ -215,7 +232,7 @@ export class WorktreeManager {
     if (!workspace) throw new Error(`workspace ${workspaceId} not found`)
     // An isolated sibling has no database identity until Git succeeds.
     const checkoutId = "threadId" in input ? input.threadId : randomUUID()
-    let path = managedWorktreePath(workspace.rootPath, checkoutId)
+    let path = this.managedPath(workspace.rootPath, checkoutId)
     const release = await this.acquireWriteLock(canonical(path), checkoutId)
     try {
       const thread = this.store.threads.get(id)
@@ -235,7 +252,7 @@ export class WorktreeManager {
       const repo =
         "repoPath" in input
           ? input.repoPath
-          : checkoutPath(this.store, workspace, thread)
+          : checkoutPath(this.store, workspace, thread, this)
       const top = await resolveGitToplevel(repo)
       const baseRef = (
         await runGit(top, [
@@ -247,14 +264,17 @@ export class WorktreeManager {
       ).stdout.trim()
 
       const common = await resolveGitCommonDir(top)
-      await excludeManagedDir(common)
+      const settings = await this.options.getSettings?.()
+      const prefix =
+        normalizeWorktreeBranchPrefix(settings?.worktreeBranchPrefix ?? "") ??
+        DEFAULT_WORKTREE_BRANCH_PREFIX
       const registered = (
         await runGit(top, ["worktree", "list", "--porcelain", "-z"])
       ).stdout.split("\0")
       const primary = registered[0].slice("worktree ".length)
       let slug = checkoutId
-      let branch = `heph/${slug}`
-      path = managedWorktreePath(workspace.rootPath, slug)
+      let branch = prefix + slug
+      path = this.managedPath(workspace.rootPath, slug)
       if (
         !registered.includes(`worktree ${path}`) ||
         !(await canResume(path, common, branch, baseRef))
@@ -265,15 +285,17 @@ export class WorktreeManager {
           this.activeWorktreeForTop(path)
         ) {
           slug = `${checkoutId}-${randomUUID()}`
-          path = managedWorktreePath(workspace.rootPath, slug)
+          path = this.managedPath(workspace.rootPath, slug)
         }
         await mkdir(dirname(path), { recursive: true })
         if (realpathSync(dirname(path)) !== dirname(path))
           throw new Error("Invalid managed root")
-        branch = await this.addWorktree(top, path, slug, baseRef)
+        branch = await this.addWorktree(top, path, prefix + slug, baseRef)
         await this.prepare(primary, path, workspace.name)
       }
 
+      if (this.managedPath(workspace.rootPath, slug) !== path)
+        throw new Error("Managed worktree path changed")
       const identity = checkoutIdentity(path)
       if (!identity) throw new Error("Invalid managed checkout")
       // Publish the checkout and its binding together after all Git I/O.
@@ -296,6 +318,7 @@ export class WorktreeManager {
         if (!source || checkoutPath(this.store, workspace, source) !== repo)
           throw new Error("Source checkout changed")
         const sibling = this.store.threads.create({
+          preallocatedThreadId: checkoutId,
           workspaceId,
           channelId: source.channelId,
           title: input.title,
@@ -368,7 +391,11 @@ export class WorktreeManager {
     for (const warning of project.warnings) this.warn(warning)
     const config = project.config?.worktree
     const script = config?.[kind]
-    if (!script || (await this.options.getSetupPolicy?.()) === "skip") return
+    if (
+      !script ||
+      (await this.options.getSettings?.())?.worktreeSetupPolicy === "skip"
+    )
+      return
     const env = {
       HEPH_ROOT_PATH: root,
       HEPH_WORKTREE_PATH: path,
@@ -392,15 +419,14 @@ export class WorktreeManager {
     }
   }
 
-  /** Prefers `heph/<threadId>`; falls back to a unique branch when the
+  /** Prefers the configured prefix plus thread ID; falls back to a unique branch when the
    * deterministic name survives from an earlier lifecycle. */
   private async addWorktree(
     top: string,
     path: string,
-    threadId: string,
+    branch: string,
     baseRef: string,
   ): Promise<string> {
-    const branch = `heph/${threadId}`
     try {
       await runGit(top, ["worktree", "add", "-b", branch, path, baseRef])
       return branch
@@ -409,7 +435,7 @@ export class WorktreeManager {
         throw err
       }
     }
-    const fallback = `heph/${threadId}-${randomUUID()}`
+    const fallback = `${branch}-${randomUUID()}`
     await runGit(top, ["worktree", "add", "-b", fallback, path, baseRef])
     return fallback
   }
@@ -426,7 +452,7 @@ export class WorktreeManager {
         writeCheckpoint(top, {
           ...options,
           maxFileBytes: Math.min(
-            this.maxFileBytes ?? Infinity,
+            this.options.maxFileBytes ?? Infinity,
             options.maxFileBytes ?? Infinity,
           ),
         }),
@@ -451,6 +477,7 @@ export class WorktreeManager {
       activeTurns,
     }
     try {
+      this.assertManagedPath(worktree)
       return {
         ...metadata,
         ...(await status({ worktreePath: worktree.path })),
@@ -539,23 +566,19 @@ export class WorktreeManager {
     const workspace = row && this.store.workspaces.get(row.workspaceId)
     const initial = entry(target)
     if (!initial && !active) return { kind: "already_absent" }
-    if (
-      !row ||
-      !workspace ||
-      row.path !== target ||
-      managedWorktreePath(workspace.rootPath, basename(target)) !== target ||
-      initial?.isSymbolicLink()
-    ) {
+    if (!row || !workspace || row.path !== target) {
       return {
         kind: "failed",
         error: "Unverified managed worktree path",
         retryable: false,
       }
     }
+    this.assertManagedPath(row)
     const identity =
       row.checkoutIdentity ??
       (request && !request.orphanOnly ? checkoutIdentity(target) : undefined)
     const verify = async () => {
+      this.assertManagedPath(row)
       if (
         !identity ||
         checkoutIdentity(target) !== identity ||

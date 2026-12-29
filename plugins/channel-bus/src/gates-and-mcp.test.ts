@@ -201,7 +201,10 @@ function makeFakeWorktree(lock: PathWriteLock = new PathWriteLock()) {
       nextId += 1
       return {
         id: `wt_${nextId}`,
-        path: path.join(input.repoPath, ".heph", "worktrees", input.threadId),
+        path: path.join(
+          "/tmp/home/worktrees/demo-0123456789ab",
+          input.threadId,
+        ),
       }
     },
     acquireWriteLock: (targetPath, ownerId) =>

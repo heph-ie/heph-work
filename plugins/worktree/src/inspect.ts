@@ -184,6 +184,7 @@ export function checkoutPath(
   store: HostContext["store"],
   workspace: Workspace,
   thread?: Thread,
+  manager?: WorktreeManager,
 ) {
   const bound = thread?.worktreeId
     ? store.worktrees.get(thread.worktreeId)
@@ -193,6 +194,7 @@ export function checkoutPath(
     (bound?.status !== "active" || bound.workspaceId !== workspace.id)
   )
     throw new Error("Bound worktree unavailable")
+  if (bound) manager?.assertManagedPath(bound)
   return bound?.path ?? thread?.repoPath ?? workspace.rootPath
 }
 
@@ -224,7 +226,7 @@ export function registerInspection(
             : undefined
           if (params.threadId && thread?.workspaceId !== workspace.id)
             throw new Error("Thread unavailable")
-          const path = checkoutPath(store, workspace, thread)
+          const path = checkoutPath(store, workspace, thread, manager)
           const root = await resolveGitToplevel(path).catch(() => null)
           const owner = host.locks.describe(root ?? path)
           const lock = {
@@ -246,6 +248,7 @@ export function registerInspection(
         }
         const tree = store.worktrees.get(params.worktreeId)
         if (tree?.status !== "active") throw new Error("No active worktree")
+        manager.assertManagedPath(tree)
         let inspection =
           method === "worktree.inspectRemoval"
             ? inspectGit(tree, true)

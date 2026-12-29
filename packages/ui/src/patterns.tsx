@@ -205,9 +205,9 @@ export interface SettingsPageProps extends PageHeaderProps {
 }
 
 const widths = {
-  form: "max-w-[680px]",
-  wide: "max-w-[920px]",
-  split: "max-w-none",
+  form: "max-w-[760px]",
+  wide: "max-w-[880px]",
+  split: "max-w-[1040px]",
 }
 
 export function SettingsPage({
@@ -219,7 +219,7 @@ export function SettingsPage({
   return (
     <section
       data-layout={layout}
-      className={`h-full min-h-0 min-w-0 overflow-auto p-6 ${className}`}
+      className={`h-full min-h-0 min-w-0 overflow-auto px-[clamp(1rem,4%,2rem)] py-6 ${className}`}
     >
       <div className={`mx-auto flex w-full flex-col gap-5 ${widths[layout]}`}>
         <PageHeader {...header} />
@@ -232,6 +232,7 @@ export function SettingsPage({
 export interface SettingsCardProps {
   title?: ReactNode
   description?: ReactNode
+  actions?: ReactNode
   className?: string
   children: ReactNode
 }
@@ -239,24 +240,34 @@ export interface SettingsCardProps {
 export function SettingsCard({
   title,
   description,
+  actions,
   children,
   className = "",
 }: SettingsCardProps) {
   return (
-    <SurfaceCard className={`divide-y divide-hairline ${className}`}>
-      {(title || description) && (
-        <div className="px-4 py-3">
-          {title && (
-            <h2 className="font-medium text-[length:var(--text-subtitle)] text-ink-primary">
-              {title}
-            </h2>
-          )}
-          {description && (
-            <div className="text-[length:var(--text-label)] text-ink-secondary">
-              {description}
+    <SurfaceCard
+      className={`@container/settings min-w-0 divide-y-[0.5px] divide-hairline ${className}`}
+    >
+      {(title || description || actions) && (
+        <header className="flex flex-wrap items-center gap-2 px-4 py-3">
+          <div className="min-w-0 flex-auto">
+            {title && (
+              <h2 className="font-medium text-[length:var(--text-subtitle)] text-ink-primary">
+                {title}
+              </h2>
+            )}
+            {description && (
+              <div className="text-[length:var(--text-label)] text-ink-secondary">
+                {description}
+              </div>
+            )}
+          </div>
+          {actions && (
+            <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+              {actions}
             </div>
           )}
-        </div>
+        </header>
       )}
       {children}
     </SurfaceCard>
@@ -266,6 +277,8 @@ export function SettingsCard({
 export interface SettingsRowProps {
   label: ReactNode
   description?: ReactNode
+  layout?: "inline" | "stacked"
+  feedback?: ReactNode
   reset?: ReactNode
   disabled?: boolean
   control?: ReactNode
@@ -275,19 +288,29 @@ export interface SettingsRowProps {
 export function SettingsRow({
   label,
   description,
+  layout = "inline",
+  feedback,
   reset,
   disabled,
   control,
   children,
 }: SettingsRowProps) {
   const id = useId()
+  const inline = layout === "inline"
+  const columns = inline
+    ? "@min-[32rem]/settings:grid-cols-[minmax(0,1fr)_auto] @min-[32rem]/settings:items-center @min-[32rem]/settings:gap-6"
+    : ""
+  const controls = inline
+    ? "flex flex-wrap items-center gap-2 @min-[32rem]/settings:max-w-[60cqi] @min-[32rem]/settings:justify-end"
+    : "flex w-full flex-col gap-2"
   return (
     <fieldset
       disabled={disabled}
       aria-labelledby={id}
-      className="flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3 disabled:opacity-50"
+      aria-describedby={feedback ? `${id}-feedback` : undefined}
+      className={`grid min-w-0 grid-cols-1 gap-2 px-4 py-3 disabled:opacity-50 ${columns}`}
     >
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 wrap-anywhere">
         <div
           id={id}
           className="font-medium text-[length:var(--text-ui)] text-ink-primary"
@@ -300,10 +323,19 @@ export function SettingsRow({
           </div>
         )}
       </div>
-      <div inert={disabled} className="flex max-w-full items-center gap-2">
+      <div inert={disabled} className={`min-w-0 ${controls}`}>
         {reset}
         {control ?? children}
       </div>
+      {feedback && (
+        <div
+          id={`${id}-feedback`}
+          aria-live="polite"
+          className={`col-span-full wrap-anywhere text-[length:var(--text-label)] text-ink-secondary ${inline ? "@min-[32rem]/settings:-mt-4 @min-[32rem]/settings:text-end" : ""}`}
+        >
+          {feedback}
+        </div>
+      )}
     </fieldset>
   )
 }

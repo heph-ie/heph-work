@@ -1,5 +1,24 @@
 import { z } from "zod"
 
+export const DEFAULT_WORKTREE_BRANCH_PREFIX = "heph/"
+
+/** A safe Git branch namespace, including exactly one separator before the thread ID. */
+export function normalizeWorktreeBranchPrefix(
+  value: string,
+): string | undefined {
+  const prefix = value.trim().replace(/\/$/, "")
+  if (prefix.startsWith("-") || prefix.includes("..")) return
+  for (const part of prefix.split("/")) {
+    if (
+      !/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_.-]*$/u.test(part) ||
+      part.endsWith(".") ||
+      part.endsWith(".lock")
+    )
+      return
+  }
+  return `${prefix}/`
+}
+
 const text = z
   .string()
   .regex(/\S/)

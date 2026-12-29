@@ -236,7 +236,10 @@ function makeFakeWorktree(
       const wt = store.worktrees.create({
         workspaceId: input.workspaceId,
         repoPath: input.repoPath,
-        path: path.join(input.repoPath, ".heph", "worktrees", input.threadId),
+        path: path.join(
+          "/tmp/home/worktrees/demo-0123456789ab",
+          input.threadId,
+        ),
         branch: `heph/task-${nextId}`,
       })
       store.threads.bindWorktree(input.threadId, wt.id)

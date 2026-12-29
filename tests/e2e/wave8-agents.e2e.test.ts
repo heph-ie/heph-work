@@ -36,7 +36,7 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
   }
   await dialog.getByRole("tab", { name: "Host managed" }).click()
   await dialog.getByRole("button", { name: "Create" }).click()
-  await expect(library.getByText("small · low")).toBeVisible()
+  await expect(library.getByText(/Claude Code · small ·/)).toBeVisible()
   const globals = () => daemon.rpc<{ id: string }[]>("agent.list")
   const created = await globals()
   expect(created).toMatchObject([scout])
@@ -44,7 +44,7 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
 
   await library.getByRole("button", { name: "Edit agent Scout" }).click()
   const save = dialog.getByRole("button", { name: "Save" })
-  await expect(save).toBeDisabled()
+  await expect(save).toHaveCount(0)
   await expect(
     dialog.getByRole("tab", { name: "Host managed" }),
   ).toHaveAttribute("aria-selected", "true")
@@ -59,14 +59,15 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
   )
   await save.click()
   expect((await update).postDataJSON().params).toEqual({ agentId, description })
-  await expect(library.getByText(description)).toBeVisible()
+  await expect(dialog).toBeHidden()
   const edited = { ...scout, id: agentId, description, systemPrompt }
   expect(await globals()).toMatchObject([edited])
 
   async function confirm(action: string) {
     await library
-      .getByRole("button", { name: `${action} Scout`, exact: true })
+      .getByRole("button", { name: "More actions Scout", exact: true })
       .click()
+    await page.getByRole("menuitem", { name: action, exact: true }).click()
     await dialog.getByRole("button", { name: action, exact: true }).click()
     await expect(dialog).toBeHidden()
   }
@@ -74,13 +75,13 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
   await expect(library.getByText("Scout", { exact: true })).toBeHidden()
   expect(await globals()).toEqual([])
   await library.getByRole("switch", { name: "Show archived" }).click()
-  await confirm("Unarchive")
+  await confirm("Restore")
   expect(await globals()).toMatchObject([edited])
 
   await page.getByTestId("nav-settings-acp-agents").click()
   const engines = page.getByTestId("settings-acp-agents-view")
   await expect(
-    engines.getByRole("heading", { name: "Installed & custom engines" }),
+    engines.getByRole("heading", { name: "Engines", exact: true }),
   ).toBeVisible()
   for (const provider of Object.keys(presets)) {
     const row = engines.getByTestId(`acp-agent-item-${provider}`)

@@ -3,6 +3,7 @@ import {
   Button,
   ConfirmDialog,
   Dialog,
+  DropdownMenu,
   Field,
   Input,
   isImeCompositionKey,
@@ -11,11 +12,12 @@ import {
   Switch,
   Textarea,
 } from "@heph/ui"
-import { Archive, ArchiveRestore, Pencil, Plus } from "lucide-react"
+import { Archive, ArchiveRestore, Ellipsis, Plus, Trash2 } from "lucide-react"
 import { useId, useState } from "react"
 import { useApp } from "../app-context.js"
 import { AvatarPicker } from "../components/AvatarPicker.js"
 import { CliOptionsProbeSection } from "../components/CliOptionsProbeSection.js"
+import { SettingsPage } from "../components/SettingsPage.js"
 import { useStore } from "../hooks.js"
 import {
   ACCESS_LEVELS,
@@ -27,91 +29,105 @@ import { PRESET_LABELS, upsertEntity } from "../lib/project-helpers.js"
 import { useEngineIds } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Policy } from "./AgentLaunchSettings.js"
-import { SettingsPage } from "./SettingsPreferencesView.js"
 
-const pill =
-  "max-w-48 truncate rounded-md bg-subtle px-1.5 py-0.5 text-[11px] text-ink-secondary"
+type ProfileAction = "archive" | "unarchive" | "remove"
+
 export function SettingsAgentsView() {
-  const { client, stores, t, toast } = useApp()
+  const { client, stores, t } = useApp()
   const [showArchived, setShowArchived] = useState(false)
   const workspaces = useStore(stores.workspace)
-  const allAgents = useStore(stores.agent).filter(
-    (a) => showArchived || !a.archivedAt,
+  const profiles = Map.groupBy(
+    useStore(stores.agent).filter((a) => showArchived || !a.archivedAt),
+    (agent) => agent.workspaceId,
   )
-  const agents = allAgents.filter((a) => !a.workspaceId)
-  const projectAgents = allAgents.filter((a) => Boolean(a.workspaceId))
+  const globals = profiles.get(undefined) ?? []
   const [editor, setEditor] = useState<AgentProfile | "create">()
-  const [pending, setPending] = useState<AgentProfile>()
+  const [pending, setPending] = useState<{
+    agent: AgentProfile
+    action: ProfileAction
+  }>()
   const [busy, setBusy] = useState(false)
-  async function toggleArchive(agent: AgentProfile) {
-    if (busy) return
+  const [error, setError] = useState("")
+  const labels = {
+    archive: t.archiveAgent,
+    unarchive: t.unarchiveAgent,
+    remove: t.deleteAgent,
+  }
+  async function confirmAction() {
+    if (busy || !pending) return
+    const { agent, action } = pending
     setBusy(true)
+    setError("")
     try {
-      const updated = await client.call<AgentProfile>(
-        agent.archivedAt ? "agent.unarchive" : "agent.archive",
-        { agentId: agent.id },
+      const updated = await client.call<AgentProfile>(`agent.${action}`, {
+        agentId: agent.id,
+      })
+      stores.agent.set((prev) =>
+        action === "remove"
+          ? prev.filter((a) => a.id !== agent.id)
+          : upsertEntity(prev, updated),
       )
-      stores.agent.set((prev) => upsertEntity(prev, updated))
       setPending(undefined)
     } catch (error) {
-      toast.show({ title: String(error), tone: "fail" })
+      setError(String(error))
     } finally {
       setBusy(false)
     }
   }
-  const action = pending?.archivedAt ? t.unarchiveAgent : t.archiveAgent
   function renderRow(agent: AgentProfile) {
-    const label = agent.archivedAt ? t.unarchiveAgent : t.archiveAgent
+    const action = agent.archivedAt ? "unarchive" : "archive"
     const Icon = agent.archivedAt ? ArchiveRestore : Archive
-    const wsName = agent.workspaceId
-      ? workspaces.find((w) => w.id === agent.workspaceId)?.name
-      : undefined
+    const summary = [
+      PRESET_LABELS[agent.providerId] ?? agent.providerId,
+      agent.defaultModel ?? t.cliDefaultOption,
+      accessLevelLabel(agent.permissionPolicy, t),
+    ].join(" · ")
     return (
       <div key={agent.id} className="flex items-center gap-3 px-4 py-3">
         <AgentAvatar {...agent} size="lg" />
-        <div
-          className={`min-w-0 flex-1 ${agent.archivedAt ? "opacity-60" : ""}`}
-        >
+        <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
-            <strong className="truncate font-medium">{agent.name}</strong>
-            <span className="truncate text-xs text-ink-muted">
-              {agent.description}
-            </span>
+            <strong className="truncate font-medium" title={agent.name}>
+              {agent.name}
+            </strong>
+            {agent.archivedAt && (
+              <span className="shrink-0 text-xs text-ink-muted">
+                {t.archivedProfile}
+              </span>
+            )}
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-1">
-            {wsName && <span className={pill}>{wsName}</span>}
-            <span className={pill}>
-              {PRESET_LABELS[agent.providerId] ?? agent.providerId}
-            </span>
-            <span className={`${pill} font-mono`}>
-              {[
-                agent.defaultModel ?? t.cliDefaultOption,
-                ...Object.values(agent.defaultConfigOptions ?? {}),
-              ].join(" · ")}
-            </span>
-            <span className={pill}>
-              {accessLevelLabel(agent.permissionPolicy, t)}
-            </span>
-          </div>
+          <p className="truncate text-xs text-ink-secondary" title={summary}>
+            {summary}
+          </p>
         </div>
         <Button
-          size="icon-sm"
+          size="sm"
           variant="ghost"
-          title={t.editAgent}
           aria-label={`${t.editAgent} ${agent.name}`}
           onClick={() => setEditor(agent)}
         >
-          <Pencil size={14} />
+          {t.editProfile}
         </Button>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          title={label}
-          aria-label={`${label} ${agent.name}`}
-          onClick={() => setPending(agent)}
-        >
-          <Icon size={14} />
-        </Button>
+        <DropdownMenu
+          trigger={<Ellipsis size={16} aria-hidden />}
+          align="right"
+          ariaLabel={`${t.moreActions} ${agent.name}`}
+          items={[
+            {
+              id: action,
+              label: labels[action],
+              icon: <Icon size={14} />,
+              onSelect: () => setPending({ agent, action }),
+            },
+            {
+              id: "remove",
+              label: labels.remove,
+              icon: <Trash2 size={14} />,
+              destructive: true,
+              onSelect: () => setPending({ agent, action: "remove" }),
+            },
+          ]}
+        />
       </div>
     )
   }
@@ -126,33 +142,36 @@ export function SettingsAgentsView() {
         </Button>
       }
     >
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="font-medium">{t.agentLibrary}</h2>
-        <div className="flex items-center gap-2 text-xs text-ink-secondary">
-          {t.showArchived}
-          <Switch
-            ariaLabel={t.showArchived}
-            checked={showArchived}
-            onChange={setShowArchived}
-          />
-        </div>
-      </div>
-      <SettingsCard className="divide-y-[0.5px]">
-        {!agents.length && (
+      <SettingsCard
+        title={t.globalProfiles}
+        actions={
+          <div className="flex items-center gap-2 text-xs text-ink-secondary">
+            {t.showArchived}
+            <Switch
+              ariaLabel={t.showArchived}
+              checked={showArchived}
+              onChange={setShowArchived}
+            />
+          </div>
+        }
+      >
+        {!globals.length && (
           <div className="px-4 py-8 text-center text-ink-muted">
             {t.noAgents}
           </div>
         )}
-        {agents.map(renderRow)}
+        {globals.map(renderRow)}
       </SettingsCard>
-      {projectAgents.length > 0 && (
-        <>
-          <h2 className="pt-2 font-medium">{t.projects}</h2>
-          <SettingsCard className="divide-y-[0.5px]">
-            {projectAgents.map(renderRow)}
-          </SettingsCard>
-        </>
-      )}
+      {workspaces.map((workspace) => {
+        const group = profiles.get(workspace.id)
+        return (
+          group && (
+            <SettingsCard key={workspace.id} title={workspace.name}>
+              {group.map(renderRow)}
+            </SettingsCard>
+          )
+        )
+      })}
       {editor && (
         <AgentEditor
           agent={editor === "create" ? undefined : editor}
@@ -162,13 +181,26 @@ export function SettingsAgentsView() {
       {pending && (
         <ConfirmDialog
           open
-          title={`${action} · ${pending.name}`}
-          confirmLabel={action}
+          title={`${labels[pending.action]} · ${pending.agent.name}`}
+          description={
+            error ? (
+              <span role="alert" className="text-status-fail-fg">
+                {error}
+              </span>
+            ) : pending.action === "remove" ? (
+              t.deleteAgentHint
+            ) : undefined
+          }
+          tone={pending.action === "remove" ? "danger" : "default"}
+          confirmLabel={labels[pending.action]}
           cancelLabel={t.cancel}
           closeLabel={t.close}
           pending={busy}
-          onCancel={() => setPending(undefined)}
-          onConfirm={() => void toggleArchive(pending)}
+          onCancel={() => {
+            setPending(undefined)
+            setError("")
+          }}
+          onConfirm={() => void confirmAction()}
         />
       )}
     </SettingsPage>
@@ -231,25 +263,24 @@ function AgentEditor({
   }
   // Compare with the profile captured on open so live updates to unrelated
   // fields are never overwritten by a stale form.
+  const [initial] = useState(fields)
   const patch: Partial<typeof fields> = {}
-  if (agent) {
-    if (fields.name !== agent.name.trim()) patch.name = fields.name
-    if (fields.description !== (agent.description ?? "").trim())
-      patch.description = fields.description
-    if (systemPrompt !== (agent.systemPrompt ?? ""))
-      patch.systemPrompt = systemPrompt
-    if (!sameRecord(avatar, agent.avatar)) patch.avatar = avatar
-    if (providerId !== agent.providerId) patch.providerId = providerId
-    if (permissionPolicy !== agent.permissionPolicy)
-      patch.permissionPolicy = permissionPolicy
-    if (hostToolsPolicy !== agent.hostToolsPolicy)
-      patch.hostToolsPolicy = hostToolsPolicy
-    if (defaults.modelId !== agent.defaultModel)
-      patch.defaultModel = fields.defaultModel
-    if (!sameRecord(defaults.configOptions, agent.defaultConfigOptions))
-      patch.defaultConfigOptions = fields.defaultConfigOptions
-  }
-  const canSave = !!fields.name && (!agent || Object.keys(patch).length > 0)
+  if (fields.name !== initial.name) patch.name = fields.name
+  if (fields.description !== initial.description)
+    patch.description = fields.description
+  if (systemPrompt !== initial.systemPrompt) patch.systemPrompt = systemPrompt
+  if (!sameRecord(avatar, initial.avatar)) patch.avatar = avatar
+  if (providerId !== initial.providerId) patch.providerId = providerId
+  if (permissionPolicy !== initial.permissionPolicy)
+    patch.permissionPolicy = permissionPolicy
+  if (hostToolsPolicy !== initial.hostToolsPolicy)
+    patch.hostToolsPolicy = hostToolsPolicy
+  if (fields.defaultModel !== initial.defaultModel)
+    patch.defaultModel = fields.defaultModel
+  if (!sameRecord(fields.defaultConfigOptions, initial.defaultConfigOptions))
+    patch.defaultConfigOptions = fields.defaultConfigOptions
+  const dirty = Object.keys(patch).length > 0
+  const canSave = !!fields.name && dirty
   async function save() {
     if (!canSave || saving) return
     setSaving(true)
@@ -271,31 +302,33 @@ function AgentEditor({
     <Dialog
       open
       title={agent ? t.editAgent : t.newAgent}
-      size="sm"
+      size="lg"
       closeLabel={t.close}
       dismissible={!saving}
       onClose={close}
       footer={
-        <>
-          <Button variant="ghost" size="sm" disabled={saving} onClick={close}>
-            {t.cancel}
-          </Button>
-          <Button
-            type="submit"
-            form={formId}
-            size="sm"
-            variant="primary"
-            disabled={!canSave}
-            loading={saving}
-          >
-            {agent ? t.save : t.create}
-          </Button>
-        </>
+        dirty && (
+          <>
+            <Button variant="ghost" size="sm" disabled={saving} onClick={close}>
+              {t.cancel}
+            </Button>
+            <Button
+              type="submit"
+              form={formId}
+              size="sm"
+              variant="primary"
+              disabled={!canSave}
+              loading={saving}
+            >
+              {agent ? t.save : t.create}
+            </Button>
+          </>
+        )
       }
     >
       <form
         id={formId}
-        className="space-y-3"
+        className="@container space-y-3"
         onSubmit={(e) => {
           e.preventDefault()
           void save()
@@ -310,7 +343,7 @@ function AgentEditor({
           value={avatar}
           onChange={setAvatar}
         />
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 @min-[25rem]:grid-cols-2">
           <Field label={t.agentName}>
             <Input
               aria-label={t.agentName}
@@ -346,14 +379,6 @@ function AgentEditor({
             onChange={(e) => setDescription(e.target.value)}
           />
         </Field>
-        <Field label={t.systemPrompt}>
-          <Textarea
-            aria-label={t.systemPrompt}
-            rows={4}
-            value={systemPrompt}
-            onChange={(e) => setPrompt(e.target.value)}
-          />
-        </Field>
         <CliOptionsProbeSection
           enabled
           providerId={providerId}
@@ -381,6 +406,14 @@ function AgentEditor({
               : undefined
           }
         />
+        <Field label={t.systemPrompt}>
+          <Textarea
+            aria-label={t.systemPrompt}
+            rows={4}
+            value={systemPrompt}
+            onChange={(e) => setPrompt(e.target.value)}
+          />
+        </Field>
         {error && (
           <p role="alert" className="break-words text-xs text-status-fail-fg">
             {error}

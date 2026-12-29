@@ -42,6 +42,7 @@ export type RawCatalogEntry = z.infer<typeof entrySchema>
 export interface PluginCompatibilityAssessment {
   level: "supported" | "unsupported"
   recommendedSpec?: string
+  permissions?: RawCatalogEntry["permissions"]
 }
 
 const ttl = 60 * 60 * 1000
@@ -150,6 +151,7 @@ function assess(
       /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version)
     return {
       level: "supported",
+      permissions: native.permissions ?? [],
       recommendedSpec: pinned ? `${spec}@${version}` : spec,
     }
   } catch {

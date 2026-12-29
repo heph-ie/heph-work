@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import {
   existsSync,
   mkdtempSync,
@@ -7,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { defaultProfilesDir } from "@heph/kernel"
 import { runGit } from "@heph/node-kit/git"
 import { WorktreeSchema } from "@heph/protocol"
@@ -124,6 +125,7 @@ async function setup(scenario = "background") {
   return {
     store,
     ctx,
+    homeDir,
     workspaceId,
     rootPath,
     root,
@@ -338,10 +340,46 @@ it("removes only clean orphans and remembers blockers erased by subtree deletion
   expect(readFileSync(file, "utf8")).toBe("keep")
 }, 20000)
 
+it("keeps preallocated checkout identities private to the store", async () => {
+  const { root, ctx, store, workspaceId } = await setup()
+  const preallocatedThreadId = crypto.randomUUID()
+  const thread = await ctx.rpc.dispatch("thread.create", {
+    workspaceId,
+    channelId: store.threads.get(root)?.channelId,
+    preallocatedThreadId,
+  })
+  expect(thread).toMatchObject({ id: expect.any(String) })
+  expect(store.threads.get(preallocatedThreadId)).toBeUndefined()
+})
+
+it("uses the saved branch prefix for fresh checkouts and Git branch collisions", async () => {
+  const { root, create, checkout, ctx, rootPath } = await setup()
+  await ctx.rpc.dispatch("settings.patch", { worktreeBranchPrefix: "feat/" })
+  for (const collision of [false, true]) {
+    const id = create(root)
+    if (collision) await runGit(rootPath, ["branch", `feat/${id}`])
+    const tree = await checkout(id)
+    if (collision)
+      expect(tree.branch).toMatch(new RegExp(`^feat/${id}-[a-f0-9-]+$`))
+    else expect(tree.branch).toBe(`feat/${id}`)
+    expect(
+      (await runGit(tree.path, ["branch", "--show-current"])).stdout.trim(),
+    ).toBe(tree.branch)
+  }
+})
+
 it("includes a checkout still being provisioned when deletion begins", async () => {
-  const { root, rootPath, create, checkout, call, ctx, store } = await setup()
+  const { root, rootPath, homeDir, create, checkout, call, ctx, store } =
+    await setup()
   const threadId = create(root)
-  const treePath = join(realpathSync(rootPath), ".heph", "worktrees", threadId)
+  const canonical = realpathSync(rootPath)
+  const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 12)
+  const treePath = join(
+    realpathSync(homeDir),
+    "worktrees",
+    `${basename(canonical)}-${hash}`,
+    threadId,
+  )
   const release = await ctx.locks.acquire(treePath, "setup")
   const provisioning = checkout(threadId)
   const deletion = call("thread.delete", threadId)
@@ -349,6 +387,7 @@ it("includes a checkout still being provisioned when deletion begins", async () 
   await new Promise<void>((resolve) => setImmediate(resolve))
   release()
   const [tree, result] = await Promise.all([provisioning, deletion])
+  expect(tree.path).toBe(treePath)
   expect(result).toMatchObject({
     worktreeIds: [tree.id],
     retainedWorktreeIds: [tree.id],

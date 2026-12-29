@@ -110,7 +110,7 @@ export function AgentLaunchSettings({
       className="min-w-0 space-y-3"
       disabled={disabled || saving}
     >
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 @min-[32rem]/settings:grid-cols-2">
         <Field label={t.commandOverride}>
           <Input
             className="font-mono"
@@ -238,7 +238,7 @@ export function AgentLaunchSettings({
       {dirty && (
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" onClick={reset}>
-            {t.resetLaunch}
+            {t.cancel}
           </Button>
           <Button
             size="sm"

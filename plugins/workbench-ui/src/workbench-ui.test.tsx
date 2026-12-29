@@ -180,7 +180,7 @@ function seedStores(
           id: "wt_1",
           workspaceId: "ws_1",
           repoPath: "/tmp/demo",
-          path: "/tmp/demo/.heph/wt_1",
+          path: "/tmp/home/worktrees/demo-0123456789ab/wt_1",
           branch: "heph/wt-1",
           status: "active",
           createdAt: NOW,
@@ -1514,12 +1514,12 @@ describe("bilingual i18n toggle (zh-CN / en)", () => {
       screen.getByTestId("sidebar-settings-button").getAttribute("data-active"),
     ).toBe("true")
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "General & Appearance",
+      "Preferences",
     )
     expect(screen.getByTestId("settings-preferences-view")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "通用与外观",
+      "偏好设置",
     )
     fireEvent.click(screen.getByTestId("sidebar-back-button"))
     expect(
@@ -1529,7 +1529,7 @@ describe("bilingual i18n toggle (zh-CN / en)", () => {
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "General & Appearance",
+      "Preferences",
     )
   })
 })
@@ -2839,7 +2839,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
     fireEvent.click(screen.getByTestId("project-toggle-ws_1"))
     expect(screen.getByTestId("nav-channel-ch_main")).toBeTruthy()
 
-    // Toggle into < Settings mode and back (5 grouped entries per spec §6.1)
+    // Toggle into < Settings mode and back (six entries)
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))
     expect(
       screen.getByTestId("sidebar-settings-button").getAttribute("data-active"),
@@ -2853,7 +2853,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
     expect(screen.getByTestId("nav-settings-daemon")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(screen.getByTestId("nav-settings-preferences").textContent).toBe(
-      "通用与外观",
+      "偏好设置",
     )
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     fireEvent.click(screen.getByTestId("sidebar-back-button"))
@@ -3416,7 +3416,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.getByTestId("inspector-rail-metrics")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer").textContent).toBe(
-      "/tmp/demo/.heph/wt_1",
+      "/tmp/home/worktrees/demo-0123456789ab/wt_1",
     )
 
     fireEvent.click(screen.getByTestId("inspector-rail-files"))
@@ -3527,7 +3527,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
         leadAgentId="ag_1"
         threadId="th_1"
         workspaceId="ws_1"
-        worktreePath="/tmp/demo/.heph/wt_1"
+        worktreePath="/tmp/home/worktrees/demo-0123456789ab/wt_1"
       />,
     )
     const msgRow = screen.getByTestId("agent-msg-msg_arch")
@@ -3664,7 +3664,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
     expect(ui.inspector.getState()?.params).toMatchObject({
-      worktreePath: "/tmp/demo/.heph/wt_1",
+      worktreePath: "/tmp/home/worktrees/demo-0123456789ab/wt_1",
       threadId: "th_1",
     })
   })
@@ -3727,44 +3727,20 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
 })
 
 describe("Settings suite (Task 9)", () => {
-  it("shows one localized Saved toast only for explicit settings changes", () => {
+  it("keeps immediate preference changes quiet", () => {
     const stores = createWorkbenchStores()
     seedStores(stores)
     renderApp(stores, mockClient(), <WorkbenchShell />)
 
     const tab = (name: string) =>
       fireEvent.click(screen.getByRole("tab", { name }))
-    const saved = (title: string) => {
-      const card = within(screen.getByTestId("toaster")).getByRole("status")
-      expect(card.getAttribute("data-toast-id")).toBe("settings-saved")
-      expect(card.getAttribute("data-tone")).toBe("done")
-      expect(card.textContent).toBe(title)
-      return card
-    }
-    const dismiss = () =>
-      fireEvent.click(within(screen.getByTestId("toaster")).getByRole("button"))
-
     fireEvent.click(screen.getByTestId("sidebar-settings-button"))
-    expect(screen.queryByTestId("toaster")).toBeNull()
-    tab("English")
-    expect(screen.queryByTestId("toaster")).toBeNull()
     tab("简体中文")
-    saved("已保存")
-    dismiss()
     tab(zhCN.themeDark)
-    const card = saved("已保存")
     tab("English")
-    expect(saved("Saved")).toBe(card)
-    dismiss()
-
-    expect(screen.queryByTestId("toaster")).toBeNull()
     tab("24-hour")
-    saved("Saved")
-    dismiss()
-
-    expect(screen.queryByTestId("toaster")).toBeNull()
     fireEvent.click(screen.getByRole("switch", { name: "Notification sound" }))
-    saved("Saved")
+    expect(screen.queryByTestId("toaster")).toBeNull()
   })
 
   it("syncs fixed theme mode, respects Light and refreshes after uninstall", async () => {
@@ -3817,7 +3793,7 @@ describe("Settings suite (Task 9)", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "简体中文" }))
     expect(document.documentElement.lang).toBe("zh-CN")
-    expect(screen.getByText("通用与外观")).toBeTruthy()
+    expect(screen.getByText("偏好设置")).toBeTruthy()
     fireEvent.click(screen.getByRole("tab", { name: "English" }))
     expect(document.documentElement.lang).toBe("en")
 
@@ -3847,10 +3823,11 @@ describe("Settings suite (Task 9)", () => {
     })
 
     renderApp(stores, client, <SettingsWorkspacesView />)
+    fireEvent.click(screen.getByTestId("workspace-menu-ws_1"))
+    fireEvent.click(await screen.findByRole("menuitem", { name: en.rename }))
     expect(screen.getByTestId("workspace-path-ws_1").textContent).toBe(
       "/tmp/demo",
     )
-    fireEvent.click(screen.getByTestId("workspace-rename-ws_1"))
     const input = screen.getByTestId(
       "workspace-name-input-ws_1",
     ) as HTMLInputElement
@@ -3862,7 +3839,10 @@ describe("Settings suite (Task 9)", () => {
       keyCode: 229,
       isComposing: true,
     })
-    expect(client.call).not.toHaveBeenCalled()
+    expect(client.call).not.toHaveBeenCalledWith(
+      "workspace.update",
+      expect.anything(),
+    )
 
     // Plain Enter calls workspace.update with strict { id, name }.
     fireEvent.keyDown(input, { key: "Enter", isComposing: false })
@@ -3884,7 +3864,7 @@ describe("Settings suite (Task 9)", () => {
           id: "wt_busy",
           workspaceId: "ws_1",
           repoPath: "/tmp/demo",
-          path: "/tmp/demo/.heph/worktrees/busy",
+          path: "/tmp/home/worktrees/demo-0123456789ab/busy",
           branch: "heph/busy",
           status: "active",
           createdAt: NOW,
@@ -3897,7 +3877,7 @@ describe("Settings suite (Task 9)", () => {
           id: "wt_dirty",
           workspaceId: "ws_1",
           repoPath: "/tmp/demo",
-          path: "/tmp/demo/.heph/worktrees/dirty",
+          path: "/tmp/home/worktrees/demo-0123456789ab/dirty",
           branch: "heph/dirty",
           status: "active",
           createdAt: NOW,
@@ -3910,7 +3890,7 @@ describe("Settings suite (Task 9)", () => {
           id: "wt_clean",
           workspaceId: "ws_1",
           repoPath: "/tmp/demo",
-          path: "/tmp/demo/.heph/worktrees/clean",
+          path: "/tmp/home/worktrees/demo-0123456789ab/clean",
           branch: "heph/clean",
           status: "active",
           createdAt: NOW,
@@ -3936,12 +3916,13 @@ describe("Settings suite (Task 9)", () => {
           blockers: dirty ? ["dirty"] : [],
         }
       }
+      if (method === "worktree.inspect") return { isGit: true }
       if (method === "worktree.status") {
         const { worktreeId } = params as { worktreeId: string }
         if (worktreeId === "wt_busy") {
           return {
             worktreeId,
-            path: "/tmp/demo/.heph/worktrees/busy",
+            path: "/tmp/home/worktrees/demo-0123456789ab/busy",
             branch: "heph/busy",
             dirty: false,
             changedFiles: 0,
@@ -3952,7 +3933,7 @@ describe("Settings suite (Task 9)", () => {
         if (worktreeId === "wt_dirty") {
           return {
             worktreeId,
-            path: "/tmp/demo/.heph/worktrees/dirty",
+            path: "/tmp/home/worktrees/demo-0123456789ab/dirty",
             branch: "heph/dirty",
             dirty: true,
             changedFiles: 3,
@@ -3962,7 +3943,7 @@ describe("Settings suite (Task 9)", () => {
         }
         return {
           worktreeId,
-          path: "/tmp/demo/.heph/worktrees/clean",
+          path: "/tmp/home/worktrees/demo-0123456789ab/clean",
           branch: "heph/clean",
           dirty: false,
           changedFiles: 0,
@@ -3977,6 +3958,7 @@ describe("Settings suite (Task 9)", () => {
     })
 
     renderApp(stores, client, <SettingsWorkspacesView />)
+    fireEvent.click(screen.getByTestId("workspace-toggle-ws_1"))
 
     await waitFor(() => {
       expect(screen.getByTestId("worktree-remove-wt_busy").title).toContain(
@@ -4316,10 +4298,9 @@ describe("Settings suite (Task 9)", () => {
     },
   )
 
-  it("SettingsPluginsView switches tabs, renders localized CLI readiness badges, re-probes, and omits env secrets", async () => {
+  it("keeps only Installed, Discover and MCP in Plugins and omits environment secrets", async () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
-    let probeCalls = 0
     client.call.mockImplementation(async (method: string) => {
       if (method === "plugin.list") {
         return [{ id: "@core/worktree", enabled: true }]
@@ -4332,31 +4313,6 @@ describe("Settings suite (Task 9)", () => {
             args: ["-y", "@org/docs-mcp"],
             workspaceId: "ws_1",
             env: { API_KEY: "super-secret-value" },
-          },
-        ]
-      }
-      if (method === "acp.probePresets") {
-        probeCalls += 1
-        return [
-          {
-            id: "claude-code",
-            label: "Claude Code",
-            available: true,
-            channel: "binary",
-            command: "claude-code-acp",
-          },
-          {
-            id: "codex",
-            label: "Codex",
-            available: true,
-            channel: "npx",
-            command: "npx",
-          },
-          {
-            id: "pi",
-            label: "Pi",
-            available: false,
-            channel: "missing",
           },
         ]
       }
@@ -4373,20 +4329,73 @@ describe("Settings suite (Task 9)", () => {
     expect(container.textContent).not.toContain("super-secret-value")
     expect(container.textContent).not.toContain("API_KEY")
 
-    fireEvent.click(screen.getByRole("tab", { name: en.acpClis }))
-    expect(screen.getByTestId("cli-row-claude-code").textContent).toContain(
-      en.cliReady,
+    expect(screen.getAllByRole("tab")).toHaveLength(3)
+    expect(client.call.mock.calls.map(([method]) => method)).not.toContain(
+      "acp.probePresets",
     )
-    expect(screen.getByTestId("cli-row-codex").textContent).toContain(en.cliNpx)
-    expect(screen.getByTestId("cli-row-pi").textContent).toContain(
-      en.cliMissing,
-    )
+  })
 
-    const before = probeCalls
-    fireEvent.click(screen.getByTestId("acp-reprobe-button"))
-    await waitFor(() => {
-      expect(probeCalls).toBe(before + 1)
+  it("shows CLI readiness, expands probe details and refreshes in CLI Engines", async () => {
+    const client = mockClient()
+    const engines = [
+      {
+        id: "claude-code",
+        label: "Claude Code",
+        channel: "binary",
+        command: "claude-code-acp",
+        resolvedPath: "/bin/claude-code-acp",
+      },
+      { id: "codex", label: "Codex", channel: "npx", command: "npx" },
+      { id: "pi", label: "Pi", channel: "missing" },
+    ].map((engine) => ({
+      ...engine,
+      enabled: true,
+      available: engine.channel !== "missing",
+      hostToolsPolicy: "agent",
+      env: {},
+    }))
+    client.call
+      .mockResolvedValueOnce(engines)
+      .mockResolvedValueOnce({
+        checks: [
+          { id: "version", label: "version", status: "pass", detail: "1.2.3" },
+        ],
+        modelsCount: 2,
+        modesCount: 1,
+      })
+      .mockResolvedValueOnce([
+        { ...engines[2], available: true, channel: "binary" },
+      ])
+    renderApp(createWorkbenchStores(), client, <SettingsAcpAgentsView />)
+    const claude = await screen.findByTestId("acp-agent-item-claude-code")
+    expect(claude.textContent).toContain(en.cliReady)
+    expect(claude.textContent).not.toContain("/bin/claude-code-acp")
+    expect(screen.getByTestId("acp-agent-item-pi").textContent).toContain(
+      en.notInstalled,
+    )
+    fireEvent.click(screen.getByTestId("acp-agent-toggle-claude-code"))
+    expect(claude.textContent).toContain("/bin/claude-code-acp")
+    fireEvent.click(screen.getByTestId("diagnose-acp-agent-button"))
+    await screen.findByText("1.2.3")
+    expect(claude.textContent).toContain(en.pluginVersionLabel)
+    expect(client.call).toHaveBeenCalledWith("acp.diagnoseAgent", {
+      id: "claude-code",
     })
+    fireEvent.click(screen.getByTestId("acp-agent-toggle-codex"))
+    expect(screen.getByTestId("acp-agent-item-codex").textContent).toContain(
+      "npx",
+    )
+    fireEvent.click(screen.getByTestId("acp-reprobe-button"))
+    await waitFor(() =>
+      expect(screen.getByTestId("acp-agent-item-pi").textContent).toContain(
+        en.cliReady,
+      ),
+    )
+    expect(client.call.mock.calls.map(([method]) => method)).toEqual([
+      "acp.listAgentsConfig",
+      "acp.diagnoseAgent",
+      "acp.listAgentsConfig",
+    ])
   })
 
   it("SettingsDaemonView renders endpoint info and opens connection form inline", () => {
@@ -4440,30 +4449,15 @@ describe("Settings suite (Task 9)", () => {
     ).toBe("true")
   })
 
-  it("SettingsPluginsView reports plugin/probe errors per tab without empty copy and clears stale error on Re-probe", async () => {
+  it("scopes plugin errors to Installed without empty copy", async () => {
     const stores = createWorkbenchStores()
     const client = mockClient()
-    let failProbes = true
     client.call.mockImplementation(async (method: string) => {
       if (method === "plugin.list") {
         throw new Error("plugins boom")
       }
       if (method === "mcp.list") {
         return [{ id: "srv-ok", command: "node", args: ["mcp.js"] }]
-      }
-      if (method === "acp.probePresets") {
-        if (failProbes) {
-          throw new Error("probe boom")
-        }
-        return [
-          {
-            id: "claude-code",
-            label: "Claude Code",
-            available: true,
-            channel: "binary",
-            command: "claude-code-acp",
-          },
-        ]
       }
       return []
     })
@@ -4481,21 +4475,28 @@ describe("Settings suite (Task 9)", () => {
     fireEvent.click(screen.getByRole("tab", { name: en.mcpServers }))
     expect(screen.queryByTestId("plugins-tab-error")).toBeNull()
     expect(screen.getByTestId("mcp-row-srv-ok")).toBeTruthy()
+  })
 
-    // ACP CLIs tab shows its own error instead of empty-list copy.
-    fireEvent.click(screen.getByRole("tab", { name: en.acpClis }))
-    expect(screen.getByTestId("plugins-tab-error").textContent).toContain(
-      "probe boom",
-    )
+  it("clears a probe error after retrying from CLI Engines", async () => {
+    const client = mockClient()
+    client.call
+      .mockRejectedValueOnce(new Error("probe boom"))
+      .mockResolvedValueOnce([
+        {
+          id: "claude-code",
+          label: "Claude Code",
+          enabled: true,
+          available: true,
+          channel: "binary",
+          hostToolsPolicy: "agent",
+        },
+      ])
+    renderApp(createWorkbenchStores(), client, <SettingsAcpAgentsView />)
+    await screen.findByText(/probe boom/)
     expect(screen.queryByText(en.noPresets)).toBeNull()
-
-    // Successful Re-probe clears the stale ACP CLIs error banner.
-    failProbes = false
     fireEvent.click(screen.getByTestId("acp-reprobe-button"))
-    await waitFor(() => {
-      expect(screen.getByTestId("cli-row-claude-code")).toBeTruthy()
-    })
-    expect(screen.queryByTestId("plugins-tab-error")).toBeNull()
+    await screen.findByTestId("acp-agent-item-claude-code")
+    expect(screen.queryByText(/probe boom/)).toBeNull()
   })
 })
 
@@ -5774,7 +5775,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         id: "wt_a",
         workspaceId: "ws_1",
         repoPath: "/tmp/demo",
-        path: "/tmp/demo/.heph/wt_a",
+        path: "/tmp/home/worktrees/demo-0123456789ab/wt_a",
         branch: "heph/a",
         status: "active",
         createdAt: NOW,
@@ -5783,7 +5784,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         id: "wt_b",
         workspaceId: "ws_1",
         repoPath: "/tmp/demo",
-        path: "/tmp/demo/.heph/wt_b",
+        path: "/tmp/home/worktrees/demo-0123456789ab/wt_b",
         branch: "heph/b",
         status: "active",
         createdAt: NOW,
@@ -5808,12 +5809,13 @@ describe("Wave 1 & 2 polish and interactive features", () => {
           blockers: dirty ? ["dirty"] : [],
         }
       }
+      if (method === "worktree.inspect") return { isGit: true }
       if (method === "worktree.status") {
         const { worktreeId } = params as { worktreeId: string }
         statusCalls.push(worktreeId)
         return {
           worktreeId,
-          path: `/tmp/demo/.heph/${worktreeId}`,
+          path: `/tmp/home/worktrees/demo-0123456789ab/${worktreeId}`,
           branch: `heph/${worktreeId}`,
           dirty: worktreeId === "wt_b",
           changedFiles: worktreeId === "wt_b" ? 2 : 0,
@@ -5828,6 +5830,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     })
 
     renderApp(stores, client, <SettingsWorkspacesView />)
+    fireEvent.click(screen.getByTestId("workspace-toggle-ws_1"))
     await waitFor(() => {
       expect(statusCalls).toEqual(["wt_a", "wt_b"])
     })

@@ -1595,6 +1595,12 @@ async function bootDaemon(
       store.agents.archive((params as { agentId: string }).agentId),
   })
   ctx.rpc.register({
+    method: "agent.remove",
+    inputSchema: z.object({ agentId: z.string().min(1) }),
+    handler: async (params: unknown) =>
+      store.agents.remove((params as { agentId: string }).agentId),
+  })
+  ctx.rpc.register({
     method: "channel.create",
     inputSchema: z
       .object({

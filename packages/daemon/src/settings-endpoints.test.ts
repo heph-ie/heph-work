@@ -111,6 +111,46 @@ it("clamps preferences and reloads after restart", async () => {
   daemon = await boot()
   expect(await rpc("settings.get")).toEqual(expected)
 })
+it("normalizes branch prefixes and rejects unsafe patches without changing the saved value", async () => {
+  expect(
+    await rpc("settings.patch", { worktreeBranchPrefix: " team/feat " }),
+  ).toMatchObject({ worktreeBranchPrefix: "team/feat/" })
+  for (const worktreeBranchPrefix of [
+    "",
+    "/",
+    "-x",
+    "a//b",
+    "feat//",
+    "/feat",
+    "a..b",
+    "x/.hidden",
+    "test.lock/y",
+    "bad name",
+    "a@{b",
+    "bad\\name",
+    "a:",
+    "a.",
+    "a*",
+  ]) {
+    await expect(
+      rpc("settings.patch", { worktreeBranchPrefix }),
+    ).rejects.toThrow()
+  }
+  expect(loadDaemonSettings(homeDir).worktreeBranchPrefix).toBe("team/feat/")
+})
+it("falls back to heph/ for invalid persisted prefixes without losing unrelated preferences", () => {
+  writeFileSync(
+    path.join(homeDir, "settings.json"),
+    JSON.stringify({
+      worktreeBranchPrefix: "../",
+      worktreeSetupPolicy: "skip",
+    }),
+  )
+  expect(loadDaemonSettings(homeDir)).toMatchObject({
+    worktreeBranchPrefix: "heph/",
+    worktreeSetupPolicy: "skip",
+  })
+})
 it("preserves skipped hooks across unrelated patches and rejects invalid policies", async () => {
   expect(await rpc("settings.get")).toMatchObject({
     worktreeSetupPolicy: "auto",

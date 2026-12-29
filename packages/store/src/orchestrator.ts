@@ -522,6 +522,7 @@ const CommandSchemas = [
     leadAgentId: z.string().min(1),
   }),
   cmd("thread.create", {
+    preallocatedThreadId: z.uuid().optional(),
     origin: ThreadOriginSchema.optional(),
     channelId: z.string().min(1),
     workspaceId: z.string().min(1),
@@ -1786,7 +1787,7 @@ export class Orchestrator {
         if (command.worktreeId) {
           this.mustActiveWorktree(command.worktreeId)
         }
-        const threadId = randomUUID()
+        const threadId = command.preallocatedThreadId ?? randomUUID()
         const rootThreadId =
           command.rootThreadId ??
           (parent ? (parent.rootThreadId ?? parent.id) : threadId)

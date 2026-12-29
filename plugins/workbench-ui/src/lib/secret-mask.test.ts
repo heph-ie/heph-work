@@ -135,9 +135,10 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
     ).toBe(false),
   )
   reveal()
+  expect(screen.queryByTestId("save-native-config-button")).toBeNull()
   fireEvent.change(editor(), { target: { value: `password=${secretMask}` } })
   expect((save() as HTMLButtonElement).disabled).toBe(true)
-  fireEvent.click(screen.getByText(en.nativeConfigHide))
+  fireEvent.click(screen.getByText(en.cancel))
   reveal()
   expect(editor().value).toBe("password=codex-private")
   const content = "password=codex-private\nmode=fast"

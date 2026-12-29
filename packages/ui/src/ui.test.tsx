@@ -125,40 +125,89 @@ it("delays hover and focus tooltips and removes the accessible description", () 
   }
 })
 
-it.each(["form", "wide", "split"] as const)(
-  "renders %s settings and disables controls",
-  (layout) => {
-    render(
-      <SettingsPage
-        title="Preferences"
-        layout={layout}
-        subtitle="Local"
-        actions={<Kbd>K</Kbd>}
-      >
-        <SettingsCard title="Display">
-          <SettingsRow
-            label="Scale"
-            disabled
-            description="Size"
-            reset={<Button>Reset</Button>}
-          >
-            <Input />
-          </SettingsRow>
-        </SettingsCard>
-      </SettingsPage>,
-    )
-    expect(
-      screen.getByText("Preferences").closest("section")?.dataset.layout,
-    ).toBe(layout)
-    expect(screen.getByText("K").tagName).toBe("KBD")
-    expect(
-      screen.getByRole("group", { name: "Scale" }).hasAttribute("disabled"),
-    ).toBe(true)
-    expect(
-      screen.getByRole("button", { name: "Reset" }).matches(":disabled"),
-    ).toBe(true)
-  },
-)
+it.each([
+  ["form", 760],
+  ["wide", 880],
+  ["split", 1040],
+] as const)("renders %s settings and disables controls", (layout, width) => {
+  render(
+    <SettingsPage
+      title="Preferences"
+      layout={layout}
+      subtitle="Local"
+      actions={<Kbd>K</Kbd>}
+    >
+      <SettingsCard title="Display">
+        <SettingsRow
+          label="Scale"
+          disabled
+          description="Size"
+          reset={<Button>Reset</Button>}
+        >
+          <Input />
+        </SettingsRow>
+      </SettingsCard>
+    </SettingsPage>,
+  )
+  expect(
+    screen.getByText("Preferences").closest("section")?.dataset.layout,
+  ).toBe(layout)
+  expect(
+    screen
+      .getByText("Preferences")
+      .closest("header")
+      ?.parentElement?.classList.contains(`max-w-[${width}px]`),
+  ).toBe(true)
+  expect(screen.getByText("K").tagName).toBe("KBD")
+  expect(
+    screen.getByRole("group", { name: "Scale" }).hasAttribute("disabled"),
+  ).toBe(true)
+  expect(
+    screen.getByRole("button", { name: "Reset" }).matches(":disabled"),
+  ).toBe(true)
+})
+
+it("adapts inline rows to the card width and keeps stacked paths full width", () => {
+  render(
+    <SettingsCard
+      title="Repository"
+      description="Git"
+      actions={<Button>Refresh</Button>}
+    >
+      <SettingsRow label="默认分支前缀" feedback="Saving…">
+        <Input />
+      </SettingsRow>
+      <SettingsRow label="Path" layout="stacked">
+        <Input aria-label="Location" />
+      </SettingsRow>
+    </SettingsCard>,
+  )
+  const header = screen
+    .getByRole("heading", { name: "Repository" })
+    .closest("header")
+  expect(
+    header?.contains(screen.getByRole("button", { name: "Refresh" })),
+  ).toBe(true)
+  expect(header?.contains(screen.getByText("Git"))).toBe(true)
+  const card = header?.parentElement
+  expect(card?.classList.contains("@container/settings")).toBe(true)
+  expect(card?.classList.contains("divide-y-[0.5px]")).toBe(true)
+  const inline = screen.getByRole("group", {
+    name: "默认分支前缀",
+    description: "Saving…",
+  })
+  const stacked = screen.getByRole("group", { name: "Path" })
+  const columns = "@min-[32rem]/settings:grid-cols-[minmax(0,1fr)_auto]"
+  expect(inline.classList.contains("grid-cols-1")).toBe(true)
+  expect(inline.classList.contains(columns)).toBe(true)
+  expect(stacked.classList.contains("grid-cols-1")).toBe(true)
+  expect(stacked.classList.contains(columns)).toBe(false)
+  expect(
+    screen
+      .getByRole("textbox", { name: "Location" })
+      .parentElement?.classList.contains("w-full"),
+  ).toBe(true)
+})
 
 it("supports empty state actions and loading buttons", () => {
   const onClick = vi.fn()

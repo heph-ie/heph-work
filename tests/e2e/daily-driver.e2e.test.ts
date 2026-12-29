@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process"
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import {
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import { test as base, expect } from "@playwright/test"
 import { seedLocalSessions } from "../session-fixtures.js"
@@ -60,16 +67,17 @@ test("Settings has six pages", async ({ page }) => {
   await page.getByTestId("sidebar-settings-button").click()
   await expect(page.getByTestId(/^nav-settings-/)).toHaveCount(6)
   for (const [key, label] of Object.entries({
-    preferences: "General & Appearance",
-    agents: "Agents",
+    preferences: "Preferences",
+    agents: "Agent Profiles",
     "acp-agents": "CLI Engines",
-    workspaces: "Workspaces & Worktrees",
+    workspaces: "Projects & Worktrees",
     plugins: "Plugins & MCP",
     daemon: "System",
   })) {
     const nav = page.getByTestId(`nav-settings-${key}`)
     await expect(nav).toContainText(label)
     await nav.click()
+    await expect(nav).toHaveAttribute("aria-current", "page")
     await expect(page.getByTestId(`settings-${key}-view`)).toBeVisible()
   }
 })
@@ -77,6 +85,16 @@ test("Settings has six pages", async ({ page }) => {
 test("branch isolation opens a bound sibling at the inspected commit and survives reload", async ({
   page,
 }) => {
+  await page.getByTestId("sidebar-settings-button").click()
+  await page.getByTestId("nav-settings-workspaces").click()
+  const prefix = page.getByRole("textbox", { name: "Default branch prefix" })
+  await expect(prefix).toHaveValue("heph/")
+  await prefix.fill("feat")
+  await prefix.press("Enter")
+  await expect
+    .poll(() => rpcCall(daemon.url, "settings.get"))
+    .toMatchObject({ worktreeBranchPrefix: "feat/" })
+  await page.getByTestId("sidebar-back-button").click()
   const head = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: repo,
     encoding: "utf8",
@@ -90,7 +108,7 @@ test("branch isolation opens a bound sibling at the inspected commit and survive
   await popover
     .getByRole("button", { name: "New isolated thread from here" })
     .click()
-  await expect(branch).toContainText("heph/")
+  await expect(branch).toContainText("feat/")
   const { threads, worktrees } = await rpcCall<{
     threads: {
       id: string
@@ -107,6 +125,19 @@ test("branch isolation opens a bound sibling at the inspected commit and survive
   expect(siblings).toHaveLength(1)
   expect(worktrees).toHaveLength(1)
   const [tree] = worktrees
+  const hash = createHash("sha256")
+    .update(realpathSync(repo))
+    .digest("hex")
+    .slice(0, 12)
+  expect(tree.path).toBe(
+    join(
+      realpathSync(daemon.homeDir),
+      "worktrees",
+      `repo-${hash}`,
+      siblings[0].id,
+    ),
+  )
+  expect(tree.branch).toBe(`feat/${siblings[0].id}`)
   expect(tree.baseRef).toBe(head)
   expect(siblings[0]).toMatchObject({
     worktreeId: tree.id,

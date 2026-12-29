@@ -5,14 +5,20 @@ import {
   SegmentedControl,
   Select,
   SettingsCard,
-  type SettingsPageProps,
   SettingsRow,
   Switch,
-  SettingsPage as UiSettingsPage,
 } from "@heph/ui"
-import { Monitor, Moon, RotateCcw, Sun, Volume2 } from "lucide-react"
+import {
+  ChevronRight,
+  Monitor,
+  Moon,
+  RotateCcw,
+  Sun,
+  Volume2,
+} from "lucide-react"
 import { type ReactNode, useEffect, useState } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
+import { SettingsPage } from "../components/SettingsPage.js"
 import { dictionaryFor } from "../i18n/index.js"
 import { pairId, themeId, themePreview } from "../lib/color-themes.js"
 import { type CloseBehavior, getDesktopBridge } from "../lib/desktop.js"
@@ -21,55 +27,46 @@ import {
   playNotificationChime,
 } from "../lib/preferences.js"
 import { ColorSwatches } from "./ColorSwatches.js"
-import { showSettingsSaved, useSettingsPreferences } from "./settings-saved.js"
 
-export { SettingsCard }
-
-// Reserve space above the scroll viewport for RightEdgeChrome.
-export function SettingsPage({
-  id,
-  contentTestId,
-  ...props
-}: SettingsPageProps & { id: string; contentTestId?: string }) {
-  return (
-    <div
-      data-testid={id}
-      className="min-h-0 min-w-0 flex-1 pt-8 text-ui text-ink-primary"
-    >
-      <div data-testid={contentTestId} className="h-full min-h-0">
-        <UiSettingsPage {...props} />
-      </div>
-    </div>
-  )
-}
-
-export function PreferenceRow({
+function PreferenceRow({
   label,
-  desc,
+  error,
   reset,
+  preference,
   children,
   disabled,
 }: {
   label: string
-  desc?: string
+  error?: string
   reset?: () => void
+  preference?: keyof typeof DEFAULT_PREFERENCES
   children: ReactNode
   disabled?: boolean
 }) {
-  const { t } = useApp()
+  const { t, preferences, resetPreference } = useApp()
+  const resetAction =
+    preference && preferences[preference] !== DEFAULT_PREFERENCES[preference]
+      ? () => resetPreference(preference)
+      : reset
   return (
     <SettingsRow
       label={label}
-      description={desc}
+      feedback={
+        error && (
+          <span role="alert" className="text-status-fail-fg">
+            {error}
+          </span>
+        )
+      }
       disabled={disabled}
       reset={
-        reset && (
+        resetAction && (
           <Button
             variant="ghost"
             size="icon-sm"
             aria-label={t.resetDefault}
             title={t.resetDefault}
-            onClick={reset}
+            onClick={resetAction}
           >
             <RotateCcw size={14} />
           </Button>
@@ -83,7 +80,8 @@ export function PreferenceRow({
 
 function CloseBehaviorRow() {
   const bridge = getDesktopBridge()
-  const { t, toast } = useApp()
+  const { t } = useApp()
+  const [error, setError] = useState("")
   const labels = t.desktopClose
   const [behavior, setBehavior] = useState<CloseBehavior>()
   const [saving, setSaving] = useState(false)
@@ -98,43 +96,49 @@ function CloseBehaviorRow() {
           if (active) setBehavior(value)
         },
         (error) => {
-          if (active) toast.show({ tone: "fail", title: String(error) })
+          if (active) setError(String(error))
         },
       )
     }
     refresh()
-    window.addEventListener("focus", refresh)
+    function onFocus() {
+      setError("")
+      refresh()
+    }
+    window.addEventListener("focus", onFocus)
     return () => {
       active = false
-      window.removeEventListener("focus", refresh)
+      window.removeEventListener("focus", onFocus)
     }
-  }, [bridge, saving, toast])
+  }, [bridge, saving])
 
-  if (!bridge || !behavior) return null
+  if (!bridge || (!behavior && !error)) return null
   return (
-    <PreferenceRow label={labels.preference}>
-      <Select<CloseBehavior>
-        ariaLabel={labels.preference}
-        value={behavior}
-        disabled={saving}
-        options={[
-          { value: "ask", label: labels.ask },
-          { value: "minimize", label: labels.minimize },
-          { value: "quit", label: labels.quit },
-        ]}
-        onChange={async (value) => {
-          setSaving(true)
-          try {
-            await bridge.setCloseBehavior(value)
-            setBehavior(value)
-            showSettingsSaved(toast, t.saved)
-          } catch (error) {
-            toast.show({ tone: "fail", title: String(error) })
-          } finally {
-            setSaving(false)
-          }
-        }}
-      />
+    <PreferenceRow label={labels.preference} error={error}>
+      {behavior && (
+        <Select<CloseBehavior>
+          ariaLabel={labels.preference}
+          value={behavior}
+          disabled={saving}
+          options={[
+            { value: "ask", label: labels.ask },
+            { value: "minimize", label: labels.minimize },
+            { value: "quit", label: labels.quit },
+          ]}
+          onChange={async (value) => {
+            setError("")
+            setSaving(true)
+            try {
+              await bridge.setCloseBehavior(value)
+              setBehavior(value)
+            } catch (error) {
+              setError(String(error))
+            } finally {
+              setSaving(false)
+            }
+          }}
+        />
+      )}
     </PreferenceRow>
   )
 }
@@ -146,7 +150,6 @@ function ColorThemeRow() {
     setColorTheme,
     t,
     locale,
-    toast,
     navigate,
   } = useApp()
   const zh = locale === "zh-CN"
@@ -201,21 +204,23 @@ function ColorThemeRow() {
           ...pairs,
           ...variants,
         ]}
-        onChange={(next) => {
-          setColorTheme(next)
-          showSettingsSaved(toast, t.saved)
-        }}
+        onChange={setColorTheme}
       />
     </SettingsRow>
   )
 }
 
 export function SettingsPreferencesView() {
-  const { toast, t, locale, setLocale, theme, streamWidth, setStreamWidth } =
-    useApp()
-
-  const { preferences, savePreference, resetPreference } =
-    useSettingsPreferences()
+  const {
+    t,
+    locale,
+    setLocale,
+    theme,
+    streamWidth,
+    setStreamWidth,
+    preferences,
+    updatePreferences,
+  } = useApp()
   const widthPreset =
     streamWidth === "full"
       ? "full"
@@ -231,14 +236,13 @@ export function SettingsPreferencesView() {
       id="settings-preferences-view"
       title={t.generalAppearance}
     >
-      <SettingsCard>
+      <SettingsCard title={t.settingsGeneral}>
         <PreferenceRow label={t.language}>
           <SegmentedControl
             ariaLabel={t.language}
             onChange={(next) => {
               if (next === locale) return
               setLocale(next)
-              showSettingsSaved(toast, dictionaryFor(next).saved)
             }}
             options={[
               { value: "zh-CN", label: dictionaryFor("zh-CN").languageName },
@@ -247,13 +251,26 @@ export function SettingsPreferencesView() {
             value={locale}
           />
         </PreferenceRow>
+        <PreferenceRow label={t.timeFormat} preference="timeFormat">
+          <SegmentedControl
+            ariaLabel={t.timeFormat}
+            value={preferences.timeFormat}
+            onChange={(timeFormat) => updatePreferences({ timeFormat })}
+            options={[
+              { value: "12h", label: t.timeFormat12h },
+              { value: "24h", label: t.timeFormat24h },
+            ]}
+          />
+        </PreferenceRow>
+        <CloseBehaviorRow />
+      </SettingsCard>
+      <SettingsCard title={t.settingsAppearance}>
         <PreferenceRow label={t.theme}>
           <SegmentedControl
             ariaLabel={t.theme}
             onChange={(next) => {
               if (next === theme.mode) return
               theme.setMode(next)
-              showSettingsSaved(toast, t.saved)
             }}
             options={[
               {
@@ -276,21 +293,11 @@ export function SettingsPreferencesView() {
           />
         </PreferenceRow>
         <ColorThemeRow />
-        <CloseBehaviorRow />
-      </SettingsCard>
-      <SettingsCard>
-        <PreferenceRow
-          label={t.uiDensity}
-          reset={
-            preferences.density !== DEFAULT_PREFERENCES.density
-              ? () => resetPreference("density")
-              : undefined
-          }
-        >
+        <PreferenceRow label={t.uiDensity} preference="density">
           <SegmentedControl
             ariaLabel={t.uiDensity}
             value={preferences.density}
-            onChange={(density) => savePreference("density", density)}
+            onChange={(density) => updatePreferences({ density })}
             options={[
               { value: "compact", label: t.densityCompact },
               { value: "default", label: t.densityDefault },
@@ -298,14 +305,7 @@ export function SettingsPreferencesView() {
             ]}
           />
         </PreferenceRow>
-        <PreferenceRow
-          label={t.monoFontSize}
-          reset={
-            preferences.monoFontSize !== DEFAULT_PREFERENCES.monoFontSize
-              ? () => resetPreference("monoFontSize")
-              : undefined
-          }
-        >
+        <PreferenceRow label={t.monoFontSize} preference="monoFontSize">
           <SegmentedControl
             ariaLabel={t.monoFontSize}
             value={String(preferences.monoFontSize)}
@@ -314,10 +314,9 @@ export function SettingsPreferencesView() {
               label: `${size}px`,
             }))}
             onChange={(value) =>
-              savePreference(
-                "monoFontSize",
-                Number(value) as typeof preferences.monoFontSize,
-              )
+              updatePreferences({
+                monoFontSize: Number(value) as typeof preferences.monoFontSize,
+              })
             }
           />
         </PreferenceRow>
@@ -325,10 +324,7 @@ export function SettingsPreferencesView() {
           label={t.readingWidth}
           reset={
             streamWidth !== STREAM_WIDTH_DEFAULT
-              ? () => {
-                  setStreamWidth(STREAM_WIDTH_DEFAULT)
-                  showSettingsSaved(toast, t.saved)
-                }
+              ? () => setStreamWidth(STREAM_WIDTH_DEFAULT)
               : undefined
           }
         >
@@ -348,7 +344,6 @@ export function SettingsPreferencesView() {
                     ? 1120
                     : STREAM_WIDTH_DEFAULT,
               )
-              showSettingsSaved(toast, t.saved)
             }}
             options={[
               { value: "standard", label: t.widthStandard },
@@ -361,29 +356,143 @@ export function SettingsPreferencesView() {
       </SettingsCard>
       <ChatPreferences />
       <NotificationPreferences />
+      <TerminalPreferences />
+      <KeyboardShortcuts />
     </SettingsPage>
   )
 }
+
 function ChatPreferences() {
-  const { t, client } = useApp()
-  const { preferences, savePreference, resetPreference } =
-    useSettingsPreferences()
+  const { t, preferences, updatePreferences } = useApp()
+  return (
+    <SettingsCard title={t.settingsChat}>
+      <PreferenceRow label={t.sendShortcut} preference="sendKey">
+        <SegmentedControl
+          ariaLabel={t.sendShortcut}
+          value={preferences.sendKey}
+          onChange={(sendKey) => updatePreferences({ sendKey })}
+          options={[
+            { value: "enter", label: t.sendKeyEnter },
+            { value: "mod-enter", label: t.sendKeyModEnter },
+          ]}
+        />
+      </PreferenceRow>
+      <PreferenceRow label={t.toolTraceDefault} preference="toolTraceDefault">
+        <SegmentedControl
+          ariaLabel={t.toolTraceDefault}
+          value={preferences.toolTraceDefault}
+          onChange={(toolTraceDefault) =>
+            updatePreferences({ toolTraceDefault })
+          }
+          options={[
+            { value: "collapsed", label: t.collapsed },
+            { value: "expanded", label: t.expanded },
+          ]}
+        />
+      </PreferenceRow>
+    </SettingsCard>
+  )
+}
+
+function TerminalPreferences() {
+  const { t, client, preferences, updatePreferences } = useApp()
   const shell = preferences.terminalShell
-  const [editing, setEditing] = useState(false)
-  const custom = editing || !["", "/bin/zsh", "/bin/bash"].includes(shell)
-  const [draft, setDraft] = useState(custom ? shell : "")
+  const [draft, setDraft] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
+  const custom =
+    draft !== null || !["", "/bin/zsh", "/bin/bash"].includes(shell)
+  const path = draft ?? shell
+  const dirty = path !== shell
+  const canSave =
+    dirty && path.trim() !== "" && path.trim() !== shell && !saving
+
+  function edit(next: string | null) {
+    setError("")
+    setDraft(next)
+  }
+
   async function save(terminalShell: string) {
-    setEditing(false)
-    setDraft(terminalShell)
-    if (terminalShell === shell) return
-    savePreference("terminalShell", terminalShell)
+    if (saving) return
+    if (terminalShell === shell) return edit(null)
+    setSaving(true)
+    setError("")
     try {
       await client.call("settings.patch", { defaultShell: terminalShell })
-    } catch {
-      // The local preference also works with daemons without settings.patch.
+      updatePreferences({ terminalShell })
+      setDraft(null)
+    } catch (error) {
+      setError(String(error))
+    } finally {
+      setSaving(false)
     }
   }
 
+  return (
+    <SettingsCard title={t.terminal}>
+      <PreferenceRow
+        label={t.terminalDefaultShell}
+        reset={custom || shell ? () => void save("") : undefined}
+        disabled={saving}
+        error={error}
+      >
+        <Select
+          ariaLabel={t.terminalDefaultShell}
+          value={custom ? "__custom__" : shell}
+          disabled={saving}
+          options={[
+            { value: "", label: t.shellSystemDefault },
+            { value: "/bin/zsh", label: "/bin/zsh" },
+            { value: "/bin/bash", label: "/bin/bash" },
+            { value: "__custom__", label: t.shellCustom },
+          ]}
+          onChange={(value) => {
+            if (value === "__custom__") edit("")
+            else void save(value)
+          }}
+        />
+      </PreferenceRow>
+      {custom && (
+        <SettingsRow layout="stacked" label={t.shellCustom}>
+          <Input
+            className="w-full font-mono"
+            aria-label={t.shellCustom}
+            placeholder={t.shellCustomPlaceholder}
+            value={path}
+            disabled={saving}
+            onChange={(e) => edit(e.target.value)}
+            onEnter={(e) => {
+              e.preventDefault()
+              if (canSave) void save(path.trim())
+            }}
+          />
+          {dirty && (
+            <div className="flex justify-end gap-2">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={saving}
+                onClick={() => edit(null)}
+              >
+                {t.cancel}
+              </Button>
+              <Button
+                size="sm"
+                disabled={!canSave}
+                onClick={() => void save(path.trim())}
+              >
+                {saving ? t.saving : t.save}
+              </Button>
+            </div>
+          )}
+        </SettingsRow>
+      )}
+    </SettingsCard>
+  )
+}
+
+function KeyboardShortcuts() {
+  const { t } = useApp()
   const shortcuts: Array<{ keys: string[]; label: string }> = [
     { keys: ["⌘", "K"], label: t.shortcutCommandMenu },
     { keys: ["1–9"], label: t.shortcutSelectOption },
@@ -392,115 +501,16 @@ function ChatPreferences() {
   ]
 
   return (
-    <>
-      {" "}
-      <SettingsCard title={t.settingsChat}>
-        <PreferenceRow
-          label={t.sendShortcut}
-          reset={
-            preferences.sendKey !== DEFAULT_PREFERENCES.sendKey
-              ? () => resetPreference("sendKey")
-              : undefined
-          }
-        >
-          <SegmentedControl
-            ariaLabel={t.sendShortcut}
-            value={preferences.sendKey}
-            onChange={(sendKey) => savePreference("sendKey", sendKey)}
-            options={[
-              { value: "enter", label: t.sendKeyEnter },
-              { value: "mod-enter", label: t.sendKeyModEnter },
-            ]}
+    <SettingsCard>
+      <details className="group">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 font-medium">
+          {t.shortcuts}
+          <ChevronRight
+            size={14}
+            aria-hidden
+            className="group-open:rotate-90"
           />
-        </PreferenceRow>
-        <PreferenceRow
-          label={t.toolTraceDefault}
-          reset={
-            preferences.toolTraceDefault !==
-            DEFAULT_PREFERENCES.toolTraceDefault
-              ? () => resetPreference("toolTraceDefault")
-              : undefined
-          }
-        >
-          <SegmentedControl
-            ariaLabel={t.toolTraceDefault}
-            value={preferences.toolTraceDefault}
-            onChange={(toolTraceDefault) =>
-              savePreference("toolTraceDefault", toolTraceDefault)
-            }
-            options={[
-              { value: "collapsed", label: t.collapsed },
-              { value: "expanded", label: t.expanded },
-            ]}
-          />
-        </PreferenceRow>
-        <PreferenceRow
-          label={t.timeFormat}
-          reset={
-            preferences.timeFormat !== DEFAULT_PREFERENCES.timeFormat
-              ? () => resetPreference("timeFormat")
-              : undefined
-          }
-        >
-          <SegmentedControl
-            ariaLabel={t.timeFormat}
-            value={preferences.timeFormat}
-            onChange={(timeFormat) => savePreference("timeFormat", timeFormat)}
-            options={[
-              { value: "12h", label: t.timeFormat12h },
-              { value: "24h", label: t.timeFormat24h },
-            ]}
-          />
-        </PreferenceRow>
-      </SettingsCard>
-      <SettingsCard>
-        <PreferenceRow
-          label={t.terminalDefaultShell}
-          reset={custom || shell ? () => void save("") : undefined}
-        >
-          <Select
-            ariaLabel={t.terminalDefaultShell}
-            value={custom ? "__custom__" : shell}
-            options={[
-              { value: "", label: t.shellSystemDefault },
-              { value: "/bin/zsh", label: "/bin/zsh" },
-              { value: "/bin/bash", label: "/bin/bash" },
-              { value: "__custom__", label: t.shellCustom },
-            ]}
-            onChange={(value) => {
-              if (value === "__custom__") {
-                setEditing(true)
-                setDraft("")
-              } else void save(value)
-            }}
-          />
-          {custom && (
-            <div className="flex w-full items-center gap-2">
-              <Input
-                className="flex-1 font-mono"
-                aria-label={t.shellCustom}
-                placeholder={t.shellCustomPlaceholder}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onEnter={(e) => {
-                  if (draft.trim()) {
-                    e.preventDefault()
-                    void save(draft.trim())
-                  }
-                }}
-              />
-              <Button
-                size="sm"
-                disabled={!draft.trim()}
-                onClick={() => void save(draft.trim())}
-              >
-                {t.save}
-              </Button>
-            </div>
-          )}
-        </PreferenceRow>
-      </SettingsCard>
-      <SettingsCard title={t.shortcuts}>
+        </summary>
         {shortcuts.map((entry) => (
           <SettingsRow key={entry.label} label={entry.label}>
             {entry.keys.map((key) => (
@@ -508,18 +518,18 @@ function ChatPreferences() {
             ))}
           </SettingsRow>
         ))}
-      </SettingsCard>
-    </>
+      </details>
+    </SettingsCard>
   )
 }
+
 function permissionStatus() {
   if (getDesktopBridge()?.notify) return null
   return typeof Notification === "undefined" ? null : Notification.permission
 }
 
 function NotificationPreferences() {
-  const { t } = useApp()
-  const { preferences, savePreference } = useSettingsPreferences()
+  const { t, preferences, updatePreferences } = useApp()
   const [permission, setPermission] = useState(permissionStatus)
   async function request() {
     if (permissionStatus() !== "default") {
@@ -534,78 +544,73 @@ function NotificationPreferences() {
   }
   const enabled = preferences.notificationsEnabled
   return (
-    <>
-      {" "}
-      <SettingsCard title={t.settingsNotifications}>
-        {permission && (
-          <div className="flex items-center justify-between gap-2 px-4 py-3">
-            <span
-              role="status"
-              className="rounded-full bg-tray px-2 py-1 text-xs text-ink-secondary"
-            >
-              {permission === "granted"
-                ? t.notificationPermissionGranted
-                : permission === "denied"
-                  ? t.notificationPermissionDenied
-                  : t.notificationPermissionDefault}
-            </span>
-            {permission === "default" && (
-              <Button variant="secondary" size="sm" onClick={request}>
-                {t.requestNotificationPermission}
-              </Button>
-            )}
-          </div>
-        )}
-        <PreferenceRow label={t.notificationsMaster}>
+    <SettingsCard title={t.settingsNotifications}>
+      {permission && permission !== "granted" && (
+        <div className="flex items-center justify-between gap-2 px-4 py-3">
+          <span
+            role="status"
+            className="rounded-full bg-tray px-2 py-1 text-xs text-ink-secondary"
+          >
+            {permission === "denied"
+              ? t.notificationPermissionDenied
+              : t.notificationPermissionDefault}
+          </span>
+          {permission === "default" && (
+            <Button variant="secondary" size="sm" onClick={request}>
+              {t.requestNotificationPermission}
+            </Button>
+          )}
+        </div>
+      )}
+      <PreferenceRow label={t.notificationsMaster}>
+        <Switch
+          ariaLabel={t.notificationsMaster}
+          checked={enabled}
+          onChange={(notificationsEnabled) => {
+            updatePreferences({ notificationsEnabled })
+            if (notificationsEnabled) void request()
+          }}
+        />
+      </PreferenceRow>
+      {(
+        ["notifyNeedsYou", "notifyTurnDone", "notifySubagentFail"] as const
+      ).map((key) => (
+        <PreferenceRow key={key} label={t[key]} disabled={!enabled}>
           <Switch
-            ariaLabel={t.notificationsMaster}
-            checked={enabled}
-            onChange={(notificationsEnabled) => {
-              savePreference("notificationsEnabled", notificationsEnabled)
-              if (notificationsEnabled) void request()
-            }}
+            ariaLabel={t[key]}
+            disabled={!enabled}
+            checked={preferences[key]}
+            onChange={(next) => updatePreferences({ [key]: next })}
           />
         </PreferenceRow>
-        {(
-          ["notifyNeedsYou", "notifyTurnDone", "notifySubagentFail"] as const
-        ).map((key) => (
-          <PreferenceRow key={key} label={t[key]} disabled={!enabled}>
-            <Switch
-              ariaLabel={t[key]}
-              disabled={!enabled}
-              checked={preferences[key]}
-              onChange={(next) => savePreference(key, next)}
-            />
-          </PreferenceRow>
-        ))}
-      </SettingsCard>
-      <SettingsCard>
+      ))}
+      {getDesktopBridge()?.setBadgeCount && (
         <PreferenceRow label={t.dockBadgeEnabled}>
           <Switch
             ariaLabel={t.dockBadgeEnabled}
             checked={preferences.dockBadgeEnabled}
-            onChange={(next) => savePreference("dockBadgeEnabled", next)}
+            onChange={(next) => updatePreferences({ dockBadgeEnabled: next })}
           />
         </PreferenceRow>
-        <PreferenceRow label={t.notificationSound}>
-          <Button
-            variant="secondary"
-            size="icon-sm"
-            aria-label={t.testSound}
-            title={t.testSound}
-            onClick={() => playNotificationChime("info")}
-          >
-            <Volume2 size={14} />
-          </Button>
-          <Switch
-            ariaLabel={t.notificationSound}
-            checked={preferences.notificationSound}
-            onChange={(notificationSound) =>
-              savePreference("notificationSound", notificationSound)
-            }
-          />
-        </PreferenceRow>
-      </SettingsCard>
-    </>
+      )}
+      <PreferenceRow label={t.notificationSound}>
+        <Button
+          variant="secondary"
+          size="icon-sm"
+          aria-label={t.testSound}
+          title={t.testSound}
+          onClick={() => playNotificationChime("info")}
+        >
+          <Volume2 size={14} />
+        </Button>
+        <Switch
+          ariaLabel={t.notificationSound}
+          checked={preferences.notificationSound}
+          onChange={(notificationSound) =>
+            updatePreferences({ notificationSound })
+          }
+        />
+      </PreferenceRow>
+    </SettingsCard>
   )
 }

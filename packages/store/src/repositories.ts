@@ -372,8 +372,9 @@ export class ThreadsRepo {
   constructor(private readonly store: HephStore) {}
 
   create(input: {
+    /** Isolated checkouts need the thread ID before Git runs outside the transaction. */
+    preallocatedThreadId?: string
     origin?: Thread["origin"]
-
     channelId: string
     workspaceId: string
     title?: string

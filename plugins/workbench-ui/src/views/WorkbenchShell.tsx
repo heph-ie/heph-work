@@ -39,6 +39,7 @@ import {
   readStoredInspectorWidth,
 } from "../components/ResizableInspector.js"
 import { RightEdgeChrome } from "../components/RightEdgeChrome.js"
+import { SettingsPage } from "../components/SettingsPage.js"
 import { SheetHeader } from "../components/SheetHeader.js"
 import { Sidebar } from "../components/Sidebar.js"
 import { SlotMount } from "../components/SlotMount.js"
@@ -60,7 +61,6 @@ import {
 } from "../lib/ui-lifecycles.js"
 import type { CommandItem } from "../primitives/CommandMenu.js"
 import { Toaster } from "../primitives/Toaster.js"
-
 import { createStore } from "../stores.js"
 import { ChannelThreadView } from "./ChannelThreadView.js"
 import { OnboardingView } from "./OnboardingView.js"
@@ -71,10 +71,7 @@ import {
   SettingsDaemonView,
 } from "./SettingsDaemonView.js"
 import { SettingsPluginsView } from "./SettingsPluginsView.js"
-import {
-  SettingsPage,
-  SettingsPreferencesView,
-} from "./SettingsPreferencesView.js"
+import { SettingsPreferencesView } from "./SettingsPreferencesView.js"
 import { SettingsWorkspacesView } from "./SettingsWorkspacesView.js"
 import { StartPageView } from "./StartPageView.js"
 
@@ -714,7 +711,23 @@ function ShellContent() {
               <SettingsPage
                 layout="wide"
                 id={`settings-plugin-panel-${settingsPanel.id}`}
-                title={settingsPanel.getLabel?.() ?? settingsPanel.title}
+                title={
+                  <span className="flex min-w-0 items-center gap-2">
+                    <button
+                      type="button"
+                      className="shrink-0 cursor-pointer text-ink-muted hover:text-ink-primary"
+                      onClick={() => navigate({ kind: "settings-plugins" })}
+                    >
+                      {t.pluginsMcp}
+                    </button>
+                    <span aria-hidden="true" className="text-ink-muted">
+                      /
+                    </span>
+                    <span className="truncate">
+                      {settingsPanel.getLabel?.() ?? settingsPanel.title}
+                    </span>
+                  </span>
+                }
               >
                 <SlotMount key={settingsPanel.id} mount={settingsPanel.mount} />
               </SettingsPage>

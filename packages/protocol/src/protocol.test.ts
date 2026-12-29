@@ -378,7 +378,7 @@ describe("@heph/protocol worktree & artifact entities", () => {
       id: "wt_1",
       workspaceId: "ws_1",
       repoPath: "/repos/demo",
-      path: "/repos/.heph/worktrees/wt_1",
+      path: "/tmp/home/worktrees/repos-0123456789ab/wt_1",
       branch: "heph/wt_1",
       status: "active",
     })

@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { writeFileAtomicSync } from "@heph/node-kit/fs"
+import {
+  DEFAULT_WORKTREE_BRANCH_PREFIX,
+  normalizeWorktreeBranchPrefix,
+} from "@heph/protocol"
 import { z } from "zod"
 
 export const StoredMcpServerSchema = z.object({
@@ -21,7 +25,10 @@ const preferences = z.strictObject({
   idleTimeoutMinutes: bounded(120),
   maxAutoHops: bounded(20),
   gateTimeoutMinutes: bounded(120),
-  worktreeBranchPrefix: z.string(),
+  worktreeBranchPrefix: z
+    .string()
+    .transform(normalizeWorktreeBranchPrefix)
+    .pipe(z.string("Invalid worktree branch prefix")),
   worktreeSetupPolicy: z.enum(["auto", "skip"]),
   defaultShell: z.string(),
 })
@@ -29,6 +36,9 @@ export const DaemonSettingsPatchSchema = preferences.partial()
 // Defaults belong on the complete settings only. A partial patch must
 // preserve an existing "skip" preference when another field changes.
 export const DaemonSettingsSchema = preferences.extend({
+  worktreeBranchPrefix: preferences.shape.worktreeBranchPrefix.catch(
+    DEFAULT_WORKTREE_BRANCH_PREFIX,
+  ),
   worktreeSetupPolicy: preferences.shape.worktreeSetupPolicy.default("auto"),
   mcpServers: z.array(StoredMcpServerSchema),
 })
@@ -37,7 +47,7 @@ export const DEFAULT_DAEMON_SETTINGS: DaemonSettings = {
   idleTimeoutMinutes: 3,
   maxAutoHops: 5,
   gateTimeoutMinutes: 10,
-  worktreeBranchPrefix: "heph/",
+  worktreeBranchPrefix: DEFAULT_WORKTREE_BRANCH_PREFIX,
   worktreeSetupPolicy: "auto",
   defaultShell: "",
   mcpServers: [],

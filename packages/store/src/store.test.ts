@@ -681,7 +681,7 @@ describe("@heph/store", () => {
     const wt = store.worktrees.create({
       workspaceId: ws.id,
       repoPath: ws.rootPath,
-      path: "/tmp/demo/.heph/worktrees/review",
+      path: "/tmp/home/worktrees/demo-0123456789ab/review",
       branch: "review",
     })
     const { id: threadId } = store.threads.create({
@@ -748,7 +748,7 @@ describe("@heph/store", () => {
     const wt = store.worktrees.create({
       workspaceId: ws.id,
       repoPath: "/tmp/demo/repo",
-      path: "/tmp/demo/.heph/worktrees/wt-bind",
+      path: "/tmp/home/worktrees/demo-0123456789ab/wt-bind",
       branch: "heph/thread_bind",
       baseRef: "0123456789abcdef0123456789abcdef01234567",
     })
@@ -769,14 +769,18 @@ describe("@heph/store", () => {
     })
     const bound = store.threads.bindWorktree(thread.id, wt.id)
     expect(bound.worktreeId).toBe(wt.id)
-    expect(bound.repoPath).toBe("/tmp/demo/.heph/worktrees/wt-bind")
+    expect(bound.repoPath).toBe("/tmp/home/worktrees/demo-0123456789ab/wt-bind")
     const reread = store.threads.get(thread.id)
     expect(reread?.worktreeId).toBe(wt.id)
-    expect(reread?.repoPath).toBe("/tmp/demo/.heph/worktrees/wt-bind")
+    expect(reread?.repoPath).toBe(
+      "/tmp/home/worktrees/demo-0123456789ab/wt-bind",
+    )
     store.worktrees.remove(wt.id)
     const after = store.threads.get(thread.id)
     expect(after?.worktreeId).toBeUndefined()
-    expect(after?.originCwd).toBe("/tmp/demo/.heph/worktrees/wt-bind")
+    expect(after?.originCwd).toBe(
+      "/tmp/home/worktrees/demo-0123456789ab/wt-bind",
+    )
     expect(after?.repoPath).toBe("/tmp/demo")
     expect(store.worktrees.get(wt.id)?.status).toBe("removed")
     expect(updates[0]).toEqual(bound)
@@ -801,7 +805,7 @@ describe("@heph/store", () => {
     const wt = store.worktrees.create({
       workspaceId: ws.id,
       repoPath: "/tmp/demo/repo",
-      path: "/tmp/demo/.heph/worktrees/wt-guard",
+      path: "/tmp/home/worktrees/demo-0123456789ab/wt-guard",
       branch: "heph/thread_guard",
     })
     const thread = store.threads.create({

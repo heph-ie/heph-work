@@ -50,13 +50,18 @@ interface Assessment {
   missingCapabilities?: string[]
   reason?: string
   recommendedSpec?: string
+  permissions?: string[]
 }
 
 interface CatalogEntry
   extends Partial<
-    Pick<HephCatalogEntry, "kind" | "nameZh" | "previewColors" | "ref" | "path">
+    Pick<
+      HephCatalogEntry,
+      "kind" | "author" | "nameZh" | "previewColors" | "ref" | "path"
+    >
   > {
   spec?: string
+  permissions?: string[]
   id: string
   name: string
   version?: string
@@ -402,34 +407,39 @@ function PluginCard({
       plugin.id === summary?.name ||
       (!entry.path && spec && plugin.source === spec),
   )
-  async function inspect(install = false) {
+  const permissions = assessment.permissions ?? entry.permissions
+  const canConfirm = expanded && inspection && level !== "unsupported"
+  async function inspect() {
     setPhase("checking")
     setError("")
     try {
-      const { ref, path } = entry
-      if (install && level === "supported" && (entry.spec || repo)) {
-        setPhase("installing")
-        if (entry.spec) await onInstall({ spec: entry.spec })
-        else if (repo) await onInstall({ repo, ref, path })
-        return
-      }
       const result =
         inspection ??
         (await client.call<Inspection>("plugin.inspectRemote", {
           id,
           npm,
           repo,
-          ref,
-          path,
+          ref: entry.ref,
+          path: entry.path,
         }))
       setExpanded(true)
       onInspect(result)
-      if (install && result.assessment.level !== "unsupported") {
-        const target = result.assessment.recommendedSpec
-        if (!target) throw new Error(t.requestFailed)
-        setPhase("installing")
-        await onInstall({ spec: target })
-      }
+    } catch (cause) {
+      setError(String(cause))
+    } finally {
+      setPhase(undefined)
+    }
+  }
+  async function install() {
+    if (!canConfirm || busy || blocked) return
+    setPhase("installing")
+    setError("")
+    try {
+      if (repo && !npm)
+        await onInstall({ repo, ref: entry.ref, path: entry.path })
+      else if (assessment.recommendedSpec)
+        await onInstall({ spec: assessment.recommendedSpec })
+      else throw new Error(t.requestFailed)
     } catch (cause) {
       setError(String(cause))
     } finally {
@@ -437,27 +447,32 @@ function PluginCard({
     }
   }
   return (
-    <SurfaceCard className="grid gap-2 p-4 text-[13px]">
+    <SurfaceCard className="grid min-w-0 gap-3 p-4 text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="font-semibold">
-          {locale === "zh-CN" ? (entry.nameZh ?? entry.name) : entry.name}
-        </h3>
-        <PluginKindBadge
-          kind={entry.kind}
-          previewColors={entry.previewColors}
-        />
-        <span className="text-xs text-ink-muted">
-          {[
-            summary?.version ?? entry.version,
-            entry.sourceName,
-            entry.downloads ? `↓ ${formatMetric(entry.downloads)}` : undefined,
-            entry.stars ? `★ ${formatMetric(entry.stars)}` : undefined,
-          ]
-            .filter(Boolean)
-            .join(" · ")}
-        </span>
-        <StatusBadge kind={kind[level]} label={label[level]} />
-        {verified && <StatusBadge kind="done" label={t.pluginVerified} />}
+        <div className="min-w-0 flex-[1_1_14rem]">
+          <div className="flex items-center gap-2">
+            <h3 className="truncate font-semibold">
+              {locale === "zh-CN" ? (entry.nameZh ?? entry.name) : entry.name}
+            </h3>
+            <PluginKindBadge
+              kind={entry.kind}
+              previewColors={entry.previewColors}
+            />
+          </div>
+          {description && (
+            <p className="truncate text-ink-secondary" title={description}>
+              {description}
+            </p>
+          )}
+          <p className="truncate text-xs text-ink-muted">
+            {[
+              entry.author ?? entry.sourceName,
+              summary?.version ?? entry.version,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        </div>
         <div className="ml-auto flex items-center gap-2">
           <Button
             size="sm"
@@ -475,29 +490,45 @@ function PluginCard({
           ) : plugin || entry.installed ? (
             <StatusBadge kind="done" label={t.installed} />
           ) : (
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={blocked || busy || !spec || level === "unsupported"}
-              onClick={() => void inspect(true)}
-            >
-              <span aria-live="polite">
-                {phase === "checking"
-                  ? t.pluginChecking
-                  : phase === "installing"
-                    ? t.pluginInstalling
-                    : t.install}
-              </span>
-            </Button>
+            !canConfirm && (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={blocked || busy || !spec || level === "unsupported"}
+                onClick={() => void inspect()}
+              >
+                <span aria-live="polite">
+                  {phase === "checking" ? t.pluginChecking : t.install}
+                </span>
+              </Button>
+            )
           )}
         </div>
       </div>
-      {description && <p className="text-ink-secondary">{description}</p>}
       {expanded && inspection && (
         <section
           aria-label={t.pluginDetails}
-          className="grid gap-1 border-t border-hairline pt-2"
+          className="grid min-w-0 gap-2 border-t-[0.5px] border-hairline pt-3 [overflow-wrap:anywhere]"
         >
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge kind={kind[level]} label={label[level]} />
+            {verified && <StatusBadge kind="done" label={t.pluginVerified} />}
+            <span className="text-xs text-ink-muted">
+              {[
+                entry.downloads
+                  ? `↓ ${formatMetric(entry.downloads)}`
+                  : undefined,
+                entry.stars ? `★ ${formatMetric(entry.stars)}` : undefined,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          </div>
+          {!!permissions?.length && (
+            <p>
+              {t.permissions} · <code>{permissions.join(", ")}</code>
+            </p>
+          )}
           <code>{summary?.name ?? id}</code>
           {repo && <p className="break-all">{repo}</p>}{" "}
           {spec && spec !== repo && (
@@ -528,19 +559,24 @@ function PluginCard({
               {warning}
             </p>
           ))}
+          {reason && <p className="text-ink-secondary">{reason}</p>}
+          {canConfirm && !plugin && !entry.installed && (
+            <Button
+              className="justify-self-end"
+              size="sm"
+              variant="primary"
+              disabled={busy || blocked}
+              onClick={() => void install()}
+            >
+              {phase === "installing"
+                ? t.pluginInstalling
+                : t.confirmPluginInstall}
+            </Button>
+          )}
         </section>
       )}
-
-      {reason && (
-        <p
-          className={
-            level === "unsupported"
-              ? "text-status-fail-fg"
-              : "text-ink-secondary"
-          }
-        >
-          {reason}
-        </p>
+      {!expanded && level === "unsupported" && (
+        <p className="text-status-fail-fg">{reason ?? label[level]}</p>
       )}
       {error && (
         <p role="alert" className="text-status-fail-fg">

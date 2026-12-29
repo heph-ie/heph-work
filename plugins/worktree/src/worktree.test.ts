@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -84,6 +85,7 @@ async function waitFor(probe: () => boolean, deadlineMs = 2000): Promise<void> {
 interface Harness {
   root: string
   repo: string
+  worktreesRoot: string
   workspaceId: string
   threadId: string
   baseSha: string
@@ -137,13 +139,14 @@ function createTestContext(root: string) {
     channelId: channel.id,
     workspaceId: workspace.id,
   })
+  const homeDir = tmpDir("heph-home-")
   const ctx = createHostContext({
     store,
     profile: "test",
-    homeDir: tmpDir("heph-home-"),
+    homeDir,
     profilesDir: writeProfilesDir("test", "plugins: {}\n"),
   })
-  return { ctx, store, effects, managerHolder, workspace, thread }
+  return { ctx, store, effects, managerHolder, workspace, thread, homeDir }
 }
 
 async function setup(config = {}): Promise<Harness> {
@@ -157,6 +160,7 @@ async function setup(config = {}): Promise<Harness> {
   return {
     root,
     repo,
+    worktreesRoot: path.join(realpathSync(built.homeDir), "worktrees"),
     workspaceId: built.workspace.id,
     threadId: built.thread.id,
     baseSha,
@@ -189,6 +193,10 @@ describe("@core/worktree", () => {
         title: "Review",
         baseRef,
       })
+    rpc.register({
+      method: "settings.get",
+      handler: () => ({ worktreeBranchPrefix: "feat/" }),
+    })
     const before = store.threads.listByChannel(channelId)
     await expect(isolate("f".repeat(40))).rejects.toThrow()
     expect(store.threads.listByChannel(channelId)).toEqual(before)
@@ -204,6 +212,8 @@ describe("@core/worktree", () => {
       permissionPolicyCeiling: "readonly",
     })
     expect(thread.id).not.toBe(source.id)
+    expect(path.basename(tree.path)).toBe(thread.id)
+    expect(tree.branch).toBe(`feat/${thread.id}`)
     expect(store.threads.get(source.id)?.worktreeId).toBeUndefined()
     expect((await git(tree.path, ["rev-parse", "HEAD"])).trim()).toBe(baseSha)
     expect(store.threads.listByChannel(channelId)).toHaveLength(
@@ -609,7 +619,9 @@ describe("@core/worktree", () => {
     expect(() => WorktreeSchema.parse(wt)).not.toThrow()
     expect(wt.status).toBe("active")
     expect(wt.repoPath).toBe(realpathSync(h.repo))
-    expect(wt.path).toBe(managedWorktreePath(realpathSync(h.root), h.threadId))
+    expect(wt.path).toBe(
+      managedWorktreePath(h.root, h.threadId, h.worktreesRoot),
+    )
     expect(wt.branch).toBe(`heph/${h.threadId}`)
     expect(wt.baseRef).toBe(h.baseSha)
     expect(existsSync(wt.path)).toBe(true)
@@ -620,12 +632,12 @@ describe("@core/worktree", () => {
       blockers: [],
       threadIds: [h.threadId],
     })
-    // Managed dir is invisible to `git status` without touching tracked files.
+    expect(existsSync(path.join(h.root, ".heph"))).toBe(false)
     const exclude = readFileSync(
       path.join(h.repo, ".git", "info", "exclude"),
       "utf8",
     )
-    expect(exclude).toContain(".heph/")
+    expect(exclude).not.toContain(".heph/")
     // B2: the pre-existing thread is bound to the new worktree.
     const bound = h.ctx.worktree.manager.store.threads.get(h.threadId)
     expect(bound?.worktreeId).toBe(wt.id)
@@ -761,12 +773,12 @@ describe("@core/worktree", () => {
         }),
       ),
     )
-    expect(readFileSync(exclude, "utf8")).toBe("personal\n.heph/\n")
+    expect(readFileSync(exclude, "utf8")).toBe("personal")
   })
 
   it("avoids a registered path whose checkout disappeared", async () => {
     const h = await setup()
-    const dir = managedWorktreePath(h.root, h.threadId)
+    const dir = managedWorktreePath(h.root, h.threadId, h.worktreesRoot)
     await git(h.repo, ["worktree", "add", "-b", "missing", dir])
     rmSync(dir, { recursive: true })
     const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
@@ -777,7 +789,7 @@ describe("@core/worktree", () => {
     "preserves %s provisioning collisions",
     async (mode) => {
       const h = await setup()
-      const dir = managedWorktreePath(h.root, h.threadId)
+      const dir = managedWorktreePath(h.root, h.threadId, h.worktreesRoot)
       if (mode === "foreign") mkdirSync(dir, { recursive: true })
       else
         await git(h.repo, ["worktree", "add", "-b", `heph/${h.threadId}`, dir])
@@ -795,12 +807,65 @@ describe("@core/worktree", () => {
     },
   )
 
+  it("uses canonical roots to separate similarly named repositories and rejects traversal", () => {
+    const storage = path.join(realpathSync(tmpDir("home-")), "worktrees")
+    const repo = () => {
+      const dir = path.join(realpathSync(tmpDir("repo-")), "My Project!")
+      mkdirSync(dir)
+      return dir
+    }
+    const first = repo()
+    const alias = path.join(tmpDir("aliases-"), "other")
+    symlinkSync(first, alias)
+    const expected = managedWorktreePath(first, "id", storage)
+    expect(path.relative(storage, expected)).toMatch(
+      /^My-Project-[a-f0-9]{12}[/\\]id$/,
+    )
+    expect(managedWorktreePath(alias, "id", storage)).toBe(expected)
+    expect(managedWorktreePath(repo(), "id", storage)).not.toBe(expected)
+    for (const id of ["", ".", "..", "../outside", "a\\b", "/id", "a/b"])
+      expect(() => managedWorktreePath(first, id, storage)).toThrow(/managed/)
+    expect(() =>
+      managedWorktreePath(first, "id", path.parse(storage).root),
+    ).toThrow(/managed/)
+    expect(() =>
+      managedWorktreePath(path.parse(storage).root, "id", storage),
+    ).toThrow(/managed/)
+    mkdirSync(storage)
+    symlinkSync(tmpDir("other-"), path.dirname(expected))
+    expect(() => managedWorktreePath(first, "id", storage)).toThrow(/managed/)
+  })
+
   it("rejects symlinked managed roots", async () => {
     const h = await setup()
-    symlinkSync(tmpDir("outside-"), path.join(h.root, ".heph"))
+    symlinkSync(tmpDir("outside-"), h.worktreesRoot)
     await expect(
       h.ctx.worktree.createForThread({ ...h, repoPath: h.repo }),
     ).rejects.toThrow(/managed/)
+  })
+
+  it("refuses inspection and forced removal through a replaced project directory", async () => {
+    const h = await setup()
+    const tree = await h.ctx.worktree.createForThread({
+      ...h,
+      repoPath: h.repo,
+    })
+    const project = path.dirname(tree.path)
+    const moved = `${project}-moved`
+    renameSync(project, moved)
+    symlinkSync(moved, project)
+    for (const target of [
+      { worktreeId: tree.id },
+      { workspaceId: h.workspaceId, threadId: h.threadId },
+    ])
+      await expect(
+        h.ctx.rpc.dispatch("worktree.inspect", target),
+      ).rejects.toThrow(/managed/)
+    await expect(
+      h.ctx.worktree.removeWorktree(tree.id, { force: true }),
+    ).rejects.toThrow(/managed/)
+    expect(h.ctx.store.worktrees.get(tree.id)?.status).toBe("active")
+    expect(existsSync(tree.path)).toBe(true)
   })
 
   it("registers durable removal, shares concurrent attempts and reports locked failures", async () => {
@@ -843,7 +908,7 @@ describe("@core/worktree", () => {
 
   it("preserves unverified paths on missing-row replay", async () => {
     const h = await setup()
-    const dir = managedWorktreePath(h.root, "unknown")
+    const dir = managedWorktreePath(h.root, "unknown", h.worktreesRoot)
     const file = tmpFile(dir, "draft", "keep")
     expect(
       await h.ctx.worktree.manager.cleanupWorktreeDisk({

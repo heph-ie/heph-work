@@ -9,16 +9,11 @@ import {
   SettingsRow,
   Switch,
 } from "@heph/ui"
-import {
-  ChevronRight,
-  Copy,
-  Download,
-  Loader2,
-  Plus,
-  RefreshCw,
-} from "lucide-react"
+import { ChevronRight, Plus, RefreshCw } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
+import { CopyButton } from "../components/CopyButton.js"
+import { SettingsPage } from "../components/SettingsPage.js"
 import {
   ACCESS_LEVELS,
   accessLevelLabel,
@@ -31,7 +26,6 @@ import { resolveDefaultPresetId } from "../lib/project-helpers.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import { AgentLaunchSettings, argsOf, Policy } from "./AgentLaunchSettings.js"
 import { AgentNativeConfig } from "./AgentNativeConfig.js"
-import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
 export interface Agent {
@@ -41,6 +35,7 @@ export interface Agent {
   enabled: boolean
   available: boolean
   channel: string
+  args?: string[]
   command?: string
   resolvedPath?: string
   overrideCommand?: string
@@ -91,7 +86,7 @@ function Dot({ tone }: { tone: string }) {
   )
 }
 export function SettingsAcpAgentsView() {
-  const { client, t, preferences, updatePreferences, toast } = useApp()
+  const { client, t, preferences, updatePreferences } = useApp()
   const [agents, setAgents] = useState<Agent[]>([])
   const [selected, select] = useState("")
   const [adding, setAdding] = useState(false)
@@ -102,6 +97,7 @@ export function SettingsAcpAgentsView() {
       setLoading(true)
       setError("")
       try {
+        // listAgentsConfig includes a fresh executable probe for every engine.
         const result = await client.call<Agent[]>("acp.listAgentsConfig")
         const list = Array.isArray(result) ? result : []
         setAgents(list)
@@ -126,7 +122,6 @@ export function SettingsAcpAgentsView() {
     : ""
   function setDefault(id: string) {
     updatePreferences({ defaultAgentPresetId: id })
-    showSettingsSaved(toast, t.saved)
   }
   return (
     <SettingsPage
@@ -137,8 +132,9 @@ export function SettingsAcpAgentsView() {
           <Button
             variant="secondary"
             size="icon-sm"
-            aria-label={t.refresh}
-            title={t.refresh}
+            data-testid="acp-reprobe-button"
+            aria-label={t.reprobe}
+            title={t.reprobe}
             disabled={loading}
             onClick={() => refresh()}
           >
@@ -156,54 +152,50 @@ export function SettingsAcpAgentsView() {
         </>
       }
     >
-      {error && (
-        <p role="alert" className="p-3 text-status-fail-fg">
-          {error}
-        </p>
-      )}
-      <section className="space-y-2">
-        <h2 className="font-medium text-sm">{t.defaultsSection}</h2>
-        <SettingsCard className="divide-y-[0.5px]">
-          <SettingsRow label={t.defaultAgentLabel}>
-            <Select
-              testId="default-agent-select"
-              ariaLabel={t.defaultAgentLabel}
-              value={defaultId}
-              disabled={!available.length}
-              placeholder={loading ? t.loading : t.noPresets}
-              onChange={setDefault}
-              options={available.map((a) => ({
-                value: a.id,
-                label: a.label,
-                icon: <AgentIcon agentId={a.id} size={16} />,
-              }))}
-            />
-          </SettingsRow>
-          <PermissionDefault />
-        </SettingsCard>
-      </section>
-      <section className="space-y-2">
-        <h2 className="font-medium text-sm">{t.installedAgents}</h2>
-        <SettingsCard className="divide-y-[0.5px]">
-          {agents.map((a) => (
-            <AgentRow
-              key={a.id}
-              agent={a}
-              expanded={selected === a.id}
-              select={select}
-              isDefault={defaultId === a.id}
-              setDefault={setDefault}
-              refresh={refresh}
-            />
-          ))}
-          {!agents.length && (
-            <p className="p-4 text-ink-secondary">
-              {loading ? t.loading : t.noPresets}
-            </p>
-          )}
-        </SettingsCard>
-      </section>
-      <AdvancedDefaults />
+      <SettingsCard title={t.defaultsSection}>
+        <SettingsRow label={t.defaultAgentLabel}>
+          <Select
+            testId="default-agent-select"
+            ariaLabel={t.defaultAgentLabel}
+            value={defaultId}
+            disabled={!available.length}
+            placeholder={
+              loading ? t.loading : error ? t.statusUnavailable : t.noPresets
+            }
+            onChange={setDefault}
+            options={available.map((a) => ({
+              value: a.id,
+              label: a.label,
+              icon: <AgentIcon agentId={a.id} size={16} />,
+            }))}
+          />
+        </SettingsRow>
+        <PermissionDefault />
+        <HostToolsDefault />
+      </SettingsCard>
+      <SettingsCard title={t.installedAgents}>
+        {error && (
+          <p role="alert" className="p-3 text-status-fail-fg">
+            {error}
+          </p>
+        )}
+        {agents.map((a) => (
+          <AgentRow
+            key={a.id}
+            agent={a}
+            expanded={selected === a.id}
+            select={select}
+            isDefault={defaultId === a.id}
+            setDefault={setDefault}
+            refresh={refresh}
+          />
+        ))}
+        {!error && !agents.length && (
+          <p className="p-4 text-ink-secondary">
+            {loading ? t.loading : t.noPresets}
+          </p>
+        )}
+      </SettingsCard>
       {adding && <AddAgent close={() => setAdding(false)} refresh={refresh} />}
     </SettingsPage>
   )
@@ -294,7 +286,7 @@ function AgentRow({
   setDefault: (id: string) => void
   refresh: Refresh
 }) {
-  const { client, t, toast } = useApp()
+  const { client, t } = useApp()
   const { id } = a
   const { busy, error, run } = useAction()
   const [output, setOutput] = useState("")
@@ -302,30 +294,26 @@ function AgentRow({
     agent: Agent
     exists: boolean
   }>()
-  const [report, setReport] = useState<Diagnosis>()
+  const [diagnosis, setDiagnosis] = useState<{
+    agent: Agent
+    report: Diagnosis
+  }>()
+  const report = diagnosis?.agent === a ? diagnosis.report : undefined
 
   const installHint = !a.available && a.installHint
-  async function copyHint(hint: string) {
-    try {
-      await navigator.clipboard.writeText(hint)
-      toast.show({ title: t.copied, tone: "done" })
-    } catch {
-      toast.show({ title: t.failed, tone: "fail" })
-    }
-  }
-
   const installButton = a.canInstall && (
     <Button
-      size={a.available ? "sm" : "icon-sm"}
-      aria-label={a.available ? undefined : t.install}
-      title={a.available ? undefined : t.install}
+      size="sm"
+      loading={busy === "install"}
       variant="secondary"
       disabled={!!busy}
+      aria-label={busy === "install" ? t.installingAgent : undefined}
       aria-live="polite"
       onClick={() =>
         run("install", async () => {
           select(id)
           setOutput("")
+          setDiagnosis(undefined)
           const result = await client.call<{
             command: string
             output: string
@@ -338,17 +326,7 @@ function AgentRow({
         })
       }
     >
-      {a.available ? (
-        busy === "install" ? (
-          t.installingAgent
-        ) : (
-          t.installAgent
-        )
-      ) : busy === "install" ? (
-        <Loader2 className="animate-spin" size={14} />
-      ) : (
-        <Download size={14} />
-      )}
+      {a.available ? t.installAgent : t.install}
     </Button>
   )
   return (
@@ -361,18 +339,18 @@ function AgentRow({
           onClick={() => select(expanded ? "" : id)}
           className="flex min-w-0 flex-1 items-center gap-3 text-left after:absolute after:inset-0"
         >
-          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-hairline bg-canvas/60">
+          <span className="flex size-7 shrink-0 items-center justify-center">
             <AgentIcon agentId={id} size={20} />
           </span>
-          <span className="min-w-0">
-            <span className="flex items-center gap-2">
+          <span className="flex min-w-0 flex-1 flex-col gap-1 @min-[32rem]/settings:flex-row @min-[32rem]/settings:items-center @min-[32rem]/settings:justify-between">
+            <span className="flex min-w-0 items-center gap-2">
               <span className="truncate font-medium text-[13.5px]">
                 {a.label}
               </span>
               {isDefault && (
                 <span
                   data-testid={`default-agent-badge-${id}`}
-                  className="rounded-full bg-subtle px-2 text-[11px] text-ink-secondary"
+                  className="shrink-0 rounded-full bg-subtle px-2 text-xs text-ink-secondary"
                 >
                   {t.defaultAgentBadge}
                 </span>
@@ -383,32 +361,34 @@ function AgentRow({
                 </span>
               )}
             </span>
-            <span className="flex items-center gap-1.5 text-xs text-ink-secondary">
+            <span className="flex shrink-0 items-center gap-1.5 text-xs text-ink-secondary">
               <Dot tone={!a.enabled ? "idle" : a.available ? "done" : "warn"} />
               <span className="truncate">
                 {!a.enabled
                   ? t.disabled
                   : a.available
-                    ? [t.cliReady, a.channel].filter(Boolean).join(" · ")
+                    ? t.cliReady
                     : t.notInstalled}
               </span>
             </span>
           </span>
         </button>
         <div className="relative flex items-center gap-3">
-          {!a.available && installButton}
-          <Switch
-            ariaLabel={`${a.label} · ${t.enabled}`}
-            checked={a.enabled}
-            disabled={!!busy}
-            onChange={(enabled) =>
-              run("toggle", async () => {
-                await client.call("acp.updateAgentConfig", { id, enabled })
-                showSettingsSaved(toast, t.saved)
-                await refresh()
-              })
-            }
-          />
+          {!a.available && installButton ? (
+            installButton
+          ) : (
+            <Switch
+              ariaLabel={`${a.label} · ${t.enabled}`}
+              checked={a.enabled}
+              disabled={!!busy}
+              onChange={(enabled) =>
+                run("toggle", async () => {
+                  await client.call("acp.updateAgentConfig", { id, enabled })
+                  await refresh()
+                })
+              }
+            />
+          )}
         </div>
         <ChevronRight
           aria-hidden
@@ -425,13 +405,35 @@ function AgentRow({
         <div className="grid grid-rows-[1fr] motion-safe:transition-[grid-template-rows] starting:grid-rows-[0fr]">
           <div className="overflow-hidden">
             <div className="space-y-4 border-hairline border-t-[0.5px] p-4">
-              <div className={row}>
-                {a.resolvedPath && a.resolvedPath !== a.command && (
-                  <code className="mr-auto break-all font-mono text-xs text-ink-secondary">
-                    {a.resolvedPath}
-                  </code>
+              <dl className="space-y-2 text-xs">
+                {a.resolvedPath && (
+                  <div className={row}>
+                    <dt className={muted}>{t.engineExecutable}</dt>
+                    <dd className="flex min-w-0 flex-1 items-center justify-end gap-1">
+                      <code className="break-all font-mono">
+                        {a.resolvedPath}
+                      </code>
+                      <CopyButton value={a.resolvedPath} label={t.copyPath} />
+                    </dd>
+                  </div>
                 )}
-                {a.enabled && !isDefault && (
+                <div className={row}>
+                  <dt className={muted}>{t.engineChannel}</dt>
+                  <dd className="ml-auto font-mono">
+                    {a.channel === "missing" ? t.cliMissing : a.channel}
+                  </dd>
+                </div>
+                {a.command && (
+                  <div className={row}>
+                    <dt className={muted}>{t.commandLabel}</dt>
+                    <dd className="ml-auto break-all font-mono">
+                      {[a.command, ...(a.args ?? [])].join(" ")}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+              <div className={row}>
+                {a.available && a.enabled && !isDefault && (
                   <Button
                     size="sm"
                     variant="secondary"
@@ -449,11 +451,12 @@ function AgentRow({
                   disabled={!!busy}
                   onClick={() =>
                     run("diagnose", async () => {
-                      setReport(
-                        await client.call<Diagnosis>("acp.diagnoseAgent", {
-                          id,
-                        }),
+                      setDiagnosis(undefined)
+                      const report = await client.call<Diagnosis>(
+                        "acp.diagnoseAgent",
+                        { id },
                       )
+                      setDiagnosis({ agent: a, report })
                     })
                   }
                 >
@@ -481,20 +484,12 @@ function AgentRow({
                   <code className="overflow-x-auto whitespace-nowrap font-mono text-xs text-ink-secondary">
                     {installHint}
                   </code>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label={t.copy}
-                    title={t.copy}
-                    onClick={() => copyHint(installHint)}
-                  >
-                    <Copy size={14} />
-                  </Button>
+                  <CopyButton value={installHint} label={t.copy} />
                 </div>
               )}
               {output && (
                 <details open className="text-xs">
-                  <summary>{t.installAgent}</summary>
+                  <summary>{t.engineInstallOutput}</summary>
                   <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">
                     {output}
                   </pre>
@@ -506,8 +501,16 @@ function AgentRow({
                     <div key={c.id} className={row}>
                       <Dot tone={c.status === "pass" ? "done" : c.status} />
                       <span className="sr-only">{c.status}</span>
-                      {c.label}
-                      <span className={muted}>{c.detail}</span>
+                      {c.id === "version"
+                        ? t.pluginVersionLabel
+                        : c.id === "binary"
+                          ? t.engineExecutable
+                          : c.id === "acp"
+                            ? t.engineHandshake
+                            : c.label}
+                      <span className="min-w-0 whitespace-pre-wrap break-all font-mono text-ink-secondary">
+                        {c.detail}
+                      </span>
                     </div>
                   ))}
                   <p>
@@ -542,14 +545,13 @@ function AgentRow({
 }
 
 function PermissionDefault() {
-  const { t, toast } = useApp()
+  const { t } = useApp()
   const [level, setLevel] = useState(readDefaultAccessLevel)
   const [confirm, setConfirm] = useState(false)
   function apply(next: typeof level) {
     writeDefaultAccessLevel(next)
     setLevel(next)
     setConfirm(false)
-    showSettingsSaved(toast, t.saved)
   }
   return (
     <SettingsRow label={t.defaultPermission}>
@@ -596,8 +598,8 @@ function PermissionDefault() {
     </SettingsRow>
   )
 }
-function AdvancedDefaults() {
-  const { t, toast } = useApp()
+function HostToolsDefault() {
+  const { t } = useApp()
   const [tools, setTools] = useState(readDefaultHostToolsPolicy)
   const toolsOptions = [
     { value: "agent", label: t.hostToolsAgent },
@@ -605,34 +607,20 @@ function AdvancedDefaults() {
   ] as const
 
   return (
-    <SettingsCard>
-      <details className="group">
-        <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 font-medium">
-          {t.advancedDefaults}
-          <ChevronRight
-            size={16}
-            className="text-ink-secondary transition-transform group-open:rotate-90"
-          />
-        </summary>
-        <div className="border-t-[0.5px] border-hairline">
-          <SettingsRow
-            label={t.defaultHostToolsPolicy}
-            description={t.hostToolsPolicyDesc}
-          >
-            <Select<HostToolsPolicy>
-              testId="default-host-tools-policy"
-              ariaLabel={t.defaultHostToolsPolicy}
-              options={toolsOptions}
-              value={tools}
-              onChange={(next) => {
-                writeDefaultHostToolsPolicy(next)
-                setTools(next)
-                showSettingsSaved(toast, t.saved)
-              }}
-            />
-          </SettingsRow>
-        </div>
-      </details>
-    </SettingsCard>
+    <SettingsRow
+      label={t.defaultHostToolsPolicy}
+      description={t.hostToolsPolicyDesc}
+    >
+      <Select<HostToolsPolicy>
+        testId="default-host-tools-policy"
+        ariaLabel={t.defaultHostToolsPolicy}
+        options={toolsOptions}
+        value={tools}
+        onChange={(next) => {
+          writeDefaultHostToolsPolicy(next)
+          setTools(next)
+        }}
+      />
+    </SettingsRow>
   )
 }

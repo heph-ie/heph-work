@@ -84,6 +84,48 @@ it("keeps unverified entries available by default and sorts filtered results", a
   expect(call).toHaveBeenCalledTimes(1)
 })
 
+it("opens the narrow inspector on selection, returns to the list and preserves failed MCP edits", async () => {
+  const call = vi.fn(async (method: string) => {
+    if (method === "plugin.list")
+      return [{ id: "widgets", name: "Widgets", enabled: true }]
+    if (method === "mcp.upsert") throw new Error("Server rejected")
+    return []
+  })
+  render(
+    <AppProvider
+      client={{ call } as unknown as DaemonRpcClient}
+      stores={createWorkbenchStores()}
+      initialLocale="en"
+    >
+      <SettingsPluginsView />
+    </AppProvider>,
+  )
+  const row = await screen.findByTestId("plugin-row-widgets")
+  const detail = screen.getByTestId("plugins-detail-panel")
+  expect(detail.classList.contains("hidden")).toBe(true)
+  expect(detail.classList.contains("@min-[42rem]:block")).toBe(true)
+  fireEvent.click(row)
+  expect(detail.classList.contains("hidden")).toBe(false)
+  expect(row.parentElement?.classList.contains("hidden")).toBe(true)
+  fireEvent.click(within(detail).getByRole("button", { name: "Back" }))
+  expect(row.parentElement?.classList.contains("hidden")).toBe(false)
+  expect(detail.classList.contains("hidden")).toBe(true)
+  fireEvent.click(screen.getByRole("tab", { name: "MCP Servers" }))
+  fireEvent.click(screen.getByTestId("add-mcp-server-button"))
+  const [id, command] = screen.getAllByRole("textbox")
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
+  fireEvent.change(id, { target: { value: "docs" } })
+  fireEvent.change(command, { target: { value: "docs-cli" } })
+  expect(fireEvent.keyDown(command, { key: "Enter", keyCode: 229 })).toBe(false)
+  expect(call).not.toHaveBeenCalledWith("mcp.upsert", expect.anything())
+  fireEvent.click(screen.getByRole("button", { name: "Save" }))
+  await screen.findByText(/Server rejected/)
+  expect(screen.getByDisplayValue("docs-cli")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+  expect(screen.queryByText(/Server rejected/)).toBeNull()
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
+})
+
 it("installs a catalog theme from its repository subdirectory without a restart", async () => {
   const source = { repo: "org/themes", ref: "v1", path: "plugins/paper" }
   const entry = {
@@ -97,6 +139,12 @@ it("installs a catalog theme from its repository subdirectory without a restart"
   let installed = false
   const call = vi.fn(async (method: string) => {
     if (method === "plugin.discover") return { entries: [entry] }
+    if (method === "plugin.inspectRemote")
+      return {
+        manifestSummary: {},
+        assessment: { ...entry.assessment, permissions: ["ui"] },
+        warnings: ["Cached manifest"],
+      }
     if (method === "plugin.install") {
       installed = true
       return { id: entry.id, requiresRestart: false }
@@ -131,7 +179,11 @@ it("installs a catalog theme from its repository subdirectory without a restart"
   ).toHaveLength(1)
   listThemes.mockClear()
   fireEvent.click(screen.getByRole("button", { name: "Install" }))
-  await screen.findByText("Installed")
+  await screen.findByText("Cached manifest")
+  expect(screen.getByText("ui")).toBeTruthy()
+  expect(installed).toBe(false)
+  fireEvent.click(screen.getByRole("button", { name: "Confirm install" }))
+  await waitFor(() => expect(installed).toBe(true))
   expect(call).toHaveBeenCalledWith("plugin.install", source)
   fireEvent.click(screen.getByRole("tab", { name: "Installed" }))
   const panel = await screen.findByTestId("plugins-detail-panel")
@@ -253,7 +305,7 @@ it("filters the catalog, inspects manifests on demand and installs the recommend
     "plugin.inspectRemote",
     expect.objectContaining({ id: "sample" }),
   )
-  fireEvent.click(screen.getByText("Install"))
+  fireEvent.click(screen.getByText("Confirm install"))
   await screen.findByText("Installing")
   installation.resolve()
   await screen.findByTestId("restart-daemon-button")
@@ -436,7 +488,19 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
   expect(cleanupItem).toHaveBeenCalledOnce()
   expect(screen.getByText("Main view")).toBeTruthy()
   fireEvent.click(screen.getByTestId("sidebar-settings-button"))
-  expect(screen.getAllByTestId(/^nav-settings-/)).toHaveLength(6)
+  expect(
+    screen.getAllByTestId(/^nav-settings-/).map((item) => item.textContent),
+  ).toEqual([
+    "Preferences",
+    "Projects & Worktrees",
+    "Agent Profiles",
+    "CLI Engines",
+    "Plugins & MCP",
+    "System",
+  ])
+  for (const name of ["Personal", "Workspace", "Extensions"]) {
+    expect(screen.getByRole("heading", { name, level: 3 })).toBeTruthy()
+  }
   fireEvent.click(screen.getByTestId("nav-settings-plugins"))
   expect(screen.getByText("Icon")).toBeTruthy()
   fireEvent.click(screen.getByText("Live label"))
@@ -445,6 +509,16 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
     panelId: "demo",
   })
   expect(screen.getByText("Panel body")).toBeTruthy()
+  expect(
+    screen.getByTestId("nav-settings-plugins").getAttribute("aria-current"),
+  ).toBe("page")
+  const breadcrumb = screen.getByRole("heading", {
+    name: /Plugins & MCP.*Live label/,
+  })
+  fireEvent.click(
+    within(breadcrumb).getByRole("button", { name: "Plugins & MCP" }),
+  )
+  expect(nav.route.getSnapshot()).toEqual({ kind: "settings-plugins" })
   fireEvent.click(screen.getByTestId("sidebar-back-button"))
   expect(cleanupPanel).toHaveBeenCalledOnce()
 })

@@ -219,8 +219,9 @@ describe("project config", () => {
       write(root, ".env", "local")
       write(root, ".worktreeinclude", ".env")
       const { store, input } = workspace(root)
-      const manager = new WorktreeManager(store, undefined, undefined, {
-        getSetupPolicy: () => policy,
+      const manager = new WorktreeManager(store, {
+        worktreesRoot: join(directory(), "worktrees"),
+        getSettings: async () => ({ worktreeSetupPolicy: policy }),
       })
       const wt = await manager.createForThread(input)
       const expected = [root, wt.path, "Test Project", wt.path, ""].join("\n")
@@ -266,7 +267,8 @@ describe("project config", () => {
     })
     const { store, input } = workspace(root)
     const warnings: string[] = []
-    const manager = new WorktreeManager(store, undefined, undefined, {
+    const manager = new WorktreeManager(store, {
+      worktreesRoot: join(directory(), "worktrees"),
       logger: (message) => warnings.push(message),
     })
     const wt = await manager.createForThread(input)
@@ -286,7 +288,8 @@ describe("project config", () => {
     })
     const { store, input } = workspace(root)
     const warnings: string[] = []
-    const manager = new WorktreeManager(store, undefined, undefined, {
+    const manager = new WorktreeManager(store, {
+      worktreesRoot: join(directory(), "worktrees"),
       logger: (message) => warnings.push(message),
     })
     const wt = await manager.createForThread(input)

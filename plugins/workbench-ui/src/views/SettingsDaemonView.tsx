@@ -7,11 +7,12 @@ import {
   SettingsRow,
   StatusBadge,
   type StatusKind,
-  SurfaceCard,
 } from "@heph/ui"
-import { Copy, RefreshCw, RotateCw } from "lucide-react"
-import { useCallback, useEffect, useState } from "react"
+import { ChevronRight, RefreshCw, RotateCw } from "lucide-react"
+import { type ReactNode, useCallback, useState } from "react"
 import { useApp } from "../app-context.js"
+import { CopyButton } from "../components/CopyButton.js"
+import { SettingsPage } from "../components/SettingsPage.js"
 import { useStore } from "../hooks.js"
 import { useAsyncResource } from "../lib/async-resource.js"
 import { getDesktopBridge } from "../lib/desktop.js"
@@ -19,7 +20,6 @@ import { isImeCompositionKey } from "../lib/ime.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import type { ConnectionState } from "../stores.js"
-import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
 export function SettingsDaemonView() {
@@ -66,72 +66,80 @@ export function SettingsDaemonView() {
   const badge = statusMeta(daemon.state)
 
   return (
-    <SettingsPage
-      layout="form"
-      id="settings-daemon-view"
-      title={t.system}
-      actions={
-        <Button
-          data-testid="settings-daemon-switch-button"
-          aria-expanded={switcherOpen}
-          onClick={() => setSwitcherOpen(!switcherOpen)}
-          size="sm"
-          variant="secondary"
+    <SettingsPage layout="form" id="settings-daemon-view" title={t.system}>
+      <SettingsCard title={t.daemonConnection}>
+        <SettingsRow
+          label={t.connectionStatus}
+          feedback={
+            daemon.missedEvents && (
+              <span role="status" className="text-status-warn-fg">
+                {t.missedEvents}
+              </span>
+            )
+          }
         >
-          {t.daemonSwitch}
-        </Button>
-      }
-    >
-      <SettingsCard title={t.daemon}>
-        <SettingsRow label={t.connectionStatus}>
           <span data-testid="daemon-status-badge">
             <StatusBadge kind={badge.kind} label={badge.label} />
           </span>
+        </SettingsRow>
+        {daemon.endpoint && (
+          <SettingsRow label={t.daemonName}>
+            <span className="break-all">
+              {daemon.endpoint.label ||
+                (URL.canParse(daemon.endpoint.url)
+                  ? new URL(daemon.endpoint.url).hostname
+                  : t.daemon)}
+            </span>
+          </SettingsRow>
+        )}
+        <SettingsRow label={t.endpointUrl}>
+          <span
+            className="max-w-[26rem] break-all font-mono text-[12px] text-ink-primary"
+            data-testid="daemon-endpoint-url"
+          >
+            {daemon.endpoint?.url ?? t.noEndpointConfigured}
+          </span>
+          {daemon.endpoint && <CopyButton value={daemon.endpoint.url} />}
+        </SettingsRow>
+        <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-3">
+          {error && (
+            <p role="alert" className="mr-auto break-all text-status-fail-fg">
+              {error}
+            </p>
+          )}
           <Button
             data-testid="restart-daemon-button"
             loading={restarting}
             disabled={restarting || daemon.state !== "online"}
             onClick={() => void restart()}
-            size="icon-sm"
-            aria-label={t.restartDaemon}
-            title={t.restartDaemon}
+            size="sm"
             variant="secondary"
           >
             <RotateCw size={14} />
+            {t.restartDaemon}
           </Button>
-        </SettingsRow>
-        {error && (
-          <p role="alert" className="p-3 text-status-fail-fg">
-            {error}
-          </p>
-        )}
-        {daemon.endpoint?.label ? (
-          <SettingsRow label={t.daemonLabel}>
-            <span className="text-[13px] font-medium text-ink-primary">
-              {daemon.endpoint.label}
-            </span>
-          </SettingsRow>
-        ) : null}
-        <SettingsRow label={t.endpointUrl}>
-          <span
-            className="truncate font-mono text-[12px] text-ink-primary"
-            data-testid="daemon-endpoint-url"
+          <Button
+            data-testid="settings-daemon-switch-button"
+            aria-expanded={switcherOpen}
+            onClick={() => setSwitcherOpen(!switcherOpen)}
+            disabled={restarting}
+            size="sm"
+            variant="secondary"
           >
-            {daemon.endpoint?.url ?? t.noEndpointConfigured}
-          </span>
-        </SettingsRow>
+            {t.daemonSwitch}
+          </Button>
+        </div>
         {switcherOpen && (
           <DaemonConnectionForm onSaved={() => setSwitcherOpen(false)} />
         )}
       </SettingsCard>
       <Guardrails key={daemon.endpoint?.url} />
-
-      <Diagnostics key={daemon.endpoint?.url} />
-      {daemon.missedEvents ? (
-        <div className="rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[12px] text-status-warn-fg">
-          {t.missedEvents}
-        </div>
-      ) : null}
+      <Storage key={`storage-${daemon.endpoint?.url}`} />
+      <SettingsCard title={t.daemonDiagnostics}>
+        <Disclosure label={t.daemonLogs} key={daemon.endpoint?.url}>
+          <LogBox />
+        </Disclosure>
+      </SettingsCard>
     </SettingsPage>
   )
 }
@@ -160,31 +168,93 @@ function size(bytes: number) {
     ["B", "KiB", "MiB", "GiB", "TiB"][unit]
   )
 }
-function Diagnostics() {
+function Disclosure({
+  label,
+  children,
+}: {
+  label: string
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <SettingsRow
+      layout="stacked"
+      label={
+        <Button
+          variant="ghost"
+          size="sm"
+          className="w-full justify-between"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          {label}
+          <ChevronRight size={14} className={open ? "rotate-90" : ""} />
+        </Button>
+      }
+    >
+      {open && <div className="grid min-w-0 gap-3">{children}</div>}
+    </SettingsRow>
+  )
+}
+
+function DataPaths() {
+  const { client, t } = useApp()
+  const paths = useAsyncResource(
+    useCallback(
+      () => client.call<{ homeDir: string; dbPath: string }>("daemon.info"),
+      [client],
+    ),
+  )
+  if (paths.status === "failed")
+    return <LoadFailure error={paths.error} retry={paths.refresh} />
+  if (!paths.data) return t.loading
+  return (
+    <>
+      {[
+        [t.homeDirectory, paths.data.homeDir],
+        [t.databasePath, paths.data.dbPath],
+      ].map(([label, path]) => (
+        <div key={label} className="flex items-center gap-2">
+          <div className="flex-1 min-w-0">
+            <div className="text-ink-secondary">{label}</div>
+            <code className="break-all">{path}</code>
+          </div>
+          <CopyButton value={path} label={t.copyPath} />
+        </div>
+      ))}
+    </>
+  )
+}
+
+function LoadFailure({
+  error,
+  retry,
+}: {
+  error: unknown
+  retry: () => Promise<void>
+}) {
+  const { t } = useApp()
+  return (
+    <div
+      role="alert"
+      className="flex items-center justify-between gap-2 px-4 py-3 text-status-fail-fg"
+    >
+      <span className="break-all">{String(error)}</span>
+      <Button size="sm" onClick={() => void retry()}>
+        {t.retry}
+      </Button>
+    </div>
+  )
+}
+
+function Storage() {
   const confirm = useDangerConfirm()
   const { client, t } = useApp()
-  const [paths, setPaths] = useState<{ homeDir: string; dbPath: string }>()
-  const [stats, setStats] = useState<Stats>()
+  const stats = useAsyncResource(
+    useCallback(() => client.call<Stats>("storage.stats"), [client]),
+  )
   const [feedback, setFeedback] = useState("")
   const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    let active = true
-    void client
-      .call<{ homeDir: string; dbPath: string }>("daemon.info")
-      .then((data) => {
-        if (active && data?.homeDir) setPaths(data)
-      })
-      .catch(() => {})
-    void client
-      .call<Stats>("storage.stats")
-      .then((data) => {
-        if (active && data?.dbBytes != null) setStats(data)
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [client])
   async function clear(all: boolean) {
     if (
       all &&
@@ -198,87 +268,69 @@ function Diagnostics() {
         { all },
       )
       setFeedback(t.storageFreed(size(freedBytes)))
-      setStats(await client.call<Stats>("storage.stats"))
+      await stats.refresh()
     } catch (error) {
       setFeedback(String(error))
     } finally {
       setBusy(false)
     }
   }
-  const card = "grid min-w-0 gap-3 p-4"
+  const data = stats.data
   return (
-    <>
-      {paths && (
-        <SurfaceCard className={card}>
-          <h2 className="font-semibold">{t.dataPaths}</h2>
-          {(
-            [
-              [t.homeDirectory, paths.homeDir],
-              [t.databasePath, paths.dbPath],
-            ] as const
-          ).map(([label, path]) => (
-            <div key={label} className="flex items-center gap-3">
-              <span>{label}</span>
-              <Input
-                readOnly
-                aria-label={label}
-                className="flex-1 font-mono"
-                value={path}
-              />
-              <Button
-                size="icon-sm"
-                aria-label={t.copy}
-                title={t.copy}
-                variant="ghost"
-                onClick={() => void navigator.clipboard.writeText(path)}
-              >
-                <Copy size={14} />
-              </Button>
-            </div>
-          ))}
-        </SurfaceCard>
+    <SettingsCard title={t.storageAndCache}>
+      {stats.status === "failed" && (
+        <LoadFailure error={stats.error} retry={stats.refresh} />
       )}
-      {stats && (
-        <SurfaceCard className={card}>
-          <h2 className="font-semibold">{t.storageAndCache}</h2>
-          {(
-            [
-              [t.databaseSize, stats.dbBytes],
-              [
-                `${t.attachmentsCache} (${t.filesChanged(stats.attachmentsCount)})`,
-                stats.attachmentsBytes,
-              ],
-              [
-                `${t.avatarsStorage} (${t.filesChanged(stats.avatarsCount)})`,
-                stats.avatarsBytes,
-              ],
-            ] as const
-          ).map(([label, bytes]) => (
-            <div key={label} className="flex justify-between">
-              {label}
-              <code>{size(bytes)}</code>
-            </div>
-          ))}
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" disabled={busy} onClick={() => void clear(false)}>
-              {t.clearOrphanAttachments}
-            </Button>
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={busy}
-              onClick={() => void clear(true)}
-            >
-              {t.clearAllAttachments}
-            </Button>
-            <span role="status">{feedback}</span>
-          </div>
-        </SurfaceCard>
+      {data?.dbBytes != null ? (
+        <>
+          <SettingsRow label={t.databaseSize}>
+            <code>{size(data.dbBytes)}</code>
+          </SettingsRow>
+          <SettingsRow
+            label={t.attachmentsCache}
+            description={t.filesChanged(data.attachmentsCount)}
+          >
+            <code>{size(data.attachmentsBytes)}</code>
+          </SettingsRow>
+          <SettingsRow
+            label={t.avatarsStorage}
+            description={t.filesChanged(data.avatarsCount)}
+          >
+            <code>{size(data.avatarsBytes)}</code>
+          </SettingsRow>
+        </>
+      ) : (
+        stats.status !== "failed" && (
+          <div className="px-4 py-3">{t.loading}</div>
+        )
       )}
-      <SurfaceCard className={card}>
-        <LogBox />
-      </SurfaceCard>
-    </>
+      <Disclosure label={t.dataPaths}>
+        <DataPaths />
+      </Disclosure>
+      {data?.dbBytes != null && (
+        <div className="flex flex-wrap justify-end items-center gap-2 px-4 py-3">
+          <span role="status" className="mr-auto break-all">
+            {feedback}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void clear(false)}
+          >
+            {t.clearOrphanAttachments}
+          </Button>
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={busy}
+            onClick={() => void clear(true)}
+          >
+            {t.clearAllAttachments}
+          </Button>
+        </div>
+      )}
+    </SettingsCard>
   )
 }
 function LogBox() {
@@ -300,7 +352,6 @@ function LogBox() {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto font-semibold">{t.daemonLogs}</h2>
         <SegmentedControl
           ariaLabel={t.daemonLogs}
           value={level}
@@ -491,7 +542,7 @@ const defaults = {
   gateTimeoutMinutes: 10,
 }
 function Guardrails() {
-  const { client, t, toast } = useApp()
+  const { client, t } = useApp()
   const settings = useAsyncResource(
     useCallback(async () => {
       const { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes } =
@@ -506,7 +557,9 @@ function Guardrails() {
     }, [client, t.requestFailed]),
   )
   const [draft, setValues] = useState<typeof defaults>()
-  const values = draft ?? settings.data ?? defaults
+  const [saved, setSaved] = useState<typeof defaults>()
+  const baseline = saved ?? settings.data ?? defaults
+  const values = draft ?? baseline
   const [feedback, setFeedback] = useState("")
   const [busy, setBusy] = useState(false)
   const disabled = busy || settings.status !== "ready"
@@ -515,9 +568,9 @@ function Guardrails() {
     setBusy(true)
     try {
       await client.call("settings.patch", next)
-      setValues(next)
+      setSaved(next)
+      setValues(undefined)
       setFeedback("")
-      showSettingsSaved(toast, t.saved)
     } catch (error) {
       setFeedback(String(error))
     } finally {
@@ -529,6 +582,7 @@ function Guardrails() {
     ["maxAutoHops", t.maxAutoHopsLabel, 5],
     ["gateTimeoutMinutes", t.gateTimeoutMinutes, 120],
   ] as const
+  const dirty = fields.some(([name]) => values[name] !== baseline[name])
   return (
     <SettingsCard title={t.runtimeGuardrails}>
       {fields.map(([name, label, max]) => (
@@ -536,6 +590,10 @@ function Guardrails() {
           <Input
             aria-label={label}
             type="number"
+            onKeyDown={(event) => {
+              if (isImeCompositionKey(event) && event.key === "Enter")
+                event.preventDefault()
+            }}
             min={1}
             max={max}
             disabled={disabled}
@@ -548,34 +606,58 @@ function Guardrails() {
           />
         </SettingsRow>
       ))}
-      <div className="flex items-center gap-2 px-4 py-3">
-        <Button
-          size="sm"
-          disabled={
-            disabled ||
-            fields.some(
-              ([key, , max]) =>
-                !Number.isInteger(values[key]) ||
-                values[key] < 1 ||
-                values[key] > max,
-            )
-          }
-          onClick={() => void save(values)}
-        >
-          {t.save}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={disabled}
-          onClick={() => void save(defaults)}
-        >
-          {t.resetDefault}
-        </Button>
-        <span role="status" className="text-xs text-ink-muted">
-          {settings.status === "failed" ? String(settings.error) : feedback}
-        </span>
-      </div>
+      {settings.status === "failed" && (
+        <LoadFailure error={settings.error} retry={settings.refresh} />
+      )}
+      {dirty && (
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+          {feedback && (
+            <span role="alert" className="w-full break-all text-status-fail-fg">
+              {feedback}
+            </span>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            className="mr-auto"
+            disabled={disabled}
+            onClick={() => {
+              setFeedback("")
+              setValues(defaults)
+            }}
+          >
+            {t.resetDefault}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={disabled}
+            onClick={() => {
+              setFeedback("")
+              setValues(undefined)
+            }}
+          >
+            {t.cancel}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            loading={busy}
+            disabled={
+              disabled ||
+              fields.some(
+                ([key, , max]) =>
+                  !Number.isInteger(values[key]) ||
+                  values[key] < 1 ||
+                  values[key] > max,
+              )
+            }
+            onClick={() => void save(values)}
+          >
+            {t.save}
+          </Button>
+        </div>
+      )}
     </SettingsCard>
   )
 }

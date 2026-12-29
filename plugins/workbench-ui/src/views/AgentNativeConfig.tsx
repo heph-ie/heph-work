@@ -1,7 +1,8 @@
 import { Button, Dialog, StatusBadge, Textarea } from "@heph/ui"
-import { Copy, FileCode, RefreshCw } from "lucide-react"
+import { FileCode, RefreshCw } from "lucide-react"
 import { useRef, useState } from "react"
 import { useApp } from "../app-context.js"
+import { CopyButton } from "../components/CopyButton.js"
 import { maskSensitiveConfig, secretMask } from "../lib/secret-mask.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
@@ -122,15 +123,7 @@ export function AgentNativeConfig({
             <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink-secondary">
               {path}
             </code>
-            <Button
-              size="icon-sm"
-              aria-label={t.copyPath}
-              title={t.copyPath}
-              variant="ghost"
-              onClick={() => copy(path)}
-            >
-              <Copy size={14} />
-            </Button>
+            <CopyButton value={path} label={t.copyPath} />
             <Button
               size="icon-sm"
               aria-label={t.reloadNativeConfig}
@@ -199,21 +192,19 @@ export function AgentNativeConfig({
                     setError("")
                   }}
                 >
-                  {t.nativeConfigHide}
+                  {draft === file.content ? t.nativeConfigHide : t.cancel}
                 </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  data-testid="save-native-config-button"
-                  disabled={
-                    !!busy ||
-                    draft === file.content ||
-                    draft.includes(secretMask)
-                  }
-                  onClick={() => save(draft)}
-                >
-                  {t.save}
-                </Button>
+                {draft !== file.content && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    data-testid="save-native-config-button"
+                    disabled={!!busy || draft.includes(secretMask)}
+                    onClick={() => save(draft)}
+                  >
+                    {t.save}
+                  </Button>
+                )}
               </div>
             </>
           )}

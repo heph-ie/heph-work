@@ -25,9 +25,7 @@ function normalize(raw: string) {
     .filter((p) => p && p !== ".")
   if (!parts.length || parts.some((p) => p === ".." || /^\.git[. ]*$/i.test(p)))
     return
-  const path = parts.join("/")
-  if (/^\.heph(?:\/worktrees(?:\/|$)|$)/i.test(path)) return
-  return path
+  return parts.join("/")
 }
 
 export function readWorktreeInclude(root: string) {

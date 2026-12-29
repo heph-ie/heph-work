@@ -2490,6 +2490,23 @@ describe("@heph/daemon persona & membership RPCs", () => {
     expect((await rpcCall(daemon, "skills.list")).error?.code).toBe(-32601)
   })
 
+  it("removes unused profiles and protects channel members", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId } = createGraph(daemon.store)
+    const [channel] = daemon.store.channels.listByWorkspace(workspaceId)
+    const lead = channel.leadAgentId
+    const blocked = await rpcCall(daemon, "agent.remove", { agentId: lead })
+    expect(blocked.error?.message).toContain("referenced")
+    expect(daemon.store.channels.get(channel.id)?.leadAgentId).toBe(lead)
+
+    const profile = (await rpc(daemon, "agent.create", {
+      name: "Disposable",
+      providerId: "codex",
+    })) as { id: string }
+    await rpc(daemon, "agent.remove", { agentId: profile.id })
+    expect(daemon.store.agents.get(profile.id)).toBeUndefined()
+  })
+
   it("round-trips global agents, persona lifecycle, workspace.update and channel membership", async () => {
     const daemon = await startTestDaemon()
     const { workspaceId } = createGraph(daemon.store)
@@ -3309,6 +3326,7 @@ describe("daemon commands and plugin discovery", () => {
         return Response.json({
           apiVersion: first ? 1 : 2,
           id: first ? entry.id : other.id,
+          permissions: ["ui"],
           name: entry.name,
           version: entry.version,
           kind: "theme",
@@ -3344,7 +3362,7 @@ describe("daemon commands and plugin discovery", () => {
         id: entry.id,
         repo: entry.repo,
       }),
-    ).toMatchObject({ assessment })
+    ).toMatchObject({ assessment: { ...assessment, permissions: ["ui"] } })
     expect(
       await rpc(daemon, "plugin.inspectRemote", { id: other.id }),
     ).toMatchObject({ assessment: { level: "unsupported" } })

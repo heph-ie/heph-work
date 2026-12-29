@@ -393,17 +393,39 @@ export function Sidebar({
       })
   }
 
-  const settingsEntries = [
+  const settingsGroups = [
     {
-      kind: "settings-preferences",
-      label: t.generalAppearance,
-      icon: SlidersHorizontal,
+      title: t.settingsPersonal,
+      entries: [
+        {
+          kind: "settings-preferences",
+          label: t.generalAppearance,
+          icon: SlidersHorizontal,
+        },
+      ],
     },
-    { kind: "settings-agents", label: t.agents, icon: Bot },
-    { kind: "settings-acp-agents", label: t.agentsPermissions, icon: Terminal },
-    { kind: "settings-workspaces", label: t.workspaces, icon: Folder },
-    { kind: "settings-plugins", label: t.pluginsMcp, icon: Blocks },
-    { kind: "settings-daemon", label: t.system, icon: Server },
+    {
+      title: t.settingsWorkspace,
+      entries: [
+        { kind: "settings-workspaces", label: t.workspaces, icon: Folder },
+        { kind: "settings-agents", label: t.agents, icon: Bot },
+        {
+          kind: "settings-acp-agents",
+          label: t.agentsPermissions,
+          icon: Terminal,
+        },
+      ],
+    },
+    {
+      title: t.settingsExtensions,
+      entries: [
+        { kind: "settings-plugins", label: t.pluginsMcp, icon: Blocks },
+      ],
+    },
+    {
+      title: null,
+      entries: [{ kind: "settings-daemon", label: t.system, icon: Server }],
+    },
   ] as const
   const macDesktop = isMacDesktop()
   return (
@@ -484,35 +506,47 @@ export function Sidebar({
         </div>
 
         {sidebarMode === "settings" ? (
-          <nav className="flex flex-col gap-0.5 pt-1">
-            {settingsEntries.map((entry) => {
-              const active =
-                route?.kind === entry.kind ||
-                (entry.kind === "settings-plugins" &&
-                  route?.kind === "settings-plugin-panel")
-              return (
-                <button
-                  className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
-                    active
-                      ? "bg-active font-medium text-ink-primary"
-                      : "text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
-                  }`}
-                  data-active={active}
-                  data-testid={`nav-${entry.kind}`}
-                  key={entry.kind}
-                  onClick={() => navigate({ kind: entry.kind })}
-                  type="button"
-                >
-                  <entry.icon
-                    aria-hidden
-                    className="shrink-0"
-                    size={16}
-                    strokeWidth={1.75}
-                  />
-                  <span className="truncate">{entry.label}</span>
-                </button>
-              )
-            })}
+          <nav className="flex min-h-0 flex-col gap-4 overflow-y-auto pt-2">
+            {settingsGroups.map(({ title, entries }) => (
+              <div key={entries[0].kind} className="flex flex-col gap-0.5">
+                {title ? (
+                  <h3 className="px-2.5 pb-1 text-xs font-medium text-ink-muted">
+                    {title}
+                  </h3>
+                ) : (
+                  <hr className="mx-2 mb-2 border-t-[0.5px] border-hairline" />
+                )}
+                {entries.map((entry) => {
+                  const active =
+                    route?.kind === entry.kind ||
+                    (entry.kind === "settings-plugins" &&
+                      route?.kind === "settings-plugin-panel")
+                  return (
+                    <button
+                      className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
+                        active
+                          ? "bg-active font-medium text-ink-primary"
+                          : "text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
+                      }`}
+                      data-active={active}
+                      aria-current={active ? "page" : undefined}
+                      data-testid={`nav-${entry.kind}`}
+                      key={entry.kind}
+                      onClick={() => navigate({ kind: entry.kind })}
+                      type="button"
+                    >
+                      <entry.icon
+                        aria-hidden
+                        className="shrink-0"
+                        size={16}
+                        strokeWidth={1.75}
+                      />
+                      <span className="truncate">{entry.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            ))}
           </nav>
         ) : (
           <>

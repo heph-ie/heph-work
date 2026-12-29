@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs"
+import { join } from "node:path"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.artifacts` are known on the host context.
 import type { HostContext } from "@heph/kernel"
@@ -61,28 +63,31 @@ export class WorktreeService extends Service {
   constructor(ctx: Context, config: WorktreePluginConfig = {}) {
     super(ctx, "worktree")
     const host = ctx as HostContext
-    this.manager = new WorktreeManager(
-      host.store,
-      host.locks,
-      config.maxFileBytes,
-      {
-        getTerminals: async () => {
-          if (!host.rpc.has("pty.list")) return []
-          return z
-            .array(z.object({ ptyId: z.string(), cwd: z.string() }))
-            .parse(await host.rpc.dispatch("pty.list", {}))
-        },
-        getSetupPolicy: async () => {
-          if (!host.rpc.has("settings.get")) return "auto"
-          const settings = await host.rpc.dispatch("settings.get", {})
-          return z
-            .object({
-              worktreeSetupPolicy: z.enum(["auto", "skip"]).default("auto"),
-            })
-            .parse(settings).worktreeSetupPolicy
-        },
+    const worktreesRoot =
+      config.worktreesRoot ??
+      (host.homeDir && join(realpathSync(host.homeDir), "worktrees"))
+    if (!worktreesRoot) throw new Error("Missing worktree storage root")
+    this.manager = new WorktreeManager(host.store, {
+      worktreesRoot,
+      locks: host.locks,
+      maxFileBytes: config.maxFileBytes,
+      getTerminals: async () => {
+        if (!host.rpc.has("pty.list")) return []
+        return z
+          .array(z.object({ ptyId: z.string(), cwd: z.string() }))
+          .parse(await host.rpc.dispatch("pty.list", {}))
       },
-    )
+      getSettings: async () => {
+        if (!host.rpc.has("settings.get")) return {}
+        const settings = await host.rpc.dispatch("settings.get", {})
+        return z
+          .object({
+            worktreeBranchPrefix: z.string().optional(),
+            worktreeSetupPolicy: z.enum(["auto", "skip"]).default("auto"),
+          })
+          .parse(settings)
+      },
+    })
     registerInspection(host, this.manager)
     const projectInput = z.object({ workspaceId: z.string().min(1) })
     host.rpc.register({
@@ -242,6 +247,7 @@ export class WorktreeService extends Service {
 }
 
 export interface WorktreePluginConfig {
+  worktreesRoot?: string
   /** Checkpoint limit in bytes, capped at 5 MiB. */
   maxFileBytes?: number
 }
