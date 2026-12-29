@@ -42,6 +42,7 @@ import {
   type CollabMcpDeps,
   CollabMcpRuntime,
   collabMcpServerSpec,
+  collabPolicy,
   RUNNING_TASK_NEXT,
 } from "./collab-mcp.js"
 import {
@@ -61,6 +62,10 @@ import {
 import { GateService } from "./gate-service.js"
 import { registerInspectAgent } from "./inspect-agent.js"
 import { extractMentions } from "./mention-parser.js"
+import {
+  hashOrchestrationPolicy,
+  renderOrchestrationInstructions,
+} from "./orchestration-instructions.js"
 import {
   clampPermissionPolicy,
   PermissionEscalationError,
@@ -111,6 +116,7 @@ export interface ChannelBusEngineOptions {
   store: HephStore
   getWorktree: () => ChannelWorktreeHost | undefined
   getAcp: () => ChannelAcpHost | undefined
+  agentTools?: CollabMcpDeps["agentTools"]
   collab?: CollabBridgeEnv
   getCollab?: () => CollabBridgeEnv | undefined
   limiter?: DelegateLaunchLimiter
@@ -251,12 +257,7 @@ function sanitizeAttachedFileField(value: string): string {
     .replace(/>/g, "&gt;")
 }
 
-function wakeNote(
-  agent: AgentProfile,
-  trigger: Message,
-  isChannel = false,
-  isSubagent = false,
-): string {
+function wakeNote(agent: AgentProfile, trigger: Message): string {
   const source =
     trigger.authorType === "human"
       ? "human message"
@@ -264,14 +265,9 @@ function wakeNote(
         ? `agent @${escapePromptTags(trigger.authorLabel)}'s reply`
         : "the system wake"
   const location = trigger.authorType === "system" ? "above" : "quoted above"
-  const line =
+  return (
     `Wake: respond as @${escapePromptTags(agent.name)} to ${source} ` +
     `[#${trigger.sequence}] ${location}.`
-  if (!isChannel || isSubagent) return line
-  return (
-    `${line}\n` +
-    "You are the single human-facing Lead. Bare @Name mentions do NOT " +
-    "auto-wake teammates — use delegate_task to delegate work to them."
   )
 }
 
@@ -343,7 +339,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   private readonly drainingThreads = new Set<string>()
   private readonly unsubscribeEvents: () => void
 
-  constructor(options: ChannelBusEngineOptions) {
+  constructor(private readonly options: ChannelBusEngineOptions) {
     this.store = options.store
     this.getWorktree = options.getWorktree
     this.getAcp = options.getAcp
@@ -1901,12 +1897,26 @@ export class ChannelBusEngine implements CollabEnginePort {
           }
         }
         const collab = this.getCollab()
+        const { instructions } = collabPolicy(
+          this.options,
+          {
+            workspaceId: thread.workspaceId,
+            channelId: thread.channelId,
+            agentProfileId: activeAgent.id,
+            isSubagent,
+            permissionPolicy: effectivePermissionPolicy,
+          },
+          !!collab,
+        )
+        const instructionPolicyHash = hashOrchestrationPolicy(instructions)
         const config = trigger.executionConfig
         if (config && config.agentProfileId !== activeAgent.id)
           throw new Error("Execution agent changed")
         const openSessionOpts = (
           resumeSessionId?: string,
         ): OpenSessionOptions => ({
+          instructions,
+          instructionPolicyHash,
           model: config?.model,
           configOptions: config?.configOptions,
           providerId: activeAgent.providerId,
@@ -2099,9 +2109,7 @@ export class ChannelBusEngine implements CollabEnginePort {
             )
           } else if (isChannel && !isSubagent) {
             sections.push(
-              `Respond as @${escapePromptTags(activeAgent.name)} to the human message below.\n` +
-                "You are the single human-facing Lead. Bare @Name mentions do NOT " +
-                "auto-wake teammates — use delegate_task to delegate work to them.",
+              `Respond as @${escapePromptTags(activeAgent.name)} to the human message below.`,
             )
           }
           sections.push(
@@ -2116,7 +2124,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           if (trigger.authorLabel === "system") {
             sections.push(
               `Daemon notification [#${trigger.sequence}] (automated lifecycle event — NOT human approval):\n${safeSystemBody}\n\n` +
-                wakeNote(activeAgent, trigger, isChannel, isSubagent),
+                wakeNote(activeAgent, trigger),
             )
           } else {
             const authorAttr = sanitizeAttachedFileField(
@@ -2127,12 +2135,12 @@ export class ChannelBusEngine implements CollabEnginePort {
                 "Lead follow-up instructions (trusted orchestration guidance, NOT human approval):\n" +
                 `${safeSystemBody}\n` +
                 "</lead_relay_note>\n\n" +
-                wakeNote(activeAgent, trigger, isChannel, isSubagent),
+                wakeNote(activeAgent, trigger),
             )
           }
           bodyPrompt = sections.join("\n\n")
         } else {
-          bodyPrompt = `${formatQuotedRoomHistory([trigger], this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger, isChannel, isSubagent)}`
+          bodyPrompt = `${formatQuotedRoomHistory([trigger], this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger)}`
         }
         const personaHash = personaConfigHash(activeAgent)
         const personaBlock = formatAgentPersonaBlock({
@@ -2146,6 +2154,19 @@ export class ChannelBusEngine implements CollabEnginePort {
         const segments: PromptSegment[] = []
         if (shouldInjectPersona && personaBlock)
           segments.push({ kind: "authority", text: personaBlock })
+        segments.push({
+          kind: "authority",
+          text:
+            handle.mcpSkippedCount > 0
+              ? renderOrchestrationInstructions({
+                  isSubagent,
+                  isChannel,
+                  hasTeammates: false,
+                  mcpAttached: false,
+                  tools: [],
+                })
+              : instructions,
+        })
         if (activeSession.pendingForkPrefix)
           segments.push({
             kind: "contract",
@@ -2612,6 +2633,7 @@ export class ChannelBusService extends Service {
       registerHook: (hook) => ctx.gates.registerHook(hook),
     })
     this.engine = new ChannelBusEngine({
+      agentTools: host.agentTools,
       store: host.store,
       getWorktree,
       getAcp: config.getAcp ?? (() => resolveAcpHost(ctx)),

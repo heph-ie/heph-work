@@ -27,6 +27,8 @@ const scenario = arg("scenario", "default")
 const permissionIntent = arg("permission-intent", "edit")
 const supportsMcp = arg("supports-mcp", "true") === "true"
 const supportsFork = arg("supports-fork", "false") === "true"
+const sessionLog = arg("session-log", "")
+const supportsAppend = arg("supports-append", "false") === "true"
 const mcpLog = arg("mcp-log", "")
 const promptLog = arg("prompt-log", "")
 const forkLog = arg("fork-log", "")
@@ -87,12 +89,28 @@ rl.on("line", (line) => {
     pendingResponses.delete(msg.id)
     return
   }
+  if (sessionLog && ["session/new", "session/load"].includes(msg.method)) {
+    const { _meta, mcpServers } = msg.params
+    writeFileSync(
+      sessionLog,
+      JSON.stringify({
+        method: msg.method,
+        appendMatches:
+          _meta?.antigravity?.systemPrompt?.append === "test instructions",
+        hasMeta: !!_meta?.antigravity,
+        servers: mcpServers.map(({ name, _meta }) => ({ name, _meta })),
+      }),
+    )
+  }
   switch (msg.method) {
     case "initialize":
       respond(msg.id, {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: true,
+          ...(supportsAppend
+            ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+            : {}),
           promptCapabilities: {
             image: true,
             audio: false,

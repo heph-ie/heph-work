@@ -249,6 +249,12 @@ function prepared<T extends z.ZodType>(
   return { ...input(schema), ...callbacks }
 }
 
+const routing = {
+  intent: "automations",
+  guidance:
+    "Use automation_* to inspect, create, or edit persistent scheduled/recurring workspace work; never substitute native cron, wakeups, polling, or shell loops.",
+}
+
 export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
   async function validateAgent(workspaceId: string, id: string) {
     const agents = (await ctx.rpc.dispatch("agent.list", {
@@ -265,7 +271,7 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     defineAgentTool({
       name: "automation_list",
       description:
-        "List automations in this workspace without prompts or shell commands.",
+        "Find existing Heph Work automations before scheduling or changing persistent work. Omits prompts and shell commands.",
       risk: "read",
       roleScope: "lead",
       ...input(list),
@@ -282,9 +288,10 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     defineAgentTool({
       name: "automation_create",
       description:
-        "Create a manual, UTC interval or recurring cron automation in this workspace. Optional precheckCommand runs in a shell before scheduled runs.",
+        "Schedule persistent future or recurring work in Heph Work. Use instead of native cron, wakeups, polling or shell loops. Supports manual, UTC interval and recurring cron triggers. Optional precheckCommand runs in a shell before scheduled runs.",
       risk: "confirm",
       roleScope: "lead",
+      routing,
       ...prepared(create, async (raw, caller) => {
         const { workspaceId } = workspace.parse(caller)
         const data = fields(create.parse(raw), workspaceId)
@@ -327,9 +334,10 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     defineAgentTool({
       name: "automation_update",
       description:
-        "Edit an existing workspace automation by id. Omitted fields stay unchanged. Set model or configOptions to null for defaults. configOptions replaces the entire map.",
+        "Change a persistent workspace automation’s schedule, model or execution options by id without creating a duplicate. Omitted fields stay unchanged. Set model or configOptions to null for defaults. configOptions replaces the entire map.",
       risk: "confirm",
       roleScope: "lead",
+      routing,
       ...prepared(update, async (raw, caller) => {
         const { workspaceId } = workspace.parse(caller)
         const { id, patch } = update.parse(raw)
@@ -351,9 +359,11 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
   ctx.agentTools.register(
     defineAgentTool({
       name: "automation_toggle",
-      description: "Enable or disable an automation in this workspace by id.",
+      description:
+        "Pause or resume a persistent Heph Work automation by id while preserving its schedule.",
       risk: "confirm",
       roleScope: "lead",
+      routing,
       ...prepared(toggle, async (raw, caller) => {
         const { workspaceId } = workspace.parse(caller)
         const { id, enabled } = raw
@@ -372,9 +382,10 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     defineAgentTool({
       name: "automation_run_now",
       description:
-        "Run a workspace automation immediately, bypassing scheduled prechecks.",
+        "Run an existing Heph Work automation only when immediate execution is requested. Bypasses scheduled prechecks.",
       risk: "confirm",
       roleScope: "lead",
+      routing,
       ...prepared(byId, async (raw, caller) => {
         const { workspaceId } = workspace.parse(caller)
         const item = await ops.get(raw.id, workspaceId)

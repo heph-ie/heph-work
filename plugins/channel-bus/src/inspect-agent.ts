@@ -13,7 +13,7 @@ export function registerInspectAgent(ctx: HostContext) {
     defineAgentTool({
       name: "inspect_agent",
       description:
-        "List workspace agents including yourself and inspect available models and reasoning options for an agent (defaults to self). Pass model to probe its options.",
+        "Inspect supported models and reasoning options before setting explicit execution configuration. Lists workspace agents and defaults to self. Pass model to probe its options.",
       risk: "read",
       roleScope: "all",
       inputJsonSchema: z.toJSONSchema(input, { io: "input" }),

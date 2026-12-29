@@ -123,11 +123,51 @@ async function gates() {
   ).gates
 }
 
+function discover(caller: ReturnType<typeof identity>) {
+  return daemon.rpc<{
+    tools: { name: string; description: string }[]
+    instructions: string
+  }>("collab.listTools", caller)
+}
+
+test("lead and delegated child discover role-specific orchestration instructions", async () => {
+  const lead = await discover(identity("lead"))
+  expect(lead.instructions).toContain("heph-collab")
+  expect(lead.instructions).toContain("automation_*")
+  expect(lead.instructions).toContain("delegate_task")
+  expect(
+    lead.tools.find((t) => t.name === "automation_create")?.description,
+  ).toMatch(/^Schedule persistent future or recurring work in Heph Work\./)
+
+  await startTurn()
+  const { childThreadId } = await invoke<{ childThreadId: string }>(
+    "delegate_task",
+    {
+      targetAgent: "reader",
+      task: "Review changelog",
+      isolation: "shared",
+      mode: "async",
+    },
+  )
+  const child = await discover({
+    threadId: childThreadId,
+    agentProfileId: seed.agentIds.reader,
+  })
+  expect(child.instructions).toContain("heph-collab")
+  expect(child.instructions).toContain("ask_human_gate")
+  expect(child.instructions).not.toMatch(/automation_|delegate_task/)
+  expect(
+    child.tools.find((t) => t.name === "ask_human_gate")?.description,
+  ).toMatch(/^Request a recorded human decision before proceeding\./)
+  expect(child.tools.map((t) => t.name)).toContain("ask_parent")
+  expect(
+    child.tools.some((t) => /^(automation_|delegate_task)/.test(t.name)),
+  ).toBe(false)
+})
+
 test("lead discovers bundled tools and readonly cannot discover or invoke mutations", async () => {
   const names = async (name: string) =>
-    (
-      await daemon.rpc<{ name: string }[]>("collab.listTools", identity(name))
-    ).map((t) => t.name)
+    (await discover(identity(name))).tools.map((t) => t.name)
   const reads = [
     "todo_list",
     "todo_get",
@@ -157,6 +197,9 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
   expect(lead).toEqual(expect.arrayContaining([...reads, ...mutations]))
   expect(await names("reader")).toEqual(
     lead.filter((tool) => !mutations.includes(tool)),
+  )
+  expect((await discover(identity("reader"))).instructions).not.toMatch(
+    /automation_\*|todo_\*/,
   )
   await startTurn("reader")
   expect(await invoke("todo_list", {}, "reader")).toEqual([])

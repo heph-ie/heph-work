@@ -521,6 +521,80 @@ describe("@core/acp-runtime", () => {
     ).toBe(false)
   })
 
+  it.each([
+    ["antigravity", true],
+    ["antigravity", false],
+    ["claude-code", true],
+    ["codex", true],
+    ["opencode", true],
+  ] as const)(
+    "scopes session metadata to %s (append support %s)",
+    async (providerId, supportsAppend) => {
+      const rig = await buildRig()
+      const log = path.join(rig.homeDir, "session.json")
+      const svc = makeService(
+        rig,
+        {
+          [providerId]: mockOverrides([
+            "--session-log",
+            log,
+            "--supports-append",
+            String(supportsAppend),
+          ]).mock,
+        },
+        { idleTimeoutMs: 10000 },
+      )
+      const options = {
+        providerId,
+        cwd: rig.cwd,
+        permissionPolicy: "ask" as const,
+        store: rig.store,
+        threadId: rig.threadId,
+        agentProfileId: rig.agentProfileId,
+        instructions: "test instructions",
+        instructionPolicyHash: "first",
+        mcpServers: [
+          { id: "heph-collab", command: "bridge" },
+          { id: "other", command: "other" },
+        ],
+      }
+      const eager = providerId === "antigravity"
+      const servers = [
+        {
+          name: "heph-collab",
+          ...(eager
+            ? { _meta: { antigravity: { forceAllToolsEager: true } } }
+            : {}),
+        },
+        { name: "other" },
+      ]
+      const first = await svc.openSession(options)
+      const read = () => JSON.parse(readFileSync(log, "utf8"))
+      expect(read()).toEqual({
+        method: "session/new",
+        appendMatches: eager && supportsAppend,
+        hasMeta: eager && supportsAppend,
+        servers,
+      })
+      const resume = { ...options, resumeSessionId: first.acpSessionId }
+      expect((await svc.openSession(resume)).handleId).toBe(first.handleId)
+      const replacement = await svc.openSession({
+        ...resume,
+        instructionPolicyHash: "changed",
+      })
+      expect(replacement.handleId).not.toBe(first.handleId)
+      expect(first.status).toBe("closed")
+      expect(read().method).toBe("session/new")
+      await svc.openSession({ ...resume, resumeSessionId: "cold-session" })
+      expect(read()).toEqual({
+        method: "session/load",
+        appendMatches: false,
+        hasMeta: false,
+        servers,
+      })
+    },
+  )
+
   it("forwards merged mcpServers with or without HTTP transport", async ({
     onTestFinished,
   }) => {

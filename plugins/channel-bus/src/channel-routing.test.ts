@@ -327,6 +327,7 @@ function makeEngine(
   const options: ChannelBusEngineOptions = {
     store: rig.store,
     getWorktree: () => fakeWt,
+    collab: { daemonUrl: "http://localhost", collabToken: "test" },
     getAcp: () => fakeAcp,
   }
   return new ChannelBusEngine(options)
@@ -389,10 +390,13 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(fakeAcp.prompts).toHaveLength(1)
     expect(fakeAcp.prompts[0].agentName).toBe("claude")
     expect(fakeAcp.prompts[0].text).toContain(
-      "Respond as @claude to the human message below.\n" +
-        "You are the single human-facing Lead. Bare @Name mentions do NOT " +
-        "auto-wake teammates — use delegate_task to delegate work to them.",
+      "Respond as @claude to the human message below.",
     )
+    expect(fakeAcp.prompts[0].text).toContain(
+      "Heph Work owns persistent workspace orchestration",
+    )
+    expect(fakeAcp.prompts[0].text.match(/delegate_task/g)).toHaveLength(1)
+    expect(fakeAcp.prompts[0].text).toContain("single human-facing Lead")
     expect(fakeAcp.prompts[0].text).toContain(
       "Human message [#1]:\nCheck build",
     )
@@ -417,6 +421,9 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(result.dispatchedTurns).toHaveLength(1)
     expect(result.dispatchedTurns[0].agentProfileId).toBe(rig.agents.solo.id)
     expect(fakeAcp.prompts[0].agentName).toBe("solo")
+    expect(fakeAcp.prompts[0].text).toContain(
+      "Heph Work owns persistent workspace orchestration",
+    )
     expect(fakeAcp.prompts[0].text).toContain(
       "Human message [#1]:\n@codex please look at this",
     )
@@ -450,7 +457,7 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(fakeAcp.prompts[0].text).toContain(
       "Routing directive: the human mentioned @reviewer1, @reviewer2.",
     )
-    expect(fakeAcp.prompts[0].text).toContain("use delegate_task")
+    expect(fakeAcp.prompts[0].text).toContain("Use delegate_task")
   })
 
   it("auto-spawns isolated child threads from postHumanMessage when @mentioning multiple writers in a Git workspace", async () => {
@@ -484,6 +491,12 @@ describe("@core/channel-bus routing & quoted history", () => {
           "completed",
       ),
     )
+    const child = fakeAcp.prompts.find((p) => p.agentName === "codex")
+    expect(child?.text).toContain(
+      "Heph Work owns persistent workspace orchestration",
+    )
+    expect(child?.text).toContain("delegated assignment")
+    expect(child?.text).not.toContain("delegate_task")
   })
 
   it("serializes a delegated writer with the active Lead writer in a non-Git workspace under the write lock", async () => {
@@ -1764,4 +1777,38 @@ it("binds execution choices to the attempt and never retries rejected configurat
     permissionPolicy: "readonly",
   })
   expect(acp.started).toHaveLength(0)
+})
+
+it("sends the same required policy on fresh and resumed automation attempts", async () => {
+  const rig = await makeRig({
+    kind: "dm",
+    members: [{ name: "solo", lead: true }],
+  })
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  const open = acp.openSession
+  const sessions: OpenSessionOptions[] = []
+  acp.openSession = async (opts) => {
+    sessions.push(opts)
+    return open(opts)
+  }
+  for (const body of ["scheduled run", "next run"])
+    await engine.postHumanMessage({
+      threadId: rig.thread.id,
+      body,
+      executionAttemptId: crypto.randomUUID(),
+      expectedAgentId: rig.agents.solo.id,
+    })
+  expect(sessions[1].resumeSessionId).toBeDefined()
+  expect(sessions[0].instructionPolicyHash).toBeTruthy()
+  expect(sessions[1].instructionPolicyHash).toBe(
+    sessions[0].instructionPolicyHash,
+  )
+  expect(acp.prompts).toHaveLength(2)
+  for (const prompt of acp.prompts) {
+    expect(prompt.text).toContain(sessions[0].instructions)
+    expect(prompt.text.indexOf("Heph Work owns")).toBeLessThan(
+      prompt.text.indexOf("Human message"),
+    )
+  }
 })

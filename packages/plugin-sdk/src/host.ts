@@ -138,6 +138,8 @@ export interface AgentToolSpec<Input = unknown> {
   name: string
   /** Clear model-facing description including usage constraints. */
   description: string
+  /** Static plugin guidance for eligible callers. One line per intent. */
+  routing?: { readonly intent: string; readonly guidance: string }
   /** Plain object JSON Schema advertised to MCP without a shared validator. */
   inputJsonSchema: Record<string, unknown>
   /** Defaults to checking for a plain object. */

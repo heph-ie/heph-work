@@ -31,6 +31,11 @@ interface ToolDescriptor {
   inputSchema: object
 }
 
+type DiscoverTools = (signal?: AbortSignal) => Promise<{
+  tools: ToolDescriptor[]
+  instructions: string
+}>
+
 interface ToolResult {
   content: Array<{ type: "text"; text: string }>
   isError?: boolean
@@ -74,27 +79,31 @@ export async function callCollabTool(
  * alongside the SDK server so unit tests can drive role discovery and
  * the whitelist without spawning a stdio process.
  */
-export function createCollabBridgeServer(
+export async function createCollabBridgeServer(
   invoke: CollabInvoke,
-  opts?: { isSubagent?: boolean; listTools?: () => Promise<ToolDescriptor[]> },
-): {
+  opts?: { isSubagent?: boolean; listTools?: DiscoverTools },
+): Promise<{
   server: Server
   listTools: () => Promise<ToolDescriptor[]>
   callTool: (name: string, args: unknown) => Promise<ToolResult>
-} {
+}> {
   const isSubagent = opts?.isSubagent ?? false
-  const roleTools = toolsForRole(isSubagent)
-  const listTools =
-    opts?.listTools ??
-    (async () =>
-      roleTools.map((name) => ({
-        name,
-        description: COLLAB_TOOL_DESCRIPTIONS[name],
-        inputSchema: COLLAB_TOOL_INPUT_SCHEMAS[name],
-      })))
+  const discover = opts?.listTools
+  // Initialization is best effort. Always recheck eligibility on tools/list.
+  const initial = await discover?.(AbortSignal.timeout(3000)).catch(
+    () => undefined,
+  )
+  const listTools = async () =>
+    discover
+      ? (await discover()).tools
+      : toolsForRole(isSubagent).map((name) => ({
+          name,
+          description: COLLAB_TOOL_DESCRIPTIONS[name],
+          inputSchema: COLLAB_TOOL_INPUT_SCHEMAS[name],
+        }))
   const server = new Server(
-    { name: "heph-collab", version: "0.2.0" },
-    { capabilities: { tools: {} } },
+    { name: "heph-collab", version: "0.3.0" },
+    { capabilities: { tools: {} }, instructions: initial?.instructions },
   )
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: await listTools(),
@@ -132,7 +141,7 @@ export function createCollabBridgeServer(
 export function createCollabInvoke(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
-): CollabInvoke & { listTools: () => Promise<ToolDescriptor[]> } {
+): CollabInvoke & { listTools: DiscoverTools } {
   function required(key: string): string {
     const value = env[key]
     if (!value) throw new Error(`collab bridge requires env ${key}`)
@@ -151,6 +160,7 @@ export function createCollabInvoke(
   async function post<T>(
     method: "collab.invoke" | "collab.listTools",
     args: object,
+    timeout?: AbortSignal,
   ): Promise<T> {
     const payload = { threadId, agentProfileId, isSubagent, ...args }
     const response = await fetch(endpoint, {
@@ -159,7 +169,10 @@ export function createCollabInvoke(
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      signal: signal ?? null,
+      signal:
+        timeout && signal
+          ? AbortSignal.any([signal, timeout])
+          : (timeout ?? signal ?? null),
       body: JSON.stringify(
         scoped
           ? method === "collab.invoke"
@@ -187,9 +200,9 @@ export function createCollabInvoke(
   }
   const invoke: CollabInvoke = (tool, params) =>
     post("collab.invoke", { tool, params })
-  return Object.assign(invoke, {
-    listTools: () => post<ToolDescriptor[]>("collab.listTools", {}),
-  })
+  const listTools: DiscoverTools = (timeout) =>
+    post("collab.listTools", {}, timeout)
+  return Object.assign(invoke, { listTools })
 }
 
 export async function runCollabBridgeStdio(): Promise<void> {
@@ -201,7 +214,7 @@ export async function runCollabBridgeStdio(): Promise<void> {
   process.once("SIGTERM", abort)
 
   const isSubagent = process.env.HEPH_IS_SUBAGENT === "1"
-  const { server } = createCollabBridgeServer(invoke, {
+  const { server } = await createCollabBridgeServer(invoke, {
     isSubagent,
     listTools: invoke.listTools,
   })

@@ -102,11 +102,7 @@ export function formatDelegationDirective(
   const names = mentionedAgents
     .map((agent) => `@${escapePromptTags(agent.name)}`)
     .join(", ")
-  return (
-    `Routing directive: the human mentioned ${names}. You remain the single human-facing Lead. ` +
-    `Do NOT impersonate them — use delegate_task to delegate the relevant work to ${names} ` +
-    `(use isolation:"worktree" when delegating concurrent writer tasks).`
-  )
+  return `Routing directive: the human mentioned ${names}.`
 }
 
 /**

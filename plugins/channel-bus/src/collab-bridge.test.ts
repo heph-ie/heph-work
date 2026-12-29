@@ -1,3 +1,5 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   createCollabBridgeServer,
@@ -79,36 +81,62 @@ it("wraps legacy harness requests in collab.invoke RPC", async () => {
   })
 })
 
-it("lists and invokes plugin tools over the session-bound bridge", async () => {
-  const { env } = collabMcpServerSpec(session, {
-    ...bridge,
-    mintCollabToken: () => "scoped",
-  })
-  const tools = [
-    {
-      name: "plugin_read",
-      description: "Read",
-      inputSchema: { type: "object" },
-    },
-  ]
-  const post = vi
-    .fn<typeof fetch>()
-    .mockResolvedValueOnce(Response.json({ result: tools }))
-    .mockResolvedValueOnce(Response.json({ result: 42 }))
-  vi.stubGlobal("fetch", post)
-  const invoke = createCollabInvoke(env)
-  const server = createCollabBridgeServer(invoke, {
-    isSubagent: true,
-    listTools: invoke.listTools,
-  })
-  expect(await server.listTools()).toEqual(tools)
-  expect(await server.callTool("plugin_read", {})).toMatchObject({
-    content: [{ text: "42" }],
-  })
-  expect(
-    post.mock.calls.map(([, init]) => JSON.parse(String(init?.body))),
-  ).toEqual([
-    { method: "collab.listTools", ...session },
-    { tool: "plugin_read", params: {}, ...session },
-  ])
-})
+it.each([true, false])(
+  "initializes MCP and refreshes tools with initial discovery success=%s",
+  async (success) => {
+    const { env } = collabMcpServerSpec(session, {
+      ...bridge,
+      mintCollabToken: () => "scoped",
+    })
+    const tools = [
+      {
+        name: "plugin_read",
+        description: "Read",
+        inputSchema: { type: "object" },
+      },
+    ]
+    const instructions = "Use plugin_read for a managed lookup."
+    const post = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        success
+          ? Response.json({ result: { tools: [], instructions } })
+          : Response.json({ error: "unavailable" }, { status: 503 }),
+      )
+      .mockResolvedValueOnce(Response.json({ result: { tools, instructions } }))
+      .mockResolvedValueOnce(Response.json({ result: 42 }))
+    vi.stubGlobal("fetch", post)
+    const invoke = createCollabInvoke(env)
+    const { server } = await createCollabBridgeServer(invoke, {
+      isSubagent: true,
+      listTools: invoke.listTools,
+    })
+    const [local, remote] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: "test", version: "1" })
+    await server.connect(remote)
+    try {
+      await client.connect(local)
+      expect(client.getServerVersion()).toEqual({
+        name: "heph-collab",
+        version: "0.3.0",
+      })
+      expect(client.getInstructions()).toBe(success ? instructions : undefined)
+      expect((await client.listTools()).tools).toEqual(tools)
+      expect(
+        await client.callTool({ name: "plugin_read", arguments: {} }),
+      ).toMatchObject({
+        content: [{ text: "42" }],
+      })
+    } finally {
+      await client.close()
+      await server.close()
+    }
+    expect(
+      post.mock.calls.map(([, init]) => JSON.parse(String(init?.body))),
+    ).toEqual([
+      { method: "collab.listTools", ...session },
+      { method: "collab.listTools", ...session },
+      { tool: "plugin_read", params: {}, ...session },
+    ])
+  },
+)

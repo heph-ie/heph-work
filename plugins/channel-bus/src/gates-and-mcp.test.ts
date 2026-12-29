@@ -753,14 +753,14 @@ describe("collab MCP tools", () => {
 describe("collab MCP bridge whitelist (BF-4)", () => {
   it("advertises role-scoped collab tools and rejects forbidden or cross-role tool names", async () => {
     const invoked: Array<{ tool: string; params: unknown }> = []
-    const leadBridge = createCollabBridgeServer(async (tool, params) => {
+    const leadBridge = await createCollabBridgeServer(async (tool, params) => {
       invoked.push({ tool, params })
       return { ok: true }
     })
     const leadTools = await leadBridge.listTools()
     expect(leadTools.map((tool) => tool.name)).toEqual([...LEAD_COLLAB_TOOLS])
 
-    const subagentBridge = createCollabBridgeServer(
+    const subagentBridge = await createCollabBridgeServer(
       async (tool, params) => {
         invoked.push({ tool, params })
         return { ok: true }
@@ -1314,10 +1314,10 @@ describe("plugin tool permissions", () => {
       it(`${policy} / ${risk}`, async () => {
         const rig = await setup(policy, risk)
         const action = expected[i]
-        const tools = (await rig.ctx.rpc.dispatch(
+        const { tools } = (await rig.ctx.rpc.dispatch(
           "collab.listTools",
           rig.identity,
-        )) as { name: string }[]
+        )) as { tools: { name: string }[] }
         expect(tools.some((t) => t.name === "demo_tool")).toBe(
           action !== "deny",
         )

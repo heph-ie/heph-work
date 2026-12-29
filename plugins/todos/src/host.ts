@@ -420,6 +420,14 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         description,
         risk,
         roleScope,
+        routing:
+          risk === "write"
+            ? {
+                intent: "todos",
+                guidance:
+                  "Use todo_* to create and update persistent workspace Kanban tasks; keep native checklists for private single-turn notes.",
+              }
+            : undefined,
         inputJsonSchema: z.toJSONSchema(schema, { io: "input" }),
         parseInput: (raw) => schema.parse(raw),
         handler,
@@ -429,7 +437,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   const assignee = z.enum(WorkTodoAssigneeKindSchema.options).optional()
   tool(
     "todo_list",
-    "List tasks in this workspace, newest first.",
+    "Find tracked tasks on the workspace Kanban board, newest first.",
     "read",
     z.strictObject({
       status: z.enum(WorkTodoStatusSchema.options).optional(),
@@ -446,7 +454,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   tool(
     "todo_get",
-    "Read a workspace task and its recent notes.",
+    "Check the status and recent notes of a persistent workspace Kanban task.",
     "read",
     byId,
     async ({ id }, caller) => {
@@ -456,7 +464,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   tool(
     "todo_create",
-    "Create a task without starting it. Agent ownership requires agentProfileId.",
+    "Create a persistent workspace Kanban task for tracked work or backlog items without starting it. Agent ownership requires agentProfileId.",
     "write",
     z.strictObject({
       title: text,
@@ -479,7 +487,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   tool(
     "todo_start",
-    "Start an idle agent task under your permission ceiling. Maximum four running agent tasks.",
+    "Start an idle Kanban task when the assigned agent should begin work under your permission ceiling. Maximum four running agent tasks.",
     "write",
     byId,
     ({ id }, caller) => start(id, undefined, caller),
@@ -487,7 +495,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   tool(
     "todo_add_note",
-    "Append an activity note to a workspace task.",
+    "Record progress for others on a persistent workspace Kanban task.",
     "write",
     byId.extend({ body: text }),
     async ({ id, body }, caller) => {
@@ -505,7 +513,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   tool(
     "todo_update_status",
-    "Move an idle task. Only human or unassigned tasks may enter running here.",
+    "Update the shared Kanban status of an idle workspace task. Only human or unassigned tasks may enter running here.",
     "write",
     byId.extend({ status: z.enum(["backlog", "review", "done", "running"]) }),
     ({ id, status }, caller) => update(id, { status }, caller),

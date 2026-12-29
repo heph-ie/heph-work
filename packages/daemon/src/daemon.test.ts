@@ -3899,14 +3899,15 @@ describe("daemon ownership and capabilities", () => {
       })
     expect(await (await post({})).json()).toEqual({ result: "done" })
     expect(invoke).toHaveBeenCalledWith(body)
-    const list = vi.fn(() => [])
+    const discovery = { tools: [], instructions: "test policy" }
+    const list = vi.fn(() => discovery)
     daemon.ctx.rpc.register({
       method: "collab.listTools",
       internal: true,
       handler: list,
     })
     expect(await (await post({ method: "collab.listTools" })).json()).toEqual({
-      result: [],
+      result: discovery,
     })
     expect(list).toHaveBeenCalledWith(session)
     expect(

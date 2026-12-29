@@ -125,7 +125,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     defineAgentTool({
       name: "usage_summary",
       description:
-        "Summarize this workspace's turns, token usage and estimated USD costs by agent and model over UTC calendar days.",
+        "Check workspace-wide usage across Heph Work agents and models. Summarizes turns, tokens and estimated USD costs over UTC calendar days.",
       risk: "read",
       roleScope: "lead",
       inputJsonSchema: z.toJSONSchema(toolQuery, { io: "input" }),

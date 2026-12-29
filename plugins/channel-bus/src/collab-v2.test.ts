@@ -418,8 +418,10 @@ describe("permission-ceiling", () => {
 describe("collab-bridge", () => {
   it("exposes role-scoped tools in ListTools for leads and subagents", async () => {
     const invoke = vi.fn(async () => ({ ok: true }))
-    const leadServer = createCollabBridgeServer(invoke, { isSubagent: false })
-    const subagentServer = createCollabBridgeServer(invoke, {
+    const leadServer = await createCollabBridgeServer(invoke, {
+      isSubagent: false,
+    })
+    const subagentServer = await createCollabBridgeServer(invoke, {
       isSubagent: true,
     })
 
@@ -446,8 +448,10 @@ describe("collab-bridge", () => {
 
   it("enforces role whitelist and unknown tool rejection in callCollabTool", async () => {
     const invoke = vi.fn(async () => ({ ok: true }))
-    const leadServer = createCollabBridgeServer(invoke, { isSubagent: false })
-    const subagentServer = createCollabBridgeServer(invoke, {
+    const leadServer = await createCollabBridgeServer(invoke, {
+      isSubagent: false,
+    })
+    const subagentServer = await createCollabBridgeServer(invoke, {
       isSubagent: true,
     })
 
@@ -1398,7 +1402,7 @@ it("discovers tools before a turn, enforcing role and delegated/thread ceilings 
   const names = (identity: typeof lead) =>
     rig.runtime
       .listTools(identity)
-      .map((t) => t.name)
+      .tools.map((t) => t.name)
       .filter((name) => name.startsWith("demo_"))
   expect(names(child)).toEqual(["demo_subagent_read", "demo_all_read"])
   expect(names(lead)).toEqual([

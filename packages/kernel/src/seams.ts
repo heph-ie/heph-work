@@ -14,7 +14,7 @@ import type {
 } from "@heph/protocol"
 import type { HephStore, OutboxRecord } from "@heph/store"
 import { Context, Service } from "cordis"
-import type { ZodType } from "zod"
+import { type ZodType, z } from "zod"
 import type { PathWriteLock } from "./write-lock.js"
 
 export type Logger = (message: string, error?: unknown) => void
@@ -339,6 +339,22 @@ export class CommandRegistryService extends Service {
   }
 }
 
+const toolRouting = z
+  .object({
+    intent: z
+      .string()
+      .max(64)
+      .regex(/^[a-z][a-z0-9_-]*$/),
+    guidance: z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .regex(/^[^\r\n]+$/),
+  })
+  .readonly()
+  .optional()
+
 const reservedAgentTools = new Set([
   "list_team_agents",
   "delegate_task",
@@ -365,7 +381,11 @@ export class AgentToolRegistryService extends Service {
   register(spec: AgentToolSpec, pluginId = this.ctx.pluginId): void {
     if (!pluginId)
       throw new Error("Agent tool registration requires a plugin ID")
-    const tool = Object.freeze({ ...spec, pluginId })
+    const tool = Object.freeze({
+      ...spec,
+      pluginId,
+      routing: toolRouting.parse(spec.routing),
+    })
     const { name } = tool
     if (typeof name !== "string" || !/^[a-z][a-z0-9_]{1,63}$/.test(name))
       throw new Error(`Invalid agent tool name "${name}"`)

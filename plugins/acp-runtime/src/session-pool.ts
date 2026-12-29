@@ -196,6 +196,7 @@ interface PoolEntry {
   handle: AcpSessionHandle
   conn: PoolConn
   mcpFingerprint?: string
+  instructionPolicyHash?: string
 }
 
 /**
@@ -250,6 +251,8 @@ class ForkedSessionConn extends ConnectionLifecycle implements PoolConn {
 
 export interface OpenSessionOptions extends ExecutionConfig {
   providerId: string
+  instructions?: string
+  instructionPolicyHash?: string
   cwd: string
   permissionPolicy: PermissionPolicy
   hostToolsPolicy?: "host" | "agent"
@@ -402,6 +405,9 @@ export class SessionPool {
     }
     const mcpServers = [...merged.values()].map((spec) => ({
       name: spec.id,
+      ...(opts.providerId === "antigravity" && spec.id === "heph-collab"
+        ? { _meta: { antigravity: { forceAllToolsEager: true } } }
+        : {}),
       command: spec.command,
       args: spec.args,
       env: Object.entries(spec.env ?? {}).map(([name, value]) => ({
@@ -424,20 +430,31 @@ export class SessionPool {
     })
     const explicit =
       config.model !== undefined || config.configOptions !== undefined
-    if (opts.resumeSessionId !== undefined && !explicit) {
+    let { resumeSessionId } = opts
+    if (resumeSessionId !== undefined) {
       for (const entry of this.entries.values()) {
         if (
-          entry.conn instanceof AcpSessionConnection &&
+          !(entry.conn instanceof AcpSessionConnection) ||
+          entry.handle.acpSessionId !== resumeSessionId ||
+          entry.handle.providerId !== opts.providerId ||
+          entry.handle.threadId !== opts.threadId ||
+          entry.conn.spec.agentProfileId !== opts.agentProfileId
+        )
+          continue
+        // session/load can retain the original system prompt. Start fresh
+        // when we know it belongs to a different policy.
+        if (entry.instructionPolicyHash !== opts.instructionPolicyHash) {
+          resumeSessionId = undefined
+          break
+        }
+        if (
+          !explicit &&
           !entry.conn.closed &&
           !entry.conn.turnActive &&
-          entry.handle.acpSessionId === opts.resumeSessionId &&
-          entry.handle.providerId === opts.providerId &&
           entry.conn.spec.cwd === opts.cwd &&
           entry.handle.permissionPolicy === opts.permissionPolicy &&
           (entry.conn.spec.hostToolsPolicy ?? "agent") ===
             (opts.hostToolsPolicy ?? "agent") &&
-          entry.handle.threadId === opts.threadId &&
-          entry.conn.spec.agentProfileId === opts.agentProfileId &&
           entry.mcpFingerprint === fingerprint
         ) {
           entry.conn.touchActivity()
@@ -502,7 +519,7 @@ export class SessionPool {
       // otherwise skip cleanly and account for what was dropped.
       const forwardMcp = capabilities.supportsMcpAttach
       let session: ActiveSession
-      if (opts.resumeSessionId !== undefined) {
+      if (resumeSessionId !== undefined) {
         const canLoad = Boolean(
           (init.agentCapabilities as { loadSession?: unknown } | undefined)
             ?.loadSession,
@@ -513,7 +530,7 @@ export class SessionPool {
           )
         }
         const loadPromise = agent.request("session/load", {
-          sessionId: opts.resumeSessionId,
+          sessionId: resumeSessionId,
           cwd: opts.cwd,
           mcpServers: forwardMcp ? mcpServers : [],
         })
@@ -541,7 +558,7 @@ export class SessionPool {
         const resolvedSessionId =
           typeof rawSessionId === "string" && rawSessionId.length > 0
             ? rawSessionId
-            : opts.resumeSessionId
+            : resumeSessionId
         const attachSession = (
           agent as unknown as {
             attachSession?: (resp: Record<string, unknown>) => ActiveSession
@@ -557,8 +574,24 @@ export class SessionPool {
           sessionId: resolvedSessionId,
         })
       } else {
+        const agy = init.agentCapabilities?._meta?.antigravity
+        const append =
+          opts.providerId === "antigravity" &&
+          opts.instructions &&
+          isRecord(agy) &&
+          isRecord(agy.systemPrompt) &&
+          agy.systemPrompt.append === true
         session = await agent
           .buildSession({
+            ...(append
+              ? {
+                  _meta: {
+                    antigravity: {
+                      systemPrompt: { append: opts.instructions },
+                    },
+                  },
+                }
+              : {}),
             cwd: opts.cwd,
             mcpServers: forwardMcp ? mcpServers : [],
           })
@@ -571,7 +604,7 @@ export class SessionPool {
         cwd: opts.cwd,
         permissionPolicy: opts.permissionPolicy,
         hostToolsPolicy: opts.hostToolsPolicy ?? "agent",
-        resumeSessionId: opts.resumeSessionId,
+        resumeSessionId,
         workspaceId: opts.workspaceId,
         threadId: opts.threadId,
         agentProfileId: opts.agentProfileId,
@@ -604,7 +637,7 @@ export class SessionPool {
         this.metaByProvider.get(opts.providerId)
       if (
         !explicit &&
-        opts.resumeSessionId !== undefined &&
+        resumeSessionId !== undefined &&
         cachedMeta !== undefined
       ) {
         conn.sessionMeta = mergeMissingSessionMeta(conn.sessionMeta, cachedMeta)
@@ -682,6 +715,7 @@ export class SessionPool {
         handle,
         conn,
         mcpFingerprint: fingerprint,
+        instructionPolicyHash: opts.instructionPolicyHash,
       }
       this.assertOpen()
       conn.registerLive()

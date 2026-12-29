@@ -76,6 +76,7 @@ function writeProfilesDir(profile: string, patch: string): string {
 describe("agent tool registry", () => {
   const spec = {
     name: "my_tool",
+    routing: { intent: "my-tool", guidance: "Use my_tool to read data." },
     risk: "read" as const,
     description: "Read data",
     inputJsonSchema: { type: "object" },
@@ -99,6 +100,23 @@ describe("agent tool registry", () => {
       pluginId: "second",
       permissions: new Set(["agentTools"]),
     })
+    const routing = ctx.agentTools.get(spec.name)?.routing
+    expect(routing).not.toBe(spec.routing)
+    expect(Object.isFrozen(routing)).toBe(true)
+    for (const invalid of [
+      { intent: "a".repeat(65) },
+      { guidance: " " },
+      { guidance: "a".repeat(257) },
+      { guidance: "first\nsecond" },
+    ]) {
+      expect(() =>
+        sandbox.agentTools.register({
+          ...spec,
+          name: "bad_routing",
+          routing: { ...spec.routing, ...invalid },
+        }),
+      ).toThrow()
+    }
     expect(sandbox.agentTools.list()).toEqual([])
     expect(sandbox.agentTools.get(spec.name)).toBeUndefined()
     expect(() => sandbox.agentTools.register(spec)).toThrow(/duplicate/i)
