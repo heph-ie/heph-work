@@ -76,7 +76,7 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   stream.update({
     sessionUpdate: "tool_call",
     toolCallId: "review",
-    title: "Agent",
+    title: "Agent: Provider review",
     status: "in_progress",
     rawInput: { description: "Provider review" },
   })
@@ -94,8 +94,8 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   await expect(editor.getByAltText("Codex")).toBeVisible()
   const native = roster.getByTestId(/^provider-subagent-row-/)
   await expect(native).toContainText("Provider review")
-  await expect(native.getByRole("button")).toHaveCount(1)
-  await native.getByRole("button").click()
+  await expect(native.getByRole("button", { name: "Inspect" })).toBeVisible()
+  await native.getByRole("button", { name: "Agent: Provider review" }).click()
   const drawer = page.getByTestId("subagent-drawer")
   await expect(drawer).toContainText("Provider subagent · read-only")
   await expect(
@@ -111,11 +111,14 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   })
   await expect(drawer).toContainText("No broken links")
   const inspector = page.getByTestId("resizable-inspector")
-  const pin = inspector.getByTestId("subagent-pin-split")
-  await expect(inspector).toHaveCSS("position", "fixed")
-  await pin.click()
-  await expect(pin).toHaveAttribute("aria-pressed", "true")
   await expect(inspector).toHaveCSS("position", "relative")
+  await expect(inspector.getByTestId("inspector-resize-handle")).toBeVisible()
+  await expect(inspector.getByTestId("subagent-pin-split")).toHaveCount(0)
+  const tabs = drawer.getByTestId("subagent-tab-item")
+  const labels = tabs.locator("span.truncate")
+  const list = drawer.getByTestId("subagent-tab-list")
+  const rows = drawer.getByTestId("subagent-list-row")
+  await expect(labels).toHaveText(["Agent: Provider review"])
 
   const next = drawer.getByTestId("subagent-next-waiting")
   const branch = drawer.getByTestId("composer-branch")
@@ -123,14 +126,36 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   await next.click()
   await expect(branch).toHaveAttribute("title", edit.worktreePath)
   await expect(drawer.getByTestId("subagent-status")).toContainText("Codex")
-  const switcher = drawer.getByTestId("inspector-subagent-switcher")
-  await switcher.click()
-  await page.getByRole("menuitem", { name: /Run tests/ }).click()
+  await expect(drawer.getByTestId("subagent-open-main")).toHaveCount(0)
+  await expect(labels).toHaveText(["Agent: Provider review", "Edit docs"])
+  await list.click()
+  await expect(list).toHaveAttribute("aria-pressed", "true")
+  await expect(rows).toHaveCount(4)
+  await rows.filter({ hasText: "Run tests" }).click()
+  await expect(labels).toHaveText([
+    "Agent: Provider review",
+    "Edit docs",
+    "Run tests",
+  ])
   await expect(branch).toHaveAttribute("title", run.worktreePath)
+  await tabs.first().click()
+  await expect(drawer).toContainText("No broken links")
+  await tabs.filter({ hasText: "Edit docs" }).click()
+  await expect(branch).toHaveAttribute("title", edit.worktreePath)
+  await drawer.getByRole("button", { name: /Close.*Edit docs/ }).click()
+  await expect(branch).toHaveAttribute("title", run.worktreePath)
+  await drawer.getByRole("button", { name: /Close.*Run tests/ }).click()
+  await expect(drawer).toContainText("No broken links")
+  await drawer.getByRole("button", { name: /Close.*Provider review/ }).click()
+  await expect(tabs).toHaveCount(0)
+  await expect(list).toHaveAttribute("aria-pressed", "true")
+  await expect(rows).toHaveCount(4)
+
+  await roster.getByTestId(`delegated-task-open-${run.taskId}`).click()
+  await expect(labels).toHaveText(["Run tests"])
   await expect(drawer.getByTestId("pending-approval-dock")).toContainText(
     "Perform execute",
   )
-  await expect(pin).toHaveAttribute("aria-pressed", "true")
   const stop = drawer.getByTestId("subagent-stop")
   await expect(stop).toHaveAccessibleDescription(/Parent and siblings continue/)
   await stop.click()

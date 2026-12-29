@@ -130,7 +130,8 @@ export function DelegationRoster({
   )
 }
 
-function RosterRow({
+export function RosterRow({
+  overview,
   row,
   now,
   agents,
@@ -138,6 +139,7 @@ function RosterRow({
   workspaceId: workspace,
   channelId: channel,
 }: {
+  overview?: boolean
   row: RosterEntry
   now: number
   agents: ReadonlyMap<string, AgentLabel>
@@ -278,13 +280,15 @@ function RosterRow({
     <li
       ref={anchor}
       data-testid={
-        task
-          ? `delegated-task-row-${task.id}`
-          : provider
-            ? `provider-subagent-row-${provider.id}`
-            : `child-worktree-card-${threadId}`
+        overview
+          ? undefined
+          : task
+            ? `delegated-task-row-${task.id}`
+            : provider
+              ? `provider-subagent-row-${provider.id}`
+              : `child-worktree-card-${threadId}`
       }
-      className="min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-[12.5px] last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
+      className="relative min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-[12.5px] last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
     >
       <div className="flex min-w-0 items-center gap-1.5 @max-[340px]:gap-1">
         <AgentAvatar
@@ -293,12 +297,16 @@ function RosterRow({
           providerId={agent?.providerId ?? card?.agentId ?? profile ?? ""}
           size="sm"
         />
-        <span
-          className="min-w-0 flex-1 truncate font-medium text-ink-primary"
+        <button
+          type="button"
+          onClick={inspect}
+          disabled={!!card && !channelId}
+          data-testid={overview ? "subagent-list-row" : undefined}
+          className="min-w-0 flex-1 cursor-pointer truncate text-left font-medium text-ink-primary after:absolute after:inset-0 disabled:cursor-default"
           title={title}
         >
           {title}
-        </span>
+        </button>
         <span
           role="img"
           className="inline-flex shrink-0 @max-[420px]:[&>span]:gap-0 @max-[420px]:[&>span]:text-[0px]"
@@ -317,8 +325,8 @@ function RosterRow({
             {duration}
           </span>
         )}
-        <div className="flex shrink-0 items-center @max-[340px]:[&>button]:size-6">
-          {(!card || channelId) && (
+        <div className="relative flex shrink-0 items-center @max-[340px]:[&>button]:size-6">
+          {!overview && (!card || channelId) && (
             <Button
               size="icon-sm"
               variant="ghost"
@@ -340,6 +348,7 @@ function RosterRow({
         </div>
       </div>
       <div className="ml-7 flex min-w-0 items-center gap-2 text-[11.5px] text-ink-muted">
+        {overview && <span className="max-w-[35%] truncate">{name}</span>}
         {detail && (
           <span
             className={
@@ -377,7 +386,7 @@ function RosterRow({
             aria-label={t.diff}
             title={t.diff}
             data-testid={task ? `delegated-task-diff-${task.id}` : undefined}
-            className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-mono hover:bg-hover"
+            className="relative inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-mono hover:bg-hover"
             onClick={() =>
               openDiff({
                 worktreePath,

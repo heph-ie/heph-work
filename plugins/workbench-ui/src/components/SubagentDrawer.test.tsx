@@ -1,7 +1,14 @@
 /** @vitest-environment jsdom */
 
 import type { DelegatedTask, ProviderSubagent, TurnEvent } from "@heph/protocol"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, useApp, usePluginInspector } from "../app-context.js"
 import { createClientKernel } from "../client-kernel.js"
@@ -11,10 +18,7 @@ import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { ResizableInspector } from "./ResizableInspector.js"
 
-afterEach(() => {
-  cleanup()
-  vi.unstubAllGlobals()
-})
+afterEach(cleanup)
 
 const createdAt = "2026-12-28T01:00:00Z"
 const first: DelegatedTask = {
@@ -58,13 +62,7 @@ function event(task: ProviderSubagent, sequence = 1): TurnEvent {
   }
 }
 
-function Inspector({
-  onClose,
-  width,
-}: {
-  onClose: () => void
-  width: (width: number) => void
-}) {
+function Inspector() {
   const { inspector } = useApp()
   const pluginInspector = usePluginInspector()
   const initial: InspectorState = {
@@ -77,13 +75,12 @@ function Inspector({
   return (
     <>
       <output data-testid="selected-worktree">
-        {inspector?.origin !== "provider" && inspector?.worktreePath}
+        {inspector && "worktreePath" in inspector && inspector.worktreePath}
       </output>
       <ResizableInspector
         inspector={pluginInspector ? null : (inspector ?? initial)}
         pluginInspector={pluginInspector}
-        onClose={onClose}
-        onWidthChange={width}
+        onClose={() => {}}
       />
     </>
   )
@@ -112,8 +109,13 @@ function setup() {
   nav.setRoute({ kind: "channel", threadId: "parent", channelId: "room" })
   const call = vi.fn().mockResolvedValue({})
   const uploadAttachment = vi.fn()
-  const width = vi.fn()
-  const onClose = vi.fn()
+  ui.register("inspectorTab", {
+    id: "test/diff",
+    kind: "diff",
+    title: "Diff",
+    patterns: ["heph://diff/**"],
+    mount() {},
+  })
   render(
     <AppProvider
       stores={stores}
@@ -121,16 +123,30 @@ function setup() {
       ui={ui}
       client={{ call, uploadAttachment } as unknown as DaemonRpcClient}
     >
-      <Inspector onClose={onClose} width={width} />
+      <Inspector />
     </AppProvider>,
   )
-  return { stores, nav, call, uploadAttachment, width, onClose }
+  return { stores, nav, call, uploadAttachment, ui }
 }
 
-const switcher = () => screen.getByTestId("inspector-subagent-switcher")
+const overview = () => screen.getByTestId("subagent-tab-list")
+const tabs = () => screen.queryAllByTestId("subagent-tab-item")
+const activeTab = () =>
+  tabs().find((tab) => tab.getAttribute("aria-pressed") === "true")
+const row = (name: RegExp) => {
+  const match = screen
+    .getAllByTestId("subagent-list-row")
+    .find((item) => name.test(item.textContent ?? ""))
+  if (!match) throw new Error(`Missing subagent row ${name}`)
+  return match
+}
+function select(name: RegExp) {
+  fireEvent.click(overview())
+  fireEvent.click(row(name))
+}
 
 it("carries the selected sibling's current worktree into the inspector", () => {
-  const { stores } = setup()
+  const { stores, ui } = setup()
   act(() => {
     stores.thread.set((threads) =>
       threads.map((thread) => ({ ...thread, worktreeId: `wt-${thread.id}` })),
@@ -147,11 +163,16 @@ it("carries the selected sibling's current worktree into the inspector", () => {
       })),
     )
   })
-  fireEvent.click(switcher())
-  fireEvent.click(screen.getByRole("menuitem", { name: /Write/ }))
+  select(/Write/)
   expect(screen.getByTestId("selected-worktree").textContent).toBe("/repo/b")
-  fireEvent.click(switcher())
-  fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }))
+  fireEvent.click(screen.getByTestId("subagent-diff"))
+  expect(ui.inspector.getState()).toMatchObject({
+    tabId: "test/diff",
+    params: { threadId: "b", worktreePath: "/repo/b" },
+  })
+  fireEvent.click(screen.getByTestId("inspector-rail-subagent"))
+  expect(activeTab()?.title).toBe(second.title)
+  select(/Review/)
   expect(screen.getByTestId("selected-worktree").textContent).toBe("")
 })
 
@@ -206,10 +227,11 @@ it("switches siblings in place, excludes detached tasks and stops only the selec
       },
     ]),
   )
-  fireEvent.click(switcher())
-  expect(screen.queryByRole("menuitem", { name: /Detached/ })).toBeNull()
-  fireEvent.click(screen.getByRole("menuitem", { name: /Write/ }))
-  expect(switcher().textContent).toContain("Write")
+  fireEvent.click(overview())
+  expect(screen.getAllByTestId("subagent-list-row")).toHaveLength(2)
+  expect(screen.queryByText("Detached")).toBeNull()
+  fireEvent.click(row(/Write/))
+  expect(activeTab()?.title).toContain("Write")
   expect(screen.getAllByTestId("subagent-drawer")).toHaveLength(1)
   expect(screen.getByTestId("composer-input")).toBeTruthy()
   await act(async () => fireEvent.click(screen.getByTestId("subagent-stop")))
@@ -259,7 +281,7 @@ it("cycles through waiting siblings, including nested approvals and collaboratio
     ])
   })
   fireEvent.click(screen.getByTestId("subagent-next-waiting"))
-  expect(switcher().textContent).toContain("Write")
+  expect(activeTab()?.title).toContain("Write")
   expect(screen.getByTestId("subagent-status").textContent).toContain(
     en.awaitingApproval,
   )
@@ -267,7 +289,8 @@ it("cycles through waiting siblings, including nested approvals and collaboratio
     "Run tests?",
   )
   fireEvent.click(screen.getByTestId("subagent-next-waiting"))
-  expect(switcher().textContent).toContain("Review")
+  expect(activeTab()?.title).toContain("Review")
+  expect(tabs()).toHaveLength(2)
   expect(screen.getByTestId("subagent-status").textContent).toContain(
     en.waitingForLead,
   )
@@ -347,10 +370,11 @@ it.each([
         ),
       ]),
     )
-    fireEvent.click(switcher())
-    const target = screen.getByRole("menuitem", { name: /Review docs/ })
+    fireEvent.click(overview())
+    const target = screen.getByText(/Review docs/).closest("li")
+    if (!target) throw new Error("Missing provider row")
     expect(target.textContent).not.toContain("private")
-    fireEvent.click(target)
+    fireEvent.click(within(target).getByTestId("subagent-list-row"))
     fireEvent.click(screen.getByTestId("inspector-rail-files"))
     fireEvent.click(screen.getByTestId("inspector-rail-subagent"))
     expect(screen.getByTestId("subagent-drawer").textContent).toContain(
@@ -363,8 +387,7 @@ it.each([
 it("keeps provider history read-only, masks secrets, and refreshes the selected summary", () => {
   const { stores, call } = setup()
   act(() => stores.turnEvent.set(() => [event(provider)]))
-  fireEvent.click(switcher())
-  fireEvent.click(screen.getByRole("menuitem", { name: /Background search/ }))
+  select(/Background search/)
   const drawer = screen.getByTestId("subagent-drawer")
   expect(drawer.textContent).toContain("Search the repository")
   expect(drawer.textContent).toContain(en.providerSubagentReadOnly)
@@ -395,40 +418,111 @@ it("keeps provider history read-only, masks secrets, and refreshes the selected 
   expect(drawer.textContent).not.toMatch(/hidden|private tool input/)
   expect(drawer.querySelector("img")).toBeNull()
   expect(call).not.toHaveBeenCalledWith("thread.markRead", expect.anything())
-  fireEvent.click(switcher())
-  fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }))
+  select(/Review/)
   expect(screen.getByTestId("composer-input")).toBeTruthy()
 })
 
-it("reserves space beside the parent only when pinned and becomes a full screen drawer with Back on phones", () => {
-  vi.stubGlobal("innerWidth", 1440)
-  const { width, onClose } = setup()
-  const pin = () => screen.getByTestId("subagent-pin-split")
-  expect(width).toHaveBeenLastCalledWith(0)
-  fireEvent.click(pin())
-  expect(pin().getAttribute("aria-pressed")).toBe("true")
-  expect(width).toHaveBeenLastCalledWith(420)
-  fireEvent.click(pin())
-  expect(width).toHaveBeenLastCalledWith(0)
-  fireEvent.click(pin())
-  vi.stubGlobal("innerWidth", 390)
-  fireEvent(window, new Event("resize"))
-  expect(width).toHaveBeenLastCalledWith(0)
-  // An explicit innerWidth in px is scaled twice under compact/comfortable zoom.
-  expect(screen.getByTestId("resizable-inspector").style.width).toBe("100%")
-  expect(screen.queryByTestId("subagent-pin-split")).toBeNull()
-  expect(screen.queryByTestId("inspector-resize-handle")).toBeNull()
-  fireEvent.click(screen.getByTestId("subagent-back"))
-  expect(onClose).toHaveBeenCalledOnce()
+it("keeps managed and native tabs in opening order and closes to an adjacent tab or the list", () => {
+  const { stores, nav } = setup()
+  const close = (title: string) =>
+    fireEvent.click(
+      screen.getByRole("button", { name: `${en.close} ${title}` }),
+    )
+  act(() => stores.turnEvent.set(() => [event(provider)]))
+  expect(screen.queryByTestId("subagent-open-main")).toBeNull()
+  expect(screen.queryByTestId("inspector-subagent-switcher")).toBeNull()
+  expect(overview().getAttribute("aria-pressed")).toBe("false")
+  select(/Background search/)
+  expect(screen.queryByTestId("composer-input")).toBeNull()
+  select(/Write/)
+  expect(tabs().map((tab) => tab.title)).toEqual([
+    first.title,
+    provider.title,
+    second.title,
+  ])
+  fireEvent.click(overview())
+  expect(overview().textContent).toBe(en.subagents)
+  expect(activeTab()).toBeUndefined()
+  expect(screen.getAllByTestId("subagent-list-row")).toHaveLength(3)
+  fireEvent.click(row(/Review/))
+  expect(tabs()).toHaveLength(3)
+  expect(activeTab()?.title).toBe(first.title)
+  fireEvent.click(screen.getByTestId("inspector-rail-files"))
+  fireEvent.click(screen.getByTestId("inspector-rail-subagent"))
+  expect(tabs()).toHaveLength(3)
+  expect(activeTab()?.title).toBe(first.title)
+  const providerTab = tabs().find((tab) => tab.title === provider.title)
+  if (!providerTab) throw new Error("Missing provider tab")
+  fireEvent.click(providerTab)
+  expect(screen.getByText(en.providerSubagentReadOnly)).toBeTruthy()
+  close(provider.title)
+  expect(activeTab()?.title).toBe(second.title)
+  expect(screen.getByTestId("composer-input")).toBeTruthy()
+  close(second.title)
+  expect(activeTab()?.title).toBe(first.title)
+  close(first.title)
+  expect(tabs()).toHaveLength(0)
+  expect(overview().getAttribute("aria-pressed")).toBe("true")
+  expect(screen.getAllByTestId("subagent-list-row")).toHaveLength(3)
+  expect(nav.route.getSnapshot()).toEqual({
+    kind: "channel",
+    channelId: "room",
+    threadId: "parent",
+  })
+})
+
+it("keeps tab order and selection separate for each parent conversation", () => {
+  const { stores, ui } = setup()
+  act(() =>
+    stores.delegatedTask.set((tasks) => [
+      ...tasks,
+      {
+        ...first,
+        id: "other-task",
+        parentThreadId: "other",
+        childThreadId: "other-child",
+        title: "Research",
+      },
+    ]),
+  )
+  const visit = (threadId: string) => {
+    act(() => ui.inspector.openTab("files", { threadId, channelId: "room" }))
+    fireEvent.click(screen.getByTestId("inspector-rail-subagent"))
+  }
+  select(/Write/)
+  visit("other")
+  expect(tabs().map((tab) => tab.title)).toEqual(["Research"])
+  fireEvent.click(overview())
+  expect(screen.getAllByTestId("subagent-list-row")).toHaveLength(1)
+  visit("parent")
+  expect(tabs().map((tab) => tab.title)).toEqual([first.title, second.title])
+  expect(activeTab()?.title).toBe(second.title)
+})
+
+it("prunes detached and deleted tabs and leaves the empty overview visible", () => {
+  const { stores } = setup()
+  select(/Write/)
+  act(() =>
+    stores.delegatedTask.set(() => [
+      { ...first, detachedAt: createdAt },
+      second,
+    ]),
+  )
+  expect(tabs()).toHaveLength(1)
+  expect(activeTab()?.title).toBe(second.title)
+  act(() => stores.delegatedTask.set(() => []))
+  expect(tabs()).toHaveLength(0)
+  expect(overview().getAttribute("aria-pressed")).toBe("true")
+  expect(screen.queryByTestId("composer-input")).toBeNull()
+  expect(screen.queryByTestId("subagent-list-row")).toBeNull()
+  expect(screen.getByText(en.noSubagents)).toBeTruthy()
+  act(() => stores.delegatedTask.set(() => [first, second]))
+  expect(tabs()).toHaveLength(0)
 })
 
 it("keeps independent child drafts, references and pending uploads through sibling and panel changes, and clears sent drafts", async () => {
   const { call, uploadAttachment } = setup()
   const input = () => screen.getByTestId<HTMLInputElement>("composer-input")
-  const select = (name: RegExp) => {
-    fireEvent.click(switcher())
-    fireEvent.click(screen.getByRole("menuitem", { name }))
-  }
   const upload = Promise.withResolvers<{ id: string }>()
   uploadAttachment.mockReturnValueOnce(upload.promise)
   fireEvent.change(input(), { target: { value: "Check this\n请检查" } })
@@ -511,10 +605,8 @@ it("remembers a child's manual work disclosure across sibling switches", () => {
   })
   fireEvent.click(screen.getByRole("button", { name: en.thought }))
   expect(screen.getByText("Reasoning")).toBeTruthy()
-  fireEvent.click(switcher())
-  fireEvent.click(screen.getByRole("menuitem", { name: /Write/ }))
+  select(/Write/)
   expect(screen.queryByText("Reasoning")).toBeNull()
-  fireEvent.click(switcher())
-  fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }))
+  select(/Review/)
   expect(screen.getByText("Reasoning")).toBeTruthy()
 })

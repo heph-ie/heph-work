@@ -1,65 +1,53 @@
 import type { ProviderSubagent } from "@heph/protocol"
-import { Tooltip } from "@heph/ui"
-import {
-  ArrowLeft,
-  ArrowUpRight,
-  Check,
-  ChevronDown,
-  FileDiff,
-  GitBranch,
-  Square,
-  Unlink,
-  X,
-} from "lucide-react"
-import { useMemo } from "react"
+import { EmptyState, InspectorTabs, Tooltip } from "@heph/ui"
+import { ArrowUpRight, FileDiff, GitBranch, Square, Unlink } from "lucide-react"
+import { useLayoutEffect, useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import {
   delegatedTaskStatusMeta,
+  isLive,
   managedActivity,
   resolveSubagentWorktree,
+  rosterRows,
 } from "../lib/delegation-roster.js"
-import { providerKey } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
+import {
+  rememberTabs,
+  subagentKey,
+  subagentTabs,
+} from "../lib/subagent-tabs.js"
 import {
   isDelegatedTaskActive,
   selectThreadActivity,
 } from "../lib/thread-activity.js"
 import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
+import { useNow } from "../lib/useNow.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useActivityInput, useMarkRead } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
 import { Button } from "../primitives/Button.js"
-import {
-  DropdownMenu,
-  type DropdownMenuItem,
-} from "../primitives/DropdownMenu.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
 import type { SubagentInspector } from "../routes.js"
 import { ChatComposer } from "./ChatComposer.js"
+import { RosterRow } from "./DelegationRoster.js"
 import { PendingApprovalDock } from "./PendingApprovalDock.js"
 import { TurnStream } from "./TurnStream.js"
 
 export type SubagentDrawerProps = SubagentInspector & {
   providers: readonly ProviderSubagent[]
-  embedded?: boolean
-  fullScreen?: boolean
-  onClose?: () => void
 }
 
 type WaitingBadge = { kind: "needs-you" | "queued"; label: string }
 
 export function SubagentDrawer(props: SubagentDrawerProps) {
-  const {
-    parentThreadId,
-    providers,
-    channelId,
-    workspaceId,
-    embedded,
-    fullScreen,
-    onClose,
-  } = props
+  return <ParentDrawer key={props.parentThreadId} {...props} />
+}
+
+function ParentDrawer(props: SubagentDrawerProps) {
+  const { parentThreadId, providers, channelId, workspaceId } = props
   const { stores, t, setInspector } = useApp()
   const activity = useActivityInput()
   const labels = useAgentLabels()
@@ -71,21 +59,17 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
       ),
     [activity.tasks, parentThreadId],
   )
-  const selectedKey =
-    props.origin === "provider" ? providerKey(props.provider) : undefined
-  const selected =
-    props.origin === "provider"
-      ? (providers.find((p) => providerKey(p) === selectedKey) ??
-        props.provider)
-      : undefined
-  const current =
-    props.origin === "provider"
-      ? -1
-      : tasks.findIndex((task) => task.id === props.taskId)
-  const title = selected
-    ? providerText(selected.title).trim() || t.subagent
-    : (tasks[current]?.title ?? props.title)
-
+  const rows = useMemo(
+    () =>
+      rosterRows(
+        tasks,
+        [],
+        providers.filter((p) => p.parentThreadId === parentThreadId),
+        activity,
+        t,
+      ),
+    [tasks, providers, parentThreadId, activity, t],
+  )
   // Look at the same subtree as the child's approval dock, including grandchildren.
   const waiting = useMemo(
     () =>
@@ -100,20 +84,32 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
       }),
     [activity, tasks, t],
   )
-  const items: DropdownMenuItem[] = tasks.map((task, index) => {
-    const agent = labels.get(task.targetAgentProfileId)
-    const child = activity.threads.get(task.childThreadId)
-    return {
-      id: `heph:${task.id}`,
-      label: task.title,
-      description: waiting[index]?.label ?? agent?.name ?? t.subagent,
-      icon: index === current ? <Check size={13} /> : <GitBranch size={13} />,
-      onSelect: () =>
-        setInspector({
-          kind: "subagent",
+  const list = useMemo<SubagentInspector>(
+    () => ({
+      kind: "subagent",
+      origin: "list",
+      parentThreadId,
+      channelId,
+      workspaceId,
+      title: t.subagents,
+    }),
+    [parentThreadId, channelId, workspaceId, t.subagents],
+  )
+  const items = rows.map((row) => {
+    const { task, provider } = row
+    const child = task && activity.threads.get(task.childThreadId)
+    const profile =
+      task?.targetAgentProfileId ??
+      activity.turns
+        .get(parentThreadId)
+        ?.find((turn) => turn.id === provider?.parentTurnId)?.agentProfileId
+    const agent = profile ? labels.get(profile) : undefined
+    const route: SubagentInspector = task
+      ? {
+          ...list,
+          origin: "heph",
           taskId: task.id,
           childThreadId: task.childThreadId,
-          parentThreadId,
           title: task.title,
           workspaceId: task.workspaceId,
           channelId: child?.channelId ?? channelId,
@@ -121,130 +117,154 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
             worktrees,
             task.worktreeId ?? child?.worktreeId,
           ).path,
-        }),
+        }
+      : provider
+        ? {
+            ...list,
+            origin: "provider",
+            provider,
+            title: providerText(provider.title).trim() || t.subagent,
+          }
+        : list
+    const badge = task ? waiting[tasks.indexOf(task)] : undefined
+    const tone =
+      badge || row.waitReason
+        ? "warn"
+        : row.kind === "running"
+          ? "run"
+          : row.kind === "failed"
+            ? "fail"
+            : undefined
+    return {
+      key: subagentKey(route) ?? row.key,
+      route,
+      badge,
+      title: route.title,
+      label: route.title,
+      icon: (
+        <AgentIcon
+          size={13}
+          agentId={agent?.providerId ?? profile ?? ""}
+          label={agent?.name ?? route.title}
+        />
+      ),
+      suffix: tone ? (
+        <span
+          title={badge?.label ?? row.label}
+          className="size-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: `var(--status-${tone}-dot)` }}
+        />
+      ) : undefined,
     }
   })
-  const next = waiting.findIndex((badge, index) => index > current && badge)
-  const nextItem =
-    items[
-      next >= 0
-        ? next
-        : waiting.findIndex((badge, index) => index < current && badge)
-    ]
-  for (const provider of providers) {
-    const key = providerKey(provider)
-    const title = providerText(provider.title).trim() || t.subagent
-    const detail = providerText(provider.description).trim().split("\n", 1)[0]
-    items.push({
-      id: `provider:${key}`,
-      label: detail && detail !== title ? `${title} · ${detail}` : title,
-      description: t.providerSubagentReadOnly,
-      icon: selectedKey === key ? <Check size={13} /> : <GitBranch size={13} />,
-      onSelect: () =>
-        setInspector({
-          kind: "subagent",
-          origin: "provider",
-          provider,
-          parentThreadId,
-          workspaceId,
-          channelId,
-          title,
-        }),
-    })
+  const byKey = new Map(items.map((item) => [item.key, item]))
+  const selected = subagentKey(props)
+  const active = selected ? byKey.get(selected) : undefined
+  const [saved, setSaved] = useState(
+    () => subagentTabs(stores, parentThreadId)?.keys ?? [],
+  )
+  const keys = saved.filter((key) => byKey.has(key))
+  if (active && !keys.includes(active.key)) keys.push(active.key)
+  if (keys.length !== saved.length || keys.some((key, i) => key !== saved[i]))
+    setSaved(keys)
+  const missing = selected && !active
+  useLayoutEffect(() => {
+    if (missing) setInspector(list)
+  }, [missing, setInspector, list])
+  useLayoutEffect(() => {
+    rememberTabs(stores, parentThreadId, { keys: saved, active: active?.route })
+  }, [stores, parentThreadId, saved, active])
+  const tabs = keys.flatMap((key) => byKey.get(key) ?? [])
+  function closeTab(index: number) {
+    setSaved(keys.filter((_, i) => i !== index))
+    if (active === tabs[index])
+      setInspector((tabs[index + 1] ?? tabs[index - 1])?.route ?? list)
   }
-  const showSwitcher =
-    items.length > 1 ||
-    (items.length > 0 &&
-      current < 0 &&
-      !providers.some((p) => providerKey(p) === selectedKey))
+  const current = active ? items.indexOf(active) : -1
+  const nextItem = active
+    ? [...items.slice(current + 1), ...items.slice(0, current)].find(
+        (item) => item.badge,
+      )
+    : undefined
+  const now = useNow(
+    !active && rows.some((row) => isLive(row) && row.startedAt),
+  )
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface"
       data-testid="subagent-drawer"
     >
-      <header className="flex h-[46px] shrink-0 items-center gap-1.5 border-b border-hairline bg-tray/35 px-2">
-        {fullScreen ? (
-          <Button
-            data-testid="subagent-back"
-            size="sm"
-            variant="ghost"
-            onClick={onClose}
-          >
-            <ArrowLeft size={14} />
-            {t.subagentBack}
-          </Button>
-        ) : (
+      <InspectorTabs
+        overviewIcon={
           <GitBranch
             aria-hidden
             size={14}
-            className="ml-1.5 shrink-0 text-ink-secondary"
+            strokeWidth={1.75}
+            className="shrink-0"
           />
-        )}
-        <div className="flex min-w-0 flex-1 items-center text-[13px] font-semibold text-ink-primary [&>div]:min-w-0">
-          {showSwitcher ? (
-            <DropdownMenu
-              align="left"
-              ariaLabel={t.switchSubagent}
-              items={items}
-              trigger={
-                <>
-                  <span className="truncate" title={title}>
-                    {title}
-                  </span>
-                  <ChevronDown aria-hidden className="shrink-0" size={13} />
-                </>
-              }
-              triggerClassName="min-w-0 gap-1 rounded-[6px] bg-subtle px-1.5 py-1 shadow-hairline hover:bg-hover"
-              triggerTestId="inspector-subagent-switcher"
-            />
-          ) : (
-            <h2 className="truncate" title={title}>
-              {title}
-            </h2>
-          )}
-        </div>
+        }
+        overviewLabel={t.subagents}
+        overviewTestId="subagent-tab-list"
+        itemTestId="subagent-tab-item"
+        closeLabel={t.close}
+        tabs={tabs}
+        selected={active?.key}
+        onSelect={(key) =>
+          setInspector(key ? (byKey.get(key)?.route ?? list) : list)
+        }
+        onClose={closeTab}
+      >
         {nextItem && (
           <Button
             data-testid="subagent-next-waiting"
             size="sm"
             variant="ghost"
-            title={nextItem.label}
-            onClick={nextItem.onSelect}
+            title={nextItem.title}
+            onClick={() => setInspector(nextItem.route)}
           >
             {t.nextWaitingSubagent}
             <ArrowUpRight aria-hidden size={13} />
           </Button>
         )}
-        {embedded && !fullScreen && (
-          <div
-            aria-hidden
-            className="w-[74px] shrink-0"
-            style={{ marginRight: "var(--heph-edge-extra, 0px)" }}
-          />
-        )}
-        {!embedded && !fullScreen && onClose && (
-          <Button
-            aria-label={t.close}
-            title={t.close}
-            onClick={onClose}
-            size="icon-sm"
-            variant="ghost"
+      </InspectorTabs>
+      {!active ? (
+        rows.length ? (
+          <ul
+            aria-label={t.subagents}
+            className="@container min-h-0 flex-1 overflow-y-auto"
           >
-            <X size={14} />
-          </Button>
-        )}
-      </header>
-      {props.origin === "provider" ? (
-        <ProviderHistory
-          key={selectedKey}
-          provider={selected ?? props.provider}
-        />
+            {rows.map((row) => (
+              <RosterRow
+                overview
+                key={row.key}
+                row={row}
+                now={now}
+                agents={labels}
+                worktrees={worktrees}
+                workspaceId={workspaceId}
+                channelId={channelId}
+              />
+            ))}
+          </ul>
+        ) : (
+          <EmptyState title={t.noSubagents} />
+        )
+      ) : active.route.origin === "provider" ? (
+        <ProviderHistory key={active.key} provider={active.route.provider} />
       ) : (
-        <ManagedSubagent
-          {...props}
-          key={props.childThreadId}
-          waiting={waiting[current]}
-        />
+        active.route.origin !== "list" && (
+          <ManagedSubagent
+            {...active.route}
+            key={active.key}
+            worktreePath={
+              active.route.worktreePath ??
+              (props.origin !== "provider" && props.origin !== "list"
+                ? props.worktreePath
+                : undefined)
+            }
+            waiting={active.badge}
+          />
+        )
       )}
     </div>
   )
@@ -284,12 +304,11 @@ function ManagedSubagent({
   workspaceId,
   channelId,
   worktreePath,
-  onClose,
   waiting,
-}: Exclude<SubagentDrawerProps, { origin: "provider" }> & {
+}: Exclude<SubagentInspector, { origin: "provider" | "list" }> & {
   waiting?: WaitingBadge
 }) {
-  const { stores, t, navigate, openDiff } = useApp()
+  const { stores, t, openDiff } = useApp()
   useMarkRead(childThreadId)
   const delegatedTasks = useStore(stores.delegatedTask)
   const labels = useAgentLabels()
@@ -431,27 +450,6 @@ function ManagedSubagent({
               <Unlink size={14} />
             </Button>
           )}
-          <Button
-            aria-label={t.openInMain}
-            title={t.openInMain}
-            data-testid="subagent-open-main"
-            disabled={!resolvedChannelId}
-            onClick={() => {
-              if (!resolvedChannelId) {
-                return
-              }
-              navigate({
-                kind: "channel",
-                channelId: resolvedChannelId,
-                threadId: childThreadId,
-              })
-              onClose?.()
-            }}
-            size="icon-sm"
-            variant="secondary"
-          >
-            <ArrowUpRight size={14} />
-          </Button>
         </div>
       </div>
 

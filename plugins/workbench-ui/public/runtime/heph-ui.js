@@ -10,6 +10,7 @@ export const {
   Field,
   IconButton,
   Input,
+  InspectorTabs,
   Kbd,
   PageHeader,
   ResizeGrip,

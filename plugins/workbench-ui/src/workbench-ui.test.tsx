@@ -6469,12 +6469,12 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     expect(source.textContent).toContain("codex")
     expect(source.textContent).toContain(en.fromSubagent)
     fireEvent.click(screen.getByTestId("bubbled-question-open-dq_sub"))
-    expect(
-      screen.getByTestId("inspector-subagent-switcher").textContent,
-    ).toContain("Fix flaky test")
+    expect(screen.getByTestId("subagent-tab-item").textContent).toContain(
+      "Fix flaky test",
+    )
     expectIconButton("subagent-diff", en.openDiff)
     expectIconButton("subagent-stop", en.stop)
-    expectIconButton("subagent-open-main", en.openInMain)
+    expectIconButton("subagent-detach", en.detachSubagent)
     shell.unmount()
 
     renderApp(
@@ -6570,7 +6570,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     })
   })
 
-  it("renders SubagentDrawer inside ResizableInspector with Open in main, embedded composer, and clamps maxWidth to 760", () => {
+  it("renders SubagentDrawer inside ResizableInspector with an embedded composer and clamps maxWidth to 760", () => {
     const stores = createWorkbenchStores()
     seedSubagentStores(stores)
     const client = mockClient()
@@ -6611,14 +6611,13 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     dragGrip(handle, "clientX", 900, 100)
     expect(inspectorEl.getAttribute("data-width")).toBe("760")
 
-    // Open in main navigates to the child thread and closes the drawer.
-    fireEvent.click(screen.getByTestId("subagent-open-main"))
+    expect(screen.queryByTestId("subagent-open-main")).toBeNull()
     expect(nav.route.getSnapshot()).toEqual({
       kind: "channel",
       channelId: "ch_1",
-      threadId: "th_sub_1",
+      threadId: "th_1",
     })
-    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(onClose).not.toHaveBeenCalled()
   })
 
   it("clears embedded ChatComposer draft when switching ResizableInspector between subagent tasks (H7)", () => {

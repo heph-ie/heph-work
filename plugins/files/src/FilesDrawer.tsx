@@ -2,7 +2,7 @@ import {
   decodeWorkspaceFileUri,
   type HephClientContext,
 } from "@heph/plugin-sdk/client"
-import { isImeCompositionKey } from "@heph/ui"
+import { InspectorTabs, isImeCompositionKey } from "@heph/ui"
 import {
   AtSign,
   ChevronDown,
@@ -19,7 +19,6 @@ import {
   Image,
   RefreshCw,
   Search,
-  X,
 } from "lucide-react"
 import {
   useCallback,
@@ -288,7 +287,6 @@ function BrowserPane({
   const [openTabs, setOpenTabs] = useState<FileTab[]>([])
   const [selected, setSelected] = useState<string>()
   const activeTab = openTabs.find((tab) => tab.path === selected)
-  const activeRef = useRef<HTMLDivElement>(null)
 
   const openFile = useCallback((path: string, line?: number) => {
     setOpenTabs((tabs) => {
@@ -318,14 +316,6 @@ function BrowserPane({
         typeof target?.line === "number" ? target.line : resource?.line,
       )
   }, [selection, consumed, params, openFile, workspaceId, threadId])
-
-  useEffect(() => {
-    if (selected)
-      activeRef.current?.scrollIntoView?.({
-        block: "nearest",
-        inline: "nearest",
-      })
-  }, [selected])
 
   function closeTab(index: number) {
     if (openTabs[index]?.path === selected) {
@@ -471,79 +461,32 @@ function BrowserPane({
       data-testid="inspector-files-panel"
       className="flex min-h-0 flex-1 flex-col text-[13px] text-ink-secondary"
     >
-      <header className="flex h-[46px] shrink-0 items-center gap-1 border-b border-hairline bg-tray/35 pl-2.5 pr-2">
-        <button
-          type="button"
-          data-testid="files-tab-tree"
-          aria-label={labels.tabLabel}
-          title={labels.tabLabel}
-          aria-pressed={!activeTab}
-          onClick={() => setSelected(undefined)}
-          className={`inline-flex h-[30px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[8px] text-[12.5px] leading-none transition-all duration-[var(--t-fast)] ${
-            !activeTab
-              ? "bg-surface px-2.5 font-medium text-ink-primary shadow-pill"
-              : "w-[30px] text-ink-muted hover:bg-hover hover:text-ink-primary"
-          }`}
-        >
+      <InspectorTabs
+        overviewIcon={
           <Files
             aria-hidden
             size={14}
             strokeWidth={1.75}
             className="shrink-0"
           />
-          {!activeTab ? <span>{labels.tabLabel}</span> : null}
-        </button>
-        <div className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto px-0.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {openTabs.map(({ path }, index) => {
-            const name = path.split("/").at(-1) ?? path
-            const active = selected === path
-            return (
-              <div
-                key={path}
-                ref={active ? activeRef : null}
-                className={`group flex h-[30px] shrink-0 items-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
-                  active
-                    ? "bg-surface text-ink-primary shadow-pill"
-                    : "text-ink-muted hover:bg-hover hover:text-ink-primary"
-                }`}
-              >
-                <button
-                  type="button"
-                  data-testid="files-tab-item"
-                  title={path}
-                  aria-pressed={active}
-                  onClick={() => setSelected(path)}
-                  className={`flex h-full max-w-[152px] cursor-pointer items-center gap-1.5 pl-2.5 pr-1 text-[12.5px] leading-none ${
-                    active ? "font-medium text-ink-primary" : "text-inherit"
-                  }`}
-                >
-                  <FileIcon name={name} />
-                  <span className="truncate">{name}</span>
-                </button>
-                <button
-                  type="button"
-                  aria-label={`${labels.closeTab} ${path}`}
-                  title={labels.closeTab}
-                  className={`mr-1 grid size-5 shrink-0 cursor-pointer place-items-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary ${
-                    active
-                      ? "opacity-75 hover:opacity-100"
-                      : "opacity-55 group-hover:opacity-100"
-                  }`}
-                  onClick={() => closeTab(index)}
-                >
-                  <X aria-hidden size={12} strokeWidth={1.75} />
-                </button>
-              </div>
-            )
-          })}
-        </div>
-
-        <div
-          aria-hidden="true"
-          className="w-[74px] shrink-0"
-          style={{ marginRight: "var(--heph-edge-extra, 0px)" }}
-        />
-      </header>
+        }
+        overviewLabel={labels.tabLabel}
+        overviewTestId="files-tab-tree"
+        itemTestId="files-tab-item"
+        closeLabel={labels.closeTab}
+        tabs={openTabs.map(({ path }) => {
+          const name = path.split("/").at(-1) ?? path
+          return {
+            key: path,
+            title: path,
+            label: name,
+            icon: <FileIcon name={name} />,
+          }
+        })}
+        selected={activeTab?.path}
+        onSelect={setSelected}
+        onClose={closeTab}
+      />
       {activeTab ? (
         <Preview
           ctx={ctx}

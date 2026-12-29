@@ -418,7 +418,8 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   await page.getByTestId(`delegated-task-open-${codexTask.taskId}`).click()
   const drawer = page.getByTestId("subagent-drawer")
   await expect(drawer).toBeVisible()
-  const inspectorTabs = page.getByTestId("resizable-inspector").getByRole("tab")
+  const inspector = page.getByTestId("resizable-inspector")
+  const inspectorTabs = inspector.getByRole("tab")
   await expect(inspectorTabs).toHaveCount(3)
   for (const tab of ["diff", "files", "subagent"]) {
     await expect(page.getByTestId(`inspector-rail-${tab}`)).toBeVisible()
@@ -429,12 +430,17 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
 
   // Switching siblings replaces the inspector content and retains each draft.
   await drawer.getByTestId("composer-input").fill("Check the guarded patch")
-  await drawer.getByTestId("inspector-subagent-switcher").click()
-  await page.getByRole("menuitem", { name: /Slow Runner Audit/ }).click()
+  const tabs = drawer.getByTestId("subagent-tab-item")
+  const labels = tabs.locator("span.truncate")
+  await drawer.getByTestId("subagent-tab-list").click()
+  await drawer
+    .getByTestId("subagent-list-row")
+    .filter({ hasText: "Slow Runner Audit" })
+    .click()
   await expect(drawer).toHaveCount(1)
+  await expect(labels).toHaveText(["Guarded Codex Patch", "Slow Runner Audit"])
   await expect(drawer.getByTestId("composer-input")).toHaveText("")
-  await drawer.getByTestId("inspector-subagent-switcher").click()
-  await page.getByRole("menuitem", { name: /Guarded Codex Patch/ }).click()
+  await tabs.first().click()
   await expect(drawer.getByTestId("composer-input")).toHaveText(
     "Check the guarded patch",
   )
@@ -452,16 +458,22 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   expect(childWt?.path).toBeTruthy()
   writeFileSync(path.join(childWt?.path ?? "", "hello.txt"), "hi\n", "utf8")
 
+  const dockWidth = await inspector.evaluate(
+    (el) => (el as HTMLElement).offsetWidth,
+  )
   await drawer.getByTestId("subagent-diff").click()
   await expect(page.getByText("hello.txt").first()).toBeVisible({
     timeout: 15_000,
   })
-  // Flipping back to the Subagent tab must keep the tab visible and restore codexTask (LOW #6).
-  await page
-    .getByTestId("resizable-inspector")
-    .getByRole("tab", { name: "Subagent" })
-    .click()
-  await expect(drawer).toBeVisible()
+  for (const tab of ["diff", "files", "subagent"]) {
+    const rail = page.getByTestId(`inspector-rail-${tab}`)
+    if (tab !== "diff") await rail.click()
+    await expect(rail).toHaveAttribute("aria-selected", "true")
+    await expect(inspector).toHaveCSS("position", "relative")
+    await expect(inspector).toHaveJSProperty("offsetWidth", dockWidth)
+  }
+  await expect(labels).toHaveText(["Guarded Codex Patch", "Slow Runner Audit"])
+  await expect(tabs.first()).toHaveAttribute("aria-pressed", "true")
 
   // Direct message from the embedded composer inside SubagentDrawer reaches child thread.
   const codexTurnsBefore = (await threadTurns(codexTask.childThreadId)).length

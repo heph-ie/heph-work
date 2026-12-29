@@ -1,24 +1,17 @@
 import { useResizablePanel } from "@heph/ui"
-import {
-  GitBranch,
-  Maximize2,
-  Minimize2,
-  PanelLeft,
-  Pin,
-  PinOff,
-  X,
-} from "lucide-react"
+import { GitBranch, Maximize2, Minimize2, PanelLeft, X } from "lucide-react"
 import { Activity, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp, useWorkbenchSnapshot } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { TypedStorage } from "../lib/async-resource.js"
 import { latestThreadId } from "../lib/project-helpers.js"
+import { providerKey } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
+import { rememberedSubagent } from "../lib/subagent-tabs.js"
 import { isDelegatedTaskActive } from "../lib/thread-activity.js"
 import { useProviderSubagents } from "../lib/useProviderSubagents.js"
-import { Button } from "../primitives/Button.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
 import { SlotMount } from "./SlotMount.js"
@@ -159,7 +152,6 @@ export function ResizableInspector({
 
   const [normalWidth, setNormalWidth] = useState(readStoredInspectorWidth)
   const [expanded, setExpanded] = useState(false)
-  const [pinned, setPinned] = useState(false)
   const [viewport, setViewport] = useState(() => window.innerWidth)
   useEffect(() => {
     const resize = () => setViewport(window.innerWidth)
@@ -167,31 +159,17 @@ export function ResizableInspector({
     return () => window.removeEventListener("resize", resize)
   }, [])
   const subagent = inspector !== null && !pluginInspector
-  const fullScreen = subagent && viewport < 900
-  const canPin = subagent && viewport >= 1440
-  const split = canPin && pinned
-  const overlay = subagent && !split
-  const pinLabel = split ? t.unpinSubagentSplit : t.pinSubagentSplit
-  const PinIcon = split ? PinOff : Pin
-  const maxWidth = split
-    ? Math.floor(viewport * 0.45)
-    : inspectorMaxWidth(viewport)
-  const width = fullScreen
-    ? viewport
-    : Math.min(
-        maxWidth,
-        clampInspectorWidth(
-          expanded ? Math.max(normalWidth, viewport * 0.56) : normalWidth,
-          viewport,
-        ),
-      )
+  const width = clampInspectorWidth(
+    expanded ? Math.max(normalWidth, viewport * 0.56) : normalWidth,
+    viewport,
+  )
   const ExpandIcon = expanded ? Minimize2 : Maximize2
   const expandLabel = expanded ? t.inspectorRestore : t.inspectorExpand
   const { dragging, gripProps } = useResizablePanel({
     edge: "left",
     size: width,
     min: INSPECTOR_MIN_WIDTH,
-    max: maxWidth,
+    max: inspectorMaxWidth(viewport),
     onResize(next) {
       setExpanded(false)
       setNormalWidth(Math.round(next))
@@ -201,13 +179,10 @@ export function ResizableInspector({
     },
   })
   const snapshot = useWorkbenchSnapshot()
-  const lastSubagentRef = useRef<InspectorState>(inspector)
 
-  // An overlay must not shrink or reflow the parent's reading column.
-  const reservedWidth = overlay ? 0 : width
   useLayoutEffect(() => {
-    onWidthChange?.(reservedWidth)
-  }, [onWidthChange, reservedWidth])
+    onWidthChange?.(width)
+  }, [onWidthChange, width])
 
   useEffect(() => {
     onDraggingChange?.(dragging)
@@ -218,14 +193,6 @@ export function ResizableInspector({
       onDraggingChange?.(false)
     }
   }, [onDraggingChange])
-
-  // Track last subagent inspector state so Subagent -> Diff -> Subagent
-  // preserves the exact task.
-  useEffect(() => {
-    if (inspector?.kind === "subagent") {
-      lastSubagentRef.current = inspector
-    }
-  }, [inspector])
 
   const inspectorTabs = useUiSlots(ui, "inspectorTab")
   const activePluginTab = pluginInspector
@@ -287,18 +254,9 @@ export function ResizableInspector({
     inspector?.kind === "subagent"
       ? inspector.parentThreadId
       : rootParentThreadId
-  const parentDelegatedTasks = delegatedTasks
-    .filter(
-      (task) => !task.detachedAt && task.parentThreadId === parentThreadId,
-    )
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-  const latestDelegatedTask = parentDelegatedTasks.at(-1)
-  const targetSubagentTask =
-    (resolvedThread?.relationshipToParent === "subagent"
-      ? parentDelegatedTasks.find(
-          (task) => task.childThreadId === resolvedThread.id,
-        )
-      : undefined) ?? latestDelegatedTask
+  const parentDelegatedTasks = delegatedTasks.filter(
+    (task) => !task.detachedAt && task.parentThreadId === parentThreadId,
+  )
   const providers = useProviderSubagents(parentThreadId)
   const leadAgent = channel
     ? agents.find((a) => a.id === channel.leadAgentId)
@@ -317,15 +275,6 @@ export function ResizableInspector({
     workspace?.name ||
     t.appName
 
-  const remembered = lastSubagentRef.current
-  const canRestore =
-    remembered &&
-    (!parentThreadId || remembered.parentThreadId === parentThreadId) &&
-    (remembered.origin === "provider" ||
-      !delegatedTasks.some(
-        (task) => task.id === remembered.taskId && task.detachedAt,
-      ))
-
   function selectTab(next: string) {
     if (next !== "subagent") {
       ui?.inspector.openTab(next, {
@@ -337,10 +286,15 @@ export function ResizableInspector({
       })
       return
     }
-    if (canRestore) {
-      setInspector(remembered)
-      return
-    }
+    const remembered = rememberedSubagent(stores, parentThreadId)
+    const single = parentDelegatedTasks.length + providers.length === 1
+    const targetSubagentTask = single
+      ? parentDelegatedTasks[0]
+      : remembered &&
+          remembered.origin !== "provider" &&
+          remembered.origin !== "list"
+        ? parentDelegatedTasks.find((task) => task.id === remembered.taskId)
+        : undefined
     if (targetSubagentTask) {
       const taskWorktree = targetSubagentTask.worktreeId
         ? worktrees.find((wt) => wt.id === targetSubagentTask.worktreeId)
@@ -356,25 +310,33 @@ export function ResizableInspector({
         ...(taskWorktree?.path ? { worktreePath: taskWorktree.path } : {}),
       })
     } else {
-      const provider = providers.at(-1)
-      if (provider)
-        setInspector({
-          kind: "subagent",
-          origin: "provider",
-          provider,
-          title: providerText(provider.title),
-          parentThreadId,
-          channelId,
-          workspaceId,
-        })
+      const provider = single
+        ? providers[0]
+        : remembered?.origin === "provider"
+          ? providers.find(
+              (task) => providerKey(task) === providerKey(remembered.provider),
+            )
+          : undefined
+      setInspector({
+        kind: "subagent",
+        parentThreadId,
+        channelId,
+        workspaceId,
+        ...(provider
+          ? {
+              origin: "provider",
+              provider,
+              title: providerText(provider.title),
+            }
+          : { origin: "list", title: t.subagents }),
+      })
     }
   }
 
   const hasSubagentContext =
     inspector?.kind === "subagent" ||
     parentDelegatedTasks.length > 0 ||
-    providers.length > 0 ||
-    canRestore
+    providers.length > 0
 
   const hasRunningSubagent =
     parentDelegatedTasks.some((task) => isDelegatedTaskActive(task.status)) ||
@@ -439,32 +401,23 @@ export function ResizableInspector({
     selectTab(next)
   }
 
-  const placement = fullScreen
-    ? "fixed inset-0 z-40"
-    : overlay
-      ? "fixed inset-y-2 right-2 z-20 shadow-[var(--shadow-popover)] rounded-[var(--r-sheet)]"
-      : "relative h-full"
   return (
     <div
-      className={`${placement} flex shrink-0 ${dragging ? "select-none" : ""}`}
+      className={`relative h-full flex shrink-0 ${dragging ? "select-none" : ""}`}
       data-resizing={dragging || undefined}
       data-testid="resizable-inspector"
       data-width={width}
-      style={{ width: fullScreen ? "100%" : width }}
+      style={{ width }}
     >
       {/* Left-edge drag divider: moving left widens the right inspector. */}
-      {!fullScreen && (
-        <ResizeGrip
-          {...gripProps}
-          aria-label={t.inspectorResize}
-          className="-left-1.5 bottom-2 top-2 z-20"
-          data-testid="inspector-resize-handle"
-        />
-      )}
+      <ResizeGrip
+        {...gripProps}
+        aria-label={t.inspectorResize}
+        className="-left-1.5 bottom-2 top-2 z-20"
+        data-testid="inspector-resize-handle"
+      />
 
-      <aside
-        className={`flex h-full min-w-0 flex-1 overflow-hidden bg-surface ${fullScreen ? "" : "rounded-[var(--r-sheet)] shadow-sheet"}`}
-      >
+      <aside className="flex h-full min-w-0 flex-1 overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {!subagent && !activePluginTab?.customHeader ? (
             <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
@@ -503,106 +456,88 @@ export function ResizableInspector({
                 {...inspector}
                 providers={providers}
                 channelId={inspector.channelId ?? channelId}
-                embedded
-                fullScreen={fullScreen}
-                onClose={onClose}
                 workspaceId={inspector.workspaceId ?? workspaceId}
               />
             )}
           </div>
         </div>
 
-        {!fullScreen && (
-          <div className="flex w-[42px] shrink-0 flex-col">
+        <div className="flex w-[42px] shrink-0 flex-col">
+          <div
+            aria-hidden="true"
+            className="h-[46px] shrink-0 border-b border-hairline bg-tray/35"
+          />
+          <div className="flex flex-1 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
             <div
-              aria-hidden="true"
-              className="h-[46px] shrink-0 border-b border-hairline bg-tray/35"
-            />
-            <div className="flex flex-1 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
-              <div
-                aria-label={t.openInInspector}
-                aria-orientation="vertical"
-                className="flex flex-col items-center gap-1"
-                role="tablist"
-              >
-                {railTabs.map((tab) => {
-                  const active = tab.value === currentTabValue
-                  return (
-                    <button
-                      aria-label={tab.label}
-                      aria-selected={active}
-                      className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
-                        active
-                          ? "bg-accent-soft text-accent-text shadow-pill"
-                          : "text-ink-muted hover:bg-hover hover:text-ink-primary"
-                      }`}
-                      data-testid={`inspector-rail-${tab.value}`}
-                      key={tab.value}
-                      onClick={() => handleRailTabClick(tab.value)}
-                      role="tab"
-                      title={tab.label}
-                      type="button"
-                    >
-                      {tab.iconMount ? (
-                        <SlotMount inline mount={tab.iconMount} />
-                      ) : (
-                        <TabIcon kind={tab.iconKind} />
-                      )}
-                      {tab.hasRunningDot ? (
-                        <span
-                          aria-hidden="true"
-                          className="absolute right-1.5 top-1.5 h-[5px] w-[5px] rounded-full bg-[var(--status-run-dot)]"
-                          data-testid={`inspector-rail-${tab.value}-running`}
-                        />
-                      ) : null}
-                    </button>
-                  )
-                })}
-              </div>
-
-              <div aria-hidden className="my-1 h-px w-6 bg-hairline" />
-              {canPin && (
-                <Button
-                  aria-label={pinLabel}
-                  title={pinLabel}
-                  aria-pressed={split}
-                  data-testid="subagent-pin-split"
-                  onClick={() => setPinned((previous) => !previous)}
-                  size="icon-sm"
-                  variant={split ? "tonal" : "ghost"}
-                >
-                  <PinIcon aria-hidden size={14} strokeWidth={1.75} />
-                </Button>
-              )}
-              <button
-                aria-label={expandLabel}
-                aria-pressed={expanded}
-                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
-                data-testid="inspector-expand-toggle"
-                onClick={() => setExpanded((value) => !value)}
-                title={expandLabel}
-                type="button"
-              >
-                <ExpandIcon aria-hidden size={14} strokeWidth={1.75} />
-              </button>
-              <button
-                aria-label={t.close}
-                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
-                data-testid="inspector-close"
-                onClick={onClose}
-                title={t.close}
-                type="button"
-              >
-                <X
-                  aria-hidden
-                  className="shrink-0"
-                  size={14}
-                  strokeWidth={1.75}
-                />
-              </button>
+              aria-label={t.openInInspector}
+              aria-orientation="vertical"
+              className="flex flex-col items-center gap-1"
+              role="tablist"
+            >
+              {railTabs.map((tab) => {
+                const active = tab.value === currentTabValue
+                return (
+                  <button
+                    aria-label={tab.label}
+                    aria-selected={active}
+                    className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+                      active
+                        ? "bg-accent-soft text-accent-text shadow-pill"
+                        : "text-ink-muted hover:bg-hover hover:text-ink-primary"
+                    }`}
+                    data-testid={`inspector-rail-${tab.value}`}
+                    key={tab.value}
+                    onClick={() => handleRailTabClick(tab.value)}
+                    role="tab"
+                    title={tab.label}
+                    type="button"
+                  >
+                    {tab.iconMount ? (
+                      <SlotMount inline mount={tab.iconMount} />
+                    ) : (
+                      <TabIcon kind={tab.iconKind} />
+                    )}
+                    {tab.hasRunningDot ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute right-1.5 top-1.5 h-[5px] w-[5px] rounded-full bg-[var(--status-run-dot)]"
+                        data-testid={`inspector-rail-${tab.value}-running`}
+                      />
+                    ) : null}
+                  </button>
+                )
+              })}
             </div>
+
+            <div aria-hidden className="my-1 h-px w-6 bg-hairline" />
+            <button
+              aria-label={expandLabel}
+              aria-pressed={expanded}
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+              data-testid="inspector-expand-toggle"
+              onClick={() => setExpanded((value) => !value)}
+              title={expandLabel}
+              type="button"
+            >
+              <ExpandIcon aria-hidden size={14} strokeWidth={1.75} />
+            </button>
+            <button
+              aria-label={t.close}
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+              data-testid="inspector-close"
+              onClick={onClose}
+              title={t.close}
+              type="button"
+            >
+              <X
+                aria-hidden
+                className="shrink-0"
+                size={14}
+                strokeWidth={1.75}
+              />
+            </button>
           </div>
-        )}
+        </div>
       </aside>
     </div>
   )

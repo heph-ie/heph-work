@@ -152,6 +152,17 @@ it("shows only real controls on mixed rows and never invents a provider thread",
   expect(screen.queryByRole("button", { name: /Show all/ })).toBeNull()
   expect(screen.getAllByRole("button", { name: /Detach/ })).toHaveLength(1)
   expect(screen.getAllByRole("button", { name: /Stop this/ })).toHaveLength(1)
+  const parent = state("route")
+  for (const name of ["Task a", en.openSubagent]) {
+    fireEvent.click(within(row("a")).getByRole("button", { name }))
+    expect(state("inspector")).toMatchObject({
+      kind: "subagent",
+      taskId: "a",
+      childThreadId: "child-a",
+      parentThreadId,
+    })
+    expect(state("route")).toEqual(parent)
+  }
   const service = screen.getByTestId("provider-subagent-row-audit")
   fireEvent.click(
     within(service).getByRole("button", { name: en.openSubagent }),

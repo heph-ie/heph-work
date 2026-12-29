@@ -35,6 +35,7 @@ export type SubagentInspector = {
       childThreadId: string
       worktreePath?: string
     }
+  | { origin: "list" }
   | { origin: "provider"; provider: ProviderSubagent }
 )
 
