@@ -1,7 +1,7 @@
 import { ArrowUpRight, FileDiff, Square, X } from "lucide-react"
-import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { useStopExecution } from "../lib/useStopExecution.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
@@ -45,7 +45,7 @@ export function SubagentDrawer({
   hideTitle = false,
   onClose,
 }: SubagentDrawerProps) {
-  const { client, stores, t, navigate, openDiff } = useApp()
+  const { stores, t, navigate, openDiff } = useApp()
   const delegatedTasks = useStore(stores.delegatedTask)
   const agents = useStore(stores.agent)
   const threads = useStore(stores.thread)
@@ -53,7 +53,6 @@ export function SubagentDrawer({
   const workspaces = useStore(stores.workspace)
   const gates = useStore(stores.gate)
   const turns = useStore(stores.turn)
-  const [stoppingKey, setStoppingKey] = useState<string | null>(null)
 
   const task =
     delegatedTasks.find((item) => item.id === taskId) ??
@@ -100,27 +99,10 @@ export function SubagentDrawer({
         tr.status === "waiting_gate"),
   )
   const canStop = isActive || hasActiveChildTurn
-  const stopKey =
-    isActive && task ? `task:${task.id}` : `thread:${childThreadId}`
-  const stopping = stoppingKey === stopKey
-
-  function stopTask() {
-    if (!canStop || stopping) {
-      return
-    }
-    const reqKey = stopKey
-    setStoppingKey(reqKey)
-    const request =
-      isActive && task
-        ? client.call("delegation.cancel", { taskId: task.id })
-        : client.call("channels.stopThread", { threadId: childThreadId })
-    void request
-      .catch(() => {})
-      .finally(() => {
-        setStoppingKey((prev) => (prev === reqKey ? null : prev))
-      })
-  }
-
+  const { stop: stopTask, stopping } = useStopExecution(
+    childThreadId,
+    isActive ? task?.id : undefined,
+  )
   return (
     <div
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"

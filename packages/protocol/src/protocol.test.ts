@@ -3,7 +3,6 @@ import {
   AcpCapabilitiesSchema,
   AgentAvatarSchema,
   AgentProfileSchema,
-  AgentTemplateSchema,
   ArtifactRefSchema,
   AutomationPatchSchema,
   AutomationRunPatchSchema,
@@ -145,7 +144,7 @@ describe("@heph/protocol AgentProfile validation", () => {
         updatedAt: now,
         permissionPolicy,
       }
-      for (const schema of [AgentProfileSchema, AgentTemplateSchema]) {
+      for (const schema of [AgentProfileSchema]) {
         const parsed = schema.parse(input)
         expect(parsed.permissionPolicy).toBe(permissionPolicy)
         expect(parsed).not.toHaveProperty("role")
@@ -735,25 +734,10 @@ describe("@heph/protocol avatars, templates, persona fields & gate options", () 
     ).toBe(false)
   })
 
-  it("round-trips AgentTemplate and extended AgentProfile / MemberSession fields", () => {
-    const template = AgentTemplateSchema.parse({
-      id: "tpl_1",
-      name: "Architect",
-      providerId: "claude-code",
-      description: "System design lead",
-      systemPrompt: "Think in invariants first.",
-      avatar: { kind: "notionists", seed: "arch", bgTone: "violet" },
-      permissionPolicy: "ask",
-      hostToolsPolicy: "agent",
-      createdAt: now,
-      updatedAt: now,
-    })
-    expect(template.systemPrompt).toBe("Think in invariants first.")
-    expect(template.avatar?.kind).toBe("notionists")
-
+  it("round-trips extended AgentProfile / MemberSession fields", () => {
     const profile = AgentProfileSchema.parse({
       ...agent,
-      templateId: "tpl_1",
+
       description: "Project architect",
       systemPrompt: "Respect module boundaries.",
       avatar: {
@@ -765,7 +749,7 @@ describe("@heph/protocol avatars, templates, persona fields & gate options", () 
       updatedAt: now,
       archivedAt: "2026-12-25T00:00:00Z",
     })
-    expect(profile.templateId).toBe("tpl_1")
+
     expect(profile.systemPrompt).toBe("Respect module boundaries.")
     expect(profile.avatar?.kind).toBe("uploaded")
     expect(profile.updatedAt).toBe(now)
@@ -785,7 +769,7 @@ describe("@heph/protocol avatars, templates, persona fields & gate options", () 
     expect(session.appliedPersonaHash).toBe("deadbeef")
   })
 
-  it("accepts workspace.updated and global agent_template domain events", () => {
+  it("accepts workspace.updated", () => {
     const wsUpdated = StoreDomainEventSchema.parse({
       id: "e_ws_upd",
       seq: 8,
@@ -802,44 +786,7 @@ describe("@heph/protocol avatars, templates, persona fields & gate options", () 
       },
     })
     expect(wsUpdated.type).toBe("workspace.updated")
-
-    const tpl = {
-      id: "tpl_1",
-      name: "Reviewer",
-      providerId: "codex",
-      permissionPolicy: "ask" as const,
-      createdAt: now,
-      updatedAt: now,
-    }
-    const created = StoreDomainEventSchema.parse({
-      id: "e_tpl_1",
-      seq: 9,
-      workspaceId: "*",
-      createdAt: now,
-      type: "agent_template.created",
-      payload: { agentTemplate: tpl },
-    })
-    const updated = StoreDomainEventSchema.parse({
-      id: "e_tpl_2",
-      seq: 10,
-      workspaceId: "*",
-      createdAt: now,
-      type: "agent_template.updated",
-      payload: { agentTemplate: { ...tpl, name: "Senior Reviewer" } },
-    })
-    const deleted = StoreDomainEventSchema.parse({
-      id: "e_tpl_3",
-      seq: 11,
-      workspaceId: "*",
-      createdAt: now,
-      type: "agent_template.deleted",
-      payload: { agentTemplateId: "tpl_1" },
-    })
-    expect(created.workspaceId).toBe("*")
-    expect(updated.type).toBe("agent_template.updated")
-    expect(deleted.type).toBe("agent_template.deleted")
   })
-
   it("computes deterministic personaConfigHash sensitive only to session-binding fields", () => {
     const base = {
       ...agent,

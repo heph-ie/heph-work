@@ -7,7 +7,6 @@ const snapshot = {
   daemonInstanceId: "a",
   snapshotSeq: 5,
   workspaces: [],
-  agentTemplates: [],
   agentProfiles: [],
   channels: [],
   threads: [],

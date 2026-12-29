@@ -23,6 +23,7 @@ import {
   type GateOption,
   isTerminalDelegatedTaskStatus as isTerminalTaskStatus,
   type Message,
+  type MessageDelivery,
   type PermissionPolicy,
   type PostHumanMessageResult,
   type PromptBlock,
@@ -106,6 +107,10 @@ export interface ChannelWorktreeHost {
  * module graph (node-pty, ws) into its import tree.
  */
 export interface ChannelAcpHost {
+  getRuntimeOverrides?(
+    threadId: string,
+    agentProfileId: string,
+  ): ExecutionConfig | undefined
   openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle>
   sendPrompt(handleId: string, opts: SendPromptOptions): Promise<PromptResult>
   cancel(handleId: string): Promise<void>
@@ -119,6 +124,8 @@ export interface ChannelBusEngineOptions {
   agentTools?: CollabMcpDeps["agentTools"]
   collab?: CollabBridgeEnv
   getCollab?: () => CollabBridgeEnv | undefined
+  maxDelegationDepth?: number
+  writerOwner?: (path: string) => string | undefined
   limiter?: DelegateLaunchLimiter
 }
 
@@ -129,7 +136,8 @@ export interface PostHumanMessageInput {
   threadId: string
   body: string
   authorName?: string
-  mode?: "steer" | "queue"
+  deliveryMode?: "auto" | "queue" | "note" | "steer"
+  requestId?: string
   requireApproval?: boolean
   attachmentArtifactIds?: string[]
   mentionedAgentIds?: string[]
@@ -147,6 +155,9 @@ interface QueuedDispatchIntent {
 export type { PostHumanMessageResult } from "@heph/protocol"
 
 export interface StopThreadResult {
+  stoppedTurns: number
+  pausedDeliveries: number
+  cancelledTasks: number
   cancelledTurnIds: string[]
   stoppedThroughSequence: number
 }
@@ -155,7 +166,10 @@ export interface DelegateTaskInput {
   parentThreadId: string
   parentTurnId?: string
   parentAgentProfileId: string
-  targetAgent: string
+  targetAgent?: string
+  targetEngine?: string
+  model?: string
+  configOptions?: Record<string, string>
   task: string
   title?: string
   isolation?: "shared" | "worktree"
@@ -321,6 +335,10 @@ export class ChannelBusEngine implements CollabEnginePort {
   private readonly getCollab: () => CollabBridgeEnv | undefined
   readonly limiter: DelegateLaunchLimiter
 
+  private readonly sharedWriterProbes = new Map<
+    string,
+    { count: number; concurrent: boolean }
+  >()
   private readonly threadQueues = new KeyedSerialExecutor<string>()
   private readonly busyTurnsByThread = new Map<string, Set<string>>()
   private readonly steeringByThread = new Map<string, Message[]>()
@@ -336,6 +354,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     string,
     PermissionPolicy
   >()
+  private disposed = false
   private readonly drainingThreads = new Set<string>()
   private readonly unsubscribeEvents: () => void
 
@@ -362,6 +381,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   }
 
   dispose(): void {
+    this.disposed = true
     this.unsubscribeEvents()
     this.limiter.dispose()
     for (const controller of this.taskAbortControllers.values()) {
@@ -399,15 +419,32 @@ export class ChannelBusEngine implements CollabEnginePort {
         Math.max(cursor, ...notes.map((note) => note.sequence)),
       )
     }
+    const fetched = this.store.deliveries.apply(threadId, {
+      op: "fetched",
+      turnId,
+    })
     return {
       header: STEERING_HEADER,
-      notes: notes.map(({ id, sequence, authorLabel, body }) => ({
+      notes: [
+        ...notes,
+        ...fetched.map((note) => ({
+          id: note.id,
+          sequence: note.position,
+          authorLabel: note.authorName ?? "human",
+          body: note.body,
+        })),
+      ].map(({ id, sequence, authorLabel, body }) => ({
         id,
         sequence,
         authorLabel: escapePromptTags(authorLabel),
         body: escapePromptTags(body),
       })),
-      queuedMessages: (this.queuedByThread.get(threadId) ?? []).length,
+      queuedMessages:
+        (this.queuedByThread.get(threadId) ?? []).length +
+        this.store.deliveries
+          .pending(threadId)
+          .filter((row) => row.kind === "queue" && row.status === "queued")
+          .length,
     }
   }
 
@@ -423,84 +460,173 @@ export class ChannelBusEngine implements CollabEnginePort {
       throw new Error(`workspace ${thread.workspaceId} not found`)
     }
 
-    const admission = await this.enqueue(thread.id, () => {
-      const current = this.store.threads.get(thread.id)
-      if (!current) throw new Error("Execution thread no longer exists")
-      const lead = this.resolveLeadAgent(current, channel)
-      if (input.expectedAgentId && lead.id !== input.expectedAgentId)
-        throw new Error("Execution agent changed")
-      if (
-        input.executionConfig &&
-        (!input.executionAttemptId ||
-          !input.expectedAgentId ||
-          channel.kind !== "dm")
-      )
-        throw new Error("Execution configuration requires a bound DM attempt")
-      const message = this.store.messages.append({
-        executionConfig: input.executionConfig && {
-          ...input.executionConfig,
+    const admission = await this.enqueue(thread.id, () =>
+      this.store.orchestrator.transaction(() => {
+        if (this.disposed) throw new Error("Channel bus disposed")
+        const current = this.store.threads.get(thread.id)
+        if (!current) throw new Error("Execution thread no longer exists")
+        const lead = this.resolveLeadAgent(current, channel)
+        if (input.expectedAgentId && lead.id !== input.expectedAgentId)
+          throw new Error("Execution agent changed")
+        if (
+          input.executionConfig &&
+          input.executionAttemptId &&
+          (!input.expectedAgentId || channel.kind !== "dm")
+        )
+          throw new Error("Execution configuration requires a bound DM attempt")
+        const requestId =
+          input.requestId ?? input.executionAttemptId ?? crypto.randomUUID()
+        const prior = this.store.deliveries.find(thread.id, requestId)
+        if (prior) return { receipt: prior }
+        if (input.deliveryMode === "steer")
+          throw new Error(
+            "Native steering unavailable. Send a pull note or queue a follow-up.",
+          )
+        const note = input.deliveryMode === "note"
+        if (
+          note &&
+          (input.executionConfig ||
+            input.attachmentArtifactIds?.length ||
+            input.requireApproval ||
+            input.mentionedAgentIds?.length)
+        )
+          throw new Error("Pull notes support plain text only")
+        const active = note
+          ? Array.from(this.busyTurnsByThread.get(thread.id) ?? [])
+              .map((id) => this.store.turns.get(id))
+              .find(
+                (turn) =>
+                  turn?.agentProfileId === lead.id &&
+                  (turn.status === "running" || turn.status === "waiting_gate"),
+              )
+          : undefined
+        const delivery = this.store.deliveries.enqueue(thread.id, {
+          requestId,
+          kind: note ? "note" : "queue",
+          messageId: input.executionAttemptId,
+          turnId: active?.id,
           agentProfileId: lead.id,
-        },
-        executionAttemptId: input.executionAttemptId,
-        threadId: thread.id,
-        authorType: "human",
-        authorLabel: input.authorName ?? "human",
-        body: input.body,
-        ...(input.attachmentArtifactIds?.length
-          ? { artifactIds: input.attachmentArtifactIds }
-          : {}),
-      })
+          executionConfig: input.executionConfig,
+          authorName: input.authorName,
+          body: input.body,
+          attachments: input.attachmentArtifactIds,
+          requireApproval: input.requireApproval,
+          mentionedAgentIds: input.mentionedAgentIds,
+        })
+        if (
+          note ||
+          this.isThreadBusy(thread.id) ||
+          delivery.status === "paused"
+        )
+          return { receipt: delivery }
+        const claimed = this.store.deliveries.apply(thread.id, {
+          op: "claim",
+        })[0]
+        if (!claimed) return { receipt: delivery }
+        this.acquireBusy(thread.id, claimed.id)
+        return { claimed, delivery }
+      }),
+    )
+    if (admission.receipt) return this.receipt(admission.receipt)
+    const result = this.dispatchDelivery(
+      thread,
+      workspace,
+      channel,
+      admission.claimed,
+    )
+    if (admission.claimed.id === admission.delivery.id) return result
+    void result.catch((error) => console.error("Queued dispatch failed", error))
+    return this.receipt(admission.delivery)
+  }
+
+  private receipt(delivery: MessageDelivery): PostHumanMessageResult {
+    const messageId = delivery.messageId ?? delivery.id
+    const base = {
+      delivery,
+      messageId,
+      dispatchedTurns: [],
+      spawnedChildThreads: [],
+    }
+    if (delivery.kind === "note")
+      return {
+        ...base,
+        outcome: "noted",
+        queued: false,
+        turnId: delivery.turnId,
+      }
+    if (delivery.status === "dispatched" && delivery.turnId)
+      return {
+        ...base,
+        outcome: "dispatched",
+        queued: false,
+        turnId: delivery.turnId,
+        message: this.store.messages.get(messageId),
+      }
+    if (delivery.status === "cancelled" || delivery.status === "failed")
+      throw new Error(delivery.errorMessage ?? "Delivery cancelled")
+    return { ...base, outcome: "queued", queued: true }
+  }
+
+  private async dispatchDelivery(
+    thread: Thread,
+    workspace: Workspace,
+    channel: Channel,
+    delivery: MessageDelivery,
+  ): Promise<PostHumanMessageResult> {
+    const threadId = thread.id
+    const messageId = delivery.messageId ?? delivery.id
+    try {
+      const lead = this.resolveLeadAgent(thread, channel)
+      if (lead.id !== delivery.agentProfileId || lead.archivedAt)
+        throw new Error("Delivery target unavailable")
       const mentionedAgents =
         thread.relationshipToParent === "subagent" || channel.kind !== "channel"
           ? []
           : this.resolveMentionedTeammates(
               channel,
               thread.workspaceId,
-              message.body,
-              input.mentionedAgentIds,
+              delivery.body,
+              delivery.mentionedAgentIds,
             )
-      const intent: QueuedDispatchIntent = {
-        message,
-        rootRequestId: message.id,
-        requireApproval: input.requireApproval,
-        lead,
+      const cwd = this.writableRoot(thread, workspace)
+      const spawnedChildThreads: Thread[] = []
+      const turn = await this.dispatchTurn({
+        thread,
+        agent: lead,
+        trigger: delivery,
+        cwd,
+        ...(lead.permissionPolicy !== "readonly" ? { lockPath: cwd } : {}),
+        rootRequestId: messageId,
+        spawnedChildThreads,
+        requireApproval: delivery.requireApproval,
         mentionedAgents,
+      })
+      return {
+        message: this.store.messages.get(messageId),
+        messageId,
+        turnId: turn.id,
+        outcome: "dispatched",
+        queued: false,
+        dispatchedTurns: [turn],
+        spawnedChildThreads,
       }
-      if (!this.isThreadBusy(thread.id)) {
-        this.acquireBusy(thread.id, message.id)
-        return { intent }
-      }
-      const active = Array.from(this.busyTurnsByThread.get(thread.id) ?? [])
-        .map((id) => this.store.turns.get(id))
-        .find(
-          (turn) =>
-            turn &&
-            (!input.expectedAgentId ||
-              turn.agentProfileId === input.expectedAgentId) &&
-            (turn.status === "running" || turn.status === "waiting_gate"),
-        )
-      const queued =
-        !!input.executionConfig ||
-        input.mode === "queue" ||
-        (!!input.expectedAgentId && !active)
-      if (queued) this.queueIntent(intent)
-      else this.addSteering(message)
-      return { message, queued, turnId: active?.id }
-    })
-    if (admission.intent)
-      return this.dispatchIntent(thread, workspace, admission.intent)
-    return {
-      ...(admission.queued
-        ? { outcome: "queued" as const, queued: true as const }
-        : {
-            outcome: "steered" as const,
-            queued: false as const,
-            turnId: admission.turnId,
-          }),
-      messageId: admission.message.id,
-      message: admission.message,
-      dispatchedTurns: [],
-      spawnedChildThreads: [],
+    } catch (error) {
+      this.store.orchestrator.transaction(() => {
+        if (
+          this.store.deliveries.find(threadId, delivery.requestId)?.status ===
+          "claimed"
+        ) {
+          this.store.deliveries.apply(threadId, {
+            op: "failed",
+            id: delivery.id,
+            errorMessage: String(error),
+          })
+          this.store.deliveries.apply(threadId, { op: "pause" })
+        }
+      })
+      throw error
+    } finally {
+      this.releaseBusy(threadId, delivery.id)
     }
   }
 
@@ -588,6 +714,46 @@ export class ChannelBusEngine implements CollabEnginePort {
     }
   }
 
+  canDelegate(threadId: string): boolean {
+    const maxDepth = Math.min(
+      3,
+      Math.max(1, Math.trunc(this.options.maxDelegationDepth ?? 1)),
+    )
+    let cursor = this.store.threads.get(threadId)
+    for (let depth = 0; depth < maxDepth && cursor; depth++) {
+      if (cursor.relationshipToParent !== "subagent") return true
+      cursor = cursor.parentThreadId
+        ? this.store.threads.get(cursor.parentThreadId)
+        : undefined
+    }
+    return false
+  }
+
+  private async delegationIsolation(
+    path: string,
+    requested: DelegateTaskInput["isolation"],
+    policy: PermissionPolicy,
+  ): Promise<DelegatedTaskIsolation> {
+    if (policy === "readonly" && requested !== "worktree") return "shared"
+    if (requested !== "shared")
+      return (await isGitWorkspace(path)) ? "worktree" : "shared"
+    // Register before awaiting Git so simultaneous requests both isolate.
+    const probe = this.sharedWriterProbes.get(path) ?? {
+      count: 0,
+      concurrent: false,
+    }
+    this.sharedWriterProbes.set(path, probe)
+    if (++probe.count > 1) probe.concurrent = true
+    try {
+      if (!(await isGitWorkspace(path))) return "shared"
+      return probe.concurrent || this.options.writerOwner?.(path)
+        ? "worktree"
+        : "shared"
+    } finally {
+      if (--probe.count === 0) this.sharedWriterProbes.delete(path)
+    }
+  }
+
   private delegationCeiling(
     parent: Thread,
     actorId: string,
@@ -636,8 +802,8 @@ export class ChannelBusEngine implements CollabEnginePort {
     if (!parentThread) {
       throw new Error(`thread ${input.parentThreadId} not found`)
     }
-    if (parentThread.relationshipToParent === "subagent") {
-      throw new Error("subagent threads cannot delegate further tasks")
+    if (!this.canDelegate(parentThread.id)) {
+      throw new Error("subagent delegation depth limit reached")
     }
     const workspace = this.store.workspaces.get(parentThread.workspaceId)
     if (!workspace) {
@@ -670,21 +836,30 @@ export class ChannelBusEngine implements CollabEnginePort {
       throw new Error(`agent ${input.parentAgentProfileId} not found`)
     }
 
+    if (!!input.targetAgent === !!input.targetEngine)
+      throw new Error("Specify exactly one of targetAgent or targetEngine")
+    const config = ExecutionConfigSchema.parse({
+      model: input.model,
+      configOptions: input.configOptions,
+    })
     const candidates = this.store.agents.listByWorkspace(
       parentThread.workspaceId,
     )
-    const targetAgent = candidates.find(
-      (agent) =>
-        agent.id === input.targetAgent || agent.name === input.targetAgent,
-    )
-    if (!targetAgent) {
+    const targetAgent = input.targetEngine
+      ? this.store.agents.ensureEngine(
+          parentThread.workspaceId,
+          input.targetEngine,
+        )
+      : input.targetAgent === "self" ||
+          input.targetAgent === parentActor.id ||
+          input.targetAgent === parentActor.name
+        ? parentActor
+        : (candidates.find((agent) => agent.id === input.targetAgent) ??
+          candidates.find((agent) => agent.name === input.targetAgent))
+    if (!targetAgent || targetAgent.archivedAt)
       throw new Error(
         `target agent "${input.targetAgent}" not found in workspace`,
       )
-    }
-    if (!humanFanout && targetAgent.id === parentActor.id) {
-      throw new Error("cannot delegate a task to yourself")
-    }
 
     const permissionPolicy = this.delegationCeiling(
       parentThread,
@@ -720,15 +895,14 @@ export class ChannelBusEngine implements CollabEnginePort {
       ...overrides,
     })
 
-    const gitWorkspace =
-      permissionPolicy !== "readonly" ? await isGitWorkspace(parentRoot) : false
-    if (isParentStopped()) {
-      return makeCancelledView()
-    }
-
-    const isolation: DelegatedTaskIsolation = gitWorkspace
-      ? "worktree"
-      : "shared"
+    const isolation = await this.delegationIsolation(
+      parentRoot,
+      humanFanout && permissionPolicy !== "readonly"
+        ? "worktree"
+        : input.isolation,
+      permissionPolicy,
+    )
+    if (isParentStopped()) return makeCancelledView()
     const reservation = await this.enqueue(parentThread.id, () => {
       if (isParentStopped()) return
       return this.store.delegatedTasks.reserve({
@@ -843,6 +1017,10 @@ export class ChannelBusEngine implements CollabEnginePort {
           threadId: createdChildThread.id,
           authorType: "system",
           authorLabel: parentActor.name,
+          executionConfig:
+            config.model || config.configOptions
+              ? { ...config, agentProfileId: targetAgent.id }
+              : undefined,
           notice: {
             kind: "context_handoff",
             handoffId: initialHandoff.id,
@@ -1090,13 +1268,31 @@ export class ChannelBusEngine implements CollabEnginePort {
     }
   }
 
+  detachSubagent(threadId: string): Promise<Thread> {
+    return this.enqueue(threadId, () => {
+      const task = this.store.delegatedTasks.getByChildThread(threadId)
+      if (!task) throw new Error("No linked subagent task")
+      const pending = this.store.delegatedQuestions.listPendingByChild(threadId)
+      const thread = this.store.threads.detachSubagent(threadId)
+      this.cancelQueuedWakes(task.parentThreadId, { taskId: task.id })
+      for (const question of pending)
+        this.questionWaiters.resolve(question.id, {
+          status: "cancelled",
+          questionId: question.id,
+        })
+      this.taskWaiters.resolve(task.id, undefined)
+      return thread
+    })
+  }
+
   async cancelDelegatedTask(input: CancelDelegatedTaskInput): Promise<{
     taskId: string
     childThreadId: string
     status: DelegatedTaskStatus
   }> {
     const task = this.store.delegatedTasks.get(input.taskId)
-    if (!task) throw new Error(`delegated task ${input.taskId} not found`)
+    if (!task || task.detachedAt)
+      throw new Error(`delegated task ${input.taskId} not found`)
     if (
       input.parentThreadId !== undefined &&
       task.parentThreadId !== input.parentThreadId
@@ -1308,7 +1504,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   /**
    * Atomic cascading Stop: advances the thread's `stoppedThroughSequence`
    * watermark, cancels pending decision gates and delegated questions,
-   * clears queued human messages, steering notes, and queued wakes, cancels
+   * pauses queued human messages, clears steering notes and queued wakes, cancels
    * active turns and live ACP handles, and cascades to cancel all active
    * delegated child tasks with `completionWake: "none"`.
    */
@@ -1321,7 +1517,13 @@ export class ChannelBusEngine implements CollabEnginePort {
     visited: Set<string>,
   ): Promise<StopThreadResult> {
     if (visited.has(threadId)) {
-      return { cancelledTurnIds: [], stoppedThroughSequence: 0 }
+      return {
+        cancelledTurnIds: [],
+        stoppedThroughSequence: 0,
+        stoppedTurns: 0,
+        pausedDeliveries: 0,
+        cancelledTasks: 0,
+      }
     }
     visited.add(threadId)
 
@@ -1329,8 +1531,18 @@ export class ChannelBusEngine implements CollabEnginePort {
     if (!thread) throw new Error(`thread ${threadId} not found`)
     this.bumpStopEpoch(threadId)
 
-    const { cancelledTurnIds, stoppedThroughSequence, childThreadIds } =
-      await this.enqueue(threadId, () => {
+    const {
+      cancelledTurnIds,
+      stoppedThroughSequence,
+      childThreadIds,
+      paused,
+      taskIds,
+    } = await this.enqueue(threadId, () =>
+      this.store.orchestrator.transaction(() => {
+        const paused = this.store.deliveries.apply(threadId, {
+          op: "pause",
+        }).length
+        const taskIds: string[] = []
         const maxSeq =
           this.store.messages.listByThread(threadId).at(-1)?.sequence ?? 0
         this.store.memberSessions.advanceStoppedThrough(threadId, maxSeq)
@@ -1361,10 +1573,8 @@ export class ChannelBusEngine implements CollabEnginePort {
             completionWake: "none",
             errorMessage: "Stopped by parent thread",
           })
-          this.taskAbortControllers.get(task.id)?.abort()
-          this.taskAbortControllers.delete(task.id)
+          taskIds.push(task.id)
           this.cancelPendingQuestionsForChild(task.childThreadId)
-          this.taskWaiters.resolve(task.id, undefined)
           childThreadIds.push(task.childThreadId)
         }
 
@@ -1391,8 +1601,20 @@ export class ChannelBusEngine implements CollabEnginePort {
             .map((session) => session.stoppedThroughSequence),
           0,
         )
-        return { cancelledTurnIds, stoppedThroughSequence, childThreadIds }
-      })
+        return {
+          cancelledTurnIds,
+          stoppedThroughSequence,
+          childThreadIds,
+          paused,
+          taskIds,
+        }
+      }),
+    )
+    for (const id of taskIds) {
+      this.taskAbortControllers.get(id)?.abort()
+      this.taskAbortControllers.delete(id)
+      this.taskWaiters.resolve(id, undefined)
+    }
 
     const acp = this.getAcp()
     try {
@@ -1423,13 +1645,25 @@ export class ChannelBusEngine implements CollabEnginePort {
       }
     }
 
+    let pausedDeliveries = paused
+    let cancelledTasks = taskIds.length
+    let stoppedTurns = cancelledTurnIds.length
     for (const childThreadId of childThreadIds) {
       if (this.store.threads.get(childThreadId)) {
-        await this.stopThreadInternal(childThreadId, visited)
+        const child = await this.stopThreadInternal(childThreadId, visited)
+        pausedDeliveries += child.pausedDeliveries
+        cancelledTasks += child.cancelledTasks
+        stoppedTurns += child.stoppedTurns
       }
     }
 
-    return { cancelledTurnIds, stoppedThroughSequence }
+    return {
+      cancelledTurnIds,
+      stoppedThroughSequence,
+      stoppedTurns,
+      pausedDeliveries,
+      cancelledTasks,
+    }
   }
 
   private resolveLeadAgent(thread: Thread, channel: Channel): AgentProfile {
@@ -1452,7 +1686,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     const seen = new Set<string>()
     const add = (agent: AgentProfile | undefined) => {
       if (!agent || agent.archivedAt !== undefined) return
-      if (agent.workspaceId !== workspaceId) return
+      if (agent.workspaceId && agent.workspaceId !== workspaceId) return
       if (!channel.memberAgentIds.includes(agent.id) || seen.has(agent.id))
         return
       seen.add(agent.id)
@@ -1783,7 +2017,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   private async dispatchTurn(opts: {
     thread: Thread
     agent: AgentProfile
-    trigger: Message
+    trigger: Message | MessageDelivery
     cwd: string
     ceiling?: PermissionPolicy
     lockPath?: string
@@ -1794,37 +2028,62 @@ export class ChannelBusEngine implements CollabEnginePort {
     wakeBatch?: { ids: Set<string>; body: string }
   }): Promise<Turn> {
     const acp = this.mustAcp()
-    const { thread, agent, trigger } = opts
+    const { thread, agent, trigger: source } = opts
     const expectedHandoffVersion =
       thread.relationshipToParent === "subagent"
-        ? (this.handoffVersionByTrigger.get(trigger) ??
+        ? (("sequence" in source
+            ? this.handoffVersionByTrigger.get(source)
+            : undefined) ??
           this.store.delegatedTasks.getByChildThread(thread.id)?.handoffVersion)
         : undefined
 
     // Queued dispatches, wakes and initial child launches enter here directly.
-    this.acquireBusy(thread.id, trigger.id)
-    const { session, turn } = await this.enqueue(thread.id, () => {
-      const delegated =
-        thread.relationshipToParent === "subagent"
-          ? this.store.delegatedTasks.getByChildThread(thread.id)
-          : undefined
-      if (delegated) {
-        const fresh = this.store.threads.get(thread.id)
-        if (!fresh || delegated.status === "cancelled")
-          throw new Error("Child no longer available")
-        this.checkTaskBinding(delegated, fresh, opts.cwd)
-      }
-      const session = this.memberSession(thread.id, agent.id)
-      const turn = this.store.turns.start({
-        threadId: thread.id,
-        memberSessionId: session.id,
-        agentProfileId: agent.id,
-        triggerMessageId: trigger.id,
-        triggerSequence: trigger.sequence,
-      })
-      this.acquireBusy(thread.id, turn.id)
-      return { session, turn }
-    }).finally(() => this.releaseBusy(thread.id, trigger.id))
+    this.acquireBusy(thread.id, source.id)
+    const { session, turn, trigger } = await this.enqueue(thread.id, () =>
+      this.store.orchestrator.transaction(() => {
+        const trigger =
+          "sequence" in source
+            ? source
+            : this.store.messages.append({
+                threadId: thread.id,
+                executionAttemptId: source.messageId,
+                authorType: "human",
+                authorLabel: source.authorName ?? "human",
+                body: source.body,
+                artifactIds: source.attachments,
+                executionConfig: source.executionConfig && {
+                  ...source.executionConfig,
+                  agentProfileId: agent.id,
+                },
+              })
+        const delegated =
+          thread.relationshipToParent === "subagent"
+            ? this.store.delegatedTasks.getByChildThread(thread.id)
+            : undefined
+        if (delegated) {
+          const fresh = this.store.threads.get(thread.id)
+          if (!fresh || delegated.status === "cancelled")
+            throw new Error("Child no longer available")
+          this.checkTaskBinding(delegated, fresh, opts.cwd)
+        }
+        const session = this.memberSession(thread.id, agent.id)
+        const turn = this.store.turns.start({
+          threadId: thread.id,
+          memberSessionId: session.id,
+          agentProfileId: agent.id,
+          triggerMessageId: trigger.id,
+          triggerSequence: trigger.sequence,
+        })
+        if (!("sequence" in source))
+          this.store.deliveries.apply(thread.id, {
+            op: "dispatched",
+            id: source.id,
+            turnId: turn.id,
+          })
+        this.acquireBusy(thread.id, turn.id)
+        return { session, turn, trigger }
+      }),
+    ).finally(() => this.releaseBusy(thread.id, source.id))
 
     let settledTurn: Turn | undefined
     let settledError: unknown
@@ -1904,11 +2163,13 @@ export class ChannelBusEngine implements CollabEnginePort {
             channelId: thread.channelId,
             agentProfileId: activeAgent.id,
             isSubagent,
+            canDelegate: this.canDelegate(thread.id),
             permissionPolicy: effectivePermissionPolicy,
           },
           !!collab,
         )
         const instructionPolicyHash = hashOrchestrationPolicy(instructions)
+        const runtime = acp.getRuntimeOverrides?.(thread.id, activeAgent.id)
         const config = trigger.executionConfig
         if (config && config.agentProfileId !== activeAgent.id)
           throw new Error("Execution agent changed")
@@ -1917,8 +2178,11 @@ export class ChannelBusEngine implements CollabEnginePort {
         ): OpenSessionOptions => ({
           instructions,
           instructionPolicyHash,
-          model: config?.model,
-          configOptions: config?.configOptions,
+          model: config?.model ?? runtime?.model ?? activeAgent.defaultModel,
+          configOptions:
+            config?.configOptions ??
+            runtime?.configOptions ??
+            activeAgent.defaultConfigOptions,
           providerId: activeAgent.providerId,
           cwd: opts.cwd,
           permissionPolicy: effectivePermissionPolicy,
@@ -2475,12 +2739,25 @@ export class ChannelBusEngine implements CollabEnginePort {
     }
   }
 
-  private async drainThread(threadId: string): Promise<void> {
-    if (this.drainingThreads.has(threadId)) return
+  async drainThread(threadId: string): Promise<void> {
+    if (this.disposed || this.drainingThreads.has(threadId)) return
     this.drainingThreads.add(threadId)
     let reschedule = false
     try {
-      while (!this.isThreadBusy(threadId)) {
+      while (!this.disposed && !this.isThreadBusy(threadId)) {
+        const delivery = this.store.deliveries.apply(threadId, {
+          op: "claim",
+        })[0]
+        if (delivery) {
+          const thread = this.store.threads.get(threadId)
+          const workspace =
+            thread && this.store.workspaces.get(thread.workspaceId)
+          const channel = thread && this.store.channels.get(thread.channelId)
+          if (!thread || !workspace || !channel)
+            throw new Error("Delivery thread no longer exists")
+          await this.dispatchDelivery(thread, workspace, channel, delivery)
+          continue
+        }
         const queuedIntent = this.queuedByThread.get(threadId)?.shift()
         if (queuedIntent) {
           const epoch = this.getStopEpoch(threadId)
@@ -2610,6 +2887,7 @@ export class ChannelBusEngine implements CollabEnginePort {
 }
 
 export interface ChannelBusConfig {
+  maxDelegationDepth?: number
   getWorktree?: () => ChannelWorktreeHost | undefined
   getAcp?: () => ChannelAcpHost | undefined
   collab?: CollabBridgeEnv
@@ -2633,6 +2911,8 @@ export class ChannelBusService extends Service {
       registerHook: (hook) => ctx.gates.registerHook(hook),
     })
     this.engine = new ChannelBusEngine({
+      maxDelegationDepth: config.maxDelegationDepth,
+      writerOwner: (path) => host.locks.describe(path),
       agentTools: host.agentTools,
       store: host.store,
       getWorktree,
@@ -2642,6 +2922,7 @@ export class ChannelBusService extends Service {
           ? () => config.collab
           : () => (rootContext(ctx) as HostContext).daemonEndpoint,
     })
+    host.store.deliveries.recover()
     if (host.store.delegatedTasks.listActive().length > 0) {
       recoverStaleDelegations(host.store)
     }
@@ -2667,6 +2948,44 @@ export class ChannelBusService extends Service {
   }
 
   private registerSeams(): void {
+    const deliveries = (this.ctx as HostContext).store.deliveries
+    const id = z.string().min(1)
+    const scope = z.object({ threadId: id })
+    const deliveryCommands = {
+      list: scope,
+      edit: scope.extend({
+        id,
+        revision: z.int().positive(),
+        body: id,
+        attachments: z.array(id).optional(),
+      }),
+      cancel: scope.extend({ id }),
+      reorder: scope.extend({ ids: z.array(id) }),
+      resume: scope,
+      discard: scope,
+      promote: scope.extend({ id }),
+    }
+    for (const op of Object.keys(
+      deliveryCommands,
+    ) as (keyof typeof deliveryCommands)[]) {
+      this.ctx.rpc.register({
+        method: `delivery.${op}`,
+        inputSchema: deliveryCommands[op],
+        handler: (params: unknown) => {
+          const { threadId, ...fields } = deliveryCommands[op].parse(params)
+          if (op === "list") return deliveries.list(threadId)
+          const rows = deliveries.apply(threadId, {
+            ...fields,
+            op,
+          } as Parameters<typeof deliveries.apply>[1])
+          if (op === "resume" || op === "promote")
+            void this.engine.drainThread(threadId)
+          return op === "edit" || op === "cancel" || op === "promote"
+            ? rows[0]
+            : rows
+        },
+      })
+    }
     this.ctx.rpc.register({
       method: "channels.postHumanMessage",
       inputSchema: z.object({
@@ -2676,7 +2995,8 @@ export class ChannelBusService extends Service {
         threadId: z.string().min(1),
         body: z.string().min(1),
         authorName: z.string().optional(),
-        mode: z.enum(["steer", "queue"]).optional(),
+        deliveryMode: z.enum(["auto", "queue", "note", "steer"]).optional(),
+        requestId: z.string().min(1).optional(),
         requireApproval: z.boolean().optional(),
         attachmentArtifactIds: z.array(z.string().min(1)).optional(),
         mentionedAgentIds: z.array(z.string().min(1)).optional(),
@@ -2904,6 +3224,12 @@ export class ChannelBusService extends Service {
       },
     })
     this.ctx.rpc.register({
+      method: "thread.detachSubagent",
+      inputSchema: z.object({ threadId: z.string().min(1) }),
+      handler: (params: unknown) =>
+        this.engine.detachSubagent((params as { threadId: string }).threadId),
+    })
+    this.ctx.rpc.register({
       method: "thread.switchAgent",
       inputSchema: z.object({
         threadId: z.string().min(1),
@@ -2987,6 +3313,7 @@ function normalizeAcpHost(candidate: unknown): ChannelAcpHost {
     return host
   }
   return {
+    getRuntimeOverrides: host.getRuntimeOverrides?.bind(host),
     openSession: (opts) => host.openSession(opts),
     sendPrompt: (handleId, opts) => host.sendPrompt(handleId, opts),
     cancel: async (handleId) => {

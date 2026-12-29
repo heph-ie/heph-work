@@ -294,3 +294,13 @@ export function conversationDisplayTitle(
         (names.length > 2 ? ` +${names.length - 2}` : "")
     : fallbackMain
 }
+
+export function uniqueEngineName(
+  base: string,
+  agents: readonly AgentProfile[],
+) {
+  const names = new Set(agents.map((a) => a.name.toLowerCase()))
+  let name = base
+  for (let i = 2; names.has(name.toLowerCase()); i++) name = `${base} ${i}`
+  return name
+}

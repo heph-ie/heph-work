@@ -233,6 +233,7 @@ function persistenceMethods(
   if (manifest.id === "heph.todos")
     return new Set([
       ...launch,
+      "delivery.list",
       "todos.store.listNotes",
       "todos.store.addNote",
       "todos.store.list",

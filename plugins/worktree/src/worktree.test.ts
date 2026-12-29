@@ -172,6 +172,37 @@ afterEach(() => {
 })
 
 describe("@core/worktree", () => {
+  it("inspects detached commits, queued work and nested checkouts before removal", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({
+      workspaceId: h.workspaceId,
+      repoPath: h.repo,
+      threadId: h.threadId,
+    })
+    const inspect = () =>
+      h.ctx.rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id })
+    await git(wt.path, ["checkout", "--detach"])
+    await git(wt.path, ["commit", "--allow-empty", "-m", "local"])
+    const nested = path.join(wt.path, "nested")
+    await git(wt.path, ["worktree", "add", "--detach", nested])
+    const delivery = h.ctx.store.deliveries.enqueue(h.threadId, {
+      kind: "queue",
+      requestId: "request",
+      body: "follow up",
+    })
+    expect(await inspect()).toMatchObject({
+      isDetached: true,
+      branch: null,
+      unpushedCount: 1,
+      nestedWorktree: true,
+      canRemove: false,
+      ahead: 1,
+      queuedDeliveryIds: [delivery.id],
+      blockers: expect.arrayContaining(["nested", "unpushed", "deliveries"]),
+    })
+    await git(wt.path, ["worktree", "remove", nested])
+    await h.ctx.worktree.removeWorktree(wt.id)
+  })
   it("creates isolated git worktrees, binds the thread, tracks changes and converges DB-first on removal", async () => {
     const h = await setup()
 
@@ -188,6 +219,13 @@ describe("@core/worktree", () => {
     expect(wt.branch).toBe(`heph/${h.threadId}`)
     expect(wt.baseRef).toBe(h.baseSha)
     expect(existsSync(wt.path)).toBe(true)
+    const inspect = (method: string) =>
+      h.ctx.rpc.dispatch(method, { worktreeId: wt.id })
+    expect(await inspect("worktree.inspectRemoval")).toMatchObject({
+      canRemove: true,
+      blockers: [],
+      threadIds: [h.threadId],
+    })
     // Managed dir is invisible to `git status` without touching tracked files.
     const exclude = readFileSync(
       path.join(h.repo, ".git", "info", "exclude"),
@@ -202,6 +240,21 @@ describe("@core/worktree", () => {
     writeFileSync(path.join(wt.path, "src", "app.ts"), "export const v = 42\n")
     tmpFile(wt.path, "notes/new.ts", "export const fresh = true\n")
     expect((await h.ctx.worktree.getWorktreeStatus(wt.id)).changedFiles).toBe(2)
+    expect(await inspect("worktree.inspect")).toMatchObject({
+      branch: wt.branch,
+      headSha: h.baseSha,
+      isDetached: false,
+      dirtyCount: 1,
+      untrackedCount: 1,
+      ahead: 0,
+      behind: 0,
+      additions: 1,
+      deletions: 1,
+    })
+    expect(await inspect("worktree.inspectRemoval")).toMatchObject({
+      canRemove: false,
+      blockers: ["dirty", "untracked"],
+    })
     await h.ctx.worktree.removeWorktree(wt.id)
     expect(existsSync(wt.path)).toBe(false)
     const row = h.ctx.worktree.manager.store.worktrees.get(wt.id)

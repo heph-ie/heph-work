@@ -436,7 +436,7 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
   expect(cleanupItem).toHaveBeenCalledOnce()
   expect(screen.getByText("Main view")).toBeTruthy()
   fireEvent.click(screen.getByTestId("sidebar-settings-button"))
-  expect(screen.getAllByTestId(/^nav-settings-/)).toHaveLength(5)
+  expect(screen.getAllByTestId(/^nav-settings-/)).toHaveLength(6)
   fireEvent.click(screen.getByTestId("nav-settings-plugins"))
   expect(screen.getByText("Icon")).toBeTruthy()
   fireEvent.click(screen.getByText("Live label"))

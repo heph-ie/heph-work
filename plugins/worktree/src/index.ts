@@ -8,6 +8,7 @@ import { Service } from "cordis"
 import { z } from "zod"
 import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
 import * as actions from "./git-actions.js"
+import { registerInspection } from "./inspect.js"
 import { parseProjectConfig } from "./project-config.js"
 import { readWorktreeInclude } from "./worktree-include.js"
 import { WORKTREE_EFFECT, WorktreeManager } from "./worktree-manager.js"
@@ -76,6 +77,7 @@ export class WorktreeService extends Service {
         },
       },
     )
+    registerInspection(host)
     const projectInput = z.object({ workspaceId: z.string().min(1) })
     host.rpc.register({
       method: "workspace.projectConfig",

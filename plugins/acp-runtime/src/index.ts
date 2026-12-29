@@ -1,3 +1,4 @@
+import { HostToolsPolicySchema } from "@heph/protocol"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.rpc` / `ctx.http` are known on the host context.
 
@@ -114,7 +115,7 @@ const agentFields = z.object({
       z.string().refine((v) => !v.includes("\0")),
     )
     .optional(),
-  hostToolsPolicy: z.enum(["auto", "cli_only", "host_tools"]).optional(),
+  hostToolsPolicy: HostToolsPolicySchema.optional(),
   label: z.string().trim().min(1).optional(),
   nativeConfigPath: z.string().optional(),
 })
@@ -360,7 +361,7 @@ export class AcpRuntimeService extends Service {
         overrideCommand: value?.command,
         overrideArgs: value?.args,
         env: value?.env ?? {},
-        hostToolsPolicy: value?.hostToolsPolicy ?? "auto",
+        hostToolsPolicy: value?.hostToolsPolicy ?? "agent",
         nativeConfigPath: native?.path,
         nativeConfigExists: native ? existsSync(native.path) : undefined,
         nativeConfigFormat: native?.format,
@@ -602,6 +603,10 @@ export class AcpRuntimeService extends Service {
         return this.setSessionConfig(input)
       },
     })
+    this.ctx.rpc.register({
+      method: "acp.listActiveHolds",
+      handler: () => this.pool.listActiveHolds(),
+    })
     // Frontend keepalive: refreshes the sweep protection window.
     this.ctx.rpc.register({
       method: "acp.session.keepalive",
@@ -656,10 +661,7 @@ export class AcpRuntimeService extends Service {
     return this.pool.openSession({
       ...opts,
       hostToolsPolicy:
-        setting?.hostToolsPolicy === "cli_only"
-          ? "agent"
-          : (opts.hostToolsPolicy ??
-            (setting?.hostToolsPolicy === "host_tools" ? "host" : "agent")),
+        opts.hostToolsPolicy ?? setting?.hostToolsPolicy ?? "agent",
       registryMcpServers: (opts.workspaceId !== undefined
         ? this.ctx.mcpRegistry.listForWorkspace(opts.workspaceId)
         : []
@@ -878,6 +880,10 @@ export class AcpRuntimeService extends Service {
     opts: Parameters<SessionPool["getSessionMeta"]>[0],
   ): ReturnType<SessionPool["getSessionMeta"]> {
     return this.pool.getSessionMeta(opts)
+  }
+
+  getRuntimeOverrides(threadId: string, agentProfileId: string) {
+    return this.pool.getRuntimeOverrides(threadId, agentProfileId)
   }
 
   setSessionConfig(

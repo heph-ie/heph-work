@@ -540,7 +540,7 @@ describe("collab MCP tools", () => {
     })
   })
 
-  it("delegate_task refuses self-delegation and missing targets", async () => {
+  it("delegate_task clones the caller by name and rejects missing targets", async () => {
     const rig = await makeRig()
     const acp = makeFakeAcp(rig.store)
     const worktree = makeFakeWorktree()
@@ -554,9 +554,13 @@ describe("collab MCP tools", () => {
     await expect(
       handlers.delegate_task(collabCtx(rig, turn), {
         targetAgent: "claude",
-        task: "loop",
+        task: "review",
+        mode: "wait",
       }),
-    ).rejects.toThrow(/yourself|self/i)
+    ).resolves.toMatchObject({
+      targetAgentProfileId: turn.agentProfileId,
+      status: "completed",
+    })
     await expect(
       handlers.delegate_task(collabCtx(rig, turn), {
         targetAgent: "ghost",
@@ -702,10 +706,11 @@ describe("collab MCP tools", () => {
     })
     await waitUntil(() => acp.started.includes("claude"))
 
-    // Mid-turn steer (default mode): ledger append + live note, no dispatch.
+    // Pull notes become fetched only after the MCP tool returns them.
     const steered = await engine.postHumanMessage({
       threadId: rig.thread.id,
       body: "focus on the parser first",
+      deliveryMode: "note",
     })
     expect(steered.queued).toBe(false)
     expect(steered.dispatchedTurns).toEqual([])
@@ -725,6 +730,11 @@ describe("collab MCP tools", () => {
       notes: Array<{ body: string }>
       queuedMessages: number
     }
+    expect(
+      rig.store.deliveries
+        .list(rig.thread.id)
+        .find((row) => row.kind === "note")?.status,
+    ).toBe("fetched")
     expect(snapshot.notes.map((note) => note.body)).toEqual([
       "focus on the parser first",
     ])
@@ -1002,7 +1012,7 @@ describe("per-thread steer/queue", () => {
     const queued = await engine.postHumanMessage({
       threadId: rig.thread.id,
       body: "task two",
-      mode: "queue",
+      deliveryMode: "queue",
     })
     expect(queued.queued).toBe(true)
     expect(queued.dispatchedTurns).toEqual([])
@@ -1016,11 +1026,12 @@ describe("per-thread steer/queue", () => {
     expect(done.filter((turn) => turn.status === "completed").length).toBe(2)
   })
 
-  it("drains the queue on turn failure too", async () => {
+  it("pauses the queue on failure until explicitly resumed", async () => {
     const rig = await makeRig()
     const acp = makeFakeAcp(rig.store)
     const engine = makeEngine(rig, acp, makeFakeWorktree())
 
+    acp.hold("claude")
     acp.failNextPrompt("claude")
     // Capture the rejection up front: the dispatch fails while this test
     // is still awaiting `waitUntil`, and an unhandled window would trip
@@ -1035,20 +1046,25 @@ describe("per-thread steer/queue", () => {
     await engine.postHumanMessage({
       threadId: rig.thread.id,
       body: "task two",
-      mode: "queue",
+      deliveryMode: "queue",
     })
 
     acp.release("claude")
     const failure = await firstFailure
     expect(failure).toBeInstanceOf(Error)
     expect((failure as Error).message).toMatch(/mock prompt failure/)
+    const [paused] = rig.store.deliveries.pending(rig.thread.id)
+    expect(paused.status).toBe("paused")
+    expect(acp.started).toHaveLength(1)
+    rig.store.deliveries.apply(rig.thread.id, { op: "resume" })
+    await engine.drainThread(rig.thread.id)
     await waitUntil(() => acp.started.length === 2)
     const turns = rig.store.turns.listByThread(rig.thread.id)
     expect(turns.some((turn) => turn.status === "failed")).toBe(true)
     expect(turns.some((turn) => turn.status === "completed")).toBe(true)
   })
 
-  it("one-click Stop cancels question gates, clears the queue and steering notes", async () => {
+  it("one-click Stop cancels question gates, pauses the queue and expires notes", async () => {
     const rig = await makeRig()
     const acp = makeFakeAcp(rig.store)
     const worktree = makeFakeWorktree()
@@ -1067,12 +1083,13 @@ describe("per-thread steer/queue", () => {
     const steered = await engine.postHumanMessage({
       threadId: rig.thread.id,
       body: "steer note",
+      deliveryMode: "note",
     })
     expect(steered.queued).toBe(false)
     const queued = await engine.postHumanMessage({
       threadId: rig.thread.id,
       body: "queued two",
-      mode: "queue",
+      deliveryMode: "queue",
     })
     expect(queued.queued).toBe(true)
 
@@ -1087,13 +1104,23 @@ describe("per-thread steer/queue", () => {
           .filter((gate) => gate.kind === "question").length === 1,
     )
 
-    await engine.stopThread(rig.thread.id)
+    const receipt = await engine.stopThread(rig.thread.id)
+    expect(receipt).toMatchObject({
+      stoppedTurns: 2,
+      cancelledTasks: 0,
+      pausedDeliveries: 1,
+    })
+    expect(
+      rig.store.deliveries
+        .list(rig.thread.id)
+        .find((row) => row.kind === "note")?.status,
+    ).toBe("expired")
     const outcome = (await question) as { status: string }
     expect(outcome.status).toBe("cancelled")
 
     acp.release("claude")
     await first
-    // The queued message never dispatches: Stop cleared the tray.
+    // Stop holds the queued message until an explicit resume.
     expect(acp.started).toEqual(["claude"])
     const turn = rig.store.turns
       .listByThread(rig.thread.id)
@@ -1233,7 +1260,7 @@ it("advertises and enforces nonblank MCP parameters", async () => {
   )
   expect(COLLAB_TOOL_INPUT_SCHEMAS.delegate_task).toMatchObject({
     properties: { task: { pattern: "\\S" } },
-    required: ["targetAgent", "task"],
+    required: ["task"],
   })
   const handlers = createCollabMcpHandlers({} as CollabMcpDeps)
   await expect(

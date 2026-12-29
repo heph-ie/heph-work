@@ -68,6 +68,7 @@ interface LaunchIds {
 }
 
 interface LaunchRequest extends ExecutionRequest {
+  origin: import("@heph/protocol").ThreadOrigin
   workspaceId: string
   title: string
   isolation: AutomationIsolation
@@ -96,6 +97,7 @@ export async function launchIsolatedExecution(
   }
   try {
     const channelId = await create("channel", {
+      origin: input.origin,
       workspaceId,
       kind: "dm",
       name: title,
@@ -103,6 +105,7 @@ export async function launchIsolatedExecution(
       memberAgentIds: [agentProfileId],
     })
     const threadId = await create("thread", {
+      origin: input.origin,
       workspaceId,
       channelId,
       title,

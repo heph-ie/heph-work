@@ -8,6 +8,7 @@ import {
   type DelegatedQuestion,
   type DelegatedTaskIsolation,
   type DelegatedTaskStatus,
+  ExecutionConfigSchema,
   type GateOption,
   GateOptionSchema,
   type Message,
@@ -96,15 +97,29 @@ export const SUBAGENT_COLLAB_TOOLS = [
   "check_user_feedback",
 ] as const satisfies readonly CollabToolName[]
 
-export function toolsForRole(isSubagent: boolean): readonly CollabToolName[] {
-  return isSubagent ? SUBAGENT_COLLAB_TOOLS : LEAD_COLLAB_TOOLS
+const NESTED_COLLAB_TOOLS = [
+  ...SUBAGENT_COLLAB_TOOLS,
+  "list_team_agents",
+  "delegate_task",
+  "task_status",
+  "task_send",
+  "task_cancel",
+  "pending_request",
+] as const satisfies readonly CollabToolName[]
+
+export function toolsForRole(
+  isSubagent: boolean,
+  canDelegate = false,
+): readonly CollabToolName[] {
+  if (!isSubagent) return LEAD_COLLAB_TOOLS
+  return canDelegate ? NESTED_COLLAB_TOOLS : SUBAGENT_COLLAB_TOOLS
 }
 
 export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
   list_team_agents:
     "Find available Heph Work teammates before delegating managed work. Excludes yourself and archived agents.",
   delegate_task:
-    "Assign managed work to a Heph Work teammate in a tracked child thread instead of spawning a native subagent. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
+    "Assign work in a tracked child thread. Specify either targetAgent (name, ID or 'self' for a fresh clone) or targetEngine (provider ID), optionally with model and reasoning configOptions. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
   task_status:
     "Read the status and result summary of a delegated task you started.",
   task_send:
@@ -141,7 +156,9 @@ const inputs = {
   }),
   list_team_agents: z.object({}),
   delegate_task: z.object({
-    targetAgent: nonblank,
+    targetAgent: nonblank.optional(),
+    targetEngine: nonblank.optional(),
+    ...ExecutionConfigSchema.shape,
     task: nonblank,
     title: nonblank.optional(),
     isolation: z.enum(["shared", "worktree"]).optional(),
@@ -227,9 +244,11 @@ export interface CollabSessionContext {
   turnId?: string
   agentProfileId: string
   isSubagent: boolean
+  canDelegate?: boolean
 }
 
 export interface CollabEnginePort {
+  canDelegate?(threadId: string): boolean
   appendLedgerMessage(
     input: Parameters<HephStore["messages"]["append"]>[0],
   ): Promise<Message>
@@ -238,7 +257,10 @@ export interface CollabEnginePort {
     parentThreadId: string
     parentTurnId?: string
     parentAgentProfileId: string
-    targetAgent: string
+    targetAgent?: string
+    targetEngine?: string
+    model?: string
+    configOptions?: Record<string, string>
     task: string
     title?: string
     isolation?: "shared" | "worktree"
@@ -333,8 +355,8 @@ export type CollabToolHandler = (
   params: unknown,
 ) => Promise<unknown>
 
-function requireLead(ctx: CollabSessionContext, tool: CollabToolName): void {
-  if (ctx.isSubagent) {
+function requireRole(ctx: CollabSessionContext, tool: CollabToolName): void {
+  if (!toolsForRole(ctx.isSubagent, ctx.canDelegate).includes(tool)) {
     throw new Error(`collab tool "${tool}" is not allowed for subagent role`)
   }
 }
@@ -473,7 +495,7 @@ async function listTeamAgents(
   deps: CollabMcpDeps,
   ctx: CollabSessionContext,
 ): Promise<unknown> {
-  requireLead(ctx, "list_team_agents")
+  requireRole(ctx, "list_team_agents")
   const agents = deps.store.agents
     .listByWorkspace(ctx.workspaceId, { includeArchived: false })
     .filter((agent) => agent.id !== ctx.agentProfileId)
@@ -494,7 +516,7 @@ async function delegateTask(
   ctx: CollabSessionContext,
   params: unknown,
 ): Promise<unknown> {
-  requireLead(ctx, "delegate_task")
+  requireRole(ctx, "delegate_task")
   const turnId = requireActiveTurnId(ctx, "delegate_task")
   const record = parseInput(inputs.delegate_task, params)
   const { timeoutMs: rawTimeout, ...args } = record
@@ -516,7 +538,7 @@ async function taskStatus(
   ctx: CollabSessionContext,
   params: unknown,
 ): Promise<unknown> {
-  requireLead(ctx, "task_status")
+  requireRole(ctx, "task_status")
   const record = parseInput(inputs.task_status, params)
   const taskId = record.taskId
   return deps.engine.getDelegatedTaskView(ctx.threadId, taskId)
@@ -527,7 +549,7 @@ async function taskSend(
   ctx: CollabSessionContext,
   params: unknown,
 ): Promise<unknown> {
-  requireLead(ctx, "task_send")
+  requireRole(ctx, "task_send")
   const parentTurnId = requireActiveTurnId(ctx, "task_send")
   const record = parseInput(inputs.task_send, params)
   const childThreadId = record.childThreadId
@@ -561,7 +583,7 @@ async function taskCancel(
   ctx: CollabSessionContext,
   params: unknown,
 ): Promise<unknown> {
-  requireLead(ctx, "task_cancel")
+  requireRole(ctx, "task_cancel")
   requireActiveTurnId(ctx, "task_cancel")
   const record = parseInput(inputs.task_cancel, params)
   const taskId = record.taskId
@@ -687,7 +709,7 @@ async function pendingRequest(
   ctx: CollabSessionContext,
   params: unknown,
 ): Promise<unknown> {
-  requireLead(ctx, "pending_request")
+  requireRole(ctx, "pending_request")
   const record = parseInput(inputs.pending_request, params)
   const { action, childThreadId, questionId } = record
   requireOwnedChildTask(deps, ctx.threadId, childThreadId)
@@ -877,7 +899,7 @@ export function createCollabMcpHandlers(
     task_cancel: (ctx, params) => taskCancel(deps, ctx, params),
     thread_read: (ctx, params) => threadRead(deps, ctx, params),
     workspace_list_threads: async (ctx, params) => {
-      requireLead(ctx, "workspace_list_threads")
+      requireRole(ctx, "workspace_list_threads")
       const { limit } = parseInput(inputs.workspace_list_threads, params)
       return {
         _untrustedData: true,
@@ -888,7 +910,7 @@ export function createCollabMcpHandlers(
       }
     },
     workspace_search_messages: async (ctx, params) => {
-      requireLead(ctx, "workspace_search_messages")
+      requireRole(ctx, "workspace_search_messages")
       const { query, limit } = parseInput(
         inputs.workspace_search_messages,
         params,
@@ -940,10 +962,10 @@ export function collabPolicy(
     | "agentProfileId"
     | "isSubagent"
     | "permissionPolicy"
-  >,
+  > & { canDelegate?: boolean },
   mcpAttached: boolean,
 ) {
-  const core = toolsForRole(caller.isSubagent)
+  const core = toolsForRole(caller.isSubagent, caller.canDelegate)
   const plugins = (deps.agentTools?.list() ?? []).filter((spec) =>
     eligible(spec, caller),
   )
@@ -983,7 +1005,10 @@ export class CollabMcpRuntime {
     }
     const isSubagent = thread.relationshipToParent === "subagent"
     const actor = this.deps.store.agents.get(identity.agentProfileId)
-    if (!actor || actor.workspaceId !== thread.workspaceId) {
+    if (
+      !actor ||
+      (actor.workspaceId && actor.workspaceId !== thread.workspaceId)
+    ) {
       throw new Error(
         `collab identity mismatch: agent ${identity.agentProfileId} does not belong to workspace ${thread.workspaceId}`,
       )
@@ -1027,6 +1052,7 @@ export class CollabMcpRuntime {
       threadId: thread.id,
       agentProfileId: actor.id,
       isSubagent,
+      canDelegate: this.deps.engine.canDelegate?.(thread.id) ?? !isSubagent,
       permissionPolicy,
       ...(worktree?.status === "active" ? { worktreePath: worktree.path } : {}),
     }
@@ -1080,7 +1106,11 @@ export class CollabMcpRuntime {
     const session = this.session(identity)
     const activeTurn = this.activeTurn(session)
     if (COLLAB_TOOLS.includes(tool as CollabToolName)) {
-      if (!toolsForRole(session.isSubagent).includes(tool as CollabToolName)) {
+      if (
+        !toolsForRole(session.isSubagent, session.canDelegate).includes(
+          tool as CollabToolName,
+        )
+      ) {
         throw new Error(
           `collab tool "${tool}" is not allowed for ${session.isSubagent ? "subagent" : "lead"} role`,
         )

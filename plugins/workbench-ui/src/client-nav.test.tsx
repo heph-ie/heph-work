@@ -239,7 +239,7 @@ it.each([
   ["chat", "settings-preferences"],
   ["notifications", "settings-preferences"],
   ["permissions", "settings-acp-agents"],
-  ["roles", "settings-acp-agents"],
+  ["roles", "settings-agents"],
   ["mcp", "settings-plugins"],
 ])("restores %s from URLs and persisted settings", (section, kind) => {
   const nav = new NavService(seedStores())

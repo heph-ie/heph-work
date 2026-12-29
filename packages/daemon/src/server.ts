@@ -42,16 +42,14 @@ import {
 import { readVerifiedRegularFile, writeFileAtomic } from "@heph/node-kit/fs"
 import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
-  type AgentAvatar,
-  AgentAvatarSchema,
+  AgentCreateSchema,
+  AgentPatchSchema,
   AutomationCreateSchema,
   AutomationPatchSchema,
   AutomationRunCreateSchema,
   AutomationRunPatchSchema,
-  type HostToolsPolicy,
-  HostToolsPolicySchema,
-  type PermissionPolicy,
   PermissionPolicySchema,
+  ThreadOriginSchema,
   UsageAggregateInputSchema,
   WorkTodoAssigneeKindSchema,
   WorkTodoCreateSchema,
@@ -990,10 +988,11 @@ async function bootDaemon(
           daemonInstanceId,
           snapshotSeq,
           workspaces,
-          agentTemplates: store.agentTemplates.list(),
-          agentProfiles: workspaces.flatMap((ws) =>
-            store.agents.listByWorkspace(ws.id, { includeArchived: true }),
-          ),
+          agentProfiles: workspaceId
+            ? store.agents.listByWorkspace(workspaceId, {
+                includeArchived: true,
+              })
+            : store.agents.listAll(),
           channels,
           threads,
           memberSessions: threads.flatMap((thread) =>
@@ -1233,13 +1232,15 @@ async function bootDaemon(
   })
   ctx.rpc.register({
     method: "agent.list",
-    inputSchema: z.object({
-      workspaceId: z.string().min(1),
-      includeArchived: z.boolean().optional(),
-    }),
+    inputSchema: z
+      .object({
+        workspaceId: z.string().min(1).optional(),
+        includeArchived: z.boolean().optional(),
+      })
+      .default({}),
     handler: async (params: unknown) => {
       const { workspaceId, includeArchived } = params as {
-        workspaceId: string
+        workspaceId?: string
         includeArchived?: boolean
       }
       return store.agents.listByWorkspace(
@@ -1499,95 +1500,26 @@ async function bootDaemon(
     },
   })
   ctx.rpc.register({
-    method: "agentTemplate.list",
-    handler: async () => store.agentTemplates.list(),
-  })
-  ctx.rpc.register({
-    method: "agentTemplate.create",
-    inputSchema: z.object({
-      name: z.string().min(1),
-      providerId: z.string().min(1),
-      description: z.string().optional(),
-      systemPrompt: z.string().optional(),
-      avatar: AgentAvatarSchema.optional(),
-      permissionPolicy: PermissionPolicySchema.optional(),
-      hostToolsPolicy: HostToolsPolicySchema.optional(),
-    }),
-    handler: async (params: unknown) =>
-      store.agentTemplates.create(params as never),
-  })
-  ctx.rpc.register({
-    method: "agentTemplate.update",
-    inputSchema: z.object({
-      id: z.string().min(1),
-      name: z.string().min(1).optional(),
-      providerId: z.string().min(1).optional(),
-      description: z.string().optional(),
-      systemPrompt: z.string().optional(),
-      avatar: AgentAvatarSchema.optional(),
-      permissionPolicy: PermissionPolicySchema.optional(),
-      hostToolsPolicy: HostToolsPolicySchema.optional(),
-    }),
-    handler: async (params: unknown) => {
-      const { id, ...patch } = params as {
-        id: string
-        name?: string
-        providerId?: string
-        description?: string
-        systemPrompt?: string
-        avatar?: AgentAvatar
-        permissionPolicy?: PermissionPolicy
-        hostToolsPolicy?: HostToolsPolicy
-      }
-      return store.agentTemplates.update(id, patch)
-    },
-  })
-  ctx.rpc.register({
-    method: "agentTemplate.delete",
-    inputSchema: z.object({ id: z.string().min(1) }),
-    handler: async (params: unknown) =>
-      store.agentTemplates.delete((params as { id: string }).id),
-  })
-  ctx.rpc.register({
     method: "agent.create",
-    inputSchema: z.object({
-      workspaceId: z.string().min(1),
-      templateId: z.string().min(1).optional(),
-      name: z.string().min(1).optional(),
-      providerId: z.string().min(1).optional(),
-      description: z.string().optional(),
-      systemPrompt: z.string().optional(),
-      avatar: AgentAvatarSchema.optional(),
-      permissionPolicy: PermissionPolicySchema.optional(),
-      hostToolsPolicy: HostToolsPolicySchema.optional(),
-    }),
-    handler: async (params: unknown) => store.agents.create(params as never),
+    inputSchema: AgentCreateSchema,
+    handler: async (params) =>
+      store.agents.create(params as z.infer<typeof AgentCreateSchema>),
   })
   ctx.rpc.register({
     method: "agent.update",
-    inputSchema: z.object({
-      agentId: z.string().min(1),
-      name: z.string().min(1).optional(),
-      providerId: z.string().min(1).optional(),
-      description: z.string().optional(),
-      systemPrompt: z.string().optional(),
-      avatar: AgentAvatarSchema.optional(),
-      permissionPolicy: PermissionPolicySchema.optional(),
-      hostToolsPolicy: HostToolsPolicySchema.optional(),
-    }),
-    handler: async (params: unknown) => {
-      const { agentId, ...patch } = params as {
-        agentId: string
-        name?: string
-        providerId?: string
-        description?: string
-        systemPrompt?: string
-        avatar?: AgentAvatar
-        permissionPolicy?: PermissionPolicy
-        hostToolsPolicy?: HostToolsPolicy
-      }
+    inputSchema: AgentPatchSchema.extend({ agentId: z.string().min(1) }),
+    handler: async (params) => {
+      const { agentId, ...patch } = params as z.infer<
+        typeof AgentPatchSchema
+      > & { agentId: string }
       return store.agents.update(agentId, patch)
     },
+  })
+  ctx.rpc.register({
+    method: "agent.unarchive",
+    inputSchema: z.object({ agentId: z.string().min(1) }),
+    handler: async (params) =>
+      store.agents.unarchive((params as { agentId: string }).agentId),
   })
   ctx.rpc.register({
     method: "agent.archive",
@@ -1599,6 +1531,7 @@ async function bootDaemon(
     method: "channel.create",
     inputSchema: z
       .object({
+        origin: ThreadOriginSchema.optional(),
         workspaceId: z.string().min(1),
         kind: z.enum(["dm", "channel"]),
         name: z.string().min(1),
@@ -1700,6 +1633,7 @@ async function bootDaemon(
   ctx.rpc.register({
     method: "thread.create",
     inputSchema: z.object({
+      origin: ThreadOriginSchema.optional(),
       channelId: z.string().min(1),
       workspaceId: z.string().min(1),
       title: z.string().optional(),
@@ -1711,6 +1645,33 @@ async function bootDaemon(
     handler: async (params: unknown) => store.threads.create(params as never),
   })
 
+  for (const entity of ["channel", "thread"] as const) {
+    const idField = `${entity}Id`
+    for (const [action, field, schema] of [
+      ["setPinned", "pinned", z.boolean()],
+      ["setArchived", "archived", z.boolean()],
+      ["markRead", "lastReadSeq", z.number().int().nonnegative()],
+      ["rename", "title", z.string().trim().min(1)],
+    ] as const) {
+      if (entity === "channel" && action === "rename") continue
+      ctx.rpc.register({
+        method: `${entity}.${action}`,
+        inputSchema: z.object({
+          [idField]: z.string().min(1),
+          [field]: schema,
+        }),
+        handler: async (params) => {
+          const input = params as Record<string, string>
+          return store.orchestrator.dispatch({
+            type: "conversation.organize",
+            entity,
+            id: input[idField],
+            [field]: input[field],
+          }).value
+        },
+      })
+    }
+  }
   const unsubscribeEvents = store.events.subscribe((event) => {
     hub.publish(toEnvelope(event))
   })

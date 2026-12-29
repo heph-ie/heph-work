@@ -119,7 +119,7 @@ export async function createCollabBridgeServer(
         name,
         request.params.arguments,
         invoke,
-        { isSubagent },
+        discover ? undefined : { isSubagent },
       )
       const toolResult: CallToolResult = {
         content: result.content,
@@ -134,7 +134,7 @@ export async function createCollabBridgeServer(
     server,
     listTools,
     callTool: (name, args) =>
-      callCollabTool(name, args, invoke, { isSubagent }),
+      callCollabTool(name, args, invoke, discover ? undefined : { isSubagent }),
   }
 }
 

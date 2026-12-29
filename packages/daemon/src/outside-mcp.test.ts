@@ -162,7 +162,7 @@ it("negotiates March MCP, reports status, and limits thread history", async () =
         authorType: "human",
         authorLabel: "External",
       })
-      return { message, queued: true, dispatchedTurns: [] }
+      return { messageId: message.id, queued: true, dispatchedTurns: [] }
     },
   })
   const { threadId, channelId } = await call("heph_post_message", {
@@ -315,7 +315,7 @@ it("returns ping and status while a post is pending, then drains on EOF", async 
     handler: async () => {
       started.resolve()
       await release.promise
-      return { message: { id: "slow" }, queued: true, dispatchedTurns: [] }
+      return { messageId: "slow", queued: true, dispatchedTurns: [] }
     },
   })
   const stdin = new PassThrough()

@@ -16,7 +16,6 @@ export const ACCESS_LEVELS: readonly AccessLevel[] = [
 ] as const
 
 export const DEFAULT_ACCESS_LEVEL_STORAGE_KEY = "heph.defaultAccessLevel"
-export const AGENT_SESSION_PREFS_STORAGE_KEY = "heph.agentSessionPrefs"
 
 export function accessLevelFromAgent(
   agent: Pick<AgentProfile, "permissionPolicy">,
@@ -194,74 +193,4 @@ export function isPermissionNativeMode(
     return false
   }
   return KNOWN_PERMISSION_MODE_IDS.has(normalized)
-}
-
-export interface AgentSessionPrefs {
-  modelId?: string
-  thoughtLevel?: string
-  interactionMode?: string
-  configValues?: Record<string, string>
-}
-
-function readAllSessionPrefs(): Record<string, AgentSessionPrefs> {
-  return TypedStorage.get(
-    AGENT_SESSION_PREFS_STORAGE_KEY,
-    (raw) => {
-      const parsed = JSON.parse(raw) as unknown
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        !Array.isArray(parsed)
-      ) {
-        return parsed as Record<string, AgentSessionPrefs>
-      }
-      return {}
-    },
-    {},
-  )
-}
-
-export function readAgentSessionPrefs(agentId: string): AgentSessionPrefs {
-  if (!agentId) {
-    return {}
-  }
-  return readAllSessionPrefs()[agentId] ?? {}
-}
-
-export function writeAgentSessionPrefs(
-  agentId: string,
-  patch: Partial<AgentSessionPrefs>,
-): void {
-  if (!agentId) {
-    return
-  }
-  const all = readAllSessionPrefs()
-  const prev = all[agentId] ?? {}
-  const nextConfigValues =
-    patch.configValues !== undefined
-      ? { ...(prev.configValues ?? {}), ...patch.configValues }
-      : prev.configValues
-  const merged: AgentSessionPrefs = {
-    ...prev,
-    ...patch,
-    ...(nextConfigValues ? { configValues: nextConfigValues } : {}),
-  }
-  // Strip explicit undefined values cleanly
-  for (const key of Object.keys(merged) as Array<keyof AgentSessionPrefs>) {
-    if (merged[key] === undefined) {
-      delete merged[key]
-    }
-  }
-  all[agentId] = merged
-  TypedStorage.set(AGENT_SESSION_PREFS_STORAGE_KEY, JSON.stringify(all))
-}
-
-export function copyAgentSessionPrefs(
-  sourceId: string,
-  targetId: string,
-): void {
-  const source = readAgentSessionPrefs(sourceId)
-  if (Object.keys(source).length > 0) {
-    writeAgentSessionPrefs(targetId, source)
-  }
 }

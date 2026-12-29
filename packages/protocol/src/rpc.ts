@@ -78,11 +78,13 @@ export type DaemonEventEnvelope = z.infer<typeof DaemonEventEnvelopeSchema>
 
 export type PostHumanMessageResult = {
   messageId: string
-  message: Message
+  message?: Message
+  delivery?: import("./delivery.js").MessageDelivery
   dispatchedTurns: Turn[]
   spawnedChildThreads: Thread[]
 } & (
   | { outcome: "dispatched"; queued: false; turnId: string }
   | { outcome: "queued"; queued: true; turnId?: never }
+  | { outcome: "noted"; queued: false; turnId?: string }
   | { outcome: "steered"; queued: false; turnId?: string }
 )

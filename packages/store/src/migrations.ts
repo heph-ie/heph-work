@@ -1,8 +1,10 @@
 import type { DatabaseSync } from "node:sqlite"
+import { deliverySql } from "./deliveries.js"
 
 interface Migration {
   sql: string
   disableForeignKeys?: boolean
+  before?: (db: DatabaseSync) => void
 }
 
 /**
@@ -613,6 +615,64 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE messages ADD COLUMN execution_config_json TEXT;
     `,
   },
+  {
+    disableForeignKeys: true,
+    // v12. Preserve workspace identities and resolve duplicate template names
+    // before applying the partial unique index to the global library.
+    before(db) {
+      const seen = new Set<string>()
+      const rename = db.prepare("UPDATE agent_templates SET name=? WHERE id=?")
+      for (const row of db
+        .prepare("SELECT id,name FROM agent_templates ORDER BY created_at,id")
+        .all()) {
+        const name = String(row.name)
+        let candidate = name
+        let suffix = 2
+        while (seen.has(candidate)) candidate = `${name} (${suffix++})`
+        if (candidate !== name) rename.run(candidate, row.id)
+        seen.add(candidate)
+      }
+    },
+    sql: `
+  CREATE TABLE agent_profiles_new (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT REFERENCES workspaces(id),
+      default_model TEXT, default_config_options TEXT,
+      name TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      description TEXT,
+      system_prompt TEXT,
+      avatar TEXT,
+      permission_policy TEXT NOT NULL
+        CHECK (permission_policy IN ('readonly', 'ask', 'accept_edits', 'full_access')),
+      host_tools_policy TEXT CHECK (host_tools_policy IN ('host', 'agent')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT,
+      archived_at TEXT
+    );
+  INSERT INTO agent_profiles_new (id,name,provider_id,description,system_prompt,avatar,permission_policy,host_tools_policy,created_at,updated_at,workspace_id,archived_at)
+  SELECT id,name,provider_id,description,system_prompt,avatar,permission_policy,host_tools_policy,created_at,updated_at,workspace_id,archived_at
+  FROM agent_profiles;
+  INSERT INTO agent_profiles_new (id,name,provider_id,description,system_prompt,avatar,permission_policy,host_tools_policy,created_at,updated_at)
+  SELECT id,name,provider_id,description,system_prompt,avatar,permission_policy,host_tools_policy,created_at,updated_at
+  FROM agent_templates WHERE id NOT IN (SELECT id FROM agent_profiles);
+  DROP TABLE agent_profiles;
+  DROP TABLE agent_templates;
+  ALTER TABLE agent_profiles_new RENAME TO agent_profiles;
+  CREATE UNIQUE INDEX idx_agent_profiles_active_name ON agent_profiles(workspace_id,name) WHERE archived_at IS NULL;
+  CREATE UNIQUE INDEX idx_global_profiles_active_name ON agent_profiles(name) WHERE archived_at IS NULL AND workspace_id IS NULL;
+  ALTER TABLE channels ADD COLUMN origin_json TEXT;
+  ALTER TABLE channels ADD COLUMN pinned_at TEXT;
+  ALTER TABLE channels ADD COLUMN archived_at TEXT;
+  ALTER TABLE channels ADD COLUMN last_read_seq INTEGER;
+  ALTER TABLE threads ADD COLUMN origin_json TEXT;
+  ALTER TABLE threads ADD COLUMN pinned_at TEXT;
+  ALTER TABLE threads ADD COLUMN archived_at TEXT;
+  ALTER TABLE threads ADD COLUMN last_read_seq INTEGER;
+  ALTER TABLE delegated_tasks ADD COLUMN detached_at TEXT;
+  ${deliverySql}
+`,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {
@@ -630,6 +690,7 @@ export function runMigrations(db: DatabaseSync): void {
     try {
       db.exec("BEGIN IMMEDIATE")
       try {
+        migration.before?.(db)
         db.exec(migration.sql)
         if (migration.disableForeignKeys) {
           const violations = db.prepare("PRAGMA foreign_key_check").all()

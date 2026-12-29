@@ -404,7 +404,7 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
       daemonInstanceId,
       snapshotSeq,
       workspaces: [{ id: workspaceId }],
-      agentTemplates: [],
+
       agentProfiles: [{ id: agent.id }],
       channels: [{ workspaceId }],
       threads: [{ id: threadId }],
@@ -2315,7 +2315,7 @@ describe("daemon plugin management", () => {
   })
 })
 
-describe("@heph/daemon persona, template & membership RPCs", () => {
+describe("@heph/daemon persona & membership RPCs", () => {
   it("promotes, renames and deletes a DM over RPC", async () => {
     const daemon = await startTestDaemon()
     const { store } = daemon
@@ -2387,7 +2387,7 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
     expect((await rpcCall(daemon, "skills.list")).error?.code).toBe(-32601)
   })
 
-  it("round-trips agent templates, persona lifecycle, workspace.update and channel membership", async () => {
+  it("round-trips global agents, persona lifecycle, workspace.update and channel membership", async () => {
     const daemon = await startTestDaemon()
     const { workspaceId } = createGraph(daemon.store)
     const initialAgents = (await rpc(daemon, "agent.list", {
@@ -2399,72 +2399,58 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
     })) as Array<{ id: string; leadAgentId: string; memberAgentIds: string[] }>
     const channelId = channels[0].id
 
-    // agentTemplate.{create,list,update,delete}
-    const tpl = (await rpc(daemon, "agentTemplate.create", {
+    const reviewer = (await rpc(daemon, "agent.create", {
       name: "Reviewer",
-      providerId: "claude-code",
-      description: "Careful code reviewer",
-      systemPrompt: "Review thoroughly.",
-      avatar: { kind: "notionists", seed: "rev-1", bgTone: "teal" },
-      permissionPolicy: "readonly",
-      hostToolsPolicy: "agent",
-    })) as {
-      id: string
-      name: string
-      systemPrompt?: string
-      avatar?: { kind: string; seed?: string; bgTone?: string }
+      providerId: "codex",
+      defaultModel: "m1",
+    })) as { id: string }
+    expect(await rpc(daemon, "agent.list", {})).toContainEqual(
+      expect.objectContaining({ id: reviewer.id, defaultModel: "m1" }),
+    )
+    const origin = {
+      kind: "automation",
+      sourceId: "schedule",
+      attemptId: "attempt",
     }
-    expect(tpl.name).toBe("Reviewer")
-    expect(tpl.systemPrompt).toBe("Review thoroughly.")
-    expect(tpl.avatar).toEqual({
-      kind: "notionists",
-      seed: "rev-1",
-      bgTone: "teal",
-    })
-
-    const listedTpls = (await rpc(daemon, "agentTemplate.list")) as Array<{
-      id: string
-    }>
-    expect(listedTpls.map((t) => t.id)).toContain(tpl.id)
-
-    const updatedTpl = (await rpc(daemon, "agentTemplate.update", {
-      id: tpl.id,
-      name: "Lead Reviewer",
-      systemPrompt: "Review strictly.",
-    })) as { id: string; name: string; systemPrompt?: string }
-    expect(updatedTpl.name).toBe("Lead Reviewer")
-    expect(updatedTpl.systemPrompt).toBe("Review strictly.")
-
-    // agent.create from templateId snapshots unset fields
-    const fromTpl = (await rpc(daemon, "agent.create", {
+    const channel = (await rpc(daemon, "channel.create", {
       workspaceId,
-      templateId: tpl.id,
-    })) as {
-      id: string
-      templateId?: string
-      name: string
-      providerId: string
-      systemPrompt?: string
-      permissionPolicy: string
-      hostToolsPolicy?: string
-      avatar?: { kind: string; seed?: string; bgTone?: string }
+      leadAgentId: reviewer.id,
+      memberAgentIds: [reviewer.id],
+      kind: "dm",
+      name: "run",
+      origin,
+    })) as { id: string }
+    const thread = (await rpc(daemon, "thread.create", {
+      workspaceId,
+      channelId: channel.id,
+      origin,
+    })) as { id: string }
+    for (const [entity, id] of [
+      ["thread", thread.id],
+      ["channel", channel.id],
+    ]) {
+      const ref = { [`${entity}Id`]: id }
+      expect(
+        await rpc(daemon, `${entity}.setPinned`, { ...ref, pinned: true }),
+      ).toMatchObject({ origin, pinnedAt: expect.any(String) })
+      await rpc(daemon, `${entity}.markRead`, { ...ref, lastReadSeq: 12 })
+      expect(
+        await rpc(daemon, `${entity}.markRead`, { ...ref, lastReadSeq: 4 }),
+      ).toMatchObject({ lastReadSeq: 12 })
+      expect(
+        await rpc(daemon, `${entity}.setArchived`, { ...ref, archived: true }),
+      ).toMatchObject({ archivedAt: expect.any(String) })
     }
-    expect(fromTpl.templateId).toBe(tpl.id)
-    expect(fromTpl.name).toBe("Lead Reviewer")
-    expect(fromTpl.providerId).toBe("claude-code")
-    expect(fromTpl.systemPrompt).toBe("Review strictly.")
-    expect(fromTpl.permissionPolicy).toBe("readonly")
-    expect(fromTpl.hostToolsPolicy).toBe("agent")
-    expect(fromTpl.avatar).toEqual({
-      kind: "notionists",
-      seed: "rev-1",
-      bgTone: "teal",
-    })
-
+    expect(
+      await rpc(daemon, "thread.rename", {
+        threadId: thread.id,
+        title: "Run #1",
+      }),
+    ).toMatchObject({ title: "Run #1" })
     // agent.create with explicit overrides
     const overridden = (await rpc(daemon, "agent.create", {
       workspaceId,
-      templateId: tpl.id,
+      providerId: "codex",
       name: "Custom Reviewer",
       systemPrompt: "Custom prompt.",
       avatar: { kind: "notionists", seed: "custom-2", bgTone: "violet" },
@@ -2484,7 +2470,7 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
 
     // agent.update maps RPC agentId -> store id
     const updatedAgent = (await rpc(daemon, "agent.update", {
-      agentId: fromTpl.id,
+      agentId: reviewer.id,
       name: "Renamed Reviewer",
       providerId: "codex",
       description: "Updated desc",
@@ -2502,7 +2488,7 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
       permissionPolicy: string
       hostToolsPolicy?: string
     }
-    expect(updatedAgent.id).toBe(fromTpl.id)
+    expect(updatedAgent.id).toBe(reviewer.id)
     expect(updatedAgent.name).toBe("Renamed Reviewer")
     expect(updatedAgent.providerId).toBe("codex")
     expect(updatedAgent.description).toBe("Updated desc")
@@ -2518,19 +2504,19 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
     // channel.{addMember,reassignLead,removeMember}
     const afterAdd = (await rpc(daemon, "channel.addMember", {
       channelId,
-      agentId: fromTpl.id,
+      agentId: reviewer.id,
     })) as { memberAgentIds: string[]; leadAgentId: string }
-    expect(afterAdd.memberAgentIds).toContain(fromTpl.id)
+    expect(afterAdd.memberAgentIds).toContain(reviewer.id)
 
     const afterReassign = (await rpc(daemon, "channel.reassignLead", {
       channelId,
-      leadAgentId: fromTpl.id,
+      leadAgentId: reviewer.id,
     })) as { leadAgentId: string }
-    expect(afterReassign.leadAgentId).toBe(fromTpl.id)
+    expect(afterReassign.leadAgentId).toBe(reviewer.id)
 
     const removeLeadErr = await rpcCall(daemon, "channel.removeMember", {
       channelId,
-      agentId: fromTpl.id,
+      agentId: reviewer.id,
     })
     expect(removeLeadErr.error).toBeDefined()
 
@@ -2539,7 +2525,7 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
       agentId: initialAgentId,
     })) as { memberAgentIds: string[]; leadAgentId: string }
     expect(afterRemove.memberAgentIds).not.toContain(initialAgentId)
-    expect(afterRemove.leadAgentId).toBe(fromTpl.id)
+    expect(afterRemove.leadAgentId).toBe(reviewer.id)
 
     // agent.archive + agent.list({ includeArchived: true })
     await rpc(daemon, "channel.addMember", {
@@ -2560,7 +2546,7 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
     expect(archived.id).toBe(overridden.id)
     expect(archived.archivedAt).toBeTruthy()
     expect(daemon.store.threads.get(task.id)?.activeAgentProfileId).toBe(
-      fromTpl.id,
+      reviewer.id,
     )
 
     const activeAgents = (await rpc(daemon, "agent.list", {
@@ -2574,13 +2560,8 @@ describe("@heph/daemon persona, template & membership RPCs", () => {
     })) as Array<{ id: string }>
     expect(allAgents.map((a) => a.id)).toContain(overridden.id)
 
-    // agentTemplate.delete keeps snapshot-copied agent intact
-    await rpc(daemon, "agentTemplate.delete", { id: tpl.id })
-    const remainingTpls = (await rpc(daemon, "agentTemplate.list")) as Array<{
-      id: string
-    }>
-    expect(remainingTpls.map((t) => t.id)).not.toContain(tpl.id)
-
+    await rpc(daemon, "agent.unarchive", { agentId: overridden.id })
+    expect(daemon.store.agents.get(overridden.id)?.archivedAt).toBeUndefined()
     // workspace.update trims name and rejects empty/rootPath
     const renamedWs = (await rpc(daemon, "workspace.update", {
       id: workspaceId,

@@ -98,7 +98,7 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
     nativeConfigPath: `/tmp/${id}.toml`,
     enabled: true,
     available: true,
-    hostToolsPolicy: "auto",
+    hostToolsPolicy: "agent",
   }))
   call.mockImplementation(async (method, params) => {
     if (method === "acp.listAgentsConfig") return agents

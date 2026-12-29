@@ -28,6 +28,7 @@ async function setup(
   tasks: Row[] = [],
   outcome: "steered" | "queued" | "dispatched" = "dispatched",
   turns = new Map<string, string>(),
+  deliveries: Record<string, unknown>[] = [],
 ) {
   const methods = new Map<string, RpcMethodSpec>()
   let hook: GateHook
@@ -57,6 +58,7 @@ async function setup(
               ? [{ id: `turn-${input.executionAttemptId}` }]
               : [],
         }
+      if (method === "delivery.list") return deliveries
       if (method === "turn.listByThread") {
         const status = turns.get(String(input.threadId))
         const task = tasks.find((item) => item.threadId === input.threadId)
@@ -684,4 +686,31 @@ it("recovers steering by the active turn ID even when another message triggered 
     new Map([["previous", "completed"]]),
   )
   expect(tasks[0].status).toBe("review")
+})
+
+it("keeps paused attempts through restart and observes a later discard", async () => {
+  vi.useFakeTimers()
+  const delivery = { messageId: "old", agentProfileId: "a", status: "paused" }
+  const { tasks, dispatch } = await setup(
+    undefined,
+    [
+      {
+        ...reviewed(),
+        status: "running",
+        executionPhase: "running",
+        executionMessageId: "old",
+      },
+    ],
+    "queued",
+    new Map(),
+    [delivery],
+  )
+  expect(tasks[0].status).toBe("running")
+  expect(dispatch).not.toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.anything(),
+  )
+  delivery.status = "cancelled"
+  await vi.advanceTimersByTimeAsync(3100)
+  expect(tasks[0].status).toBe("cancelled")
 })

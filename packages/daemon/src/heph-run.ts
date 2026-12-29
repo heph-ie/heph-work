@@ -4,6 +4,8 @@ import type {
   Channel,
   DaemonEventEnvelope,
   Message,
+  MessageDelivery,
+  PostHumanMessageResult,
   Thread,
   Turn,
   Workspace,
@@ -112,20 +114,16 @@ function dispatch(
   authorName?: string,
   signal?: AbortSignal,
 ) {
-  return client.rpc<{
-    message: Message
-    queued: boolean
-    dispatchedTurns: Turn[]
-  }>(
+  return client.rpc<PostHumanMessageResult>(
     "channels.postHumanMessage",
-    { threadId, body, authorName, mode: "queue" },
+    { threadId, body, authorName, deliveryMode: "queue" },
     signal,
   )
 }
 
 export async function postMessage(client: DaemonClient, options: PostOptions) {
   const thread = await prepareThread(client, options)
-  const { message, queued, dispatchedTurns } = await dispatch(
+  const { messageId, queued, dispatchedTurns } = await dispatch(
     client,
     thread.id,
     options.prompt,
@@ -136,7 +134,7 @@ export async function postMessage(client: DaemonClient, options: PostOptions) {
     workspaceId: thread.workspaceId,
     channelId: thread.channelId,
     threadId: thread.id,
-    messageId: message.id,
+    messageId,
     queued,
     turnIds: dispatchedTurns.map((turn) => turn.id),
   }
@@ -175,8 +173,32 @@ export async function runPrompt(
     const author = `heph-${randomUUID()}`
     const settled = Promise.withResolvers<Turn>()
     let messageId: string | undefined
+    function observeDelivery(delivery?: MessageDelivery) {
+      if (
+        !delivery ||
+        delivery.authorName !== author ||
+        delivery.threadId !== threadId
+      )
+        return
+      if (
+        delivery.status === "paused" ||
+        delivery.status === "cancelled" ||
+        delivery.status === "failed"
+      ) {
+        settled.reject(
+          new Error(
+            delivery.errorMessage ?? `Message delivery ${delivery.status}.`,
+          ),
+        )
+      }
+    }
     function onEvent(event: DaemonEventEnvelope) {
-      const payload = event.payload as { turn?: Turn; message?: Message } | null
+      const payload = event.payload as {
+        turn?: Turn
+        message?: Message
+        delivery?: MessageDelivery
+      } | null
+      if (event.type === "delivery.updated") observeDelivery(payload?.delivery)
       if (
         event.type === "message.appended" &&
         event.threadId === threadId &&
@@ -209,7 +231,8 @@ export async function runPrompt(
     })
     dispatch(client, threadId, options.prompt, author, signal)
       .then((result) => {
-        messageId = result.message.id
+        messageId = result.messageId
+        observeDelivery(result.delivery)
         const turn = result.dispatchedTurns[0]
         if (turn) {
           turnId = turn.id

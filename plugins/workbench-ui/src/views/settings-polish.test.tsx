@@ -26,6 +26,7 @@ import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { SettingsAcpAgentsView } from "./SettingsAcpAgentsView.js"
 
+import { SettingsAgentsView } from "./SettingsAgentsView.js"
 import { SettingsDaemonView } from "./SettingsDaemonView.js"
 
 import { SettingsPluginsView } from "./SettingsPluginsView.js"
@@ -163,7 +164,7 @@ it("keeps credentials masked while adding a custom agent in a portal", async () 
           env: {},
           enabled: true,
           available: true,
-          hostToolsPolicy: "auto",
+          hostToolsPolicy: "agent",
         },
       ]
     if (method === "acp.readNativeConfig")
@@ -274,7 +275,7 @@ it("masks environment variables individually, resets edits and saves a key/value
               label: "Codex",
               enabled: true,
               available: true,
-              hostToolsPolicy: "auto",
+              hostToolsPolicy: "agent",
               env: { TOKEN: "private" },
             },
           ]
@@ -322,7 +323,7 @@ it("filters the default choices and toggles a CLI without opening its details", 
             label: id,
             enabled: id !== "disabled",
             available: id !== "missing",
-            hostToolsPolicy: "auto",
+            hostToolsPolicy: "agent",
           }))
         : {},
   )
@@ -361,7 +362,7 @@ it("copies an unavailable agent's manual install hint and labels its tool option
           available: false,
           canInstall: false,
           installHint,
-          hostToolsPolicy: "auto",
+          hostToolsPolicy: "agent",
         },
       ],
     )
@@ -377,7 +378,7 @@ it("copies an unavailable agent's manual install hint and labels its tool option
       screen.getByRole("tablist", { name: "Tool execution" }),
     )
     expect(
-      policy.getByRole("tab", { name: "Follow default", selected: true }),
+      policy.getByRole("tab", { name: "CLI native", selected: true }),
     ).toBeTruthy()
     expect(policy.getByRole("tab", { name: "CLI native" })).toBeTruthy()
     expect(policy.getByRole("tab", { name: "Host managed" })).toBeTruthy()
@@ -501,4 +502,78 @@ it("keeps guardrails locked after failed hydration and cancels cache clearing", 
   expect(call).not.toHaveBeenCalledWith("storage.clearAttachments", {
     all: true,
   })
+})
+
+it("creates, edits, archives and restores a global agent with native model and effort defaults", async () => {
+  const agent = {
+    id: "a",
+    name: "Scout",
+    providerId: "codex",
+    permissionPolicy: "ask",
+    hostToolsPolicy: "agent",
+    createdAt: new Date().toISOString(),
+    defaultModel: "reasoner",
+    defaultConfigOptions: { reasoning_effort: "high" },
+  }
+  const call = vi.fn(async (method: string): Promise<unknown> => {
+    if (method === "acp.probePresets") return [{ id: "codex", available: true }]
+    if (method === "acp.describeOptions")
+      return {
+        available: true,
+        models: { availableModels: [{ modelId: "reasoner" }] },
+        configOptions: [
+          { id: "reasoning_effort", options: [{ value: "high" }] },
+        ],
+      }
+    if (method === "agent.archive")
+      return { ...agent, archivedAt: agent.createdAt }
+    return agent
+  })
+  mount(<SettingsAgentsView />, createWorkbenchStores(), call)
+  expect(call).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: en.newAgent }))
+  const input = screen.getByLabelText(en.agentName)
+  fireEvent.change(input, { target: { value: agent.name } })
+  expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })).toBe(false)
+  fireEvent.click(await screen.findByTestId("cli-options-model-select"))
+  fireEvent.click(screen.getByRole("option", { name: "reasoner" }))
+  fireEvent.click(screen.getByTestId("cli-options-thought-select"))
+  fireEvent.click(screen.getByRole("option", { name: "high" }))
+  fireEvent.click(screen.getByRole("button", { name: en.create }))
+  await screen.findByText("reasoner · high")
+  expect(call).toHaveBeenCalledWith(
+    "agent.create",
+    expect.objectContaining({
+      name: agent.name,
+      defaultModel: agent.defaultModel,
+      defaultConfigOptions: agent.defaultConfigOptions,
+    }),
+  )
+  expect(call).not.toHaveBeenCalledWith(
+    "agent.create",
+    expect.objectContaining({ workspaceId: expect.anything() }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  fireEvent.change(screen.getByLabelText(en.agentDescription), {
+    target: { value: "Code review" },
+  })
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith(
+    "agent.update",
+    expect.objectContaining({
+      agentId: "a",
+      description: "Code review",
+      defaultConfigOptions: agent.defaultConfigOptions,
+    }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Archive Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: en.archiveAgent }))
+  await screen.findByText(en.noAgents)
+  expect(call).toHaveBeenCalledWith("agent.archive", { agentId: "a" })
+  fireEvent.click(screen.getByRole("switch", { name: en.showArchived }))
+  fireEvent.click(screen.getByRole("button", { name: "Unarchive Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: en.unarchiveAgent }))
+  await screen.findByRole("button", { name: "Archive Scout" })
+  expect(call).toHaveBeenCalledWith("agent.unarchive", { agentId: "a" })
 })

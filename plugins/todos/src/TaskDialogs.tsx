@@ -61,7 +61,7 @@ function Assignee({
   const t = createTranslator(snapshot.locale)
   const label = t("Assignee", "负责人")
   const agents = snapshot.agents.filter(
-    (a) => a.workspaceId === workspaceId && !a.archivedAt,
+    (a) => (!a.workspaceId || a.workspaceId === workspaceId) && !a.archivedAt,
   )
   return (
     <div className="htd-assignee-field">
@@ -154,7 +154,7 @@ export function Editor({
       snapshot.agents.some(
         (a) =>
           a.id === agentProfileId &&
-          a.workspaceId === workspaceId &&
+          (!a.workspaceId || a.workspaceId === workspaceId) &&
           !a.archivedAt,
       ))
   )

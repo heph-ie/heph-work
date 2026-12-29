@@ -34,8 +34,9 @@ import {
   dispatchInsertComposerQuote,
   HEPH_INSERT_COMPOSER_QUOTE_EVENT,
 } from "../lib/ui-events.js"
+import { useStopExecution } from "../lib/useStopExecution.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import type { SelectOption } from "../primitives/Select.js"
+import { Select, type SelectOption } from "../primitives/Select.js"
 import type { CommandResultMessage } from "../stores.js"
 import { ComposerContextChip } from "./ComposerContextChip.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
@@ -201,7 +202,7 @@ export interface DraftSubmitPayload {
   mentionedAgentIds: string[]
   accessLevel: AccessLevel
   modelId?: string
-  thoughtLevel?: string
+  configOptions?: Record<string, string>
 }
 
 type DraftContext = Pick<
@@ -307,7 +308,6 @@ export function ChatComposer({
   draftFooterSlot,
   draftProviderId,
   draftCandidateKey,
-  draftDefaultAccessLevel,
   placeholder,
   compact = false,
 }: {
@@ -325,7 +325,6 @@ export function ChatComposer({
   draftFooterSlot?: ReactNode
   draftProviderId?: string
   draftCandidateKey?: string
-  draftDefaultAccessLevel?: AccessLevel
   placeholder?: string
   compact?: boolean
 }) {
@@ -407,15 +406,28 @@ export function ChatComposer({
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
   const turns = useStore(stores.turn)
   const canSend = (body.trim() !== "" || staged) && !uploading
-  const showStop =
-    !draftMode &&
-    !isSubagent &&
-    !canSend &&
-    turns.some(
-      (turn) =>
-        turn.threadId === threadId &&
-        (turn.status === "running" || turn.status === "waiting_gate"),
-    )
+  const activeTurn = turns.find(
+    (turn) =>
+      turn.threadId === threadId &&
+      (turn.status === "running" || turn.status === "waiting_gate"),
+  )
+  const showStop = !draftMode && !isSubagent && !!activeTurn
+  const { stop, stopping } = useStopExecution(threadId)
+  const [noteTurn, setNoteTurn] = useState<string>()
+  const plainText = !staged && !attachments.length && !fileIds.size
+  const note = !!activeTurn && noteTurn === activeTurn.id && plainText
+  useEffect(
+    () =>
+      client.subscribeEvents?.((event) => {
+        if (event.type !== "delivery.updated") return
+        const { delivery } = event.payload
+        if (delivery.kind !== "note" || delivery.threadId !== threadId) return
+        if (delivery.status === "fetched") toast.show({ title: t.noteFetched })
+        if (delivery.status === "expired")
+          toast.show({ title: t.noteExpired, tone: "warn" })
+      }),
+    [client, threadId, toast, t],
+  )
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
     .map((a) => ({ ...a, uploading: !draftMode && !a.artifactId }))
@@ -492,7 +504,6 @@ export function ChatComposer({
     draftMode,
     draftCandidateKey,
     draftProviderId,
-    draftDefaultAccessLevel,
     targetAgent,
     running,
     setComposerError,
@@ -611,6 +622,7 @@ export function ChatComposer({
       .join("\n\n")
     const sentAttachments = attachments
     const sentFileIds = [...fileIds]
+    let released = false
     sendInFlight.current = true
     setSending(true)
     setComposerError(null)
@@ -621,7 +633,7 @@ export function ChatComposer({
       leadAgent?.id,
     )
     try {
-      const name = contextId ? undefined : /^\/(\S+)/.exec(trimmed)?.[1]
+      const name = contextId || note ? undefined : /^\/(\S+)/.exec(trimmed)?.[1]
       const local = name && clientCommands.get(name)
       if (local) {
         editorRef.current?.clear()
@@ -662,7 +674,9 @@ export function ChatComposer({
           mentionedAgentIds,
           accessLevel: effectiveAccessLevel,
           modelId: modelSelect?.currentValue,
-          thoughtLevel: thoughtLevelSelect?.currentValue,
+          configOptions: thoughtLevelSelect?.configId
+            ? { [thoughtLevelSelect.configId]: thoughtLevelSelect.currentValue }
+            : undefined,
         })
       }
       const attachmentArtifactIds = [
@@ -724,14 +738,34 @@ export function ChatComposer({
         stores.commandResult.set((items) => [...items, message])
         return
       }
-      if (!draftMode)
-        await client.call("channels.postHumanMessage", {
+      if (!draftMode) {
+        const request = client.call<{
+          outcome: string
+          delivery?: { status: string }
+        }>("channels.postHumanMessage", {
           threadId,
           body: messageBody,
-          mode: running ? "steer" : "queue",
-          ...(mentionedAgentIds.length > 0 ? { mentionedAgentIds } : {}),
+          deliveryMode: note ? "note" : "auto",
+          ...(!note && mentionedAgentIds.length > 0
+            ? { mentionedAgentIds }
+            : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
         })
+        // The initial RPC can stay open for the entire turn. Keep follow-ups available.
+        if (!contexts.length) {
+          released = true
+          sendInFlight.current = false
+          setSending(false)
+        }
+        setNoteTurn(undefined)
+        const receipt = await request
+        if (receipt?.outcome === "queued")
+          toast.show({
+            title:
+              receipt.delivery?.status === "paused" ? t.queuePaused : t.queued,
+          })
+        if (receipt?.outcome === "noted") toast.show({ title: t.notePending })
+      }
       if (contexts.length) {
         setContexts((current) => current.filter((c) => !contexts.includes(c)))
         setAttachments((current) =>
@@ -746,8 +780,10 @@ export function ChatComposer({
           : t.requestFailed,
       )
     } finally {
-      sendInFlight.current = false
-      setSending(false)
+      if (!released) {
+        sendInFlight.current = false
+        setSending(false)
+      }
     }
   }
 
@@ -1357,6 +1393,33 @@ export function ChatComposer({
                 {uploading ? (
                   <span className="px-1 text-[11px] text-ink-muted">…</span>
                 ) : null}
+                {!draftMode && activeTurn && (
+                  <Select<"auto" | "note" | "steer">
+                    ariaLabel={t.delivery}
+                    variant="ghost"
+                    size="sm"
+                    placement="top"
+                    value={note ? "note" : "auto"}
+                    onChange={(v) =>
+                      setNoteTurn(v === "note" ? activeTurn.id : undefined)
+                    }
+                    options={[
+                      { value: "auto", label: t.queueMessage },
+                      {
+                        value: "note",
+                        label: t.pullNote,
+                        description: t.noteHint,
+                        disabled: !plainText,
+                      },
+                      {
+                        value: "steer",
+                        label: t.steer,
+                        description: t.steerUnavailable,
+                        disabled: true,
+                      },
+                    ]}
+                  />
+                )}
                 {actions.map((action) => (
                   <SlotMount inline key={action.id} mount={action.mount} />
                 ))}
@@ -1386,17 +1449,13 @@ export function ChatComposer({
                     title={t.stopTurn}
                     data-testid="composer-stop"
                     className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-status-fail text-status-fail-fg transition-colors hover:bg-[var(--status-fail-bg-hover)] motion-reduce:transition-none"
-                    onClick={() => {
-                      void client
-                        .call("channels.stopThread", { threadId })
-                        .catch(() =>
-                          toast.show({ title: t.requestFailed, tone: "fail" }),
-                        )
-                    }}
+                    onClick={stop}
+                    disabled={stopping}
                   >
                     <Square aria-hidden size={12} fill="currentColor" />
                   </button>
-                ) : (
+                ) : null}
+                {(!showStop || canSend) && (
                   <button
                     aria-label={t.send}
                     title={t.send}

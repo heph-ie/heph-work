@@ -1,7 +1,7 @@
 import { type ZodRawShape, z } from "zod"
+import { MessageDeliverySchema } from "./delivery.js"
 import {
   AgentProfileSchema,
-  AgentTemplateSchema,
   ArtifactRefSchema,
   ChannelSchema,
   ContextHandoffSchema,
@@ -10,6 +10,7 @@ import {
   DelegatedTaskSchema,
   MemberSessionSchema,
   MessageSchema,
+  ThreadRuntimeHoldSchema,
   ThreadSchema,
   TurnEventSchema,
   TurnSchema,
@@ -44,12 +45,10 @@ function event<const T extends string, S extends ZodRawShape>(
  * excluded here by design.
  */
 export const StoreDomainEventSchema = z.discriminatedUnion("type", [
+  event("acp.hold_changed", { hold: ThreadRuntimeHoldSchema }),
   event("workspace.created", { workspace: WorkspaceSchema }),
   event("workspace.updated", { workspace: WorkspaceSchema }),
   event("workspace.deleted", { workspaceId: z.string().min(1) }),
-  event("agent_template.created", { agentTemplate: AgentTemplateSchema }),
-  event("agent_template.updated", { agentTemplate: AgentTemplateSchema }),
-  event("agent_template.deleted", { agentTemplateId: z.string().min(1) }),
   event("agent_profile.added", { agentProfile: AgentProfileSchema }),
   event("agent_profile.updated", { agentProfile: AgentProfileSchema }),
   event("agent_profile.removed", { agentProfile: AgentProfileSchema }),
@@ -67,6 +66,7 @@ export const StoreDomainEventSchema = z.discriminatedUnion("type", [
   }),
   event("member_session.upserted", { memberSession: MemberSessionSchema }),
   event("member_session.removed", { memberSessionId: z.string().min(1) }),
+  event("delivery.updated", { delivery: MessageDeliverySchema }),
   event("message.appended", { message: MessageSchema }),
   event("turn.started", { turn: TurnSchema }),
   event("turn.updated", { turn: TurnSchema }),

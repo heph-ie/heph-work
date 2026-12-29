@@ -1,6 +1,7 @@
 export * from "./acp-options.js"
 export * from "./automation.js"
 export * from "./capabilities.js"
+export * from "./delivery.js"
 export * from "./entities.js"
 export * from "./events.js"
 export * from "./lifecycle.js"

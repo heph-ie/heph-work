@@ -1,3 +1,4 @@
+import { isReasoningOptionId } from "@heph/protocol"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
@@ -41,8 +42,11 @@ export interface CliOptionsProbeSectionProps {
   cwd?: string
   enabled: boolean
   modelId?: string
-  thoughtLevel?: string
-  onChange: (patch: { modelId?: string; thoughtLevel?: string }) => void
+  configOptions?: Record<string, string>
+  onChange: (patch: {
+    modelId?: string
+    configOptions?: Record<string, string>
+  }) => void
   testIdPrefix?: string
 }
 
@@ -79,21 +83,6 @@ function flattenConfigOptions(
   return result
 }
 
-function isThoughtOption(opt: AcpDescribeConfigOption): boolean {
-  const id = opt.id.trim().toLowerCase()
-  const cat = (opt.category ?? "").trim().toLowerCase()
-  return (
-    cat === "thought_level" ||
-    cat === "reasoning_effort" ||
-    cat === "reasoning" ||
-    cat === "effort" ||
-    id === "thought_level" ||
-    id === "reasoning_effort" ||
-    id === "reasoning" ||
-    id === "effort"
-  )
-}
-
 function isDescribeResult(value: unknown): value is AcpDescribeOptionsResult {
   return (
     value !== null &&
@@ -113,7 +102,7 @@ export function CliOptionsProbeSection({
   cwd,
   enabled,
   modelId,
-  thoughtLevel,
+  configOptions,
   onChange,
   testIdPrefix = "cli-options",
 }: CliOptionsProbeSectionProps) {
@@ -205,13 +194,19 @@ export function CliOptionsProbeSection({
   }, [modelId, probed, t.cliDefaultOption])
 
   const thoughtConfig = useMemo<{
-    label: string
+    id: string
     options: SelectOption<string>[]
   } | null>(() => {
-    const configOpt = probed?.configOptions?.find(isThoughtOption)
+    const configOpt = probed?.configOptions?.find(
+      (opt) =>
+        isReasoningOptionId(opt.id) &&
+        opt.category !== "mode" &&
+        opt.category !== "model",
+    )
     if (!configOpt) {
       return null
     }
+    const thoughtLevel = configOptions?.[configOpt.id]
     const items = flattenConfigOptions(configOpt.options)
     if (thoughtLevel && !items.some((opt) => opt.value === thoughtLevel)) {
       items.unshift({ value: thoughtLevel, label: thoughtLevel })
@@ -220,10 +215,10 @@ export function CliOptionsProbeSection({
       return null
     }
     return {
-      label: configOpt.name?.trim() || t.thinkingLevel,
+      id: configOpt.id,
       options: [{ value: DEFAULT_VALUE, label: t.cliDefaultOption }, ...items],
     }
-  }, [probed, t.cliDefaultOption, t.thinkingLevel, thoughtLevel])
+  }, [probed, t.cliDefaultOption, configOptions])
 
   if (!enabled) {
     return null
@@ -253,9 +248,9 @@ export function CliOptionsProbeSection({
         <div className="space-y-2.5">
           {modelOptions.length > 0 ? (
             <div className="text-[11.5px] text-ink-secondary">
-              <div className="pb-1">{t.model}</div>
+              <div className="pb-1">{t.defaultModel}</div>
               <Select
-                ariaLabel={t.model}
+                ariaLabel={t.defaultModel}
                 className="w-full"
                 onChange={(next) => onChange({ modelId: next || undefined })}
                 options={modelOptions}
@@ -269,17 +264,20 @@ export function CliOptionsProbeSection({
 
           {thoughtConfig ? (
             <div className="text-[11.5px] text-ink-secondary">
-              <div className="pb-1">{thoughtConfig.label}</div>
+              <div className="pb-1">{t.defaultEffort}</div>
               <Select
-                ariaLabel={thoughtConfig.label}
+                ariaLabel={t.defaultEffort}
                 className="w-full"
-                onChange={(next) =>
-                  onChange({ thoughtLevel: next || undefined })
-                }
+                onChange={(next) => {
+                  const options = { ...configOptions }
+                  if (next) options[thoughtConfig.id] = next
+                  else delete options[thoughtConfig.id]
+                  onChange({ configOptions: options })
+                }}
                 options={thoughtConfig.options}
                 size="sm"
                 testId={`${testIdPrefix}-thought-select`}
-                value={thoughtLevel ?? DEFAULT_VALUE}
+                value={configOptions?.[thoughtConfig.id] ?? DEFAULT_VALUE}
                 variant="field"
               />
             </div>

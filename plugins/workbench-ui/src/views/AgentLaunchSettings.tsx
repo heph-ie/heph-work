@@ -1,12 +1,9 @@
+import type { HostToolsPolicy } from "@heph/protocol"
 import { Button, Field, Input, SegmentedControl } from "@heph/ui"
 import { Eye, EyeOff, Plus, Trash2 } from "lucide-react"
 import { useRef, useState } from "react"
 import { useApp } from "../app-context.js"
-import type {
-  Agent,
-  HostToolsPolicy,
-  Refresh,
-} from "./SettingsAcpAgentsView.js"
+import type { Agent, Refresh } from "./SettingsAcpAgentsView.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
 export function argsOf(value: string) {
@@ -29,9 +26,8 @@ export function Policy({
         value={value}
         onChange={onChange}
         options={[
-          { value: "auto", label: t.hostToolsAuto },
-          { value: "cli_only", label: t.hostToolsAgent },
-          { value: "host_tools", label: t.hostToolsHost },
+          { value: "agent", label: t.hostToolsAgent },
+          { value: "host", label: t.hostToolsHost },
         ]}
       />
     </div>

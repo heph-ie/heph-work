@@ -1,6 +1,5 @@
 import type {
   AgentProfile,
-  AgentTemplate,
   ArtifactRef,
   Channel,
   ContextHandoff,
@@ -22,7 +21,6 @@ interface Snapshot {
   daemonInstanceId: string
   snapshotSeq: number
   workspaces: Workspace[]
-  agentTemplates: AgentTemplate[]
   agentProfiles: AgentProfile[]
   channels: Channel[]
   threads: Thread[]
@@ -75,7 +73,6 @@ export async function hydrateStores(
     )
       throw new Error("Invalid workbench snapshot")
     stores.workspace.set(() => Object.freeze(snapshot.workspaces))
-    stores.agentTemplate.set(() => Object.freeze(snapshot.agentTemplates))
     stores.agent.set(() => Object.freeze(snapshot.agentProfiles))
     stores.channel.set(() => Object.freeze(snapshot.channels))
     stores.thread.set(() => Object.freeze(snapshot.threads))
@@ -86,7 +83,9 @@ export async function hydrateStores(
     stores.artifact.set(() => Object.freeze(snapshot.artifacts))
     stores.gate.set(() => Object.freeze(snapshot.gates))
     stores.worktree.set(() => Object.freeze(snapshot.worktrees))
-    stores.delegatedTask.set(() => Object.freeze(snapshot.delegatedTasks))
+    stores.delegatedTask.set(() =>
+      Object.freeze(snapshot.delegatedTasks.filter((t) => !t.detachedAt)),
+    )
     stores.delegatedQuestion.set(() =>
       Object.freeze(snapshot.delegatedQuestions),
     )
@@ -105,21 +104,15 @@ async function hydrateLegacy(
   stores: WorkbenchStores,
   isCurrent: () => boolean = () => true,
 ): Promise<void> {
-  const [workspaces, templates] = await Promise.all([
-    client.call<Workspace[]>("workspace.list"),
-    client
-      .call<AgentTemplate[]>("agentTemplate.list")
-      .catch(() => [] as AgentTemplate[]),
-  ])
+  const workspaces = await client.call<Workspace[]>("workspace.list")
   if (!isCurrent()) return
   stores.workspace.set(() => Object.freeze(workspaces))
-  stores.agentTemplate.set(() => Object.freeze(templates))
 
   const agentLists = await Promise.all(
-    workspaces.map((ws) =>
+    (workspaces.length ? workspaces : [undefined]).map((ws) =>
       client
         .call<AgentProfile[]>("agent.list", {
-          workspaceId: ws.id,
+          workspaceId: ws?.id,
           includeArchived: true,
         })
         .catch(() => [] as AgentProfile[]),
@@ -133,7 +126,11 @@ async function hydrateLegacy(
     ),
   )
   if (!isCurrent()) return
-  stores.agent.set(() => Object.freeze(agentLists.flat()))
+  stores.agent.set(() =>
+    Object.freeze([
+      ...new Map(agentLists.flat().map((a) => [a.id, a])).values(),
+    ]),
+  )
   stores.worktree.set(() => Object.freeze(worktreeLists.flat()))
 
   const channelLists = await Promise.all(
@@ -237,7 +234,9 @@ async function hydrateLegacy(
     ),
   )
   if (!isCurrent()) return
-  stores.delegatedTask.set(() => Object.freeze(delegatedTaskLists.flat()))
+  stores.delegatedTask.set(() =>
+    Object.freeze(delegatedTaskLists.flat().filter((t) => !t.detachedAt)),
+  )
   stores.delegatedQuestion.set(() =>
     Object.freeze(delegatedQuestionLists.flat()),
   )

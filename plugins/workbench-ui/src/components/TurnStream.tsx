@@ -990,7 +990,7 @@ function AssistantRow({
                       .call("channels.postHumanMessage", {
                         threadId: turn.threadId,
                         body: triggerMessage.body,
-                        mode: "queue",
+                        deliveryMode: "auto",
                         ...(triggerMessage.artifactIds?.length
                           ? {
                               attachmentArtifactIds: triggerMessage.artifactIds,

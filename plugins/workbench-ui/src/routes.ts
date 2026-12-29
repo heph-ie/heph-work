@@ -17,6 +17,7 @@ export type MainRoute =
       restart?: import("./plugin-restart.js").PluginRestartContext
     }
   | { kind: "settings-daemon" }
+  | { kind: "settings-agents" }
   | { kind: "settings-acp-agents" }
 
 export type InspectorState = {

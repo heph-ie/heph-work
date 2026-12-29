@@ -555,13 +555,13 @@ describe("@core/channel-bus routing & quoted history", () => {
     })
     await waitUntil(() => fakeAcp.started.length === 1)
     // Task 10 semantics: a mid-turn human send never races the running
-    // writer on the lock — default mode steers the running turn, and an
+    // writer on the lock — default mode queues the message, and an
     // explicit queue-mode send auto-dispatches through the normal
     // routing path (write-lock-guarded) once the active turn completes.
     const second = engine.postHumanMessage({
       threadId: rig.thread.id,
       body: "@claude write b",
-      mode: "queue",
+      deliveryMode: "queue",
     })
     await wait(20)
     // The second message's writer turn must still be pending — the
@@ -573,15 +573,16 @@ describe("@core/channel-bus routing & quoted history", () => {
     const r2 = await second
     await waitUntil(() => fakeAcp.started.length === 2)
 
-    expect(r1.message.sequence).toBe(1)
-    expect(r2.message.sequence).toBe(2)
+    expect(r1.message?.sequence).toBe(1)
+    expect(r2.message).toBeUndefined()
+    expect(rig.store.messages.get(r2.messageId)?.body).toBe("@claude write b")
     expect(r1).toMatchObject({
       outcome: "dispatched",
-      messageId: r1.message.id,
+      messageId: r1.message?.id,
     })
     expect(r2).toMatchObject({
       outcome: "queued",
-      messageId: r2.message.id,
+      messageId: r2.delivery?.messageId,
       queued: true,
     })
     expect(r1.dispatchedTurns[0].id).not.toBe(
@@ -1321,7 +1322,7 @@ describe("@core/channel-bus routing & quoted history", () => {
       requireApproval: true,
       attachmentArtifactIds: [imgArt.id, fileArt.id],
     })) as PostHumanMessageResult
-    expect(r2.message.artifactIds).toEqual([imgArt.id, fileArt.id])
+    expect(r2.message?.artifactIds).toEqual([imgArt.id, fileArt.id])
     expect(openedOpts[1]?.permissionPolicy).toBe("ask")
     expect(openedOpts[1]?.resumeSessionId).toBeUndefined()
     const blocks2 = capturedBlocks[1] ?? []
@@ -1507,19 +1508,24 @@ it("drops consumed and unread steering when the last turn exits", async () => {
       const reply = await engine.postHumanMessage({
         threadId,
         body: "read",
+        deliveryMode: "note",
         executionAttemptId,
         expectedAgentId: turn.agentProfileId,
       })
       expect(reply).toMatchObject({
-        outcome: "steered",
+        outcome: "noted",
         turnId: turn.id,
         messageId: executionAttemptId,
-        message: { id: executionAttemptId, sequence: 2 },
+        delivery: { kind: "note", status: "queued" },
       })
       expect(engine.takeSteeringSnapshot(threadId, turn.id).notes).toHaveLength(
         1,
       )
-      await engine.postHumanMessage({ threadId, body: "unread" })
+      await engine.postHumanMessage({
+        threadId,
+        body: "unread",
+        deliveryMode: "note",
+      })
     }
     acp.release("claude")
     await pending
@@ -1577,7 +1583,7 @@ it("preserves queued approval and targets and bounds child provenance", async ()
   await engine.postHumanMessage({
     threadId,
     body: "future request",
-    mode: "queue",
+    deliveryMode: "queue",
     requireApproval: true,
     mentionedAgentIds: [rig.agents.codex.id],
   })
@@ -1811,4 +1817,118 @@ it("sends the same required policy on fresh and resumed automation attempts", as
       prompt.text.indexOf("Human message"),
     )
   }
+})
+
+it("commits edited and reordered deliveries only when dispatched", async () => {
+  const rig = await makeRig({ members: [{ name: "claude", lead: true }] })
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const fiber = rig.ctx.plugin(ChannelBusService, {
+    getWorktree: () => makeFakeWorktree(rig.store),
+    getAcp: () => acp,
+  })
+  await fiber
+  await rig.ctx.start()
+  const threadId = rig.thread.id
+  const rpc = (method: string, fields: Record<string, unknown> = {}) =>
+    rig.ctx.rpc.dispatch(method, { threadId, ...fields })
+  const send = (body: string, fields: Record<string, unknown> = {}) =>
+    rpc("channels.postHumanMessage", {
+      body,
+      ...fields,
+    }) as Promise<PostHumanMessageResult>
+  acp.hold("claude")
+  const first = send("first")
+  await waitUntil(() => acp.started.length === 1)
+  const a = await send("a", {
+    requestId: "a",
+    executionConfig: { model: "small" },
+  })
+  const duplicate = await send("a", { requestId: "a" })
+  const b = await send("b", { deliveryMode: "auto" })
+  const c = await send("c")
+  const note = await send("unread", { deliveryMode: "note" })
+  expect(a.delivery).toEqual(duplicate.delivery)
+  expect(a.delivery).toMatchObject({
+    kind: "queue",
+    status: "queued",
+    executionConfig: { model: "small" },
+  })
+  expect(b.queued).toBe(true)
+  expect(rig.store.messages.get(a.messageId)).toBeUndefined()
+  await expect(send("not native", { deliveryMode: "steer" })).rejects.toThrow(
+    /unavailable/,
+  )
+  const patch = {
+    id: a.delivery?.id,
+    revision: a.delivery?.revision,
+    body: "edited",
+  }
+  await expect(rpc("delivery.edit", patch)).resolves.toMatchObject({
+    revision: 2,
+  })
+  await expect(rpc("delivery.edit", patch)).rejects.toThrow(/revision/)
+  await rpc("delivery.cancel", { id: c.delivery?.id })
+  await rpc("delivery.reorder", { ids: [b.delivery?.id, a.delivery?.id] })
+  expect(
+    rig.store.deliveries
+      .pending(threadId)
+      .filter((row) => row.kind === "queue")
+      .map((row) => row.body),
+  ).toEqual(["b", "edited"])
+  acp.release("claude")
+  await first
+  expect(
+    rig.store.messages
+      .listByThread(threadId)
+      .filter((row) => row.authorType === "human")
+      .map((row) => row.body),
+  ).toEqual(["first", "b", "edited"])
+  await expect(rpc("delivery.list")).resolves.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: note.delivery?.id, status: "expired" }),
+      expect.objectContaining({ id: c.delivery?.id, status: "cancelled" }),
+    ]),
+  )
+  await rpc("delivery.promote", { id: note.delivery?.id })
+  await waitUntil(
+    () =>
+      rig.store.turns
+        .listByThread(threadId)
+        .filter((t) => t.status === "completed").length === 4,
+  )
+  expect(rig.store.messages.get(note.messageId)?.body).toBe("unread")
+  expect((await send("a", { requestId: "a" })).outcome).toBe("dispatched")
+  expect(acp.started).toHaveLength(4)
+  await fiber.dispose()
+})
+
+it("keeps queued follow-ups when a held turn settles after shutdown", async () => {
+  const rig = await makeRig({ members: [{ name: "claude", lead: true }] })
+  const threadId = rig.thread.id
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  acp.hold("claude")
+  const first = engine.postHumanMessage({ threadId, body: "first" })
+  await waitUntil(() => acp.started.length === 1)
+  await engine.postHumanMessage({
+    threadId,
+    body: "second",
+    requestId: "later",
+  })
+  await engine.postHumanMessage({
+    threadId,
+    body: "unread",
+    requestId: "note",
+    deliveryMode: "note",
+  })
+  engine.dispose()
+  acp.release("claude")
+  await first
+  expect(acp.started).toHaveLength(1)
+  expect(rig.store.deliveries.find(threadId, "note")?.status).toBe("expired")
+  rig.store.deliveries.recover()
+  expect(rig.store.deliveries.find(threadId, "later")).toMatchObject({
+    body: "second",
+    status: "paused",
+  })
 })

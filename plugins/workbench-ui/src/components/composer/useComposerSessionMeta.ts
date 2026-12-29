@@ -1,4 +1,4 @@
-import type { AgentProfile } from "@heph/protocol"
+import { type AgentProfile, isReasoningOptionId } from "@heph/protocol"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../../app-context.js"
 import {
@@ -7,12 +7,9 @@ import {
   agentFieldsFromAccessLevel,
   isPermissionNativeMode,
   mapAccessLevelToNativeMode,
-  readAgentSessionPrefs,
   readDefaultAccessLevel,
-  writeAgentSessionPrefs,
 } from "../../lib/permissions.js"
 import { upsertEntity } from "../../lib/project-helpers.js"
-import { RpcCallError } from "../../rpc-client.js"
 
 const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
 
@@ -191,7 +188,6 @@ export function useComposerSessionMeta({
   draftMode,
   draftCandidateKey,
   draftProviderId,
-  draftDefaultAccessLevel,
   targetAgent,
   running,
   setComposerError,
@@ -202,7 +198,6 @@ export function useComposerSessionMeta({
   draftMode: boolean
   draftCandidateKey?: string
   draftProviderId?: string
-  draftDefaultAccessLevel?: AccessLevel
   targetAgent?: AgentProfile
   running: boolean
   setComposerError: (message: string | null) => void
@@ -280,19 +275,13 @@ export function useComposerSessionMeta({
     const reqId = configReqRef.current
     let cancelled = false
     const request = draftMode
-      ? client
-          .call<AcpSessionMeta | null>("acp.getSessionOptions", {
-            providerId: provider,
-            cwd,
-          })
-          .catch((error) => {
-            if (!(error instanceof RpcCallError && error.code === -32601))
-              throw error
-            return client.call<AcpSessionMeta | null>("acp.describeOptions", {
-              providerId: provider,
-              cwd,
-            })
-          })
+      ? client.call<AcpSessionMeta | null>("acp.describeOptions", {
+          providerId: provider,
+          cwd,
+          ...(targetAgent?.defaultModel
+            ? { modelId: targetAgent.defaultModel }
+            : {}),
+        })
       : client.call<AcpSessionMeta | null>("acp.getSessionMeta", {
           threadId,
           agentProfileId: targetAgentId,
@@ -305,7 +294,24 @@ export function useComposerSessionMeta({
           activeMetaKeyRef.current === reqMetaKey &&
           configReqRef.current === reqId
         ) {
-          setConfirmedMeta(isAcpSessionMeta(res) ? res : null)
+          if (!isAcpSessionMeta(res)) return setConfirmedMeta(null)
+          if (!draftMode) return setConfirmedMeta(res)
+          setConfirmedMeta({
+            ...res,
+            models: res.models && {
+              ...res.models,
+              currentModelId:
+                targetAgent?.defaultModel ?? res.models.currentModelId,
+            },
+            configOptions: res.configOptions?.map((opt) => ({
+              ...opt,
+              currentValue:
+                (opt.category === "model" || opt.id === "model"
+                  ? targetAgent?.defaultModel
+                  : targetAgent?.defaultConfigOptions?.[opt.id]) ??
+                opt.currentValue,
+            })),
+          })
         }
       })
       .catch(() => {
@@ -327,6 +333,8 @@ export function useComposerSessionMeta({
     cwd,
     metaKey,
     metaRefreshTick,
+    targetAgent?.defaultModel,
+    targetAgent?.defaultConfigOptions,
     targetAgentId,
     threadId,
   ])
@@ -375,8 +383,7 @@ export function useComposerSessionMeta({
       ? draftAccessLevel.level
       : targetAgent
         ? accessLevelFromAgent(targetAgent)
-        : ((draftMode ? draftDefaultAccessLevel : undefined) ??
-          readDefaultAccessLevel())
+        : readDefaultAccessLevel()
 
   const rawModeSelect = useMemo<DerivedSelect | null>(() => {
     if (!sessionMeta) {
@@ -491,11 +498,9 @@ export function useComposerSessionMeta({
     }
     const configOpt = sessionMeta.configOptions.find(
       (opt) =>
-        opt.category === "thought_level" ||
-        opt.id === "thought_level" ||
-        opt.category === "reasoning_effort" ||
-        opt.id === "effort" ||
-        opt.id === "reasoning_effort",
+        isReasoningOptionId(opt.id) &&
+        opt.category !== "mode" &&
+        opt.category !== "model",
     )
     if (!configOpt) {
       return null
@@ -521,43 +526,11 @@ export function useComposerSessionMeta({
     }
     appliedPrefsRef.current.add(metaKey)
 
-    const prefs = readAgentSessionPrefs(targetAgent.id)
     const steps: Array<{
       kind: "model" | "mode" | "config"
       select: DerivedSelect
       value: string
     }> = []
-
-    if (
-      prefs.modelId &&
-      modelSelect &&
-      prefs.modelId !== modelSelect.currentValue &&
-      modelSelect.options.some((opt) => opt.value === prefs.modelId)
-    ) {
-      steps.push({
-        kind: "model",
-        select: modelSelect,
-        value: prefs.modelId,
-      })
-    }
-
-    const savedThought =
-      prefs.thoughtLevel ??
-      (thoughtLevelSelect?.configId
-        ? prefs.configValues?.[thoughtLevelSelect.configId]
-        : undefined)
-    if (
-      savedThought &&
-      thoughtLevelSelect &&
-      savedThought !== thoughtLevelSelect.currentValue &&
-      thoughtLevelSelect.options.some((opt) => opt.value === savedThought)
-    ) {
-      steps.push({
-        kind: "config",
-        select: thoughtLevelSelect,
-        value: savedThought,
-      })
-    }
 
     if (rawModeSelect) {
       const currentNativeLower = rawModeSelect.currentValue.trim().toLowerCase()
@@ -639,11 +612,9 @@ export function useComposerSessionMeta({
     draftMode,
     effectiveAccessLevel,
     metaKey,
-    modelSelect,
     rawModeSelect,
     sessionMeta,
     targetAgent,
-    thoughtLevelSelect,
     threadId,
   ])
 
@@ -691,15 +662,6 @@ export function useComposerSessionMeta({
         setOptimisticPatch((patch) =>
           patch?.requestId === reqId ? null : patch,
         )
-        if (kind === "model")
-          writeAgentSessionPrefs(targetAgentId, { modelId: nextValue })
-        if (kind === "config")
-          writeAgentSessionPrefs(targetAgentId, {
-            thoughtLevel: nextValue,
-            ...(select.configId
-              ? { configValues: { [select.configId]: nextValue } }
-              : {}),
-          })
       })
       .catch((cause: unknown) => {
         if (

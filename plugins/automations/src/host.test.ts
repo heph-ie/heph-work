@@ -220,6 +220,18 @@ it.each([0, 9])(
       dispatch.mock.calls.filter(([m]) => m === "channel.create"),
     ).toHaveLength(code ? 0 : 1)
     if (code) expect(runs[0].error).toContain("9")
+    else
+      for (const method of ["channel.create", "thread.create"])
+        expect(dispatch).toHaveBeenCalledWith(
+          method,
+          expect.objectContaining({
+            origin: {
+              kind: "automation",
+              sourceId: items[0].id,
+              attemptId: runs[0].executionAttemptId,
+            },
+          }),
+        )
   },
 )
 it("times out a stalled precheck", async () => {

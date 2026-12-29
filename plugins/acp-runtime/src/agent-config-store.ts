@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { extname, isAbsolute, join, resolve } from "node:path"
 import { writeFileAtomicSync } from "@heph/node-kit/fs"
+import type { HostToolsPolicy } from "@heph/protocol"
 import { BUILT_IN_PRESETS } from "./presets.js"
 
 export interface AgentPresetOverride {
@@ -9,7 +10,7 @@ export interface AgentPresetOverride {
   command?: string
   args?: string[]
   env?: Record<string, string>
-  hostToolsPolicy?: "auto" | "cli_only" | "host_tools"
+  hostToolsPolicy?: HostToolsPolicy
 }
 export interface CustomAcpAgent extends AgentPresetOverride {
   id: string
@@ -38,9 +39,17 @@ export class AgentConfigStore {
     const data = this.homeDir
       ? readOptional(join(this.homeDir, "acp-agents.json"))
       : undefined
-    return data === undefined
-      ? { overrides: {}, customAgents: [] }
-      : JSON.parse(data)
+    if (data === undefined) return { overrides: {}, customAgents: [] }
+    const config: AcpAgentsConfigFile = JSON.parse(data)
+    for (const entry of [
+      ...Object.values(config.overrides),
+      ...config.customAgents,
+    ]) {
+      const policy: unknown = entry.hostToolsPolicy
+      if (policy !== undefined && policy !== "host" && policy !== "agent")
+        entry.hostToolsPolicy = policy === "host_tools" ? "host" : "agent"
+    }
+    return config
   }
   save(config: AcpAgentsConfigFile) {
     if (!this.homeDir) throw new Error("Agent config requires a home directory")

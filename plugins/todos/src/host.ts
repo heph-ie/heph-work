@@ -10,6 +10,7 @@ import {
 } from "@heph/plugin-sdk/host"
 import {
   type AgentProfile,
+  type MessageDelivery,
   type PermissionPolicy,
   PermissionPolicySchema,
   type Turn,
@@ -199,7 +200,11 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   }
   async function inspect(task: WorkTodo, startup = false) {
     if (signal.aborted) return
-    if (!task.threadId || task.executionPhase !== "running") {
+    if (
+      !task.threadId ||
+      (task.executionPhase !== "running" &&
+        task.executionPhase !== "dispatching")
+    ) {
       if (startup) await settle(task, "failed")
       return
     }
@@ -208,8 +213,18 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     })
     const turn = turns.find((candidate) => matches(task, candidate))
     if (!turn || turn.status === "queued") {
-      // A live queue can still dispatch. A restarted bus cannot replay it.
-      if (startup) await settle(task, "failed")
+      // A paused request can resume after restart. Never post it twice.
+      const deliveries = await call<MessageDelivery[]>("delivery.list", {
+        threadId: task.threadId,
+      })
+      const row = deliveries.find(
+        (item) =>
+          item.messageId === task.executionMessageId &&
+          item.agentProfileId === task.executionAgentId,
+      )
+      if (row?.status === "cancelled" || row?.status === "failed")
+        await settle(task, row.status)
+      else if (!row && startup) await settle(task, "failed")
       return
     }
     if (

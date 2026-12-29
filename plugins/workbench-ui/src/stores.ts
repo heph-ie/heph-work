@@ -1,6 +1,5 @@
 import type {
   AgentProfile,
-  AgentTemplate,
   ArtifactRef,
   Channel,
   ContextHandoff,
@@ -168,9 +167,9 @@ export interface WorkbenchStores {
   colorThemeStore: Store<string>
   themeRevision: Store<number>
   clientPluginErrors: Store<Record<string, string>>
+  stopping: Store<readonly string[]>
   daemon: Store<DaemonSnapshot>
   workspace: Store<readonly Workspace[]>
-  agentTemplate: Store<readonly AgentTemplate[]>
   agent: Store<readonly AgentProfile[]>
   channel: Store<readonly Channel[]>
   thread: Store<readonly Thread[]>
@@ -202,7 +201,6 @@ export function createWorkbenchStores(): WorkbenchStores {
   const clientPluginErrors = createStore<Record<string, string>>({})
   const themeRevision = createStore(0)
   const workspace = createStore<readonly Workspace[]>(EMPTY_ENTITIES)
-  const agentTemplate = createStore<readonly AgentTemplate[]>(EMPTY_ENTITIES)
   const agent = createStore<readonly AgentProfile[]>(EMPTY_ENTITIES)
   const channel = createStore<readonly Channel[]>(EMPTY_ENTITIES)
   const thread = createStore<readonly Thread[]>(EMPTY_ENTITIES)
@@ -216,6 +214,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   const gate = createStore<readonly DecisionGate[]>(EMPTY_ENTITIES)
   const worktree = createStore<readonly Worktree[]>(EMPTY_ENTITIES)
   const artifact = createStore<readonly ArtifactRef[]>(EMPTY_ENTITIES)
+  const stopping = createStore<readonly string[]>([])
   const delegatedTask = createStore<readonly DelegatedTask[]>(EMPTY_ENTITIES)
   const delegatedQuestion =
     createStore<readonly DelegatedQuestion[]>(EMPTY_ENTITIES)
@@ -294,7 +293,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     switch (type) {
       case "workspace.deleted": {
         const { workspaceId } = payload as { workspaceId: string }
-        const belongs = (item: { workspaceId: string }) =>
+        const belongs = (item: { workspaceId?: string }) =>
           item.workspaceId === workspaceId
         removeThreads(
           new Set(
@@ -333,19 +332,6 @@ export function createWorkbenchStores(): WorkbenchStores {
       case "workspace.updated": {
         const current = (payload as { workspace: Workspace }).workspace
         workspace.set((prev) => upsertById(prev, current))
-        return
-      }
-      case "agent_template.created":
-      case "agent_template.updated": {
-        const current = (payload as { agentTemplate: AgentTemplate })
-          .agentTemplate
-        agentTemplate.set((prev) => upsertById(prev, current))
-        return
-      }
-      case "agent_template.deleted": {
-        const removedId = (payload as { agentTemplateId: string })
-          .agentTemplateId
-        agentTemplate.set((prev) => removeById(prev, removedId))
         return
       }
       case "agent_profile.added":
@@ -449,7 +435,11 @@ export function createWorkbenchStores(): WorkbenchStores {
       case "delegated_task.updated": {
         const current = (payload as { delegatedTask: DelegatedTask })
           .delegatedTask
-        delegatedTask.set((prev) => upsertById(prev, current))
+        delegatedTask.set((prev) =>
+          current.detachedAt
+            ? removeById(prev, current.id)
+            : upsertById(prev, current),
+        )
         return
       }
       case "delegated_question.raised":
@@ -480,7 +470,6 @@ export function createWorkbenchStores(): WorkbenchStores {
     buffered = undefined
     clientPluginErrors.set(() => ({}))
     workspace.set(() => EMPTY_ENTITIES)
-    agentTemplate.set(() => EMPTY_ENTITIES)
     agent.set(() => EMPTY_ENTITIES)
     channel.set(() => EMPTY_ENTITIES)
     thread.set(() => EMPTY_ENTITIES)
@@ -493,6 +482,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     gate.set(() => EMPTY_ENTITIES)
     worktree.set(() => EMPTY_ENTITIES)
     artifact.set(() => EMPTY_ENTITIES)
+    stopping.set(() => [])
     delegatedTask.set(() => EMPTY_ENTITIES)
     delegatedQuestion.set(() => EMPTY_ENTITIES)
   }
@@ -509,7 +499,6 @@ export function createWorkbenchStores(): WorkbenchStores {
       missedEvents: false,
     }),
     workspace,
-    agentTemplate,
     agent,
     channel,
     thread,
@@ -525,6 +514,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     gate,
     worktree,
     artifact,
+    stopping,
     delegatedTask,
     delegatedQuestion,
     beginHydration,

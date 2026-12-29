@@ -20,6 +20,7 @@ import {
   activeChannelMemberIds,
   isSubagentThread,
 } from "../lib/project-helpers.js"
+import { useStopExecution } from "../lib/useStopExecution.js"
 import { Button } from "../primitives/Button.js"
 import {
   DropdownMenu,
@@ -123,6 +124,7 @@ export function ChannelThreadView({
     visibleChannelThreads.at(-1) ??
     channelThreads.at(-1)
   const activeThreadId = thread?.id
+  const { stop, stopping } = useStopExecution(activeThreadId ?? threadId)
 
   useEffect(() => {
     void channelId
@@ -332,11 +334,8 @@ export function ChannelThreadView({
               <Button
                 aria-label={t.stop}
                 data-testid="stop-button"
-                onClick={() => {
-                  void client
-                    .call("channels.stopThread", { threadId: thread.id })
-                    .catch(() => {})
-                }}
+                onClick={stop}
+                loading={stopping}
                 size="icon"
                 title={t.stop}
                 variant="destructive"

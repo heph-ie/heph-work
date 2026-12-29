@@ -262,7 +262,10 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     })) as AgentProfile[]
     if (
       !agents.some(
-        (a) => a.id === id && a.workspaceId === workspaceId && !a.archivedAt,
+        (a) =>
+          a.id === id &&
+          (!a.workspaceId || a.workspaceId === workspaceId) &&
+          !a.archivedAt,
       )
     )
       throw new Error("Select an active agent in this workspace")

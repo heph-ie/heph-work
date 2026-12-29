@@ -14,6 +14,7 @@ import {
   Search,
   Server,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   UserPlus,
 } from "lucide-react"
@@ -322,7 +323,8 @@ export function Sidebar({
       label: t.generalAppearance,
       icon: SlidersHorizontal,
     },
-    { kind: "settings-acp-agents", label: t.agentsPermissions, icon: Bot },
+    { kind: "settings-agents", label: t.agents, icon: Bot },
+    { kind: "settings-acp-agents", label: t.agentsPermissions, icon: Terminal },
     { kind: "settings-workspaces", label: t.workspaces, icon: Folder },
     { kind: "settings-plugins", label: t.pluginsMcp, icon: Blocks },
     { kind: "settings-daemon", label: t.system, icon: Server },

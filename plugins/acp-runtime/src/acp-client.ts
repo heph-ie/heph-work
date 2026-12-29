@@ -14,6 +14,7 @@ import {
 import type {
   DecisionGate,
   ExecutionConfig,
+  HostToolsPolicy,
   PermissionPolicy,
   PromptBlock,
 } from "@heph/protocol"
@@ -60,7 +61,7 @@ export interface AcpSessionSpec {
   preset: ResolvedPreset
   cwd: string
   permissionPolicy: PermissionPolicy
-  hostToolsPolicy: "host" | "agent"
+  hostToolsPolicy: HostToolsPolicy
   resumeSessionId?: string
   workspaceId?: string
   threadId?: string
@@ -868,11 +869,19 @@ export class ConnectionLifecycle {
   get lifecycleState() {
     return this.state
   }
+  onHoldChange?: () => void
   dispatch(action: AcpConnectionAction) {
     const result = reduceAcpConnection(this.state, action)
     if (result.kind === "rejected") throw new Error(result.reason)
     if (result.kind === "accepted") {
+      const before = this.heldSince
+      const count = this.backgroundTasks
       this.state = result.state
+      if (
+        before !== this.heldSince ||
+        (this.heldSince !== undefined && count !== this.backgroundTasks)
+      )
+        this.onHoldChange?.()
       if (
         this.state.phase === "closed" ||
         this.state.foreground.phase !== "running"
@@ -1106,6 +1115,57 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     }
   }
 
+  private readonly providerTasks = new Map<
+    string,
+    import("@heph/protocol").ProviderSubagent
+  >()
+  private projectTask(update: Record<string, unknown>) {
+    const id = update.toolCallId
+    const threadId = this.spec.threadId
+    if (typeof id !== "string" || !threadId) return update
+    const previous = this.providerTasks.get(id)
+    const turnId = previous?.parentTurnId ?? this.activeTurn?.turnId
+    const meta = update._meta as Record<string, unknown> | undefined
+    const title = String(meta?.toolName ?? update.name ?? update.title ?? "")
+    if (
+      !turnId ||
+      (!previous &&
+        !/^(agent|task|invoke_subagent|spawn_subagent|collab_agent)(?:$|[: (])/i.test(
+          title,
+        ))
+    )
+      return update
+    const timestamp = new Date().toISOString()
+    const status = update.status
+    const input = update.rawInput as Record<string, unknown> | undefined
+    const task: import("@heph/protocol").ProviderSubagent = {
+      ...previous,
+      origin: "provider",
+      id: `${turnId}:${id}`,
+      parentThreadId: threadId,
+      parentTurnId: turnId,
+      toolCallId: id,
+      title: previous?.title ?? title,
+      description:
+        previous?.description ??
+        (typeof input?.description === "string"
+          ? input.description
+          : undefined),
+      status:
+        status === "completed" || status === "failed" || status === "cancelled"
+          ? status
+          : "running",
+      startedAt: previous?.startedAt ?? timestamp,
+      updatedAt: timestamp,
+      summary:
+        typeof update.rawOutput === "string"
+          ? update.rawOutput.slice(0, 2048)
+          : undefined,
+    }
+    if (task.status === "running") this.providerTasks.set(id, task)
+    else this.providerTasks.delete(id)
+    return { ...update, providerSubagent: task }
+  }
   mapUpdate(update: Record<string, unknown>): TurnEventInput | undefined {
     const kind = update.sessionUpdate as string
     switch (kind) {
@@ -1127,22 +1187,31 @@ export class AcpSessionConnection extends ConnectionLifecycle {
             now: Date.now(),
           })
         }
-        return { kind: "tool_call", payload: update }
+        return { kind: "tool_call", payload: this.projectTask(update) }
       }
       case "tool_call_update": {
         const toolCallId = update.toolCallId as string | undefined
         const status = update.status as string | undefined
-        if (toolCallId && (status === "completed" || status === "failed")) {
+        if (
+          toolCallId &&
+          (status === "completed" ||
+            status === "failed" ||
+            status === "cancelled")
+        ) {
           this.dispatch({
             type: "background_finished",
             toolId: toolCallId,
             now: Date.now(),
           })
         }
-        if (status === "completed" || status === "failed") {
-          return { kind: "tool_result", payload: update }
+        if (
+          status === "completed" ||
+          status === "failed" ||
+          status === "cancelled"
+        ) {
+          return { kind: "tool_result", payload: this.projectTask(update) }
         }
-        return { kind: "tool_call", payload: update }
+        return { kind: "tool_call", payload: this.projectTask(update) }
       }
       case "plan":
         return { kind: "plan_step", payload: update }
@@ -1407,7 +1476,18 @@ export class AcpSessionConnection extends ConnectionLifecycle {
           update.sessionUpdate === "tool_call" ||
           update.sessionUpdate === "tool_call_update"
         ) {
-          this.mapUpdate(update)
+          const event = this.mapUpdate(update)
+          const task = (
+            event?.payload as {
+              providerSubagent?: import("@heph/protocol").ProviderSubagent
+            }
+          )?.providerSubagent
+          if (event && task && this.store.turns.get(task.parentTurnId))
+            this.store.turnEvents.append({
+              turnId: task.parentTurnId,
+              kind: event.kind,
+              payload: event.payload,
+            })
         }
       }
     } catch {

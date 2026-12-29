@@ -782,6 +782,50 @@ describe("@core/acp-runtime", () => {
     await prompt()
   })
 
+  it("correlates provider subagent tool results without creating managed tasks", async () => {
+    const { svc, handle, rig } = await lifecycleRig()
+    vi.spyOn(AcpSessionConnection.prototype, "runTurn").mockImplementationOnce(
+      async function (this: AcpSessionConnection) {
+        for (const title of [
+          "Agent",
+          "Task",
+          "invoke_subagent",
+          "spawn_subagent",
+          "collab_agent",
+        ]) {
+          const started = this.mapUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: title,
+            title,
+            rawInput: { description: "review" },
+          })
+          expect(started?.payload).toMatchObject({
+            providerSubagent: {
+              parentThreadId: rig.threadId,
+              parentTurnId: "turn",
+              description: "review",
+              status: "running",
+            },
+          })
+          const done = this.mapUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: title,
+            status: "completed",
+            rawOutput: "ok",
+          })
+          expect(done?.payload).toMatchObject({
+            providerSubagent: { title, status: "completed", summary: "ok" },
+          })
+        }
+        return { text: "", stopReason: "end_turn" }
+      },
+    )
+    await svc.sendPrompt(handle.handleId, {
+      turnId: "turn",
+      blocks: [{ type: "text", text: "test" }],
+    })
+    await svc.dispose()
+  })
   it("bounds background hold after a failed turn", async () => {
     const { svc, handle, prompt, inspect } = await lifecycleRig()
     vi.spyOn(AcpSessionConnection.prototype, "runTurn").mockImplementationOnce(
@@ -873,10 +917,18 @@ describe("@core/acp-runtime", () => {
       agentProfileId: rig.agentProfileId,
       store: rig.store,
     })
+    const counts: number[] = []
+    rig.store.events.subscribe((event) => {
+      if (event.type === "acp.hold_changed")
+        counts.push(event.payload.hold.backgroundTaskCount)
+    })
     const result = await svc.sendPrompt(handle.handleId, {
       blocks: [{ type: "text", text: "watch something" }],
     })
     expect(result.stopReason).toBe("end_turn")
+    expect(svc.pool.listActiveHolds()).toMatchObject([
+      { handleId: handle.handleId, backgroundTaskCount: 1 },
+    ])
     // Turn-End Hold: background work outlives the turn.
     expect(handle.status).toBe("held")
     expect(svc.pool.entryFor(handle.handleId).backgroundTasks).toBe(1)
@@ -892,6 +944,8 @@ describe("@core/acp-runtime", () => {
     expect(next.text).toBe("spawned background work")
     expect(handle.status).toBe("held")
     await svc.dispose()
+    expect(svc.pool.listActiveHolds()).toEqual([])
+    expect(counts).toEqual([1, 0, 1, 0])
   })
 
   it.each([

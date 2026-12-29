@@ -14,6 +14,7 @@ it.each(["channel.create", "thread.create", "worktree.create", "record"])(
     const ctx = { rpc: { dispatch } } as unknown as HephHostContext
     await expect(
       launchIsolatedExecution(ctx, {
+        origin: { kind: "automation" },
         signal: controller.signal,
         attemptId: crypto.randomUUID(),
         agentProfileId: "a",

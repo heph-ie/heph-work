@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
 import type {
   AgentProfile,
-  AgentTemplate,
   ArtifactRef,
   Channel,
   ContextHandoff,
@@ -41,13 +40,13 @@ import {
   WorkTodoSchema,
   workTodoBindingPatch,
 } from "@heph/protocol"
+import { DeliveriesRepo } from "./deliveries.js"
 import type { EffectLane, EffectWorkerPool } from "./effect-worker.js"
 import {
   type EffectHandler,
   EventHub,
   jparse,
   mapAgent,
-  mapAgentTemplate,
   mapArtifact,
   mapChannel,
   mapContextHandoff,
@@ -166,78 +165,26 @@ export class WorkspacesRepo {
   }
 }
 
-export class AgentTemplatesRepo {
+export class AgentsRepo {
+  ensureEngine(workspaceId: string, providerId: string): AgentProfile {
+    return this.store.orchestrator.dispatch<AgentProfile>({
+      type: "agent.ensureEngine",
+      workspaceId,
+      providerId,
+    }).value
+  }
   constructor(private readonly store: HephStore) {}
 
   create(input: {
+    workspaceId?: string
     name: string
     providerId: string
     description?: string
     systemPrompt?: string
-    avatar?: AgentTemplate["avatar"]
-    permissionPolicy?: AgentTemplate["permissionPolicy"]
-    hostToolsPolicy?: AgentTemplate["hostToolsPolicy"]
-  }): AgentTemplate {
-    return this.store.orchestrator.dispatch<AgentTemplate>({
-      type: "agent_template.create",
-      ...input,
-    }).value
-  }
-
-  update(
-    id: string,
-    patch: {
-      name?: string
-      providerId?: string
-      description?: string
-      systemPrompt?: string
-      avatar?: AgentTemplate["avatar"]
-      permissionPolicy?: AgentTemplate["permissionPolicy"]
-      hostToolsPolicy?: AgentTemplate["hostToolsPolicy"]
-    },
-  ): AgentTemplate {
-    return this.store.orchestrator.dispatch<AgentTemplate>({
-      type: "agent_template.update",
-      id,
-      ...patch,
-    }).value
-  }
-
-  delete(id: string): string {
-    return this.store.orchestrator.dispatch<string>({
-      type: "agent_template.delete",
-      id,
-    }).value
-  }
-
-  get(id: string): AgentTemplate | undefined {
-    const row = this.store
-      .sql("SELECT * FROM agent_templates WHERE id = ?")
-      .get(id)
-    return row ? mapAgentTemplate(row as ReadRow) : undefined
-  }
-
-  list(): AgentTemplate[] {
-    return (
-      this.store
-        .sql("SELECT * FROM agent_templates ORDER BY name, created_at")
-        .all() as ReadRow[]
-    ).map(mapAgentTemplate)
-  }
-}
-
-export class AgentsRepo {
-  constructor(private readonly store: HephStore) {}
-
-  create(input: {
-    workspaceId: string
-    templateId?: string
-    name?: string
-    providerId?: string
-    description?: string
-    systemPrompt?: string
     avatar?: AgentProfile["avatar"]
     permissionPolicy?: AgentProfile["permissionPolicy"]
+    defaultModel?: string | null
+    defaultConfigOptions?: Record<string, string>
     hostToolsPolicy?: AgentProfile["hostToolsPolicy"]
   }): AgentProfile {
     return this.store.orchestrator.dispatch<AgentProfile>({
@@ -255,6 +202,8 @@ export class AgentsRepo {
       systemPrompt?: string
       avatar?: AgentProfile["avatar"]
       permissionPolicy?: AgentProfile["permissionPolicy"]
+      defaultModel?: string | null
+      defaultConfigOptions?: Record<string, string>
       hostToolsPolicy?: AgentProfile["hostToolsPolicy"]
     },
   ): AgentProfile {
@@ -265,6 +214,21 @@ export class AgentsRepo {
     }).value
   }
 
+  unarchive(id: string): AgentProfile {
+    return this.store.orchestrator.dispatch<AgentProfile>({
+      type: "agent.unarchive",
+      id,
+    }).value
+  }
+  listAll() {
+    return (
+      this.store
+        .sql(
+          "SELECT * FROM agent_profiles WHERE id NOT LIKE 'engine-%' ORDER BY name",
+        )
+        .all() as ReadRow[]
+    ).map(mapAgent)
+  }
   archive(id: string): AgentProfile {
     return this.store.orchestrator.dispatch<AgentProfile>({
       type: "agent.archive",
@@ -287,21 +251,14 @@ export class AgentsRepo {
   }
 
   listByWorkspace(
-    workspaceId: string,
+    workspaceId?: string,
     opts?: { includeArchived?: boolean },
   ): AgentProfile[] {
-    const includeArchived = opts?.includeArchived ?? false
-    const rows = includeArchived
-      ? (this.store
-          .sql(
-            "SELECT * FROM agent_profiles WHERE workspace_id = ? ORDER BY name",
-          )
-          .all(workspaceId) as ReadRow[])
-      : (this.store
-          .sql(
-            "SELECT * FROM agent_profiles WHERE workspace_id = ? AND archived_at IS NULL ORDER BY name",
-          )
-          .all(workspaceId) as ReadRow[])
+    const rows = this.store
+      .sql(
+        "SELECT * FROM agent_profiles WHERE id NOT LIKE 'engine-%' AND (workspace_id IS NULL OR workspace_id = ?) AND (? OR archived_at IS NULL) ORDER BY name",
+      )
+      .all(workspaceId ?? null, opts?.includeArchived ? 1 : 0) as ReadRow[]
     return rows.map(mapAgent)
   }
 }
@@ -310,6 +267,8 @@ export class ChannelsRepo {
   constructor(private readonly store: HephStore) {}
 
   create(input: {
+    origin?: Thread["origin"]
+
     workspaceId: string
     kind: Channel["kind"]
     name: string
@@ -395,9 +354,17 @@ export class ChannelsRepo {
 }
 
 export class ThreadsRepo {
+  detachSubagent(threadId: string): Thread {
+    return this.store.orchestrator.dispatch<Thread>({
+      type: "thread.detachSubagent",
+      threadId,
+    }).value
+  }
   constructor(private readonly store: HephStore) {}
 
   create(input: {
+    origin?: Thread["origin"]
+
     channelId: string
     workspaceId: string
     title?: string
@@ -1168,7 +1135,7 @@ export class DelegatedTasksRepo {
     const row = this.store
       .sql(
         `SELECT * FROM delegated_tasks
-          WHERE child_thread_id = ?
+          WHERE child_thread_id = ? AND detached_at IS NULL
           ORDER BY created_at DESC, rowid DESC
           LIMIT 1`,
       )
@@ -1194,7 +1161,7 @@ export class DelegatedTasksRepo {
       this.store
         .sql(
           `SELECT * FROM delegated_tasks
-            WHERE parent_thread_id = ?
+            WHERE parent_thread_id = ? AND detached_at IS NULL
             ORDER BY created_at, rowid`,
         )
         .all(parentThreadId) as ReadRow[]
@@ -1206,7 +1173,7 @@ export class DelegatedTasksRepo {
       this.store
         .sql(
           `SELECT * FROM delegated_tasks
-            WHERE workspace_id = ?
+            WHERE workspace_id = ? AND detached_at IS NULL
             ORDER BY created_at DESC, rowid DESC`,
         )
         .all(workspaceId) as ReadRow[]
@@ -1524,7 +1491,9 @@ abstract class AutomationTable<
       if (
         id &&
         !this.store
-          .sql(`SELECT 1 FROM ${table} WHERE id = ? AND workspace_id = ?`)
+          .sql(
+            `SELECT 1 FROM ${table} WHERE id = ? AND (workspace_id = ? ${table === "agent_profiles" ? "OR workspace_id IS NULL" : ""})`,
+          )
           .get(id, workspaceId)
       )
         throw new Error(`Invalid foreign key: ${table} outside workspace`)
@@ -1698,7 +1667,7 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
       SELECT ?, id, ?, ?, ?, ?, ? FROM work_todos
       WHERE id = ? AND (? IS NULL OR EXISTS (
         SELECT 1 FROM agent_profiles
-        WHERE workspace_id = work_todos.workspace_id AND id = ?
+        WHERE (workspace_id IS NULL OR workspace_id = work_todos.workspace_id) AND id = ?
       ))
     `)
       .run(
@@ -1736,11 +1705,11 @@ export class HephStore {
   readonly orchestrator: Orchestrator
   readonly outbox: OutboxRepo
   readonly workspaces: WorkspacesRepo
-  readonly agentTemplates: AgentTemplatesRepo
   readonly agents: AgentsRepo
   readonly channels: ChannelsRepo
   readonly threads: ThreadsRepo
   readonly memberSessions: MemberSessionsRepo
+  readonly deliveries: DeliveriesRepo
   readonly messages: MessagesRepo
   readonly turns: TurnsRepo
   readonly turnEvents: TurnEventsRepo
@@ -1770,11 +1739,11 @@ export class HephStore {
     this.todos = new TodosRepo(this)
     this.usage = new UsageRepo(this)
     this.workspaces = new WorkspacesRepo(this)
-    this.agentTemplates = new AgentTemplatesRepo(this)
     this.agents = new AgentsRepo(this)
     this.channels = new ChannelsRepo(this)
     this.threads = new ThreadsRepo(this)
     this.memberSessions = new MemberSessionsRepo(this)
+    this.deliveries = new DeliveriesRepo(db, this.orchestrator)
     this.messages = new MessagesRepo(this)
     this.turns = new TurnsRepo(this)
     this.turnEvents = new TurnEventsRepo(this)

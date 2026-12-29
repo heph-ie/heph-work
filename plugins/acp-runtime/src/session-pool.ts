@@ -1,11 +1,12 @@
 import type { ChildProcess } from "node:child_process"
 import type { ActiveSession, ClientConnection } from "@agentclientprotocol/sdk"
 import { KeyedSerialExecutor } from "@heph/node-kit"
-import type { PermissionPolicy } from "@heph/protocol"
+import type { HostToolsPolicy, PermissionPolicy } from "@heph/protocol"
 import {
   type ExecutionConfig,
   ExecutionConfigSchema,
   isAcpConnectionReapable,
+  isReasoningOptionId,
   type McpServerSpec,
   McpServerSpecSchema,
   projectAcpHandleStatus,
@@ -255,7 +256,7 @@ export interface OpenSessionOptions extends ExecutionConfig {
   instructionPolicyHash?: string
   cwd: string
   permissionPolicy: PermissionPolicy
-  hostToolsPolicy?: "host" | "agent"
+  hostToolsPolicy?: HostToolsPolicy
   mcpServers?: Array<{
     id: string
     command: string
@@ -346,6 +347,35 @@ export class SessionPool {
     }
   }
 
+  private readonly holds = new Map<
+    string,
+    import("@heph/protocol").ThreadRuntimeHold
+  >()
+  listActiveHolds() {
+    return Array.from(this.holds.values())
+  }
+  private observeHold(conn: PoolConn) {
+    const { threadId, agentProfileId, handleId } = conn.spec
+    if (!threadId || !agentProfileId) return
+    conn.onHoldChange = () => {
+      const previous = this.holds.get(handleId)
+      const hold = {
+        threadId,
+        agentProfileId,
+        handleId,
+        heldSince:
+          previous?.heldSince ??
+          new Date(conn.heldSince ?? Date.now()).toISOString(),
+        backgroundTaskCount:
+          conn.heldSince === undefined ? 0 : conn.backgroundTasks,
+        reason: "background_tasks",
+      }
+      if (hold.backgroundTaskCount) this.holds.set(handleId, hold)
+      else this.holds.delete(handleId)
+      if (this.store.threads.get(threadId))
+        this.store.orchestrator.dispatch({ type: "acp.hold_changed", hold })
+    }
+  }
   listHandles(): AcpSessionHandle[] {
     return [...this.entries.values()].map((entry) => entry.handle)
   }
@@ -719,6 +749,7 @@ export class SessionPool {
       }
       this.assertOpen()
       conn.registerLive()
+      this.observeHold(conn)
       this.entries.set(handleId, entry)
       if (opts.threadId !== undefined && opts.agentProfileId !== undefined) {
         for (const [otherId, other] of this.entries) {
@@ -813,10 +844,12 @@ export class SessionPool {
         resumeSessionId: undefined,
       }
       this.assertOpen()
+      const forked = new ForkedSessionConn(entry.conn, spec, forkedSessionId)
+      this.observeHold(forked)
       this.entries.set(handle.handleId, {
         cancelEpoch: 0,
         handle,
-        conn: new ForkedSessionConn(entry.conn, spec, forkedSessionId),
+        conn: forked,
       })
       return handle
     })
@@ -1000,7 +1033,16 @@ export class SessionPool {
     hydrate?: boolean
   }): Promise<AcpSessionMeta | null> {
     const key = threadAgentKey(opts.threadId, opts.agentProfileId)
-    const prefs = this.preferredConfigByThreadAgent.get(key)
+    const agent = this.store.agents.get(opts.agentProfileId)
+    const overrides = this.preferredConfigByThreadAgent.get(key)
+    const prefs = {
+      modelId: agent?.defaultModel,
+      ...overrides,
+      configOptions: {
+        ...agent?.defaultConfigOptions,
+        ...overrides?.configOptions,
+      },
+    }
     const live = this.findLiveConn(opts.threadId, opts.agentProfileId)
     if (live) {
       return cloneSessionMeta(live.sessionMeta)
@@ -1009,7 +1051,7 @@ export class SessionPool {
     if (cachedThread) {
       return this.mergeMetaWithPrefs(cachedThread, prefs)
     }
-    const agent = this.store.agents.get(opts.agentProfileId)
+
     const cachedProvider = agent
       ? this.metaByProvider.get(agent.providerId)
       : undefined
@@ -1034,6 +1076,23 @@ export class SessionPool {
     const probed = await this.probeProviderMeta(agent.providerId, cwd)
     if (!probed) return null
     return this.mergeMetaWithPrefs(probed, prefs)
+  }
+
+  getRuntimeOverrides(
+    threadId: string,
+    agentProfileId: string,
+  ): ExecutionConfig | undefined {
+    const prefs = this.preferredConfigByThreadAgent.get(
+      threadAgentKey(threadId, agentProfileId),
+    )
+    if (!prefs) return undefined
+    const options = Object.entries(prefs.configOptions).filter(([id]) =>
+      isReasoningOptionId(id),
+    )
+    return {
+      model: prefs.modelId,
+      configOptions: options.length ? Object.fromEntries(options) : undefined,
+    }
   }
 
   /**

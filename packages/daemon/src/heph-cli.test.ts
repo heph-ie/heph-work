@@ -247,7 +247,7 @@ async function run(status: string, ...args: string[]) {
       res.end(
         JSON.stringify({
           id,
-          result: { message, queued: true, dispatchedTurns: [] },
+          result: { messageId: message.id, queued: true, dispatchedTurns: [] },
         }),
       )
     } else {
@@ -345,7 +345,7 @@ it("prepares an isolated thread and combines piped input with the prompt", async
       method: "channels.postHumanMessage",
       params: {
         threadId: "t",
-        mode: "queue",
+        deliveryMode: "queue",
         body: expect.stringContaining("Review"),
       },
     },

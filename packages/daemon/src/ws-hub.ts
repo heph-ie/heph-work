@@ -13,6 +13,9 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
   let threadId: string | undefined
   let turnId: string | undefined
   switch (event.type) {
+    case "acp.hold_changed":
+      threadId = event.payload.hold.threadId
+      break
     case "thread.created":
     case "thread.updated": {
       const { thread } = event.payload
@@ -32,6 +35,9 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
       turnId = turnEvent.turnId
       break
     }
+    case "delivery.updated":
+      threadId = event.payload.delivery.threadId
+      break
     case "message.appended": {
       const { message } = event.payload
       threadId = message.threadId

@@ -55,12 +55,13 @@ test.afterEach(async ({ page }) => {
   rmTmp(root)
   expect(errors).toEqual([])
 })
-test("Settings has five pages", async ({ page }) => {
+test("Settings has six pages", async ({ page }) => {
   await page.getByTestId("sidebar-settings-button").click()
-  await expect(page.getByTestId(/^nav-settings-/)).toHaveCount(5)
+  await expect(page.getByTestId(/^nav-settings-/)).toHaveCount(6)
   for (const [key, label] of Object.entries({
     preferences: "General & Appearance",
-    "acp-agents": "Agents & Permissions",
+    agents: "Agents",
+    "acp-agents": "CLI Engines",
     workspaces: "Workspaces & Worktrees",
     plugins: "Plugins & MCP",
     daemon: "System",

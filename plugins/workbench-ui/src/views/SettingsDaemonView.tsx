@@ -447,9 +447,13 @@ export async function requestDaemonRestart(
     {},
   )
   if (result.restarting && result.pid) {
+    // One health probe loop owns reconnection while the server replaces itself.
+    const resume = client.pauseForRestart()
     const deadline = Date.now() + 60_000
+    let delay = 1500
     while (Date.now() + 500 < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      delay = 500
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         const health = await Promise.race([
@@ -475,6 +479,7 @@ export async function requestDaemonRestart(
         clearTimeout(timer)
       }
     }
+    resume()
   }
 
   return false

@@ -1,9 +1,4 @@
-import type {
-  AgentProfile,
-  AgentTemplate,
-  Channel,
-  Thread,
-} from "@heph/protocol"
+import type { AgentProfile, Channel, Thread } from "@heph/protocol"
 import { Select } from "@heph/ui"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
@@ -12,16 +7,18 @@ import { isImeCompositionKey } from "../lib/ime.js"
 import {
   ACCESS_LEVELS,
   accessLevelLabel,
-  copyAgentSessionPrefs,
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
 import {
   isActiveAgent,
   PRESET_LABELS,
+  uniqueEngineName,
   upsertEntity,
 } from "../lib/project-helpers.js"
+import { useEngineIds } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
 
 const panel =
   "z-50 max-h-[min(420px,70vh)] w-[280px] overflow-y-auto rounded-[12px] border border-hairline bg-surface p-2 text-left text-xs font-normal text-ink-primary shadow-popover"
@@ -94,15 +91,17 @@ export function QuickAddAgentPopover({
   const { client, stores, t, toast } = useApp()
   const ref = useDismiss(standalone ? onClose : undefined)
   const { busy, run } = useAction()
+  const engines = useEngineIds()
   const agents = useStore(stores.agent).filter(
-    (a) => a.workspaceId === channel.workspaceId && isActiveAgent(a),
+    (a) => !a.workspaceId || a.workspaceId === channel.workspaceId,
   )
-  const available = agents.filter((a) => !channel.memberAgentIds.includes(a.id))
-  const templates = useStore(stores.agentTemplate)
+  const available = agents.filter(
+    (a) => isActiveAgent(a) && !channel.memberAgentIds.includes(a.id),
+  )
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState("")
-  const [providerId, setProvider] = useState("claude-code")
-
+  const [selectedProvider, setProvider] = useState<string>()
+  const providerId = selectedProvider ?? engines[0]
   async function add(agent: AgentProfile) {
     const updated = await client.call<Channel>("channel.addMember", {
       channelId: channel.id,
@@ -113,29 +112,22 @@ export function QuickAddAgentPopover({
     onClose()
   }
 
-  async function create(tpl?: AgentTemplate) {
-    let uniqueName = tpl?.name ?? name.trim()
+  async function create(engineId?: string) {
+    const uniqueName = engineId
+      ? uniqueEngineName(
+          engineId === "claude-code" ? "claude" : engineId,
+          agents,
+        )
+      : name.trim()
     if (!uniqueName) return
-    if (tpl) {
-      const names = new Set(agents.map((a) => a.name.toLowerCase()))
-      for (let i = 2; names.has(uniqueName.toLowerCase()); i++)
-        uniqueName = `${tpl.name} ${i}`
-    }
     const agent = await client.call<AgentProfile>("agent.create", {
-      workspaceId: channel.workspaceId,
+      ...(engineId ? { workspaceId: channel.workspaceId } : {}),
       name: uniqueName,
-      providerId: tpl?.providerId ?? providerId,
-      permissionPolicy: tpl?.permissionPolicy ?? readDefaultAccessLevel(),
-      ...(!tpl && { hostToolsPolicy: readDefaultHostToolsPolicy() }),
-      ...(tpl && {
-        templateId: tpl.id,
-        description: tpl.description,
-        systemPrompt: tpl.systemPrompt,
-        avatar: tpl.avatar,
-      }),
+      providerId: engineId ?? providerId,
+      permissionPolicy: readDefaultAccessLevel(),
+      hostToolsPolicy: readDefaultHostToolsPolicy(),
     })
     stores.agent.set((prev) => upsertEntity(prev, agent))
-    if (tpl) copyAgentSessionPrefs(tpl.id, agent.id)
     await add(agent)
   }
 
@@ -146,9 +138,7 @@ export function QuickAddAgentPopover({
       className={`${panel} ${className}`}
     >
       <fieldset disabled={busy} className="min-w-0">
-        {available.length > 0 && (
-          <div className={label}>{t.addFromProject}</div>
-        )}
+        {available.length > 0 && <div className={label}>{t.agentLibrary}</div>}
         {available.map((a) => (
           <button
             type="button"
@@ -160,18 +150,16 @@ export function QuickAddAgentPopover({
             <span className="truncate">{a.name}</span>
           </button>
         ))}
-        {templates.length > 0 && (
-          <div className={label}>{t.addFromLibrary}</div>
-        )}
-        {templates.map((a) => (
+        <div className={label}>{t.agentsPermissions}</div>
+        {engines.map((id) => (
           <button
             type="button"
-            key={a.id}
+            key={id}
             className={row}
-            onClick={() => run(() => create(a))}
+            onClick={() => run(() => create(id))}
           >
-            <AgentAvatar {...a} size="sm" />
-            <span className="truncate">{a.name}</span>
+            <AgentIcon agentId={id} size="16" />
+            {PRESET_LABELS[id] ?? id}
           </button>
         ))}
         <button
@@ -205,9 +193,9 @@ export function QuickAddAgentPopover({
               disabled={busy}
               value={providerId}
               onChange={setProvider}
-              options={Object.entries(PRESET_LABELS).map(([value, label]) => ({
+              options={engines.map((value) => ({
                 value,
-                label,
+                label: PRESET_LABELS[value] ?? value,
               }))}
             />
             <button

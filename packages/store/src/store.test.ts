@@ -198,14 +198,14 @@ describe("@heph/store", () => {
       )
     },
   )
-  it("defaults new agents and templates to ask", () => {
+  it("defaults scoped and global agents to ask", () => {
     const { store, ag } = setup()
     expect(ag.permissionPolicy).toBe("ask")
-    const template = store.agentTemplates.create({
+    const global = store.agents.create({
       name: "Default",
       providerId: "codex",
     })
-    expect(template.permissionPolicy).toBe("ask")
+    expect(global.permissionPolicy).toBe("ask")
   })
 
   it("enforces non-null leadAgentId and blocks removing the channel lead without reassignment", () => {
@@ -1123,7 +1123,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 11,
+        user_version: 12,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1351,84 +1351,26 @@ describe("@heph/store", () => {
     expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(true)
   })
 
-  it("manages global agent templates with snapshot-copy isolation on project agents", () => {
+  it("persists global defaults across projects and restores archived profiles", () => {
     const { store, ws } = setup()
-    const events: StoreDomainEvent[] = []
-    store.events.subscribe((ev) => events.push(ev))
-
-    const tpl = store.agentTemplates.create({
-      name: "Architect",
-      providerId: "claude-code",
-      description: "System designer",
-      systemPrompt: "Think in invariants.",
-      avatar: { kind: "notionists", seed: "architect", bgTone: "violet" },
-      permissionPolicy: "readonly",
-      hostToolsPolicy: "agent",
-    })
-    expect(store.agentTemplates.get(tpl.id)).toEqual(tpl)
-    expect(store.agentTemplates.list()).toEqual([tpl])
-
     const agent = store.agents.create({
-      workspaceId: ws.id,
-      templateId: tpl.id,
+      name: "Architect",
+      providerId: "codex",
+      defaultModel: "m1",
+      defaultConfigOptions: { effort: "high" },
     })
-    expect(agent.templateId).toBe(tpl.id)
-    expect(agent.name).toBe("Architect")
-    expect(agent.providerId).toBe("claude-code")
-    expect(agent.description).toBe("System designer")
-    expect(agent.systemPrompt).toBe("Think in invariants.")
-    expect(agent.avatar).toEqual({
-      kind: "notionists",
-      seed: "architect",
-      bgTone: "violet",
+    expect(store.agents.listByWorkspace(ws.id)).toContainEqual(agent)
+    expect(store.agents.listByWorkspace()).toContainEqual(agent)
+    store.agents.archive(agent.id)
+    expect(store.agents.listByWorkspace()).toEqual([])
+    store.agents.unarchive(agent.id)
+    expect(
+      store.agents.update(agent.id, { defaultModel: null }).defaultModel,
+    ).toBeUndefined()
+    expect(store.agents.get(agent.id)?.defaultConfigOptions).toEqual({
+      effort: "high",
     })
-    expect(agent.permissionPolicy).toBe("readonly")
-    expect(agent.hostToolsPolicy).toBe("agent")
-
-    const overrideAgent = store.agents.create({
-      workspaceId: ws.id,
-      templateId: tpl.id,
-      name: "Architect Custom",
-      systemPrompt: "",
-    })
-    expect(overrideAgent.name).toBe("Architect Custom")
-    expect(overrideAgent.systemPrompt).toBe("")
-
-    const updatedTpl = store.agentTemplates.update(tpl.id, {
-      systemPrompt: "Changed later.",
-      avatar: { kind: "notionists", seed: "new-seed", bgTone: "moss" },
-    })
-    expect(updatedTpl.systemPrompt).toBe("Changed later.")
-    expect(store.agents.get(agent.id)?.systemPrompt).toBe(
-      "Think in invariants.",
-    )
-    expect(store.agents.get(agent.id)?.avatar).toEqual({
-      kind: "notionists",
-      seed: "architect",
-      bgTone: "violet",
-    })
-
-    const deletedId = store.agentTemplates.delete(tpl.id)
-    expect(deletedId).toBe(tpl.id)
-    expect(store.agentTemplates.get(tpl.id)).toBeUndefined()
-    expect(store.agents.get(agent.id)?.systemPrompt).toBe(
-      "Think in invariants.",
-    )
-    expect(store.agents.get(agent.id)?.templateId).toBeUndefined()
-
-    const templateEvents = events.filter((ev) =>
-      ev.type.startsWith("agent_template."),
-    )
-    expect(templateEvents.map((ev) => ev.type)).toEqual([
-      "agent_template.created",
-      "agent_template.updated",
-      "agent_template.deleted",
-    ])
-    for (const ev of templateEvents) {
-      expect(ev.workspaceId).toBe("*")
-    }
   })
-
   it("guards hard-delete for referenced agents and removes unreferenced ones", () => {
     const { store, ws, ch } = setup()
     const referenced = store.agents.create({
@@ -1855,14 +1797,11 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 11,
+        user_version: 12,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
-      expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
-        "readonly",
-      )
+      expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
       expect(store.agents.get("ag_v2")).toMatchObject({
-        templateId: "tpl_v2",
         permissionPolicy: "ask",
       })
       const root = store.threads.get("th_root")
@@ -2976,6 +2915,18 @@ describe("v7 automation persistence", () => {
   }
 
   const downgrade = `
+CREATE TABLE agent_templates AS SELECT * FROM agent_profiles WHERE 0;
+DROP TABLE message_deliveries;
+ALTER TABLE delegated_tasks DROP COLUMN detached_at;
+ALTER TABLE channels DROP COLUMN origin_json;
+ALTER TABLE channels DROP COLUMN pinned_at;
+ALTER TABLE channels DROP COLUMN archived_at;
+ALTER TABLE channels DROP COLUMN last_read_seq;
+ALTER TABLE threads DROP COLUMN origin_json;
+ALTER TABLE threads DROP COLUMN pinned_at;
+ALTER TABLE threads DROP COLUMN archived_at;
+ALTER TABLE threads DROP COLUMN last_read_seq;
+
     ALTER TABLE automations DROP COLUMN model;
     ALTER TABLE automations DROP COLUMN config_options_json;
     ALTER TABLE automation_runs DROP COLUMN model;
@@ -2983,6 +2934,23 @@ describe("v7 automation persistence", () => {
     PRAGMA user_version = 10;
   `
 
+  it("folds duplicate templates into distinct global profiles without disturbing workspace references", () => {
+    const { store, ws, ch } = fixture()
+    store.db.exec(downgrade)
+    for (const id of ["one", "two"])
+      store
+        .sql(
+          "INSERT INTO agent_templates (id,name,provider_id,permission_policy,created_at,updated_at) VALUES (?, 'Shared','codex','ask','2026','2026')",
+        )
+        .run(id)
+    runMigrations(store.db)
+    expect(store.agents.listByWorkspace().map((a) => a.name)).toEqual([
+      "Shared",
+      "Shared (2)",
+    ])
+    expect(store.channels.get(ch.id)?.workspaceId).toBe(ws.id)
+    expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
+  })
   it("migrates v10 schedules and snapshots model independently of later edits", () => {
     const { store, automation, input, run } = fixture()
     store.db.exec(downgrade)

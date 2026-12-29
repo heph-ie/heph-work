@@ -53,24 +53,11 @@ export const AgentAvatarSchema = z.discriminatedUnion("kind", [
 ])
 export type AgentAvatar = z.infer<typeof AgentAvatarSchema>
 
-export const AgentTemplateSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  providerId: z.string().min(1),
-  description: z.string().optional(),
-  systemPrompt: z.string().optional(),
-  avatar: AgentAvatarSchema.optional(),
-  permissionPolicy: PermissionPolicySchema,
-  hostToolsPolicy: HostToolsPolicySchema.optional(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-})
-export type AgentTemplate = z.infer<typeof AgentTemplateSchema>
-
 export const AgentProfileSchema = z.object({
   id: z.string().min(1),
-  workspaceId: z.string().min(1),
-  templateId: z.string().min(1).optional(),
+  workspaceId: z.string().min(1).optional(),
+  defaultModel: ExecutionConfigSchema.shape.model,
+  defaultConfigOptions: ExecutionConfigSchema.shape.configOptions,
   name: z.string().min(1),
   providerId: z.string().min(1),
   description: z.string().optional(),
@@ -84,14 +71,61 @@ export const AgentProfileSchema = z.object({
 })
 export type AgentProfile = z.infer<typeof AgentProfileSchema>
 
-/**
- * Every channel — DM and multi-agent alike — must name a lead agent that
- * is also a member; messages without an explicit @Name route to it.
- */
+export const AgentCreateSchema = AgentProfileSchema.omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+  archivedAt: true,
+}).extend({
+  name: z.string().trim().min(1),
+  providerId: z.string().trim().min(1),
+  permissionPolicy: PermissionPolicySchema.optional(),
+  defaultModel: ExecutionConfigSchema.shape.model.nullable(),
+})
+export const AgentPatchSchema = AgentCreateSchema.omit({
+  workspaceId: true,
+}).partial()
+
+export const ThreadOriginSchema = z.object({
+  kind: z.enum(["human", "automation", "todo", "import"]),
+  sourceId: z.string().min(1).optional(),
+  attemptId: z.string().min(1).optional(),
+})
+export type ThreadOrigin = z.infer<typeof ThreadOriginSchema>
+const organization = {
+  origin: ThreadOriginSchema.optional(),
+  pinnedAt: z.string().optional(),
+  archivedAt: z.string().optional(),
+  lastReadSeq: z.number().int().nonnegative().optional(),
+}
+export const ThreadRuntimeHoldSchema = z.object({
+  threadId: z.string().min(1),
+  agentProfileId: z.string().min(1),
+  handleId: z.string().min(1),
+  heldSince: z.string(),
+  backgroundTaskCount: z.number().int().nonnegative(),
+  reason: z.string().optional(),
+})
+export type ThreadRuntimeHold = z.infer<typeof ThreadRuntimeHoldSchema>
+export const ProviderSubagentSchema = z.object({
+  origin: z.literal("provider").optional(),
+  id: z.string().min(1),
+  parentThreadId: z.string().min(1),
+  parentTurnId: z.string().min(1),
+  toolCallId: z.string().optional(),
+  title: z.string(),
+  description: z.string().optional(),
+  status: z.enum(["running", "completed", "failed", "cancelled"]),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  summary: z.string().optional(),
+})
+export type ProviderSubagent = z.infer<typeof ProviderSubagentSchema>
 export const ChannelSchema = z
   .object({
     id: z.string().min(1),
     workspaceId: z.string().min(1),
+    ...organization,
     kind: z.enum(["dm", "channel"]),
     name: z.string().min(1),
     leadAgentId: z.string().min(1),
@@ -104,6 +138,7 @@ export const ChannelSchema = z
 export type Channel = z.infer<typeof ChannelSchema>
 
 export const ThreadSchema = z.object({
+  ...organization,
   id: z.string().min(1),
   channelId: z.string().min(1),
   workspaceId: z.string().min(1),
@@ -367,6 +402,8 @@ export type DelegatedTaskCompletionWake = z.infer<
 >
 
 export const DelegatedTaskSchema = z.object({
+  origin: z.literal("heph").optional(),
+  detachedAt: z.string().optional(),
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   parentThreadId: z.string().min(1),

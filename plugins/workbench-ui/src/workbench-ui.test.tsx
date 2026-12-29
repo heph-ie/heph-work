@@ -658,7 +658,7 @@ describe("composer actions", () => {
     })
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
-      mode: "steer",
+      deliveryMode: "auto",
       body: "Review\n\nFix spacing\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
       attachmentArtifactIds: ["art_2", "art_1"],
     })
@@ -876,7 +876,7 @@ describe("composer actions", () => {
     await waitFor(() => expect(screen.queryByText(excerpt.title)).toBeNull())
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
-      mode: "steer",
+      deliveryMode: "auto",
       body: "Explain\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
       attachmentArtifactIds: ["art_1"],
     })
@@ -2121,16 +2121,8 @@ describe("workbench UI regressions & interactions", () => {
 })
 
 describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPicker", () => {
-  it("hydrates agentTemplate.list, archived agents, and gate.list with fallback", async () => {
+  it("hydrates archived agents, and gate.list with fallback", async () => {
     const stores = createWorkbenchStores()
-    const template = {
-      id: "tpl_1",
-      name: "Architect",
-      providerId: "claude-code",
-      permissionPolicy: "ask",
-      createdAt: NOW,
-      updatedAt: NOW,
-    }
     const archivedAgent = {
       id: "ag_arch",
       workspaceId: "ws_1",
@@ -2160,9 +2152,6 @@ describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPick
             { id: "ws_1", name: "demo", rootPath: "/tmp/demo", createdAt: NOW },
           ]
         }
-        if (method === "agentTemplate.list") {
-          return [template]
-        }
         if (method === "agent.list") {
           return [archivedAgent]
         }
@@ -2178,10 +2167,8 @@ describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPick
 
     await hydrateStores(client, stores)
 
-    expect(stores.agentTemplate.getSnapshot()).toEqual([template])
     expect(stores.agent.getSnapshot()).toEqual([archivedAgent])
     expect(stores.gate.getSnapshot()).toEqual([resolvedGate])
-    expect(client.call).toHaveBeenCalledWith("agentTemplate.list")
     expect(client.call).toHaveBeenCalledWith("agent.list", {
       workspaceId: "ws_1",
       includeArchived: true,
@@ -2380,8 +2367,8 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
       }),
     )
     stores.applyEnvelope(
-      envelope("agent_template.created", {
-        agentTemplate: {
+      envelope("agent_profile.added", {
+        agentProfile: {
           id: "tpl_arch",
           name: "Architect",
           providerId: "claude-code",
@@ -2395,8 +2382,8 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
       }),
     )
     stores.applyEnvelope(
-      envelope("agent_template.created", {
-        agentTemplate: {
+      envelope("agent_profile.added", {
+        agentProfile: {
           id: "tpl_rev",
           name: "Reviewer",
           providerId: "codex",
@@ -2414,7 +2401,6 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         agentProfile: {
           id: "ag_lead",
           workspaceId: "ws_1",
-          templateId: "tpl_arch",
           name: "claude",
           providerId: "claude-code",
           systemPrompt: "Think before coding.",
@@ -2442,7 +2428,6 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         agentProfile: {
           id: "ag_arch",
           workspaceId: "ws_1",
-          templateId: "tpl_arch",
           name: "ghost",
           providerId: "opencode",
           permissionPolicy: "readonly",
@@ -3100,7 +3085,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
             enabled: true,
             available: true,
             channel: "binary",
-            hostToolsPolicy: "auto",
+            hostToolsPolicy: "agent",
           }))
         : [],
     )
@@ -4824,7 +4809,7 @@ describe("Batch 2 UI & functional fixes", () => {
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
       body: "Review spec file:///tmp/spec.md",
-      mode: "steer",
+      deliveryMode: "auto",
       attachmentArtifactIds: ["art_9"],
     })
   })
@@ -5131,7 +5116,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
         threadId: "th_1",
         body: "please fix the bug",
-        mode: "queue",
+        deliveryMode: "auto",
       })
 
       // Manual expansion survives completion.
@@ -5805,7 +5790,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     expect(turnClient.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
       body: "check image",
-      mode: "queue",
+      deliveryMode: "auto",
       attachmentArtifactIds: ["art_img_1"],
     })
   })
@@ -7446,4 +7431,128 @@ describe("TurnStream fork, merge-back, token usage, and human attachment layout"
       threadId: "th_1",
     })
   })
+})
+
+it("projects a global profile into another project with its daemon defaults and installed custom engines", async () => {
+  const stores = createWorkbenchStores()
+  seedStores(stores)
+  stores.applyEnvelope(
+    envelope("workspace.created", {
+      workspace: {
+        id: "second",
+        name: "Beta",
+        rootPath: "/tmp/beta",
+        createdAt: NOW,
+      },
+    }),
+  )
+  stores.applyEnvelope({
+    ...envelope("agent_profile.added", {
+      agentProfile: {
+        id: "global",
+        name: "Scout",
+        providerId: "codex",
+        permissionPolicy: "ask",
+        createdAt: NOW,
+        defaultModel: "reasoner",
+        defaultConfigOptions: { reasoning_effort: "high" },
+      },
+    }),
+    workspaceId: "*",
+  })
+  const client = mockClient()
+  client.call.mockImplementation(async (method: string, params: object) => {
+    if (method === "acp.probePresets")
+      return [
+        { id: "custom-x", available: true },
+        { id: "offline", available: false },
+      ]
+    if (method === "acp.describeOptions")
+      return {
+        models: {
+          currentModelId: "base",
+          availableModels: [{ modelId: "base" }, { modelId: "reasoner" }],
+        },
+        configOptions: [
+          {
+            id: "reasoning_effort",
+            currentValue: "low",
+            options: [{ value: "low" }, { value: "high" }],
+          },
+        ],
+      }
+    return { ...params, id: method.split(".")[0], createdAt: NOW }
+  })
+  renderApp(stores, client, <StartPageView workspaceId="second" />)
+  fireEvent.click(screen.getByTestId("start-agent-picker"))
+  expect(await screen.findByText("custom-x")).toBeTruthy()
+  expect(screen.queryByText("offline")).toBeNull()
+  expect(screen.queryByText("claude")).toBeNull()
+  fireEvent.click(screen.getByTestId("start-agent-picker"))
+  await waitFor(() =>
+    expect(
+      screen.getByTestId("composer-options-trigger").textContent,
+    ).toContain("reasoner"),
+  )
+  fireEvent.change(screen.getByTestId("composer-input"), {
+    target: { value: "Review" },
+  })
+  fireEvent.click(screen.getByTestId("composer-send"))
+  await waitFor(() =>
+    expect(client.call).toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.objectContaining({
+        executionConfig: {
+          model: "reasoner",
+          configOptions: { reasoning_effort: "high" },
+        },
+      }),
+    ),
+  )
+  expect(client.call).toHaveBeenCalledWith(
+    "channel.create",
+    expect.objectContaining({ workspaceId: "second", leadAgentId: "global" }),
+  )
+  expect(client.call).not.toHaveBeenCalledWith(
+    "agent.create",
+    expect.anything(),
+  )
+})
+
+it("keeps Stop and pull notes available while the initial message RPC is in flight", async () => {
+  const stores = createWorkbenchStores()
+  seedStores(stores)
+  const client = mockClient()
+  let count = 0
+  client.call.mockImplementation(async (method: string) => {
+    if (method === "channels.postHumanMessage")
+      return ++count === 1 ? new Promise(() => {}) : { outcome: "noted" }
+    return {}
+  })
+  renderApp(
+    stores,
+    client,
+    <ChatComposer
+      memberAgentIds={["ag_1"]}
+      threadId="th_1"
+      workspaceId="ws_1"
+    />,
+  )
+  const editor = screen.getByTestId("composer-input")
+  fireEvent.change(editor, { target: { value: "first" } })
+  expect(screen.getByTestId("composer-stop")).toBeTruthy()
+  fireEvent.click(screen.getByTestId("composer-send"))
+  fireEvent.change(editor, { target: { value: "Please check the tests" } })
+  fireEvent.click(screen.getByRole("combobox", { name: en.delivery }))
+  expect(
+    screen.getByRole("option", { name: /Steer/ }).getAttribute("aria-disabled"),
+  ).toBe("true")
+  fireEvent.click(screen.getByRole("option", { name: /Note/ }))
+  fireEvent.click(screen.getByTestId("composer-send"))
+  expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
+    threadId: "th_1",
+    body: "Please check the tests",
+    deliveryMode: "note",
+  })
+  expect(screen.getByTestId("composer-stop")).toBeTruthy()
 })

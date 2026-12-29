@@ -167,7 +167,7 @@ export function Editor({
       "",
   )
   const agents = snapshot.agents.filter(
-    (a) => a.workspaceId === workspaceId && !a.archivedAt,
+    (a) => (!a.workspaceId || a.workspaceId === workspaceId) && !a.archivedAt,
   )
   const [agent, setAgent] = useState(item?.agentProfileId)
   const agentProfileId = agent ?? agents[0]?.id

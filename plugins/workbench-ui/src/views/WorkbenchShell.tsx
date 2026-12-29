@@ -64,6 +64,7 @@ import { createStore } from "../stores.js"
 import { ChannelThreadView } from "./ChannelThreadView.js"
 import { OnboardingView } from "./OnboardingView.js"
 import { SettingsAcpAgentsView } from "./SettingsAcpAgentsView.js"
+import { SettingsAgentsView } from "./SettingsAgentsView.js"
 import {
   DaemonConnectionForm,
   SettingsDaemonView,
@@ -545,6 +546,13 @@ function ShellContent() {
       run: () => navigate({ kind: "settings-preferences" }),
     },
     {
+      id: "settings:agents",
+      label: t.agents,
+      group: t.settings,
+      icon: <CmdIcon kind="settings" />,
+      run: () => navigate({ kind: "settings-agents" }),
+    },
+    {
       id: "settings:acp-agents",
       label: t.agentsPermissions,
       group: t.settings,
@@ -738,6 +746,8 @@ function ShellContent() {
               />
             ) : route?.kind === "settings-preferences" ? (
               <SettingsPreferencesView />
+            ) : route?.kind === "settings-agents" ? (
+              <SettingsAgentsView />
             ) : route?.kind === "settings-acp-agents" ? (
               <SettingsAcpAgentsView />
             ) : route?.kind === "settings-workspaces" ? (
@@ -822,6 +832,7 @@ function ShellContent() {
 
       {createEntityModal ? (
         <CreateEntityModal
+          workspaceId={activeWorkspaceId}
           mode={createEntityModal}
           onClose={() => setCreateEntityModal(null)}
         />

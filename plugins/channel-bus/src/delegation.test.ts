@@ -407,7 +407,6 @@ describe("Single-Lead routing & delegation engine", () => {
         parentAgentProfileId: rig.agents.lead.id,
         targetAgent: "reviewer",
         task: "review plan",
-        isolation: "worktree",
       }),
     ])
     expect(t1.isolation).toBe("worktree")
@@ -424,6 +423,18 @@ describe("Single-Lead routing & delegation engine", () => {
     )
     expect(wt.createCalls).toHaveLength(2)
 
+    const review = await engine.delegateTask({
+      parentThreadId: rig.thread.id,
+      parentAgentProfileId: rig.agents.lead.id,
+      targetAgent: "reviewer",
+      task: "Inspect an isolated snapshot",
+      isolation: "worktree",
+      mode: "wait",
+    })
+    expect(review).toMatchObject({
+      isolation: "worktree",
+      permissionPolicy: "readonly",
+    })
     // Non-Git directory uses shared isolation and serializes via PathWriteLock.
     const nonGitRig = await makeRig()
     const nonGitAcp = makeFakeAcp(nonGitRig.store)
@@ -1306,7 +1317,7 @@ it("reserves a readonly human dispatch before admitting a simultaneous post", as
   const second = engine.postHumanMessage({
     threadId: thread.id,
     body: "second",
-    mode: "queue",
+    deliveryMode: "queue",
   })
   await waitUntil(() => acp.started.length > 0)
   expect(store.turns.listByThread(thread.id)).toHaveLength(1)
@@ -1466,3 +1477,187 @@ it.each(["completed", "failed"])(
     ).toBe(status === "failed" ? "error" : "idle")
   },
 )
+
+describe("Agent library and managed delegation", () => {
+  it("upgrades a DM on adding a global teammate and dispatches with profile then runtime defaults", async () => {
+    const { store, engine, acp, workspaceId, agents } = await admissionRig(
+      await makeRig(),
+    )
+    const global = store.agents.create({
+      name: "Global",
+      providerId: "mock",
+      defaultModel: "profile",
+      defaultConfigOptions: { effort: "low" },
+    })
+    const channel = store.channels.create({
+      workspaceId,
+      name: "dm",
+      kind: "dm",
+      memberAgentIds: [global.id],
+      leadAgentId: global.id,
+    })
+    const thread = store.threads.create({ workspaceId, channelId: channel.id })
+    const calls: OpenSessionOptions[] = []
+    const original = acp.openSession
+    acp.openSession = async (opts) => {
+      calls.push(opts)
+      return original(opts)
+    }
+    await engine.postHumanMessage({ threadId: thread.id, body: "first" })
+    expect(calls.at(-1)).toMatchObject({
+      model: "profile",
+      configOptions: { effort: "low" },
+    })
+    acp.getRuntimeOverrides = () => ({
+      model: "runtime",
+      configOptions: { effort: "medium" },
+    })
+    await engine.postHumanMessage({ threadId: thread.id, body: "second" })
+    expect(calls.at(-1)).toMatchObject({
+      model: "runtime",
+      configOptions: { effort: "medium" },
+    })
+    await engine.postHumanMessage({
+      threadId: thread.id,
+      body: "third",
+      executionAttemptId: crypto.randomUUID(),
+      expectedAgentId: global.id,
+      executionConfig: { model: "explicit", configOptions: { effort: "high" } },
+    })
+    expect(calls.at(-1)).toMatchObject({
+      model: "explicit",
+      configOptions: { effort: "high" },
+    })
+    store.channels.addMember(channel.id, agents.worker1.id)
+    expect(store.channels.get(channel.id)?.kind).toBe("channel")
+    await engine.postHumanMessage({ threadId: thread.id, body: "ask @worker1" })
+    expect(acp.prompts.at(-1)?.text).toContain("Routing directive:")
+  })
+
+  it("creates a fresh self clone, honors one shared Git writer, and bounds delegation depth", async () => {
+    const { store, engine, agents, thread } = await admissionRig(
+      await makeRig({ repoPath: await tmpGitRepo() }),
+    )
+    const clone = await engine.delegateTask({
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      targetAgent: "self",
+      task: "review",
+      mode: "wait",
+      isolation: "shared",
+    })
+    expect(clone).toMatchObject({
+      isolation: "shared",
+      targetAgentProfileId: agents.lead.id,
+      status: "completed",
+    })
+    expect(clone.childThreadId).not.toBe(thread.id)
+    expect(store.threads.get(clone.childThreadId)?.activeAgentProfileId).toBe(
+      agents.lead.id,
+    )
+    await expect(
+      engine.delegateTask({
+        parentThreadId: clone.childThreadId,
+        parentAgentProfileId: agents.lead.id,
+        targetAgent: "self",
+        task: "loop",
+      }),
+    ).rejects.toThrow(/depth/)
+  })
+
+  it("uses a bare engine with execution options and clamps an additional level to its parent", async () => {
+    const { store, ctx, agents, thread, workspaceId } = await makeRig()
+    const acp = makeFakeAcp(store)
+    const wt = makeFakeWorktree(store)
+    const service = new ChannelBusService(ctx, {
+      getAcp: () => acp,
+      getWorktree: () => wt,
+      maxDelegationDepth: 2,
+    })
+    const size = store.agents.listByWorkspace(workspaceId).length
+    const task = await service.engine.delegateTask({
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      targetEngine: "codex",
+      model: "test-model",
+      configOptions: { effort: "high" },
+      task: "inspect",
+      permissionPolicy: "readonly",
+      mode: "wait",
+    })
+    expect(task.status).toBe("completed")
+    expect(task.targetAgentProfileId).not.toContain(":")
+    expect(store.agents.listByWorkspace(workspaceId)).toHaveLength(size)
+    expect(store.agents.get(task.targetAgentProfileId)?.providerId).toBe(
+      "codex",
+    )
+    expect(
+      store.messages.listByThread(task.childThreadId)[0]?.executionConfig,
+    ).toMatchObject({ model: "test-model", configOptions: { effort: "high" } })
+    const tools = service.collab
+      .listTools({
+        threadId: task.childThreadId,
+        agentProfileId: task.targetAgentProfileId,
+      })
+      .tools.map((tool) => tool.name)
+    expect(tools).toContain("delegate_task")
+    expect(tools).not.toContain("workspace_search_messages")
+    const child = await service.engine.delegateTask({
+      parentThreadId: task.childThreadId,
+      parentAgentProfileId: task.targetAgentProfileId,
+      targetAgent: agents.worker1.id,
+      task: "review",
+      mode: "wait",
+    })
+    expect(child.permissionPolicy).toBe("readonly")
+    expect(service.engine.canDelegate(child.childThreadId)).toBe(false)
+  })
+
+  it("detaches a running child without losing its worktree, history or active turn", async () => {
+    const { store, ctx, agents, thread } = await makeRig({
+      repoPath: await tmpGitRepo(),
+    })
+    const acp = makeFakeAcp(store)
+    const wt = makeFakeWorktree(store)
+    const { engine } = new ChannelBusService(ctx, {
+      getAcp: () => acp,
+      getWorktree: () => wt,
+    })
+    acp.hold("worker1")
+    const task = await engine.delegateTask({
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      targetAgent: "worker1",
+      task: "work",
+      isolation: "worktree",
+    })
+    const threadId = task.childThreadId
+    await waitUntil(() => acp.started.includes("worker1"))
+    const history = store.messages.listByThread(threadId)
+    const events: string[] = []
+    const unsubscribe = store.events.subscribe((event) =>
+      events.push(event.type),
+    )
+    const detached = (await ctx.rpc.dispatch("thread.detachSubagent", {
+      threadId,
+    })) as Thread
+    unsubscribe()
+    expect(detached.relationshipToParent).toBeUndefined()
+    expect(detached.parentThreadId).toBeUndefined()
+    expect(detached.rootThreadId).toBe(threadId)
+    expect(detached.worktreeId).toBeTruthy()
+    expect(store.delegatedTasks.getByChildThread(threadId)).toBeUndefined()
+    expect(store.delegatedTasks.get(task.taskId)?.detachedAt).toBeTruthy()
+    expect(store.messages.listByThread(threadId)).toEqual(history)
+    expect(events).toContain("thread.updated")
+    await engine.stopThread(thread.id)
+    expect(store.turns.listByThread(threadId)[0]?.status).toBe("running")
+    await expect(
+      engine.cancelDelegatedTask({ taskId: task.taskId }),
+    ).rejects.toThrow()
+    acp.release("worker1")
+    await waitUntil(
+      () => store.turns.listByThread(threadId)[0]?.status === "completed",
+    )
+  })
+})

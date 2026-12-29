@@ -1,4 +1,4 @@
-import type { HostToolsPolicy as ProfileToolsPolicy } from "@heph/protocol"
+import type { HostToolsPolicy } from "@heph/protocol"
 import {
   Button,
   Dialog,
@@ -33,8 +33,6 @@ import { AgentLaunchSettings, argsOf, Policy } from "./AgentLaunchSettings.js"
 import { AgentNativeConfig } from "./AgentNativeConfig.js"
 import { SettingsPage } from "./SettingsPreferencesView.js"
 import { showSettingsSaved } from "./settings-saved.js"
-
-export type HostToolsPolicy = "auto" | "cli_only" | "host_tools"
 
 export interface Agent {
   id: string
@@ -217,7 +215,7 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
   const [command, setCommand] = useState("")
   const [args, setArgs] = useState("")
   const [path, setPath] = useState("")
-  const [policy, setPolicy] = useState<HostToolsPolicy>("auto")
+  const [policy, setPolicy] = useState<HostToolsPolicy>("agent")
   const { busy, error, run } = useAction()
   function create() {
     void run("create", async () => {
@@ -621,7 +619,7 @@ function AdvancedDefaults() {
             label={t.defaultHostToolsPolicy}
             description={t.hostToolsPolicyDesc}
           >
-            <Select<ProfileToolsPolicy>
+            <Select<HostToolsPolicy>
               testId="default-host-tools-policy"
               ariaLabel={t.defaultHostToolsPolicy}
               options={toolsOptions}

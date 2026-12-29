@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
 import {
-  AgentAvatarSchema,
+  AgentCreateSchema,
+  AgentPatchSchema,
   type AgentProfile,
   AgentProfileSchema,
-  type AgentTemplate,
-  AgentTemplateSchema,
   type ArtifactRef,
   ArtifactRefSchema,
   type Channel,
@@ -28,7 +27,6 @@ import {
   DelegatedTaskStatusSchema,
   delegatedTaskToLifecycleState,
   GateOptionSchema,
-  HostToolsPolicySchema,
   isTerminalDelegatedTaskStatus,
   type MemberSession,
   MemberSessionSchema,
@@ -40,6 +38,8 @@ import {
   type StoreDomainEvent,
   StoreDomainEventSchema,
   type Thread,
+  ThreadOriginSchema,
+  ThreadRuntimeHoldSchema,
   ThreadSchema,
   type Turn,
   type TurnEvent,
@@ -52,6 +52,7 @@ import {
   WorktreeSchema,
 } from "@heph/protocol"
 import { z } from "zod"
+import { applyDelivery, DeliveryActionSchema } from "./deliveries.js"
 import {
   EFFECT_LANES,
   type EffectLane,
@@ -114,29 +115,14 @@ export function mapWorkspace(row: Row): Workspace {
   }
 }
 
-export function mapAgentTemplate(row: Row): AgentTemplate {
-  return {
-    id: String(row.id),
-    name: String(row.name),
-    providerId: String(row.provider_id),
-    description: opt(row.description),
-    systemPrompt: opt(row.system_prompt),
-    avatar: jparse<AgentTemplate["avatar"]>(row.avatar),
-    permissionPolicy:
-      row.permission_policy as AgentTemplate["permissionPolicy"],
-    hostToolsPolicy: opt(
-      row.host_tools_policy,
-    ) as AgentTemplate["hostToolsPolicy"],
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-  }
-}
-
 export function mapAgent(row: Row): AgentProfile {
   return {
     id: String(row.id),
-    workspaceId: String(row.workspace_id),
-    templateId: opt(row.template_id),
+    workspaceId: opt(row.workspace_id),
+    defaultModel: opt(row.default_model),
+    defaultConfigOptions: jparse<AgentProfile["defaultConfigOptions"]>(
+      row.default_config_options,
+    ),
     name: String(row.name),
     providerId: String(row.provider_id),
     description: opt(row.description),
@@ -155,6 +141,11 @@ export function mapAgent(row: Row): AgentProfile {
 export function mapChannel(row: Row, memberAgentIds: string[]): Channel {
   // Note: ChannelSchema intentionally carries no `createdAt` snapshot field.
   return {
+    origin: jparse<Thread["origin"]>(row.origin_json),
+    pinnedAt: opt(row.pinned_at),
+    archivedAt: opt(row.archived_at),
+    lastReadSeq:
+      row.last_read_seq == null ? undefined : Number(row.last_read_seq),
     id: String(row.id),
     workspaceId: String(row.workspace_id),
     kind: row.kind as Channel["kind"],
@@ -167,6 +158,11 @@ export function mapChannel(row: Row, memberAgentIds: string[]): Channel {
 
 export function mapThread(row: Row): Thread {
   return {
+    origin: jparse<Thread["origin"]>(row.origin_json),
+    pinnedAt: opt(row.pinned_at),
+    archivedAt: opt(row.archived_at),
+    lastReadSeq:
+      row.last_read_seq == null ? undefined : Number(row.last_read_seq),
     id: String(row.id),
     channelId: String(row.channel_id),
     workspaceId: String(row.workspace_id),
@@ -306,6 +302,8 @@ export function mapArtifact(row: Row): ArtifactRef {
 
 export function mapDelegatedTask(row: Row): DelegatedTask {
   return {
+    origin: "heph",
+    detachedAt: opt(row.detached_at),
     id: String(row.id),
     workspaceId: String(row.workspace_id),
     parentThreadId: String(row.parent_thread_id),
@@ -466,50 +464,26 @@ const CommandSchemas = [
         message: "workspace name must not be empty",
       }),
   }),
-  cmd("agent_template.create", {
-    name: z.string().min(1),
-    providerId: z.string().min(1),
-    description: z.string().optional(),
-    systemPrompt: z.string().optional(),
-    avatar: AgentAvatarSchema.optional(),
-    permissionPolicy: PermissionPolicySchema.optional(),
-    hostToolsPolicy: HostToolsPolicySchema.optional(),
-  }),
-  cmd("agent_template.update", {
-    id: z.string().min(1),
-    name: z.string().min(1).optional(),
-    providerId: z.string().min(1).optional(),
-    description: z.string().optional(),
-    systemPrompt: z.string().optional(),
-    avatar: AgentAvatarSchema.optional(),
-    permissionPolicy: PermissionPolicySchema.optional(),
-    hostToolsPolicy: HostToolsPolicySchema.optional(),
-  }),
-  cmd("agent_template.delete", { id: z.string().min(1) }),
-  cmd("agent.create", {
+  cmd("agent.ensureEngine", {
     workspaceId: z.string().min(1),
-    templateId: z.string().min(1).optional(),
-    name: z.string().min(1).optional(),
-    providerId: z.string().min(1).optional(),
-    description: z.string().optional(),
-    systemPrompt: z.string().optional(),
-    avatar: AgentAvatarSchema.optional(),
-    permissionPolicy: PermissionPolicySchema.optional(),
-    hostToolsPolicy: HostToolsPolicySchema.optional(),
+    providerId: z.string().trim().min(1).max(256),
   }),
-  cmd("agent.update", {
-    id: z.string().min(1),
-    name: z.string().min(1).optional(),
-    providerId: z.string().min(1).optional(),
-    description: z.string().optional(),
-    systemPrompt: z.string().optional(),
-    avatar: AgentAvatarSchema.optional(),
-    permissionPolicy: PermissionPolicySchema.optional(),
-    hostToolsPolicy: HostToolsPolicySchema.optional(),
-  }),
+  cmd("agent.create", AgentCreateSchema.shape),
+  cmd("agent.update", { id: z.string().min(1), ...AgentPatchSchema.shape }),
+  cmd("agent.unarchive", { id: z.string().min(1) }),
   cmd("agent.archive", { id: z.string().min(1) }),
   cmd("agent.remove", { id: z.string().min(1) }),
+  cmd("acp.hold_changed", { hold: ThreadRuntimeHoldSchema }),
+  cmd("conversation.organize", {
+    entity: z.enum(["thread", "channel"]),
+    id: z.string().min(1),
+    pinned: z.boolean().optional(),
+    archived: z.boolean().optional(),
+    lastReadSeq: z.number().int().nonnegative().optional(),
+    title: z.string().trim().min(1).optional(),
+  }),
   cmd("channel.create", {
+    origin: ThreadOriginSchema.optional(),
     workspaceId: z.string().min(1),
     kind: z.enum(["dm", "channel"]),
     name: z.string().min(1),
@@ -535,6 +509,7 @@ const CommandSchemas = [
     leadAgentId: z.string().min(1),
   }),
   cmd("thread.create", {
+    origin: ThreadOriginSchema.optional(),
     channelId: z.string().min(1),
     workspaceId: z.string().min(1),
     title: z.string().optional(),
@@ -555,6 +530,7 @@ const CommandSchemas = [
     repoPath: z.string().min(1).optional(),
     worktreeId: z.string().min(1).optional(),
   }),
+  cmd("thread.detachSubagent", { threadId: z.string().min(1) }),
   cmd("thread.setActiveAgent", {
     threadId: z.string().min(1),
     agentProfileId: z.string().min(1),
@@ -590,6 +566,10 @@ const CommandSchemas = [
     threadId: z.string().min(1),
     agentProfileId: z.string().min(1),
     personaHash: z.string().min(1),
+  }),
+  cmd("delivery.apply", {
+    threadId: z.string().min(1),
+    action: DeliveryActionSchema,
   }),
   cmd("message.append", {
     executionAttemptId: z.uuid().optional(),
@@ -1122,127 +1102,51 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
-      case "agent_template.create": {
-        const timestamp = now()
-        const agentTemplate = AgentTemplateSchema.parse({
-          id: randomUUID(),
-          name: command.name,
-          providerId: command.providerId,
-          description: command.description,
-          systemPrompt: command.systemPrompt,
-          avatar: command.avatar,
-          permissionPolicy: command.permissionPolicy ?? "ask",
-          hostToolsPolicy: command.hostToolsPolicy,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        })
-        this.insert("agent_templates", {
-          id: agentTemplate.id,
-          name: agentTemplate.name,
-          provider_id: agentTemplate.providerId,
-          description: agentTemplate.description ?? null,
-          system_prompt: agentTemplate.systemPrompt ?? null,
-          avatar: jstr(agentTemplate.avatar),
-          permission_policy: agentTemplate.permissionPolicy,
-          host_tools_policy: agentTemplate.hostToolsPolicy ?? null,
-          created_at: agentTemplate.createdAt,
-          updated_at: agentTemplate.updatedAt,
-        })
-        return {
-          value: agentTemplate,
-          events: [
-            this.event("agent_template.created", "*", { agentTemplate }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "agent_template.update": {
-        const current = this.mustAgentTemplate(command.id)
-        const updatedAt = now()
-        const agentTemplate = AgentTemplateSchema.parse({
-          ...current,
-          ...(command.name !== undefined ? { name: command.name } : {}),
-          ...(command.providerId !== undefined
-            ? { providerId: command.providerId }
-            : {}),
-          ...(command.description !== undefined
-            ? { description: command.description }
-            : {}),
-          ...(command.systemPrompt !== undefined
-            ? { systemPrompt: command.systemPrompt }
-            : {}),
-          ...(command.avatar !== undefined ? { avatar: command.avatar } : {}),
-          ...(command.permissionPolicy !== undefined
-            ? { permissionPolicy: command.permissionPolicy }
-            : {}),
-          ...(command.hostToolsPolicy !== undefined
-            ? { hostToolsPolicy: command.hostToolsPolicy }
-            : {}),
-          updatedAt,
-        })
-        this.sql(
-          `UPDATE agent_templates
-             SET name = ?, provider_id = ?, description = ?, system_prompt = ?,
-                 avatar = ?, permission_policy = ?,
-                 host_tools_policy = ?, updated_at = ?
-           WHERE id = ?`,
-        ).run(
-          agentTemplate.name,
-          agentTemplate.providerId,
-          agentTemplate.description ?? null,
-          agentTemplate.systemPrompt ?? null,
-          jstr(agentTemplate.avatar),
-          agentTemplate.permissionPolicy,
-          agentTemplate.hostToolsPolicy ?? null,
-          updatedAt,
-          agentTemplate.id,
+      case "agent.ensureEngine": {
+        this.mustWorkspace(command.workspaceId)
+        // A stable internal identity satisfies session and task foreign keys
+        // without turning a bare engine into a user-editable library entry.
+        const id = `engine-${command.workspaceId}-${Buffer.from(command.providerId).toString("base64url")}`
+        const row = this.sql("SELECT * FROM agent_profiles WHERE id = ?").get(
+          id,
         )
-        return {
-          value: agentTemplate,
-          events: [
-            this.event("agent_template.updated", "*", { agentTemplate }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "agent_template.delete": {
-        const template = this.mustAgentTemplate(command.id)
-        this.sql("DELETE FROM agent_templates WHERE id = ?").run(template.id)
-        return {
-          value: template.id,
-          events: [
-            this.event("agent_template.deleted", "*", {
-              agentTemplateId: template.id,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
+        if (row) return { value: mapAgent(row as Row), events: [], effects: [] }
+        const timestamp = now()
+        let name = command.providerId
+        let suffix = 0
+        while (
+          this.sql(
+            "SELECT 1 FROM agent_profiles WHERE workspace_id = ? AND name = ?",
+          ).get(command.workspaceId, name)
+        )
+          name = `${command.providerId} (CLI ${++suffix})`
+        this.insert("agent_profiles", {
+          id,
+          workspace_id: command.workspaceId,
+          name,
+          provider_id: command.providerId,
+          permission_policy: "ask",
+          created_at: timestamp,
+          updated_at: timestamp,
+        })
+        return { value: this.mustAgent(id), events: [], effects: [] }
       }
       case "agent.create": {
-        this.mustWorkspace(command.workspaceId)
-        const template = command.templateId
-          ? this.mustAgentTemplate(command.templateId)
-          : undefined
+        if (command.workspaceId) this.mustWorkspace(command.workspaceId)
         const timestamp = now()
         const agent = AgentProfileSchema.parse({
+          ...command,
           id: randomUUID(),
-          workspaceId: command.workspaceId,
-          templateId: template?.id,
-          name: command.name ?? template?.name,
-          providerId: command.providerId ?? template?.providerId,
-          description: command.description ?? template?.description,
-          systemPrompt: command.systemPrompt ?? template?.systemPrompt,
-          avatar: command.avatar ?? template?.avatar,
-          permissionPolicy:
-            command.permissionPolicy ?? template?.permissionPolicy ?? "ask",
-          hostToolsPolicy: command.hostToolsPolicy ?? template?.hostToolsPolicy,
+          defaultModel: command.defaultModel ?? undefined,
+          permissionPolicy: command.permissionPolicy ?? "ask",
           createdAt: timestamp,
           updatedAt: timestamp,
         })
         this.insert("agent_profiles", {
           id: agent.id,
-          workspace_id: agent.workspaceId,
-          template_id: agent.templateId ?? null,
+          workspace_id: agent.workspaceId ?? null,
+          default_model: agent.defaultModel ?? null,
+          default_config_options: jstr(agent.defaultConfigOptions),
           name: agent.name,
           provider_id: agent.providerId,
           description: agent.description ?? null,
@@ -1257,7 +1161,7 @@ export class Orchestrator {
         return {
           value: agent,
           events: [
-            this.event("agent_profile.added", agent.workspaceId, {
+            this.event("agent_profile.added", agent.workspaceId ?? "*", {
               agentProfile: agent,
             }),
           ],
@@ -1265,10 +1169,18 @@ export class Orchestrator {
         }
       }
       case "agent.update": {
+        if (command.id.startsWith("engine-"))
+          throw new Error("Engine identities cannot be edited")
         const current = this.mustAgent(command.id)
         const updatedAt = now()
         const agent = AgentProfileSchema.parse({
           ...current,
+          defaultModel:
+            command.defaultModel === null
+              ? undefined
+              : (command.defaultModel ?? current.defaultModel),
+          defaultConfigOptions:
+            command.defaultConfigOptions ?? current.defaultConfigOptions,
           ...(command.name !== undefined ? { name: command.name } : {}),
           ...(command.providerId !== undefined
             ? { providerId: command.providerId }
@@ -1292,7 +1204,7 @@ export class Orchestrator {
           `UPDATE agent_profiles
              SET name = ?, provider_id = ?, description = ?, system_prompt = ?,
                  avatar = ?, permission_policy = ?,
-                 host_tools_policy = ?, updated_at = ?
+                 host_tools_policy = ?,default_model=?,default_config_options=?, updated_at = ?
            WHERE id = ?`,
         ).run(
           agent.name,
@@ -1302,6 +1214,8 @@ export class Orchestrator {
           jstr(agent.avatar),
           agent.permissionPolicy,
           agent.hostToolsPolicy ?? null,
+          agent.defaultModel ?? null,
+          jstr(agent.defaultConfigOptions),
           updatedAt,
           agent.id,
         )
@@ -1320,14 +1234,34 @@ export class Orchestrator {
         return {
           value: agent,
           events: [
-            this.event("agent_profile.updated", agent.workspaceId, {
+            this.event("agent_profile.updated", agent.workspaceId ?? "*", {
               agentProfile: agent,
             }),
           ],
           effects: this.effectsOf(command),
         }
       }
+      case "agent.unarchive": {
+        this.mustAgent(command.id)
+        this.sql(
+          "UPDATE agent_profiles SET archived_at=NULL,updated_at=? WHERE id=?",
+        ).run(now(), command.id)
+        const agentProfile = this.mustAgent(command.id)
+        return {
+          value: agentProfile,
+          events: [
+            this.event(
+              "agent_profile.updated",
+              agentProfile.workspaceId ?? "*",
+              { agentProfile },
+            ),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
       case "agent.archive": {
+        if (command.id.startsWith("engine-"))
+          throw new Error("Engine identities cannot be archived")
         const current = this.mustAgent(command.id)
         if (current.archivedAt !== undefined) {
           throw new Error(`agent profile ${current.id} is already archived`)
@@ -1381,7 +1315,7 @@ export class Orchestrator {
         return {
           value: agent,
           events: [
-            this.event("agent_profile.updated", agent.workspaceId, {
+            this.event("agent_profile.updated", agent.workspaceId ?? "*", {
               agentProfile: agent,
             }),
             ...updatedChannels.map((channel) =>
@@ -1395,6 +1329,8 @@ export class Orchestrator {
         }
       }
       case "agent.remove": {
+        if (command.id.startsWith("engine-"))
+          throw new Error("Engine identities cannot be edited")
         const agent = this.mustAgent(command.id)
         const refs: string[] = []
         const msgCount = Number(
@@ -1439,9 +1375,63 @@ export class Orchestrator {
         return {
           value: agent,
           events: [
-            this.event("agent_profile.removed", agent.workspaceId, {
+            this.event("agent_profile.removed", agent.workspaceId ?? "*", {
               agentProfile: agent,
             }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "acp.hold_changed": {
+        const thread = this.mustThread(command.hold.threadId)
+        return {
+          value: command.hold,
+          events: [
+            this.event("acp.hold_changed", thread.workspaceId, {
+              hold: command.hold,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "conversation.organize": {
+        const table = command.entity === "thread" ? "threads" : "channels"
+        if (command.title !== undefined) {
+          if (command.entity !== "thread") throw new Error("Expected thread")
+          this.sql("UPDATE threads SET title=? WHERE id=?").run(
+            command.title,
+            command.id,
+          )
+        }
+        for (const [column, value] of [
+          ["pinned_at", command.pinned],
+          ["archived_at", command.archived],
+        ] as const) {
+          if (value !== undefined)
+            this.sql(`UPDATE ${table} SET ${column}=? WHERE id=?`).run(
+              value ? now() : null,
+              command.id,
+            )
+        }
+        if (command.lastReadSeq !== undefined)
+          this.sql(
+            `UPDATE ${table} SET last_read_seq=max(coalesce(last_read_seq,0),?) WHERE id=?`,
+          ).run(command.lastReadSeq, command.id)
+        if (command.entity === "thread") {
+          const thread = this.mustThread(command.id)
+          return {
+            value: thread,
+            events: [
+              this.event("thread.updated", thread.workspaceId, { thread }),
+            ],
+            effects: this.effectsOf(command),
+          }
+        }
+        const channel = this.mustChannel(command.id)
+        return {
+          value: channel,
+          events: [
+            this.event("channel.updated", channel.workspaceId, { channel }),
           ],
           effects: this.effectsOf(command),
         }
@@ -1460,13 +1450,17 @@ export class Orchestrator {
           const member = this.mustAgent(memberId)
           if (member.archivedAt !== undefined)
             throw new Error(`cannot add archived agent ${memberId} to channel`)
-          if (member.workspaceId !== command.workspaceId) {
+          if (
+            member.workspaceId &&
+            member.workspaceId !== command.workspaceId
+          ) {
             throw new Error(
               `agent ${memberId} does not belong to the workspace`,
             )
           }
         }
         const channel = ChannelSchema.parse({
+          origin: command.origin,
           id: randomUUID(),
           workspaceId: command.workspaceId,
           kind: command.kind,
@@ -1476,6 +1470,7 @@ export class Orchestrator {
           maxAutoHops: command.maxAutoHops,
         })
         this.insert("channels", {
+          origin_json: jstr(channel.origin),
           id: channel.id,
           workspace_id: channel.workspaceId,
           kind: channel.kind,
@@ -1535,7 +1530,7 @@ export class Orchestrator {
       case "channel.addMember": {
         const channel = this.mustChannel(command.channelId)
         const agent = this.mustAgent(command.agentId)
-        if (agent.workspaceId !== channel.workspaceId) {
+        if (agent.workspaceId && agent.workspaceId !== channel.workspaceId) {
           throw new Error("agent does not belong to the channel workspace")
         }
         if (channel.memberAgentIds.includes(agent.id)) {
@@ -1631,7 +1626,10 @@ export class Orchestrator {
         }
         if (command.activeAgentProfileId) {
           const activeAgent = this.mustAgent(command.activeAgentProfileId)
-          if (activeAgent.workspaceId !== command.workspaceId) {
+          if (
+            activeAgent.workspaceId &&
+            activeAgent.workspaceId !== command.workspaceId
+          ) {
             throw new Error(
               "active agent does not belong to the thread workspace",
             )
@@ -1653,6 +1651,7 @@ export class Orchestrator {
           command.relationshipToParent ??
           (command.forkFromTurnId ? "fork" : undefined)
         const thread = ThreadSchema.parse({
+          origin: command.origin,
           id: threadId,
           channelId: channel.id,
           workspaceId: command.workspaceId,
@@ -1669,6 +1668,7 @@ export class Orchestrator {
           createdAt: now(),
         })
         this.insert("threads", {
+          origin_json: jstr(thread.origin),
           id: thread.id,
           channel_id: thread.channelId,
           workspace_id: thread.workspaceId,
@@ -1736,10 +1736,67 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
+      case "thread.detachSubagent": {
+        const current = this.mustThread(command.threadId)
+        if (
+          current.relationshipToParent !== "subagent" ||
+          !current.parentThreadId
+        )
+          throw new Error("Only a linked subagent can be detached")
+        const row = this.sql(
+          "SELECT * FROM delegated_tasks WHERE child_thread_id = ? AND parent_thread_id = ? AND detached_at IS NULL ORDER BY rowid DESC LIMIT 1",
+        ).get(current.id, current.parentThreadId)
+        if (!row) throw new Error("Missing delegated task")
+        const task = mapDelegatedTask(row as Row)
+        if (task.status === "queued" || task.status === "starting")
+          throw new Error("Wait for the subagent to start before detaching")
+        const timestamp = now()
+        // Retire the parent's assignment without cancelling the child's active turn.
+        this.sql(`UPDATE delegated_tasks SET detached_at = ?, updated_at = ?, completion_wake = 'none',
+          status = CASE WHEN status IN ('running','waiting_question') THEN 'cancelled' ELSE status END,
+          completed_at = COALESCE(completed_at, ?) WHERE id = ?`).run(
+          timestamp,
+          timestamp,
+          timestamp,
+          task.id,
+        )
+        for (const question of this.sql(
+          "SELECT id FROM delegated_questions WHERE task_id = ? AND status = 'pending'",
+        ).all(task.id)) {
+          this.dispatch({
+            type: "delegated_question.cancel",
+            questionId: String(question.id),
+          })
+        }
+        this.sql(
+          "UPDATE threads SET parent_thread_id = NULL, relationship_to_parent = NULL WHERE id = ?",
+        ).run(current.id)
+        const changed = this.sql(`WITH RECURSIVE subtree(id) AS (
+          SELECT ? UNION SELECT t.id FROM threads t JOIN subtree s ON t.parent_thread_id = s.id
+        ) UPDATE threads SET root_thread_id = ? WHERE id IN (SELECT id FROM subtree) RETURNING id`).all(
+          current.id,
+          current.id,
+        )
+        const events = changed.map(({ id }) =>
+          this.event("thread.updated", current.workspaceId, {
+            thread: this.mustThread(String(id)),
+          }),
+        )
+        events.push(
+          this.event("delegated_task.updated", current.workspaceId, {
+            delegatedTask: this.mustDelegatedTask(task.id),
+          }),
+        )
+        return {
+          value: this.mustThread(current.id),
+          events,
+          effects: this.effectsOf(command),
+        }
+      }
       case "thread.setActiveAgent": {
         const thread = this.mustThread(command.threadId)
         const agent = this.mustAgent(command.agentProfileId)
-        if (agent.workspaceId !== thread.workspaceId) {
+        if (agent.workspaceId && agent.workspaceId !== thread.workspaceId) {
           throw new Error("agent does not belong to the thread workspace")
         }
         if (agent.archivedAt !== undefined) {
@@ -1951,6 +2008,21 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
+      case "delivery.apply": {
+        const thread = this.mustThread(command.threadId)
+        const { value, changed } = applyDelivery(
+          this.db,
+          thread,
+          command.action,
+        )
+        return {
+          value,
+          events: changed.map((delivery) =>
+            this.event("delivery.updated", thread.workspaceId, { delivery }),
+          ),
+          effects: changed.length ? this.effectsOf(command) : [],
+        }
+      }
       case "message.append": {
         const thread = this.mustThread(command.threadId)
         if (command.agentProfileId) {
@@ -2053,6 +2125,18 @@ export class Orchestrator {
         const thread = this.mustThread(turn.threadId)
         const events: StoreDomainEvent[] = []
         const timestamp = now()
+        this.dispatch({
+          type: "delivery.apply",
+          threadId: thread.id,
+          action: { op: "expired", turnId: turn.id },
+        })
+        if (command.type !== "turn.complete") {
+          this.dispatch({
+            type: "delivery.apply",
+            threadId: thread.id,
+            action: { op: "pause" },
+          })
+        }
         const completion =
           command.type === "turn.complete" ? command : undefined
         const status = completion
@@ -2362,7 +2446,10 @@ export class Orchestrator {
           throw new Error("parent thread does not belong to the workspace")
         }
         const targetAgent = this.mustAgent(command.targetAgentProfileId)
-        if (targetAgent.workspaceId !== command.workspaceId) {
+        if (
+          targetAgent.workspaceId &&
+          targetAgent.workspaceId !== command.workspaceId
+        ) {
           throw new Error("target agent does not belong to the workspace")
         }
         if (command.parentTurnId) {
@@ -2424,6 +2511,7 @@ export class Orchestrator {
           status === "failed" ||
           status === "cancelled"
         const task = DelegatedTaskSchema.parse({
+          origin: "heph",
           id: randomUUID(),
           workspaceId: command.workspaceId,
           parentThreadId: parentThread.id,
@@ -2661,7 +2749,10 @@ export class Orchestrator {
           throw new Error("thread does not belong to the workspace")
         }
         const targetAgent = this.mustAgent(command.targetAgentProfileId)
-        if (targetAgent.workspaceId !== command.workspaceId) {
+        if (
+          targetAgent.workspaceId &&
+          targetAgent.workspaceId !== command.workspaceId
+        ) {
           throw new Error("target agent does not belong to the workspace")
         }
         const version =
@@ -2928,14 +3019,6 @@ export class Orchestrator {
       throw new Error(`workspace ${id} not found`)
     }
     return mapWorkspace(row as Row)
-  }
-
-  private mustAgentTemplate(id: string): AgentTemplate {
-    const row = this.sql("SELECT * FROM agent_templates WHERE id = ?").get(id)
-    if (!row) {
-      throw new Error(`agent template ${id} not found`)
-    }
-    return mapAgentTemplate(row as Row)
   }
 
   private mustAgent(id: string): AgentProfile {

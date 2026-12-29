@@ -13,41 +13,21 @@ import { ChevronRight } from "lucide-react"
 import { useId, useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
-import type { Dictionary } from "../i18n/index.js"
+
 import {
   ACCESS_LEVELS,
   type AccessLevel,
+  accessLevelLabel,
   agentFieldsFromAccessLevel,
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
-  writeAgentSessionPrefs,
 } from "../lib/permissions.js"
-import { isActiveAgent } from "../lib/project-helpers.js"
-import { AgentIcon, BRANDED_PRESET_IDS } from "../primitives/AgentIcon.js"
+import { isActiveAgent, PRESET_LABELS } from "../lib/project-helpers.js"
+import { useEngineIds } from "../lib/useEngineIds.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
 import { CliOptionsProbeSection } from "./CliOptionsProbeSection.js"
 
 export type CreateEntityMode = "agent" | "channel"
-
-const PRESET_LABELS: Record<string, string> = {
-  "claude-code": "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  pi: "Pi",
-  antigravity: "Antigravity",
-}
-
-function accessLevelLabel(level: AccessLevel, t: Dictionary): string {
-  switch (level) {
-    case "readonly":
-      return t.accessReadonly
-    case "ask":
-      return t.accessAsk
-    case "accept_edits":
-      return t.accessAcceptEdits
-    case "full_access":
-      return t.accessFullAccess
-  }
-}
 
 /**
  * Lightweight modal to create a Workspace (when none exists), an Agent
@@ -57,15 +37,23 @@ function accessLevelLabel(level: AccessLevel, t: Dictionary): string {
  */
 export function CreateEntityModal({
   mode,
+  workspaceId,
   onClose,
 }: {
+  workspaceId?: string
   mode: CreateEntityMode
   onClose: () => void
 }) {
   const { client, stores, t, navigate } = useApp()
   const workspaces = useStore(stores.workspace)
-  const agents = useStore(stores.agent).filter(isActiveAgent)
-  const activeWorkspace = workspaces[0]
+  const activeWorkspace =
+    workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
+  const agents = useStore(stores.agent).filter(
+    (a) =>
+      isActiveAgent(a) &&
+      (!a.workspaceId || a.workspaceId === activeWorkspace?.id),
+  )
+  const engines = useEngineIds(false, mode === "agent")
 
   const defaultAccessLevel = useMemo(() => readDefaultAccessLevel(), [])
 
@@ -79,9 +67,9 @@ export function CreateEntityModal({
     useState<AccessLevel>(defaultAccessLevel)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [modelId, setModelId] = useState<string | undefined>(undefined)
-  const [thoughtLevel, setThoughtLevel] = useState<string | undefined>(
-    undefined,
-  )
+  const [configOptions, setConfigOptions] = useState<
+    Record<string, string> | undefined
+  >(undefined)
 
   const [channelName, setChannelName] = useState("")
   const [memberIds, setMemberIds] = useState<string[]>(() =>
@@ -136,16 +124,14 @@ export function CreateEntityModal({
         }
         const trimmedPrompt = agentPrompt.trim()
         const agent = await client.call<AgentProfile>("agent.create", {
-          workspaceId: ws.id,
+          defaultModel: modelId,
+          defaultConfigOptions: configOptions,
           name: trimmedName,
           providerId,
           ...agentFieldsFromAccessLevel(accessLevel),
           hostToolsPolicy: readDefaultHostToolsPolicy(),
           ...(trimmedPrompt ? { systemPrompt: trimmedPrompt } : {}),
         })
-        if (modelId !== undefined || thoughtLevel !== undefined) {
-          writeAgentSessionPrefs(agent.id, { modelId, thoughtLevel })
-        }
         const dm = await client.call<Channel>("channel.create", {
           workspaceId: ws.id,
           kind: "dm",
@@ -212,7 +198,9 @@ export function CreateEntityModal({
   }
 
   const accessSummary =
-    accessLevel === defaultAccessLevel && !modelId && !thoughtLevel
+    accessLevel === defaultAccessLevel &&
+    !modelId &&
+    !Object.keys(configOptions ?? {}).length
       ? t.followsGlobalDefault
       : accessLevelLabel(accessLevel, t)
 
@@ -282,7 +270,7 @@ export function CreateEntityModal({
             <div className="text-[12px] text-ink-secondary">
               <div className="pb-1.5">{t.agentPreset}</div>
               <div className="grid grid-cols-5 gap-1.5">
-                {BRANDED_PRESET_IDS.map((id) => {
+                {engines.map((id) => {
                   const selected = providerId === id
                   return (
                     <button
@@ -296,7 +284,7 @@ export function CreateEntityModal({
                         setProviderId(id)
                         setAgentName(id === "claude-code" ? "claude" : id)
                         setModelId(undefined)
-                        setThoughtLevel(undefined)
+                        setConfigOptions(undefined)
                       }}
                       type="button"
                     >
@@ -377,13 +365,13 @@ export function CreateEntityModal({
                       if ("modelId" in patch) {
                         setModelId(patch.modelId)
                       }
-                      if ("thoughtLevel" in patch) {
-                        setThoughtLevel(patch.thoughtLevel)
+                      if ("configOptions" in patch) {
+                        setConfigOptions(patch.configOptions)
                       }
                     }}
                     providerId={providerId}
                     testIdPrefix="create-agent"
-                    thoughtLevel={thoughtLevel}
+                    configOptions={configOptions}
                   />
                 </div>
               ) : null}

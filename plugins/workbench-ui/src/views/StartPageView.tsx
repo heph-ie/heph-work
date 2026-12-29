@@ -1,13 +1,12 @@
 import type {
   AgentProfile,
-  AgentTemplate,
   Channel,
   Thread,
   Workspace,
   Worktree,
 } from "@heph/protocol"
 import { ChevronDown, Folder, GitBranch } from "lucide-react"
-import { type ReactNode, useEffect, useReducer, useRef, useState } from "react"
+import { type ReactNode, useReducer, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import {
   ChatComposer,
@@ -20,15 +19,14 @@ import {
   agentFieldsFromAccessLevel,
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
-  writeAgentSessionPrefs,
 } from "../lib/permissions.js"
 import {
-  DEFAULT_PRESET_PRIORITY,
   deriveConversationTitle,
   findWorkspaceChannels,
   isActiveAgent,
   PRESET_LABELS,
   resolveDefaultPresetId,
+  uniqueEngineName,
   upsertEntity,
 } from "../lib/project-helpers.js"
 import {
@@ -36,6 +34,7 @@ import {
   type StartDraftPhase,
   startDraftReducer,
 } from "../lib/ui-lifecycles.js"
+import { useEngineIds } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 
 type DraftAgentCandidate =
@@ -43,18 +42,10 @@ type DraftAgentCandidate =
       AgentProfile,
       "name" | "providerId" | "avatar"
     >)
-  | ({ kind: "template"; templateId: string } & Omit<
-      AgentTemplate,
-      "id" | "createdAt" | "updatedAt"
-    >)
   | { kind: "preset"; providerId: string; name: string }
 
 function keyOf(c: DraftAgentCandidate) {
-  return c.kind === "existing"
-    ? `agent:${c.agentId}`
-    : c.kind === "template"
-      ? `template:${c.templateId}`
-      : `preset:${c.providerId}`
+  return c.kind === "existing" ? `agent:${c.agentId}` : `preset:${c.providerId}`
 }
 function preset(providerId: string): DraftAgentCandidate {
   return {
@@ -96,13 +87,11 @@ export function StartPageView({
   workspaceId?: string
   onOpenCreateProject?: () => void
 }) {
-  const { stores, t, navigate, client } = useApp()
+  const { stores, t, navigate } = useApp()
   const workspaces = useStore(stores.workspace)
   const workspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
-  const [available, setAvailable] = useState<readonly string[]>(
-    DEFAULT_PRESET_PRIORITY,
-  )
+  const available = useEngineIds()
   const [open, setOpen] = useState(false)
   const [phase, dispatch] = useReducer(startDraftReducer, "editing")
   const [draftId, setDraftId] = useState(workspace?.id)
@@ -110,25 +99,6 @@ export function StartPageView({
     setDraftId(workspace?.id)
     dispatch({ type: "reset" })
   }
-  useEffect(() => {
-    let cancelled = false
-    void client
-      .call<{ id: string; available: boolean; enabled?: boolean }[]>(
-        "acp.probePresets",
-      )
-      .then((results) => {
-        const ids = results
-          .filter(
-            (p) => p.available && p.enabled !== false && PRESET_LABELS[p.id],
-          )
-          .map((p) => p.id)
-        if (!cancelled && ids.length) setAvailable(ids)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [client])
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-surface">
       <SheetHeader borderless left={null} />
@@ -228,9 +198,10 @@ function ProjectDraft({
 }) {
   const { client, stores, t, navigate, preferences, toast } = useApp()
   const workspaceId = workspace.id
-  const agents = useStore(stores.agent).filter(
-    (a) => a.workspaceId === workspaceId && isActiveAgent(a),
+  const profiles = useStore(stores.agent).filter(
+    (a) => !a.workspaceId || a.workspaceId === workspaceId,
   )
+  const agents = profiles.filter(isActiveAgent)
   const { mainChannel } = findWorkspaceChannels(
     useStore(stores.channel),
     workspaceId,
@@ -242,19 +213,6 @@ function ProjectDraft({
       name: a.name,
       providerId: a.providerId,
       avatar: a.avatar,
-    }),
-  )
-  const templates = useStore(stores.agentTemplate).map(
-    (a): DraftAgentCandidate => ({
-      kind: "template",
-      templateId: a.id,
-      name: a.name,
-      providerId: a.providerId,
-      avatar: a.avatar,
-      description: a.description,
-      systemPrompt: a.systemPrompt,
-      permissionPolicy: a.permissionPolicy,
-      hostToolsPolicy: a.hostToolsPolicy,
     }),
   )
   const preferred = preferences.defaultAgentPresetId
@@ -295,14 +253,10 @@ function ProjectDraft({
           } else {
             agent = await client.call<AgentProfile>("agent.create", {
               workspaceId,
-              ...(candidate.kind === "template"
-                ? { templateId: candidate.templateId }
-                : {
-                    name: candidate.name,
-                    providerId: candidate.providerId,
-                    permissionPolicy: readDefaultAccessLevel(),
-                    hostToolsPolicy: readDefaultHostToolsPolicy(),
-                  }),
+              name: uniqueEngineName(candidate.name, profiles),
+              providerId: candidate.providerId,
+              permissionPolicy: readDefaultAccessLevel(),
+              hostToolsPolicy: readDefaultHostToolsPolicy(),
               ...(candidate === lead ? patch : {}),
             })
           }
@@ -323,10 +277,6 @@ function ProjectDraft({
         team.push(member)
       }
       const leader = team[0]
-      writeAgentSessionPrefs(leader.id, {
-        ...(payload.modelId ? { modelId: payload.modelId } : {}),
-        ...(payload.thoughtLevel ? { thoughtLevel: payload.thoughtLevel } : {}),
-      })
       const title = deriveConversationTitle(payload.body, leader.name)
       const channel =
         progress.channel ??
@@ -392,7 +342,15 @@ function ProjectDraft({
         .call("channels.postHumanMessage", {
           threadId: thread.id,
           body: payload.body || payload.files.map((f) => f.name).join(", "),
-          mode: "queue",
+          deliveryMode: "auto",
+          ...(payload.modelId || payload.configOptions
+            ? {
+                executionConfig: {
+                  model: payload.modelId,
+                  configOptions: payload.configOptions,
+                },
+              }
+            : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
           ...(payload.mentionedAgentIds.length
             ? { mentionedAgentIds: payload.mentionedAgentIds }
@@ -454,7 +412,9 @@ function ProjectDraft({
               >
                 {avatar(c)}
                 <span className="truncate">
-                  {c.kind === "preset" ? PRESET_LABELS[c.providerId] : c.name}
+                  {c.kind === "preset"
+                    ? (PRESET_LABELS[c.providerId] ?? c.providerId)
+                    : c.name}
                 </span>
               </button>
               {c.kind !== "preset" && !isLead && (
@@ -507,9 +467,8 @@ function ProjectDraft({
       </button>
       {open && (
         <div className={`${menu} right-0 top-full mt-1.5`}>
-          {section(t.startPageProjectAgents, existing)}
-          {section(t.startPageRoleTemplates, templates)}
-          {section(t.startPageCliPresets, available.map(preset))}
+          {section(t.agentLibrary, existing)}
+          {section(t.agentsPermissions, available.map(preset))}
         </div>
       )}
     </fieldset>
@@ -547,9 +506,6 @@ function ProjectDraft({
         )}
         leadAgentId={lead.kind === "existing" ? lead.agentId : undefined}
         draftProviderId={lead.providerId}
-        draftDefaultAccessLevel={
-          lead.kind === "template" ? lead.permissionPolicy : undefined
-        }
         draftCandidateKey={keyOf(lead)}
         onSubmitDraft={submit}
         draftFooterSlot={toggle}

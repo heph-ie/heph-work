@@ -478,22 +478,8 @@ describe("BF-1: all 19 StoreDomainEvent variants project into entity stores", ()
     )
     stores.applyEnvelope(envelope("turn.started", { turn: TURN }))
     stores.applyEnvelope(envelope("worktree.created", { worktree: WORKTREE }))
-    stores.applyEnvelope({
-      ...envelope("agent_template.created", {
-        agentTemplate: {
-          id: "tpl_1",
-          name: "Architect",
-          providerId: "claude-code",
-          permissionPolicy: "ask",
-          createdAt: "2026-12-24T00:00:00.000Z",
-          updatedAt: "2026-12-24T00:00:00.000Z",
-        },
-      }),
-      workspaceId: "*",
-    })
     stores.resetEphemeral()
     expect(stores.workspace.getSnapshot()).toEqual([])
-    expect(stores.agentTemplate.getSnapshot()).toEqual([])
     expect(stores.agent.getSnapshot()).toEqual([])
     expect(stores.channel.getSnapshot()).toEqual([])
     expect(stores.thread.getSnapshot()).toEqual([])
@@ -640,7 +626,7 @@ describe("delegation & thread.updated store projection", () => {
   })
 })
 
-describe("Task 5: workspace.updated, agent_template.*, and archived agent_profile", () => {
+describe("Task 5: workspace.updated and archived agent_profile", () => {
   it("projects workspace.updated immutably into stores.workspace", () => {
     const stores = createWorkbenchStores()
     const ws = {
@@ -658,47 +644,6 @@ describe("Task 5: workspace.updated, agent_template.*, and archived agent_profil
       ),
     )
     expect(stores.workspace.getSnapshot()).toEqual([{ ...ws, name: "demo-v2" }])
-  })
-
-  it("projects agent_template created/updated/deleted into stores.agentTemplate", () => {
-    const stores = createWorkbenchStores()
-    const template = {
-      id: "tpl_1",
-      name: "Architect",
-      providerId: "claude-code",
-      description: "Systems architect",
-      systemPrompt: "Design carefully",
-      avatar: {
-        kind: "notionists" as const,
-        seed: "arch",
-        bgTone: "violet" as const,
-      },
-      permissionPolicy: "ask" as const,
-      createdAt: "2026-12-24T00:00:00.000Z",
-      updatedAt: "2026-12-24T00:00:00.000Z",
-    }
-    stores.applyEnvelope({
-      ...envelope("agent_template.created", { agentTemplate: template }, 1),
-      workspaceId: "*",
-    })
-    expect(stores.agentTemplate.getSnapshot()).toEqual([template])
-
-    const updated = {
-      ...template,
-      name: "Staff Architect",
-      updatedAt: "2026-12-25T00:00:00.000Z",
-    }
-    stores.applyEnvelope({
-      ...envelope("agent_template.updated", { agentTemplate: updated }, 2),
-      workspaceId: "*",
-    })
-    expect(stores.agentTemplate.getSnapshot()).toEqual([updated])
-
-    stores.applyEnvelope({
-      ...envelope("agent_template.deleted", { agentTemplateId: "tpl_1" }, 3),
-      workspaceId: "*",
-    })
-    expect(stores.agentTemplate.getSnapshot()).toEqual([])
   })
 
   it("keeps archived agent_profile on updated and drops on removed", () => {
