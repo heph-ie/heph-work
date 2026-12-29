@@ -125,9 +125,26 @@ async function gates() {
 
 function discover(caller: ReturnType<typeof identity>) {
   return daemon.rpc<{
-    tools: { name: string; description: string }[]
+    tools: {
+      name: string
+      description: string
+      inputSchema: Record<string, unknown>
+    }[]
     instructions: string
   }>("collab.listTools", caller)
+}
+
+function collectPatterns(value: unknown, out: string[] = []): string[] {
+  if (!value || typeof value !== "object") return out
+  if (Array.isArray(value)) {
+    for (const item of value) collectPatterns(item, out)
+    return out
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "pattern" && typeof child === "string") out.push(child)
+    else collectPatterns(child, out)
+  }
+  return out
 }
 
 test("lead and delegated child discover role-specific orchestration instructions", async () => {
@@ -138,6 +155,14 @@ test("lead and delegated child discover role-specific orchestration instructions
   expect(
     lead.tools.find((t) => t.name === "automation_create")?.description,
   ).toMatch(/^Schedule persistent future or recurring work in Heph Work\./)
+  // Every advertised MCP schema pattern must be RE2-compatible (no lookarounds or \0).
+  for (const tool of lead.tools) {
+    for (const pattern of collectPatterns(tool.inputSchema)) {
+      expect(pattern, `${tool.name} pattern ${pattern}`).not.toMatch(
+        /\(\?[=!<]|\\0|\\[1-9]/,
+      )
+    }
+  }
 
   await startTurn()
   const { childThreadId } = await invoke<{ childThreadId: string }>(

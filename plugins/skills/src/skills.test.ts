@@ -174,11 +174,12 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
     await expect(fetch(invalid)).rejects.toThrow("Skill not found")
   }
   const properties = read.inputJsonSchema.properties as {
-    name: { pattern: string }
+    name: { type?: string; minLength?: number; pattern?: string }
   }
-  const pattern = new RegExp(properties.name.pattern, "u")
+  expect(properties.name.type).toBe("string")
+  expect(properties.name.minLength).toBe(1)
+  expect(properties.name.pattern).toBeUndefined()
   for (const name of ["Local", " code-review ", "中文"]) {
-    expect(pattern.test(name)).toBe(true)
     expect(read.parseInput?.({ name })).toEqual({ name: name.trim() })
   }
   for (const name of [
@@ -194,7 +195,6 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
     "a/b",
     "a\0b",
   ]) {
-    expect(pattern.test(name)).toBe(false)
     expect(() => read.parseInput?.({ name })).toThrow()
     await expect(fetch(name)).rejects.toThrow()
   }

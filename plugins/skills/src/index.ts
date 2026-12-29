@@ -20,11 +20,15 @@ const inputSchema = z
   .optional()
 
 const listInput = z.strictObject({})
+// Avoid lookarounds and \0 in JSON Schema patterns so RE2 validators accept skills_read.
 const skillName = z
   .string()
-  .min(1)
-  .regex(/^(?!\s*\.{1,2}\s*$)(?=[\s\S]*\S)[^/\\\0]+$/)
   .trim()
+  .min(1)
+  .refine(
+    (value) => !/[/\\\0]/.test(value) && value !== "." && value !== "..",
+    "Invalid skill name",
+  )
 const readInput = z.strictObject({ name: skillName })
 
 function describe({ name, description, source }: InstalledSkill) {
