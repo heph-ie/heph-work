@@ -809,11 +809,33 @@ export async function startDaemon(
   const daemonInstanceId = randomUUID()
   const lock = acquireDaemonLock(opts.homeDir, daemonInstanceId)
   const workerPool = opts.workerPool ?? new EffectWorkerPool()
-  const resources: DaemonResources = { workerPool, daemonInstanceId, cleanup }
+  const requests = new Set<Promise<void>>()
+  const resources: DaemonResources = {
+    workerPool,
+    daemonInstanceId,
+    requests,
+    cleanup,
+  }
   async function cleanup() {
     try {
       await workerPool.shutdown(STOP_IDLE_TIMEOUT_MS)
       await resources.ctx?.dispose()
+      // Destroying a socket doesn't cancel a handler awaiting Git or ACP.
+      // Plugin disposal releases pending gates. Let handlers finish their
+      // last store access, bounding the wait for unresponsive plugins.
+      if (requests.size) {
+        let timer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([
+            Promise.allSettled(requests),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, STOP_IDLE_TIMEOUT_MS)
+            }),
+          ])
+        } finally {
+          clearTimeout(timer)
+        }
+      }
     } finally {
       try {
         resources.store?.db.close()
@@ -834,6 +856,7 @@ export async function startDaemon(
 interface DaemonResources {
   daemonInstanceId: string
   workerPool: EffectWorkerPool
+  requests: Set<Promise<void>>
   store?: HephStore
   ctx?: HostContext
   cleanup: () => Promise<void>
@@ -1748,12 +1771,14 @@ async function bootDaemon(
 
   const router = new RpcRouter(ctx.rpc, logger)
   const server: HttpServer = createServer((req, res) => {
-    void handleRequest(req, res).catch((error) => {
+    const request = handleRequest(req, res).catch((error) => {
       logger("request handler crashed", error)
       if (!res.headersSent) {
         sendJson(res, 500, { error: "internal error" })
       }
     })
+    resources.requests.add(request)
+    void request.finally(() => resources.requests.delete(request))
   })
   server.on("upgrade", (req, socket, head) => {
     handleUpgrade(req, socket, head).catch((error) => {

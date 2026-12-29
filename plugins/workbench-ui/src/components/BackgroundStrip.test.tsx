@@ -243,6 +243,18 @@ it("expands live hold and scoped terminals without counting shells as tasks", as
     }),
   )
   expect(screen.getByText(/Provider background.*agent/)).toBeTruthy()
+  act(() =>
+    stores.agent.set(() => [
+      {
+        id: "agent",
+        name: "Pilot",
+        providerId: "codex",
+        permissionPolicy: "ask",
+        createdAt: "now",
+      },
+    ]),
+  )
+  expect(screen.getByText("Provider background · Pilot × 2")).toBeTruthy()
   expect(screen.getByText(/\/repo/)).toBeTruthy()
   expect(screen.queryByText(/\/other/)).toBeNull()
   act(() => stores.activeHolds.set(() => []))

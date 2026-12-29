@@ -984,6 +984,36 @@ describe("@heph/daemon lifecycle", () => {
     await Promise.all([first, second])
     expect(() => daemon.store.db.prepare("SELECT 1")).toThrow()
   })
+
+  it("lets an interrupted RPC finish reading SQLite before closing the store", async () => {
+    const daemon = await startTestDaemon()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const reads: unknown[] = []
+    daemon.ctx.rpc.register({
+      method: "test.inspect",
+      handler: async () => {
+        // Like a worktree inspection, re-check a cached statement after I/O.
+        const statement = daemon.store.db.prepare("SELECT 1 AS ready")
+        started.resolve()
+        await release.promise
+        reads.push(statement.get())
+        return {}
+      },
+    })
+    const request = rpcCall(daemon, "test.inspect")
+    await started.promise
+    const stopping = daemon.stop()
+    try {
+      await expect(request).rejects.toThrow()
+    } finally {
+      release.resolve()
+    }
+    await stopping
+    expect(reads).toEqual([{ ready: 1 }])
+    expect(daemon.store.db.isOpen).toBe(false)
+  })
+
   it.each(["running", "waiting_gate"] as const)(
     "reconciles orphaned %s turns and exposes plugin.list on boot",
     async (status) => {

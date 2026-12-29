@@ -25,6 +25,7 @@ import {
   isDelegatedTaskActive,
   selectThreadActivity,
 } from "../lib/thread-activity.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useActivityInput, useMarkRead } from "../lib/useThreadActivity.js"
@@ -61,7 +62,7 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
   } = props
   const { stores, t, setInspector } = useApp()
   const activity = useActivityInput()
-  const agents = useStore(stores.agent)
+  const labels = useAgentLabels()
   const worktrees = useStore(stores.worktree)
   const tasks = useMemo(
     () =>
@@ -100,7 +101,7 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
     [activity, tasks, t],
   )
   const items: DropdownMenuItem[] = tasks.map((task, index) => {
-    const agent = agents.find((a) => a.id === task.targetAgentProfileId)
+    const agent = labels.get(task.targetAgentProfileId)
     const child = activity.threads.get(task.childThreadId)
     return {
       id: `heph:${task.id}`,
@@ -291,7 +292,7 @@ function ManagedSubagent({
   const { stores, t, navigate, openDiff } = useApp()
   useMarkRead(childThreadId)
   const delegatedTasks = useStore(stores.delegatedTask)
-  const agents = useStore(stores.agent)
+  const labels = useAgentLabels()
   const threads = useStore(stores.thread)
   const worktrees = useStore(stores.worktree)
   const workspaces = useStore(stores.workspace)
@@ -305,9 +306,7 @@ function ManagedSubagent({
   const parentThread = threads.find((th) => th.id === parentThreadId)
   const targetAgentId =
     task?.targetAgentProfileId ?? childThread?.activeAgentProfileId
-  const agent = targetAgentId
-    ? agents.find((a) => a.id === targetAgentId)
-    : undefined
+  const agent = targetAgentId ? labels.get(targetAgentId) : undefined
   const agentName = agent?.name ?? targetAgentId ?? t.subagent
   const resolvedWorkspaceId =
     workspaceId ??

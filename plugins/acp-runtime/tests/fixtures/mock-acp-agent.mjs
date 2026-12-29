@@ -8,13 +8,22 @@
 //   --supports-fork true|false         (advertise sessionCapabilities.fork)
 //   --mcp-log <path>                   (dump session/new mcpServers JSON)
 //   --prompt-log <path>                (append one JSON line per prompt text)
+//   --control <path>                   (drive first logged prompt via JSONL)
 //   --fork-log <path>                  (append one JSON line per session/fork)
 //   --reply-note <text>                (repeatable; each adds one
 //                                       agent_message_chunk before end_turn)
 //   --reply-delay <ms>                 (pause after the default first chunk)
 //   --delay <ms>                       (slow-scenario settle delay)
 //   --ignore-cancel true|false         (ignore session/cancel notifications)
-import { appendFileSync, closeSync, writeFileSync } from "node:fs"
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  readFileSync,
+  unwatchFile,
+  watchFile,
+  writeFileSync,
+} from "node:fs"
 import readline from "node:readline"
 
 function arg(name, fallback) {
@@ -32,6 +41,7 @@ const sessionLog = arg("session-log", "")
 const supportsAppend = arg("supports-append", "false") === "true"
 const mcpLog = arg("mcp-log", "")
 const promptLog = arg("prompt-log", "")
+const control = arg("control", "")
 const forkLog = arg("fork-log", "")
 const replyNotes = process.argv.filter(
   (text, index, args) => args[index - 1] === "--reply-note" && text !== "",
@@ -210,6 +220,7 @@ rl.on("line", (line) => {
       break
     }
     case "session/prompt": {
+      const first = control && promptLog && !existsSync(promptLog)
       if (promptLog) {
         const text = (msg.params?.prompt ?? [])
           .map((block) =>
@@ -220,7 +231,8 @@ rl.on("line", (line) => {
           .join("\n")
         appendFileSync(promptLog, `${JSON.stringify(text)}\n`)
       }
-      runScenario(msg).then((result) => {
+      const turn = first ? controlledPrompt(msg) : runScenario(msg)
+      turn.then((result) => {
         for (const replyNote of replyNotes) {
           notify("session/update", {
             sessionId,
@@ -239,8 +251,51 @@ rl.on("line", (line) => {
   }
 })
 
-async function runScenario(msg) {
-  switch (scenario) {
+// Keep the real transport and cancellation path live while the browser
+// decides when to emit the next batch. Read once on entry in case the test
+// already wrote a command before the watcher was installed.
+function controlledPrompt(msg) {
+  return new Promise((resolve) => {
+    let consumed = 0
+    function finish(result) {
+      unwatchFile(control, readUpdates)
+      settlePrompt = null
+      resolve(result)
+    }
+    function readUpdates() {
+      const lines = readFileSync(control, "utf8").split("\n")
+      while (consumed < lines.length - 1) {
+        const {
+          update,
+          permission,
+          finish: done,
+        } = JSON.parse(lines[consumed++])
+        if (update) notify("session/update", { sessionId, update })
+        else if (permission || done) {
+          finish(
+            permission
+              ? runScenario(msg, "permission")
+              : { stopReason: "end_turn" },
+          )
+          return
+        } else throw new Error("Unknown ACP fixture command")
+      }
+    }
+    settlePrompt = finish
+    notify("session/update", {
+      sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "working" },
+      },
+    })
+    watchFile(control, { interval: 20, persistent: false }, readUpdates)
+    readUpdates()
+  })
+}
+
+async function runScenario(msg, selected = scenario) {
+  switch (selected) {
     case "config":
     case "legacy":
       if (arg("hold-config", "false") === "true" && model === "premium") {

@@ -371,6 +371,32 @@ function started(sequence: number, taskId: string): Message {
   }
 }
 
+it("labels bare engines from the system delegation notice even after detachment", () => {
+  const { stores, show } = setup()
+  const engine = "engine-ws-Y29kZXg.ask"
+  const notice: Message = {
+    ...message(1, "system", "Delegated"),
+    threadId: "former-parent",
+    notice: {
+      kind: "delegation_started",
+      taskId: "review",
+      childThreadId: "parent",
+      title: "Review",
+      targetAgentProfileId: engine,
+      targetAgentName: "codex",
+      isolation: "shared",
+    },
+  }
+  stores.message.set(() => [notice])
+  stores.turn.set(() => [
+    { ...turn, agentProfileId: engine, status: "running" },
+  ])
+  show()
+  const article = screen.getByRole("article", { name: /Codex/ })
+  expect(article.querySelector("svg title")?.textContent).toBe("Codex")
+  expect(stores.agent.getSnapshot().map((a) => a.id)).toEqual(["Ada", "Bo"])
+})
+
 it("shows a single mixed roster, hides only its exact started notice and keeps a reply triggered by that notice", () => {
   const { stores, show } = setup()
   const managed = task("test")

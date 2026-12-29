@@ -113,6 +113,69 @@ it("holds the send lock on the submitting thread until the RPC settles", async (
   expect(sent.map(({ body }) => body)).toEqual(["one", "two", "three"])
 })
 
+it("queues a distinct follow-up once the original post has a running turn", async () => {
+  const first = Promise.withResolvers()
+  const queued = Promise.withResolvers()
+  const { input, type, send, sent, stores } = posts(
+    first.promise,
+    queued.promise,
+  )
+  type("first")
+  send()
+  act(() => stores.turn.set(() => [runningTurn]))
+  type(" first ")
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(sent).toHaveLength(1)
+  type("second")
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(sent[1]).toMatchObject({ deliveryMode: "queue", body: "second" })
+  expect(sent[1].requestId).not.toBe(sent[0].requestId)
+  type("third")
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(sent).toHaveLength(2)
+  await act(async () => queued.resolve({ outcome: "queued" }))
+  await act(async () => send())
+  expect(sent[2]).toMatchObject({ deliveryMode: "queue", body: "third" })
+  await act(async () => first.resolve({ outcome: "dispatched" }))
+})
+
+it("keeps submitted context and files out of a follow-up and restores them on failure", async () => {
+  const first = Promise.withResolvers()
+  const sent: unknown[] = []
+  const { input, stores, ui, type, send } = setup(
+    async (method, params) => {
+      if (method !== "channels.postHumanMessage") return []
+      sent.push(params)
+      return sent.length === 1 ? first.promise : { outcome: "queued" }
+    },
+    async (file) => ({ id: file.name }),
+  )
+  type("review")
+  await act(async () => {
+    await ui.actions.invoke("composer.attachContext", {
+      title: "Issue",
+      text: "Details",
+      files: [new File(["log"], "logs.txt")],
+    })
+  })
+  send()
+  act(() => stores.turn.set(() => [runningTurn]))
+  expect(input.textContent).toBe("")
+  expect(screen.queryByText("Issue")).toBeNull()
+  type("next")
+  await act(async () => send())
+  expect(sent[0]).toMatchObject({
+    body: expect.stringContaining("Details"),
+    attachmentArtifactIds: ["logs.txt"],
+  })
+  expect(sent[1]).toMatchObject({ body: "next", deliveryMode: "queue" })
+  expect(sent[1]).not.toHaveProperty("attachmentArtifactIds")
+  await act(async () => first.reject(new Error("timeout")))
+  expect(screen.getByText("Issue")).toBeTruthy()
+  await act(async () => send())
+  expect(sent[2]).toEqual({ ...(sent[0] as object), deliveryMode: "queue" })
+})
+
 it.each([true, false])(
   "keeps the latest selection when an earlier queue send fails (back to queue %s)",
   async (backToQueue) => {

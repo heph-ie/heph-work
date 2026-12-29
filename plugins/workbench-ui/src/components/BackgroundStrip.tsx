@@ -3,6 +3,7 @@ import { ChevronDown } from "lucide-react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { formatDurationMs } from "../lib/format.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useNow } from "../lib/useNow.js"
 import { useThreadActivity } from "../lib/useThreadActivity.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
@@ -99,6 +100,7 @@ export function BackgroundStrip({
   onToggle: () => void
 }) {
   const { t, client, stores } = useApp()
+  const labels = useAgentLabels()
   const { holds, threadIds } = useThreadActivity(threadId)
   // Managed children already have the composer's interactive roster shortcut.
   const backgroundCount = holds.reduce((n, h) => n + h.backgroundTaskCount, 0)
@@ -140,7 +142,8 @@ export function BackgroundStrip({
           <div className="max-h-32 overflow-y-auto px-3 pb-2">
             {holds.map((h) => (
               <div key={h.handleId}>
-                {t.providerBackground} · {h.agentProfileId} ×{" "}
+                {t.providerBackground} ·{" "}
+                {labels.get(h.agentProfileId)?.name ?? h.agentProfileId} ×{" "}
                 {h.backgroundTaskCount}
               </div>
             ))}

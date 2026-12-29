@@ -300,6 +300,42 @@ it("orders main, pinned and last human sends with stable ties, excluding automat
   expect(rows()).toEqual(["main", "auto", "pin", "a", "b"])
   expect(screen.queryByText("Back to runs")).toBeNull()
 })
+it("surfaces an unselected automation and its waiting thread in Active until approval", () => {
+  const { stores } = setup()
+  act(() => {
+    stores.thread.set((threads) => [
+      ...threads,
+      {
+        id: "child",
+        channelId: "auto",
+        parentThreadId: "tauto",
+        workspaceId,
+        createdAt,
+      },
+    ])
+    stores.gate.set(() => [
+      {
+        id: "edit",
+        threadId: "child",
+        workspaceId,
+        status: "pending",
+        kind: "permission",
+        title: "Allow edit?",
+        payload: {},
+        createdAt,
+      },
+    ])
+  })
+  expect(rows()).toContain("auto")
+  expect(screen.getByTestId("nav-thread-child")).toBeTruthy()
+  act(() =>
+    stores.gate.set((gates) =>
+      gates.map((gate) => ({ ...gate, status: "resolved" })),
+    ),
+  )
+  expect(rows()).not.toContain("auto")
+  expect(screen.queryByTestId("nav-thread-child")).toBeNull()
+})
 it("keeps the accessible status outside the trailing value on hover and focuses the next row after archive", async () => {
   const { stores } = setup()
   act(() =>

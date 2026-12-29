@@ -22,6 +22,7 @@ import { permissionDetails } from "../lib/permission-details.js"
 import { asRecord, firstNonBlank, isRecord } from "../lib/record.js"
 import { submitGate } from "../lib/submit-gate.js"
 import { selectThreadActivity } from "../lib/thread-activity.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
@@ -172,6 +173,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   const [resolveError, setResolveError] = useState<string | null>(null)
 
   const activity = useActivityInput()
+  const labels = useAgentLabels()
   const pendingGates = useMemo(() => {
     const rawPending = selectThreadActivity(
       activity,
@@ -213,12 +215,8 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         ? turns.find((tn) => tn.id === gate.turnId)
         : undefined
       const agent =
-        (turn
-          ? agents.find((ag) => ag.id === turn.agentProfileId)
-          : undefined) ??
-        (channel
-          ? agents.find((ag) => ag.id === channel.leadAgentId)
-          : undefined) ??
+        (turn ? labels.get(turn.agentProfileId) : undefined) ??
+        (channel ? labels.get(channel.leadAgentId) : undefined) ??
         agents.find((ag) => ag.workspaceId === gate.workspaceId)
 
       const agentInfo: {
@@ -237,7 +235,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
       return { workspace, thread, channel, turn, agent: agentInfo, worktree }
     },
-    [agents, channels, threads, turns, workspaces, worktrees],
+    [agents, channels, threads, turns, workspaces, worktrees, labels],
   )
 
   const tabGates = tab === "open" ? pendingGates : resolvedGates

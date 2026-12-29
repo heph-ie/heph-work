@@ -4,6 +4,7 @@ import { ArrowUpToLine, Paperclip, Pencil, X } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { createStore, type WorkbenchStores } from "../stores.js"
 
 type Deliveries = WorkbenchStores["messageDeliveries"]
@@ -62,7 +63,7 @@ export function QueueStrip({
   onRestore: (text: string) => void
 }) {
   const { stores, client, t, toast } = useApp()
-  const agents = useStore(stores.agent)
+  const labels = useAgentLabels()
   const rows = useStore(stores.messageDeliveries).filter(
     (item) => item.threadId === threadId,
   )
@@ -206,10 +207,9 @@ export function QueueStrip({
       )}
       {visible.map((item, index) => {
         const { id, status, agentProfileId, attachments } = item
-        const target =
-          agents.find((agent) => agent.id === agentProfileId)?.name ??
-          agentProfileId ??
-          t.lead
+        const target = agentProfileId
+          ? (labels.get(agentProfileId)?.name ?? agentProfileId)
+          : t.lead
         const isNote = item.kind === "note"
         return (
           <div key={id} className="flex min-w-0 items-center gap-1 py-1.5">

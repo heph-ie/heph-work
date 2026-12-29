@@ -7,6 +7,7 @@ import { ArrowUpRight } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import {
   useActivityInput,
   useThreadActivity,
@@ -84,13 +85,13 @@ function DecisionSource({
   breadcrumb?: string
 }) {
   const { stores, t, setInspector } = useApp()
-  const agents = useStore(stores.agent)
+  const labels = useAgentLabels()
   const worktrees = useStore(stores.worktree)
   const worktreePath = worktrees.find(
     (w) => w.id === task?.worktreeId && w.status === "active",
   )?.path
   const sourceId = agentId ?? task?.targetAgentProfileId
-  const agent = agents.find((a) => a.id === sourceId)
+  const agent = sourceId ? labels.get(sourceId) : undefined
   const name = agent?.name ?? sourceId
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-secondary">

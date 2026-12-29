@@ -1,9 +1,4 @@
-import type {
-  AgentProfile,
-  DelegatedTask,
-  ProviderSubagent,
-  Worktree,
-} from "@heph/protocol"
+import type { DelegatedTask, ProviderSubagent, Worktree } from "@heph/protocol"
 import {
   ChevronDown,
   FileDiff,
@@ -27,6 +22,7 @@ import {
 } from "../lib/delegation-roster.js"
 import { formatDurationMs } from "../lib/format.js"
 import { isDelegatedTaskActive } from "../lib/thread-activity.js"
+import { type AgentLabel, useAgentLabels } from "../lib/useAgentLabels.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useNow } from "../lib/useNow.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
@@ -81,7 +77,7 @@ export function DelegationRoster({
   workspaceId?: string
 }) {
   const { stores, t } = useApp()
-  const agents = useStore(stores.agent)
+  const agents = useAgentLabels()
   const worktrees = useStore(stores.worktree)
   const now = useNow(visible.some((row) => isLive(row) && row.startedAt))
   if (!rows.length) return null
@@ -144,7 +140,7 @@ function RosterRow({
 }: {
   row: RosterEntry
   now: number
-  agents: readonly AgentProfile[]
+  agents: ReadonlyMap<string, AgentLabel>
   worktrees: readonly Worktree[]
   workspaceId?: string
   channelId?: string
@@ -176,7 +172,7 @@ function RosterRow({
     turn?.agentProfileId ??
     parentTurn?.agentProfileId ??
     thread?.activeAgentProfileId
-  const agent = agents.find((a) => a.id === profile)
+  const agent = profile ? agents.get(profile) : undefined
   const name = agent?.name || card?.agentLabel || profile || t.subagent
   const worktreeId = task?.worktreeId ?? thread?.worktreeId
   const { tree, path: worktreePath } = resolveSubagentWorktree(

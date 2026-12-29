@@ -107,6 +107,27 @@ it("localizes toast dismissal", () => {
   expect(screen.queryByRole("status")).toBeNull()
 })
 
+it("places receipts above the composer and keeps adjacent actions independent", () => {
+  const controller = createToastController()
+  const undo = vi.fn()
+  controller.show({ title: "Queued", durationMs: 0 })
+  controller.show({
+    title: "Archived",
+    action: { label: "Undo", onClick: undo },
+    durationMs: 0,
+  })
+  render(<Toaster controller={controller} />)
+  const stack = screen.getByTestId("toaster")
+  expect(stack.className).toMatch(/\btop-\d+\b/)
+  expect(stack.className).not.toMatch(/\bbottom-/)
+  fireEvent.click(screen.getAllByRole("button", { name: "Dismiss" })[0])
+  expect(screen.queryByText("Queued")).toBeNull()
+  expect(undo).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: "Undo" }))
+  expect(undo).toHaveBeenCalledOnce()
+  expect(screen.queryByRole("status")).toBeNull()
+})
+
 it("accepts Enter only outside IME composition on the focused dialog", async () => {
   const { result } = renderHook(useConfirm, { wrapper: ConfirmProvider })
   let answer: Promise<boolean> | undefined

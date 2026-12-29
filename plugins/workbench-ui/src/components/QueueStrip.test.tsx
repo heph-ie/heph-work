@@ -82,6 +82,37 @@ function editBody(value: string) {
   })
 }
 
+it("uses the bare engine's display name for a queued follow-up", () => {
+  const agentProfileId = "engine-ws-Y29kZXg.ask"
+  const { stores } = setup({ ...item, agentProfileId })
+  act(() =>
+    stores.message.set(() => [
+      {
+        id: "notice",
+        threadId: "parent",
+        sequence: 1,
+        authorType: "system",
+        authorLabel: "system",
+        body: "Delegated",
+        createdAt: item.createdAt,
+        hopCount: 0,
+        notice: {
+          kind: "delegation_started",
+          taskId: "task",
+          childThreadId: item.threadId,
+          title: "Review",
+          targetAgentProfileId: agentProfileId,
+          targetAgentName: "codex",
+          isolation: "shared",
+        },
+      },
+    ]),
+  )
+  const queue = screen.getByRole("region", { name: "Queue" })
+  expect(queue.textContent).toContain("Codex")
+  expect(queue.textContent).not.toContain(agentProfileId)
+})
+
 it("expires a vanished edit and unlocks the next row without touching the composer", () => {
   const { stores, toast } = setup(item)
   const composer = screen.getByTestId("composer-input") as HTMLInputElement

@@ -23,6 +23,7 @@ interface UploadedAttachment {
 interface PendingSend {
   note: boolean
   text: string
+  activeTurnId?: string
 }
 
 interface DraftError {
@@ -63,6 +64,7 @@ export function useComposerDraft(
   workspaceId: string,
   threadId: string,
   draftMode: boolean,
+  activeTurnId?: string,
 ) {
   const { stores, client } = useApp()
   const daemon = useStore(stores.daemon)
@@ -190,18 +192,25 @@ export function useComposerDraft(
     [draft],
   )
 
-  // The first post may wait for its entire turn. Only a distinct, explicit
-  // pull note may run alongside it. Each attempt releases its own lock.
+  // The initial RPC may wait for the whole turn. Once the turn starts,
+  // allow a distinct follow-up, but serialize queue sends until acknowledged.
   function blocked(sends: PendingSend[], text: string) {
     return sends.some(
       (send) =>
-        send.note || noteTurn === undefined || send.text === text.trim(),
+        send.note ||
+        send.text === text.trim() ||
+        (noteTurn === undefined &&
+          (!activeTurnId || send.activeTurnId === activeTurnId)),
     )
   }
   function beginSend(text: string) {
     const sends = draft.sendInFlight
     if (blocked(sends.getSnapshot(), text)) return
-    const attempt = { text: text.trim(), note: noteTurn !== undefined }
+    const attempt = {
+      text: text.trim(),
+      note: noteTurn !== undefined,
+      activeTurnId,
+    }
     sends.set((current) => [...current, attempt])
     return () => {
       sends.set((current) => current.filter((send) => send !== attempt))
@@ -238,6 +247,11 @@ export function useComposerDraft(
       setBody(rawBody)
       setNoteTurn(noteTurn)
       setFileIds(fileIds)
+      if (contexts.length)
+        setContexts((current) => [
+          ...contexts,
+          ...current.filter((c) => !contexts.includes(c)),
+        ])
       setAttachments((current) => [
         ...attachments,
         ...current.filter((a) => !attachments.includes(a)),

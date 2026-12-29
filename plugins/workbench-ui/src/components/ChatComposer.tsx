@@ -243,6 +243,12 @@ export function ChatComposer({
   const activity = useThreadActivity(threadId)
   const [backgroundOpen, setBackgroundOpen] = useState(false)
   const worktrees = useStore(stores.worktree)
+  const turns = useStore(stores.turn)
+  const activeTurn = turns.find(
+    (turn) =>
+      turn.threadId === threadId &&
+      (turn.status === "running" || turn.status === "waiting_gate"),
+  )
 
   const {
     editorRef,
@@ -270,7 +276,7 @@ export function ChatComposer({
     takeRecoveredEdit,
     noteTurn,
     setNoteTurn,
-  } = useComposerDraft(workspaceId, threadId, draftMode)
+  } = useComposerDraft(workspaceId, threadId, draftMode, activeTurn?.id)
   const dragDepth = useRef(0)
   const [readingFiles, setReadingFiles] = useState(0)
   const [dragging, setDragging] = useState(false)
@@ -308,12 +314,6 @@ export function ChatComposer({
     readingFiles > 0 ||
     (!draftMode && attachments.some((a) => !a.artifactId))
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
-  const turns = useStore(stores.turn)
-  const activeTurn = turns.find(
-    (turn) =>
-      turn.threadId === threadId &&
-      (turn.status === "running" || turn.status === "waiting_gate"),
-  )
   const { stop, stopping, stopTitle, canStop } = useStopExecution(threadId)
   const showStop = !draftMode && !isSubagent && (canStop || stopping)
   const plainText = !staged && !attachments.length && !fileIds.size
@@ -576,7 +576,9 @@ export function ChatComposer({
       setBefore("")
       setFileIds(new Set())
       setAttachments((current) =>
-        current.filter((a) => !sentAttachments.includes(a) || a.contextId),
+        current.filter(
+          (a) => !sentAttachments.includes(a) || (command && a.contextId),
+        ),
       )
       if (command) {
         const result = await client.call<{
@@ -630,6 +632,8 @@ export function ChatComposer({
         stores.commandResult.set((items) => [...items, message])
         return
       }
+      if (contexts.length)
+        setContexts((current) => current.filter((c) => !contexts.includes(c)))
       if (!draftMode) {
         resetNote()
         const receipt = await client.call<{
@@ -652,12 +656,6 @@ export function ChatComposer({
           })
         if (visible && receipt?.outcome === "noted")
           toast.show({ title: t.notePending })
-      }
-      if (contexts.length) {
-        setContexts((current) => current.filter((c) => !contexts.includes(c)))
-        setAttachments((current) =>
-          current.filter((a) => !sentAttachments.includes(a)),
-        )
       }
       return true
     } catch (cause) {

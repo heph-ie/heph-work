@@ -86,6 +86,7 @@ export interface DaemonOptions {
   port: number
   /** Provider id → mock agent scenario flags (written into the overlay). */
   presets?: Record<string, PresetOverride>
+  acpConcurrency?: number
   extraOverlayPlugins?: Record<string, Record<string, unknown>>
 }
 
@@ -114,6 +115,9 @@ export function writeOverlay(opts: DaemonOptions): void {
   }
   plugins["@core/acp-runtime"] = {
     enabled: true,
+    ...(opts.acpConcurrency === undefined
+      ? {}
+      : { acpConcurrency: opts.acpConcurrency }),
     ...(Object.keys(overrides).length > 0
       ? { presetOverrides: overrides }
       : {}),

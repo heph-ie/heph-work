@@ -149,7 +149,7 @@ export function Toaster({
   return createPortal(
     <div
       aria-live="polite"
-      className="pointer-events-none fixed right-4 bottom-4 z-[70] flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2"
+      className="pointer-events-none fixed top-16 right-4 z-[70] flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2"
       data-testid="toaster"
     >
       {items.map((item) => {

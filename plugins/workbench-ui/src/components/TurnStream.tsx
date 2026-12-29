@@ -41,6 +41,7 @@ import { asRecord, firstNonEmpty } from "../lib/record.js"
 import { projectTimeline, type StreamEntry } from "../lib/stream-entries.js"
 import { type StreamBlock, streamSpacing } from "../lib/stream-spacing.js"
 import { projectTurnSegments } from "../lib/turn-segments.js"
+import { type AgentLabel, useAgentLabels } from "../lib/useAgentLabels.js"
 import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
@@ -631,6 +632,7 @@ const AssistantRow = memo(function AssistantRow({
   turnEvents,
   artifacts,
   agents,
+  agent,
   leadAgentId,
   isSubagent,
   worktreePath,
@@ -648,6 +650,7 @@ const AssistantRow = memo(function AssistantRow({
   turnEvents: readonly TurnEvent[]
   artifacts: readonly ArtifactRef[]
   agents: readonly AgentProfile[]
+  agent?: AgentLabel
   leadAgentId?: string
   isSubagent: boolean
   worktreePath?: string
@@ -677,7 +680,6 @@ const AssistantRow = memo(function AssistantRow({
   const id = message ? message.id : turn.id
   const createdAt = message ? message.createdAt : turn.createdAt
   const agentId = message?.agentProfileId ?? turn?.agentProfileId
-  const agent = agents.find((a) => a.id === agentId)
   const displayName = agent?.name ?? message?.authorLabel ?? agentId ?? ""
   const roleLabel = isSubagent
     ? t.subagent
@@ -1193,6 +1195,7 @@ export function TurnStream({
   }
 
   const agents = useStore(stores.agent)
+  const labels = useAgentLabels()
   const messages = useStore(
     stores.messagesByThreadId ??
       (stores.message as unknown as typeof stores.messagesByThreadId),
@@ -1291,9 +1294,8 @@ export function TurnStream({
         child.id,
         (tr) => tr.threadId,
       ).at(-1)
-      const childAgent = agents.find(
-        (a) =>
-          a.id === (childTurn?.agentProfileId ?? child.activeAgentProfileId),
+      const childAgent = labels.get(
+        childTurn?.agentProfileId ?? child.activeAgentProfileId ?? "",
       )
       return {
         threadId: child.id,
@@ -1307,7 +1309,7 @@ export function TurnStream({
         worktreePath: worktree?.path,
       }
     })
-  }, [threads, threadId, worktrees, turns, agents, t])
+  }, [threads, threadId, worktrees, turns, labels, t])
 
   const providers = useProviderSubagents(threadId)
   const eventCount = useMemo(
@@ -1414,8 +1416,7 @@ export function TurnStream({
                 chain={[
                   {
                     fromAgentId:
-                      agents.find((a) => a.id === source.agentProfileId)
-                        ?.providerId ??
+                      labels.get(source.agentProfileId ?? "")?.providerId ??
                       source.agentProfileId ??
                       "?",
                     fromLabel: source.authorLabel,
@@ -1434,6 +1435,9 @@ export function TurnStream({
               gates={gatesByTurn.get(turn?.id) ?? noEvents}
               markdownOptions={markdownOptions}
               agents={agents}
+              agent={labels.get(
+                message?.agentProfileId ?? turn?.agentProfileId ?? "",
+              )}
               artifacts={artifacts}
               channelId={channelId}
               isSubagent={isSubagent}

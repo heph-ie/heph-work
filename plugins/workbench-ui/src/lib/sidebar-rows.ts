@@ -57,7 +57,10 @@ export function sidebarRows(
       return latest.localeCompare(time) > 0 ? latest : time
     }, "")
     const visible = {
-      active: temporary || (!archived && (!run || !!target.pinnedAt)),
+      active:
+        temporary ||
+        (!archived &&
+          (!run || !!target.pinnedAt || summary.humanGateCount > 0)),
       archived,
       runs: run,
       needs: summary.humanGateCount > 0 || summary.status === "unseen_failed",
@@ -102,11 +105,7 @@ export function sidebarRows(
         .filter(
           (child) =>
             child.visible &&
-            (!root.archived || filter !== "active") &&
-            (!root.run ||
-              root.target.pinnedAt ||
-              root.temporary ||
-              filter !== "active"),
+            (filter !== "active" || (!root.archived && root.visible)),
         )
         .sort(compare)
       return { ...root, children }
