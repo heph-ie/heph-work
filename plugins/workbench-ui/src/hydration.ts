@@ -28,6 +28,8 @@ interface Snapshot {
   threads: Thread[]
   memberSessions: MemberSession[]
   messages: Message[]
+  messageDeliveries?: MessageDelivery[]
+  activeHolds?: ThreadRuntimeHold[]
   turns: Turn[]
   turnEvents: TurnEvent[]
   artifacts: ArtifactRef[]
@@ -81,7 +83,7 @@ export async function hydrateStores(
       !snapshot.daemonInstanceId
     )
       throw new Error("Invalid workbench snapshot")
-    await hydrateActivity(client, stores, snapshot.threads, current)
+    await hydrateActivity(client, stores, snapshot.threads, current, snapshot)
     if (!current()) return
     stores.workspace.set(() => Object.freeze(snapshot.workspaces))
     stores.agent.set(() => Object.freeze(snapshot.agentProfiles))
@@ -267,13 +269,14 @@ export function watchSynchronization(
   })
 }
 
-// Plugin state lives outside workbench.snapshot. Keep the socket fence open
-// across these reads and bound fan-out for workspaces with many old threads.
+// Only fetch activity missing from the snapshot. Later reads of supplied
+// collections would mix states from different event sequences.
 async function hydrateActivity(
   client: DaemonRpcClient,
   stores: WorkbenchStores,
   threads: readonly Thread[],
   current: () => boolean,
+  snapshot?: Snapshot,
 ) {
   async function list<T>(
     method: string,
@@ -288,10 +291,11 @@ async function hydrateActivity(
     }
   }
   const deliveries: MessageDelivery[][] = []
+  const workers = snapshot?.messageDeliveries ? 0 : Math.min(8, threads.length)
   let next = 0
   const [holds] = await Promise.all([
-    list<ThreadRuntimeHold>("acp.listActiveHolds", {}),
-    ...Array.from({ length: Math.min(8, threads.length) }, async () => {
+    snapshot?.activeHolds ?? list<ThreadRuntimeHold>("acp.listActiveHolds", {}),
+    ...Array.from({ length: workers }, async () => {
       while (current() && next < threads.length) {
         const i = next++
         deliveries[i] = await list<MessageDelivery>("delivery.list", {
@@ -302,5 +306,7 @@ async function hydrateActivity(
   ])
   if (!current()) return
   stores.activeHolds.set(() => holds.filter((h) => h.backgroundTaskCount > 0))
-  stores.messageDeliveries.set(() => deliveries.flat())
+  stores.messageDeliveries.set(
+    () => snapshot?.messageDeliveries ?? deliveries.flat(),
+  )
 }

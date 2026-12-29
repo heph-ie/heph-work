@@ -1,4 +1,6 @@
 import { z } from "zod"
+import type { MessageDelivery } from "./delivery.js"
+import type { Turn } from "./entities.js"
 
 export const AutomationIsolationSchema = z.enum(["shared", "worktree"])
 export type AutomationIsolation = z.infer<typeof AutomationIsolationSchema>
@@ -217,6 +219,46 @@ export const WorkTodoCreateSchema = z.strictObject({
 export type WorkTodoCreate = z.input<typeof WorkTodoCreateSchema>
 export const WorkTodoSchema = WorkTodoCreateSchema.extend(generated)
 export type WorkTodo = z.infer<typeof WorkTodoSchema>
+
+export type ExecutionBinding = Pick<
+  AutomationRun | WorkTodo,
+  "threadId" | "executionAgentId" | "executionMessageId" | "executionTurnId"
+>
+
+/** Reconcile records from one thread before trusting the transport outcome. */
+export function reconcileExecution(
+  { executionAgentId, executionMessageId, executionTurnId }: ExecutionBinding,
+  turns: Turn[],
+  deliveries: MessageDelivery[] = [],
+): { status: Turn["status"]; turn?: Turn; error?: string } | undefined {
+  if (!executionAgentId || (!executionTurnId && !executionMessageId)) return
+  // A steered turn was triggered by an earlier message.
+  const turn = turns.find(
+    (candidate) =>
+      candidate.agentProfileId === executionAgentId &&
+      (executionTurnId
+        ? candidate.id === executionTurnId
+        : candidate.triggerMessageId === executionMessageId),
+  )
+  if (turn && turn.status !== "queued") return { status: turn.status, turn }
+  if (!executionMessageId) return
+  const delivery = deliveries.find(
+    (candidate) =>
+      candidate.messageId === executionMessageId &&
+      candidate.agentProfileId === executionAgentId,
+  )
+  switch (delivery?.status) {
+    case "failed":
+      return { status: "failed", error: delivery.errorMessage }
+    case "cancelled":
+      return { status: "cancelled" }
+    case "queued":
+    case "claimed":
+    case "paused":
+      return { status: "queued" }
+  }
+}
+
 export const WorkTodoPatchSchema = WorkTodoCreateSchema.omit({
   workspaceId: true,
 })

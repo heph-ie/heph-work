@@ -11,6 +11,7 @@ interface Impact {
   activeTaskIds: string[]
   pendingGateIds: string[]
   queuedDeliveryIds: string[]
+  activeHoldIds?: string[]
   activeWriterThreadId: string | null
   modifiedPaths?: string[]
   untrackedPaths?: string[]
@@ -51,6 +52,13 @@ export function WorktreeRemovalDialog({
         tasks: "活跃任务",
         gates: "待审批",
         deliveries: "排队消息",
+        holds: "后台任务",
+        ignored: "已忽略文件",
+        gitLocked: "Git 工作树已锁定",
+        hiddenIndex: "Git 索引隐藏了文件变化",
+        ownershipChanged: "工作树已被替换",
+        setup: "工作树初始化中",
+        terminals: "终端运行中",
         dirty: "已修改文件",
         untracked: "未跟踪文件",
         unpushed: "未推送提交",
@@ -62,6 +70,13 @@ export function WorktreeRemovalDialog({
         tasks: "Active tasks",
         gates: "Pending gates",
         deliveries: "Queued deliveries",
+        holds: "Background tasks",
+        ignored: "Ignored files",
+        gitLocked: "Git worktree locked",
+        hiddenIndex: "Hidden Git index entries",
+        ownershipChanged: "Checkout replaced",
+        setup: "Worktree setup in progress",
+        terminals: "Open terminals",
         dirty: "Modified files",
         untracked: "Untracked files",
         unpushed: "Unpushed commits",
@@ -91,7 +106,10 @@ export function WorktreeRemovalDialog({
           )
           return
         }
-        await client.call("worktree.remove", { worktreeId: tree.id })
+        await client.call("worktree.remove", {
+          worktreeId: tree.id,
+          expectedThreadIds: impact.threadIds,
+        })
         stores.worktree.set((prev) => removeEntity(prev, tree.id))
       }
       onClose()
@@ -151,6 +169,7 @@ export function WorktreeRemovalDialog({
             tasks: impact.activeTaskIds,
             gates: impact.pendingGateIds,
             deliveries: impact.queuedDeliveryIds,
+            holds: impact.activeHoldIds ?? [],
           }
           return (
             <section

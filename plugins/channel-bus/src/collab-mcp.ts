@@ -140,7 +140,7 @@ export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
   thread_post_artifact:
     "Attach a structured artifact to the current thread and post a ledger link for it.",
   check_user_feedback:
-    "Non-blocking snapshot of mid-turn Live Steering notes submitted by the human, plus the number of queued follow-up messages.",
+    "Read human feedback and Lead relays by origin. Pass nextToken as continuationToken until complete. Join body fragments by UTF-8 byte textOffset before acting. No note resolves a gate.",
 }
 
 const nonblank = z.string().regex(/\S/, "must be a non-empty string")
@@ -216,7 +216,7 @@ const inputs = {
     uri: z.string().optional(),
     body: z.string().optional(),
   }),
-  check_user_feedback: z.object({}),
+  check_user_feedback: z.object({ continuationToken: z.uuid().optional() }),
 } satisfies Record<CollabToolName, z.ZodObject>
 
 export const COLLAB_TOOL_INPUT_SCHEMAS = Object.fromEntries(
@@ -233,10 +233,8 @@ function parseInput<T extends z.ZodObject>(schema: T, params: unknown) {
 }
 
 /**
- * Session-scoped collaboration identity resolved server-side from
- * persisted thread/agent rows (`isSubagent` is derived from
- * `thread.relationshipToParent === "subagent"`, never trusted from the
- * bridge). Active `turnId` is resolved dynamically per invocation.
+ * Server-resolved identity. A live turn keeps its issued role ceiling even
+ * when its thread becomes independent.
  */
 export interface CollabSessionContext {
   workspaceId: string
@@ -247,12 +245,23 @@ export interface CollabSessionContext {
   canDelegate?: boolean
 }
 
+export interface IssuedTurnRole {
+  isSubagent: boolean
+  canDelegate: boolean
+  handleId?: string
+}
+
 export interface CollabEnginePort {
   canDelegate?(threadId: string): boolean
+  turnRole?(turnId: string): IssuedTurnRole | undefined
   appendLedgerMessage(
     input: Parameters<HephStore["messages"]["append"]>[0],
   ): Promise<Message>
-  takeSteeringSnapshot(threadId: string, turnId: string): SteeringSnapshot
+  takeSteeringSnapshot(
+    threadId: string,
+    turnId: string,
+    continuationToken?: string,
+  ): SteeringSnapshot
   delegateTask(input: {
     parentThreadId: string
     parentTurnId?: string
@@ -289,6 +298,7 @@ export interface CollabEnginePort {
     taskId: string,
   ): {
     taskId: string
+    detachedAt?: string
     childThreadId: string
     status: DelegatedTaskStatus
     isolation: DelegatedTaskIsolation
@@ -306,7 +316,6 @@ export interface CollabEnginePort {
     childThreadId: string
     message: string
     mode?: "steer" | "queue" | "auto"
-    authorLabel?: string
   }): Promise<{
     status: "steered" | "queued" | "dispatched"
     childThreadId: string
@@ -327,7 +336,7 @@ export interface CollabEnginePort {
     options?: GateOption[]
     context?: unknown
   }): Promise<{
-    status: "answered" | "cancelled"
+    status: "answered" | "cancelled" | "detached"
     questionId: string
     answer?: string
     answeredBy?: "lead_agent" | "human"
@@ -567,14 +576,12 @@ async function taskSend(
     )
   }
 
-  const actor = deps.store.agents.get(ctx.agentProfileId)
   return deps.engine.sendToDelegatedTask({
     parentTurnId,
     parentThreadId: ctx.threadId,
     childThreadId,
     message,
     ...(mode !== undefined ? { mode } : {}),
-    ...(actor?.name !== undefined ? { authorLabel: actor.name } : {}),
   })
 }
 
@@ -875,9 +882,15 @@ async function postArtifact(
 function checkUserFeedback(
   deps: CollabMcpDeps,
   ctx: CollabSessionContext,
+  params: unknown,
 ): SteeringSnapshot {
   const turnId = requireActiveTurnId(ctx, "check_user_feedback")
-  return deps.engine.takeSteeringSnapshot(ctx.threadId, turnId)
+  const { continuationToken } = parseInput(inputs.check_user_feedback, params)
+  return deps.engine.takeSteeringSnapshot(
+    ctx.threadId,
+    turnId,
+    continuationToken,
+  )
 }
 
 /**
@@ -946,11 +959,18 @@ export function createCollabMcpHandlers(
     ask_parent: (ctx, params) => askParent(deps, ctx, params),
     ask_human_gate: (ctx, params) => askHumanGate(deps, ctx, params),
     thread_post_artifact: (ctx, params) => postArtifact(deps, ctx, params),
-    check_user_feedback: async (ctx, params) => {
-      parseInput(inputs.check_user_feedback, params)
-      return checkUserFeedback(deps, ctx)
-    },
+    check_user_feedback: async (ctx, params) =>
+      checkUserFeedback(deps, ctx, params),
   }
+}
+
+function sessionTools(caller: {
+  isSubagent: boolean
+  canDelegate?: boolean
+  detached?: boolean
+}) {
+  const tools = toolsForRole(caller.isSubagent, caller.canDelegate)
+  return caller.detached ? tools.filter((tool) => tool !== "ask_parent") : tools
 }
 
 export function collabPolicy(
@@ -962,10 +982,10 @@ export function collabPolicy(
     | "agentProfileId"
     | "isSubagent"
     | "permissionPolicy"
-  > & { canDelegate?: boolean },
+  > & { canDelegate?: boolean; detached?: boolean },
   mcpAttached: boolean,
 ) {
-  const core = toolsForRole(caller.isSubagent, caller.canDelegate)
+  const core = sessionTools(caller)
   const plugins = (deps.agentTools?.list() ?? []).filter((spec) =>
     eligible(spec, caller),
   )
@@ -984,10 +1004,8 @@ export function collabPolicy(
 }
 
 /**
- * Daemon-side dispatch for the `collab.invoke` RPC. Always derives
- * `isSubagent` from the persisted thread row (never trusts client input),
- * enforces the role-scoped tool whitelist, and resolves the active turn
- * dynamically from persisted turns.
+ * Intersect the authenticated bridge, running turn and current thread at
+ * discovery and invocation. A bridge flag can never grant additional tools.
  */
 export class CollabMcpRuntime {
   private readonly handlers: Record<CollabToolName, CollabToolHandler>
@@ -998,7 +1016,7 @@ export class CollabMcpRuntime {
 
   private readonly grants = new WeakMap<RegisteredAgentTool, Set<string>>()
 
-  private session(identity: BridgeIdentity) {
+  private session(identity: BridgeIdentity, discovery = false) {
     const thread = this.deps.store.threads.get(identity.threadId)
     if (!thread) {
       throw new Error(`thread ${identity.threadId} not found`)
@@ -1046,19 +1064,48 @@ export class CollabMcpRuntime {
     const worktree = thread.worktreeId
       ? this.deps.store.worktrees.get(thread.worktreeId)
       : undefined
+    const turn = this.activeTurn(identity)
+    const issued = turn && this.deps.engine.turnRole?.(turn.id)
+    // MCP discovery can occur inside session/new. Tool execution must wait
+    // for the owning handle, even if an older process has the same role.
+    if (
+      identity.handleId &&
+      identity.handleId !== issued?.handleId &&
+      !(discovery && issued && !issued.handleId)
+    )
+      throw new Error("This bridge does not own the current turn")
+    if (
+      (identity.isSubagent === true && !isSubagent && !issued?.isSubagent) ||
+      (issued &&
+        identity.isSubagent !== undefined &&
+        issued.isSubagent !== identity.isSubagent)
+    )
+      throw new Error(
+        `Stale or detached bridge is not allowed for ${isSubagent ? "subagent" : "lead"} role`,
+      )
+    const detached = !isSubagent && issued?.isSubagent === true
+    if (turn)
+      permissionPolicy = clampPermissionPolicy(
+        permissionPolicy,
+        this.deps.turnCeiling?.(turn.id) ?? "full_access",
+      )
     return {
       workspaceId: thread.workspaceId,
       channelId: thread.channelId,
       threadId: thread.id,
       agentProfileId: actor.id,
-      isSubagent,
-      canDelegate: this.deps.engine.canDelegate?.(thread.id) ?? !isSubagent,
+      isSubagent: isSubagent || detached,
+      detached,
+      canDelegate:
+        (issued?.canDelegate ?? true) &&
+        (this.deps.engine.canDelegate?.(thread.id) ?? !isSubagent),
+      ...(turn ? { turnId: turn.id } : {}),
       permissionPolicy,
       ...(worktree?.status === "active" ? { worktreePath: worktree.path } : {}),
     }
   }
 
-  private activeTurn(session: CollabSessionContext) {
+  private activeTurn(session: BridgeIdentity) {
     return this.deps.store.turns
       .listByThread(session.threadId)
       .findLast(
@@ -1069,13 +1116,7 @@ export class CollabMcpRuntime {
   }
 
   listTools(identity: BridgeIdentity) {
-    const session = this.session(identity)
-    const turn = this.activeTurn(session)
-    if (turn)
-      session.permissionPolicy = clampPermissionPolicy(
-        session.permissionPolicy,
-        this.deps.turnCeiling?.(turn.id) ?? "full_access",
-      )
+    const session = this.session(identity, true)
     const { core, plugins, instructions } = collabPolicy(
       this.deps,
       session,
@@ -1104,28 +1145,22 @@ export class CollabMcpRuntime {
     params: unknown,
   ): Promise<unknown> {
     const session = this.session(identity)
-    const activeTurn = this.activeTurn(session)
     if (COLLAB_TOOLS.includes(tool as CollabToolName)) {
-      if (
-        !toolsForRole(session.isSubagent, session.canDelegate).includes(
-          tool as CollabToolName,
-        )
-      ) {
+      if (tool === "ask_parent" && session.detached)
+        return { status: "detached" }
+      if (!sessionTools(session).includes(tool as CollabToolName)) {
         throw new Error(
           `collab tool "${tool}" is not allowed for ${session.isSubagent ? "subagent" : "lead"} role`,
         )
       }
-      return this.handlers[tool as CollabToolName](
-        { ...session, ...(activeTurn ? { turnId: activeTurn.id } : {}) },
-        params ?? {},
-      )
+      return this.handlers[tool as CollabToolName](session, params ?? {})
     }
     const spec = this.deps.agentTools?.get(tool)
     if (!spec) throw new Error(`unknown collab tool "${tool}"`)
     const start = Date.now()
     const controller = new AbortController()
     const { signal } = controller
-    const turnId = activeTurn?.id
+    const { turnId, permissionPolicy } = session
     const unsubscribe = this.deps.store.events.subscribe((event) => {
       if (
         event.type === "turn.completed" &&
@@ -1137,20 +1172,26 @@ export class CollabMcpRuntime {
     let approvedByGateId: string | undefined
     try {
       if (!turnId) throw new Error("plugin tools require an active turn")
-      const permissionPolicy = clampPermissionPolicy(
-        session.permissionPolicy,
-        this.deps.turnCeiling?.(turnId) ?? "full_access",
-      )
       const caller: AgentToolCallerContext = Object.freeze({
         ...session,
         permissionPolicy,
         turnId,
         signal,
       })
-      if (!eligible(spec, caller))
+      if (!eligible(spec, session))
         throw new Error(
           `tool ${tool} is not allowed for this role or permission policy`,
         )
+      const ensureCurrent = () => {
+        signal.throwIfAborted()
+        if (this.deps.agentTools?.get(tool) !== spec)
+          throw new Error("plugin tool unloaded")
+        const current = this.session(identity)
+        if (current.turnId !== turnId || !eligible(spec, current)) {
+          status = "denied"
+          throw new Error(`tool ${tool} is no longer allowed in this turn`)
+        }
+      }
       status = "error"
       const raw = params === undefined ? {} : params
       const input = spec.parseInput ? spec.parseInput(raw) : plainObject(raw)
@@ -1167,12 +1208,14 @@ export class CollabMcpRuntime {
         const key = JSON.stringify([
           session.threadId,
           session.agentProfileId,
+          session.isSubagent,
           tool,
         ])
         const grants = this.grants.get(spec)
         const confirm = spec.risk === "confirm" || !!summary
         const askWrite = spec.risk === "write" && permissionPolicy === "ask"
         if (confirm || (askWrite && !grants?.has(key))) {
+          ensureCurrent()
           const allowSessionOption = askWrite && !confirm
           const { outcome, gateId } =
             await this.deps.gates.requestPluginPermission(caller, {
@@ -1189,15 +1232,14 @@ export class CollabMcpRuntime {
           }
           approvedByGateId = gateId
           if (allowSessionOption && outcome === "approve_session") {
+            ensureCurrent()
             const allowed = this.grants.get(spec) ?? new Set<string>()
             allowed.add(key)
             this.grants.set(spec, allowed)
           }
         }
       }
-      signal.throwIfAborted()
-      if (this.deps.agentTools?.get(tool) !== spec)
-        throw new Error("plugin tool unloaded")
+      ensureCurrent()
       const output = prepared
         ? await prepared.execute()
         : await spec.handler(input, caller)
@@ -1244,15 +1286,19 @@ export class CollabMcpRuntime {
 type BridgeIdentity = Pick<
   CollabSessionContext,
   "threadId" | "agentProfileId"
-> & { isSubagent?: boolean }
+> & { isSubagent?: boolean; handleId?: string }
 
 function eligible(
   spec: RegisteredAgentTool,
-  caller: Pick<AgentToolCallerContext, "isSubagent" | "permissionPolicy">,
+  caller: Pick<AgentToolCallerContext, "isSubagent" | "permissionPolicy"> & {
+    detached?: boolean
+  },
 ) {
   const scope = spec.roleScope ?? "all"
   return (
-    (scope === "all" || scope === (caller.isSubagent ? "subagent" : "lead")) &&
+    (scope === "all" ||
+      (!caller.detached &&
+        scope === (caller.isSubagent ? "subagent" : "lead"))) &&
     (caller.permissionPolicy !== "readonly" || spec.risk === "read")
   )
 }
@@ -1277,14 +1323,14 @@ function redactedDetail(raw: unknown) {
 
 type BridgeSession = Pick<
   CollabSessionContext,
-  "threadId" | "agentProfileId" | "isSubagent"
+  "threadId" | "agentProfileId" | "isSubagent" | "canDelegate"
 >
 
 export interface CollabBridgeEnv {
   daemonUrl: string
   daemonToken?: string
   collabToken?: string
-  mintCollabToken?: (session: BridgeSession) => string
+  mintCollabToken?: (session: BridgeSession & { handleId: string }) => string
 }
 
 /** Absolute path of the compiled stdio bridge entry (same dist dir). */
@@ -1305,8 +1351,10 @@ export function collabMcpServerSpec(
   command: string
   args: string[]
   env: Record<string, string>
+  bindEnv?: (handleId: string) => Record<string, string>
 } {
-  const scopedToken = bridge.collabToken ?? bridge.mintCollabToken?.(session)
+  const mint =
+    bridge.collabToken === undefined ? bridge.mintCollabToken : undefined
   return {
     id: COLLAB_MCP_SERVER_ID,
     command: process.execPath,
@@ -1315,13 +1363,26 @@ export function collabMcpServerSpec(
       HEPH_THREAD_ID: session.threadId,
       HEPH_AGENT_PROFILE_ID: session.agentProfileId,
       HEPH_IS_SUBAGENT: session.isSubagent ? "1" : "0",
+      ...(session.isSubagent && session.canDelegate
+        ? { HEPH_CAN_DELEGATE: "1" }
+        : {}),
       HEPH_DAEMON_URL: bridge.daemonUrl,
-      ...(scopedToken === undefined
+      ...(!mint && bridge.collabToken === undefined
         ? { HEPH_TOKEN: bridge.daemonToken ?? "" }
         : {
             HEPH_COLLAB_ENDPOINT: `${bridge.daemonUrl}/api/collab`,
-            HEPH_COLLAB_TOKEN: scopedToken,
+            ...(bridge.collabToken !== undefined
+              ? { HEPH_COLLAB_TOKEN: bridge.collabToken }
+              : {}),
           }),
     },
+    ...(mint
+      ? {
+          bindEnv: (handleId: string) => ({
+            HEPH_COLLAB_HANDLE_ID: handleId,
+            HEPH_COLLAB_TOKEN: mint({ ...session, handleId }),
+          }),
+        }
+      : {}),
   }
 }

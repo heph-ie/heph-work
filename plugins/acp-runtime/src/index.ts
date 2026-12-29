@@ -2,7 +2,7 @@ import { HostToolsPolicySchema } from "@heph/protocol"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.rpc` / `ctx.http` are known on the host context.
 
-import { type ChildProcess, execFile } from "node:child_process"
+import { execFile } from "node:child_process"
 import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import path from "node:path"
 import { WorktreeService } from "@core/worktree"
@@ -170,34 +170,6 @@ export interface DescribeOptionsResult {
   error?: string
 }
 
-function cloneDescribeResult(
-  result: DescribeOptionsResult,
-): DescribeOptionsResult {
-  return {
-    ...result,
-    configOptions: result.configOptions.map((opt) => ({
-      ...opt,
-      options: opt.options.map((value) => ({ ...value })),
-    })),
-    modes: result.modes
-      ? {
-          ...result.modes,
-          availableModes: result.modes.availableModes.map((mode) => ({
-            ...mode,
-          })),
-        }
-      : null,
-    models: result.models
-      ? {
-          ...result.models,
-          availableModels: result.models.availableModels.map((model) => ({
-            ...model,
-          })),
-        }
-      : null,
-  }
-}
-
 function sameDirectory(a: string, b: string): boolean {
   const resolvedA = path.resolve(a)
   const resolvedB = path.resolve(b)
@@ -246,8 +218,8 @@ export class AcpRuntimeService extends Service {
     string,
     Promise<DescribeOptionsResult>
   >()
-  private readonly activeDescribeChildren = new Set<ChildProcess>()
-  private disposed = false
+  private readonly activeProbes = new Set<() => Promise<void>>()
+  private disposal?: Promise<void>
 
   constructor(ctx: Context, config: AcpRuntimeConfig = {}) {
     super(ctx, "acp")
@@ -311,12 +283,7 @@ export class AcpRuntimeService extends Service {
     this.registerSeams()
     // Reversible teardown: everything this service registered is
     // unwound when the owning fiber is disposed.
-    this.ctx.effect(
-      () => () => {
-        void this.dispose()
-      },
-      "acp.dispose",
-    )
+    this.ctx.effect(() => () => this.dispose(), "acp.dispose")
   }
 
   private settings() {
@@ -605,7 +572,7 @@ export class AcpRuntimeService extends Service {
     })
     this.ctx.rpc.register({
       method: "acp.listActiveHolds",
-      handler: () => this.pool.listActiveHolds(),
+      handler: () => this.listActiveHolds(),
     })
     // Frontend keepalive: refreshes the sweep protection window.
     this.ctx.rpc.register({
@@ -696,6 +663,18 @@ export class AcpRuntimeService extends Service {
     return this.pool.cancel(handleId)
   }
 
+  cancelThread(threadId: string): Promise<void> {
+    return this.pool.cancelThread(threadId)
+  }
+
+  disposeThread(threadId: string): Promise<void> {
+    return this.pool.disposeThread(threadId)
+  }
+
+  listActiveHolds() {
+    return this.pool.listActiveHolds()
+  }
+
   keepalive(handleId: string): boolean {
     return this.pool.keepalive(handleId)
   }
@@ -719,7 +698,7 @@ export class AcpRuntimeService extends Service {
     const cached = this.describeCache.get(cacheKey)
     if (cached) {
       if (now < cached.expiresAt) {
-        return cloneDescribeResult(cached.value)
+        return structuredClone(cached.value)
       }
       this.describeCache.delete(cacheKey)
     }
@@ -737,23 +716,23 @@ export class AcpRuntimeService extends Service {
         probedAt: Date.now(),
       }
       this.setDescribeCache(cacheKey, result)
-      return cloneDescribeResult(result)
+      return structuredClone(result)
     }
 
     const inflight = this.describeInflight.get(cacheKey)
     if (inflight) {
-      return inflight.then(cloneDescribeResult)
+      return structuredClone(await inflight)
     }
 
     const task = this.runDescribeProbe(input).then((result) => {
-      if (!this.disposed && this.describeInflight.get(cacheKey) === task) {
+      if (!this.disposal && this.describeInflight.get(cacheKey) === task) {
         this.setDescribeCache(cacheKey, result)
       }
       return result
     })
     this.describeInflight.set(cacheKey, task)
     try {
-      return cloneDescribeResult(await task)
+      return structuredClone(await task)
     } finally {
       if (this.describeInflight.get(cacheKey) === task) {
         this.describeInflight.delete(cacheKey)
@@ -764,7 +743,7 @@ export class AcpRuntimeService extends Service {
   private setDescribeCache(key: string, value: DescribeOptionsResult): void {
     this.describeCache.delete(key)
     this.describeCache.set(key, {
-      value: cloneDescribeResult(value),
+      value: structuredClone(value),
       expiresAt: Date.now() + DESCRIBE_OPTIONS_TTL_MS,
     })
     while (this.describeCache.size > DESCRIBE_OPTIONS_MAX_CACHE) {
@@ -804,7 +783,7 @@ export class AcpRuntimeService extends Service {
   private async runDescribeProbe(
     input: DescribeOptionsInput,
   ): Promise<DescribeOptionsResult> {
-    if (this.disposed) {
+    if (this.disposal) {
       return {
         providerId: input.providerId,
         available: false,
@@ -830,7 +809,7 @@ export class AcpRuntimeService extends Service {
         probedAt: Date.now(),
       }
     }
-    if (this.disposed) {
+    if (this.disposal) {
       return {
         providerId: input.providerId,
         available: false,
@@ -847,12 +826,7 @@ export class AcpRuntimeService extends Service {
         cwd: input.cwd ?? process.cwd(),
         modelId: input.modelId,
         timeoutMs: this.describeTimeoutMs,
-        onSpawn: (child) => {
-          this.activeDescribeChildren.add(child)
-        },
-        onCleanup: (child) => {
-          this.activeDescribeChildren.delete(child)
-        },
+        activeProbes: this.activeProbes,
       })
       return {
         providerId: input.providerId,
@@ -896,20 +870,15 @@ export class AcpRuntimeService extends Service {
     return this.pool.sweep()
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return
-    this.disposed = true
-    for (const child of this.activeDescribeChildren) {
-      try {
-        child.kill("SIGKILL")
-      } catch {
-        // Already exited.
-      }
-    }
-    this.activeDescribeChildren.clear()
+  dispose(): Promise<void> {
+    if (this.disposal) return this.disposal
+    this.disposal = Promise.all([
+      this.pool.disposeAll(),
+      ...Array.from(this.activeProbes, (close) => close()),
+    ]).then(() => {})
     this.describeCache.clear()
     this.describeInflight.clear()
-    await this.pool.disposeAll()
+    return this.disposal
   }
 }
 

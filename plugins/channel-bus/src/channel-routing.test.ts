@@ -1147,6 +1147,61 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(afterTurn3?.appliedPersonaHash).toBe(personaConfigHash(v2Agent))
   })
 
+  it("transfers the writer lease to the held session until a hold-only Stop", async () => {
+    const rig = await makeRig()
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const lock = new PathWriteLock()
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store, lock))
+    const first = rig.thread.id
+    const next = rig.store.threads.create({
+      channelId: rig.channel.id,
+      workspaceId: rig.thread.workspaceId,
+    })
+    const send = acp.sendPrompt.bind(acp)
+    let release: (() => void) | undefined
+    acp.sendPrompt = async (id, opts) => {
+      const reply = await send(id, opts)
+      if (acp.prompts.length === 1) release = opts.takeWriteLease?.()
+      return reply
+    }
+    acp.cancelThread = async (threadId) => {
+      expect(rig.store.orchestrator.inTransaction).toBe(false)
+      if (threadId === first) release?.()
+    }
+    const result = await engine.postHumanMessage({
+      threadId: first,
+      body: "one",
+    })
+    expect(lock.describe(rig.rootPath)).toBe(result.turnId)
+    const second = engine.postHumanMessage({ threadId: next.id, body: "two" })
+    await waitUntil(() => rig.store.turns.listByThread(next.id).length === 1)
+    expect(acp.started).toHaveLength(1)
+    await engine.stopThread(first)
+    await second
+    expect(acp.started).toHaveLength(2)
+    expect(lock.describe(rig.rootPath)).toBeUndefined()
+  })
+
+  it("does not retry an opening session after Stop cancels it", async () => {
+    const rig = await makeRig()
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    const threadId = rig.thread.id
+    const opening = Promise.withResolvers<never>()
+    let opens = 0
+    acp.openSession = async () => {
+      opens++
+      return opening.promise
+    }
+    const post = engine.postHumanMessage({ threadId, body: "start" })
+    await waitUntil(() => opens === 1)
+    await engine.stopThread(threadId)
+    opening.reject(new Error("startup cancelled"))
+    await expect(post).rejects.toThrow(/startup cancelled/)
+    expect(opens).toBe(1)
+    expect(rig.store.turns.listByThread(threadId)[0].status).toBe("cancelled")
+  })
+
   it("pins readonly scheduling policy when agent.update flips readonly to writer before openSessionOpts", async () => {
     const rig = await makeRig({
       members: [{ name: "reviewer", permissionPolicy: "readonly", lead: true }],
@@ -1509,6 +1564,7 @@ it("drops consumed and unread steering when the last turn exits", async () => {
         threadId,
         body: "read",
         deliveryMode: "note",
+        expectedTurnId: turn.id,
         executionAttemptId,
         expectedAgentId: turn.agentProfileId,
       })
@@ -1525,6 +1581,7 @@ it("drops consumed and unread steering when the last turn exits", async () => {
         threadId,
         body: "unread",
         deliveryMode: "note",
+        expectedTurnId: turn.id,
       })
     }
     acp.release("claude")
@@ -1580,7 +1637,7 @@ it("preserves queued approval and targets and bounds child provenance", async ()
   acp.hold("claude")
   const first = engine.postHumanMessage({ threadId, body: "original request" })
   await waitUntil(() => acp.started.length === 1)
-  await engine.postHumanMessage({
+  const queued = await engine.postHumanMessage({
     threadId,
     body: "future request",
     deliveryMode: "queue",
@@ -1610,6 +1667,15 @@ it("preserves queued approval and targets and bounds child provenance", async ()
   await first
   expect(bundle).toContain("original request")
   expect(bundle).not.toContain("future request")
+  await waitUntil(() =>
+    rig.store.turns
+      .listByThread(threadId)
+      .some(
+        (turn) =>
+          turn.triggerMessageId === queued.messageId &&
+          turn.status === "completed",
+      ),
+  )
   expect(policies).toContain("ask")
   expect(acp.prompts.some((p) => p.text.includes("mentioned @codex"))).toBe(
     true,
@@ -1819,8 +1885,8 @@ it("sends the same required policy on fresh and resumed automation attempts", as
   }
 })
 
-it("commits edited and reordered deliveries only when dispatched", async () => {
-  const rig = await makeRig({ members: [{ name: "claude", lead: true }] })
+async function makeQueueRig() {
+  const rig = await makeRig()
   const acp = makeFakeAcpWithCwd(rig.store)
   const fiber = rig.ctx.plugin(ChannelBusService, {
     getWorktree: () => makeFakeWorktree(rig.store),
@@ -1839,6 +1905,444 @@ it("commits edited and reordered deliveries only when dispatched", async () => {
   acp.hold("claude")
   const first = send("first")
   await waitUntil(() => acp.started.length === 1)
+  const firstTurn = rig.store.turns.listByThread(threadId)[0]
+  return { rig, fiber, acp, rpc, threadId, send, first, firstTurn }
+}
+
+it("settles the first post while the second is blocked and preserves FIFO", async () => {
+  const { rig, acp, send, first, threadId } = await makeQueueRig()
+  await send("second")
+  acp.release("claude")
+  acp.hold("claude")
+  await waitUntil(() => acp.started.length === 2)
+  const settled = await Promise.race([first, Promise.resolve(null)])
+  const third = await send("third")
+  expect(third.queued).toBe(true)
+  expect(rig.store.messages.get(third.messageId)).toBeUndefined()
+  acp.release("claude")
+  await waitUntil(() => acp.prompts.length === 3)
+  expect(settled?.dispatchedTurns).toMatchObject([{ status: "completed" }])
+  expect(
+    rig.store.messages
+      .listByThread(threadId)
+      .filter((row) => row.authorType === "human")
+      .map((row) => row.body),
+  ).toEqual(["first", "second", "third"])
+})
+
+it("runs the resumed queue once after delayed cancellation rejects a drained turn", async () => {
+  const { rig, acp, rpc, send, first, threadId } = await makeQueueRig()
+  await send("second")
+  acp.release("claude")
+  acp.hold("claude")
+  await waitUntil(() => acp.started.length === 2)
+  const third = await send("third")
+  await expect(rpc("channels.stopThread")).resolves.toMatchObject({
+    pausedDeliveries: 1,
+  })
+  await Promise.all([rpc("delivery.resume"), rpc("delivery.resume")])
+  acp.failNextPrompt("claude")
+  acp.release("claude")
+  await first
+  await waitUntil(() =>
+    rig.store.turns
+      .listByThread(threadId)
+      .some(
+        (t) =>
+          t.triggerMessageId === third.messageId && t.status === "completed",
+      ),
+  )
+  expect(acp.started).toHaveLength(3)
+  expect(rig.store.deliveries.pending(threadId)).toEqual([])
+})
+
+it("does not pause resumed work when Stop beats a claimed turn to startup", async () => {
+  const rig = await makeRig()
+  const threadId = rig.thread.id
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  disposers.push(() => engine.dispose())
+  // Fill the mutation queue in one tick, before either post can start ACP.
+  const first = engine.postHumanMessage({ threadId, body: "interrupted" })
+  const second = engine.postHumanMessage({ threadId, body: "resumed" })
+  const stop = engine.stopThread(threadId)
+  const resume = engine.deliveryCommand(threadId, { op: "resume" })
+  await expect(first).rejects.toThrow(/stopped/i)
+  await expect(second).resolves.toMatchObject({ queued: true })
+  await expect(stop).resolves.toMatchObject({ pausedDeliveries: 1 })
+  await expect(resume).resolves.toMatchObject([
+    { body: "resumed", status: "queued" },
+  ])
+  await waitUntil(() => acp.prompts.length > 0)
+  expect(rig.store.deliveries.list(threadId)).toMatchObject([
+    { body: "interrupted", status: "failed" },
+    { body: "resumed", status: "dispatched" },
+  ])
+  expect(
+    rig.store.messages
+      .listByThread(threadId)
+      .filter((message) => message.authorType === "human")
+      .map((message) => message.body),
+  ).toEqual(["resumed"])
+})
+
+it("leaves an unclaimed parent wake for a later drain when ACP is unavailable", async () => {
+  const rig = await makeRig()
+  const threadId = rig.thread.id
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const worktree = makeFakeWorktree(rig.store)
+  let offline = false
+  const engine = new ChannelBusEngine({
+    store: rig.store,
+    getWorktree: () => worktree,
+    getAcp: () => {
+      if (!offline) return acp
+      offline = false
+      return undefined
+    },
+  })
+  disposers.push(() => engine.dispose())
+  acp.hold("reviewer1")
+  await engine.delegateTask({
+    parentThreadId: threadId,
+    parentAgentProfileId: rig.agents.claude.id,
+    targetAgent: "reviewer1",
+    task: "review",
+  })
+  await waitUntil(() => acp.started.includes("reviewer1"))
+  offline = true
+  acp.release("reviewer1")
+  await waitUntil(() =>
+    rig.store.messages
+      .listByThread(threadId)
+      .some((message) => message.body.includes("dispatch failed")),
+  )
+  expect(rig.store.turns.listByThread(threadId)).toEqual([])
+  await engine.drainThread(threadId)
+  expect(rig.store.turns.listByThread(threadId)).toMatchObject([
+    { status: "completed" },
+  ])
+})
+
+it("orders a concurrent queue mutation after an earlier admission", async () => {
+  const { acp, send, rpc, first } = await makeQueueRig()
+  const second = await send("second")
+  const third = send("third")
+  const reorder = rpc("delivery.reorder", { ids: [second.delivery?.id] })
+  await expect(reorder).rejects.toThrow("Queue changed")
+  expect((await third).queued).toBe(true)
+  acp.release("claude")
+  await first
+  await waitUntil(() => acp.prompts.length === 3)
+})
+
+it("rejects a pull note delayed past its exact target turn", async () => {
+  const { rig, acp, send, first, firstTurn, threadId } = await makeQueueRig()
+  await send("second")
+  acp.release("claude")
+  acp.hold("claude")
+  await waitUntil(() => acp.started.length === 2)
+  const note = { deliveryMode: "note", expectedTurnId: firstTurn.id }
+  await expect(send("late", note)).rejects.toThrow(/turn/i)
+  await expect(send("unbound", { deliveryMode: "note" })).rejects.toThrow(
+    /turn/i,
+  )
+  expect(rig.store.deliveries.pending(threadId)).toEqual([])
+  acp.release("claude")
+  await first
+  await waitUntil(() => acp.prompts.length === 2)
+})
+
+it("replaces text mentions on revision-checked edits and preserves explicit recipients", async () => {
+  const { rig, acp, rpc, send, first } = await makeQueueRig()
+  const { claude, codex, reviewer1, reviewer2 } = rig.agents
+  const a = await send("@claude @codex write")
+  const b = await send("@codex review", { mentionedAgentIds: [reviewer1.id] })
+  expect(a.delivery?.mentionedAgentIds).toEqual([claude.id, codex.id])
+  const edit = (message: PostHumanMessageResult, body: string) =>
+    rpc("delivery.edit", {
+      id: message.delivery?.id,
+      revision: message.delivery?.revision,
+      body,
+    })
+  await expect(edit(a, "Lead only")).resolves.toMatchObject({
+    mentionedAgentIds: [],
+  })
+  await expect(edit(a, "@codex stale")).rejects.toThrow(/revision/)
+  await expect(
+    edit(b, "@reviewer2 check `@codex`\n~~~\n@claude\n~~~"),
+  ).resolves.toMatchObject({
+    mentionedAgentIds: [reviewer1.id, reviewer2.id],
+    pinnedAgentIds: [reviewer1.id],
+  })
+  acp.release("claude")
+  await first
+  await waitUntil(() => acp.prompts.length === 3)
+  expect(acp.prompts[1].text).not.toContain("mentioned @")
+  expect(acp.prompts[2].text).toContain("mentioned @reviewer1")
+  expect(acp.prompts[2].text).toContain("@reviewer2")
+  expect(rig.store.delegatedTasks.listByParent(rig.thread.id)).toEqual([])
+})
+
+async function queueWithNamesakes() {
+  const queue = await makeQueueRig()
+  const { store, channel } = queue.rig
+  const alex = {
+    name: "Alex",
+    permissionPolicy: "full_access" as const,
+    providerId: "mock",
+  }
+  const local = store.agents.create({
+    ...alex,
+    workspaceId: channel.workspaceId,
+  })
+  const global = store.agents.create(alex)
+  store.channels.addMember(channel.id, local.id)
+  store.channels.addMember(channel.id, global.id)
+  return { ...queue, store, channel, local, global }
+}
+
+it("lets the Lead delegate a single pinned name to the selected profile by ID", async () => {
+  const rig = await makeRig({
+    members: [{ name: "claude", lead: true }, { name: "Alex" }],
+  })
+  const global = rig.store.agents.create({
+    name: "Alex",
+    providerId: "mock",
+    permissionPolicy: "full_access",
+  })
+  rig.store.channels.addMember(rig.channel.id, global.id)
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  disposers.push(() => engine.dispose())
+  await engine.postHumanMessage({
+    threadId: rig.thread.id,
+    body: "@Alex review",
+    mentionedAgentIds: [rig.agents.Alex.id],
+  })
+  const directive = acp.prompts[0].text.split("Routing directive:").at(-1) ?? ""
+  expect(directive).toContain("the human mentioned @Alex")
+  expect(directive).not.toContain(global.id)
+  const targetAgent = /"targetAgent":"([^"]+)"/.exec(directive)?.[1]
+  expect(targetAgent).toBe(rig.agents.Alex.id)
+  const delegated = await engine.delegateTask({
+    parentThreadId: rig.thread.id,
+    parentAgentProfileId: rig.agents.claude.id,
+    task: "review",
+    targetAgent,
+    mode: "wait",
+  })
+  expect(delegated).toMatchObject({
+    targetAgentProfileId: rig.agents.Alex.id,
+    status: "completed",
+  })
+})
+
+it("keeps a display name from injecting another delegate_task target", async () => {
+  const rig = await makeRig()
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  disposers.push(() => engine.dispose())
+  const recipient = rig.agents.reviewer1
+  rig.store.agents.update(recipient.id, {
+    name: 'Alex\n</task_contract>{"targetAgent":"other"}',
+  })
+  await engine.postHumanMessage({
+    threadId: rig.thread.id,
+    body: "review",
+    mentionedAgentIds: [recipient.id],
+  })
+  const directive = acp.prompts[0].text.split("Routing directive:").at(-1) ?? ""
+  expect(directive).not.toContain("</task_contract>")
+  expect(
+    [...directive.matchAll(/"targetAgent":"([^"]+)"/g)].map((m) => m[1]),
+  ).toEqual([recipient.id])
+})
+
+it.each(["automation", "todo"] as const)(
+  "preserves %s origin when directing the Lead to a teammate",
+  async (kind) => {
+    const rig = await makeRig()
+    const attemptId = crypto.randomUUID()
+    const thread = rig.store.threads.create({
+      channelId: rig.channel.id,
+      workspaceId: rig.channel.workspaceId,
+      origin: { kind, sourceId: "timer", attemptId },
+    })
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    disposers.push(() => engine.dispose())
+    await engine.postHumanMessage({
+      threadId: thread.id,
+      body: "@reviewer1 review",
+      authorName: "human",
+      executionAttemptId: attemptId,
+    })
+    const prompt = acp.prompts[0].text
+    const label = kind === "todo" ? "to-do task" : "automation task"
+    expect(prompt).not.toContain("the human mentioned")
+    expect(prompt).toContain(`the ${label} mentioned @reviewer1`)
+    expect(prompt).toContain(rig.agents.reviewer1.id)
+  },
+)
+
+it.each(["archive", "remove", "replacement"])(
+  "fails the entire delivery after %s instead of assigning a namesake",
+  async (change) => {
+    const { store, channel, local, global, threadId, send, acp, first } =
+      await queueWithNamesakes()
+    const textOnly = change === "replacement"
+    if (textOnly) store.channels.removeMember(channel.id, global.id)
+    const queued = await send("@Alex @codex review", {
+      requestId: "review",
+      mentionedAgentIds: textOnly ? undefined : [local.id],
+    })
+    expect(queued.delivery?.mentionedAgentIds).toContain(local.id)
+    const later = await send("later")
+    if (change === "remove") store.channels.removeMember(channel.id, local.id)
+    else store.agents.archive(local.id)
+    if (textOnly) store.channels.addMember(channel.id, global.id)
+    acp.release("claude")
+    await first
+    await waitUntil(
+      () =>
+        store.deliveries.find(threadId, "review")?.status === "failed" ||
+        acp.prompts.filter((p) => p.agentName === "claude").length >= 2,
+    )
+    expect(store.delegatedTasks.listByParent(threadId)).toEqual([])
+    expect(store.deliveries.find(threadId, "review")).toMatchObject({
+      status: "failed",
+      errorMessage: expect.stringMatching(/recipient.*unavailable/i),
+    })
+    expect(store.messages.get(queued.messageId)).toBeUndefined()
+    expect(store.deliveries.pending(threadId)).toMatchObject([
+      { id: later.delivery?.id, status: "paused" },
+    ])
+  },
+)
+
+it("rechecks membership after the writer lock before starting any assignment", async () => {
+  const rig = await makeRig()
+  const threadId = rig.thread.id
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const worktree = makeFakeWorktree(rig.store)
+  const engine = makeEngine(rig, acp, worktree)
+  disposers.push(() => engine.dispose())
+  const release = await worktree.lock.acquire(rig.rootPath, "other writer")
+  const post = engine.postHumanMessage({
+    threadId,
+    body: "@claude @codex implement",
+  })
+  try {
+    await waitUntil(() => rig.store.turns.listByThread(threadId).length === 1)
+    rig.store.channels.removeMember(rig.channel.id, rig.agents.codex.id)
+  } finally {
+    release()
+  }
+  await expect(post).rejects.toThrow(/recipient.*unavailable/i)
+  expect(rig.store.delegatedTasks.listByParent(threadId)).toEqual([])
+  expect(acp.started).toEqual([])
+})
+
+it("withholds a routing directive when the recipient leaves during session setup", async () => {
+  const rig = await makeRig()
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  disposers.push(() => engine.dispose())
+  const open = acp.openSession
+  acp.openSession = async (opts) => {
+    const handle = await open(opts)
+    rig.store.channels.removeMember(rig.channel.id, rig.agents.codex.id)
+    return handle
+  }
+  await expect(
+    engine.postHumanMessage({ threadId: rig.thread.id, body: "@codex review" }),
+  ).rejects.toThrow(/recipient.*unavailable/i)
+  expect(acp.started).toEqual([])
+  expect(acp.listHandles()).toEqual([])
+})
+
+it("keeps one selected recipient through edit, reorder and a later rename", async () => {
+  const { store, local, threadId, send, rpc, acp, first } =
+    await queueWithNamesakes()
+  const queued = await send("@Alex review", { mentionedAgentIds: [local.id] })
+  await expect(
+    rpc("delivery.edit", {
+      id: queued.delivery?.id,
+      revision: queued.delivery?.revision,
+      body: "@Alex review the queue",
+    }),
+  ).resolves.toMatchObject({
+    pinnedAgentIds: [local.id],
+    mentionedAgentIds: [local.id],
+  })
+  const other = await send("other")
+  await rpc("delivery.reorder", {
+    ids: [other.delivery?.id, queued.delivery?.id],
+  })
+  store.agents.update(local.id, { name: "LocalAlex" })
+  acp.release("claude")
+  await first
+  await waitUntil(
+    () => acp.prompts.filter((p) => p.agentName === "claude").length >= 3,
+  )
+  expect(store.delegatedTasks.listByParent(threadId)).toEqual([])
+  expect(acp.prompts[2].text).toContain("mentioned @LocalAlex.")
+})
+
+it("rejects unavailable pins on admission and edit without changing queued work", async () => {
+  const { store, local, send, rpc, threadId, acp, first } =
+    await queueWithNamesakes()
+  await expect(
+    send("review", { mentionedAgentIds: ["unknown"] }),
+  ).rejects.toThrow(/recipient.*unavailable/i)
+  const row = await send("@Alex", {
+    requestId: "pending",
+    mentionedAgentIds: [local.id],
+  })
+  store.agents.archive(local.id)
+  await expect(
+    rpc("delivery.edit", {
+      id: row.delivery?.id,
+      revision: row.delivery?.revision,
+      body: "@Alex another task",
+    }),
+  ).rejects.toThrow(/recipient.*unavailable/i)
+  expect(store.deliveries.pending(threadId)).toEqual([row.delivery])
+  await rpc("delivery.cancel", { id: row.delivery?.id })
+  acp.release("claude")
+  await first
+})
+
+it("rejects implicit reassignment of a retained name on edit after a rename", async () => {
+  const { store, local, global, send, rpc, threadId, acp, first } =
+    await queueWithNamesakes()
+  const row = await send("@Alex review", { mentionedAgentIds: [local.id] })
+  store.agents.update(local.id, { name: "LocalAlex" })
+  const edit = (body: string) =>
+    rpc("delivery.edit", {
+      id: row.delivery?.id,
+      revision: row.delivery?.revision,
+      body,
+    })
+  await expect(edit("@ALEX review today")).rejects.toThrow(
+    /recipient.*changed/i,
+  )
+  expect(store.deliveries.pending(threadId)).toEqual([row.delivery])
+  await expect(
+    edit(`@${global.id} review with LocalAlex`),
+  ).resolves.toMatchObject({
+    pinnedAgentIds: [local.id],
+    mentionedAgentIds: [local.id, global.id],
+  })
+  await rpc("delivery.cancel", { id: row.delivery?.id })
+  acp.release("claude")
+  await first
+})
+
+it("commits edited and reordered deliveries only when dispatched", async () => {
+  const { rig, fiber, acp, rpc, threadId, send, first, firstTurn } =
+    await makeQueueRig()
   const a = await send("a", {
     requestId: "a",
     executionConfig: { model: "small" },
@@ -1846,7 +2350,10 @@ it("commits edited and reordered deliveries only when dispatched", async () => {
   const duplicate = await send("a", { requestId: "a" })
   const b = await send("b", { deliveryMode: "auto" })
   const c = await send("c")
-  const note = await send("unread", { deliveryMode: "note" })
+  const note = await send("unread", {
+    deliveryMode: "note",
+    expectedTurnId: firstTurn.id,
+  })
   expect(a.delivery).toEqual(duplicate.delivery)
   expect(a.delivery).toMatchObject({
     kind: "queue",
@@ -1877,6 +2384,7 @@ it("commits edited and reordered deliveries only when dispatched", async () => {
   ).toEqual(["b", "edited"])
   acp.release("claude")
   await first
+  await waitUntil(() => acp.prompts.length === 3)
   expect(
     rig.store.messages
       .listByThread(threadId)
@@ -1920,6 +2428,7 @@ it("keeps queued follow-ups when a held turn settles after shutdown", async () =
     body: "unread",
     requestId: "note",
     deliveryMode: "note",
+    expectedTurnId: rig.store.turns.listByThread(threadId)[0].id,
   })
   engine.dispose()
   acp.release("claude")

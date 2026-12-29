@@ -484,14 +484,20 @@ it("rechecks dirty state and serializes reviewed removals", async () => {
   fireEvent.click(confirm())
   await screen.findByText(/Removal blocked/)
   expect(confirm().disabled).toBe(true)
-  expect(call).not.toHaveBeenCalledWith("worktree.remove", { worktreeId: "c" })
+  expect(call).not.toHaveBeenCalledWith(
+    "worktree.remove",
+    expect.objectContaining({ worktreeId: "c" }),
+  )
   fireEvent.click(screen.getByRole("button", { name: en.cancel }))
   for (const id of ["a", "b"]) {
     fireEvent.click(remove(id))
     await screen.findByTestId(`worktree-confirm-${id}`)
     fireEvent.click(confirm())
     await waitFor(() =>
-      expect(call).toHaveBeenCalledWith("worktree.remove", { worktreeId: id }),
+      expect(call).toHaveBeenCalledWith("worktree.remove", {
+        worktreeId: id,
+        expectedThreadIds: [],
+      }),
     )
     expect(confirm().disabled).toBe(true)
     await act(async () => pending.get(id)?.resolve({}))

@@ -4,8 +4,9 @@ import { KeyedSerialExecutor } from "@heph/node-kit"
 import {
   defineHostPlugin,
   type ExecutionPost,
-  type GateHook,
   type HephHostContext,
+  inspectExecution,
+  requireExecutionAgent,
   workspaceRoot,
 } from "@heph/plugin-sdk/host"
 import {
@@ -16,7 +17,6 @@ import {
   type AutomationRun,
   type AutomationRunPatch,
   assertAutomationExecution,
-  type Turn,
 } from "@heph/protocol"
 import { z } from "zod"
 import { registerAutomationTools } from "./agent-tools.js"
@@ -126,13 +126,12 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     })
     try {
       if (trigger === "schedule" && item.precheckCmd?.trim()) {
-        const error = await precheck(
-          item.precheckCmd,
-          await workspaceRoot(ctx, item.workspaceId),
-          launchSignal,
-        )
+        const cwd = await workspaceRoot(ctx, item.workspaceId)
+        await requireExecutionAgent(ctx, item.workspaceId, item.agentProfileId)
+        const error = await precheck(item.precheckCmd, cwd, launchSignal)
         if (error) return finishRun(row, "skipped_precheck", error)
       }
+      await requireExecutionAgent(ctx, item.workspaceId, item.agentProfileId)
       if (item.action === "enqueue_todo") {
         launchSignal.throwIfAborted()
         const unavailable = "Enable heph.todos to enqueue tasks"
@@ -198,7 +197,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       attemptId?: string
       post?: ExecutionPost
       error?: string
-      failedTurn?: { id: string; error: string }
       startup?: boolean
     } = {},
   ) {
@@ -209,50 +207,58 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         { threadId },
       )
       if (
-        row?.executionPhase !== "running" ||
+        !row ||
+        (row.executionPhase !== "running" &&
+          row.executionPhase !== "dispatching") ||
         (options.attemptId && row.executionAttemptId !== options.attemptId)
       )
         return
-      if (options.error !== undefined)
-        return finishRun(row, "failed", options.error)
-      const { post } = options
-      const turns = await call<Turn[]>("turn.listByThread", { threadId })
-      // Steering binds an existing turn whose trigger predates this message.
-      const turnId = post?.turnId ?? row.executionTurnId
-      const turn = turns.find(
-        (t) =>
-          t.agentProfileId === row.executionAgentId &&
-          (turnId
-            ? t.id === turnId
-            : t.triggerMessageId === row.executionMessageId),
-      )
+      const state = await inspectExecution(ctx, row, options.post?.turnId)
+      if (!state) {
+        if (options.error !== undefined)
+          return finishRun(row, "failed", options.error)
+        if (options.startup)
+          return finishRun(row, "failed", "Daemon stopped during execution")
+        if (options.post?.outcome === "dispatched")
+          return finishRun(
+            row,
+            "failed",
+            "No matching turn for dispatched message",
+          )
+        return
+      }
+      const { status, turn } = state
+      const executionTurnId = turn?.id ?? row.executionTurnId
       if (
-        turn?.status === "completed" ||
-        turn?.status === "failed" ||
-        turn?.status === "cancelled"
+        status === "completed" ||
+        status === "failed" ||
+        status === "cancelled"
       ) {
         return finishRun(
           {
             ...row,
-            executionTurnId: turn.id,
-            model: turn.tokenUsage?.modelId ?? row.model,
+            executionTurnId,
+            model: turn?.tokenUsage?.modelId ?? row.model,
           },
-          turn.status,
-          options.failedTurn?.id === turn.id
-            ? options.failedTurn.error
-            : undefined,
+          status,
+          status === "failed" ? (state.error ?? options.error) : undefined,
         )
       }
-      if (options.startup)
-        return finishRun(row, "failed", "Daemon stopped during execution")
-      if (post?.outcome === "dispatched" && !turn)
-        return finishRun(
-          row,
-          "failed",
-          "No matching turn for dispatched message",
-        )
-      if (turn && !row.executionTurnId)
-        await updateRun(row.id, { executionTurnId: turn.id })
+      // A paused delivery can still be resumed or discarded by the user.
+      const next = status === "queued" ? "queued" : "running"
+      const executionPhase = next === "queued" ? "dispatching" : "running"
+      if (
+        row.status !== next ||
+        row.executionPhase !== executionPhase ||
+        row.executionTurnId !== executionTurnId
+      ) {
+        const updated = await updateRun(row.id, {
+          status: next,
+          executionPhase,
+          executionTurnId,
+        })
+        if (row.status !== next) await summary(updated)
+      }
     })
   }
   function monitor(row: AutomationRun, posted: Promise<ExecutionPost>) {
@@ -264,24 +270,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         (err) => inspect(threadId, { attemptId, error: reason(err) }),
       )
       .catch(report)
-  }
-  const onEvent: GateHook = (event) => {
-    const type: string = event.type
-    if (!["turn.completed", "turn.failed", "turn.cancelled"].includes(type))
-      return
-    const payload = event.payload as {
-      turn?: Turn
-      threadId?: string
-      error?: string
-    }
-    const id = payload.turn?.threadId ?? payload.threadId
-    if (id)
-      return inspect(id, {
-        failedTurn:
-          payload.turn && payload.error
-            ? { id: payload.turn.id, error: payload.error }
-            : undefined,
-      })
   }
 
   rpc("automations.capabilities", () => ({
@@ -314,6 +302,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   async function create(input: unknown) {
     const data = AutomationCreateSchema.parse(input)
     assertAutomationExecution(data)
+    await requireExecutionAgent(ctx, data.workspaceId, data.agentProfileId)
     return arm(
       await call<Automation>("automations.store.create", {
         ...data,
@@ -339,6 +328,12 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       if (expected) await verify(expected)
       const item = expected ?? (await get(id))
       const merged = { ...item, ...data }
+      if (data.agentProfileId || data.enabled)
+        await requireExecutionAgent(
+          ctx,
+          item.workspaceId,
+          merged.agentProfileId,
+        )
       assertAutomationExecution({
         action: merged.action,
         model: merged.model ?? undefined,
@@ -379,14 +374,15 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       return run(item, "manual")
     },
   })
-  // The current kernel forwards only gate events. Also recover terminal turns
-  // after daemon restarts and when an event was missed.
   async function reconcile() {
     const active = await call<AutomationRun[]>("automations.store.listRuns", {
       active: true,
     })
     for (const item of active)
-      if (item.threadId) await inspect(item.threadId).catch(report)
+      if (item.threadId && !launching.has(item.executionAttemptId ?? ""))
+        await inspect(item.threadId, {
+          attemptId: item.executionAttemptId,
+        }).catch(report)
   }
   async function tick() {
     for (const item of schedules.values()) {
@@ -415,8 +411,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       report(err)
     }
   }
-  // A daemon exit during setup leaves no turn to finish these claims.
-  // Release their slots without replaying potentially non-idempotent work.
+  // Recovery never replays a launch. Dispatch may already have committed.
   for (const row of await call<AutomationRun[]>("automations.store.listRuns", {
     active: true,
   })) {
@@ -425,8 +420,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       !row.executionAttemptId ||
       !row.executionMessageId ||
       !row.executionAgentId ||
-      row.executionPhase !== "running" ||
-      row.status !== "running"
+      (row.executionPhase !== "running" && row.executionPhase !== "dispatching")
     )
       await finishRun(row, "failed", "Daemon stopped before launch")
     else
@@ -435,7 +429,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         startup: true,
       })
   }
-  const unsubscribe = ctx.gates.registerHook(onEvent)
   let polling = false
   const poll = setInterval(() => {
     if (polling) return
@@ -452,6 +445,5 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     clearInterval(poll)
     controller.abort()
     schedules.clear()
-    unsubscribe()
   }
 })

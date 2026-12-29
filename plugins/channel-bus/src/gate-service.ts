@@ -176,10 +176,18 @@ export class GateService {
     if (actor !== "human") {
       throw new Error("only a human actor may resolve a decision gate")
     }
-    const resolved = this.store.gates.resolve(gateId, resolution, "human")
+    // The ACP observer can only resume the writer once its notice is durable.
+    return this.store.orchestrator.transaction(() => {
+      const resolved = this.store.gates.resolve(gateId, resolution, "human")
+      this.appendResolution(resolved)
+      return resolved
+    })
+  }
+
+  private appendResolution(resolved: DecisionGate): void {
     const decision =
-      resolution && typeof resolution === "object"
-        ? (resolution as Record<string, unknown>)
+      resolved.resolution && typeof resolved.resolution === "object"
+        ? (resolved.resolution as Record<string, unknown>)
         : {}
     const choice = decision.outcome
     const outcome =
@@ -212,7 +220,6 @@ export class GateService {
       authorLabel: "human",
       body: `Gate ${resolved.id} (${resolved.kind}) resolved: ${outcome}`,
     })
-    return resolved
   }
 
   /** Cancels a pending gate; blocked `awaitResolution` callers reject. */

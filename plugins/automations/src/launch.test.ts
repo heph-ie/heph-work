@@ -7,6 +7,7 @@ import type { Automation } from "@heph/protocol"
 import { expect, it, vi } from "vitest"
 import { launch } from "./launch.js"
 
+const attemptId = "26859312-6ced-440f-b684-b4798b7b8855"
 const automation: Automation = {
   id: "auto",
   action: "run_thread",
@@ -43,7 +44,7 @@ function fixture(create: () => Promise<unknown>) {
   })
   const ctx = { rpc: { dispatch } } as unknown as HephHostContext
   const start = () =>
-    launch(ctx, automation, record, new AbortController().signal, "attempt")
+    launch(ctx, automation, record, new AbortController().signal, attemptId)
   return { start, dispatch, record, turn }
 }
 
@@ -62,7 +63,7 @@ it("records a shared-root note for a non-Git directory before posting", async ()
     expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "t",
       body: automation.prompt,
-      executionAttemptId: "attempt",
+      executionAttemptId: attemptId,
       expectedAgentId: "a",
     })
     turn.resolve({ dispatchedTurns: [] })

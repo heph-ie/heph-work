@@ -285,7 +285,7 @@ export function selectHistoryBudgeted(
 }
 
 export interface DelegationBundleInput {
-  ownerRequest: string
+  ownerRequest?: string
   taskContract: {
     task: string
     targetAgentName: string
@@ -320,11 +320,14 @@ export function renderDelegationBundle(input: DelegationBundleInput): string {
   }
   contractLines.push(`task: ${sanitizeUntrustedText(contract.task)}`)
 
-  const sections: string[] = [
-    header,
-    `<owner_request>\n${sanitizeUntrustedText(input.ownerRequest)}\n</owner_request>`,
+  const sections = [header]
+  if (input.ownerRequest)
+    sections.push(
+      `<owner_request>\n${sanitizeUntrustedText(input.ownerRequest)}\n</owner_request>`,
+    )
+  sections.push(
     `<task_contract>\n${contractLines.join("\n")}\n</task_contract>`,
-  ]
+  )
 
   if (input.leadRelayNote?.trim()) {
     sections.push(

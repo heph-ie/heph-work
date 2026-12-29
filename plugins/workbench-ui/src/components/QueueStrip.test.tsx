@@ -11,6 +11,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
 import { en } from "../i18n/en.js"
+import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
 import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
@@ -50,20 +51,26 @@ function setup(...rows: MessageDelivery[]) {
     async (_method: string, _params: unknown): Promise<unknown> => ({}),
   )
   const toast = createToastController()
-  render(
+  const view = (threadId: string) => (
     <AppProvider
       stores={stores}
       toast={toast}
       client={{ call } as unknown as DaemonRpcClient}
     >
       <ChatComposer
-        threadId="thread"
+        threadId={threadId}
         memberAgentIds={["agent"]}
         workspaceId="ws"
       />
-    </AppProvider>,
+    </AppProvider>
   )
-  return { stores, call, toast }
+  const { rerender } = render(view("thread"))
+  return {
+    stores,
+    call,
+    toast,
+    switchThread: (id: string) => rerender(view(id)),
+  }
 }
 function button(name: string) {
   return screen.getByRole("button", { name })
@@ -238,6 +245,137 @@ it("reconciles a rejected edit before the dispatch event arrives", async () => {
     "late edit",
   )
 })
+
+function startNote(stores: ReturnType<typeof createWorkbenchStores>) {
+  const turn = {
+    id: "turn",
+    threadId: "thread",
+    memberSessionId: "session",
+    agentProfileId: "agent",
+    triggerMessageId: "m",
+    triggerSequence: 1,
+    status: "running" as const,
+    handedOff: false,
+    createdAt: item.createdAt,
+  }
+  act(() => stores.turn.set(() => [turn]))
+  const editor = screen.getByTestId("composer-input") as HTMLInputElement
+  fireEvent.change(editor, { target: { value: "note for first turn" } })
+  fireEvent.click(screen.getByRole("combobox", { name: en.delivery }))
+  fireEvent.click(screen.getByRole("option", { name: /Send note/ }))
+  return { turn, editor }
+}
+
+it("keeps an expired note blocked when a message is inserted into its thread", async () => {
+  const { stores, call } = setup()
+  const { turn, editor } = startNote(stores)
+  act(() => stores.turn.set(() => [{ ...turn, id: "next" }]))
+  act(() => dispatchInsertComposerQuote("quoted text", "thread"))
+  expect(editor.value).toBe("note for first turn\nquoted text")
+  await act(async () => fireEvent.keyDown(editor, { key: "Enter" }))
+  expect(call).not.toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.anything(),
+  )
+  fireEvent.click(button(en.queueRequeue))
+  await act(async () => fireEvent.click(button(en.queueMessage)))
+  expect(call).toHaveBeenCalledWith("channels.postHumanMessage", {
+    threadId: "thread",
+    body: "note for first turn\nquoted text",
+    deliveryMode: "queue",
+  })
+})
+
+it.each(["active", "expired", "expired in another thread"])(
+  "keeps a racing queue edit separate from a note (%s)",
+  async (state) => {
+    const { stores, call, switchThread } = setup(item)
+    const expired = state !== "active"
+    const away = state === "expired in another thread"
+    fireEvent.click(button(en.queueEdit))
+    fireEvent.change(screen.getByRole("textbox", { name: en.queueEdit }), {
+      target: { value: "recovered edit" },
+    })
+    const save = Promise.withResolvers<unknown>()
+    call.mockReturnValueOnce(save.promise)
+    fireEvent.click(button(en.save))
+    const { turn, editor } = startNote(stores)
+    if (expired) act(() => stores.turn.set(() => [{ ...turn, id: "next" }]))
+    if (away) switchThread("other")
+    act(() => stores.messageDeliveries.set(() => [{ ...item, revision: 3 }]))
+    await act(async () => save.reject(new Error("stale edit")))
+    if (away) {
+      expect(editor.value).toBe("")
+      expect(screen.queryByText("recovered edit")).toBeNull()
+      switchThread("thread")
+    }
+    expect(editor.value).toBe("note for first turn")
+    expect(screen.getByText("recovered edit")).toBeTruthy()
+    expect((button("Restore queue edit") as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    if (expired) {
+      await act(async () => fireEvent.keyDown(editor, { key: "Enter" }))
+      expect(call).not.toHaveBeenCalledWith(
+        "channels.postHumanMessage",
+        expect.anything(),
+      )
+      fireEvent.click(button(en.queueRequeue))
+      expect((button("Restore queue edit") as HTMLButtonElement).disabled).toBe(
+        true,
+      )
+    }
+    await act(async () => fireEvent.click(screen.getByTestId("composer-send")))
+    expect(call).toHaveBeenCalledWith("channels.postHumanMessage", {
+      threadId: "thread",
+      body: "note for first turn",
+      ...(expired
+        ? { deliveryMode: "queue" }
+        : { deliveryMode: "note", expectedTurnId: "turn" }),
+    })
+    fireEvent.click(button("Restore queue edit"))
+    expect(editor.value).toBe("recovered edit")
+  },
+)
+
+it.each([true, false])(
+  "restores a rejected note with its original turn until explicitly promoted (retyped %s)",
+  async (retyped) => {
+    const { stores, call } = setup()
+    const { turn, editor } = startNote(stores)
+    const request = Promise.withResolvers<unknown>()
+    call.mockReturnValueOnce(request.promise)
+    fireEvent.click(screen.getByTestId("composer-send"))
+    act(() => stores.turn.set(() => [{ ...turn, id: "next" }]))
+    if (retyped)
+      fireEvent.change(editor, { target: { value: "note for first turn" } })
+    await act(async () => request.reject(new Error("No matching active turn")))
+    expect(editor.value).toBe("note for first turn")
+    fireEvent.keyDown(editor, { key: "Enter" })
+    expect(
+      call.mock.calls.filter(
+        ([method]) => method === "channels.postHumanMessage",
+      ),
+    ).toEqual([
+      [
+        "channels.postHumanMessage",
+        {
+          threadId: "thread",
+          body: "note for first turn",
+          deliveryMode: "note",
+          expectedTurnId: "turn",
+        },
+      ],
+    ])
+    fireEvent.click(button(en.queueRequeue))
+    await act(async () => fireEvent.click(button(en.queueMessage)))
+    expect(call).toHaveBeenCalledWith("channels.postHumanMessage", {
+      threadId: "thread",
+      body: "note for first turn",
+      deliveryMode: "queue",
+    })
+  },
+)
 
 it("does not duplicate a successful edit dispatched while saving", async () => {
   const { call, toast, stores } = setup(item)

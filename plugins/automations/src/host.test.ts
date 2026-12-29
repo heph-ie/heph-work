@@ -1,11 +1,9 @@
 import type {
   AgentToolCallerContext,
   AgentToolSpec,
-  GateHook,
   HephHostContext,
   RpcMethodSpec,
 } from "@heph/plugin-sdk/host"
-import type { StoreDomainEvent } from "@heph/protocol"
 import { afterEach, expect, it, vi } from "vitest"
 import host from "./host.js"
 import { precheck } from "./schedule.js"
@@ -33,27 +31,28 @@ async function setup(
   available = true,
   existingRuns: Row[] = [],
   existingTurns: Row[] = [],
+  deliveries: Record<string, unknown>[] = [],
 ) {
   const createTodo = vi.fn(async () => ({ id: "task" }))
   const methods = new Map<string, RpcMethodSpec>()
-  let hook: GateHook
   let count = 0
   const runs: Row[] = existingRuns,
     items: Row[] = existingRuns.length
       ? [{ id: "auto", ...automation, enabled: false }]
       : []
   const turns = new Map<string, string>()
+  const agents = [
+    { id: "reviewer", workspaceId: "w" },
+    { id: "a", workspaceId: "w" },
+    { id: "archived", workspaceId: "w", archivedAt: "2026-12-01" },
+    { id: "foreign", workspaceId: "other" },
+  ]
   const dispatch = vi.fn(
     async (method: string, input: Record<string, unknown> = {}) => {
-      if (method === "agent.list")
-        return [
-          { id: "reviewer", workspaceId: "w" },
-          { id: "a", workspaceId: "w" },
-          { id: "archived", workspaceId: "w", archivedAt: "2026-12-01" },
-          { id: "foreign", workspaceId: "other" },
-        ]
+      if (method === "agent.list") return agents
       if (method === "todos.create") return createTodo()
       if (method === "workspace.resolveRoot") return { rootPath: process.cwd() }
+      if (method === "delivery.list") return deliveries
       if (method === "channels.postHumanMessage") {
         turns.set(String(input.threadId), "running")
         return {
@@ -96,7 +95,9 @@ async function setup(
             .slice(0, input.limit as number)
         case "findRunningByThread":
           return rows.find(
-            (r) => r.threadId === input.threadId && r.status === "running",
+            (r) =>
+              r.threadId === input.threadId &&
+              (r.status === "running" || r.status === "queued"),
           )
         case "create":
         case "createRun": {
@@ -132,25 +133,13 @@ async function setup(
       has: (method: string) => available && method === "todos.create",
       register: (spec: RpcMethodSpec) => methods.set(spec.method, spec),
     },
-    gates: {
-      registerHook: (fn: GateHook) => {
-        hook = fn
-        return () => {}
-      },
-    },
     logger: vi.fn(),
   } as unknown as HephHostContext)
   cleanups.add(close)
   const call = async (method: string, input: unknown = {}) =>
     (await methods.get(method)?.handler(input)) as Row
-  const emit = (threadId: unknown, type: string, status?: string) => {
-    turns.set(String(threadId), status ?? type.slice(5))
-    return hook({
-      type,
-      payload: { turn: { threadId, status } },
-    } as StoreDomainEvent)
-  }
   return {
+    agents,
     tools,
     findTool(name: string) {
       const tool = tools.get(name)
@@ -159,7 +148,6 @@ async function setup(
     },
     createTodo,
     call,
-    emit,
     close,
     dispatch,
     turns,
@@ -234,6 +222,21 @@ it.each([0, 9])(
         )
   },
 )
+it("blocks the scheduled shell precheck when its agent was archived after scheduling", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+  vi.setSystemTime(new Date("2026-12-01T01:00:59Z"))
+  const { call, agents, runs, dispatch } = await setup()
+  await call("automations.create", { ...automation, precheckCmd: "exit 9" })
+  agents[1].archivedAt = "2026-12-01T01:00:59Z"
+  await vi.advanceTimersByTimeAsync(1000)
+  await vi.waitFor(() => expect(runs[0].finishedAt).toBeDefined())
+  expect(runs[0]).toMatchObject({
+    status: "failed",
+    error: expect.stringMatching(/active agent/),
+  })
+  expect(dispatch).not.toHaveBeenCalledWith("channel.create", expect.anything())
+})
+
 it("times out a stalled precheck", async () => {
   vi.useFakeTimers()
   const result = precheck(
@@ -245,9 +248,11 @@ it("times out a stalled precheck", async () => {
   await expect(result).resolves.toContain("timed out")
 })
 it("manual override bypasses the precheck, persists the launch, and preserves latest status across overlapping runs", async () => {
-  const { call, emit, items, runs, dispatch } = await setup()
+  vi.useFakeTimers()
+  const { call, turns, items, runs, dispatch } = await setup()
   const { id } = await call("automations.create", {
     ...automation,
+    enabled: false,
     model: "small",
     configOptions: { effort: "low" },
     precheckCmd: "exit 1",
@@ -286,8 +291,10 @@ it("manual override bypasses the precheck, persists the launch, and preserves la
     }),
   })
   const second = await call("automations.runNow", { id })
-  await emit(second.threadId, "turn.failed")
-  await emit(first.threadId, "turn.completed", "completed")
+  turns.set(String(second.threadId), "failed")
+  await vi.advanceTimersByTimeAsync(3000)
+  turns.set(String(first.threadId), "completed")
+  await vi.advanceTimersByTimeAsync(3000)
   expect(runs[0]).toMatchObject({
     status: "completed",
     finishedAt: expect.any(String),
@@ -431,47 +438,156 @@ it.each([
   },
 )
 
-it("only reconciles the exact dispatched message and agent after restart", async () => {
-  const { runs } = await setup(
+const activeRun = {
+  id: "run",
+  automationId: "auto",
+  status: "running",
+  executionPhase: "running",
+  threadId: "thread",
+  executionAttemptId: "attempt",
+  executionMessageId: "attempt",
+  executionAgentId: "a",
+}
+
+it.each(["running", "dispatching"])(
+  "reconciles the exact message and agent after restart while %s",
+  async (executionPhase) => {
+    const { runs } = await setup(
+      true,
+      [{ ...activeRun, executionPhase }],
+      [
+        {
+          id: "unrelated",
+          agentProfileId: "a",
+          triggerMessageId: "other",
+          status: "failed",
+        },
+        {
+          id: "wrong-agent",
+          agentProfileId: "b",
+          triggerMessageId: "attempt",
+          status: "failed",
+        },
+        {
+          id: "matched",
+          agentProfileId: "a",
+          triggerMessageId: "attempt",
+          status: "completed",
+        },
+      ],
+    )
+    expect(runs[0]).toMatchObject({
+      status: "completed",
+      executionTurnId: "matched",
+    })
+  },
+)
+
+it.each(["cancelled", "failed"])(
+  "keeps paused work queued after restart and settles a later %s delivery",
+  async (status) => {
+    vi.useFakeTimers()
+    const delivery = {
+      messageId: "attempt",
+      agentProfileId: "a",
+      status: "paused",
+      errorMessage: "",
+    }
+    const { runs, items, dispatch } = await setup(
+      true,
+      [{ ...activeRun, executionPhase: "dispatching" }],
+      [],
+      [
+        { ...delivery, messageId: "other", status: "failed" },
+        { ...delivery, agentProfileId: "other", status: "failed" },
+        delivery,
+      ],
+    )
+    expect(runs[0].status).toBe("queued")
+    expect(items[0].lastStatus).toBe("queued")
+    expect(runs[0].finishedAt).toBeUndefined()
+    delivery.status = status
+    if (status === "failed") delivery.errorMessage = "Agent archived"
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(runs[0]).toMatchObject({ status, finishedAt: expect.any(String) })
+    if (status === "failed") expect(runs[0].error).toBe("Agent archived")
+    expect(items[0].lastStatus).toBe(status)
+    expect(dispatch).not.toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.anything(),
+    )
+  },
+)
+
+it("follows a resumed queue through a live turn to completion without replay", async () => {
+  vi.useFakeTimers()
+  const delivery = {
+    messageId: "attempt",
+    agentProfileId: "a",
+    status: "paused",
+  }
+  const turns: Row[] = []
+  const { runs, items, dispatch } = await setup(
     true,
-    [
-      {
-        id: "run",
-        automationId: "auto",
-        status: "running",
-        executionPhase: "running",
-        threadId: "thread",
-        executionAttemptId: "attempt",
-        executionMessageId: "attempt",
-        executionAgentId: "a",
-      },
-    ],
-    [
-      {
-        id: "unrelated",
-        agentProfileId: "a",
-        triggerMessageId: "other",
-        status: "failed",
-      },
-      {
-        id: "wrong-agent",
-        agentProfileId: "b",
-        triggerMessageId: "attempt",
-        status: "failed",
-      },
-      {
-        id: "matched",
-        agentProfileId: "a",
-        triggerMessageId: "attempt",
-        status: "completed",
-      },
-    ],
+    [{ ...activeRun, status: "queued" }],
+    turns,
+    [delivery],
   )
-  expect(runs[0]).toMatchObject({
-    status: "completed",
-    executionTurnId: "matched",
+  expect(runs[0].status).toBe("queued")
+  delivery.status = "claimed"
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(runs[0].status).toBe("queued")
+  turns.push({
+    id: "resumed",
+    agentProfileId: "a",
+    triggerMessageId: "attempt",
+    status: "running",
   })
+  delivery.status = "dispatched"
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(runs[0]).toMatchObject({
+    status: "running",
+    executionTurnId: "resumed",
+  })
+  expect(items[0].lastStatus).toBe("running")
+  turns[0].status = "completed"
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(runs[0].status).toBe("completed")
+  expect(dispatch).not.toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.anything(),
+  )
 })
+
+it.each([0, 3000])(
+  "retains committed cancellation when ACP rejects after %i ms",
+  async (delay) => {
+    vi.useFakeTimers()
+    const { call, runs, dispatch, turns } = await setup()
+    const { id } = await call("automations.create", {
+      ...automation,
+      enabled: false,
+    })
+    const pending = Promise.withResolvers<never>()
+    const original = dispatch.getMockImplementation()
+    if (!original) throw new Error("Missing dispatch")
+    dispatch.mockImplementation((method, input) =>
+      method === "channels.postHumanMessage"
+        ? pending.promise
+        : original(method, input),
+    )
+    const run = await call("automations.runNow", { id })
+    turns.set(String(run.threadId), "cancelled")
+    await vi.advanceTimersByTimeAsync(delay)
+    pending.reject(new Error("ACP session stopped"))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(runs[0]).toMatchObject({
+      status: "cancelled",
+      executionTurnId: "turn",
+    })
+    expect(runs[0].error).toBeUndefined()
+  },
+)
 
 const caller: AgentToolCallerContext = {
   workspaceId: "w",
@@ -544,7 +660,11 @@ it("exposes only lead automation tools and previews a scoped cron creation", asy
     precheckCmd: request.precheckCommand,
     enabled: true,
   })
-  await call("automations.create", { ...automation, workspaceId: "other" })
+  await call("automations.create", {
+    ...automation,
+    workspaceId: "other",
+    agentProfileId: "foreign",
+  })
   const rows = await findTool("automation_list").handler({}, caller)
   expect(rows).toEqual([result])
   expect(rows).toEqual([
@@ -572,6 +692,7 @@ it("checks workspace for both confirmation and execution even if approval is ski
   const { id } = await call("automations.create", {
     ...automation,
     workspaceId: "other",
+    agentProfileId: "foreign",
   })
   for (const [name, input] of [
     ["automation_update", { id, patch: { enabled: false } }],
@@ -588,6 +709,18 @@ it("checks workspace for both confirmation and execution even if approval is ski
   }
   expect(items[0].enabled).toBe(true)
   expect(runs).toHaveLength(0)
+})
+
+it("rechecks an agent archived while automation approval was pending", async () => {
+  const { findTool, agents, items } = await setup()
+  const approval = await findTool("automation_create").prepare?.(
+    request,
+    caller,
+  )
+  if (!approval) throw new Error("Missing approval")
+  agents[0].archivedAt = "2026-12-01"
+  await expect(approval.execute()).rejects.toThrow(/active agent/)
+  expect(items).toHaveLength(0)
 })
 
 it("reviews model, options and fast schedules, then lists overrides without secrets", async () => {

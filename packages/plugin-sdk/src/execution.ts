@@ -67,8 +67,14 @@ interface LaunchIds {
   note?: string
 }
 
+const launchOrigin = z.object({
+  kind: z.enum(["todo", "automation"]),
+  sourceId: z.string().min(1),
+  attemptId: z.uuid(),
+})
+
 interface LaunchRequest extends ExecutionRequest {
-  origin: import("@heph/protocol").ThreadOrigin
+  origin: Omit<z.infer<typeof launchOrigin>, "attemptId">
   workspaceId: string
   title: string
   isolation: AutomationIsolation
@@ -82,7 +88,8 @@ export async function launchIsolatedExecution(
   ctx: HephHostContext,
   input: LaunchRequest,
 ) {
-  const { workspaceId, title, agentProfileId, signal } = input
+  const { workspaceId, title, agentProfileId, signal, attemptId } = input
+  const origin = launchOrigin.parse({ ...input.origin, attemptId })
   const owned: [string, Record<string, string>][] = []
   async function create(kind: string, params: object) {
     signal.throwIfAborted()
@@ -97,7 +104,7 @@ export async function launchIsolatedExecution(
   }
   try {
     const channelId = await create("channel", {
-      origin: input.origin,
+      origin,
       workspaceId,
       kind: "dm",
       name: title,
@@ -105,7 +112,7 @@ export async function launchIsolatedExecution(
       memberAgentIds: [agentProfileId],
     })
     const threadId = await create("thread", {
-      origin: input.origin,
+      origin,
       workspaceId,
       channelId,
       title,
@@ -131,7 +138,9 @@ export async function launchIsolatedExecution(
     await input.record(ids)
     signal.throwIfAborted()
     // The RPC may stay open for the lifetime of the ACP turn.
-    return { posted: postExecutionMessage(ctx, { ...input, threadId }) }
+    return {
+      posted: postExecutionMessage(ctx, { ...input, threadId, attemptId }),
+    }
   } catch (error) {
     const failures: unknown[] = []
     for (const [method, params] of owned) {

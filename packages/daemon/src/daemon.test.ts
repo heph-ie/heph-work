@@ -390,6 +390,26 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
       payload: "live",
     })
     const other = createGraph(store, "/tmp/other")
+    for (const [id, owner] of [
+      [threadId, agent.id],
+      [other.threadId, store.agents.listByWorkspace(other.workspaceId)[0].id],
+    ]) {
+      store.deliveries.enqueue(id, {
+        kind: "queue",
+        requestId: "next",
+        body: "send later",
+      })
+      store.orchestrator.dispatch({
+        type: "acp.hold_changed",
+        hold: {
+          threadId: id,
+          agentProfileId: owner,
+          heldSince: "2026-12-29",
+          handleId: `held-${id}`,
+          backgroundTaskCount: 1,
+        },
+      })
+    }
     store.gates.raise({
       ...other,
       kind: "permission",
@@ -410,6 +430,8 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
       threads: [{ id: threadId }],
       memberSessions: [{ id: session.id }],
       messages: [{ id: message.id }],
+      messageDeliveries: [{ threadId, requestId: "next" }],
+      activeHolds: [{ threadId, backgroundTaskCount: 1 }],
       turns: [{ id: history.id }, { id: logged.id }, { id: active.id }],
       turnEvents: [{ id: thought.id }, { id: live.id }],
       artifacts: [{ id: artifact.id }],
@@ -1413,6 +1435,56 @@ describe("bundled profile assembly", () => {
     }
   })
 
+  it("keeps a claimed automation resumable across restart and honors discard without replay", async () => {
+    const dbPath = path.join(tmpDir("claimed-automation-"), "store.db")
+    const seed = openStore(dbPath)
+    const { workspaceId, threadId } = createGraph(seed)
+    const agentProfileId = seed.agents.listByWorkspace(workspaceId)[0].id
+    const item = seed.automations.create({
+      workspaceId,
+      agentProfileId,
+      isolation: "shared",
+      prompt: "inspect",
+      name: "inspect",
+      scheduleKind: "manual",
+      enabled: true,
+    })
+    const attemptId = crypto.randomUUID()
+    const run = seed.automationRuns.create({
+      workspaceId,
+      threadId,
+      automationId: item.id,
+      trigger: "manual",
+      status: "running",
+      executionPhase: "dispatching",
+      executionAgentId: agentProfileId,
+      executionAttemptId: attemptId,
+      executionMessageId: attemptId,
+    })
+    seed.deliveries.enqueue(threadId, {
+      kind: "queue",
+      requestId: attemptId,
+      messageId: attemptId,
+      agentProfileId,
+      body: item.prompt,
+    })
+    seed.deliveries.apply(threadId, { op: "claim" })
+    seed.db.close()
+
+    const first = await startBundled("web", dbPath)
+    expect(first.store.deliveries.find(threadId, attemptId)?.status).toBe(
+      "paused",
+    )
+    expect(first.store.automationRuns.get(run.id)?.status).toBe("queued")
+    await rpc(first, "delivery.discard", { threadId })
+    await first.stop()
+    const { store } = await startBundled("web", dbPath)
+    expect(store.automationRuns.get(run.id)?.status).toBe("cancelled")
+    expect(store.automations.get(item.id)?.lastStatus).toBe("cancelled")
+    expect(store.deliveries.list(threadId)).toHaveLength(1)
+    expect(store.turns.listByThread(threadId)).toEqual([])
+  })
+
   it("lists bundled metadata even when disabled at startup", async () => {
     const homeDir = tmpDir("profile-home-")
     const profilesDir = writeProfilesDir(
@@ -2372,6 +2444,7 @@ describe("@heph/daemon persona & membership RPCs", () => {
       deletedThreadId: child.id,
       deletedChildThreadIds: [],
       worktreeIds: [],
+      retainedWorktreeIds: [],
     })
     expect(daemon.store.threads.get(child.id)).toBeUndefined()
     expect(await rpc(daemon, "workspace.delete", { workspaceId })).toEqual({
@@ -3616,6 +3689,54 @@ describe("daily driver RPCs", () => {
       (await rpcCall(d, "message.search", { query: 123 })).error,
     ).toBeDefined()
   })
+  it("imports namesake providers under a neutral local agent and reuses it", async () => {
+    const { store, ctx } = await startTestDaemon()
+    const { id: workspaceId } = store.workspaces.create({
+      name: "demo",
+      rootPath: tmpDir("project-"),
+    })
+    const profile = { name: "codex", providerId: "codex" }
+    const global = store.agents.create({
+      ...profile,
+      permissionPolicy: "full_access",
+    })
+    const local = store.agents.create({
+      ...profile,
+      workspaceId,
+      systemPrompt: "Do other work",
+    })
+    const importSession = async (externalSessionId: string) => {
+      const { channelId, threadId } = (await ctx.rpc.dispatch(
+        "thread.importTranscript",
+        {
+          workspaceId,
+          title: "History",
+          providerId: "codex",
+          externalSessionId,
+          messages: [{ role: "assistant", body: "reply" }],
+        },
+      )) as { channelId: string; threadId: string }
+      const leadId = store.channels.get(channelId)?.leadAgentId ?? ""
+      expect(store.messages.listByThread(threadId)[0]?.agentProfileId).toBe(
+        leadId,
+      )
+      expect(
+        store.memberSessions.getByThreadAgent(threadId, leadId)?.acpSessionId,
+      ).toBe(externalSessionId)
+      return store.agents.get(leadId)
+    }
+    const first = await importSession("one")
+    expect(first).toMatchObject({
+      workspaceId,
+      providerId: "codex",
+      permissionPolicy: "ask",
+    })
+    expect(first?.systemPrompt).toBeUndefined()
+    expect([global.id, local.id]).not.toContain(first?.id)
+    expect(await importSession("two")).toEqual(first)
+    store.agents.update(local.id, { name: "z-local" })
+    expect(await importSession("three")).toEqual(global)
+  })
   it("blocks HTTP transcript imports and allows atomic imports via an authorized host", async () => {
     const pluginsDir = tmpDir("bundled-")
     const id = "heph.import-test"
@@ -3869,6 +3990,7 @@ describe("daemon ownership and capabilities", () => {
       threadId: "thread",
       agentProfileId: "agent",
       isSubagent: false,
+      handleId: "original",
     }
     const token = daemon.ctx.daemonEndpoint?.mintCollabToken?.(session)
     const body = { ...session, tool: "send", params: {} }
@@ -3899,6 +4021,8 @@ describe("daemon ownership and capabilities", () => {
       { threadId: "other" },
       { agentProfileId: "other" },
       { isSubagent: true },
+      { handleId: "replacement" },
+      { handleId: undefined },
     ])
       expect((await post(patch)).status).toBe(401)
     expect((await post({}, "rpc")).status).toBe(401)
@@ -3913,6 +4037,21 @@ describe("daemon ownership and capabilities", () => {
       handler: () => z.string().parse(1),
     })
     expect(await rpc(daemon, "test.void")).toBeNull()
+    daemon.ctx.rpc.register({
+      method: "test.validate",
+      inputSchema: z.object({
+        config: z.object({
+          model: z.string().min(1, "Choose a model"),
+        }),
+      }),
+      handler: () => null,
+    })
+    expect(
+      (await rpcCall(daemon, "test.validate", { config: { model: "" } })).error,
+    ).toMatchObject({
+      code: -32602,
+      message: expect.stringMatching(/config\.model.*Choose a model/),
+    })
     expect((await rpcCall(daemon, "test.invalid", 1)).error?.code).toBe(-32602)
     expect((await rpcCall(daemon, "test.invalid")).error?.code).toBe(-32603)
   })

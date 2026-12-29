@@ -3,7 +3,7 @@ import type {
   DecisionGate,
   NormalizedGateOption,
 } from "@heph/protocol"
-import { normalizeGateOption } from "@heph/protocol"
+import { acpPermissionOptions, normalizeGateOption } from "@heph/protocol"
 import { EmptyState } from "@heph/ui"
 import {
   Inbox,
@@ -18,13 +18,14 @@ import { useStore } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { formatRelativeTime } from "../lib/format.js"
 import { isImeCompositionKey } from "../lib/ime.js"
-import { upsertEntity } from "../lib/project-helpers.js"
+import { submitGate } from "../lib/submit-gate.js"
 import { selectThreadActivity } from "../lib/thread-activity.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { SegmentedControl } from "../primitives/SegmentedControl.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
+import { AcpPermissionActions } from "./AcpPermissionActions.js"
 import { SheetHeader } from "./SheetHeader.js"
 
 type InboxTab = "open" | "resolved"
@@ -376,6 +377,13 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       focused?.kind === "permission" ? extractPermissionDetails(focused) : null,
     [focused],
   )
+  const acp = useMemo(
+    () =>
+      focused?.kind === "permission"
+        ? acpPermissionOptions(focused.payload)
+        : undefined,
+    [focused],
+  )
 
   const canSubmitQuestion =
     focused?.kind === "question" &&
@@ -398,25 +406,14 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   const resolving = resolvingGateId !== null
 
   const submitResolution = useCallback(
-    async (gate: DecisionGate, resolution: Record<string, unknown>) => {
+    async (gate: DecisionGate, resolution: Record<string, unknown> | null) => {
       if (resolvingGateId !== null) {
         return
       }
       setResolvingGateId(gate.id)
       setResolveError(null)
       try {
-        const resolved = await client.call<DecisionGate>("gate.resolve", {
-          gateId: gate.id,
-          resolution,
-        })
-        if (
-          resolved &&
-          typeof resolved === "object" &&
-          "id" in resolved &&
-          "status" in resolved
-        ) {
-          stores.gate.set((prev) => upsertEntity(prev, resolved))
-        }
+        await submitGate({ client, stores, t }, gate, resolution)
         if (focusedIdRef.current === gate.id) {
           advanceAfterResolve(gate.id)
         }
@@ -429,7 +426,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         setResolvingGateId((prev) => (prev === gate.id ? null : prev))
       }
     },
-    [advanceAfterResolve, client, resolvingGateId, stores.gate, t.failed],
+    [advanceAfterResolve, client, resolvingGateId, stores, t],
   )
 
   const resolvePermission = useCallback(
@@ -541,7 +538,16 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       ) {
         if (focused.kind === "permission") {
           event.preventDefault()
-          void resolvePermission(focused, "approved")
+          if (!acp) {
+            void resolvePermission(focused, "approved")
+            return
+          }
+          const once = acp.filter((option) => option.kind === "allow_once")
+          if (once.length === 1)
+            void submitResolution(focused, {
+              outcome: once[0].kind,
+              optionId: once[0].optionId,
+            })
           return
         }
         if (focused.kind === "question" && canSubmitQuestion) {
@@ -555,6 +561,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       window.removeEventListener("keydown", onKey)
     }
   }, [
+    acp,
     canSubmitQuestion,
     filteredGates,
     focused,
@@ -564,6 +571,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     resolvePermission,
     resolveQuestion,
     resolving,
+    submitResolution,
     tab,
   ])
 
@@ -604,6 +612,12 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     const outcome = isRecord(gate.resolution)
       ? gate.resolution.outcome
       : undefined
+    if (outcome === "allow_once" || outcome === "allow_always") {
+      return { kind: "done", label: t.acpPermission[outcome] }
+    }
+    if (outcome === "reject_once" || outcome === "reject_always") {
+      return { kind: "failed", label: t.acpPermission[outcome] }
+    }
     if (outcome === "rejected") {
       return { kind: "failed", label: t.rejected }
     }
@@ -1112,25 +1126,27 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 </div>
               ) : null}
               <div className="flex flex-wrap items-center justify-end gap-2">
-                <input
-                  aria-label={t.decisionNotePlaceholder}
-                  className="h-9 min-w-[120px] flex-1 rounded-[var(--r-md)] bg-canvas px-3 text-[13px] text-ink-primary shadow-hairline outline-none placeholder:text-ink-placeholder focus:shadow-[0_0_0_1px_var(--accent-bg)]"
-                  data-testid="needs-you-note-input"
-                  onChange={(event) => setNote(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (isImeCompositionKey(event) && event.key === "Enter") {
-                      event.preventDefault()
+                {!acp && (
+                  <input
+                    aria-label={t.decisionNotePlaceholder}
+                    className="h-9 min-w-[120px] flex-1 rounded-[var(--r-md)] bg-canvas px-3 text-[13px] text-ink-primary shadow-hairline outline-none placeholder:text-ink-placeholder focus:shadow-[0_0_0_1px_var(--accent-bg)]"
+                    data-testid="needs-you-note-input"
+                    onChange={(event) => setNote(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (isImeCompositionKey(event) && event.key === "Enter") {
+                        event.preventDefault()
+                      }
+                    }}
+                    placeholder={
+                      focused.kind === "question" &&
+                      (focusedQuestion?.options.length ?? 0) === 0
+                        ? t.customAnswerPlaceholder
+                        : t.decisionNotePlaceholder
                     }
-                  }}
-                  placeholder={
-                    focused.kind === "question" &&
-                    (focusedQuestion?.options.length ?? 0) === 0
-                      ? t.customAnswerPlaceholder
-                      : t.decisionNotePlaceholder
-                  }
-                  type="text"
-                  value={note}
-                />
+                    type="text"
+                    value={note}
+                  />
+                )}
                 <Button
                   data-testid="needs-you-later"
                   disabled={resolving}
@@ -1140,7 +1156,14 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 >
                   {t.later}
                 </Button>
-                {focused.kind === "permission" ? (
+                {acp ? (
+                  <AcpPermissionActions
+                    options={acp}
+                    surface="needs-you"
+                    disabled={resolving}
+                    submit={(choice) => void submitResolution(focused, choice)}
+                  />
+                ) : focused.kind === "permission" ? (
                   <>
                     <Button
                       data-testid="needs-you-deny"

@@ -166,14 +166,23 @@ export class WorkspacesRepo {
 }
 
 export class AgentsRepo {
-  ensureEngine(workspaceId: string, providerId: string): AgentProfile {
+  ensureEngine(
+    workspaceId: string,
+    providerId: string,
+    permissionPolicy: AgentProfile["permissionPolicy"] = "readonly",
+  ): AgentProfile {
     return this.store.orchestrator.dispatch<AgentProfile>({
       type: "agent.ensureEngine",
       workspaceId,
       providerId,
+      permissionPolicy,
     }).value
   }
   constructor(private readonly store: HephStore) {}
+
+  requireAvailable(id: string, workspaceId: string): AgentProfile {
+    return this.store.orchestrator.requireAvailableAgent(id, workspaceId)
+  }
 
   create(input: {
     workspaceId?: string
@@ -982,6 +991,7 @@ export class WorktreesRepo {
     path: string
     branch: string
     baseRef?: string
+    checkoutIdentity?: string
   }): Worktree {
     return this.store.orchestrator.dispatch<Worktree>({
       type: "worktree.create",
@@ -1432,6 +1442,10 @@ abstract class AutomationTable<
       const previous = id === undefined ? undefined : this.get(id)
       if (id !== undefined && !previous)
         throw new Error(`${this.table} not found: ${id}`)
+      // A poll or post may complete after deletion has settled this run.
+      // Retries always create a new run.
+      if (previous && "automationId" in previous && previous.finishedAt)
+        return previous
       if (previous && "assigneeKind" in previous)
         values = workTodoBindingPatch(previous, values)
       const data: ReadRow = { ...previous, id: id ?? randomUUID() }
@@ -1570,8 +1584,9 @@ export class AutomationRunsRepo extends AutomationTable<AutomationRun> {
     return this.save(AutomationRunPatchSchema.parse(patch), id)
   }
   findRunningByThread(threadId: string): AutomationRun | undefined {
+    // A paused delivery holds its thread while the attempt waits for resume.
     return this.select(
-      "WHERE thread_id = ? AND status = 'running' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+      "WHERE thread_id = ? AND status IN ('queued', 'running') ORDER BY started_at DESC, rowid DESC LIMIT 1",
       threadId,
     )[0]
   }

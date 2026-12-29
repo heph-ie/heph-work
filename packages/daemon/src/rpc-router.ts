@@ -58,11 +58,19 @@ export class RpcRouter {
       return RpcResponseSchema.parse({ id, result: result ?? null })
     } catch (error) {
       if (error instanceof RpcInvalidParamsError) {
+        const issue = (
+          error.cause as {
+            issues?: { path: PropertyKey[]; message: string }[]
+          }
+        )?.issues?.[0]
+        const field = issue?.path.map(String).join(".")
         return RpcResponseSchema.parse({
           id,
           error: {
             code: ERROR_INVALID_PARAMS,
-            message: "params failed the method input schema",
+            message: issue
+              ? `${field || "params"}: ${issue.message}`
+              : error.message,
           },
         })
       }

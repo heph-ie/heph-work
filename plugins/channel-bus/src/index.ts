@@ -1,3 +1,4 @@
+export { blankMarkdownCode, extractMentions } from "@heph/protocol"
 export * from "./channel-service.js"
 export {
   COLLAB_MCP_SERVER_ID,
@@ -48,7 +49,6 @@ export {
   type StaleDelegationRecoveryResult,
 } from "./delegation-reactors.js"
 export { GateCancelledError, GateService } from "./gate-service.js"
-export { blankMarkdownCode, extractMentions } from "./mention-parser.js"
 export {
   clampPermissionPolicy,
   PermissionEscalationError,

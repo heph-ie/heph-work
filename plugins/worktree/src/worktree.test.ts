@@ -214,8 +214,328 @@ describe("@core/worktree", () => {
       queuedDeliveryIds: [delivery.id],
       blockers: expect.arrayContaining(["nested", "unpushed", "deliveries"]),
     })
+    await expect(h.ctx.worktree.removeWorktree(wt.id)).rejects.toThrow()
+    expect(existsSync(nested)).toBe(true)
+    h.ctx.store.deliveries.apply(h.threadId, { op: "cancel", id: delivery.id })
+    await expect(h.ctx.worktree.removeWorktree(wt.id)).rejects.toThrow(/nested/)
     await git(wt.path, ["worktree", "remove", nested])
-    await h.ctx.worktree.removeWorktree(wt.id)
+    await expect(h.ctx.worktree.removeWorktree(wt.id)).rejects.toThrow(
+      /unpushed/,
+    )
+    await h.ctx.worktree.removeWorktree(wt.id, { force: true })
+  })
+
+  it("retains a populated submodule even if the parent reports no changes", async () => {
+    const h = await setup()
+    const child = await initFixtureRepo(tmpDir("heph-local-child-"))
+    tmpFile(child, ".gitignore", "private.txt\n")
+    await git(child, ["add", ".gitignore"])
+    await git(child, ["commit", "-m", "ignore private data"])
+    const local = ["-c", "protocol.file.allow=always", "submodule"]
+    await git(h.repo, [...local, "add", child, "lib"])
+    await git(h.repo, ["commit", "-m", "add local submodule"])
+    const { rpc, worktree, store } = h.ctx
+    const wt = await worktree.createForThread({ ...h, repoPath: h.repo })
+    const inspect = () =>
+      rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id })
+    expect(await inspect()).toMatchObject({ canRemove: true })
+    await git(wt.path, [...local, "update", "--init", "lib"])
+    const file = tmpFile(wt.path, "lib/private.txt", "keep")
+    expect(await git(wt.path, ["status", "--porcelain"])).toBe("")
+    expect(await inspect()).toMatchObject({
+      canRemove: false,
+      blockers: expect.arrayContaining(["nested"]),
+    })
+    await expect(worktree.removeWorktree(wt.id)).rejects.toThrow(/nested/)
+    expect(store.threads.get(h.threadId)?.worktreeId).toBe(wt.id)
+    expect(readFileSync(file, "utf8")).toBe("keep")
+  })
+
+  it("blocks held writers, pending gates and a delivery added during review", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    const { store, rpc } = h.ctx
+    const remove = () => rpc.dispatch("worktree.remove", { worktreeId: wt.id })
+    const inspect = () =>
+      rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id })
+    const hold = (backgroundTaskCount: number) =>
+      store.orchestrator.dispatch({
+        type: "acp.hold_changed",
+        hold: {
+          threadId: h.threadId,
+          agentProfileId: store.agents.listByWorkspace(h.workspaceId)[0].id,
+          handleId: "writer",
+          backgroundTaskCount,
+          heldSince: "2026-12-29",
+        },
+      })
+    hold(2)
+    expect(await inspect()).toMatchObject({
+      activeHoldIds: ["writer"],
+      blockers: ["holds"],
+      canRemove: false,
+    })
+    await expect(remove()).rejects.toThrow(/hold/i)
+    hold(0)
+    const gate = store.gates.raise({
+      threadId: h.threadId,
+      workspaceId: h.workspaceId,
+      kind: "question",
+      title: "wait",
+      payload: {},
+    })
+    await expect(remove()).rejects.toThrow(/gate/i)
+    store.gates.cancel(gate.id)
+    expect(await inspect()).toMatchObject({ canRemove: true })
+    const pending = remove()
+    store.deliveries.enqueue(h.threadId, {
+      requestId: "late",
+      kind: "queue",
+      body: "work",
+    })
+    await expect(pending).rejects.toThrow(/delivery/)
+    expect(store.threads.get(h.threadId)?.worktreeId).toBe(wt.id)
+    expect(existsSync(wt.path)).toBe(true)
+  })
+
+  it("re-reads disk after review and never forces an outbox retry", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    const { rpc, store } = h.ctx
+    expect(
+      await rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id }),
+    ).toMatchObject({ canRemove: true })
+    const release = await h.ctx.locks.acquire(wt.path, "editing")
+    const removal = h.ctx.worktree.removeWorktree(wt.id)
+    const file = tmpFile(wt.path, "draft", "my version")
+    release()
+    await expect(removal).rejects.toThrow(/writer|untracked/)
+    expect(store.worktrees.get(wt.id)?.status).toBe("active")
+    store.worktrees.remove(wt.id)
+    await expect(
+      h.ctx.worktree.manager.handleEffect({
+        kind: "worktree.remove",
+        payload: { worktreeId: wt.id, path: wt.path },
+      }),
+    ).rejects.toThrow(/untracked|working tree/i)
+    expect(readFileSync(file, "utf8")).toBe("my version")
+  })
+
+  it.each(["--assume-unchanged", "--skip-worktree"])(
+    "preserves tracked edits hidden by %s during orphan cleanup",
+    async (flag) => {
+      const h = await setup()
+      const wt = await h.ctx.worktree.createForThread({
+        ...h,
+        repoPath: h.repo,
+      })
+      const { rpc, store, worktree } = h.ctx
+      await git(wt.path, ["update-index", flag, "src/app.ts"])
+      const file = tmpFile(wt.path, "src/app.ts", "private draft")
+      expect(await git(wt.path, ["status", "--porcelain"])).toBe("")
+      expect(
+        await rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id }),
+      ).toMatchObject({ canRemove: false, blockers: ["hiddenIndex"] })
+      store.sql("UPDATE threads SET worktree_id=NULL, repo_path=NULL").run()
+      await expect(
+        worktree.removeWorktree(wt.id, { orphanOnly: true }),
+      ).rejects.toThrow(/hiddenIndex/)
+      expect(readFileSync(file, "utf8")).toBe("private draft")
+      expect(store.worktrees.get(wt.id)?.status).toBe("active")
+    },
+  )
+
+  it("never removes a replacement checkout of the same repository", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    const { rpc, store, worktree } = h.ctx
+    const inspect = () =>
+      rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id })
+    expect(await inspect()).toMatchObject({ canRemove: true })
+    await git(h.repo, ["worktree", "move", wt.path, path.join(h.root, "old")])
+    await git(h.repo, ["worktree", "add", "--detach", wt.path, h.baseSha])
+    expect(await inspect()).toMatchObject({
+      canRemove: false,
+      blockers: ["ownershipChanged"],
+    })
+    await expect(
+      worktree.removeWorktree(wt.id, { force: true }),
+    ).rejects.toThrow(/ownership changed/)
+    store.worktrees.remove(wt.id)
+    await expect(
+      worktree.manager.handleEffect({
+        kind: "worktree.remove",
+        payload: { worktreeId: wt.id, path: wt.path },
+      }),
+    ).rejects.toThrow(/ownership changed/)
+    expect(existsSync(path.join(wt.path, ".git"))).toBe(true)
+  })
+
+  it("includes path-only forks and rejects a stale list of bound threads", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    const { rpc, store } = h.ctx
+    const thread = store.threads.get(h.threadId)
+    if (!thread) throw new Error("Missing test thread")
+    const fork = store.threads.create({
+      channelId: thread.channelId,
+      workspaceId: h.workspaceId,
+      parentThreadId: thread.id,
+      repoPath: wt.path,
+    })
+    const pending = store.deliveries.enqueue(fork.id, {
+      kind: "queue",
+      requestId: "fork",
+      body: "keep this work",
+    })
+    const remove = (expectedThreadIds: string[]) =>
+      rpc.dispatch("worktree.remove", { worktreeId: wt.id, expectedThreadIds })
+    expect(
+      await rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id }),
+    ).toMatchObject({
+      threadIds: expect.arrayContaining([thread.id, fork.id]),
+      queuedDeliveryIds: [pending.id],
+      canRemove: false,
+    })
+    await expect(remove([thread.id, fork.id])).rejects.toThrow(/delivery/)
+    store.deliveries.apply(fork.id, { op: "cancel", id: pending.id })
+    await expect(remove([thread.id])).rejects.toThrow(/bindings changed/)
+    expect(store.threads.get(fork.id)?.repoPath).toBe(wt.path)
+    await remove([thread.id, fork.id])
+    expect(store.threads.get(fork.id)).toMatchObject({
+      repoPath: h.root,
+      originCwd: wt.path,
+    })
+  })
+
+  it("keeps an orphan reviewable if settle creates an untracked file", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    tmpFile(
+      h.repo,
+      "heph.json",
+      JSON.stringify({
+        worktree: { settle: "echo preserved > draft" },
+      }),
+    )
+    const { store, worktree, rpc } = h.ctx
+    store.sql("UPDATE threads SET worktree_id=NULL, repo_path=NULL").run()
+    await expect(
+      worktree.removeWorktree(wt.id, { orphanOnly: true }),
+    ).rejects.toThrow(/untracked/)
+    expect(readFileSync(path.join(wt.path, "draft"), "utf8")).toBe(
+      "preserved\n",
+    )
+    expect(store.worktrees.get(wt.id)?.status).toBe("active")
+    expect(
+      await rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id }),
+    ).toMatchObject({ canRemove: false, blockers: ["untracked"] })
+  })
+
+  it("keeps the orphan visible when Git refuses a last-moment edit", async () => {
+    const h = await setup()
+    const { store, worktree, rpc } = h.ctx
+    const wt = await worktree.createForThread({ ...h, repoPath: h.repo })
+    store.threads.reparentFromWorktree(wt.id, h.workspaceId)
+    // Simulate an external editor after the final status read, before Git.
+    rpc.register({
+      method: "pty.list",
+      handler: () => {
+        if (store.worktrees.get(wt.id)?.status === "removed")
+          tmpFile(wt.path, "draft", "late edit")
+        return []
+      },
+    })
+    await expect(
+      worktree.removeWorktree(wt.id, { orphanOnly: true }),
+    ).rejects.toThrow(/modified|untracked/)
+    expect(readFileSync(path.join(wt.path, "draft"), "utf8")).toBe("late edit")
+    expect(store.worktrees.get(wt.id)?.status).toBe("active")
+    expect(
+      await rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id }),
+    ).toMatchObject({ canRemove: false, blockers: ["untracked"] })
+  })
+
+  it("blocks deletion while a terminal is open in a checkout subfolder", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    const { rpc, worktree } = h.ctx
+    const sessions = [
+      { ptyId: "sibling", cwd: h.repo },
+      { ptyId: "child", cwd: path.join(wt.path, "src") },
+    ]
+    rpc.register({ method: "pty.list", handler: () => sessions })
+    const inspect = () =>
+      rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id })
+    expect(await inspect()).toMatchObject({
+      canRemove: false,
+      blockers: ["terminals"],
+      activeTerminalIds: ["child"],
+    })
+    await expect(worktree.removeWorktree(wt.id)).rejects.toThrow(/terminals/)
+    sessions.pop()
+    expect(await inspect()).toMatchObject({ canRemove: true })
+    await worktree.removeWorktree(wt.id)
+  })
+
+  it("does not interrupt async checkout setup for an automatic removal", async () => {
+    const h = await setup()
+    tmpFile(
+      h.repo,
+      "heph.json",
+      JSON.stringify({
+        worktree: { setup: "sleep 30", setupPolicy: "async" },
+      }),
+    )
+    await git(h.repo, ["add", "heph.json"])
+    await git(h.repo, ["commit", "-m", "configure setup"])
+    const { rpc, worktree } = h.ctx
+    const wt = await worktree.createForThread({ ...h, repoPath: h.repo })
+    try {
+      expect(
+        await rpc.dispatch("worktree.inspectRemoval", { worktreeId: wt.id }),
+      ).toMatchObject({ canRemove: false, blockers: ["setup"] })
+      await expect(worktree.removeWorktree(wt.id)).rejects.toThrow(/setup/)
+    } finally {
+      await worktree.removeWorktree(wt.id, { force: true })
+    }
+  })
+
+  it("inspects an unborn HEAD and an unavailable base without dropping local changes", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    const { store, rpc } = h.ctx
+    store.sql("UPDATE worktrees SET base_ref='missing' WHERE id=?").run(wt.id)
+    const inspect = (method: string) =>
+      rpc.dispatch(method, { worktreeId: wt.id })
+    await git(wt.path, ["commit", "--allow-empty", "-m", "keep me"])
+    expect(await inspect("worktree.inspectRemoval")).toMatchObject({
+      unpushedCount: 2,
+      canRemove: false,
+    })
+    await git(wt.path, ["checkout", "--orphan", "fresh"])
+    store
+      .sql("UPDATE threads SET repo_path=? WHERE id=?")
+      .run(h.repo, h.threadId)
+    expect(
+      await rpc.dispatch("worktree.inspect", {
+        workspaceId: h.workspaceId,
+        threadId: h.threadId,
+      }),
+    ).toMatchObject({
+      headSha: "",
+      branch: "fresh",
+    })
+    for (const method of ["worktree.inspect", "worktree.inspectRemoval"]) {
+      expect(await inspect(method)).toMatchObject({
+        headSha: "",
+        branch: "fresh",
+        dirtyCount: 1,
+        ahead: 0,
+        behind: 0,
+      })
+    }
+    await expect(h.ctx.worktree.removeWorktree(wt.id)).rejects.toThrow(/dirty/)
   })
   it("creates isolated git worktrees, binds the thread, tracks changes and converges DB-first on removal", async () => {
     const h = await setup()
@@ -271,7 +591,12 @@ describe("@core/worktree", () => {
       modifiedPaths: ["src/app.ts"],
       untrackedPaths: ["notes/new.ts"],
     })
-    await h.ctx.worktree.removeWorktree(wt.id)
+    await expect(h.ctx.worktree.removeWorktree(wt.id)).rejects.toThrow(/dirty/)
+    expect(h.ctx.store.worktrees.get(wt.id)?.status).toBe("active")
+    expect(readFileSync(path.join(wt.path, "notes/new.ts"), "utf8")).toContain(
+      "fresh",
+    )
+    await h.ctx.worktree.removeWorktree(wt.id, { force: true })
     expect(existsSync(wt.path)).toBe(false)
     const row = h.ctx.worktree.manager.store.worktrees.get(wt.id)
     expect(row?.status).toBe("removed")
@@ -702,10 +1027,16 @@ describe("@core/worktree", () => {
     expect(store.worktrees.get(wt.id)?.status).toBe("active")
     expect(existsSync(wt.path)).toBe(true)
 
-    // Once cancelled, activeTurns drops to 0 and RPC removal succeeds.
+    // Once cancelled, dirty files still require explicit consent.
     store.turns.cancel(turn.id)
     expect((await h.ctx.worktree.getWorktreeStatus(wt.id)).activeTurns).toBe(0)
-    await h.ctx.rpc.dispatch("worktree.remove", { worktreeId: wt.id })
+    await expect(
+      h.ctx.rpc.dispatch("worktree.remove", { worktreeId: wt.id }),
+    ).rejects.toThrow(/dirty/)
+    await h.ctx.rpc.dispatch("worktree.remove", {
+      worktreeId: wt.id,
+      force: true,
+    })
     expect(store.worktrees.get(wt.id)?.status).toBe("removed")
     expect(existsSync(wt.path)).toBe(false)
   }, 30_000)

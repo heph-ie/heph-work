@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { copyFile, lstat, mkdir, realpath, rm } from "node:fs/promises"
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  realpath,
+  rm,
+  stat,
+  utimes,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { promisify } from "node:util"
@@ -330,7 +338,12 @@ export async function stageIntoScratchIndex(
       await runGit(top, ["rev-parse", "--git-path", "index"])
     ).stdout.replace(/\r?\n$/, "")
     try {
-      await copyFile(resolve(top, live), indexFile)
+      const source = resolve(top, live)
+      const { atime, mtimeNs } = await stat(source, { bigint: true })
+      await copyFile(source, indexFile)
+      // Git rechecks matching stat entries at or after the index mtime.
+      // Round down so the copy cannot hide a same-tick, same-size edit.
+      await utimes(indexFile, atime, Number(mtimeNs / 1_000_000_000n))
     } catch (error) {
       if (!missing(error)) throw error
       // reset without an explicit revision also supports an unborn HEAD.

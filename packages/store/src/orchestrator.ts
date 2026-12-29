@@ -27,6 +27,7 @@ import {
   DelegatedTaskStatusSchema,
   delegatedTaskToLifecycleState,
   GateOptionSchema,
+  isAgentAvailable,
   isTerminalDelegatedTaskStatus,
   type MemberSession,
   MemberSessionSchema,
@@ -35,10 +36,12 @@ import {
   type OutboxStatus,
   PermissionPolicySchema,
   reduceDelegatedTask,
+  resolveAcpPermission,
   type StoreDomainEvent,
   StoreDomainEventSchema,
   type Thread,
   ThreadOriginSchema,
+  type ThreadRuntimeHold,
   ThreadRuntimeHoldSchema,
   ThreadSchema,
   type Turn,
@@ -52,6 +55,7 @@ import {
   WorktreeSchema,
 } from "@heph/protocol"
 import { z } from "zod"
+import { settleDeletedThreadAttempts } from "./attempts.js"
 import { applyDelivery, DeliveryActionSchema } from "./deliveries.js"
 import {
   EFFECT_LANES,
@@ -113,6 +117,10 @@ export function mapWorkspace(row: Row): Workspace {
     rootPath: String(row.root_path),
     createdAt: String(row.created_at),
   }
+}
+
+function nonemptyDefaults(options: AgentProfile["defaultConfigOptions"]) {
+  return options && Object.keys(options).length ? options : undefined
 }
 
 export function mapAgent(row: Row): AgentProfile {
@@ -281,6 +289,7 @@ export function mapWorktree(row: Row): Worktree {
     path: String(row.path),
     branch: String(row.branch),
     baseRef: opt(row.base_ref),
+    checkoutIdentity: opt(row.checkout_identity),
     status: row.status as Worktree["status"],
     createdAt: String(row.created_at),
   }
@@ -467,6 +476,7 @@ const CommandSchemas = [
   cmd("agent.ensureEngine", {
     workspaceId: z.string().min(1),
     providerId: z.string().trim().min(1).max(256),
+    permissionPolicy: PermissionPolicySchema,
   }),
   cmd("agent.create", AgentCreateSchema.shape),
   cmd("agent.update", { id: z.string().min(1), ...AgentPatchSchema.shape }),
@@ -624,8 +634,15 @@ const CommandSchemas = [
     path: z.string().min(1),
     branch: z.string().min(1),
     baseRef: z.string().min(1).optional(),
+    checkoutIdentity: z.string().min(1).optional(),
   }),
-  cmd("worktree.remove", { worktreeId: z.string().min(1) }),
+  cmd("worktree.remove", {
+    worktreeId: z.string().min(1),
+    force: z.boolean().optional(),
+    orphanOnly: z.boolean().optional(),
+    expectedThreadIds: z.array(z.string().min(1)).optional(),
+  }),
+  cmd("worktree.retain", { worktreeId: z.string().min(1) }),
   cmd("artifact.attach", {
     workspaceId: z.string().min(1),
     threadId: z.string().min(1),
@@ -793,6 +810,10 @@ type ApplyOutcome = {
   effects: OutboxRecord[]
 }
 
+// A fork without its own checkpoint shares the parent's checkout by path.
+const worktreeThreads = `SELECT id FROM threads WHERE worktree_id=?1 OR
+  (worktree_id IS NULL AND repo_path=(SELECT path FROM worktrees WHERE id=?1))`
+
 /**
  * Validates commands and commits entity state + outbox rows in one
  * synchronous SQLite transaction. Event listeners and effect workers only
@@ -815,6 +836,11 @@ export class Orchestrator {
     } = {},
   ) {
     this.db = db
+    // Holds are local to this daemon. A TEMP projection shares the event's
+    // transaction and snapshot fence without surviving a process restart.
+    db.exec(`CREATE TEMP TABLE IF NOT EXISTS runtime_holds (
+      id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload TEXT NOT NULL
+    )`)
     this.cache = new StatementCache(db)
     this.hub = hub
     this.pool = options.workerPool
@@ -829,7 +855,151 @@ export class Orchestrator {
     return this.cache.sql(text)
   }
 
+  listActiveHolds(workspaceId?: string): ThreadRuntimeHold[] {
+    return this.sql(`SELECT h.payload FROM runtime_holds h
+      JOIN threads t ON h.thread_id = t.id
+      WHERE (?1 IS NULL OR t.workspace_id = ?1) ORDER BY h.rowid`)
+      .all(workspaceId ?? null)
+      .map((row) => JSON.parse(String(row.payload)) as ThreadRuntimeHold)
+  }
+
+  /** Pure SQLite reads, shared by removal preview and the committing command. */
+  inspectWorktreeRemoval(worktreeId: string) {
+    const bound = worktreeThreads
+    const ids = (query: string) =>
+      this.sql(query)
+        .all(worktreeId)
+        .map((row) => String(row.id))
+    const activeTurnIds =
+      ids(`SELECT id FROM turns WHERE thread_id IN (${bound})
+      AND status IN ('queued','running','waiting_gate')`)
+    const pendingGateIds = ids(`SELECT id FROM decision_gates
+      WHERE thread_id IN (${bound}) AND status='pending'`)
+    const queuedDeliveryIds = ids(`SELECT id FROM message_deliveries
+      WHERE thread_id IN (${bound}) AND status IN ('queued','paused','claimed')`)
+    const activeHoldIds = ids(`SELECT id FROM runtime_holds
+      WHERE thread_id IN (${bound})`)
+    const activeTaskIds = ids(`SELECT id FROM delegated_tasks
+      WHERE status NOT IN ('completed','failed','cancelled') AND detached_at IS NULL
+      AND (worktree_id=?1 OR parent_thread_id IN (${bound})
+        OR child_thread_id IN (${bound}))`)
+    const blockers = [
+      ...(activeTurnIds.length ? ["turns"] : []),
+      ...(activeTaskIds.length ? ["tasks"] : []),
+      ...(pendingGateIds.length ? ["gates"] : []),
+      ...(queuedDeliveryIds.length ? ["deliveries"] : []),
+      ...(activeHoldIds.length ? ["holds"] : []),
+    ]
+    return {
+      threadIds: ids(bound).sort(),
+      activeTurnIds,
+      pendingGateIds,
+      queuedDeliveryIds,
+      activeHoldIds,
+      activeTaskIds,
+      blockers,
+    }
+  }
+
+  assertWorktreeRemovable(
+    worktreeId: string,
+    {
+      force,
+      orphanOnly,
+      expectedThreadIds,
+    }: {
+      force?: boolean
+      orphanOnly?: boolean
+      expectedThreadIds?: string[]
+    } = {},
+  ) {
+    const impact = this.inspectWorktreeRemoval(worktreeId)
+    if (
+      expectedThreadIds &&
+      JSON.stringify(impact.threadIds) !==
+        JSON.stringify(expectedThreadIds.toSorted())
+    )
+      throw new Error("Worktree bindings changed. Review again.")
+    if (
+      orphanOnly &&
+      (impact.threadIds.length ||
+        this.sql(
+          "SELECT 1 FROM delegated_tasks WHERE worktree_id=? LIMIT 1",
+        ).get(worktreeId))
+    )
+      throw new Error("Worktree no longer orphaned")
+    if (!force && impact.blockers.length) {
+      const reason: Record<string, string> = {
+        turns: "active turn",
+        tasks: "active delegated task",
+        gates: "pending gate",
+        deliveries: "pending delivery",
+        holds: "active ACP hold",
+      }
+      throw new Error(
+        `cannot remove worktree ${worktreeId}: ${impact.blockers.map((key) => reason[key]).join(", ")}`,
+      )
+    }
+  }
+
+  private readonly deletingThreads = new Set<string>()
+
+  assertThreadAcceptingWork(threadId: string) {
+    if (this.deletingThreads.has(threadId))
+      throw new Error("Thread deletion in progress")
+  }
+
+  private threadDeletionPlan(threadId: string) {
+    const thread = this.mustThread(threadId)
+    if (
+      !thread.parentThreadId &&
+      this.mustChannel(thread.channelId).kind === "channel" &&
+      this.sql(`SELECT id FROM threads WHERE channel_id = ?
+            ORDER BY created_at, rowid LIMIT 1`).get(thread.channelId)?.id ===
+        threadId
+    )
+      throw new Error("Cannot delete the main root thread")
+
+    const rows = this.sql(`WITH RECURSIVE subtree(id) AS (
+            SELECT ? UNION SELECT t.id FROM threads t JOIN subtree s
+              ON t.parent_thread_id = s.id
+          ) SELECT * FROM threads WHERE id IN subtree`)
+      .all(threadId)
+      .map(mapThread)
+    const ids = rows.map((row) => row.id)
+    const candidates = new Set(
+      rows.flatMap((row) => (row.worktreeId ? [row.worktreeId] : [])),
+    )
+    for (const task of this.sql(`SELECT worktree_id FROM delegated_tasks
+          WHERE child_thread_id IN (SELECT value FROM json_each(?))
+            AND worktree_id IS NOT NULL`).all(JSON.stringify(ids))) {
+      candidates.add(String(task.worktree_id))
+    }
+    return { rows, ids, candidates }
+  }
+
+  /** Fence new work while the daemon quiesces processes outside SQLite.
+   * Remember blockers that Stop and the cascade would otherwise erase. */
+  beginThreadDeletion(threadId: string) {
+    const { ids, candidates } = this.threadDeletionPlan(threadId)
+    for (const id of ids) this.assertThreadAcceptingWork(id)
+    const eligible = new Set(
+      [...candidates].filter(
+        (id) => this.inspectWorktreeRemoval(id).blockers.length === 0,
+      ),
+    )
+    for (const id of ids) this.deletingThreads.add(id)
+    return {
+      ids,
+      eligible,
+      release: () => {
+        for (const id of ids) this.deletingThreads.delete(id)
+      },
+    }
+  }
+
   private deleteThreads(ids: string[]) {
+    settleDeletedThreadAttempts(this, ids, mapTurn)
     // Fork threads reference turns, which in turn reference threads.
     this.db.exec("PRAGMA defer_foreign_keys = ON")
     const selected = "(SELECT value FROM json_each(:ids))"
@@ -840,6 +1010,7 @@ export class Orchestrator {
        (SELECT id FROM delegated_tasks WHERE ${tasks})`,
       `DELETE FROM delegated_tasks WHERE ${tasks}`,
       `DELETE FROM context_handoffs WHERE ${thread}`,
+      `DELETE FROM runtime_holds WHERE ${thread}`,
       `DELETE FROM artifacts WHERE ${thread}`,
       `DELETE FROM decision_gates WHERE ${thread}`,
       `DELETE FROM turn_events WHERE turn_id IN
@@ -1015,36 +1186,12 @@ export class Orchestrator {
       }
       case "thread.delete": {
         const { threadId } = command
-        const thread = this.mustThread(threadId)
-        if (
-          !thread.parentThreadId &&
-          this.mustChannel(thread.channelId).kind === "channel" &&
-          this.sql(`SELECT id FROM threads WHERE channel_id = ?
-            ORDER BY created_at, rowid LIMIT 1`).get(thread.channelId)?.id ===
-            threadId
-        )
-          throw new Error("Cannot delete the main root thread")
-
-        const rows = this.sql(`WITH RECURSIVE subtree(id) AS (
-            SELECT ? UNION SELECT t.id FROM threads t JOIN subtree s
-              ON t.parent_thread_id = s.id
-          ) SELECT * FROM threads WHERE id IN subtree`)
-          .all(threadId)
-          .map(mapThread)
-        const ids = rows.map((row) => row.id)
-        const candidates = new Set(
-          rows.flatMap((row) => (row.worktreeId ? [row.worktreeId] : [])),
-        )
-        for (const task of this.sql(`SELECT worktree_id FROM delegated_tasks
-          WHERE child_thread_id IN (SELECT value FROM json_each(?))
-            AND worktree_id IS NOT NULL`).all(JSON.stringify(ids))) {
-          candidates.add(String(task.worktree_id))
-        }
+        const { rows, ids, candidates } = this.threadDeletionPlan(threadId)
         this.deleteThreads(ids)
         const worktreeIds = [...candidates].filter((id) =>
           this.sql(
-            `SELECT id FROM worktrees WHERE id = ? AND status = 'active'
-               AND NOT EXISTS (SELECT 1 FROM threads WHERE worktree_id = worktrees.id)
+            `SELECT id FROM worktrees WHERE id = ?1 AND status = 'active'
+               AND NOT EXISTS (${worktreeThreads})
                AND NOT EXISTS (SELECT 1 FROM delegated_tasks WHERE worktree_id = worktrees.id)`,
           ).get(id),
         )
@@ -1104,28 +1251,20 @@ export class Orchestrator {
       }
       case "agent.ensureEngine": {
         this.mustWorkspace(command.workspaceId)
-        // A stable internal identity satisfies session and task foreign keys
-        // without turning a bare engine into a user-editable library entry.
-        const id = `engine-${command.workspaceId}-${Buffer.from(command.providerId).toString("base64url")}`
+        // A narrower assignment must never change a live sibling's policy.
+        const provider = Buffer.from(command.providerId).toString("base64url")
+        const id = `engine-${command.workspaceId}-${provider}.${command.permissionPolicy}`
         const row = this.sql("SELECT * FROM agent_profiles WHERE id = ?").get(
           id,
         )
         if (row) return { value: mapAgent(row as Row), events: [], effects: [] }
         const timestamp = now()
-        let name = command.providerId
-        let suffix = 0
-        while (
-          this.sql(
-            "SELECT 1 FROM agent_profiles WHERE workspace_id = ? AND name = ?",
-          ).get(command.workspaceId, name)
-        )
-          name = `${command.providerId} (CLI ${++suffix})`
         this.insert("agent_profiles", {
           id,
           workspace_id: command.workspaceId,
-          name,
+          name: command.providerId,
           provider_id: command.providerId,
-          permission_policy: "ask",
+          permission_policy: command.permissionPolicy,
           created_at: timestamp,
           updated_at: timestamp,
         })
@@ -1138,6 +1277,7 @@ export class Orchestrator {
           ...command,
           id: randomUUID(),
           defaultModel: command.defaultModel ?? undefined,
+          defaultConfigOptions: nonemptyDefaults(command.defaultConfigOptions),
           permissionPolicy: command.permissionPolicy ?? "ask",
           createdAt: timestamp,
           updatedAt: timestamp,
@@ -1180,7 +1320,9 @@ export class Orchestrator {
               ? undefined
               : (command.defaultModel ?? current.defaultModel),
           defaultConfigOptions:
-            command.defaultConfigOptions ?? current.defaultConfigOptions,
+            command.defaultConfigOptions === undefined
+              ? current.defaultConfigOptions
+              : nonemptyDefaults(command.defaultConfigOptions),
           ...(command.name !== undefined ? { name: command.name } : {}),
           ...(command.providerId !== undefined
             ? { providerId: command.providerId }
@@ -1242,7 +1384,19 @@ export class Orchestrator {
         }
       }
       case "agent.unarchive": {
-        this.mustAgent(command.id)
+        if (command.id.startsWith("engine-"))
+          throw new Error("Engine identities cannot be unarchived")
+        const current = this.mustAgent(command.id)
+        if (current.archivedAt === undefined)
+          return { value: current, events: [], effects: [] }
+        if (
+          this.sql(
+            `SELECT 1 FROM agent_profiles
+             WHERE workspace_id IS ? AND name = ? AND archived_at IS NULL
+               AND id NOT GLOB 'engine-*' LIMIT 1`,
+          ).get(current.workspaceId ?? null, current.name)
+        )
+          throw new Error(`Agent name "${current.name}" is already in use`)
         this.sql(
           "UPDATE agent_profiles SET archived_at=NULL,updated_at=? WHERE id=?",
         ).run(now(), command.id)
@@ -1332,37 +1486,23 @@ export class Orchestrator {
         if (command.id.startsWith("engine-"))
           throw new Error("Engine identities cannot be edited")
         const agent = this.mustAgent(command.id)
-        const refs: string[] = []
-        const msgCount = Number(
-          (
-            this.sql(
-              "SELECT COUNT(*) AS n FROM messages WHERE agent_profile_id = ?",
-            ).get(agent.id) as Row
-          ).n,
-        )
-        if (msgCount > 0) refs.push("messages")
-        const turnCount = Number(
-          (
-            this.sql(
-              "SELECT COUNT(*) AS n FROM turns WHERE agent_profile_id = ?",
-            ).get(agent.id) as Row
-          ).n,
-        )
-        if (turnCount > 0) refs.push("turns")
-        const sessionCount = Number(
-          (
-            this.sql(
-              "SELECT COUNT(*) AS n FROM member_sessions WHERE agent_profile_id = ?",
-            ).get(agent.id) as Row
-          ).n,
-        )
-        if (sessionCount > 0) refs.push("member_sessions")
-        if (
-          this.sql(
-            "SELECT 1 FROM automations WHERE agent_profile_id = ? LIMIT 1",
-          ).get(agent.id)
-        )
-          refs.push("automations")
+        const refs = [
+          ["messages", "agent_profile_id"],
+          ["turns", "agent_profile_id"],
+          ["member_sessions", "agent_profile_id"],
+          ["automations", "agent_profile_id"],
+          ["channels", "lead_agent_id"],
+          ["channel_members", "agent_id"],
+          ["threads", "active_agent_profile_id"],
+          ["delegated_tasks", "target_agent_profile_id"],
+          ["context_handoffs", "target_agent_profile_id"],
+        ]
+          .filter(([table, column]) =>
+            this.sql(`SELECT 1 FROM ${table} WHERE ${column} = ? LIMIT 1`).get(
+              agent.id,
+            ),
+          )
+          .map(([table]) => table)
         if (refs.length > 0) {
           throw new Error(
             `cannot remove agent ${agent.name} because it is referenced by ${refs.join(", ")} — use archive instead`,
@@ -1384,6 +1524,17 @@ export class Orchestrator {
       }
       case "acp.hold_changed": {
         const thread = this.mustThread(command.hold.threadId)
+        const { handleId, threadId, backgroundTaskCount } = command.hold
+        if (backgroundTaskCount === 0) {
+          this.sql("DELETE FROM runtime_holds WHERE id=?").run(handleId)
+        } else {
+          this.sql(`INSERT OR REPLACE INTO runtime_holds (id, thread_id, payload)
+            VALUES (?, ?, ?)`).run(
+            handleId,
+            threadId,
+            JSON.stringify(command.hold),
+          )
+        }
         return {
           value: command.hold,
           events: [
@@ -1446,19 +1597,8 @@ export class Orchestrator {
             "channel leadAgentId must be a member of memberAgentIds",
           )
         }
-        for (const memberId of memberAgentIds) {
-          const member = this.mustAgent(memberId)
-          if (member.archivedAt !== undefined)
-            throw new Error(`cannot add archived agent ${memberId} to channel`)
-          if (
-            member.workspaceId &&
-            member.workspaceId !== command.workspaceId
-          ) {
-            throw new Error(
-              `agent ${memberId} does not belong to the workspace`,
-            )
-          }
-        }
+        for (const memberId of memberAgentIds)
+          this.requireSelectableAgent(memberId, command.workspaceId)
         const channel = ChannelSchema.parse({
           origin: command.origin,
           id: randomUUID(),
@@ -1529,10 +1669,11 @@ export class Orchestrator {
       }
       case "channel.addMember": {
         const channel = this.mustChannel(command.channelId)
-        const agent = this.mustAgent(command.agentId)
-        if (agent.workspaceId && agent.workspaceId !== channel.workspaceId) {
-          throw new Error("agent does not belong to the channel workspace")
-        }
+        this.requireSelectableAgent(channel.leadAgentId, channel.workspaceId)
+        const agent = this.requireSelectableAgent(
+          command.agentId,
+          channel.workspaceId,
+        )
         if (channel.memberAgentIds.includes(agent.id)) {
           throw new Error("agent is already a channel member")
         }
@@ -1587,6 +1728,7 @@ export class Orchestrator {
       }
       case "channel.reassignLead": {
         const channel = this.mustChannel(command.channelId)
+        this.requireSelectableAgent(command.leadAgentId, channel.workspaceId)
         if (!channel.memberAgentIds.includes(command.leadAgentId)) {
           throw new Error(
             "reassignLead target must be an existing channel member",
@@ -1615,6 +1757,8 @@ export class Orchestrator {
         if (channel.workspaceId !== command.workspaceId) {
           throw new Error("channel does not belong to the workspace")
         }
+        if (command.parentThreadId)
+          this.assertThreadAcceptingWork(command.parentThreadId)
         const parent = command.parentThreadId
           ? this.mustThread(command.parentThreadId)
           : undefined
@@ -1625,20 +1769,16 @@ export class Orchestrator {
           this.mustTurn(command.forkFromTurnId)
         }
         if (command.activeAgentProfileId) {
-          const activeAgent = this.mustAgent(command.activeAgentProfileId)
-          if (
-            activeAgent.workspaceId &&
-            activeAgent.workspaceId !== command.workspaceId
-          ) {
-            throw new Error(
-              "active agent does not belong to the thread workspace",
+          if (command.relationshipToParent === "subagent")
+            this.requireAvailableAgent(
+              command.activeAgentProfileId,
+              command.workspaceId,
             )
-          }
-          if (activeAgent.archivedAt !== undefined) {
-            throw new Error(
-              `cannot set archived agent ${activeAgent.id} as active`,
+          else
+            this.requireSelectableAgent(
+              command.activeAgentProfileId,
+              command.workspaceId,
             )
-          }
         }
         if (command.worktreeId) {
           this.mustActiveWorktree(command.worktreeId)
@@ -1693,6 +1833,7 @@ export class Orchestrator {
         }
       }
       case "thread.createFork": {
+        this.assertThreadAcceptingWork(command.threadId)
         const source = this.mustThread(command.threadId)
         const forkTurn = this.mustTurn(command.forkFromTurnId)
         if (command.worktreeId) {
@@ -1737,6 +1878,7 @@ export class Orchestrator {
         }
       }
       case "thread.detachSubagent": {
+        this.assertThreadAcceptingWork(command.threadId)
         const current = this.mustThread(command.threadId)
         if (
           current.relationshipToParent !== "subagent" ||
@@ -1782,6 +1924,19 @@ export class Orchestrator {
             thread: this.mustThread(String(id)),
           }),
         )
+        // Keep the active handle for Stop, but never resume its subagent policy
+        // as the independent thread's Lead, including after a daemon restart.
+        const sessions = this.sql(
+          `UPDATE member_sessions SET needs_session_reset = 1, updated_at = ?
+             WHERE thread_id = ? RETURNING *`,
+        ).all(timestamp, current.id)
+        for (const row of sessions) {
+          events.push(
+            this.event("member_session.upserted", current.workspaceId, {
+              memberSession: mapMemberSession(row as Row),
+            }),
+          )
+        }
         events.push(
           this.event("delegated_task.updated", current.workspaceId, {
             delegatedTask: this.mustDelegatedTask(task.id),
@@ -1795,13 +1950,10 @@ export class Orchestrator {
       }
       case "thread.setActiveAgent": {
         const thread = this.mustThread(command.threadId)
-        const agent = this.mustAgent(command.agentProfileId)
-        if (agent.workspaceId && agent.workspaceId !== thread.workspaceId) {
-          throw new Error("agent does not belong to the thread workspace")
-        }
-        if (agent.archivedAt !== undefined) {
-          throw new Error(`cannot set archived agent ${agent.id} as active`)
-        }
+        const agent = this.requireSelectableAgent(
+          command.agentProfileId,
+          thread.workspaceId,
+        )
         this.sql(
           "UPDATE threads SET active_agent_profile_id = ? WHERE id = ?",
         ).run(agent.id, thread.id)
@@ -1821,8 +1973,13 @@ export class Orchestrator {
         if (worktree.workspaceId !== command.workspaceId) {
           throw new Error("worktree does not belong to the workspace")
         }
-        const value = this.reparentThreads(worktree.id, command.workspaceId)
-        return { value, events: [], effects: this.effectsOf(command) }
+        this.assertWorktreeRemovable(worktree.id)
+        const events = this.reparentThreads(worktree.id, command.workspaceId)
+        return {
+          value: events.length,
+          events,
+          effects: this.effectsOf(command),
+        }
       }
       case "thread.bindWorktree": {
         const thread = this.mustThread(command.threadId)
@@ -1831,7 +1988,13 @@ export class Orchestrator {
           throw new Error("worktree does not belong to the thread's workspace")
         }
         const value = this.bindThreadWorktree(thread.id, worktree)
-        return { value, events: [], effects: this.effectsOf(command) }
+        return {
+          value,
+          events: [
+            this.event("thread.updated", value.workspaceId, { thread: value }),
+          ],
+          effects: this.effectsOf(command),
+        }
       }
       case "member_session.upsert": {
         const thread = this.mustThread(command.threadId)
@@ -2009,6 +2172,8 @@ export class Orchestrator {
         }
       }
       case "delivery.apply": {
+        if (["enqueue", "resume", "promote"].includes(command.action.op))
+          this.assertThreadAcceptingWork(command.threadId)
         const thread = this.mustThread(command.threadId)
         const { value, changed } = applyDelivery(
           this.db,
@@ -2076,14 +2241,16 @@ export class Orchestrator {
         }
       }
       case "turn.start": {
+        this.assertThreadAcceptingWork(command.threadId)
         const thread = this.mustThread(command.threadId)
         const session = this.mustMemberSession(command.memberSessionId)
         if (session.threadId !== thread.id) {
           throw new Error("member session does not belong to the thread")
         }
-        if (command.agentProfileId) {
-          this.mustAgent(command.agentProfileId)
-        }
+        this.requireAvailableAgent(
+          command.agentProfileId ?? session.agentProfileId,
+          thread.workspaceId,
+        )
         const turn = TurnSchema.parse({
           id: randomUUID(),
           threadId: thread.id,
@@ -2293,12 +2460,13 @@ export class Orchestrator {
         if (gate.status !== "pending") {
           throw new Error(`gate is not pending (status: ${gate.status})`)
         }
+        const resolution = resolveAcpPermission(gate, command.resolution)
         this.sql(
           `UPDATE decision_gates
              SET status = 'resolved', resolution = ?, resolved_by = 'human',
                  resolved_at = ?
            WHERE id = ?`,
-        ).run(jstr(command.resolution) ?? "null", now(), gate.id)
+        ).run(jstr(resolution) ?? "null", now(), gate.id)
         const resolved = this.mustGate(gate.id)
         return {
           value: resolved,
@@ -2335,6 +2503,7 @@ export class Orchestrator {
           path: command.path,
           branch: command.branch,
           baseRef: command.baseRef,
+          checkoutIdentity: command.checkoutIdentity,
           status: "active",
           createdAt: now(),
         })
@@ -2345,6 +2514,7 @@ export class Orchestrator {
           path: worktree.path,
           branch: worktree.branch,
           base_ref: worktree.baseRef ?? null,
+          checkout_identity: worktree.checkoutIdentity ?? null,
           status: worktree.status,
           created_at: worktree.createdAt,
         })
@@ -2363,26 +2533,8 @@ export class Orchestrator {
         if (worktree.status === "removed") {
           throw new Error("worktree already removed")
         }
-        if (
-          this.sql(
-            `SELECT 1 FROM turns JOIN threads ON turns.thread_id = threads.id
-           WHERE threads.worktree_id = ? AND turns.status IN ('queued', 'running', 'waiting_gate') LIMIT 1`,
-          ).get(worktree.id)
-        )
-          throw new Error(`cannot remove worktree ${worktree.id}: active turn`)
-        // Thread binding can precede recording the provisioned ID on the task.
-        if (
-          this.sql(
-            `SELECT 1 FROM delegated_tasks AS task
-           JOIN threads AS child ON child.id = task.child_thread_id
-           WHERE (task.worktree_id = ? OR child.worktree_id = ?)
-             AND task.status NOT IN ('completed', 'failed', 'cancelled') LIMIT 1`,
-          ).get(worktree.id, worktree.id)
-        )
-          throw new Error(
-            `cannot remove worktree ${worktree.id}: active delegated task`,
-          )
-        this.reparentThreads(worktree.id, worktree.workspaceId)
+        this.assertWorktreeRemovable(worktree.id, command)
+        const updates = this.reparentThreads(worktree.id, worktree.workspaceId)
         this.sql("UPDATE worktrees SET status = 'removed' WHERE id = ?").run(
           worktree.id,
         )
@@ -2390,9 +2542,31 @@ export class Orchestrator {
         return {
           value: removed,
           events: [
+            ...updates,
             this.event("worktree.removed", worktree.workspaceId, {
               worktree: removed,
             }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "worktree.retain": {
+        // The DB must release bindings before disk cleanup. If a settle hook
+        // left new work, make that orphan visible again without rebinding it.
+        const row = this.mustWorktree(command.worktreeId)
+        if (
+          row.status !== "removed" ||
+          this.sql(
+            "SELECT 1 FROM worktrees WHERE path=? AND status='active'",
+          ).get(row.path)
+        )
+          throw new Error("Cannot retain a reused worktree")
+        this.sql("UPDATE worktrees SET status='active' WHERE id=?").run(row.id)
+        const worktree = this.mustWorktree(row.id)
+        return {
+          value: worktree,
+          events: [
+            this.event("worktree.created", row.workspaceId, { worktree }),
           ],
           effects: this.effectsOf(command),
         }
@@ -2440,18 +2614,16 @@ export class Orchestrator {
       }
       case "delegated_task.reserve":
       case "delegated_task.create": {
+        this.assertThreadAcceptingWork(command.parentThreadId)
         this.mustWorkspace(command.workspaceId)
         const parentThread = this.mustThread(command.parentThreadId)
         if (parentThread.workspaceId !== command.workspaceId) {
           throw new Error("parent thread does not belong to the workspace")
         }
-        const targetAgent = this.mustAgent(command.targetAgentProfileId)
-        if (
-          targetAgent.workspaceId &&
-          targetAgent.workspaceId !== command.workspaceId
-        ) {
-          throw new Error("target agent does not belong to the workspace")
-        }
+        const targetAgent = this.requireAvailableAgent(
+          command.targetAgentProfileId,
+          command.workspaceId,
+        )
         if (command.parentTurnId) {
           const parentTurn = this.mustTurn(command.parentTurnId)
           if (parentTurn.threadId !== parentThread.id) {
@@ -2570,6 +2742,8 @@ export class Orchestrator {
       }
       case "delegated_task.update": {
         const current = this.mustDelegatedTask(command.taskId)
+        if (current.detachedAt)
+          throw new Error("Cannot update a detached delegated task")
         if (typeof command.worktreeId === "string") {
           const worktree = this.mustActiveWorktree(command.worktreeId)
           if (worktree.workspaceId !== current.workspaceId) {
@@ -2629,6 +2803,8 @@ export class Orchestrator {
       case "delegated_question.raise": {
         this.mustWorkspace(command.workspaceId)
         const task = this.mustDelegatedTask(command.taskId)
+        if (task.detachedAt)
+          throw new Error("Cannot ask a detached task's former parent")
         if (task.workspaceId !== command.workspaceId) {
           throw new Error("delegated task does not belong to the workspace")
         }
@@ -2944,8 +3120,8 @@ export class Orchestrator {
     }
   }
 
-  private reparentThreads(worktreeId: string, workspaceId: string): number {
-    const result = this.sql(
+  private reparentThreads(worktreeId: string, workspaceId: string) {
+    return this.sql(
       `UPDATE threads
          SET origin_cwd = COALESCE(
                origin_cwd,
@@ -2953,9 +3129,12 @@ export class Orchestrator {
              ),
              repo_path = (SELECT root_path FROM workspaces WHERE id = ?2),
              worktree_id = NULL
-       WHERE worktree_id = ?1 AND workspace_id = ?2`,
-    ).run(worktreeId, workspaceId)
-    return Number(result.changes)
+       WHERE id IN (${worktreeThreads}) AND workspace_id = ?2 RETURNING *`,
+    )
+      .all(worktreeId, workspaceId)
+      .map((row) =>
+        this.event("thread.updated", workspaceId, { thread: mapThread(row) }),
+      )
   }
 
   /**
@@ -3027,6 +3206,21 @@ export class Orchestrator {
       throw new Error(`agent profile ${id} not found`)
     }
     return mapAgent(row as Row)
+  }
+
+  requireAvailableAgent(id: string, workspaceId: string): AgentProfile {
+    const agent = this.mustAgent(id)
+    if (!isAgentAvailable(agent, workspaceId))
+      throw new Error(
+        `Agent ${id} is archived or unavailable in this workspace`,
+      )
+    return agent
+  }
+
+  private requireSelectableAgent(id: string, workspaceId: string) {
+    if (id.startsWith("engine-"))
+      throw new Error("Engine identities cannot be selected as agents")
+    return this.requireAvailableAgent(id, workspaceId)
   }
 
   private mustChannel(id: string): Channel {

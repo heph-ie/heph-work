@@ -5,7 +5,7 @@ import {
   defineAgentTool,
   type HephHostContext,
 } from "@heph/plugin-sdk/host"
-import { z } from "zod/v4"
+import { z } from "zod"
 import {
   type Annotation,
   annotationInputSchema,

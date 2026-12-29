@@ -26,6 +26,18 @@ export const MessageDeliverySchema = z.object({
   attachments: z.array(id).optional(),
   executionConfig: ExecutionConfigSchema.optional(),
   authorName: z.string().optional(),
+  origin: z
+    .discriminatedUnion("kind", [
+      z.object({ kind: z.literal("human") }),
+      z.object({
+        kind: z.enum(["automation", "todo"]),
+        sourceId: id,
+        createdByAgentId: id.optional(),
+      }),
+    ])
+    .optional(),
+  /** Explicit API recipients survive edits. Body mentions are recalculated. */
+  pinnedAgentIds: z.array(id).optional(),
   mentionedAgentIds: z.array(id).optional(),
   requireApproval: z.boolean().optional(),
   requestId: id,

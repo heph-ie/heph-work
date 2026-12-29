@@ -46,7 +46,7 @@ export async function callCollabTool(
   name: string,
   args: unknown,
   invoke: CollabInvoke,
-  opts?: { isSubagent?: boolean },
+  opts?: { isSubagent?: boolean; canDelegate?: boolean },
 ): Promise<ToolResult> {
   if (!/^[a-z][a-z0-9_]{1,63}$/.test(name)) {
     throw new Error(
@@ -57,7 +57,7 @@ export async function callCollabTool(
     opts?.isSubagent !== undefined &&
     COLLAB_TOOLS.includes(name as CollabToolName)
   ) {
-    const roleTools = toolsForRole(opts.isSubagent)
+    const roleTools = toolsForRole(opts.isSubagent, opts.canDelegate)
     if (!roleTools.includes(name as CollabToolName)) {
       throw new Error(
         `collab tool "${name}" is not allowed for ${opts.isSubagent ? "subagent" : "lead"} role`,
@@ -81,7 +81,11 @@ export async function callCollabTool(
  */
 export async function createCollabBridgeServer(
   invoke: CollabInvoke,
-  opts?: { isSubagent?: boolean; listTools?: DiscoverTools },
+  opts?: {
+    isSubagent?: boolean
+    canDelegate?: boolean
+    listTools?: DiscoverTools
+  },
 ): Promise<{
   server: Server
   listTools: () => Promise<ToolDescriptor[]>
@@ -89,14 +93,21 @@ export async function createCollabBridgeServer(
 }> {
   const isSubagent = opts?.isSubagent ?? false
   const discover = opts?.listTools
+  // Discovery can narrow the issued tools, including nested delegation.
+  const role = { isSubagent, canDelegate: opts?.canDelegate }
+  const core = toolsForRole(isSubagent, role.canDelegate)
   // Initialization is best effort. Always recheck eligibility on tools/list.
   const initial = await discover?.(AbortSignal.timeout(3000)).catch(
     () => undefined,
   )
   const listTools = async () =>
     discover
-      ? (await discover()).tools
-      : toolsForRole(isSubagent).map((name) => ({
+      ? (await discover()).tools.filter(
+          ({ name }) =>
+            !COLLAB_TOOLS.includes(name as CollabToolName) ||
+            core.includes(name as CollabToolName),
+        )
+      : core.map((name) => ({
           name,
           description: COLLAB_TOOL_DESCRIPTIONS[name],
           inputSchema: COLLAB_TOOL_INPUT_SCHEMAS[name],
@@ -119,7 +130,7 @@ export async function createCollabBridgeServer(
         name,
         request.params.arguments,
         invoke,
-        discover ? undefined : { isSubagent },
+        role,
       )
       const toolResult: CallToolResult = {
         content: result.content,
@@ -133,8 +144,7 @@ export async function createCollabBridgeServer(
   return {
     server,
     listTools,
-    callTool: (name, args) =>
-      callCollabTool(name, args, invoke, discover ? undefined : { isSubagent }),
+    callTool: (name, args) => callCollabTool(name, args, invoke, role),
   }
 }
 
@@ -162,7 +172,13 @@ export function createCollabInvoke(
     args: object,
     timeout?: AbortSignal,
   ): Promise<T> {
-    const payload = { threadId, agentProfileId, isSubagent, ...args }
+    const payload = {
+      threadId,
+      agentProfileId,
+      isSubagent,
+      handleId: env.HEPH_COLLAB_HANDLE_ID,
+      ...args,
+    }
     const response = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -216,6 +232,7 @@ export async function runCollabBridgeStdio(): Promise<void> {
   const isSubagent = process.env.HEPH_IS_SUBAGENT === "1"
   const { server } = await createCollabBridgeServer(invoke, {
     isSubagent,
+    canDelegate: process.env.HEPH_CAN_DELEGATE === "1",
     listTools: invoke.listTools,
   })
   await server.connect(new StdioServerTransport())

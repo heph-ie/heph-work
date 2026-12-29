@@ -362,9 +362,6 @@ function ProjectDraft({
               }
             : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
-          ...(payload.mentionedAgentIds.length
-            ? { mentionedAgentIds: payload.mentionedAgentIds }
-            : {}),
         })
         .catch((cause: unknown) => {
           toast.show({

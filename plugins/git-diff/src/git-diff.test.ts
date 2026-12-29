@@ -6,7 +6,7 @@ import { PathWriteLock } from "@heph/kernel"
 import * as git from "@heph/node-kit/git"
 import type { HephHostContext, RpcMethodSpec } from "@heph/plugin-sdk/host"
 import { afterEach, expect, it, vi } from "vitest"
-import { getUnifiedDiffForTop } from "./diff.js"
+import { getReviewSnapshot, getUnifiedDiffForTop } from "./diff.js"
 import register from "./host.js"
 
 const dirs: string[] = []
@@ -121,12 +121,33 @@ it("filters committed child blobs against the branch point and never stores over
   await runGit(child, ["commit", "-m", "large"])
   await writeFile(join(child, "untracked"), "abcdef")
   await writeFile(join(child, "small"), "ok")
-  const diff = await getUnifiedDiffForTop(child, "main", { maxFileBytes: 5 })
+  const { diff } = await getUnifiedDiffForTop(child, "main", {
+    maxFileBytes: 5,
+  })
   expect(diff).toContain("small")
   expect(diff).not.toContain("committed")
   expect(diff).not.toContain("untracked")
   const oid = (await runGit(child, ["hash-object", "untracked"])).stdout.trim()
   await expect(runGit(child, ["cat-file", "-e", oid])).rejects.toThrow()
+})
+
+it("withholds a token when the scratch index saw a transient rewrite", async () => {
+  const { child } = await fixture()
+  const file = join(child, "changing")
+  await writeFile(file, "original\n")
+  const scratch = git.withScratchIndex
+  vi.spyOn(git, "withScratchIndex").mockImplementation(
+    async (dir, options, fn) => {
+      await writeFile(file, "transient\n")
+      const result = await scratch(dir, options, fn)
+      await writeFile(file, "original\n")
+      return result
+    },
+  )
+  expect(await getReviewSnapshot(child, "HEAD")).toMatchObject({
+    diff: expect.stringContaining("+transient"),
+    discardReviews: [],
+  })
 })
 
 it.each(["source", "target"])(

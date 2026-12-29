@@ -10,8 +10,14 @@ interface StopReceipt {
 
 export function useStopExecution(threadId: string, taskId?: string) {
   const { client, stores, t, toast } = useApp()
-  const { activeTasks, queued, activeTurn, humanGateCount, askParentCount } =
-    useThreadActivity(threadId, "stop")
+  const {
+    activeTasks,
+    queued,
+    activeTurn,
+    holds,
+    humanGateCount,
+    askParentCount,
+  } = useThreadActivity(threadId, "stop")
   const count = queued.filter((d) => d.status !== "paused").length
   const key = taskId ? `task:${taskId}` : `thread:${threadId}`
   const pending = stores.stopping
@@ -54,6 +60,7 @@ export function useStopExecution(threadId: string, taskId?: string) {
     stopTitle,
     canStop:
       activeTurn ||
+      holds.length > 0 ||
       activeTasks.length > 0 ||
       count > 0 ||
       humanGateCount > 0 ||

@@ -1,4 +1,7 @@
-import { sep } from "node:path"
+import { createHash } from "node:crypto"
+import { lstatSync } from "node:fs"
+import { readdir } from "node:fs/promises"
+import { join, sep } from "node:path"
 import type { HostContext } from "@heph/kernel"
 import {
   parsePorcelainStatusV2,
@@ -7,8 +10,24 @@ import {
 } from "@heph/node-kit/git"
 import type { Worktree } from "@heph/protocol"
 import { z } from "zod"
+import { inspectIndex } from "./git-actions.js"
+import type { WorktreeManager } from "./worktree-manager.js"
 
-async function inspectCheckout(path: string) {
+/** Git can register a different checkout of the same repo at the same
+ * path. Directory and link-file creation times survive ordinary edits. */
+export function checkoutIdentity(path: string) {
+  const stat = (file: string) =>
+    lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  const dir = stat(path)
+  const link = stat(join(path, ".git"))
+  if (!dir?.isDirectory() || !link?.isFile()) return undefined
+  const identity = [dir, link]
+    .map((s) => [s.dev, s.ino, s.birthtimeNs].join("/"))
+    .join(":")
+  return createHash("sha256").update(identity).digest("hex")
+}
+
+async function inspectCheckout(path: string, removal = false) {
   const git = async (...args: string[]) =>
     (
       await runGit(path, args, {
@@ -22,6 +41,7 @@ async function inspectCheckout(path: string) {
     "--branch",
     "-z",
     "--untracked-files=all",
+    ...(removal ? ["--ignored=matching", "--ignore-submodules=none"] : []),
   )
   const parsed = parsePorcelainStatusV2(status)
   const { branch, untracked } = parsed
@@ -40,16 +60,67 @@ async function inspectCheckout(path: string) {
     dirtyCount,
     untrackedCount,
   }
-  return { git, parsed, summary }
+  const ignored = status.split("\0").filter((row) => row.startsWith("! "))
+  return { git, parsed, summary, ignored }
 }
-async function inspectGit(tree: Worktree) {
-  const { git, parsed, summary } = await inspectCheckout(tree.path)
-  const baseRef = tree.baseRef ?? "HEAD"
-  const [counts, stat, local, paths] = await Promise.all([
-    git("rev-list", "--left-right", "--count", `${baseRef}...HEAD`, "--"),
-    git("diff", "--no-ext-diff", "--no-renames", "--numstat", baseRef, "--"),
-    git("rev-list", "--count", "HEAD", "--not", "--remotes", baseRef, "--"),
+
+async function hasPopulatedGitlink(root: string, gitlinks: string[]) {
+  for (const path of gitlinks) {
+    const dir = join(root, path)
+    const stat = lstatSync(dir, { throwIfNoEntry: false })
+    // Fresh worktrees normally contain empty submodule directories.
+    if (stat && (!stat.isDirectory() || (await readdir(dir)).length))
+      return true
+  }
+  return false
+}
+
+export async function inspectGit(tree: Worktree, removal = false) {
+  const { git, parsed, summary, ignored } = await inspectCheckout(
+    tree.path,
+    removal,
+  )
+  // A lost base may no longer be safe to subtract from the unpushed
+  // set. Only exclude commits we can positively resolve.
+  const base =
+    tree.baseRef && summary.headSha
+      ? await git(
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "--end-of-options",
+          `${tree.baseRef}^{commit}`,
+        ).then(
+          (value) => value.trim(),
+          () => undefined,
+        )
+      : undefined
+  const baseRef = base ? tree.baseRef : "HEAD"
+  const [counts, stat, local, paths, index] = await Promise.all([
+    base
+      ? git("rev-list", "--left-right", "--count", `${base}...HEAD`, "--")
+      : "0 0",
+    git(
+      "diff",
+      "--no-ext-diff",
+      "--no-renames",
+      "--numstat",
+      summary.headSha ? (base ?? "HEAD") : "--cached",
+      "--",
+    ),
+    summary.headSha
+      ? git(
+          "rev-list",
+          "--count",
+          "HEAD",
+          "--not",
+          "--remotes",
+          ...(base ? [base] : []),
+          "--",
+        )
+      : "0",
     git("worktree", "list", "--porcelain", "-z"),
+    removal ? inspectIndex(tree.path) : { hiddenIndex: false, gitlinks: [] },
   ])
   const [behind, ahead] = counts.trim().split(/\s+/).map(Number)
   let additions = 0,
@@ -72,13 +143,47 @@ async function inspectGit(tree: Worktree) {
     additions,
     deletions,
     unpushedCount: Number(local),
-    nestedWorktree: paths
-      .split("\0")
-      .some((line) => line.startsWith(`worktree ${tree.path}${sep}`)),
+    ignoredCount: ignored.length,
+    hiddenIndex: index.hiddenIndex,
+    ownershipChanged:
+      !!tree.checkoutIdentity &&
+      tree.checkoutIdentity !== checkoutIdentity(tree.path),
+    gitLocked: paths
+      .split("\0\0")
+      .some(
+        (record) =>
+          record.startsWith(`worktree ${tree.path}\0`) &&
+          record
+            .split("\0")
+            .some((line) => line === "locked" || line.startsWith("locked ")),
+      ),
+    nestedWorktree:
+      paths
+        .split("\0")
+        .some((line) => line.startsWith(`worktree ${tree.path}${sep}`)) ||
+      (await hasPopulatedGitlink(tree.path, index.gitlinks)),
   }
 }
 
-export function registerInspection(host: HostContext) {
+export function diskBlockers(git: Awaited<ReturnType<typeof inspectGit>>) {
+  return Object.entries({
+    dirty: git.dirtyCount,
+    untracked: git.untrackedCount,
+    ignored: git.ignoredCount,
+    hiddenIndex: git.hiddenIndex,
+    ownershipChanged: git.ownershipChanged,
+    unpushed: git.unpushedCount,
+    nested: git.nestedWorktree,
+    gitLocked: git.gitLocked,
+  })
+    .filter(([, value]) => value)
+    .map(([key]) => key)
+}
+
+export function registerInspection(
+  host: HostContext,
+  manager: WorktreeManager,
+) {
   const pending = new Map<string, ReturnType<typeof inspectGit>>()
   const managed = z.object({ worktreeId: z.string().min(1) })
   const shared = z.object({
@@ -103,7 +208,15 @@ export function registerInspection(host: HostContext) {
             : undefined
           if (params.threadId && thread?.workspaceId !== workspace.id)
             throw new Error("Thread unavailable")
-          const path = thread?.repoPath ?? workspace.rootPath
+          const bound = thread?.worktreeId
+            ? store.worktrees.get(thread.worktreeId)
+            : undefined
+          if (
+            thread?.worktreeId &&
+            (bound?.status !== "active" || bound.workspaceId !== workspace.id)
+          )
+            throw new Error("Bound worktree unavailable")
+          const path = bound?.path ?? thread?.repoPath ?? workspace.rootPath
           const root = await resolveGitToplevel(path).catch(() => null)
           const owner = host.locks.describe(root ?? path)
           const lock = {
@@ -125,13 +238,20 @@ export function registerInspection(host: HostContext) {
         }
         const tree = store.worktrees.get(params.worktreeId)
         if (tree?.status !== "active") throw new Error("No active worktree")
-        let inspection = pending.get(tree.id)
+        let inspection =
+          method === "worktree.inspectRemoval"
+            ? inspectGit(tree, true)
+            : pending.get(tree.id)
         if (!inspection) {
           if (pending.size >= 4) throw new Error("Worktree inspection busy")
           inspection = inspectGit(tree).finally(() => pending.delete(tree.id))
           pending.set(tree.id, inspection)
         }
         const git = await inspection
+        const consumers =
+          method === "worktree.inspectRemoval"
+            ? await manager.inspectConsumers(tree.path)
+            : undefined
         if (store.worktrees.get(tree.id)?.status !== "active")
           throw new Error("Worktree removed")
         const owner = host.locks.describe(tree.path)
@@ -144,52 +264,18 @@ export function registerInspection(host: HostContext) {
           locked: !!owner,
           activeWriterThreadId,
         }
-        if (method === "worktree.inspect") return result
-        const bound = "SELECT id FROM threads WHERE worktree_id=?"
-        const ids = (query: string) =>
-          store
-            .sql(query)
-            .all(tree.id)
-            .map((row) => String(row.id))
-        const threadIds = ids(bound)
-        const activeTurnIds = ids(
-          `SELECT id FROM turns WHERE thread_id IN (${bound}) AND status IN ('queued','running','waiting_gate')`,
-        )
-        const pendingGateIds = ids(
-          `SELECT id FROM decision_gates WHERE thread_id IN (${bound}) AND status='pending'`,
-        )
-        const queuedDeliveryIds = ids(
-          `SELECT id FROM message_deliveries WHERE thread_id IN (${bound}) AND status IN ('queued','paused','claimed')`,
-        )
-        const activeTaskIds = store.delegatedTasks
-          .listActive(tree.workspaceId)
-          .filter(
-            (task) =>
-              task.worktreeId === tree.id ||
-              threadIds.includes(task.childThreadId) ||
-              threadIds.includes(task.parentThreadId),
-          )
-          .map((task) => task.id)
-        const blockers = Object.entries({
-          writer: owner,
-          turns: activeTurnIds.length,
-          tasks: activeTaskIds.length,
-          gates: pendingGateIds.length,
-          deliveries: queuedDeliveryIds.length,
-          dirty: git.dirtyCount,
-          untracked: git.untrackedCount,
-          unpushed: git.unpushedCount,
-          nested: git.nestedWorktree,
-        })
-          .filter(([, value]) => value)
-          .map(([key]) => key)
+        if (!consumers) return result
+        const impact = store.orchestrator.inspectWorktreeRemoval(tree.id)
+        const blockers = [
+          ...(owner ? ["writer"] : []),
+          ...consumers.blockers,
+          ...impact.blockers,
+          ...diskBlockers(git),
+        ]
         return {
           ...result,
-          threadIds,
-          activeTurnIds,
-          pendingGateIds,
-          queuedDeliveryIds,
-          activeTaskIds,
+          ...impact,
+          activeTerminalIds: consumers.activeTerminalIds,
           blockers,
           canRemove: !blockers.length,
         }

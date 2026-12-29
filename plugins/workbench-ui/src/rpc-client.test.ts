@@ -571,6 +571,7 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
   const call = vi.spyOn(client, "call").mockResolvedValue({ ok: true })
   const worktreePath = "/project"
   const paths = ["notes.md"]
+  const files = [{ path: "notes.md", reviewToken: "reviewed" }]
   const commit = { worktreePath, message: "Update notes", stageAll: true }
   const push = { worktreePath, setUpstream: true }
   const merge = { worktreePath, targetBranch: "main", squash: true }
@@ -583,7 +584,7 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
   await client.worktreeGitStatus(worktreePath)
   await client.worktreeStage(worktreePath)
   await client.worktreeUnstage(worktreePath, paths)
-  await client.worktreeDiscard(worktreePath, paths)
+  await client.worktreeDiscard(worktreePath, files)
   await client.worktreeCommit(commit)
   await client.worktreePush(push)
   await client.worktreeMerge(merge)
@@ -601,7 +602,7 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
     ["worktree.status", { worktreePath }],
     ["worktree.stage", { worktreePath }],
     ["worktree.unstage", { worktreePath, paths }],
-    ["worktree.discard", { worktreePath, paths }],
+    ["worktree.discard", { worktreePath, files }],
     ["worktree.commit", commit],
     ["worktree.push", push],
     ["worktree.merge", merge],

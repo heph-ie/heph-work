@@ -1,8 +1,10 @@
-import type { DecisionGate } from "@heph/protocol"
+import { acpPermissionOptions, type DecisionGate } from "@heph/protocol"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { maskSensitiveConfig } from "../lib/secret-mask.js"
+import { submitGate } from "../lib/submit-gate.js"
 import { Button } from "../primitives/Button.js"
+import { AcpPermissionActions } from "./AcpPermissionActions.js"
 import { QuestionReply } from "./QuestionReply.js"
 
 function record(value: unknown): Record<string, unknown> {
@@ -90,6 +92,8 @@ export function ApprovalCard({
 
   const payload = record(gate.payload)
   const question = gate.kind === "question"
+  const acp =
+    gate.kind === "permission" ? acpPermissionOptions(payload) : undefined
   const plugin = !question && payload.source === "plugin_tool"
   const session = plugin && payload.allowSessionOption === true
   const details =
@@ -114,33 +118,17 @@ export function ApprovalCard({
     ? t.approvalQuestion
     : session
       ? t.approvalSession
-      : t.approvalOnce
+      : acp &&
+          (!acp.length || acp.some((option) => option.kind.endsWith("_always")))
+        ? undefined
+        : t.approvalOnce
 
   async function submit(resolution: Record<string, unknown> | null) {
     if (submitting) return
     setSubmitting(true)
     setError(undefined)
-    const gateId = gate.id
     try {
-      let result: DecisionGate
-      if (resolution === null) {
-        const cancelled = await client.call<boolean>("gate.cancel", { gateId })
-        if (!cancelled) throw new Error(t.requestFailed)
-        result = { ...gate, status: "cancelled" }
-      } else {
-        result = await client.call<DecisionGate>("gate.resolve", {
-          gateId,
-          resolution,
-        })
-      }
-      // A newer stream event may already have settled this gate.
-      if (result?.id === gateId && result.status !== "pending") {
-        stores.gate.set((gates) =>
-          gates.map((item) =>
-            item.id === gateId && item.status === "pending" ? result : item,
-          ),
-        )
-      }
+      await submitGate({ client, stores, t }, gate, resolution)
     } catch (cause) {
       setError(
         cause instanceof Error && cause.message
@@ -218,8 +206,12 @@ export function ApprovalCard({
             {branch && <span className="text-ink-secondary">{branch}</span>}
             <span className="whitespace-pre-wrap">{worktreePath}</span>
           </dd>
-          <dt>{t.scopeLabel}</dt>
-          <dd>{scope}</dd>
+          {scope && (
+            <>
+              <dt>{t.scopeLabel}</dt>
+              <dd>{scope}</dd>
+            </>
+          )}
         </dl>
         {error && (
           <div role="alert" className="text-status-fail-fg">
@@ -246,6 +238,15 @@ export function ApprovalCard({
               })
             }
           />
+        ) : acp ? (
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <AcpPermissionActions
+              options={acp}
+              surface="approval"
+              disabled={submitting}
+              submit={submit}
+            />
+          </div>
         ) : (
           <div className="flex flex-wrap items-center justify-end gap-1.5">
             {!plugin && (

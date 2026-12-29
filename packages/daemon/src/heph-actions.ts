@@ -8,6 +8,7 @@ import type {
   WorkTodo,
   WorkTodoPriority,
 } from "@heph/protocol"
+import { resolveAgentReference } from "@heph/protocol"
 import type { DaemonClient } from "./client-connection.js"
 
 export function workspaces(client: DaemonClient, signal?: AbortSignal) {
@@ -74,10 +75,39 @@ export async function status(client: DaemonClient) {
   }
 }
 
+export async function resolveAgent(
+  client: DaemonClient,
+  workspaceId: string,
+  selector?: string,
+  signal?: AbortSignal,
+) {
+  const agents = await client.rpc<AgentProfile[]>(
+    "agent.list",
+    { workspaceId },
+    signal,
+  )
+  if (selector !== undefined) {
+    const selected = resolveAgentReference(selector, agents)
+    if (!selected) throw new Error("Agent not found in workspace.")
+    return selected
+  }
+  const first = agents[0]
+  if (
+    first &&
+    !agents.some(
+      (agent) =>
+        agent.id !== first.id &&
+        agent.name.toLowerCase() === first.name.toLowerCase(),
+    )
+  )
+    return first
+}
+
 export async function createTodo(
   client: DaemonClient,
   options: {
     workspace?: string
+    agent?: string
     title: string
     prompt?: string
     priority?: WorkTodoPriority
@@ -86,11 +116,9 @@ export async function createTodo(
   },
 ) {
   const { id: workspaceId } = await resolveWorkspace(client, options.workspace)
-  const [agent] = await client.rpc<AgentProfile[]>("agent.list", {
-    workspaceId,
-  })
+  const agent = await resolveAgent(client, workspaceId, options.agent)
   if (options.start && !agent)
-    throw new Error("Create a workspace agent before starting a task")
+    throw new Error("Select an unambiguous agent before starting a task")
   const todo = await client.rpc<WorkTodo>("todos.create", {
     workspaceId,
     assigneeKind: agent ? "agent" : "unassigned",

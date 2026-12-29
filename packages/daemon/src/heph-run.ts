@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto"
 import type {
-  AgentProfile,
   Channel,
   DaemonEventEnvelope,
   Message,
@@ -11,7 +10,7 @@ import type {
   Workspace,
 } from "@heph/protocol"
 import type { DaemonClient } from "./client-connection.js"
-import { resolveWorkspace } from "./heph-actions.js"
+import { resolveAgent, resolveWorkspace } from "./heph-actions.js"
 
 interface PostOptions {
   workspace?: string
@@ -50,17 +49,7 @@ async function prepareThread(
   }
   const workspaceId = workspace.id
   if (!thread || options.agent !== undefined) {
-    const agents = await client.rpc<AgentProfile[]>(
-      "agent.list",
-      { workspaceId },
-      signal,
-    )
-    const matches = agents.filter((a) => a.name === options.agent)
-    const agent =
-      options.agent === undefined
-        ? agents[0]
-        : (agents.find((a) => a.id === options.agent) ??
-          (matches.length === 1 ? matches[0] : undefined))
+    const agent = await resolveAgent(client, workspaceId, options.agent, signal)
     if (!agent) throw new Error("Select an available agent with -a <agent-id>.")
     if (!thread) {
       const title = options.prompt.trim().split("\n", 1)[0].slice(0, 80)

@@ -1,6 +1,13 @@
-import { lstat, realpath } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { lstat, readFile, readlink, realpath } from "node:fs/promises"
 import { join, win32 } from "node:path"
-import { getGitStatus, requireGitRoot, runGit } from "@heph/node-kit/git"
+import {
+  getGitStatus,
+  HARD_MAX_GIT_FILE_BYTES,
+  parsePorcelainStatusV2,
+  requireGitRoot,
+  runGit,
+} from "@heph/node-kit/git"
 
 interface Target {
   worktreePath: string
@@ -11,30 +18,35 @@ interface Selection extends Target {
 
 export { requireGitRoot as requireRoot }
 
+function validRelativePath(path: string) {
+  const parts = path.split("/")
+  return !(
+    win32.isAbsolute(path) ||
+    path.includes("\\") ||
+    path.includes("\0") ||
+    path.startsWith(":") ||
+    /^[a-z]:/i.test(path) ||
+    parts.some((p) => !p || p === "." || p === ".." || /^\.git[. ]*$/i.test(p))
+  )
+}
+
+async function validPath(dir: string, path: string) {
+  if (!validRelativePath(path)) return false
+  let parent = dir
+  for (const part of path.split("/").slice(0, -1)) {
+    parent = join(parent, part)
+    const stat = await lstat(parent).catch((err) => {
+      if (err.code !== "ENOENT") throw err
+    })
+    if (stat && !stat.isDirectory()) return false
+  }
+  return true
+}
+
 async function validatePaths(dir: string, paths: string[]) {
   await requireGitRoot(dir)
-  for (const path of paths) {
-    const parts = path.split("/")
-    if (
-      win32.isAbsolute(path) ||
-      path.includes("\\") ||
-      path.includes("\0") ||
-      path.startsWith(":") ||
-      /^[a-z]:/i.test(path) ||
-      parts.some(
-        (p) => !p || p === "." || p === ".." || /^\.git[. ]*$/i.test(p),
-      )
-    )
-      throw new Error("Invalid worktree path")
-    let parent = dir
-    for (const part of parts.slice(0, -1)) {
-      parent = join(parent, part)
-      const stat = await lstat(parent).catch((err) => {
-        if (err.code !== "ENOENT") throw err
-      })
-      if (stat?.isSymbolicLink()) throw new Error("Symlink traversal")
-    }
-  }
+  for (const path of paths)
+    if (!(await validPath(dir, path))) throw new Error("Invalid worktree path")
 }
 
 export async function stage({ worktreePath: dir, paths = [] }: Selection) {
@@ -64,17 +76,96 @@ export async function unstage({ worktreePath: dir, paths = [] }: Selection) {
   return { ok: true }
 }
 
-export async function discard({
-  worktreePath: dir,
-  paths,
-}: Target & { paths: string[] }) {
-  if (!paths.length) throw new Error("Select files to discard")
-  await validatePaths(dir, paths)
-  const { unstaged, untracked } = await getGitStatus(dir)
-  const tracked = paths.filter((p) => unstaged.some((file) => file.path === p))
-  const remove = paths.filter((p) => untracked.includes(p))
-  if (paths.some((p) => !tracked.includes(p) && !remove.includes(p)))
-    throw new Error("Expected changed files")
+export interface DiscardReview {
+  path: string
+  reviewToken: string
+}
+
+export async function discardVersions(dir: string, paths: string[] = []) {
+  const root = await lstat(dir, { bigint: true })
+  const { stdout } = await runGit(dir, [
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "status",
+    "--porcelain=v2",
+    "--no-renames",
+    "-uall",
+    "-z",
+    "--",
+    ...paths,
+  ])
+  // With renames disabled each record includes one path, XY status, modes
+  // and the index object ID. Keep the live index read-only during review.
+  const rows = stdout.split("\0").filter((row) => !row.startsWith("# "))
+  const { entries } = parsePorcelainStatusV2(stdout)
+  const versions = new Map<
+    string,
+    { reviewToken: string; untracked: boolean; changedAt?: number }
+  >()
+  for (const [i, { path, status }] of entries.entries()) {
+    if (
+      status[1] === "." ||
+      rows[i][0] === "u" ||
+      !(await validPath(dir, path))
+    )
+      continue
+    const file = join(dir, path)
+    const stat = await lstat(file).catch((error) => {
+      if (error.code !== "ENOENT") throw error
+    })
+    const hash = createHash("sha256").update(
+      JSON.stringify([
+        dir,
+        String(root.dev),
+        String(root.ino),
+        String(root.birthtimeNs),
+        rows[i],
+        stat?.mode,
+      ]),
+    )
+    if (!stat) {
+      if (status[1] !== "D") continue
+    } else if (stat.isSymbolicLink()) {
+      hash.update(await readlink(file, { encoding: "buffer" }))
+    } else if (stat.isFile() && stat.size < HARD_MAX_GIT_FILE_BYTES) {
+      hash.update(await readFile(file))
+    } else continue
+    versions.set(path, {
+      reviewToken: hash.digest("hex"),
+      untracked: status === "??",
+      changedAt: stat?.ctimeMs,
+    })
+  }
+  return versions
+}
+
+export const staleDiscard = {
+  ok: false,
+  code: "STALE_REVIEW",
+  message:
+    "The selected changes no longer match the review. Refresh before discarding.",
+} as const
+
+export async function discard(
+  { worktreePath, files }: Target & { files: DiscardReview[] },
+  dir: string,
+) {
+  if ((await requireGitRoot(worktreePath).catch(() => null)) !== dir)
+    return staleDiscard
+  const paths = files.map(({ path }) => path)
+  for (const path of paths) {
+    if (!validRelativePath(path)) throw new Error("Invalid worktree path")
+    if (!(await validPath(dir, path))) return staleDiscard
+  }
+  const current = await discardVersions(dir, paths)
+  const tracked: string[] = []
+  const remove: string[] = []
+  for (const { path, reviewToken } of files) {
+    const version = current.get(path)
+    if (!version || version.reviewToken !== reviewToken) return staleDiscard
+    if (version.untracked) remove.push(path)
+    else tracked.push(path)
+  }
   if (tracked.length)
     await runGit(dir, [
       "--literal-pathspecs",

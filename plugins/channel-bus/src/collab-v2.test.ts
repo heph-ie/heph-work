@@ -1341,6 +1341,7 @@ describe("collab-mcp", () => {
     expect(rig.engine.takeSteeringSnapshot).toHaveBeenCalledWith(
       rig.subagentThread.id,
       subTurn.id,
+      undefined,
     )
 
     // ask_human_gate binds to active turn and resolves through GateService.

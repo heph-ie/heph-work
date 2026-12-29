@@ -66,6 +66,12 @@ export class WorktreeService extends Service {
       host.locks,
       config.maxFileBytes,
       {
+        getTerminals: async () => {
+          if (!host.rpc.has("pty.list")) return []
+          return z
+            .array(z.object({ ptyId: z.string(), cwd: z.string() }))
+            .parse(await host.rpc.dispatch("pty.list", {}))
+        },
         getSetupPolicy: async () => {
           if (!host.rpc.has("settings.get")) return "auto"
           const settings = await host.rpc.dispatch("settings.get", {})
@@ -77,7 +83,7 @@ export class WorktreeService extends Service {
         },
       },
     )
-    registerInspection(host)
+    registerInspection(host, this.manager)
     const projectInput = z.object({ workspaceId: z.string().min(1) })
     host.rpc.register({
       method: "workspace.projectConfig",
@@ -155,10 +161,19 @@ export class WorktreeService extends Service {
       method: "worktree.remove",
       inputSchema: z.object({
         worktreeId: z.string().min(1),
+        force: z.boolean().optional(),
+        expectedThreadIds: z.array(z.string().min(1)).optional(),
       }),
       handler: async (params: unknown) => {
-        const { worktreeId } = params as { worktreeId: string }
-        await this.manager.removeWorktree(worktreeId)
+        const { worktreeId, force, expectedThreadIds } = params as {
+          worktreeId: string
+          force?: boolean
+          expectedThreadIds?: string[]
+        }
+        await this.manager.removeWorktree(worktreeId, {
+          force,
+          expectedThreadIds,
+        })
         return { ok: true }
       },
     })
@@ -166,6 +181,10 @@ export class WorktreeService extends Service {
 
   createForThread(input: Parameters<WorktreeManager["createForThread"]>[0]) {
     return this.manager.createForThread(input)
+  }
+
+  waitForProvisioning(threadIds: string[]) {
+    return this.manager.waitForProvisioning(threadIds)
   }
 
   acquireWriteLock(targetPath: string, ownerId: string) {
@@ -199,8 +218,11 @@ export class WorktreeService extends Service {
     return this.manager.getWorktreeStatus(worktreeId)
   }
 
-  removeWorktree(worktreeId: string) {
-    return this.manager.removeWorktree(worktreeId)
+  removeWorktree(
+    worktreeId: string,
+    options?: Parameters<WorktreeManager["removeWorktree"]>[1],
+  ) {
+    return this.manager.removeWorktree(worktreeId, options)
   }
 
   /** Outbox adapter for daemons wiring `openStore` effect handlers. */

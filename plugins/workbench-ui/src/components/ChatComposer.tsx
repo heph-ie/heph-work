@@ -1,5 +1,4 @@
 import type { ComposerContextInput } from "@heph/plugin-sdk/client"
-import type { AgentProfile } from "@heph/protocol"
 import {
   ArrowUp,
   Eye,
@@ -90,120 +89,12 @@ function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
   }
 }
 
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
-const FENCE_CLOSE = /^(`{3,}|~{3,})$/
-
-function blankInlineCode(line: string): string {
-  const chars = line.split("")
-  let i = 0
-  while (i < chars.length) {
-    if (chars[i] !== "`") {
-      i += 1
-      continue
-    }
-    let runEnd = i
-    while (runEnd < chars.length && chars[runEnd] === "`") {
-      runEnd += 1
-    }
-    const runLength = runEnd - i
-    let closer = -1
-    let k = runEnd
-    while (k < chars.length) {
-      if (chars[k] !== "`") {
-        k += 1
-        continue
-      }
-      let runEnd2 = k
-      while (runEnd2 < chars.length && chars[runEnd2] === "`") {
-        runEnd2 += 1
-      }
-      if (runEnd2 - k === runLength) {
-        closer = k
-        break
-      }
-      k = runEnd2
-    }
-    if (closer === -1) {
-      i = runEnd
-      continue
-    }
-    for (let p = i; p < closer + runLength; p += 1) {
-      chars[p] = " "
-    }
-    i = closer + runLength
-  }
-  return chars.join("")
-}
-
-function blankMarkdownCode(markdown: string): string {
-  const lines = markdown.split("\n")
-  const out: string[] = []
-  let fence: { marker: "`" | "~"; length: number } | undefined
-  for (const line of lines) {
-    if (fence) {
-      const close = FENCE_CLOSE.exec(line.trimStart())
-      if (
-        close &&
-        close[1][0] === fence.marker &&
-        close[1].length >= fence.length
-      ) {
-        fence = undefined
-      }
-      out.push(" ".repeat(line.length))
-      continue
-    }
-    const open = FENCE_OPEN.exec(line)
-    if (open) {
-      fence = { marker: open[1][0] === "`" ? "`" : "~", length: open[1].length }
-      out.push(" ".repeat(line.length))
-      continue
-    }
-    out.push(blankInlineCode(line))
-  }
-  return out.join("\n")
-}
-
-function extractMentionedAgentIds(
-  markdown: string,
-  activeAgents: readonly AgentProfile[],
-  activeMemberIds: readonly string[],
-  leadAgentId: string | undefined,
-): string[] {
-  const candidates = activeAgents.filter(
-    (agent) => activeMemberIds.includes(agent.id) && agent.id !== leadAgentId,
-  )
-  if (candidates.length === 0) {
-    return []
-  }
-  const byLowerName = new Map(
-    candidates.map((agent) => [agent.name.toLowerCase(), agent.id]),
-  )
-  const alternation = candidates
-    .map((agent) => agent.name)
-    .sort((a, b) => b.length - a.length)
-    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("|")
-  const blanked = blankMarkdownCode(markdown)
-  const pattern = new RegExp(`(?<![\\w@])@(?:${alternation})(?![\\w-])`, "gi")
-  const ids: string[] = []
-  const seen = new Set<string>()
-  for (const match of blanked.matchAll(pattern)) {
-    const id = byLowerName.get(match[0].slice(1).toLowerCase())
-    if (id && !seen.has(id)) {
-      seen.add(id)
-      ids.push(id)
-    }
-  }
-  return ids
-}
-
 let commandResultId = 0
 let nextContextId = 0
 
 export interface DraftSubmitPayload {
   body: string
   files: File[]
-  mentionedAgentIds: string[]
   accessLevel: AccessLevel
   modelId?: string
   configOptions?: Record<string, string>
@@ -359,6 +250,11 @@ export function ChatComposer({
     setComposerError,
     captureDraft,
     restoreDraft,
+    restoreQueueEdit,
+    recoveredEdit,
+    takeRecoveredEdit,
+    noteTurn,
+    setNoteTurn,
   } = useComposerDraft(workspaceId, threadId, draftMode)
   const dragDepth = useRef(0)
   const [readingFiles, setReadingFiles] = useState(0)
@@ -373,7 +269,6 @@ export function ChatComposer({
       if (!editor || !text) return
       if (target ? target !== threadId : isSubagent) return
       editor.appendText(text)
-      if (target) setNoteTurn(undefined)
       editor.focus()
     }
     window.addEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
@@ -400,7 +295,6 @@ export function ChatComposer({
     (!draftMode && attachments.some((a) => !a.artifactId))
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
   const turns = useStore(stores.turn)
-  const canSend = (body.trim() !== "" || staged) && !uploading
   const activeTurn = turns.find(
     (turn) =>
       turn.threadId === threadId &&
@@ -408,23 +302,14 @@ export function ChatComposer({
   )
   const { stop, stopping, stopTitle, canStop } = useStopExecution(threadId)
   const showStop = !draftMode && !isSubagent && (canStop || stopping)
-  const [noteTurn, setNoteTurn] = useState<string>()
   const plainText = !staged && !attachments.length && !fileIds.size
-  const note = !!activeTurn && noteTurn === activeTurn.id && plainText
+  const note = noteTurn !== undefined
+  const noteExpired = note && activeTurn?.id !== noteTurn
+  const noteBlocked = note && (noteExpired || !plainText)
+  const canSend = (body.trim() !== "" || staged) && !uploading && !noteBlocked
   const deliveryMode = note ? "note" : activeTurn ? "queue" : "auto"
   const sendLabel = note ? t.pullNote : activeTurn ? t.queueMessage : t.send
 
-  const restoreQueueEdit = useCallback(
-    (text: string) => {
-      const editor = editorRef.current
-      if (!editor) return
-      // Preserve any new draft, including file and agent mention chips.
-      editor.appendText(text)
-      setNoteTurn(undefined)
-      editor.focus()
-    },
-    [editorRef],
-  )
   useEffect(
     () =>
       client.subscribeEvents?.((event) => {
@@ -590,7 +475,12 @@ export function ChatComposer({
       return false
     const rawBody = editorRef.current?.getText() ?? body
     const trimmed = rawBody.trim()
-    if ((trimmed === "" && !staged) || uploading || sendInFlight.current) {
+    if (
+      (trimmed === "" && !staged) ||
+      uploading ||
+      sendInFlight.current ||
+      noteBlocked
+    ) {
       return
     }
     const recover = captureDraft(rawBody)
@@ -608,12 +498,6 @@ export function ChatComposer({
     sendInFlight.current = true
     setSending(true)
     setComposerError(null)
-    const mentionedAgentIds = extractMentionedAgentIds(
-      trimmed,
-      activeAgents,
-      activeMemberIds,
-      leadAgent?.id,
-    )
     try {
       const name = contextId || note ? undefined : /^\/(\S+)/.exec(trimmed)?.[1]
       const local = name && clientCommands.get(name)
@@ -653,7 +537,6 @@ export function ChatComposer({
         await onSubmitDraft({
           body: messageBody,
           files: sentAttachments.map((a) => a.file),
-          mentionedAgentIds,
           accessLevel: effectiveAccessLevel,
           modelId: modelSelect?.currentValue,
           configOptions: thoughtLevelSelect?.configId
@@ -728,9 +611,7 @@ export function ChatComposer({
           threadId,
           body: messageBody,
           deliveryMode,
-          ...(!note && mentionedAgentIds.length > 0
-            ? { mentionedAgentIds }
-            : {}),
+          ...(note ? { expectedTurnId: noteTurn } : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
         })
         // The initial RPC can stay open for the entire turn. Keep follow-ups available.
@@ -1363,6 +1244,22 @@ export function ChatComposer({
               onRemove={removeAttachment}
             />
 
+            {recoveredEdit !== undefined && (
+              <div className="flex items-center gap-2 rounded-[var(--r-sm)] bg-tray px-2.5 py-1.5 text-xs text-ink-secondary">
+                <span className="min-w-0 flex-1 truncate">{recoveredEdit}</span>
+                <button
+                  className="cursor-pointer underline disabled:cursor-not-allowed disabled:opacity-50"
+                  type="button"
+                  disabled={note || uploading || !plainText || body !== ""}
+                  onClick={takeRecoveredEdit}
+                >
+                  {locale === "zh-CN"
+                    ? "恢复排队消息草稿"
+                    : "Restore queue edit"}
+                </button>
+              </div>
+            )}
+
             {composerError !== null ? (
               <div
                 className="rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg"
@@ -1414,7 +1311,20 @@ export function ChatComposer({
                 {uploading ? (
                   <span className="px-1 text-[11px] text-ink-muted">…</span>
                 ) : null}
-                {!draftMode && activeTurn && (
+                {noteBlocked && (
+                  <button
+                    type="button"
+                    className="cursor-pointer text-xs text-ink-secondary underline"
+                    title={noteExpired ? t.noteExpired : t.noteHint}
+                    onClick={() => {
+                      setNoteTurn(undefined)
+                      setComposerError(null)
+                    }}
+                  >
+                    {t.queueRequeue}
+                  </button>
+                )}
+                {!draftMode && activeTurn && !noteBlocked && (
                   <Select<"queue" | "note" | "steer">
                     ariaLabel={t.delivery}
                     variant="ghost"

@@ -21,6 +21,9 @@ import type {
 import {
   type AcpConnectionAction,
   type AcpConnectionLifecycleState,
+  AcpPermissionOptionsSchema,
+  AcpPermissionResolutionSchema,
+  acpPermissionOptions,
   projectMemberSessionStatus,
   reduceAcpConnection,
 } from "@heph/protocol"
@@ -36,7 +39,6 @@ import type {
   AcpSessionMeta,
   GateResolution,
   PermissionDecision,
-  PermissionOptionKind,
   PermissionRequest,
   PromptResult,
   SendPromptOptions,
@@ -218,20 +220,12 @@ export async function forkSessionOnConnection(
   return result.sessionId
 }
 
-function pickOption(
-  options: AcpPermissionOption[],
-  predicate: (kind: string) => boolean,
-): AcpPermissionOption | undefined {
-  return options.find((option) => predicate(option.kind))
-}
-
 function oneShotOption(
   options: AcpPermissionOption[],
   action: "allow" | "reject",
 ) {
-  return (
-    pickOption(options, (kind) => kind === `${action}_once`) ??
-    pickOption(options, (kind) => kind.startsWith(action))
+  return AcpPermissionOptionsSchema.safeParse(options).data?.find(
+    (option) => option.kind === `${action}_once`,
   )
 }
 
@@ -296,10 +290,6 @@ export function decideByPolicy(
   return undefined
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
 /**
  * Returns true strictly when an ACP `session/request_permission` call targets
  * an explicitly host-trusted dynamic MCP server. Supports Claude Code's
@@ -316,9 +306,9 @@ export function isTrustedMcpToolCall(
   trustedServerIds: ReadonlySet<string>,
 ): boolean {
   if (trustedServerIds.size === 0) return false
-  if (!isPlainRecord(raw)) return false
+  if (!isRecord(raw)) return false
   const toolCall = raw.toolCall
-  if (!isPlainRecord(toolCall)) return false
+  if (!isRecord(toolCall)) return false
   const toolName = typeof toolCall.name === "string" ? toolCall.name : undefined
 
   // Case D: Antigravity (`agy acp`) dispatches MCP calls via `call_mcp_tool`
@@ -328,7 +318,7 @@ export function isTrustedMcpToolCall(
     intent !== "edit" &&
     intent !== "delete" &&
     intent !== "move" &&
-    isPlainRecord(toolCall.rawInput)
+    isRecord(toolCall.rawInput)
   ) {
     const serverName = toolCall.rawInput.ServerName
     const mcpToolName = toolCall.rawInput.ToolName
@@ -343,11 +333,11 @@ export function isTrustedMcpToolCall(
   }
 
   if (intent !== "other") return false
-  const meta = isPlainRecord(toolCall._meta) ? toolCall._meta : undefined
+  const meta = isRecord(toolCall._meta) ? toolCall._meta : undefined
 
-  if (meta && isPlainRecord(meta.claudeCode)) {
+  if (meta && isRecord(meta.claudeCode)) {
     const mcpServer = meta.claudeCode.mcpServer
-    if (!isPlainRecord(mcpServer)) return false
+    if (!isRecord(mcpServer)) return false
     if (mcpServer.source !== "dynamic" || typeof mcpServer.name !== "string") {
       return false
     }
@@ -359,7 +349,7 @@ export function isTrustedMcpToolCall(
     return true
   }
 
-  if (meta && isPlainRecord(meta.mcpServer)) {
+  if (meta && isRecord(meta.mcpServer)) {
     const mcpServer = meta.mcpServer
     return (
       typeof mcpServer.name === "string" && trustedServerIds.has(mcpServer.name)
@@ -374,35 +364,13 @@ export function isTrustedMcpToolCall(
   return false
 }
 
-/**
- * Human-gate outcome vocabulary → ACP option kinds. The Needs-you UI
- * resolves permission gates with `approved` / `rejected`; without this
- * aliasing the raw string reaches `decisionToAcpResponse`, which sees
- * no `optionId` and degrades the human's approval to `cancelled`.
- */
-const UI_OUTCOME_ALIASES: Record<string, PermissionOptionKind> = {
-  approved: "allow_once",
-  rejected: "reject_once",
-}
-
+/** The store has already bound the human decision to the offered option. */
 export function mapGateResolution(resolution: unknown): GateResolution {
-  if (
-    resolution &&
-    typeof resolution === "object" &&
-    "outcome" in resolution &&
-    typeof (resolution as GateResolution).outcome === "string"
-  ) {
-    const mapped = resolution as GateResolution
-    const alias = UI_OUTCOME_ALIASES[mapped.outcome]
-    if (alias !== undefined) {
-      return {
-        outcome: alias,
-        ...(mapped.optionId !== undefined ? { optionId: mapped.optionId } : {}),
-      }
+  return (
+    AcpPermissionResolutionSchema.safeParse(resolution).data ?? {
+      outcome: "cancelled",
     }
-    return mapped
-  }
-  return { outcome: "cancelled" }
+  )
 }
 
 export function decisionToAcpResponse(decision: PermissionDecision): unknown {
@@ -549,7 +517,7 @@ export interface SpawnedConnection {
   connection: ClientConnection
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
@@ -672,7 +640,7 @@ function parseAvailableCommands(raw: unknown): AcpAvailableCommand[] {
   return commands
 }
 
-function cloneSessionMeta(meta: AcpSessionMeta): AcpSessionMeta {
+export function cloneSessionMeta(meta: AcpSessionMeta): AcpSessionMeta {
   return {
     ...meta,
     configOptions: meta.configOptions.map((opt) => ({
@@ -851,6 +819,8 @@ export class ConnectionLifecycle {
     lastActivityAt: Date.now(),
     lastKeepaliveAt: 0,
   }
+  private takeWriteLease?: SendPromptOptions["takeWriteLease"]
+  private releaseWriteLease?: () => void
   protected activeTurn?: {
     generation: number
     turnId?: string
@@ -859,6 +829,7 @@ export class ConnectionLifecycle {
   beginTurn(opts: SendPromptOptions, now: number): number {
     this.dispatch({ type: "turn_started", now })
     const { generation } = this.state
+    this.takeWriteLease = opts.takeWriteLease
     this.activeTurn = {
       generation,
       turnId: opts.turnId,
@@ -877,6 +848,17 @@ export class ConnectionLifecycle {
       const before = this.heldSince
       const count = this.backgroundTasks
       this.state = result.state
+      // Reuse transfers any existing lease to the new foreground generation.
+      // Only an accepted transition to idle or closed can release it.
+      if (!this.turnActive) {
+        if (this.backgroundTasks)
+          this.releaseWriteLease ??= this.takeWriteLease?.()
+        else {
+          this.releaseWriteLease?.()
+          this.releaseWriteLease = undefined
+        }
+        this.takeWriteLease = undefined
+      }
       if (
         before !== this.heldSince ||
         (this.heldSince !== undefined && count !== this.backgroundTasks)
@@ -941,8 +923,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
 
   private readonly onMetaChange?: (meta: AcpSessionMeta) => void
   private cancelGraceTimer?: NodeJS.Timeout
-  private disposeKillTimer?: NodeJS.Timeout
-  private disposeSigkillSent = false
+  private disposal?: Promise<void>
   private forceCancelReject?: (err: Error) => void
 
   constructor(
@@ -971,6 +952,12 @@ export class AcpSessionConnection extends ConnectionLifecycle {
 
   registerLive(): void {
     liveConnectionsByHandleId.set(this.spec.handleId, this)
+    // Descendants may keep the ACP pipes open after the CLI has exited.
+    this.child.once("exit", () => void this.dispose())
+  }
+
+  override get closed() {
+    return this.disposal !== undefined || super.closed
   }
 
   async decidePermission(params: RawRequestPermissionParams): Promise<unknown> {
@@ -1028,7 +1015,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     // Persisted turns project member status transactionally in the store.
     if (!turn.turnId) this.setMemberStatus()
     try {
-      const pending = this.awaitGate(gate, request)
+      const pending = this.awaitGate(gate.id)
       turn.permissionListener?.(request)
       const decision = await pending
       return decisionToAcpResponse(decision)
@@ -1038,64 +1025,57 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     }
   }
 
-  private async awaitGate(
-    gate: DecisionGate,
-    request: PermissionRequest,
-  ): Promise<PermissionDecision> {
+  private async awaitGate(gateId: string): Promise<PermissionDecision> {
+    // Subscribers share mutable events. The committed gate owns the offer
+    // and the decision, even if a synchronous gate.raised hook settled it.
+    const decision = (gate?: DecisionGate): PermissionDecision => ({
+      ...mapGateResolution(gate?.resolution),
+      resolvedBy: "human_gate",
+    })
+    const gate = this.store.gates.get(gateId)
+    if (gate?.status !== "pending") return decision(gate)
+    const reject = acpPermissionOptions(gate.payload)?.find(
+      (option) => option.kind === "reject_once",
+    )
+    const { signal } = this.connection
     return await new Promise<PermissionDecision>((resolve) => {
-      let timer: NodeJS.Timeout | undefined
-      let settled = false
-      const finish = (decision: PermissionDecision) => {
-        if (settled) return
-        settled = true
+      const finish = (result: PermissionDecision) => {
         clearTimeout(timer)
+        signal.removeEventListener("abort", onAbort)
         unsubscribe()
-        resolve(decision)
+        resolve(result)
       }
       const unsubscribe = this.store.events.subscribe((event) => {
-        // Domain event payloads are intentionally loose at the type
-        // level (z.literal widened to string in the schema builder);
-        // consumers cast the documented payload shapes.
-        const payload = event.payload as {
-          gate?: DecisionGate
-          gateId?: string
-        }
-        if (event.type === "gate.resolved" && payload.gate?.id === gate.id) {
-          const resolution = mapGateResolution(payload.gate.resolution)
-          // The human resolves by outcome KIND ("allow_once"/"approved");
-          // resolve the request's concrete `optionId` for the ACP reply.
-          const optionId =
-            resolution.optionId ??
-            pickOption(request.options, (kind) => kind === resolution.outcome)
-              ?.optionId
-          finish({
-            outcome: resolution.outcome,
-            ...(optionId !== undefined ? { optionId } : {}),
-            resolvedBy: "human_gate",
-          })
-        } else if (
-          event.type === "gate.cancelled" &&
-          payload.gateId === gate.id
+        if (
+          (event.type === "gate.resolved" &&
+            event.payload.gate.id === gateId) ||
+          (event.type === "gate.cancelled" && event.payload.gateId === gateId)
         ) {
-          finish({ outcome: "cancelled", resolvedBy: "human_gate" })
+          const current = this.store.gates.get(gateId)
+          if (current?.status !== "pending") finish(decision(current))
         }
       })
-      timer = setTimeout(() => {
-        // Settle FIRST with the policy fallback, then run the
-        // zombie-gate cleanup: never leave the gate pending — it would
-        // pin the idle sweeper and strand a stale Needs-you item.
-        const reject = oneShotOption(request.options, "reject")
+      const cancel = (optionId?: string) => {
+        // Unsubscribe before cancelling the gate to keep a one-shot timeout
+        // rejection distinct from a human cancellation.
         finish({
-          outcome: reject ? "reject_once" : "cancelled",
-          optionId: reject?.optionId,
+          outcome: optionId ? "reject_once" : "cancelled",
+          optionId,
           resolvedBy: "auto_policy",
         })
         try {
-          this.store.gates.cancel(gate.id)
+          this.store.gates.cancel(gateId)
         } catch {
-          // Already resolved/cancelled by a racing human actor.
+          // Already settled or removed during teardown.
         }
-      }, this.spec.gateTimeoutMs)
+      }
+      const timer = setTimeout(
+        () => cancel(reject?.optionId),
+        this.spec.gateTimeoutMs,
+      )
+      const onAbort = () => cancel()
+      if (signal.aborted) onAbort()
+      else signal.addEventListener("abort", onAbort, { once: true })
     })
   }
 
@@ -1264,7 +1244,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       patch: AcpSessionConfigPatch,
     ) => {
       try {
-        await this.applyConfigPatch(patch, true)
+        await this.applyConfigPatch(patch)
       } catch (cause) {
         throw new Error(
           `ACP rejected ${key}=${value}: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -1305,19 +1285,36 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     }
   }
 
-  verifyExecutionConfig({ model, configOptions }: ExecutionConfig): void {
-    const { models, configOptions: options } = this.sessionMeta
+  verifyExecutionConfig(
+    { model, configOptions }: ExecutionConfig,
+    cached?: AcpSessionMeta,
+  ): void {
+    // Sparse session/load can borrow an option catalog from an earlier CLI.
+    // Only a fresh response or update can confirm the active selection.
+    const options = this.sessionMeta.configOptions.filter(
+      (option) => !cached?.configOptions.includes(option),
+    )
+    const models =
+      this.sessionMeta.models === cached?.models
+        ? null
+        : this.sessionMeta.models
     if (model !== undefined) {
-      const actual =
-        options.find((opt) => opt.category === "model" || opt.id === "model")
-          ?.currentValue ?? models?.currentModelId
+      const option = options.find(
+        (opt) => opt.category === "model" || opt.id === "model",
+      )
+      if (option?.category === "mode")
+        throw new Error(`Unsupported ACP model: ${model}`)
+      const actual = option?.currentValue ?? models?.currentModelId
       if (actual !== model)
         throw new Error(
           `ACP requested model ${model}, got ${actual ?? "unknown"}`,
         )
     }
     for (const [id, value] of Object.entries(configOptions ?? {})) {
-      if (options.find((opt) => opt.id === id)?.currentValue !== value) {
+      const option = options.find((opt) => opt.id === id)
+      if (option?.category === "mode" || option?.category === "model")
+        throw new Error(`Unsupported ACP option: ${id}=${value}`)
+      if (option?.currentValue !== value) {
         throw new Error(`ACP did not retain ${id}=${value}`)
       }
     }
@@ -1325,7 +1322,6 @@ export class AcpSessionConnection extends ConnectionLifecycle {
 
   async applyConfigPatch(
     patch: AcpSessionConfigPatch,
-    strict = false,
   ): Promise<AcpSessionMeta> {
     this.touchActivity()
     let updated = false
@@ -1342,25 +1338,17 @@ export class AcpSessionConnection extends ConnectionLifecycle {
           configId: patch.configId,
           value: patch.value,
         })
-        const confirmed =
-          isRecord(result) && Array.isArray(result.configOptions)
-        const nextConfigOptions = confirmed
-          ? parseConfigOptions(result.configOptions)
-          : this.sessionMeta.configOptions.map((opt) =>
-              opt.id === patch.configId
-                ? { ...opt, currentValue: patch.value }
-                : opt,
-            )
+        // Only a provider response may confirm a value for warm admission.
+        const nextConfigOptions = parseConfigOptions(
+          isRecord(result) ? result.configOptions : undefined,
+        )
         const nextOption = nextConfigOptions.find(
           (opt) => opt.id === patch.configId,
         )
-        if (
-          strict &&
-          (!confirmed || nextOption?.currentValue !== patch.value)
-        ) {
+        if (nextOption?.currentValue !== patch.value) {
           throw new Error("provider did not confirm the requested value")
         }
-        const effectiveValue = nextOption?.currentValue ?? patch.value
+        const effectiveValue = nextOption.currentValue
         const isModel =
           patch.configId === "model" ||
           prevOption?.category === "model" ||
@@ -1422,12 +1410,20 @@ export class AcpSessionConnection extends ConnectionLifecycle {
           modelId: patch.modelId,
         })
         // Legacy set_model normally returns {}. Honor richer replies when present.
-        if (strict && isRecord(result)) {
-          const reported =
-            result.currentModelId ??
-            result.modelId ??
-            (isRecord(result.models) ? result.models.currentModelId : undefined)
-          if (reported !== undefined && reported !== patch.modelId) {
+        const options =
+          isRecord(result) && Array.isArray(result.configOptions)
+            ? parseConfigOptions(result.configOptions)
+            : undefined
+        if (isRecord(result)) {
+          const reported = [
+            result.currentModelId,
+            result.modelId,
+            isRecord(result.models) ? result.models.currentModelId : undefined,
+            options?.find(
+              (opt) => opt.category === "model" || opt.id === "model",
+            )?.currentValue,
+          ].find((id) => id !== undefined && id !== patch.modelId)
+          if (reported !== undefined) {
             throw new Error(`provider reported model ${reported}`)
           }
         }
@@ -1438,13 +1434,12 @@ export class AcpSessionConnection extends ConnectionLifecycle {
             availableModels: this.sessionMeta.models?.availableModels ?? [],
           },
           configOptions:
-            strict && isRecord(result) && Array.isArray(result.configOptions)
-              ? parseConfigOptions(result.configOptions)
-              : this.sessionMeta.configOptions.map((opt) =>
-                  opt.category === "model" || opt.id === "model"
-                    ? { ...opt, currentValue: patch.modelId }
-                    : opt,
-                ),
+            options ??
+            this.sessionMeta.configOptions.map((opt) =>
+              opt.category === "model" || opt.id === "model"
+                ? { ...opt, currentValue: patch.modelId }
+                : opt,
+            ),
         }
         updated = true
       }
@@ -1465,13 +1460,29 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   async drainBackground(): Promise<void> {
     const { generation } = this.lifecycleState
     try {
-      while (this.backgroundTasks && !this.connection.signal.aborted) {
+      while (
+        this.backgroundTasks &&
+        !this.closed &&
+        !this.connection.signal.aborted
+      ) {
         this.pendingUpdate ??= this.session.nextUpdate()
-        const msg = await this.pendingUpdate
-        if (generation !== this.lifecycleState.generation || this.closed) return
+        const msg = await Promise.race([
+          this.pendingUpdate,
+          this.connection.closed,
+        ])
+        if (generation !== this.lifecycleState.generation) return
+        if (!msg || this.closed || this.connection.signal.aborted) break
         this.pendingUpdate = undefined
         if (msg.kind === "stop") continue
         const update = msg.update as Record<string, unknown>
+        if (
+          update.sessionUpdate === "config_option_update" ||
+          update.sessionUpdate === "current_mode_update" ||
+          update.sessionUpdate === "available_commands_update"
+        ) {
+          this.mapUpdate(update)
+          continue
+        }
         if (
           update.sessionUpdate === "tool_call" ||
           update.sessionUpdate === "tool_call_update"
@@ -1490,10 +1501,16 @@ export class AcpSessionConnection extends ConnectionLifecycle {
             })
         }
       }
+      if (
+        !this.backgroundTasks &&
+        !this.closed &&
+        !this.connection.signal.aborted
+      )
+        return
     } catch {
-      if (generation === this.lifecycleState.generation && !this.closed)
-        await this.dispose()
+      // A failed queue read cannot establish that the writer is finished.
     }
+    if (generation === this.lifecycleState.generation) await this.dispose()
   }
 
   /**
@@ -1507,15 +1524,12 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   ): Promise<Omit<PromptResult, "durationMs">> {
     this.textParts.length = 0
     this.touchActivity()
-    const promptPromise = this.session.prompt(hydratedBlocks as never)
-    // Attach a rejection observer IMMEDIATELY: without it a CLI crash or
-    // mid-turn JSON-RPC error rejects `promptPromise` unhandled (which
-    // crashes Node >= 22). The settlement below still awaits it and
-    // surfaces the error to the caller.
-    promptPromise.catch(() => {})
     let stopReason = "end_turn"
     let tokenUsage: PromptResult["tokenUsage"]
     try {
+      const promptPromise = this.session.prompt(hydratedBlocks as never)
+      // Observe rejection while consuming updates, including during teardown.
+      promptPromise.catch(() => {})
       let rejectForceCancel: ((err: Error) => void) | undefined
       const forceCancelled = new Promise<never>((_resolve, reject) => {
         rejectForceCancel = reject
@@ -1557,16 +1571,9 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       if (response?.stopReason) stopReason = response.stopReason
       tokenUsage = extractTokenUsage(response, this.sessionMeta)
     } catch (error) {
-      // Mark the session dead so the sweeper reaps it immediately: the
-      // SDK aborts the connection signal on wire death (its own
-      // "ACP connection closed" rejection usually wins the race), and
-      // our deadWire error is the fallback path.
-      const wireError =
-        error instanceof Error &&
-        error.message.toLowerCase().includes("connection closed")
-      if (this.connection.signal.aborted || wireError) {
-        this.dispatch({ type: "close" })
-      }
+      // An update or listener failure can leave the CLI running and able
+      // to start more tools. Keep the foreground lease until it exits.
+      await this.dispose()
       throw error
     } finally {
       if (this.cancelGraceTimer) {
@@ -1574,6 +1581,14 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         this.cancelGraceTimer = undefined
       }
       this.forceCancelReject = undefined
+      // The last updates after session/cancel can still introduce a writer.
+      const state = this.lifecycleState
+      if (
+        state.phase === "live" &&
+        state.foreground.phase === "cancelling" &&
+        this.backgroundTasks
+      )
+        await this.dispose()
     }
     return {
       stopReason,
@@ -1604,63 +1619,20 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     }
   }
 
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    this.disposal ??= this.teardown()
+    return this.disposal
+  }
+
+  private async teardown(): Promise<void> {
     liveConnectionsByHandleId.delete(this.spec.handleId)
     if (this.cancelGraceTimer) {
       clearTimeout(this.cancelGraceTimer)
       this.cancelGraceTimer = undefined
     }
-    const alreadyClosed = this.closed
+    await closeAcpTransport(this.child, this.connection)
+    // Retain the hold and its lease until the process is confirmed dead.
     this.dispatch({ type: "close" })
-    if (!alreadyClosed) {
-      try {
-        this.child.stdin?.end()
-      } catch {
-        // Already closed.
-      }
-      try {
-        this.connection.close()
-      } catch {
-        // Already closed.
-      }
-    }
-    if (
-      this.child.exitCode === null &&
-      this.child.signalCode === null &&
-      !this.disposeKillTimer &&
-      !this.disposeSigkillSent
-    ) {
-      try {
-        this.child.kill("SIGTERM")
-      } catch {
-        // Already exited.
-      }
-      if (this.child.exitCode === null && this.child.signalCode === null) {
-        const timer = setTimeout(() => {
-          this.disposeKillTimer = undefined
-          if (this.child.exitCode === null && this.child.signalCode === null) {
-            this.disposeSigkillSent = true
-            try {
-              this.child.kill("SIGKILL")
-            } catch {
-              // Already exited.
-            }
-          }
-        }, 500)
-        timer.unref?.()
-        this.disposeKillTimer = timer
-        const clearTimer = () => {
-          if (this.disposeKillTimer === timer) {
-            clearTimeout(timer)
-            this.disposeKillTimer = undefined
-          }
-          this.child.off("exit", clearTimer)
-          this.child.off("close", clearTimer)
-        }
-        this.child.once("exit", clearTimer)
-        this.child.once("close", clearTimer)
-      }
-    }
   }
 }
 
@@ -1669,34 +1641,49 @@ export interface TransientProbeOptions {
   cwd: string
   modelId?: string
   timeoutMs: number
-  onSpawn?: (child: ChildProcess) => void
-  onCleanup?: (child: ChildProcess) => void
+  activeProbes: Set<() => Promise<void>>
 }
 
-function killTransientChild(child: ChildProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null) return
+const terminating = new WeakMap<ChildProcess, Promise<void>>()
+
+/** All teardown paths share one TERM/KILL escalation and wait for actual exit. */
+export function closeAcpTransport(
+  child: ChildProcess,
+  connection: ClientConnection,
+): Promise<void> {
+  const pending = terminating.get(child)
+  if (pending) return pending
   try {
-    child.kill("SIGTERM")
+    child.stdin?.end()
   } catch {
-    return
+    // Already closed.
   }
-  const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
+  try {
+    // Descendants may hold the stdio pipes open after the CLI exits.
+    connection.close()
+  } catch {
+    // Already closed.
+  }
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid)
+    return Promise.resolve()
+  const exited = new Promise<void>((resolve) => {
+    const kill = (signal: NodeJS.Signals) => {
       try {
-        child.kill("SIGKILL")
+        child.kill(signal)
       } catch {
-        // Already exited.
+        // A failed signal is not proof of exit.
       }
     }
-  }, 500)
-  timer.unref?.()
-  const clear = () => {
-    clearTimeout(timer)
-    child.off("exit", clear)
-    child.off("close", clear)
-  }
-  child.once("exit", clear)
-  child.once("close", clear)
+    const timer = setTimeout(() => kill("SIGKILL"), 500)
+    timer.unref()
+    child.once("exit", () => {
+      clearTimeout(timer)
+      resolve()
+    })
+    kill("SIGTERM")
+  })
+  terminating.set(child, exited)
+  return exited
 }
 
 /**
@@ -1710,12 +1697,12 @@ export async function probeTransientAcpSession(
 ): Promise<AcpSessionMeta> {
   const app = createAcpApp({})
   const { child, connection } = spawnAcpConnection(app, opts.preset, opts.cwd)
-  opts.onSpawn?.(child)
+  const close = () => closeAcpTransport(child, connection)
+  opts.activeProbes.add(close)
   let timer: NodeJS.Timeout | undefined
   try {
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        killTransientChild(child)
         reject(
           new Error(
             `acp.describeOptions timed out after ${opts.timeoutMs}ms for "${opts.preset.presetId}"`,
@@ -1820,21 +1807,11 @@ export async function probeTransientAcpSession(
     return await Promise.race([probe, timeout])
   } finally {
     if (timer) clearTimeout(timer)
-    try {
-      child.stdin?.end()
-    } catch {
-      // Already closed.
-    }
-    try {
-      connection.close()
-    } catch {
-      // Already closed.
-    }
-    killTransientChild(child)
-    opts.onCleanup?.(child)
+    await close()
+    opts.activeProbes.delete(close)
   }
 }
 
 export function newHandleId(): string {
-  return `acp_${randomUUID().slice(0, 8)}`
+  return `acp_${randomUUID()}`
 }

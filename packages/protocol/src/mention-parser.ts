@@ -1,3 +1,6 @@
+import type { MessageDelivery } from "./delivery.js"
+import type { AgentProfile } from "./entities.js"
+
 /**
  * Deterministic Markdown code-blanker and code-safe `@Name` mention
  * extraction (Task 9, Review Focus #2).
@@ -104,6 +107,7 @@ function blankInlineCode(line: string): string {
 export function extractMentions(
   markdown: string,
   validNames: Set<string>,
+  ignoreCase = false,
 ): string[] {
   if (validNames.size === 0) return []
   const blanked = blankMarkdownCode(markdown)
@@ -111,7 +115,10 @@ export function extractMentions(
     .sort((a, b) => b.length - a.length)
     .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("|")
-  const pattern = new RegExp(`(?<![\\w@])@(?:${alternation})(?![\\w-])`, "g")
+  const pattern = new RegExp(
+    `(?<![\\w@])@(?:${alternation})(?![\\w-])`,
+    ignoreCase ? "gi" : "g",
+  )
   const mentions: string[] = []
   const seen = new Set<string>()
   for (const match of blanked.matchAll(pattern)) {
@@ -122,4 +129,62 @@ export function extractMentions(
     }
   }
   return mentions
+}
+
+type NamedAgent = Pick<AgentProfile, "id" | "name">
+
+/** Only the caller can decide which profiles belong in the current scope. */
+export function resolveAgentReference<T extends NamedAgent>(
+  reference: string,
+  profiles: readonly T[],
+  explicitIds?: readonly string[],
+): T | undefined {
+  const byId = profiles.find((profile) => profile.id === reference)
+  if (byId) return byId
+  const name = reference.toLowerCase()
+  const matches = profiles.filter(
+    (profile) => profile.name.toLowerCase() === name,
+  )
+  if (matches.length < 2) return matches[0]
+  const selected = matches.filter((profile) =>
+    explicitIds?.includes(profile.id),
+  )
+  if (selected.length === 1) return selected[0]
+  throw new Error(`Ambiguous agent name "${reference}". Use an agent ID.`)
+}
+
+export function resolveMentions<T extends NamedAgent>(
+  markdown: string,
+  profiles: readonly T[],
+  explicitIds: readonly string[] = [],
+  previous?: Pick<MessageDelivery, "body" | "mentionedAgentIds">,
+): T[] {
+  const selected = new Map<string, T>()
+  const byId = new Map(profiles.map((agent) => [agent.id, agent]))
+  for (const id of explicitIds) {
+    const agent = byId.get(id)
+    if (agent) selected.set(id, agent)
+  }
+  const names = new Set(profiles.flatMap(({ name, id }) => [name, id]))
+  const priorRefs = previous
+    ? new Set(
+        extractMentions(previous.body, names, true).map((ref) =>
+          ref.toLowerCase(),
+        ),
+      )
+    : undefined
+  for (const ref of extractMentions(markdown, names, true)) {
+    const agent = resolveAgentReference(ref, profiles, explicitIds)
+    if (!agent) continue
+    // Editing other prose must not assign an unchanged @name to a namesake.
+    if (
+      priorRefs?.has(ref.toLowerCase()) &&
+      !previous?.mentionedAgentIds?.includes(agent.id)
+    )
+      throw new Error(
+        `Delivery recipient changed for @${ref}. Use an agent ID.`,
+      )
+    selected.set(agent.id, agent)
+  }
+  return [...selected.values()]
 }

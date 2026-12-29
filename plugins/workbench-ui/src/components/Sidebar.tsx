@@ -325,7 +325,18 @@ export function Sidebar({
         threadId: mainRootThreadId(visibleThreads, thread.channelId),
       })
     try {
-      await client.call("thread.delete", { threadId: thread.id })
+      const { retainedWorktreeIds } = await client.call<{
+        retainedWorktreeIds: string[]
+      }>("thread.delete", { threadId: thread.id })
+      if (retainedWorktreeIds?.length)
+        toast.show({
+          tone: "warn",
+          title: `${t.worktreesKept} · ${retainedWorktreeIds.length}`,
+          action: {
+            label: t.workspaces,
+            onClick: () => navigate({ kind: "settings-workspaces" }),
+          },
+        })
     } catch (error) {
       stores.thread.set((prev) => upsertEntity(prev, thread))
       report(error)

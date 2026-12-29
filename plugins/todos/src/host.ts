@@ -1,19 +1,18 @@
+import { KeyedSerialExecutor } from "@heph/node-kit"
 import {
   type AgentToolCallerContext,
   type AgentToolSpec,
   defineAgentTool,
   defineHostPlugin,
   type ExecutionPost,
-  type GateHook,
   type HephHostContext,
+  inspectExecution,
   postExecutionMessage,
+  requireExecutionAgent,
 } from "@heph/plugin-sdk/host"
 import {
-  type AgentProfile,
-  type MessageDelivery,
   type PermissionPolicy,
   PermissionPolicySchema,
-  type Turn,
   type WorkTodo,
   WorkTodoAssigneeKindSchema,
   WorkTodoCreateSchema,
@@ -24,7 +23,7 @@ import {
   WorkTodoStatusSchema,
   workTodoBindingPatch,
 } from "@heph/protocol"
-import { z } from "zod/v4"
+import { z } from "zod"
 import { launch } from "./launch.js"
 
 const text = z.string().trim().min(1)
@@ -56,16 +55,8 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     ctx.rpc.register({ method, handler })
   const updateTask = (id: string, patch: WorkTodoPatch) =>
     call<WorkTodo>("todos.store.update", { id, patch })
-  // Serialize launch claims and state changes. Git setup and agent turns run outside this section.
-  let tail = Promise.resolve()
-  function serial<T>(fn: () => Promise<T>) {
-    const result = tail.then(fn)
-    tail = result.then(
-      () => {},
-      () => {},
-    )
-    return result
-  }
+  // Launch claims share a global concurrency limit across cards.
+  const mutations = new KeyedSerialExecutor<"tasks">()
   async function getTask(id: string, workspaceId?: string) {
     const task = await call<WorkTodo | null>("todos.store.get", { id })
     if (
@@ -75,12 +66,8 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       throw new Error("Task not found")
     return task
   }
-  async function agent(workspaceId: string, id?: string) {
-    const active = await call<AgentProfile[]>("agent.list", { workspaceId })
-    const profile = active.find((a) => a.id === id && !a.archivedAt)
-    if (!profile) throw new Error("Select an active agent in this workspace")
-    return profile
-  }
+  const agent = (workspaceId: string, id?: string) =>
+    requireExecutionAgent(ctx, workspaceId, id)
   // A user can cancel an in-flight checkout before it binds a thread.
   const pending = new Map<
     string,
@@ -91,7 +78,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     ceiling?: PermissionPolicy,
     caller?: AgentToolCallerContext,
   ) {
-    const claimed = await serial(async () => {
+    const claimed = await mutations.run("tasks", async () => {
       const current = await getTask(id, caller?.workspaceId)
       if (current.assigneeKind !== "agent" || !current.agentProfileId)
         throw new Error("Assign this task to an agent before starting it")
@@ -133,7 +120,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         ctx,
         task,
         async ({ note, ...ids }) => {
-          task = await serial(async () => {
+          task = await mutations.run("tasks", async () => {
             launchSignal.throwIfAborted()
             return updateTask(id, {
               ...ids,
@@ -146,10 +133,10 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         launchSignal,
         caller?.permissionPolicy ?? ceiling,
       )
-      return await serial(() => submitted(task, posted))
+      return await mutations.run("tasks", () => submitted(task, posted))
     } catch (err) {
       report(err)
-      const failed = await serial(async () => {
+      const failed = await mutations.run("tasks", async () => {
         if (pending.get(id) !== claimed || signal.aborted) throw err
         return updateTask(id, {
           status: "failed",
@@ -165,19 +152,9 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       if (pending.get(id) === claimed) pending.delete(id)
     }
   }
-  function matches(task: WorkTodo, turn: Turn) {
-    return (
-      task.executionAgentId === turn.agentProfileId &&
-      (task.executionTurnId
-        ? task.executionTurnId === turn.id
-        : !!task.executionMessageId &&
-          task.executionMessageId === turn.triggerMessageId)
-    )
-  }
-
   // Every asynchronous completion must still own the persisted attempt.
   function updateAttempt(task: WorkTodo, patch: WorkTodoPatch) {
-    return serial(async () => {
+    return mutations.run("tasks", async () => {
       if (signal.aborted) return
       const live = await call<WorkTodo | null>("todos.store.get", {
         id: task.id,
@@ -198,44 +175,27 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       executionPhase: null,
     })
   }
-  async function inspect(task: WorkTodo, startup = false) {
+  async function inspect(task: WorkTodo, interrupted = false) {
     if (signal.aborted) return
     if (
       !task.threadId ||
       (task.executionPhase !== "running" &&
         task.executionPhase !== "dispatching")
     ) {
-      if (startup) await settle(task, "failed")
+      if (interrupted) await settle(task, "failed")
       return
     }
-    const turns = await call<Turn[]>("turn.listByThread", {
-      threadId: task.threadId,
-    })
-    const turn = turns.find((candidate) => matches(task, candidate))
-    if (!turn || turn.status === "queued") {
-      // A paused request can resume after restart. Never post it twice.
-      const deliveries = await call<MessageDelivery[]>("delivery.list", {
-        threadId: task.threadId,
-      })
-      const row = deliveries.find(
-        (item) =>
-          item.messageId === task.executionMessageId &&
-          item.agentProfileId === task.executionAgentId,
-      )
-      if (row?.status === "cancelled" || row?.status === "failed")
-        await settle(task, row.status)
-      else if (!row && startup) await settle(task, "failed")
-      return
-    }
+    const state = await inspectExecution(ctx, task)
     if (
-      turn.status === "completed" ||
-      turn.status === "failed" ||
-      turn.status === "cancelled"
+      state?.status === "completed" ||
+      state?.status === "failed" ||
+      state?.status === "cancelled"
     )
-      await settle(task, turn.status)
+      await settle(task, state.status)
+    else if (!state && interrupted) await settle(task, "failed")
   }
 
-  // Called inside serial. The post itself may stay open for the full ACP turn.
+  // The post itself may stay open for the full ACP turn.
   function submitted(task: WorkTodo, posted: Promise<ExecutionPost>) {
     void posted
       .then(
@@ -248,28 +208,11 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         },
         (err) => {
           report(err)
-          return settle(task, "failed")
+          return inspect(task, true)
         },
       )
       .catch(report)
     return updateTask(task.id, { executionPhase: "running" })
-  }
-
-  const onEvent: GateHook = async (event) => {
-    if (event.type !== "turn.completed") return
-    const { turn } = event.payload
-    const task = await call<WorkTodo | null>(
-      "todos.store.findRunningByThread",
-      { threadId: turn.threadId },
-    )
-    if (
-      task &&
-      matches(task, turn) &&
-      (turn.status === "completed" ||
-        turn.status === "cancelled" ||
-        turn.status === "failed")
-    )
-      await settle(task, turn.status)
   }
 
   async function create(input: unknown) {
@@ -303,7 +246,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     data: WorkTodoPatch,
     caller?: AgentToolCallerContext,
   ) {
-    return serial(async () => {
+    return mutations.run("tasks", async () => {
       const task = await getTask(id, caller?.workspaceId)
       if (
         task.assigneeKind === "agent" &&
@@ -377,7 +320,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   })
   rpc("todos.delete", (input) => {
     const { id } = byId.parse(input)
-    return serial(async () => {
+    return mutations.run("tasks", async () => {
       const task = await getTask(id)
       if (task.assigneeKind === "agent" && task.status === "running")
         throw new Error("Stop the running agent before deleting the task")
@@ -388,7 +331,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   })
   rpc("todos.requestChanges", (input) => {
     const { id, body } = byId.extend({ body: text }).parse(input)
-    return serial(async () => {
+    return mutations.run("tasks", async () => {
       const task = await getTask(id)
       if (
         task.assigneeKind !== "agent" ||
@@ -534,8 +477,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     ({ id, status }, caller) => update(id, { status }, caller),
   )
 
-  // The current kernel forwards only gate events. Also recover terminal turns
-  // after daemon restarts and when an event was missed.
   async function reconcile(startup = false) {
     const tasks = await call<WorkTodo[]>("todos.store.list", {
       status: "running",
@@ -549,7 +490,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   // Core persistence RPCs are registered during synchronous daemon assembly.
   await Promise.resolve()
   await reconcile(true)
-  const unsubscribe = ctx.gates.registerHook(onEvent)
   let polling = false
   const poll = setInterval(() => {
     if (polling) return
@@ -564,6 +504,5 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     clearInterval(poll)
     controller.abort()
     pending.clear()
-    unsubscribe()
   }
 })

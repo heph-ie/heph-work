@@ -1001,6 +1001,10 @@ async function bootDaemon(
           messages: threads.flatMap((thread) =>
             store.messages.listByThread(thread.id),
           ),
+          messageDeliveries: threads.flatMap((thread) =>
+            store.deliveries.list(thread.id),
+          ),
+          activeHolds: store.orchestrator.listActiveHolds(workspaceId),
           turns,
           turnEvents,
           artifacts: threads.flatMap((thread) =>
@@ -1077,6 +1081,48 @@ async function bootDaemon(
     handler: (params) =>
       listExternalSessions.all((params as { workspaceId: string }).workspaceId),
   })
+  function importLead(workspaceId: string, providerId: string) {
+    const agents = store.agents.listByWorkspace(workspaceId)
+    const matches = agents.filter((agent) => agent.providerId === providerId)
+    const first = matches[0]
+    if (
+      first &&
+      !matches.some(
+        (agent) =>
+          agent.id !== first.id &&
+          agent.name.toLowerCase() === first.name.toLowerCase(),
+      )
+    )
+      return first
+
+    // Imported sessions carry no persona ID. Never break a tie by row order.
+    const names = Map.groupBy(agents, (agent) => agent.name.toLowerCase())
+    const base = providerId === "claude-code" ? "claude" : providerId
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? base : `${base} ${n}`
+      const existing = names.get(name.toLowerCase())
+      if (!existing)
+        return store.agents.create({
+          workspaceId,
+          name,
+          providerId,
+          permissionPolicy: "ask",
+        })
+      const [candidate] = existing
+      if (
+        existing.length === 1 &&
+        candidate.workspaceId === workspaceId &&
+        candidate.providerId === providerId &&
+        candidate.permissionPolicy === "ask" &&
+        !candidate.systemPrompt &&
+        !candidate.description &&
+        !candidate.hostToolsPolicy &&
+        !candidate.defaultModel &&
+        !candidate.defaultConfigOptions
+      )
+        return candidate
+    }
+  }
   const transcript = z.strictObject({
     workspaceId: z.string().min(1),
     providerId: z.string().min(1),
@@ -1137,16 +1183,7 @@ async function bootDaemon(
         ) {
           throw new Error("Active worktree not found in workspace")
         }
-        const lead =
-          store.agents
-            .listByWorkspace(workspaceId)
-            .find((agent) => agent.providerId === providerId) ??
-          store.agents.create({
-            workspaceId,
-            name: providerId === "claude-code" ? "claude" : providerId,
-            providerId,
-            permissionPolicy: "ask",
-          })
+        const lead = importLead(workspaceId, providerId)
         const { id: channelId } = store.channels.create({
           workspaceId,
           name: title,
@@ -1613,21 +1650,48 @@ async function bootDaemon(
     method: "thread.delete",
     inputSchema: z.object({ threadId: z.string().min(1) }),
     handler: async (params: unknown) => {
-      const result = store.threads.delete(
-        (params as { threadId: string }).threadId,
-      )
-      // The optional worktree service performs Git I/O after commit.
+      const { threadId } = params as { threadId: string }
       const host = ctx as HostContext & {
-        worktree?: { removeWorktree(id: string): Promise<void> }
-      }
-      for (const id of result.worktreeIds) {
-        try {
-          await host.worktree?.removeWorktree(id)
-        } catch (error) {
-          logger(`Failed to remove worktree ${id}`, error)
+        acp?: { disposeThread(id: string): Promise<void> }
+        worktree?: {
+          waitForProvisioning(threadIds: string[]): Promise<void>
+          removeWorktree(
+            id: string,
+            options: { orphanOnly: true },
+          ): Promise<void>
         }
       }
-      return result
+      const plan = store.orchestrator.beginThreadDeletion(threadId)
+      let result: ReturnType<typeof store.threads.delete>
+      try {
+        // Stop covers the channel ledger and managed delegation. Ordinary
+        // forks and completed-but-held descendants need an explicit visit.
+        if (ctx.rpc.has("channels.stopThread")) {
+          for (const id of plan.ids)
+            await ctx.rpc.dispatch("channels.stopThread", { threadId: id })
+        }
+        if (host.acp)
+          await Promise.all(plan.ids.map((id) => host.acp?.disposeThread(id)))
+        await host.worktree?.waitForProvisioning(plan.ids)
+        result = store.threads.delete(threadId)
+      } finally {
+        plan.release()
+      }
+
+      const retainedWorktreeIds: string[] = []
+      for (const id of result.worktreeIds) {
+        if (!host.worktree || !plan.eligible.has(id)) {
+          retainedWorktreeIds.push(id)
+          continue
+        }
+        try {
+          await host.worktree.removeWorktree(id, { orphanOnly: true })
+        } catch (error) {
+          retainedWorktreeIds.push(id)
+          logger(`Retained worktree ${id} for review`, error)
+        }
+      }
+      return { ...result, retainedWorktreeIds }
     },
   })
   ctx.rpc.register({
@@ -1877,15 +1941,19 @@ async function bootDaemon(
     threadId,
     agentProfileId,
     isSubagent,
+    handleId,
   }: {
     threadId: string
     agentProfileId: string
     isSubagent: boolean
+    handleId: string
   }) {
     return (
-      "heph_collab_v1." +
+      "heph_collab_v2." +
       createHmac("sha256", collabSecret)
-        .update(`${threadId}:${agentProfileId}:${isSubagent ? "1" : "0"}`)
+        .update(
+          JSON.stringify([threadId, agentProfileId, isSubagent, handleId]),
+        )
         .digest("hex")
     )
   }
@@ -1894,14 +1962,15 @@ async function bootDaemon(
       const body = JSON.parse(
         (await readBody(req, RPC_BODY_LIMIT)).toString("utf8"),
       )
-      const { threadId, agentProfileId, tool, params } = body ?? {}
-      const isSubagent = Boolean(body?.isSubagent)
-      const session = { threadId, agentProfileId, isSubagent }
+      const { threadId, agentProfileId, isSubagent, handleId, tool, params } =
+        body ?? {}
+      const session = { threadId, agentProfileId, isSubagent, handleId }
       if (
         typeof threadId !== "string" ||
         typeof agentProfileId !== "string" ||
-        threadId.includes(":") ||
-        agentProfileId.includes(":") ||
+        typeof isSubagent !== "boolean" ||
+        typeof handleId !== "string" ||
+        !handleId ||
         !constantTimeEquals(
           req.headers.authorization ?? "",
           `Bearer ${mintCollabToken(session)}`,

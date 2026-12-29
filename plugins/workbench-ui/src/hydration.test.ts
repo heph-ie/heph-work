@@ -119,29 +119,74 @@ it("replays all buffered events for unknown methods and propagates real failures
   expect(stores.workspace.getSnapshot()[0]?.name).toBe("3")
 })
 
+const threadId = "th"
+const delivery = {
+  id: "d",
+  threadId,
+  channelId: "ch",
+  kind: "queue",
+  status: "queued",
+  revision: 1,
+  position: 1,
+  body: "draft",
+  requestId: "req",
+  createdAt: "now",
+  updatedAt: "now",
+}
+const hold = {
+  threadId,
+  agentProfileId: "a",
+  handleId: "h",
+  heldSince: "now",
+  backgroundTaskCount: 1,
+}
+
+it("hydrates deliveries and holds at the snapshot sequence without later reads", async () => {
+  const stores = createWorkbenchStores()
+  const call = vi.fn().mockResolvedValue({
+    ...snapshot,
+    threads: [{ id: threadId }],
+    messageDeliveries: [delivery],
+    activeHolds: [
+      hold,
+      { ...hold, handleId: "released", backgroundTaskCount: 0 },
+    ],
+  })
+  const client = { call } as unknown as DaemonRpcClient
+  const pending = hydrateStores(client, stores)
+  stores.applyEnvelope({
+    ...event(5),
+    type: "acp.hold_changed",
+    payload: { hold: { ...hold, backgroundTaskCount: 0 } },
+  })
+  stores.applyEnvelope({
+    ...event(6),
+    type: "delivery.updated",
+    payload: { delivery: { ...delivery, id: "next" } },
+  })
+  await pending
+  expect(call.mock.calls).toEqual([["workbench.snapshot", {}]])
+  expect(stores.activeHolds.getSnapshot()).toEqual([hold])
+  expect(stores.messageDeliveries.getSnapshot()).toEqual([
+    delivery,
+    { ...delivery, id: "next" },
+  ])
+
+  call.mockClear().mockResolvedValue({
+    ...snapshot,
+    snapshotSeq: 7,
+    threads: [{ id: threadId }],
+    messageDeliveries: [],
+    activeHolds: [],
+  })
+  await hydrateStores(client, stores)
+  expect(call.mock.calls).toEqual([["workbench.snapshot", {}]])
+  expect(stores.activeHolds.getSnapshot()).toEqual([])
+  expect(stores.messageDeliveries.getSnapshot()).toEqual([])
+})
+
 it("reconciles per-thread deliveries and hold releases across hydration and reset", async () => {
   const stores = createWorkbenchStores()
-  const threadId = "th"
-  const delivery = {
-    id: "d",
-    threadId,
-    channelId: "ch",
-    kind: "queue",
-    status: "queued",
-    revision: 1,
-    position: 1,
-    body: "draft",
-    requestId: "req",
-    createdAt: "now",
-    updatedAt: "now",
-  }
-  const hold = {
-    threadId,
-    agentProfileId: "a",
-    handleId: "h",
-    heldSince: "now",
-    backgroundTaskCount: 1,
-  }
   const call = vi.fn(async (method: string) =>
     method === "workbench.snapshot"
       ? { ...snapshot, threads: [{ id: threadId }] }

@@ -3,15 +3,32 @@ import {
   runGit,
   withScratchIndex,
 } from "@heph/node-kit/git"
-import { head, reviewTarget } from "./git-actions.js"
+import { discardVersions, head, reviewTarget } from "./git-actions.js"
 
 export async function getReviewSnapshot(top: string, base: string) {
   const headSha = await head(top)
   const target = await reviewTarget(top)
-  const diff = await getUnifiedDiffForTop(top, base === "HEAD" ? headSha : base)
+  const before = await discardVersions(top)
+  const { diff, skipped } = await getUnifiedDiffForTop(
+    top,
+    base === "HEAD" ? headSha : base,
+  )
+  // A file can change and change back while Git builds the scratch index.
+  // Require both the bytes and the file change time to span the review.
+  const after = await discardVersions(top)
+  const discardReviews = []
+  for (const [path, { reviewToken, changedAt }] of before) {
+    const current = after.get(path)
+    if (
+      !skipped.has(path) &&
+      current?.reviewToken === reviewToken &&
+      current.changedAt === changedAt
+    )
+      discardReviews.push({ path, reviewToken })
+  }
   if ((await head(top)) !== headSha)
     throw new Error("HEAD changed during review. Refresh the diff.")
-  return { diff, headSha, ...target }
+  return { diff, headSha, ...target, discardReviews }
 }
 
 /**
@@ -24,7 +41,7 @@ export async function getUnifiedDiffForTop(
   top: string,
   base: string,
   options: { maxFileBytes?: number } = {},
-): Promise<string> {
+) {
   // Pin the tree so a moving branch cannot invalidate the size checks.
   const baseRef = (
     await runGit(top, [
@@ -44,13 +61,13 @@ export async function getUnifiedDiffForTop(
       baseRef,
       includeIgnored: false,
     },
-    async ({ indexFile }) => {
+    async ({ indexFile, skippedFiles }) => {
       const { stdout } = await runGit(
         top,
         ["diff", "--cached", "--unified=3", "--no-color", baseRef, "--"],
         { env: { GIT_INDEX_FILE: indexFile } },
       )
-      return stdout
+      return { diff: stdout, skipped: new Set(skippedFiles.map((f) => f.path)) }
     },
   )
 }

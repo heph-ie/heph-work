@@ -429,9 +429,11 @@ export class DaemonRpcClient {
 
   worktreeDiscard(
     worktreePath: string,
-    paths: string[],
-  ): Promise<{ ok: true }> {
-    return this.call("worktree.discard", { worktreePath, paths })
+    files: { path: string; reviewToken: string }[],
+  ): Promise<
+    { ok: true } | { ok: false; code: "STALE_REVIEW"; message: string }
+  > {
+    return this.call("worktree.discard", { worktreePath, files })
   }
 
   worktreeCommit(input: {

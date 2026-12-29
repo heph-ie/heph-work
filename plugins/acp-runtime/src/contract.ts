@@ -1,5 +1,6 @@
 import type {
   AcpCapabilities,
+  AcpPermissionOption,
   PermissionPolicy,
   PromptBlock,
   Turn,
@@ -24,14 +25,8 @@ export type ToolIntent =
   | "switch_mode"
   | "other"
 
-export type PermissionOptionKind =
-  "allow_once" | "allow_always" | "reject_once" | "reject_always"
-
-export interface AcpPermissionOption {
-  optionId: string
-  name: string
-  kind: PermissionOptionKind
-}
+export type { AcpPermissionOption }
+export type PermissionOptionKind = AcpPermissionOption["kind"]
 
 /** A permission request surfaced by the agent mid-turn. */
 export interface PermissionRequest {
@@ -100,6 +95,8 @@ export interface GateResolution {
 export interface SendPromptOptions {
   blocks: PromptBlock[]
   turnId?: string
+  /** Transfer this turn's writer lease to a surviving background task. */
+  takeWriteLease?(): (() => void) | undefined
   onEvent?: (ev: TurnEventInput) => void
   /**
    * Notified for every permission request before it is settled. Only

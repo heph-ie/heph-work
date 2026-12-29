@@ -6,7 +6,7 @@ import {
   stageIntoScratchIndex as stageScratch,
   withScratchIndex,
 } from "@heph/node-kit/git"
-import { requireRoot } from "./git-actions.js"
+import { inspectIndex, requireRoot } from "./git-actions.js"
 
 // node-kit uses an inclusive maximum. Checkpoints require files under 5 MiB.
 export const DEFAULT_MAX_FILE_BYTES = HARD_MAX_GIT_FILE_BYTES - 1
@@ -112,10 +112,7 @@ export async function revertCheckpoint({
   ).stdout
     .split("\0")
     .filter(Boolean)
-  const entries = (await runGit(top, ["ls-files", "-v", "-z"])).stdout.split(
-    "\0",
-  )
-  if (entries.some((entry) => /^[a-zS]/.test(entry)))
+  if ((await inspectIndex(top)).hiddenIndex)
     throw new Error("Cannot safely restore with hidden index entries")
   const safety = await writeCheckpoint(top, {
     maxFileBytes,

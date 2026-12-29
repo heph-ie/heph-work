@@ -673,6 +673,17 @@ const MIGRATIONS: Migration[] = [
   ${deliverySql}
 `,
   },
+  {
+    // v13. Exclude internal ACP identities from the visible name registry.
+    // A path alone cannot identify a managed checkout after replacement.
+    sql: `
+      ALTER TABLE worktrees ADD COLUMN checkout_identity TEXT;
+      DROP INDEX idx_agent_profiles_active_name;
+      CREATE UNIQUE INDEX idx_agent_profiles_active_name
+        ON agent_profiles(workspace_id, name)
+        WHERE archived_at IS NULL AND id NOT GLOB 'engine-*';
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

@@ -47,7 +47,7 @@ export class AgentConfigStore {
     ]) {
       const policy: unknown = entry.hostToolsPolicy
       if (policy !== undefined && policy !== "host" && policy !== "agent")
-        entry.hostToolsPolicy = policy === "host_tools" ? "host" : "agent"
+        entry.hostToolsPolicy = "agent"
     }
     return config
   }

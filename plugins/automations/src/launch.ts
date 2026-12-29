@@ -13,7 +13,7 @@ export function launch(
   attemptId: string,
 ) {
   return launchIsolatedExecution(ctx, {
-    origin: { kind: "automation", sourceId: item.id, attemptId },
+    origin: { kind: "automation", sourceId: item.id },
     workspaceId: item.workspaceId,
     agentProfileId: item.agentProfileId,
     isolation: item.isolation,

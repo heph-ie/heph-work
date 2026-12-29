@@ -33,6 +33,7 @@ import {
   rangeLabel,
 } from "./annotations-store.js"
 import { ChangedFilesTree } from "./ChangedFilesTree.js"
+import type { DiscardReview } from "./git-actions.js"
 
 const labels = {
   en: {
@@ -41,6 +42,8 @@ const labels = {
     discardConfirmTitle: "Discard changes?",
     discardConfirmBody:
       "This permanently removes unstaged changes and untracked files in the selection.",
+    staleDiscard:
+      "The file changed. Review the refreshed diff before discarding.",
     openInFiles: "Open in Files",
     untracked: "Untracked",
     splitView: "Split view",
@@ -81,6 +84,7 @@ const labels = {
     discard: "放弃更改",
     discardConfirmTitle: "放弃更改？",
     discardConfirmBody: "所选文件中未暂存的更改和未跟踪的文件将被永久删除。",
+    staleDiscard: "文件已变化，请重新审阅刷新后的差异，再决定是否放弃更改。",
     openInFiles: "在文件中打开",
     untracked: "未跟踪",
     splitView: "并排视图",
@@ -322,7 +326,8 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
   const t = labels[locale]
   const [status, setStatus] = useState<WorktreeGitStatus | null>(null)
   const [busy, setBusy] = useState(true)
-  const [discard, setDiscard] = useState<string | null>(null)
+  const [discard, setDiscard] = useState<DiscardReview | null>(null)
+  const [reviews, setReviews] = useState(new Map<string, DiscardReview>())
   const [diffStyle, setStyle] = useState<"split" | "unified">(() =>
     readPreference("heph.diffStyle") === "split" ? "split" : "unified",
   )
@@ -355,12 +360,16 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
       client
         .call<WorktreeGitStatus>("worktree.status", { worktreePath })
         .catch(() => null),
-      client.call<{ diff: string }>("worktree.diff", { worktreePath }),
+      client.call<{ diff: string; discardReviews: DiscardReview[] }>(
+        "worktree.diff",
+        { worktreePath },
+      ),
     ])
-      .then(([status, { diff }]) => {
+      .then(([status, { diff, discardReviews }]) => {
         if (!cancelled) {
           const parsed = reviewFiles(diff, status)
           setStatus(status)
+          setReviews(new Map(discardReviews.map((file) => [file.path, file])))
           setFiles(parsed)
           const nextKeys = cardKeysForFiles(parsed)
           const defaultExpand = parsed.length <= 8
@@ -421,12 +430,19 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
     })
   }
 
-  async function discardFile(path: string) {
+  async function discardFile(file: DiscardReview) {
     if (busy) return
     setDiscard(null)
     setBusy(true)
     try {
-      await client.call("worktree.discard", { worktreePath, paths: [path] })
+      const result = await client.call<{ ok: boolean; code?: string }>(
+        "worktree.discard",
+        { worktreePath, files: [file] },
+      )
+      if (!result.ok)
+        throw new Error(
+          result.code === "STALE_REVIEW" ? t.staleDiscard : t.failed,
+        )
       toast.show({ title: t.discard, tone: "done" })
     } catch (error) {
       toast.show({ title: t.failed, description: String(error), tone: "fail" })
@@ -675,6 +691,7 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
               ).length
               const cardKey = fileKeys[fileIdx] ?? `${fileIdx}:${file.path}`
               const isOpen = expandedKeys.has(cardKey)
+              const review = reviews.get(file.path)
               return (
                 <div
                   className="hgd-card"
@@ -746,9 +763,10 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
                       aria-label={`${t.discard} ${file.path}`}
                       disabled={
                         busy ||
+                        !review ||
                         !(untracked.has(file.path) || unstaged.has(file.path))
                       }
-                      onClick={() => setDiscard(file.path)}
+                      onClick={() => review && setDiscard(review)}
                     >
                       <Undo2 size={14} />
                     </Button>
@@ -800,7 +818,7 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
           </>
         }
       >
-        <div className="hgd-discard">{discard}</div>
+        <div className="hgd-discard">{discard?.path}</div>
       </Dialog>
     </>
   )

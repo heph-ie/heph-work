@@ -58,6 +58,10 @@ const permission: DecisionGate = {
     request: {
       intent: "execute",
       title: "Run tests",
+      options: [
+        { kind: "allow_once", optionId: "run", name: "Run" },
+        { kind: "reject_once", optionId: "skip", name: "Skip" },
+      ],
       raw: {
         toolCall: {
           locations: [{ path: "test/setup.ts" }, { path: "test/worktree.ts" }],
@@ -324,6 +328,41 @@ it("shows plugin identity and only the scope actually offered by the service", (
   expect(screen.queryByTestId("approval-approve-session")).toBeNull()
 })
 
+it("labels persistent ACP permissions locally and submits only the exact offer", async () => {
+  const options = [
+    { kind: "allow_always", optionId: "save", name: "Allow once" },
+    { kind: "reject_always", optionId: "block", name: "Reject once" },
+  ]
+  const { call } = setup([{ ...permission, payload: { request: { options } } }])
+  expect(screen.queryByText("This request only")).toBeNull()
+  expect(screen.queryByTestId("approval-approve")).toBeNull()
+  expect(screen.queryByTestId("approval-deny")).toBeNull()
+  expect(screen.getByRole("button", { name: "Always deny" })).toBeTruthy()
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Always allow" })),
+  )
+  expect(call.mock.calls).toEqual([
+    [
+      "gate.resolve",
+      {
+        gateId: "perm",
+        resolution: { outcome: "allow_always", optionId: "save" },
+      },
+    ],
+  ])
+})
+
+it("offers only dismissal when ACP options are malformed", async () => {
+  const { call } = setup([{ ...permission, payload: { request: {} } }])
+  const card = within(screen.getByTestId("approval-card-perm"))
+  expect(card.getAllByRole("button")).toHaveLength(1)
+  call.mockResolvedValueOnce(true)
+  await act(async () =>
+    fireEvent.click(card.getByRole("button", { name: "Dismiss" })),
+  )
+  expect(call.mock.calls).toEqual([["gate.cancel", { gateId: "perm" }]])
+})
+
 it("keeps compact child scope interactive without leaking ancestor or descendant decisions", async () => {
   const { call } = setup([permission, decision], [question], "en", "child")
   expect(screen.queryByTestId(/^approval-card-/)).toBeNull()
@@ -391,7 +430,13 @@ it("ignores a late RPC response when the gate was cancelled in another window", 
   call.mockResolvedValueOnce(true)
   await act(async () => fireEvent.click(screen.getByTestId("approval-cancel")))
   expect(call.mock.calls).toEqual([
-    ["gate.resolve", { gateId: "perm", resolution: { outcome: "rejected" } }],
+    [
+      "gate.resolve",
+      {
+        gateId: "perm",
+        resolution: { outcome: "reject_once", optionId: "skip" },
+      },
+    ],
     ["gate.cancel", { gateId: "human" }],
   ])
   expect(screen.queryByTestId("pending-approval-dock")).toBeNull()

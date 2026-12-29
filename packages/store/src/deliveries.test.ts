@@ -4,6 +4,98 @@ import { join } from "node:path"
 import { expect, it } from "vitest"
 import { openStore } from "./index.js"
 
+it("acknowledges only complete feedback IDs for the requested turn", () => {
+  const store = openStore(":memory:")
+  try {
+    const workspaceId = store.workspaces.create({
+      name: "feedback",
+      rootPath: tmpdir(),
+    }).id
+    const agentProfileId = store.agents.create({
+      name: "agent",
+      providerId: "codex",
+    }).id
+    const channelId = store.channels.create({
+      workspaceId,
+      name: "feedback",
+      kind: "dm",
+      leadAgentId: agentProfileId,
+      memberAgentIds: [agentProfileId],
+    }).id
+    const threadId = store.threads.create({ workspaceId, channelId }).id
+    const memberSessionId = store.memberSessions.upsert({
+      threadId,
+      agentProfileId,
+    }).id
+    const turnId = store.turns.start({
+      threadId,
+      memberSessionId,
+      agentProfileId,
+    }).id
+    const [first, second] = ["read", "partial"].map((requestId) =>
+      store.deliveries.enqueue(threadId, {
+        requestId,
+        kind: "note",
+        agentProfileId,
+        turnId,
+        body: requestId,
+        origin: { kind: "human" },
+      }),
+    )
+    const read = { op: "fetched" as const, turnId, ids: [first.id] }
+    expect(
+      store.deliveries.apply(threadId, { ...read, turnId: "other" }),
+    ).toEqual([])
+    expect(store.deliveries.apply(threadId, read)).toMatchObject([
+      { id: first.id, origin: { kind: "human" }, status: "fetched" },
+    ])
+    expect(store.deliveries.apply(threadId, read)).toEqual([])
+    expect(store.deliveries.pending(threadId)).toEqual([second])
+    store.turns.complete({ turnId })
+    expect(store.deliveries.find(threadId, "partial")?.status).toBe("expired")
+  } finally {
+    store.db.close()
+  }
+})
+
+it("pauses only unclaimed queued deliveries, leaving the current dispatch owned", () => {
+  const store = openStore(":memory:")
+  try {
+    const workspaceId = store.workspaces.create({
+      name: "test",
+      rootPath: tmpdir(),
+    }).id
+    const agentProfileId = store.agents.create({
+      name: "lead",
+      providerId: "codex",
+    }).id
+    const channelId = store.channels.create({
+      workspaceId,
+      name: "test",
+      kind: "dm",
+      leadAgentId: agentProfileId,
+      memberAgentIds: [agentProfileId],
+    }).id
+    const threadId = store.threads.create({ workspaceId, channelId }).id
+    for (const requestId of ["first", "second"])
+      store.deliveries.enqueue(threadId, {
+        requestId,
+        kind: "queue",
+        body: requestId,
+        agentProfileId,
+      })
+    const [claimed] = store.deliveries.apply(threadId, { op: "claim" })
+    expect(store.deliveries.apply(threadId, { op: "pause" })).toMatchObject([
+      { requestId: "second", status: "paused" },
+    ])
+    expect(store.deliveries.find(threadId, "first")).toEqual(claimed)
+    store.deliveries.apply(threadId, { op: "resume" })
+    expect(store.deliveries.apply(threadId, { op: "claim" })).toEqual([])
+  } finally {
+    store.db.close()
+  }
+})
+
 it("recovers pending deliveries after restart without replaying notes or losing attachments", () => {
   const dir = mkdtempSync(join(tmpdir(), "heph-delivery-"))
   const path = join(dir, "heph.db")

@@ -46,14 +46,20 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   const register = <T extends { worktreePath: string }>(
     method: string,
     inputSchema: z.ZodType<T>,
-    action: (params: T) => Promise<unknown>,
+    action: (params: T, lockedRoot: string) => Promise<unknown>,
   ) => {
     ctx.rpc.register({
       method,
       handler: async (raw: unknown) => {
         const params = inputSchema.parse(raw)
-        const dir = await actions.requireRoot(params.worktreePath)
-        return ctx.locks.withWriteLock(dir, method, () => action(params))
+        const dir = await actions
+          .requireRoot(params.worktreePath)
+          .catch((error) => {
+            if (method === "worktree.discard") return null
+            throw error
+          })
+        if (!dir) return actions.staleDiscard
+        return ctx.locks.withWriteLock(dir, method, () => action(params, dir))
       },
     })
   }
@@ -61,7 +67,13 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   register("worktree.unstage", selection, actions.unstage)
   register(
     "worktree.discard",
-    target.extend({ paths: paths.min(1) }),
+    target.extend({
+      files: z
+        .array(
+          z.object({ path: z.string().min(1), reviewToken: z.string().min(1) }),
+        )
+        .min(1),
+    }),
     actions.discard,
   )
   register(

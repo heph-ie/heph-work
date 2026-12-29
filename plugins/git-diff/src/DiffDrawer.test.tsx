@@ -104,7 +104,14 @@ function setup(changes: Partial<typeof status> = {}, git = true, patch = diff) {
         if (!git) throw new Error("no git")
         return { ...status, ...changes }
       case "worktree.diff":
-        return { diff: patch, headSha: "abc" }
+        return {
+          diff: patch,
+          headSha: "abc",
+          discardReviews: [
+            { path: "a.ts", reviewToken: "tracked" },
+            { path: "new.ts", reviewToken: "untracked" },
+          ],
+        }
       default:
         return { ok: true }
     }
@@ -153,6 +160,9 @@ it("reviews changes with totals, untracked files and a single expand toggle", as
   expect(screen.getByText("large.ts")).toBeTruthy()
   expect(
     screen.getByLabelText("Discard changes s.ts").hasAttribute("disabled"),
+  ).toBe(true)
+  expect(
+    screen.getByLabelText("Discard changes large.ts").hasAttribute("disabled"),
   ).toBe(true)
   expect(screen.queryByPlaceholderText("Commit message")).toBeNull()
   expect(
@@ -269,7 +279,7 @@ it("confirms discard before refreshing both status and diff", async () => {
   )
   expect(call).toHaveBeenCalledWith("worktree.discard", {
     worktreePath,
-    paths: ["new.ts"],
+    files: [{ path: "new.ts", reviewToken: "untracked" }],
   })
   await waitFor(() =>
     expect(show).toHaveBeenCalledWith({
@@ -283,6 +293,33 @@ it("confirms discard before refreshing both status and diff", async () => {
         2,
       ),
     )
+})
+it("reports a stale discard and refreshes the diff without retrying", async () => {
+  drawer()
+  await screen.findByText("topic")
+  click("Discard changes a.ts")
+  call.mockResolvedValueOnce({ ok: false, code: "STALE_REVIEW" })
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByText("Discard changes"),
+  )
+  await waitFor(() =>
+    expect(show).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tone: "fail",
+        description: expect.stringMatching(/changed.*review/i),
+      }),
+    ),
+  )
+  expect(show).not.toHaveBeenCalledWith(
+    expect.objectContaining({ tone: "done" }),
+  )
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(
+    call.mock.calls.filter(([name]) => name === "worktree.diff"),
+  ).toHaveLength(2)
+  expect(
+    call.mock.calls.filter(([name]) => name === "worktree.discard"),
+  ).toHaveLength(1)
 })
 it("pins the new line number even when only the diff is available", async () => {
   setup({}, false)

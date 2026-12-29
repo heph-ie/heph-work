@@ -12,7 +12,7 @@
     "@heph/node-kit": "workspace:*",
     "@heph/plugin-sdk": "workspace:*",
     "@heph/protocol": "workspace:*",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "react": "^19.3.1",

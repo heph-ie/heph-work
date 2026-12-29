@@ -22,8 +22,11 @@ afterEach(() => {
 
 it("passes only the minted session credential and posts the bound identity", async () => {
   const mintCollabToken = vi.fn(() => "scoped")
-  const { env } = collabMcpServerSpec(session, { ...bridge, mintCollabToken })
-  expect(mintCollabToken).toHaveBeenCalledWith(session)
+  const spec = collabMcpServerSpec(session, { ...bridge, mintCollabToken })
+  expect(mintCollabToken).not.toHaveBeenCalled()
+  const handleId = "first"
+  const env = { ...spec.env, ...spec.bindEnv?.(handleId) }
+  expect(mintCollabToken).toHaveBeenCalledWith({ ...session, handleId })
   expect(env).not.toHaveProperty("HEPH_TOKEN")
   expect(Object.values(env)).not.toContain("master")
   const post = vi
@@ -37,7 +40,7 @@ it("passes only the minted session credential and posts the bound identity", asy
   expect(url).toBe(`${bridge.daemonUrl}/api/collab`)
   expect(init?.method).toBe("POST")
   expect(new Headers(init?.headers).get("authorization")).toBe("Bearer scoped")
-  expect(JSON.parse(String(init?.body))).toEqual(payload)
+  expect(JSON.parse(String(init?.body))).toEqual({ ...payload, handleId })
 })
 
 it("never falls back to master auth on a missing or rejected scoped credential", async () => {
@@ -82,12 +85,56 @@ it("wraps legacy harness requests in collab.invoke RPC", async () => {
 })
 
 it.each([true, false])(
+  "keeps discovered tools within issued delegation scope %s",
+  async (canDelegate) => {
+    const { env } = collabMcpServerSpec({ ...session, canDelegate }, bridge)
+    const { server, listTools, callTool } = await createCollabBridgeServer(
+      async (tool) => ({ tool }),
+      {
+        isSubagent: true,
+        canDelegate: env.HEPH_CAN_DELEGATE === "1",
+        listTools: async () => ({
+          tools: [
+            "delegate_task",
+            "workspace_search_messages",
+            "plugin_read",
+          ].map((name) => ({
+            name,
+            description: name,
+            inputSchema: { type: "object" },
+          })),
+          instructions: "",
+        }),
+      },
+    )
+    try {
+      expect((await listTools()).map(({ name }) => name)).toEqual(
+        canDelegate ? ["delegate_task", "plugin_read"] : ["plugin_read"],
+      )
+      await expect(callTool("workspace_search_messages", {})).rejects.toThrow(
+        /subagent/,
+      )
+      const delegation = callTool("delegate_task", {})
+      if (canDelegate)
+        await expect(delegation).resolves.toMatchObject({
+          content: [{ text: JSON.stringify({ tool: "delegate_task" }) }],
+        })
+      else await expect(delegation).rejects.toThrow(/subagent/)
+    } finally {
+      await server.close()
+    }
+  },
+)
+
+it.each([true, false])(
   "initializes MCP and refreshes tools with initial discovery success=%s",
   async (success) => {
-    const { env } = collabMcpServerSpec(session, {
+    const spec = collabMcpServerSpec(session, {
       ...bridge,
       mintCollabToken: () => "scoped",
     })
+    const handleId = "per-handle"
+    const env = { ...spec.env, ...spec.bindEnv?.(handleId) }
     const tools = [
       {
         name: "plugin_read",
@@ -134,9 +181,9 @@ it.each([true, false])(
     expect(
       post.mock.calls.map(([, init]) => JSON.parse(String(init?.body))),
     ).toEqual([
-      { method: "collab.listTools", ...session },
-      { method: "collab.listTools", ...session },
-      { tool: "plugin_read", params: {}, ...session },
+      { method: "collab.listTools", ...session, handleId },
+      { method: "collab.listTools", ...session, handleId },
+      { tool: "plugin_read", params: {}, ...session, handleId },
     ])
   },
 )

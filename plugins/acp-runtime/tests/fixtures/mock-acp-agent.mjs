@@ -4,6 +4,7 @@
 //   --scenario default|permission|slow|background
 //   --permission-intent edit|execute   (toolCall.kind for `permission`)
 //   --supports-mcp true|false          (advertise mcpCapabilities)
+//   --supports-load true|false         (advertise loadSession)
 //   --supports-fork true|false         (advertise sessionCapabilities.fork)
 //   --mcp-log <path>                   (dump session/new mcpServers JSON)
 //   --prompt-log <path>                (append one JSON line per prompt text)
@@ -13,7 +14,7 @@
 //   --reply-delay <ms>                 (pause after the default first chunk)
 //   --delay <ms>                       (slow-scenario settle delay)
 //   --ignore-cancel true|false         (ignore session/cancel notifications)
-import { appendFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, closeSync, writeFileSync } from "node:fs"
 import readline from "node:readline"
 
 function arg(name, fallback) {
@@ -38,6 +39,12 @@ const replyNotes = process.argv.filter(
 const replyDelay = Number(arg("reply-delay", "0"))
 const delay = Number(arg("delay", "2500"))
 const ignoreCancel = arg("ignore-cancel", "false") === "true"
+const pidLog = arg("pid-log", "")
+if (pidLog) writeFileSync(pidLog, String(process.pid))
+if (arg("ignore-term", "false") === "true") {
+  process.on("SIGTERM", () => {})
+  setInterval(() => {}, 1000)
+}
 
 const write = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`)
 const respond = (id, result) => write({ jsonrpc: "2.0", id, result })
@@ -62,6 +69,7 @@ function configOptions() {
   return [
     {
       id: "engine",
+      type: "select",
       category: "model",
       name: "Model",
       currentValue: model,
@@ -69,6 +77,7 @@ function configOptions() {
     },
     {
       id: "effort",
+      type: "select",
       category: scenario === "unsafe" ? "mode" : "thought_level",
       name: "Effort",
       currentValue: effort,
@@ -107,7 +116,7 @@ rl.on("line", (line) => {
       respond(msg.id, {
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: true,
+          loadSession: arg("supports-load", "true") === "true",
           ...(supportsAppend
             ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
             : {}),
@@ -154,6 +163,10 @@ rl.on("line", (line) => {
       respond(msg.id, {})
       break
     case "session/set_config_option":
+      if (arg("empty-config-reply", "false") === "true") {
+        respond(msg.id, {})
+        break
+      }
       if (msg.params.value === "rejected") {
         write({
           jsonrpc: "2.0",
@@ -230,6 +243,41 @@ async function runScenario(msg) {
   switch (scenario) {
     case "config":
     case "legacy":
+      if (arg("hold-config", "false") === "true" && model === "premium") {
+        const update = (update) =>
+          notify("session/update", { sessionId, update })
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId: "config-watcher",
+          title: "Configuration watcher",
+          status: "in_progress",
+          _meta: { background: true },
+        })
+        setTimeout(() => {
+          model = "small"
+          update({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "stale background message" },
+          })
+          update({
+            sessionUpdate: "config_option_update",
+            configOptions: configOptions(),
+          })
+          update({
+            sessionUpdate: "current_mode_update",
+            currentModeId: "plan",
+          })
+          update({
+            sessionUpdate: "available_commands_update",
+            availableCommands: [{ name: "inspect", description: "Inspect" }],
+          })
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "config-watcher",
+            status: "completed",
+          })
+        }, 50)
+      }
       notify("session/update", {
         sessionId,
         update: {
@@ -239,16 +287,25 @@ async function runScenario(msg) {
       })
       return { stopReason: "end_turn" }
     case "permission": {
+      const always = arg("always-only", "false") === "true"
       const outcome = await request("session/request_permission", {
         sessionId,
-        options: [
-          { optionId: "allow", name: "Allow", kind: "allow_once" },
-          { optionId: "reject", name: "Reject", kind: "reject_once" },
-        ],
+        options: always
+          ? [
+              { optionId: "yes", name: "Always allow", kind: "allow_always" },
+              { optionId: "no", name: "Always reject", kind: "reject_always" },
+            ]
+          : [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "reject", name: "Reject", kind: "reject_once" },
+            ],
         toolCall: {
           toolCallId: "tc_perm_1",
           title: `Perform ${permissionIntent}`,
           kind: permissionIntent,
+          ...(permissionIntent === "other" && {
+            _meta: { mcpServer: { name: "heph-collab" } },
+          }),
         },
       })
       const inner = outcome?.outcome
@@ -294,8 +351,24 @@ async function runScenario(msg) {
       process.exit(3)
       return { stopReason: "end_turn" }
     }
+    case "background-after-cancel":
+    case "background-wire-loss":
     case "background-done":
     case "background": {
+      if (scenario === "background-after-cancel") {
+        await new Promise((resolve) => {
+          settlePrompt = resolve
+          notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "working" },
+            },
+          })
+        })
+      }
+      if (scenario === "background-wire-loss")
+        setTimeout(() => closeSync(1), 100)
       if (scenario === "background-done") {
         setTimeout(
           () =>

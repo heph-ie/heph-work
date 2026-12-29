@@ -12,6 +12,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -106,26 +107,36 @@ it("stages literal names on unborn HEAD, respects ignores and cleans up on callb
   await expect(stat(temp)).rejects.toMatchObject({ code: "ENOENT" })
   expect(await git("ls-files")).toBe("")
 })
-it("stages deletions, preserves the real index and excludes tracked growth", async () => {
+it("stages repeated same-size edits and deletions while excluding tracked growth", async () => {
   await init()
+  await git("config", "core.trustctime", "false")
+  // Pin the file and index to the same tick, just before a second boundary.
+  const tick = 1_700_000_000.99975
   for (const name of ["gone", "grown", "edit"])
     await writeFile(path(name), "old")
+  await utimes(path("edit"), tick, tick)
   await commit()
+  await utimes(path(".git/index"), tick, tick)
   await rm(path("gone"))
   await writeFile(path("grown"), "too long")
-  await writeFile(path("edit"), "new")
-  await withScratchIndex(
-    root,
-    { maxFileBytes: 3 },
-    async ({ indexFile, skippedFiles }) => {
-      expect(skippedFiles).toEqual([
-        { path: "grown", sizeBytes: 8, reason: "oversize" },
-      ])
-      expect(
-        await indexed(indexFile, "diff", "--cached", "--name-status"),
-      ).toBe("M\tedit\nD\tgone\n")
-    },
-  )
+  for (const content of ["new", "two", "end"]) {
+    await writeFile(path("edit"), content)
+    await utimes(path("edit"), tick, tick)
+    await withScratchIndex(
+      root,
+      { maxFileBytes: 3 },
+      async ({ indexFile, skippedFiles }) => {
+        expect(skippedFiles).toEqual([
+          { path: "grown", sizeBytes: 8, reason: "oversize" },
+        ])
+        expect(await indexed(indexFile, "show", ":edit")).toBe(content)
+        expect(
+          await indexed(indexFile, "diff", "--cached", "--name-status"),
+        ).toBe("M\tedit\nD\tgone\n")
+      },
+    )
+    expect(await git("show", ":edit")).toBe("old")
+  }
   expect(await git("diff", "--cached")).toBe("")
 })
 it.each(["EACCES", "EIO"])(

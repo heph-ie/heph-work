@@ -245,4 +245,5 @@ export type HephHostPlugin = HostApply | { name?: string; apply: HostApply }
 export function defineHostPlugin<T extends HephHostPlugin>(plugin: T): T {
   return plugin
 }
+export * from "./attempt.js"
 export * from "./execution.js"

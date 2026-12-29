@@ -1,0 +1,106 @@
+/** @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { afterEach, expect, it, vi } from "vitest"
+import { AppProvider } from "../app-context.js"
+import type { DaemonRpcClient } from "../rpc-client.js"
+import { createWorkbenchStores } from "../stores.js"
+import { NeedsYouInbox } from "./NeedsYouInbox.js"
+
+afterEach(cleanup)
+
+function setup(options: unknown[]) {
+  const stores = createWorkbenchStores()
+  stores.gate.set(() => [
+    {
+      id: "perm",
+      workspaceId: "ws",
+      threadId: "thread",
+      status: "pending",
+      kind: "permission",
+      title: "Run tests",
+      payload: { request: { options } },
+      createdAt: "2026-12-25T01:00:00.000Z",
+    },
+  ])
+  const call = vi.fn().mockResolvedValue({})
+  render(
+    <AppProvider
+      stores={stores}
+      client={{ call } as unknown as DaemonRpcClient}
+      initialLocale="zh-CN"
+    >
+      <NeedsYouInbox onClose={() => {}} />
+    </AppProvider>,
+  )
+  return { call, stores }
+}
+
+const persistent = { kind: "reject_always", optionId: "never", name: "批准" }
+const once = { kind: "allow_once", optionId: "ok", name: "批准" }
+
+it("requires an explicit choice for persistent ACP decisions in the inbox", async () => {
+  const { call, stores } = setup([
+    persistent,
+    { ...once, kind: "allow_always" },
+  ])
+  await act(async () => fireEvent.keyDown(document.body, { key: "Enter" }))
+  expect(call).not.toHaveBeenCalled()
+  expect(screen.queryByTestId("needs-you-note-input")).toBeNull()
+  expect(screen.getByRole("button", { name: "始终允许" })).toBeTruthy()
+  call.mockResolvedValueOnce({
+    ...stores.gate.getSnapshot()[0],
+    status: "resolved",
+    resolution: { outcome: "reject_always", optionId: "never" },
+  })
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "始终拒绝" })),
+  )
+  expect(call.mock.calls).toEqual([
+    [
+      "gate.resolve",
+      {
+        gateId: "perm",
+        resolution: { outcome: "reject_always", optionId: "never" },
+      },
+    ],
+  ])
+  fireEvent.click(screen.getByRole("tab", { name: "已处理" }))
+  expect(screen.getByTestId("needs-you-resolution").textContent).toContain(
+    "始终拒绝",
+  )
+})
+
+it("binds the inbox Enter shortcut only to an unambiguous one-time allowance", async () => {
+  const { call } = setup([persistent, once])
+  await act(async () => fireEvent.keyDown(document.body, { key: "Enter" }))
+  expect(call.mock.calls).toEqual([
+    [
+      "gate.resolve",
+      {
+        gateId: "perm",
+        resolution: { outcome: "allow_once", optionId: "ok" },
+      },
+    ],
+  ])
+})
+
+it("requires a choice among multiple one-time ACP offers and supports cancellation", async () => {
+  const { call, stores } = setup([once, { ...once, optionId: "other" }])
+  await act(async () => fireEvent.keyDown(document.body, { key: "Enter" }))
+  expect(call).not.toHaveBeenCalled()
+  expect(screen.getByRole("button", { name: /允许一次.*other/ })).toBeTruthy()
+  call.mockResolvedValueOnce(true)
+  await act(async () => fireEvent.click(screen.getByTestId("needs-you-cancel")))
+  expect(call.mock.calls).toEqual([["gate.cancel", { gateId: "perm" }]])
+  expect(stores.gate.getSnapshot()[0].status).toBe("cancelled")
+})
+
+it("does not restore an old ACP gate after switching daemons during cancellation", async () => {
+  const { call, stores } = setup([persistent])
+  const cancelled = Promise.withResolvers<boolean>()
+  call.mockReturnValueOnce(cancelled.promise)
+  fireEvent.click(screen.getByTestId("needs-you-cancel"))
+  act(() => stores.resetEphemeral())
+  await act(async () => cancelled.resolve(true))
+  expect(stores.gate.getSnapshot()).toEqual([])
+})

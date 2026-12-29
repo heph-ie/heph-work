@@ -3,6 +3,7 @@ import type {
   DelegatedQuestion,
   DelegatedTask,
   DelegatedTaskStatus,
+  MessageDelivery,
 } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import { escapePromptTags, truncateUtf8 } from "./prompt-planner.js"
@@ -91,18 +92,30 @@ export function formatQuestionWakeMessage(
   )
 }
 
-/**
- * Appended to the Lead prompt when a human explicitly `@Name`-mentions
- * teammate(s) on a top-level thread.
- */
+/** Give the Lead the accepted IDs even when teammates share a display name. */
 export function formatDelegationDirective(
   mentionedAgents: readonly AgentProfile[],
+  source: NonNullable<MessageDelivery["origin"]>["kind"] = "human",
 ): string {
   if (mentionedAgents.length === 0) return ""
+  const actor = {
+    human: "human",
+    automation: "automation task",
+    todo: "to-do task",
+  }[source]
+  // Keep free-form labels in JSON so they cannot inject tags or target fields.
   const names = mentionedAgents
-    .map((agent) => `@${escapePromptTags(agent.name)}`)
+    .map(
+      ({ name, id }) => `@${/^[\p{L}\p{M}\p{N}_.-]+$/u.test(name) ? name : id}`,
+    )
     .join(", ")
-  return `Routing directive: the human mentioned ${names}.`
+  const targets = JSON.stringify(
+    mentionedAgents.map(({ name, id }) => ({ name, targetAgent: id })),
+  ).replaceAll("<", "\\u003c")
+  return (
+    `Routing directive: the ${actor} mentioned ${names}. ` +
+    `For delegate_task, use the matching targetAgent ID from ${targets}`
+  )
 }
 
 /**

@@ -71,6 +71,17 @@ export const AgentProfileSchema = z.object({
 })
 export type AgentProfile = z.infer<typeof AgentProfileSchema>
 
+export function isAgentAvailable(
+  agent: AgentProfile | undefined,
+  workspaceId: string,
+): agent is AgentProfile {
+  return (
+    agent !== undefined &&
+    agent.archivedAt === undefined &&
+    (agent.workspaceId === undefined || agent.workspaceId === workspaceId)
+  )
+}
+
 export const AgentCreateSchema = AgentProfileSchema.omit({
   id: true,
   createdAt: true,
@@ -360,6 +371,7 @@ export const WorktreeSchema = z.object({
   path: z.string().min(1),
   branch: z.string().min(1),
   baseRef: z.string().min(1).optional(),
+  checkoutIdentity: z.string().min(1).optional(),
   status: z.enum(["active", "removed"]),
   createdAt: z.string(),
 })

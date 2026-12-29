@@ -1,6 +1,65 @@
 import { expect, it, vi } from "vitest"
 import { type HephHostContext, launchIsolatedExecution } from "./host.js"
 
+it("rejects a missing launch attempt before a prompt can become human input", async () => {
+  const dispatch = vi.fn(async (method: string) =>
+    method.endsWith(".create")
+      ? { id: method.split(".")[0] }
+      : { messageId: "", outcome: "queued" },
+  )
+  await expect(
+    launchIsolatedExecution(
+      { rpc: { dispatch } } as unknown as HephHostContext,
+      {
+        origin: { kind: "automation", sourceId: "schedule" },
+        signal: new AbortController().signal,
+        attemptId: "",
+        agentProfileId: "a",
+        workspaceId: "ws",
+        title: "test",
+        isolation: "shared",
+        body: "run",
+        isNonGitError: () => false,
+        async record() {},
+      },
+    ),
+  ).rejects.toThrow(/attempt/i)
+  expect(dispatch).not.toHaveBeenCalled()
+})
+
+it("binds isolated resources and the posted message to one launch attempt", async () => {
+  const attemptId = crypto.randomUUID()
+  const dispatch = vi.fn(
+    async (method: string, input: Record<string, unknown>) =>
+      method.endsWith(".create")
+        ? { id: method.split(".")[0] }
+        : { messageId: input.executionAttemptId, outcome: "queued" },
+  )
+  const { posted } = await launchIsolatedExecution(
+    { rpc: { dispatch } } as unknown as HephHostContext,
+    {
+      origin: { kind: "todo", sourceId: "card" },
+      signal: new AbortController().signal,
+      attemptId,
+      agentProfileId: "a",
+      workspaceId: "ws",
+      title: "test",
+      isolation: "shared",
+      body: "run",
+      isNonGitError: () => false,
+      async record() {},
+    },
+  )
+  await expect(posted).resolves.toMatchObject({ messageId: attemptId })
+  for (const method of ["channel.create", "thread.create"])
+    expect(dispatch).toHaveBeenCalledWith(
+      method,
+      expect.objectContaining({
+        origin: { kind: "todo", sourceId: "card", attemptId },
+      }),
+    )
+})
+
 it.each(["channel.create", "thread.create", "worktree.create", "record"])(
   "releases only owned resources when cancelled during %s",
   async (stage) => {
@@ -14,7 +73,7 @@ it.each(["channel.create", "thread.create", "worktree.create", "record"])(
     const ctx = { rpc: { dispatch } } as unknown as HephHostContext
     await expect(
       launchIsolatedExecution(ctx, {
-        origin: { kind: "automation" },
+        origin: { kind: "automation", sourceId: "schedule" },
         signal: controller.signal,
         attemptId: crypto.randomUUID(),
         agentProfileId: "a",

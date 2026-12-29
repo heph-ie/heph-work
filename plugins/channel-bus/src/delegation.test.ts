@@ -1293,6 +1293,402 @@ describe("Single-Lead routing & delegation engine", () => {
   })
 })
 
+const presets = [
+  {
+    id: "codex",
+    label: "Codex",
+    available: true,
+    enabled: true,
+    command: "/private/codex",
+  },
+  { id: "disabled", label: "Disabled", available: true, enabled: false },
+  { id: "missing", label: "Missing", available: false, enabled: true },
+]
+
+async function bareEngineRig() {
+  const rig = await makeRig()
+  const acp = makeFakeAcp(rig.store)
+  const wt = makeFakeWorktree(rig.store)
+  rig.ctx.rpc.register({ method: "acp.probePresets", handler: () => presets })
+  rig.ctx.rpc.register({
+    method: "acp.describeOptions",
+    handler: () => ({
+      models: {
+        currentModelId: "small",
+        availableModels: [{ modelId: "small", name: "Small" }],
+      },
+    }),
+  })
+  const { engine, collab } = new ChannelBusService(rig.ctx, {
+    getAcp: () => acp,
+    getWorktree: () => wt,
+  })
+  const input = {
+    parentThreadId: rig.thread.id,
+    parentAgentProfileId: rig.agents.lead.id,
+    targetEngine: "codex",
+    task: "review",
+  }
+  return { ...rig, acp, wt, engine, collab, input }
+}
+
+describe("agent identity and launch admission", () => {
+  it.each(["unknown", "disabled", "missing"])(
+    "rejects %s engines before creating any identity or child",
+    async (targetEngine) => {
+      const { store, engine, channel, thread, input } = await bareEngineRig()
+      await expect(
+        engine.delegateTask({ ...input, targetEngine, isolation: "worktree" }),
+      ).rejects.toThrow(/engine.*unavailable/i)
+      expect(
+        store.db
+          .prepare("SELECT id FROM agent_profiles WHERE id LIKE 'engine-%'")
+          .all(),
+      ).toEqual([])
+      expect(store.threads.listByChannel(channel.id)).toEqual([thread])
+      expect(store.delegatedTasks.listByParent(thread.id)).toEqual([])
+      expect(store.worktrees.list()).toEqual([])
+    },
+  )
+
+  it.each([
+    ["full_access", "inherit", "full_access"],
+    ["full_access", "accept_edits", "accept_edits"],
+    ["accept_edits", "inherit", "accept_edits"],
+    ["readonly", "inherit", "readonly"],
+  ] as const)(
+    "bounds %s bare engine request %s to %s",
+    async (parent, requested, expected) => {
+      const { store, engine, acp, input } = await bareEngineRig()
+      store.agents.update(input.parentAgentProfileId, {
+        permissionPolicy: parent,
+      })
+      const task = await engine.delegateTask({
+        ...input,
+        permissionPolicy: requested,
+        mode: "wait",
+      })
+      expect(task).toMatchObject({
+        status: "completed",
+        permissionPolicy: expected,
+      })
+      expect(
+        store.threads.get(task.childThreadId)?.permissionPolicyCeiling,
+      ).toBe(expected)
+      expect(acp.prompts[0]?.permissionPolicy).toBe(expected)
+    },
+  )
+
+  it("does not persist a bare engine identity on escalation", async () => {
+    const { store, engine, input } = await bareEngineRig()
+    store.agents.update(input.parentAgentProfileId, {
+      permissionPolicy: "readonly",
+    })
+    await expect(
+      engine.delegateTask({ ...input, permissionPolicy: "full_access" }),
+    ).rejects.toThrow(PermissionEscalationError)
+    expect(
+      store.db
+        .prepare("SELECT id FROM agent_profiles WHERE id LIKE 'engine-%'")
+        .all(),
+    ).toEqual([])
+  })
+
+  it("rejects duplicate names even when one is the caller, and honors a selected ID", async () => {
+    const { store, engine, channel, thread, agents } = await admissionRig(
+      await makeRig(),
+    )
+    const global = store.agents.create({
+      name: "lead",
+      providerId: "mock",
+      permissionPolicy: "readonly",
+    })
+    store.channels.addMember(channel.id, global.id)
+    const input = {
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      task: "review",
+      mode: "wait" as const,
+    }
+    await expect(
+      engine.delegateTask({ ...input, targetAgent: "lead" }),
+    ).rejects.toThrow(/ambiguous.*id/i)
+    await expect(
+      engine.postHumanMessage({ threadId: thread.id, body: "ask @Lead" }),
+    ).rejects.toThrow(/ambiguous.*id/i)
+    expect(store.turns.listByThread(thread.id)).toEqual([])
+    const task = await engine.delegateTask({ ...input, targetAgent: global.id })
+    expect(task).toMatchObject({
+      targetAgentProfileId: global.id,
+      permissionPolicy: "readonly",
+    })
+  })
+
+  it("inspects a verified bare engine caller without enumerating hidden agents", async () => {
+    const { engine, acp, collab, input } = await bareEngineRig()
+    acp.hold("codex")
+    const task = await engine.delegateTask(input)
+    await waitUntil(() => acp.started.includes("codex"))
+    try {
+      const self = {
+        threadId: task.childThreadId,
+        agentProfileId: task.targetAgentProfileId,
+      }
+      const result = (await collab.invokeTool("inspect_agent", self, {})) as {
+        agents: { id: string }[]
+      }
+      expect(result).toMatchObject({
+        engines: [{ id: "codex", label: "Codex" }],
+        inspected: {
+          agentProfileId: self.agentProfileId,
+          providerId: "codex",
+          currentModel: "small",
+        },
+      })
+      expect(result.agents.some((a) => a.id.startsWith("engine-"))).toBe(false)
+      await expect(
+        collab.invokeTool("inspect_agent", self, {
+          agentProfileId: input.parentAgentProfileId,
+        }),
+      ).rejects.toThrow(/unavailable/i)
+    } finally {
+      acp.release("codex")
+      await waitUntil(() => !engine.isThreadBusy(task.childThreadId))
+    }
+  })
+
+  it("probes available providers without disclosing launch settings or creating hidden identities", async () => {
+    const { engine, acp, collab, thread, agents, store } = await bareEngineRig()
+    acp.hold("lead")
+    const turn = engine.postHumanMessage({ threadId: thread.id, body: "go" })
+    await waitUntil(() => acp.started.includes("lead"))
+    try {
+      const inspect = (params: object) =>
+        collab.invokeTool(
+          "inspect_agent",
+          { threadId: thread.id, agentProfileId: agents.lead.id },
+          params,
+        )
+      for (const selector of [{ providerId: "codex" }, { engine: "codex" }]) {
+        const result = await inspect(selector)
+        expect(result).toMatchObject({
+          inspected: { providerId: "codex", currentModel: "small" },
+        })
+        expect(result).toHaveProperty("engines", [
+          { id: "codex", label: "Codex" },
+        ])
+        expect(JSON.stringify(result)).not.toContain("/private/codex")
+      }
+      await expect(inspect({ providerId: "disabled" })).rejects.toThrow(
+        /unavailable/i,
+      )
+      await expect(inspect({ engine: "missing" })).rejects.toThrow(
+        /unavailable/i,
+      )
+      await expect(
+        inspect({ providerId: "codex", agentProfileId: agents.lead.id }),
+      ).rejects.toThrow()
+      expect(
+        store.db
+          .prepare("SELECT id FROM agent_profiles WHERE id LIKE 'engine-%'")
+          .all(),
+      ).toEqual([])
+    } finally {
+      acp.release("lead")
+      await turn
+    }
+  })
+
+  it("keeps queued children out of running state after archival", async () => {
+    const limiter = new DelegateLaunchLimiter({ maxConcurrentPerParent: 1 })
+    const { engine, acp, thread, agents, store } = await admissionRig(
+      await makeRig(),
+      limiter,
+    )
+    const release = await limiter.acquire(
+      thread.id,
+      "mock",
+      new AbortController().signal,
+    )
+    const task = await engine.delegateTask({
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      targetAgent: "worker1",
+      task: "work",
+    })
+    const statuses: string[] = []
+    const unsubscribe = store.events.subscribe(({ type }) => {
+      if (type === "delegated_task.updated")
+        statuses.push(store.delegatedTasks.get(task.taskId)?.status ?? "")
+    })
+    store.agents.archive(agents.worker1.id)
+    release()
+    await waitUntil(
+      () => store.delegatedTasks.get(task.taskId)?.status === "failed",
+    )
+    unsubscribe()
+    expect(statuses).not.toContain("running")
+    expect(store.turns.listByThread(task.childThreadId)).toEqual([])
+    expect(acp.started).not.toContain("worker1")
+  })
+
+  it("fails an archived assignment before recording its prepared handoff", async () => {
+    const { engine, wt, thread, agents, store } = await admissionRig(
+      await makeRig({ repoPath: await tmpGitRepo() }),
+    )
+    const create = wt.createForThread.bind(wt)
+    wt.createForThread = async (input) => {
+      const result = await create(input)
+      store.agents.archive(agents.worker1.id)
+      return result
+    }
+    await expect(
+      engine.delegateTask({
+        parentThreadId: thread.id,
+        parentAgentProfileId: agents.lead.id,
+        targetAgent: "worker1",
+        task: "work",
+        isolation: "worktree",
+      }),
+    ).rejects.toThrow(/archived/i)
+    const [task] = store.delegatedTasks.listByParent(thread.id)
+    expect(task.status).toBe("failed")
+    expect(store.contextHandoffs.listByThread(task.childThreadId)).toEqual([])
+    expect(store.turns.listByThread(task.childThreadId)).toEqual([])
+  })
+
+  it("settles an archived queued follow-up and releases its waiter before turn start", async () => {
+    const { engine, acp, thread, agents, store } = await admissionRig(
+      await makeRig(),
+    )
+    acp.hold("reviewer")
+    const assignment = {
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      targetAgent: agents.reviewer.id,
+      clientRequestId: "archived-follow-up",
+      task: "review v1",
+    }
+    const { taskId, childThreadId } = await engine.delegateTask(assignment)
+    await waitUntil(() => acp.started.includes("reviewer"))
+    await engine.sendToDelegatedTask({
+      parentThreadId: thread.id,
+      childThreadId,
+      mode: "queue",
+      message: "review v2",
+    })
+    const waiting = engine.delegateTask({
+      ...assignment,
+      mode: "wait",
+      timeoutMs: 1000,
+    })
+    store.agents.archive(agents.reviewer.id)
+    acp.release("reviewer")
+    const result = await waiting
+    expect(result).toMatchObject({
+      taskId,
+      handoffVersion: 2,
+      status: "failed",
+      errorMessage: expect.stringMatching(/archived|unavailable/i),
+    })
+    expect(result.waitTimedOut).toBeUndefined()
+    expect(store.turns.listByThread(childThreadId)).toHaveLength(1)
+    expect(engine.isThreadBusy(childThreadId)).toBe(false)
+    await waitUntil(() => acp.started.includes("lead"))
+    expect(acp.started).toEqual(["reviewer", "lead"])
+    expect(
+      store.messages
+        .listByThread(thread.id)
+        .filter((message) => message.notice?.kind === "delegation_settled"),
+    ).toMatchObject([{ notice: { taskId, status: "failed" } }])
+  })
+
+  it("rejects task_send to a completed archived child without reopening it", async () => {
+    const { engine, thread, agents, store } = await admissionRig(
+      await makeRig(),
+    )
+    const task = await engine.delegateTask({
+      parentThreadId: thread.id,
+      parentAgentProfileId: agents.lead.id,
+      targetAgent: "worker1",
+      task: "work",
+      mode: "wait",
+    })
+    store.agents.archive(agents.worker1.id)
+    await expect(
+      engine.sendToDelegatedTask({
+        parentThreadId: thread.id,
+        childThreadId: task.childThreadId,
+        message: "follow up",
+      }),
+    ).rejects.toThrow(/unavailable|archived/i)
+    expect(store.delegatedTasks.get(task.taskId)).toMatchObject({
+      status: "completed",
+      handoffVersion: 1,
+    })
+  })
+})
+
+it("does not prompt an agent archived during ACP session setup", async () => {
+  const { engine, acp, agents, thread, store } = await admissionRig(
+    await makeRig(),
+  )
+  const open = acp.openSession.bind(acp)
+  acp.openSession = async (options) => {
+    const handle = await open(options)
+    if (options.agentProfileId === agents.worker1.id)
+      store.agents.archive(agents.worker1.id)
+    return handle
+  }
+  const task = await engine.delegateTask({
+    parentThreadId: thread.id,
+    parentAgentProfileId: agents.lead.id,
+    targetAgent: "worker1",
+    task: "review",
+    mode: "wait",
+  })
+  expect(task.status).toBe("failed")
+  expect(acp.started).toEqual([])
+  expect(acp.listHandles()).toEqual([])
+})
+
+it("allows a running child to finish without waking an archived DM lead", async () => {
+  const { engine, acp, agents, workspaceId, store } = await admissionRig(
+    await makeRig(),
+  )
+  const lead = store.agents.create({ name: "DM", providerId: "mock" })
+  const channel = store.channels.create({
+    workspaceId,
+    name: "DM",
+    kind: "dm",
+    leadAgentId: lead.id,
+    memberAgentIds: [lead.id],
+  })
+  const thread = store.threads.create({ workspaceId, channelId: channel.id })
+  acp.hold("worker1")
+  const task = await engine.delegateTask({
+    parentThreadId: thread.id,
+    parentAgentProfileId: lead.id,
+    targetAgent: agents.worker1.id,
+    task: "work",
+  })
+  await waitUntil(() => acp.started.length === 1)
+  store.agents.archive(lead.id)
+  acp.release("worker1")
+  await waitUntil(() =>
+    store.messages
+      .listByThread(thread.id)
+      .some((m) => m.notice?.kind === "delegation_settled"),
+  )
+  await engine.drainThread(thread.id)
+  expect(store.delegatedTasks.get(task.taskId)?.status).toBe("completed")
+  expect(acp.started).toEqual(["worker1"])
+  expect(store.turns.listByThread(thread.id)).toEqual([])
+  await expect(
+    engine.postHumanMessage({ threadId: thread.id, body: "more" }),
+  ).rejects.toThrow(/archived|unavailable/)
+})
+
 async function admissionRig(rig: Rig, limiter?: DelegateLaunchLimiter) {
   const acp = makeFakeAcp(rig.store)
   const wt = makeFakeWorktree(rig.store)
@@ -1326,6 +1722,13 @@ it("reserves a readonly human dispatch before admitting a simultaneous post", as
   expect(a.dispatchedTurns).toHaveLength(1)
   expect(b.queued).toBe(true)
   expect(b.dispatchedTurns).toHaveLength(0)
+  await waitUntil(() =>
+    store.turns
+      .listByThread(thread.id)
+      .some(
+        (t) => t.triggerMessageId === b.messageId && t.status === "completed",
+      ),
+  )
   expect(acp.started).toHaveLength(2)
   expect(engine.isThreadBusy(thread.id)).toBe(false)
 })
@@ -1567,6 +1970,7 @@ describe("Agent library and managed delegation", () => {
 
   it("uses a bare engine with execution options and clamps an additional level to its parent", async () => {
     const { store, ctx, agents, thread, workspaceId } = await makeRig()
+    ctx.rpc.register({ method: "acp.probePresets", handler: () => presets })
     const acp = makeFakeAcp(store)
     const wt = makeFakeWorktree(store)
     const service = new ChannelBusService(ctx, {
@@ -1659,5 +2063,365 @@ describe("Agent library and managed delegation", () => {
     await waitUntil(
       () => store.turns.listByThread(threadId)[0]?.status === "completed",
     )
+  })
+})
+
+describe("retiring a delegated assignment", () => {
+  async function setup() {
+    const rig = await makeRig()
+    const acp = makeFakeAcp(rig.store)
+    const opened: OpenSessionOptions[] = []
+    const open = acp.openSession
+    acp.openSession = async (options) => {
+      opened.push(options)
+      return open(options)
+    }
+    const wt = makeFakeWorktree(rig.store)
+    const { engine } = new ChannelBusService(rig.ctx, {
+      getAcp: () => acp,
+      getWorktree: () => wt,
+      collab: { daemonUrl: "http://localhost", collabToken: "scoped" },
+    })
+    const assignment = {
+      parentThreadId: rig.thread.id,
+      parentAgentProfileId: rig.agents.lead.id,
+      targetAgent: "reviewer",
+      task: "first review",
+    }
+    return { ...rig, engine, acp, opened, assignment }
+  }
+
+  it("drops only old Lead work while keeping the active turn and human deliveries", async () => {
+    const { acp, engine, store, assignment } = await setup()
+    acp.hold("reviewer")
+    const task = await engine.delegateTask(assignment)
+    const threadId = task.childThreadId
+    await waitUntil(() => acp.started.includes("reviewer"))
+    const turn = store.turns.listByThread(threadId)[0]
+    const send = {
+      parentThreadId: assignment.parentThreadId,
+      childThreadId: threadId,
+      message: "retire this relay",
+    }
+    await engine.sendToDelegatedTask(send)
+    await engine.sendToDelegatedTask({ ...send, mode: "queue" })
+    await engine.postHumanMessage({
+      threadId,
+      body: "keep this human note",
+      deliveryMode: "note",
+      expectedTurnId: turn.id,
+    })
+    await engine.postHumanMessage({ threadId, body: "keep this follow-up" })
+    const history = store.messages.listByThread(threadId)
+    await engine.detachSubagent(threadId)
+    expect(store.messages.listByThread(threadId)).toEqual(history)
+    expect(engine.takeSteeringSnapshot(threadId, turn.id)).toMatchObject({
+      notes: [{ body: "keep this human note" }],
+      queuedMessages: 1,
+    })
+    acp.release("reviewer")
+    await waitUntil(() => !engine.isThreadBusy(threadId))
+    expect(acp.started).toEqual(["reviewer", "reviewer"])
+    expect(
+      store.turns
+        .listByThread(threadId)
+        .map(
+          (t) =>
+            t.triggerMessageId &&
+            store.messages.get(t.triggerMessageId)?.authorType,
+        ),
+    ).toEqual(["system", "human"])
+    expect(store.delegatedTasks.get(task.taskId)).toMatchObject({
+      status: "cancelled",
+      handoffVersion: 2,
+      completionWake: "none",
+    })
+  })
+
+  it("rechecks queued ownership at drain even if the store detached directly", async () => {
+    const { acp, engine, store, assignment } = await setup()
+    acp.hold("reviewer")
+    const { childThreadId } = await engine.delegateTask(assignment)
+    await waitUntil(() => acp.started.includes("reviewer"))
+    await engine.sendToDelegatedTask({
+      parentThreadId: assignment.parentThreadId,
+      childThreadId,
+      message: "former Lead",
+      mode: "queue",
+    })
+    store.threads.detachSubagent(childThreadId)
+    acp.release("reviewer")
+    await waitUntil(() => !engine.isThreadBusy(childThreadId))
+    expect(store.turns.listByThread(childThreadId)).toHaveLength(1)
+  })
+
+  it("rejects task_send that races detach after v1 already completed", async () => {
+    const { acp, engine, store, assignment } = await setup()
+    const { childThreadId, taskId } = await engine.delegateTask({
+      ...assignment,
+      mode: "wait",
+    })
+    const history = store.messages.listByThread(childThreadId)
+    const detach = engine.detachSubagent(childThreadId)
+    const send = engine.sendToDelegatedTask({
+      parentThreadId: assignment.parentThreadId,
+      childThreadId,
+      message: "do not reopen",
+    })
+    await detach
+    await expect(send).rejects.toThrow(/detached|linked|belong/)
+    expect(store.messages.listByThread(childThreadId)).toEqual(history)
+    expect(store.delegatedTasks.get(taskId)).toMatchObject({
+      handoffVersion: 1,
+      status: "completed",
+    })
+    expect(acp.started).toEqual(["reviewer"])
+  })
+
+  it("retires a follow-up admitted immediately before detach but not yet started", async () => {
+    const { acp, engine, store, assignment } = await setup()
+    const { childThreadId } = await engine.delegateTask({
+      ...assignment,
+      mode: "wait",
+    })
+    const send = engine.sendToDelegatedTask({
+      parentThreadId: assignment.parentThreadId,
+      childThreadId,
+      message: "no longer assigned",
+    })
+    await Promise.all([send, engine.detachSubagent(childThreadId)])
+    await waitUntil(() => !engine.isThreadBusy(childThreadId))
+    expect(store.turns.listByThread(childThreadId)).toHaveLength(1)
+    expect(acp.started).toEqual(["reviewer"])
+  })
+
+  it("prunes a retired completion from a mixed batch before rendering its wake", async () => {
+    const { acp, engine, store, assignment } = await setup()
+    acp.hold("lead")
+    const lead = engine.postHumanMessage({
+      threadId: assignment.parentThreadId,
+      body: "coordinate",
+    })
+    await waitUntil(() => acp.started.includes("lead"))
+    const retired = await engine.delegateTask(assignment)
+    const sibling = await engine.delegateTask({ ...assignment, task: "other" })
+    await waitUntil(() =>
+      [retired, sibling].every(
+        ({ taskId }) =>
+          store.delegatedTasks.get(taskId)?.status === "completed",
+      ),
+    )
+    store.threads.detachSubagent(retired.childThreadId)
+    acp.release("lead")
+    await lead
+    await waitUntil(
+      () => acp.prompts.filter((p) => p.agentName === "lead").length === 2,
+    )
+    const notices = store.messages
+      .listByThread(assignment.parentThreadId)
+      .filter((m) => m.notice?.kind === "delegation_settled")
+    expect(notices).toMatchObject([{ notice: { taskId: sibling.taskId } }])
+    const wake = acp.prompts.at(-1)?.text
+    expect(wake).toContain(`Delegated task ${sibling.taskId} completed`)
+    expect(wake).not.toContain("Delegated tasks settled (2)")
+  })
+
+  it("returns detached to a blocked ask_parent and retires the queued question wake", async () => {
+    const { acp, engine, assignment, store } = await setup()
+    acp.hold("lead")
+    acp.hold("reviewer")
+    const lead = engine.postHumanMessage({
+      threadId: assignment.parentThreadId,
+      body: "coordinate",
+    })
+    await waitUntil(() => acp.started.includes("lead"))
+    const { childThreadId } = await engine.delegateTask(assignment)
+    await waitUntil(() => acp.started.includes("reviewer"))
+    const question = engine.askParentQuestion({
+      childThreadId,
+      question: "Which module?",
+    })
+    await waitUntil(
+      () =>
+        store.delegatedQuestions.listPendingByChild(childThreadId).length === 1,
+    )
+    await engine.detachSubagent(childThreadId)
+    await expect(question).resolves.toMatchObject({ status: "detached" })
+    acp.release("lead")
+    acp.release("reviewer")
+    await lead
+    await waitUntil(() => !engine.isThreadBusy(childThreadId))
+    expect(acp.started).toEqual(["lead", "reviewer"])
+  })
+
+  it("keeps a detached result immutable and hides independent gates from task_status", async () => {
+    const { ctx, engine, store, assignment, workspaceId } = await setup()
+    const { childThreadId, taskId } = await engine.delegateTask({
+      ...assignment,
+      mode: "wait",
+    })
+    await engine.detachSubagent(childThreadId)
+    store.gates.raise({
+      workspaceId,
+      threadId: childThreadId,
+      kind: "question",
+      title: "Independent question",
+      payload: {},
+    })
+    const status = await ctx.rpc.dispatch("collab.invoke", {
+      tool: "task_status",
+      threadId: assignment.parentThreadId,
+      agentProfileId: assignment.parentAgentProfileId,
+      params: { taskId },
+    })
+    expect(status).toMatchObject({
+      status: "completed",
+      detachedAt: expect.any(String),
+      resultSummary: "reviewer reply",
+    })
+    expect(status).not.toHaveProperty("pendingGateId")
+    expect(() =>
+      store.delegatedTasks.update(taskId, {
+        status: "running",
+        handoffVersion: 2,
+      }),
+    ).toThrow(/detached/)
+    expect(() =>
+      store.delegatedQuestions.raise({
+        workspaceId,
+        parentThreadId: assignment.parentThreadId,
+        taskId,
+        childThreadId,
+        question: "Retired question",
+      }),
+    ).toThrow(/detached/)
+  })
+
+  it("rechecks plugin scope before raising a gate after asynchronous preparation", async () => {
+    const { acp, agents, assignment, ctx, engine, store } = await setup()
+    acp.hold("reviewer")
+    const { childThreadId: threadId } = await engine.delegateTask(assignment)
+    await waitUntil(() => acp.started.includes("reviewer"))
+    const preparing = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    ctx.agentTools.register(
+      {
+        name: "child_review",
+        roleScope: "subagent",
+        risk: "read",
+        description: "Read",
+        inputJsonSchema: { type: "object" },
+        confirmSummary: async () => {
+          preparing.resolve()
+          await resume.promise
+          return { title: "Review" }
+        },
+        handler: () => "executed",
+      },
+      "scope",
+    )
+    const invoked = ctx.rpc
+      .dispatch("collab.invoke", {
+        threadId,
+        agentProfileId: agents.reviewer.id,
+        isSubagent: true,
+        tool: "child_review",
+      })
+      .catch((error) => error)
+    await preparing.promise
+    await engine.detachSubagent(threadId)
+    resume.resolve()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const raised = store.gates.listPending()
+    for (const gate of raised) store.gates.cancel(gate.id)
+    expect(raised).toEqual([])
+    expect(await invoked).toMatchObject({
+      message: expect.stringMatching(/no longer allowed/),
+    })
+    acp.release("reviewer")
+    await waitUntil(() => !engine.isThreadBusy(threadId))
+  })
+
+  it("limits the live bridge to shared tools and denies it the next Lead turn's notes", async () => {
+    const { acp, agents, assignment, ctx, engine, opened, store } =
+      await setup()
+    acp.hold("reviewer")
+    const { childThreadId: threadId } = await engine.delegateTask(assignment)
+    await waitUntil(() => acp.started.includes("reviewer"))
+    const bridge = { threadId, agentProfileId: agents.reviewer.id }
+    const tools = async (isSubagent: boolean) => {
+      const result = (await ctx.rpc.dispatch("collab.listTools", {
+        ...bridge,
+        isSubagent,
+      })) as { tools: { name: string }[] }
+      return result.tools.map((tool) => tool.name)
+    }
+    const invoke = (tool: string, isSubagent = true, params = {}) =>
+      ctx.rpc.dispatch("collab.invoke", { ...bridge, isSubagent, tool, params })
+    for (const roleScope of ["lead", "subagent", "all"] as const) {
+      ctx.agentTools.register(
+        {
+          name: `scope_${roleScope}`,
+          roleScope,
+          risk: "read",
+          description: "Read",
+          inputJsonSchema: { type: "object" },
+          handler: (_, caller) => caller.isSubagent,
+        },
+        "scope",
+      )
+    }
+    expect(await tools(true)).toContain("ask_parent")
+    await engine.detachSubagent(threadId)
+    await expect(tools(false)).rejects.toThrow(/detached|stale|retired/)
+    const allowed = await tools(true)
+    expect(allowed).toContain("thread_read")
+    expect(allowed).toContain("scope_all")
+    for (const tool of [
+      "workspace_search_messages",
+      "delegate_task",
+      "scope_lead",
+      "scope_subagent",
+    ]) {
+      expect(allowed).not.toContain(tool)
+      await expect(invoke(tool)).rejects.toThrow(/not allowed/)
+    }
+    expect(allowed).not.toContain("ask_parent")
+    await expect(invoke("scope_all")).resolves.toBe(true)
+    await expect(
+      invoke("thread_read", true, { threadId: assignment.parentThreadId }),
+    ).rejects.toThrow(/denied/)
+    await expect(
+      invoke("ask_parent", true, { question: "Still there?" }),
+    ).resolves.toMatchObject({
+      status: "detached",
+    })
+    expect(store.delegatedQuestions.listPendingByChild(threadId)).toEqual([])
+    acp.release("reviewer")
+    await waitUntil(() => !engine.isThreadBusy(threadId))
+    acp.hold("reviewer")
+    const next = engine.postHumanMessage({ threadId, body: "independent" })
+    await waitUntil(() => acp.started.length === 2)
+    expect(
+      opened.map((options) => options.mcpServers?.[0].env?.HEPH_IS_SUBAGENT),
+    ).toEqual(["1", "0"])
+    expect(opened[1].resumeSessionId).toBeUndefined()
+    expect(await tools(false)).toContain("workspace_search_messages")
+    await engine.postHumanMessage({
+      threadId,
+      body: "private successor note",
+      deliveryMode: "note",
+      expectedTurnId: store.turns.listByThread(threadId)[1].id,
+    })
+    await expect(invoke("check_user_feedback")).rejects.toThrow(
+      /detached|stale|retired/,
+    )
+    await expect(invoke("check_user_feedback", false)).resolves.toMatchObject({
+      notes: [{ body: "private successor note" }],
+    })
+    acp.release("reviewer")
+    await next
+    await engine.postHumanMessage({ threadId, body: "independent again" })
+    expect(opened[2].resumeSessionId).toBeTruthy()
   })
 })

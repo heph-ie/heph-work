@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, expect, it } from "vitest"
@@ -35,6 +41,22 @@ it("persists private overrides and custom agents", () => {
   expect(() => store.delete("pi")).toThrow(/built-in/)
   store.delete(agent.id)
   expect(store.load()).toEqual({ overrides, customAgents: [] })
+})
+it("requires an explicit host policy before enabling host tools", () => {
+  writeFileSync(
+    join(home, "acp-agents.json"),
+    JSON.stringify({
+      overrides: {
+        pi: { hostToolsPolicy: "host_tools" },
+        codex: { hostToolsPolicy: "host" },
+      },
+      customAgents: [{ ...agent, hostToolsPolicy: "host_tools" }],
+    }),
+  )
+  const config = new AgentConfigStore(home).load()
+  expect(config.overrides.pi?.hostToolsPolicy).toBe("agent")
+  expect(config.overrides.codex?.hostToolsPolicy).toBe("host")
+  expect(config.customAgents[0]?.hostToolsPolicy).toBe("agent")
 })
 it("validates JSON before changing either file", () => {
   const path = join(home, "nested", "agent.json")

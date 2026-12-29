@@ -2,9 +2,9 @@ import {
   type AgentToolSpec,
   defineAgentTool,
   type HephHostContext,
+  requireExecutionAgent,
 } from "@heph/plugin-sdk/host"
 import {
-  type AgentProfile,
   type Automation,
   AutomationActionSchema,
   type AutomationCreate,
@@ -256,20 +256,6 @@ const routing = {
 }
 
 export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
-  async function validateAgent(workspaceId: string, id: string) {
-    const agents = (await ctx.rpc.dispatch("agent.list", {
-      workspaceId,
-    })) as AgentProfile[]
-    if (
-      !agents.some(
-        (a) =>
-          a.id === id &&
-          (!a.workspaceId || a.workspaceId === workspaceId) &&
-          !a.archivedAt,
-      )
-    )
-      throw new Error("Select an active agent in this workspace")
-  }
   ctx.agentTools.register(
     defineAgentTool({
       name: "automation_list",
@@ -299,7 +285,7 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
         const { workspaceId } = workspace.parse(caller)
         const data = fields(create.parse(raw), workspaceId)
         assertAutomationExecution(data)
-        await validateAgent(workspaceId, data.agentProfileId)
+        await requireExecutionAgent(ctx, workspaceId, data.agentProfileId)
         const next = nextRun(data)
         const interval = intervalFor(data)
         const prompt =
@@ -347,14 +333,10 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
         const item = structuredClone(await ops.get(id, workspaceId))
         const { changes, detail } = reviewUpdate(item, patch)
         if (changes.agentProfileId)
-          await validateAgent(workspaceId, changes.agentProfileId)
+          await requireExecutionAgent(ctx, workspaceId, changes.agentProfileId)
         return {
           confirm: { title: `Update automation “${item.name}”`, detail },
-          execute: async () => {
-            if (changes.agentProfileId)
-              await validateAgent(workspaceId, changes.agentProfileId)
-            return describe(await ops.update(item, changes))
-          },
+          execute: async () => describe(await ops.update(item, changes)),
         }
       }),
     }),

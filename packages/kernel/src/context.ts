@@ -35,6 +35,7 @@ export interface DaemonEndpointInfo {
     threadId: string
     agentProfileId: string
     isSubagent: boolean
+    handleId: string
   }) => string
 }
 

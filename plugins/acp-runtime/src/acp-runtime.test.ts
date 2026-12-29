@@ -340,38 +340,42 @@ describe("@core/acp-runtime", () => {
     for (const listener of listeners) expect(listener).toHaveBeenCalledOnce()
   })
 
-  it("drains an initializing child even when it ignores SIGTERM and rejects new opens", async () => {
-    const rig = await buildRig()
-    const pidPath = path.join(rig.cwd, "init.pid")
-    const script = `
-      process.on("SIGTERM", () => {})
-      process.stdin.once("data", () => {
-        require("node:fs").writeFileSync("init.pid", String(process.pid))
+  it.each(["cancelThread", "disposeThread", "dispose"] as const)(
+    "%s drains an initializing child even when it ignores SIGTERM",
+    async (stop) => {
+      const rig = await buildRig()
+      const pidPath = path.join(rig.cwd, "init.pid")
+      const script = `
+        process.on("SIGTERM", () => {})
+        process.stdin.once("data", () => {
+          require("node:fs").writeFileSync("init.pid", String(process.pid))
+        })
+        setInterval(() => {}, 1000)
+      `
+      const svc = makeService(rig, {
+        mock: { command: process.execPath, args: ["-e", script] },
       })
-      setInterval(() => {}, 1000)
-    `
-    const svc = makeService(rig, {
-      mock: { command: process.execPath, args: ["-e", script] },
-    })
-    const open = () =>
-      svc.pool.openSession({
-        providerId: "mock",
-        cwd: rig.cwd,
-        permissionPolicy: "ask",
-        store: rig.store,
+      const open = () =>
+        svc.pool.openSession({
+          providerId: "mock",
+          cwd: rig.cwd,
+          permissionPolicy: "ask",
+          store: rig.store,
+          threadId: rig.threadId,
+        })
+      const opening = expect(open()).rejects.toThrow()
+      await vi.waitFor(() => expect(existsSync(pidPath)).toBe(true), {
+        timeout: 3000,
       })
-    const opening = expect(open()).rejects.toThrow()
-    await vi.waitFor(() => expect(existsSync(pidPath)).toBe(true), {
-      timeout: 3000,
-    })
-    const pid = Number(readFileSync(pidPath, "utf8"))
-    const shutdown = svc.pool.disposeAll()
-    await expect(open()).rejects.toThrow(/disposed/)
-    await Promise.all([opening, shutdown, svc.pool.disposeAll()])
-    expect(svc.pool.listHandles()).toEqual([])
-    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
-    await expect(open()).rejects.toThrow(/disposed/)
-  })
+      const pid = Number(readFileSync(pidPath, "utf8"))
+      const shutdown = svc[stop](rig.threadId)
+      if (stop === "dispose") await expect(open()).rejects.toThrow(/disposed/)
+      await Promise.all([opening, shutdown, svc[stop](rig.threadId)])
+      expect(svc.pool.listHandles()).toEqual([])
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+      if (stop === "dispose") await expect(open()).rejects.toThrow(/disposed/)
+    },
+  )
 
   it("routes writer+ask through a real DecisionGate and resumes only on human resolve", async () => {
     const rig = await buildRig()
@@ -881,6 +885,71 @@ describe("@core/acp-runtime", () => {
     release.resolve()
     await Promise.all([first, queued])
     expect(turns).toHaveBeenCalledTimes(1)
+  })
+
+  it("protects a queued prompt from sweep and stops it while another thread occupies the lane", async () => {
+    const { svc, rig, prompt } = await lifecycleRig()
+    const other = await svc.openSession({
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "ask",
+      threadId: "other",
+      store: rig.store,
+    })
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(AcpSessionConnection.prototype, "runTurn").mockImplementationOnce(
+      async () => {
+        started.resolve()
+        await release.promise
+        return { text: "", stopReason: "end_turn" }
+      },
+    )
+    const first = prompt()
+    await started.promise
+    const queued = svc.sendPrompt(other.handleId, {
+      blocks: [{ type: "text", text: "never sent" }],
+    })
+    try {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000)
+      expect(svc.sweep()).toBe(0)
+      clock.mockRestore()
+      await svc.cancelThread("other")
+      await expect(queued).rejects.toThrow(/cancelled/)
+      expect(svc.pool.listHandles().map((h) => h.threadId)).toContain(
+        rig.threadId,
+      )
+    } finally {
+      release.resolve()
+      await Promise.allSettled([first, queued])
+    }
+  })
+
+  it("stops every held process for the same thread and provider session ID", async () => {
+    const { rig, svc, handle, prompt } = await lifecycleRig()
+    await prompt()
+    const next = await svc.openSession({
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "ask",
+      workspaceId: rig.workspaceId,
+      threadId: rig.threadId,
+      agentProfileId: rig.agentProfileId,
+      store: rig.store,
+      resumeSessionId: handle.acpSessionId,
+    })
+    expect(next.handleId).not.toBe(handle.handleId)
+    await svc.sendPrompt(next.handleId, {
+      blocks: [{ type: "text", text: "watch" }],
+    })
+    expect(next.acpSessionId).toBe(handle.acpSessionId)
+    expect(svc.listActiveHolds().map((h) => h.handleId)).toEqual([
+      handle.handleId,
+      next.handleId,
+    ])
+    await svc.cancelThread(rig.threadId)
+    expect(svc.listActiveHolds()).toEqual([])
+    expect(svc.pool.listHandles()).toEqual([])
   })
 
   it("drains background completion before another prompt", async () => {
@@ -2023,6 +2092,238 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       { timeout: 3000 },
     )
     expect((await svc.openSession(opts)).acpSessionId).toBe("fresh")
+  })
+
+  async function resumeRig(scenario: string, ...args: string[]) {
+    const rig = await buildRig()
+    const svc = makeService(
+      rig,
+      mockOverrides(["--scenario", scenario, ...args]),
+      {
+        idleTimeoutMs: 5000,
+      },
+    )
+    const scope = {
+      threadId: rig.threadId,
+      agentProfileId: rig.agentProfileId,
+    }
+    const opts = {
+      ...scope,
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "ask" as const,
+      store: rig.store,
+    }
+    const prompt = async (handleId: string) => {
+      const result = await svc.sendPrompt(handleId, {
+        blocks: [{ type: "text", text: "hi" }],
+      })
+      return result.text
+    }
+    return { svc, scope, opts, prompt }
+  }
+
+  it.each([
+    ["default", { configOptions: {} }, "hello from mock"],
+    ["legacy", { model: "small" }, "small high"],
+    ["config", { configOptions: { effort: "high" } }, "premium high"],
+    [
+      "config",
+      { model: "small", configOptions: { effort: "low" } },
+      "small low",
+    ],
+  ] as const)(
+    "reuses the live %s session across prompts with defaults %j",
+    async (scenario, defaults, expected) => {
+      const { svc, opts, prompt } = await resumeRig(
+        scenario,
+        "--supports-load",
+        "false",
+      )
+      const first = await svc.openSession({ ...opts, ...defaults })
+      expect(await prompt(first.handleId)).toBe(expected)
+      const resumed = await svc.openSession({
+        ...opts,
+        ...defaults,
+        resumeSessionId: first.acpSessionId,
+      })
+      expect(resumed.handleId).toBe(first.handleId)
+      expect(await prompt(resumed.handleId)).toBe(expected)
+    },
+  )
+
+  it("keeps rejected live model selections out of the next warm request", async () => {
+    const { svc, scope, opts, prompt } = await resumeRig("legacy")
+    const first = await svc.openSession(opts)
+    expect(await prompt(first.handleId)).toBe("premium high")
+    await expect(
+      svc.setSessionConfig({ ...scope, modelId: "ignored" }),
+    ).rejects.toThrow(/reported model premium/)
+    expect(
+      svc.getRuntimeOverrides(scope.threadId, scope.agentProfileId),
+    ).toBeUndefined()
+    expect((await svc.getSessionMeta(scope))?.models?.currentModelId).toBe(
+      "premium",
+    )
+    await expect(
+      svc.openSession({
+        ...opts,
+        model: "ignored",
+        resumeSessionId: first.acpSessionId,
+      }),
+    ).rejects.toThrow(/reported model premium/)
+    // Legacy set_model acknowledges success with an empty object.
+    await svc.setSessionConfig({ ...scope, modelId: "small" })
+    const resumed = await svc.openSession({
+      ...opts,
+      ...svc.getRuntimeOverrides(scope.threadId, scope.agentProfileId),
+      resumeSessionId: first.acpSessionId,
+    })
+    expect(resumed.handleId).toBe(first.handleId)
+    expect(await prompt(resumed.handleId)).toBe("small high")
+  })
+
+  it.each([
+    ["ignored", "false"],
+    ["small", "true"],
+  ])("requires confirmation of live config option %s", async (value, empty) => {
+    const { svc, scope, opts, prompt } = await resumeRig(
+      "config",
+      "--empty-config-reply",
+      empty,
+    )
+    const first = await svc.openSession(opts)
+    await expect(
+      svc.setSessionConfig({ ...scope, configId: "engine", value }),
+    ).rejects.toThrow(/did not confirm/)
+    expect(
+      svc.getRuntimeOverrides(scope.threadId, scope.agentProfileId),
+    ).toBeUndefined()
+    await expect(
+      svc.openSession({
+        ...opts,
+        model: value,
+        resumeSessionId: first.acpSessionId,
+      }),
+    ).rejects.toThrow(/did not confirm/)
+    expect(await prompt(first.handleId)).toBe("premium high")
+  })
+
+  it("observes model and mode changes while draining a background hold", async () => {
+    const { svc, scope, opts, prompt } = await resumeRig(
+      "config",
+      "--hold-config",
+      "true",
+    )
+    const original = { ...opts, model: "premium" }
+    const first = await svc.openSession(original)
+    expect(await prompt(first.handleId)).toBe("premium high")
+    await vi.waitFor(() => expect(first.status).toBe("connected"))
+    const meta = await svc.getSessionMeta(scope)
+    expect(
+      meta?.configOptions.find((opt) => opt.id === "engine")?.currentValue,
+    ).toBe("small")
+    expect(meta?.modes?.currentModeId).toBe("plan")
+    expect(meta?.availableCommands.map((cmd) => cmd.name)).toEqual(["inspect"])
+    const resumeSessionId = first.acpSessionId
+    const current = await svc.openSession({
+      ...opts,
+      model: "small",
+      resumeSessionId,
+    })
+    expect(current.handleId).toBe(first.handleId)
+    expect(await prompt(current.handleId)).toBe("small high")
+    const next = await svc.openSession({ ...original, resumeSessionId })
+    expect(next.handleId).not.toBe(first.handleId)
+    expect(await prompt(next.handleId)).toBe("premium high")
+  })
+
+  it("checks the live selection on reuse and again before the queued prompt", async () => {
+    const { svc, scope, opts, prompt } = await resumeRig("config")
+    const first = await svc.openSession(opts)
+    await svc.setSessionConfig({ ...scope, configId: "engine", value: "small" })
+    const resume = {
+      ...opts,
+      model: "small",
+      configOptions: { effort: "high" },
+      resumeSessionId: first.acpSessionId,
+    }
+    expect((await svc.openSession(resume)).handleId).toBe(first.handleId)
+    await svc.setSessionConfig({ ...scope, configId: "effort", value: "low" })
+    await expect(prompt(first.handleId)).rejects.toThrow(/effort=high/)
+    const replaced = await svc.openSession(resume)
+    expect(replaced.handleId).not.toBe(first.handleId)
+    expect(await prompt(replaced.handleId)).toBe("small high")
+  })
+
+  it("reapplies defaults on a sparse load of the same session only", async () => {
+    const { svc, opts, prompt } = await resumeRig("config")
+    const configured = {
+      ...opts,
+      model: "small",
+      configOptions: { effort: "low" },
+    }
+    const first = await svc.openSession(configured)
+    await svc.pool.close(first.handleId)
+    const next = await svc.openSession({
+      ...configured,
+      resumeSessionId: first.acpSessionId,
+    })
+    expect(next.handleId).not.toBe(first.handleId)
+    expect(await prompt(next.handleId)).toBe("small low")
+    await expect(
+      svc.openSession({ ...configured, resumeSessionId: "unrelated" }),
+    ).rejects.toThrow(/Unsupported ACP model/)
+  })
+
+  it("rejects a matching option when the provider classifies it as a mode", async () => {
+    const { svc, opts: base } = await resumeRig("unsafe")
+    const opts = { ...base, permissionPolicy: "readonly" as const }
+    const first = await svc.openSession(opts)
+    await expect(
+      svc.openSession({
+        ...opts,
+        configOptions: { effort: "high" },
+        resumeSessionId: first.acpSessionId,
+      }),
+    ).rejects.toThrow(/effort=high/)
+  })
+
+  it.each(["legacy", "config"])(
+    "does not treat a cached %s selection as confirmation from a sparse load",
+    async (scenario) => {
+      const { svc, opts, prompt } = await resumeRig(scenario)
+      const configured = { ...opts, model: "small" }
+      const first = await svc.openSession(configured)
+      await svc.pool.close(first.handleId)
+      const resumeSessionId = first.acpSessionId
+      await svc.openSession({ ...opts, resumeSessionId })
+      const next = await svc.openSession({ ...configured, resumeSessionId })
+      expect(await prompt(next.handleId)).toBe("small high")
+      expect(
+        (await svc.openSession({ ...configured, resumeSessionId })).handleId,
+      ).toBe(next.handleId)
+    },
+  )
+
+  it("replaces a dead idle CLI even if its last settings match", async () => {
+    const {
+      svc,
+      opts: base,
+      prompt,
+    } = await resumeRig("config", "--pid-log", "agent.pid")
+    const pidFile = path.join(base.cwd, "agent.pid")
+    const opts = { ...base, model: "small" }
+    const first = await svc.openSession(opts)
+    const pid = Number(readFileSync(pidFile, "utf8"))
+    process.kill(pid, "SIGTERM")
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/))
+    const next = await svc.openSession({
+      ...opts,
+      resumeSessionId: first.acpSessionId,
+    })
+    expect(next.handleId).not.toBe(first.handleId)
+    expect(await prompt(next.handleId)).toBe("small high")
   })
 
   it("resumes via session/load without session/new, reuses matching idle handles, and evicts stale idle handles", async () => {
@@ -3240,6 +3541,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect(first.configOptions.map((o) => o.id)).toEqual(["model", "effort"])
     expect(typeof first.probedAt).toBe("number")
     expect(second.probedAt).toBe(first.probedAt)
+    first.configOptions[0].options[0].name = "edited locally"
+    expect(second.configOptions[0].options[0].name).toBe("Sonnet 4")
     expect(countSpawns()).toBe(1)
 
     // 2. Subsequent call within 30s TTL hits the in-memory cache (no new spawn).
@@ -3249,6 +3552,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     })) as DescribeOptionsResult
     expect(cached.available).toBe(true)
     expect(cached.probedAt).toBe(first.probedAt)
+    expect(cached.configOptions[0].options[0].name).toBe("Sonnet 4")
     expect(countSpawns()).toBe(1)
 
     // 3. Probing with a specific modelId applies the model on the transient

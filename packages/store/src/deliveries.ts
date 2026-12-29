@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite"
 import {
   type MessageDelivery,
   MessageDeliverySchema,
+  resolveMentions,
   type Thread,
 } from "@heph/protocol"
 import { z } from "zod"
@@ -29,6 +30,7 @@ const enqueue = MessageDeliverySchema.omit({
   id: true,
   revision: true,
   position: true,
+  mentionedAgentIds: true,
   status: true,
   createdAt: true,
   updatedAt: true,
@@ -47,7 +49,8 @@ export const DeliveryActionSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("cancel"), id }),
   z.object({ op: z.literal("promote"), id }),
   z.object({ op: z.enum(["claim", "pause", "resume", "discard", "recover"]) }),
-  z.object({ op: z.enum(["fetched", "expired"]), turnId: id }),
+  z.object({ op: z.literal("fetched"), turnId: id, ids: z.array(id).min(1) }),
+  z.object({ op: z.literal("expired"), turnId: id }),
   z.object({ op: z.literal("dispatched"), id, turnId: id }),
   z.object({ op: z.literal("failed"), id, errorMessage: z.string() }),
 ])
@@ -64,6 +67,12 @@ function pending(db: DatabaseSync, threadId: string) {
     )
     .all(threadId)
     .map(decode)
+}
+
+function claimable(rows: MessageDelivery[]) {
+  if (rows.some((row) => row.status === "claimed")) return
+  const head = rows.find((row) => row.kind === "queue")
+  return head?.status === "queued" ? head : undefined
 }
 
 export class DeliveriesRepo {
@@ -89,6 +98,9 @@ export class DeliveriesRepo {
   }
   pending(threadId: string) {
     return pending(this.db, threadId)
+  }
+  canClaim(threadId: string) {
+    return claimable(this.pending(threadId)) !== undefined
   }
   apply(threadId: string, action: Action) {
     return this.orchestrator.dispatch<MessageDelivery[]>({
@@ -123,6 +135,30 @@ export function applyDelivery(
   )
   const now = new Date().toISOString()
   const changed: MessageDelivery[] = []
+  const recipients = (
+    body: string,
+    pinned?: string[],
+    previous?: MessageDelivery,
+  ) => {
+    if (!pinned?.length && !body.includes("@")) return []
+    if (thread.relationshipToParent === "subagent") {
+      if (pinned?.length) throw new Error("Delivery recipient unavailable")
+      return []
+    }
+    const members = db
+      .prepare(
+        `SELECT a.id, a.name FROM channel_members m
+         JOIN channels c ON c.id = m.channel_id
+         JOIN agent_profiles a ON a.id = m.agent_id
+         WHERE c.id = ? AND c.kind = 'channel' AND a.archived_at IS NULL
+           AND (a.workspace_id IS NULL OR a.workspace_id = ?)`,
+      )
+      .all(thread.channelId, thread.workspaceId)
+      .map((a) => ({ id: String(a.id), name: String(a.name) }))
+    if (pinned?.some((id) => !members.some((agent) => agent.id === id)))
+      throw new Error("Delivery recipient unavailable")
+    return resolveMentions(body, members, pinned, previous).map((a) => a.id)
+  }
   const save = (row: MessageDelivery, patch: Partial<MessageDelivery>) => {
     const next = MessageDeliverySchema.parse({
       ...row,
@@ -156,6 +192,11 @@ export function applyDelivery(
         throw new Error("No matching active turn")
       const delivery = MessageDeliverySchema.parse({
         ...action,
+        ...(action.kind === "queue"
+          ? {
+              mentionedAgentIds: recipients(action.body, action.pinnedAgentIds),
+            }
+          : {}),
         id: randomUUID(),
         messageId: action.messageId ?? randomUUID(),
         threadId: thread.id,
@@ -186,6 +227,7 @@ export function applyDelivery(
           throw new Error("Stale delivery revision")
         save(row, {
           body: action.body,
+          mentionedAgentIds: recipients(action.body, row.pinnedAgentIds, row),
           attachments: action.attachments ?? row.attachments,
         })
       }
@@ -201,6 +243,7 @@ export function applyDelivery(
       if (row?.status !== "expired") throw new Error("Expected an expired note")
       save(row, {
         kind: "queue",
+        mentionedAgentIds: recipients(row.body, row.pinnedAgentIds),
         turnId: undefined,
         status: queue.some((item) => item.status === "paused")
           ? "paused"
@@ -223,13 +266,11 @@ export function applyDelivery(
       })
       break
     }
-    case "claim":
-      if (
-        queue[0]?.status === "queued" &&
-        !rows.some((row) => row.status === "claimed")
-      )
-        save(queue[0], { status: "claimed" })
+    case "claim": {
+      const head = claimable(rows)
+      if (head) save(head, { status: "claimed" })
       break
+    }
     case "failed":
     case "dispatched": {
       const item = rows.find(
@@ -245,15 +286,26 @@ export function applyDelivery(
       break
     }
     case "fetched":
-    case "expired":
+    case "expired": {
+      const ids = action.op === "fetched" ? new Set(action.ids) : undefined
       for (const row of rows)
-        if (row.kind !== "queue" && row.turnId === action.turnId)
+        if (
+          row.kind !== "queue" &&
+          row.status === "queued" &&
+          row.turnId === action.turnId &&
+          (!ids || ids.has(row.id))
+        )
           save(row, { status: action.op })
       break
+    }
     case "recover":
     case "pause":
       for (const row of rows) {
-        if (row.status === "paused") continue
+        if (
+          row.status === "paused" ||
+          (action.op === "pause" && row.status !== "queued")
+        )
+          continue
         if (row.kind === "queue") save(row, { status: "paused" })
         else if (action.op === "recover") save(row, { status: "expired" })
       }

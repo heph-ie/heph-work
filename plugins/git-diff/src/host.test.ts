@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -110,26 +111,39 @@ async function delivery() {
   const repo = realpathSync(await initFixtureRepo(root))
   const { scope } = createHost(root)
   scope.rpc.register({ method: "workspace.resolveRoot", handler: () => null })
+  const call = (name: string, args: Record<string, unknown> = {}) =>
+    scope.rpc.dispatch(`worktree.${name}`, { worktreePath: repo, ...args })
   return {
     repo,
     root,
     scope,
-    call: (name: string, args: Record<string, unknown> = {}) =>
-      scope.rpc.dispatch(`worktree.${name}`, { worktreePath: repo, ...args }),
+    call,
+    async reviewed(paths: string[], worktreePath = repo) {
+      const { discardReviews } = (await call("diff", { worktreePath })) as {
+        discardReviews: { path: string; reviewToken: string }[]
+      }
+      expect(discardReviews).toEqual(
+        expect.arrayContaining(
+          paths.map((path) => ({ path, reviewToken: expect.any(String) })),
+        ),
+      )
+      return discardReviews.filter((file) => paths.includes(file.path))
+    },
   }
 }
 describe("Git delivery", () => {
   it.each(["discard", "commit"])(
     "queues %s behind a native writer",
     async (method) => {
-      const { repo, scope, call } = await delivery()
+      const { repo, scope, call, reviewed } = await delivery()
       const file = tmpFile(repo, "pending", "edit")
+      const files = method === "discard" ? await reviewed(["pending"]) : []
       const release = await scope.locks.acquire(repo, "turn")
       const acquire = vi.spyOn(scope.locks, "acquire")
       const pending = call(
         method,
         method === "discard"
-          ? { paths: ["pending"] }
+          ? { files }
           : { message: "queued", stageAll: true },
       )
       try {
@@ -149,6 +163,125 @@ describe("Git delivery", () => {
         expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("queued\n")
     },
   )
+  it.each(["tracked", "untracked", "index", "category"])(
+    "preserves the entire selection after a queued %s change",
+    async (change) => {
+      const { repo, scope, call, reviewed } = await delivery()
+      const tracked = "src/app.ts"
+      const before = tmpFile(repo, tracked, "staged\n")
+      await git(repo, ["add", tracked])
+      tmpFile(repo, tracked, "review\n")
+      const extra = tmpFile(repo, "other", "review\n")
+      const files = await reviewed([tracked, "other"])
+      const release = await scope.locks.acquire(repo, "writer")
+      const acquire = vi.spyOn(scope.locks, "acquire")
+      const pending = call("discard", { files })
+      try {
+        await vi.waitFor(() =>
+          expect(acquire).toHaveBeenCalledWith(repo, "worktree.discard"),
+        )
+        if (change === "tracked") tmpFile(repo, tracked, "latest\n")
+        if (change === "untracked") tmpFile(repo, "other", "latest\n")
+        if (change === "category")
+          await git(repo, ["rm", "-f", "--cached", tracked])
+        if (change === "index") {
+          tmpFile(repo, tracked, "staged again\n")
+          await git(repo, ["add", tracked])
+          tmpFile(repo, tracked, "review\n")
+        }
+      } finally {
+        release()
+      }
+      expect(await pending).toMatchObject({ ok: false, code: "STALE_REVIEW" })
+      expect(readFileSync(before, "utf8")).toBe(
+        change === "tracked" ? "latest\n" : "review\n",
+      )
+      expect(readFileSync(extra, "utf8")).toBe(
+        change === "untracked" ? "latest\n" : "review\n",
+      )
+      if (change === "index")
+        expect(await git(repo, ["show", `:${tracked}`])).toBe("staged again\n")
+      expect(scope.locks.describe(repo)).toBeUndefined()
+    },
+  )
+  it("rejects a path-only request and a token copied to an identical file", async () => {
+    const { repo, call, reviewed } = await delivery()
+    tmpFile(repo, "a", "same")
+    const b = tmpFile(repo, "b", "same")
+    await expect(call("discard", { paths: ["b"] })).rejects.toThrow()
+    const [a] = await reviewed(["a"])
+    expect(
+      await call("discard", { files: [{ ...a, path: "b" }] }),
+    ).toMatchObject({
+      ok: false,
+      code: "STALE_REVIEW",
+    })
+    expect(readFileSync(b, "utf8")).toBe("same")
+  })
+  it("cannot follow a checkout alias rebound while waiting for its lock", async () => {
+    const { repo, root, scope, call, reviewed } = await delivery()
+    const alias = path.join(root, "alias")
+    const second = path.join(root, "other")
+    await git(repo, ["worktree", "add", "-b", "other", second])
+    symlinkSync(repo, alias, "dir")
+    const original = tmpFile(repo, "new", "same")
+    const replacement = tmpFile(second, "new", "same")
+    const files = await reviewed(["new"], alias)
+    const release = await scope.locks.acquire(repo, "writer")
+    const acquire = vi.spyOn(scope.locks, "acquire")
+    const pending = call("discard", { worktreePath: alias, files })
+    try {
+      await vi.waitFor(() =>
+        expect(acquire).toHaveBeenCalledWith(repo, "worktree.discard"),
+      )
+      rmSync(alias)
+      symlinkSync(second, alias, "dir")
+    } finally {
+      release()
+    }
+    expect(await pending).toMatchObject({ ok: false, code: "STALE_REVIEW" })
+    expect(
+      await call("discard", { worktreePath: second, files }),
+    ).toMatchObject({
+      ok: false,
+      code: "STALE_REVIEW",
+    })
+    for (const file of [original, replacement])
+      expect(readFileSync(file, "utf8")).toBe("same")
+  })
+  it("rejects a reviewed parent directory replaced by a symlink", async () => {
+    const { repo, root, call, reviewed } = await delivery()
+    tmpFile(repo, "src/app.ts", "reviewed")
+    const files = await reviewed(["src/app.ts"])
+    const moved = path.join(root, "moved")
+    renameSync(path.join(repo, "src"), moved)
+    symlinkSync(moved, path.join(repo, "src"), "dir")
+    expect(await call("discard", { files })).toMatchObject({
+      ok: false,
+      code: "STALE_REVIEW",
+    })
+    expect(readFileSync(path.join(moved, "app.ts"), "utf8")).toBe("reviewed")
+  })
+  it("returns STALE_REVIEW when the entire reviewed checkout moved away", async () => {
+    const { repo, root, call, reviewed } = await delivery()
+    tmpFile(repo, "draft", "keep")
+    const files = await reviewed(["draft"])
+    const moved = path.join(root, "moved")
+    renameSync(repo, moved)
+    expect(await call("discard", { files })).toMatchObject({
+      ok: false,
+      code: "STALE_REVIEW",
+    })
+    expect(readFileSync(path.join(moved, "draft"), "utf8")).toBe("keep")
+  })
+  it("does not authorize a change hidden by an oversized base blob", async () => {
+    const { repo, call } = await delivery()
+    tmpFile(repo, "large", Buffer.alloc(5 * 1024 * 1024))
+    await git(repo, ["add", "large"])
+    await git(repo, ["commit", "-m", "large base"])
+    tmpFile(repo, "large", "tiny")
+    expect(await call("diff")).toMatchObject({ diff: "", discardReviews: [] })
+  })
   it("diffs tracked and new files without changing the live index or exposing ignored and oversized files", async () => {
     const { repo, call } = await delivery()
     const index = path.join(repo, ".git", "index")
@@ -213,7 +346,7 @@ describe("Git delivery", () => {
     )
   })
   it("reports both sides of the index and discards only selected edits", async () => {
-    const { repo, root, call } = await delivery()
+    const { repo, root, call, reviewed } = await delivery()
     const file = "src/app.ts"
     tmpFile(repo, file, "staged\n")
     tmpFile(repo, "other", "keep")
@@ -230,12 +363,19 @@ describe("Git delivery", () => {
       ":(glob)**",
       ".",
     ]) {
-      for (const method of ["stage", "unstage", "discard"])
+      for (const method of ["stage", "unstage"])
         await expect(call(method, { paths: [bad] })).rejects.toThrow()
+      const discard = call("discard", {
+        files: [{ path: bad, reviewToken: "0".repeat(64) }],
+      })
+      if (bad === "link/outside")
+        expect(await discard).toMatchObject({ ok: false, code: "STALE_REVIEW" })
+      else await expect(discard).rejects.toThrow()
     }
-    await expect(call("discard", { paths: [] })).rejects.toThrow()
+    await expect(call("discard", { files: [] })).rejects.toThrow()
     tmpFile(repo, "*", "literal")
-    await call("discard", { paths: [file, "*"] })
+    const files = await reviewed([file, "*"])
+    expect(await call("discard", { files })).toEqual({ ok: true })
     expect(readFileSync(path.join(repo, file), "utf8")).toBe("staged\n")
     expect(existsSync(path.join(repo, "*"))).toBe(false)
     expect(existsSync(path.join(repo, "other"))).toBe(true)

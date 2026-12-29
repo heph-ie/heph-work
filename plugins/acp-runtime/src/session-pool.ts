@@ -1,4 +1,3 @@
-import type { ChildProcess } from "node:child_process"
 import type { ActiveSession, ClientConnection } from "@agentclientprotocol/sdk"
 import { KeyedSerialExecutor } from "@heph/node-kit"
 import type { HostToolsPolicy, PermissionPolicy } from "@heph/protocol"
@@ -16,13 +15,16 @@ import {
   AcpSessionConnection,
   type AcpSessionSpec,
   ConnectionLifecycle,
+  cloneSessionMeta,
+  closeAcpTransport,
   createAcpApp,
-  extractSessionMetaFromNewSession,
   forkSessionOnConnection,
   hydratePromptBlocks,
   isReadonlyModeId,
+  isRecord,
   negotiateCapabilities,
   newHandleId,
+  probeTransientAcpSession,
   selectPolicyModePatch,
   spawnAcpConnection,
 } from "./acp-client.js"
@@ -37,7 +39,6 @@ import type {
 import { extraBinaryDirs, resolvePreset } from "./presets.js"
 
 const PROBE_FAILURE_BACKOFF_MS = 30_000
-const SIGKILL_DELAY_MS = 500
 
 interface PreferredSessionConfig {
   configOptions: Record<string, string>
@@ -47,10 +48,6 @@ interface PreferredSessionConfig {
 
 function threadAgentKey(threadId: string, agentProfileId: string): string {
   return `${threadId}:${agentProfileId}`
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function compareCodeUnits(a: string, b: string): number {
@@ -89,33 +86,6 @@ function isModeConfigOption(configId: string, meta?: AcpSessionMeta): boolean {
   )
 }
 
-function cloneSessionMeta(meta: AcpSessionMeta): AcpSessionMeta {
-  return {
-    ...meta,
-    configOptions: meta.configOptions.map((opt) => ({
-      ...opt,
-      options: opt.options.map((value) => ({ ...value })),
-    })),
-    modes: meta.modes
-      ? {
-          ...meta.modes,
-          availableModes: meta.modes.availableModes.map((mode) => ({
-            ...mode,
-          })),
-        }
-      : null,
-    models: meta.models
-      ? {
-          ...meta.models,
-          availableModels: meta.models.availableModels.map((model) => ({
-            ...model,
-          })),
-        }
-      : null,
-    availableCommands: meta.availableCommands.map((cmd) => ({ ...cmd })),
-  }
-}
-
 function withoutSessionIds(meta: AcpSessionMeta): AcpSessionMeta {
   const cloned = cloneSessionMeta(meta)
   delete cloned.handleId
@@ -127,21 +97,18 @@ function mergeMissingSessionMeta(
   current: AcpSessionMeta,
   fallback: AcpSessionMeta,
 ): AcpSessionMeta {
-  const currentCopy = cloneSessionMeta(current)
-  const fallbackCopy = cloneSessionMeta(fallback)
   return {
-    ...currentCopy,
+    ...current,
     configOptions:
-      currentCopy.configOptions.length > 0
-        ? currentCopy.configOptions
-        : fallbackCopy.configOptions,
-    modes: currentCopy.modes !== null ? currentCopy.modes : fallbackCopy.modes,
-    models:
-      currentCopy.models !== null ? currentCopy.models : fallbackCopy.models,
+      current.configOptions.length > 0
+        ? current.configOptions
+        : fallback.configOptions,
+    modes: current.modes ?? fallback.modes,
+    models: current.models ?? fallback.models,
     availableCommands:
-      currentCopy.availableCommands.length > 0
-        ? currentCopy.availableCommands
-        : fallbackCopy.availableCommands,
+      current.availableCommands.length > 0
+        ? current.availableCommands
+        : fallback.availableCommands,
   }
 }
 
@@ -193,11 +160,46 @@ interface PoolConn extends ConnectionLifecycle {
 
 interface PoolEntry {
   firstPromptConfig?: ExecutionConfig
-  cancelEpoch: number
+  cachedMeta?: AcpSessionMeta
+  queued: Set<() => void>
   handle: AcpSessionHandle
   conn: PoolConn
   mcpFingerprint?: string
   instructionPolicyHash?: string
+}
+
+function cancelQueued(entry: PoolEntry): void {
+  for (const cancel of entry.queued) cancel()
+  entry.queued.clear()
+}
+
+function isLive(conn: AcpSessionConnection): boolean {
+  return (
+    !conn.closed &&
+    !conn.connection.signal.aborted &&
+    conn.child.exitCode === null &&
+    conn.child.signalCode === null
+  )
+}
+
+function idleWithConfig(entry: PoolEntry, config: ExecutionConfig): boolean {
+  const { conn } = entry
+  if (
+    !(conn instanceof AcpSessionConnection) ||
+    !isLive(conn) ||
+    conn.turnActive ||
+    conn.backgroundTasks ||
+    conn.pendingGateIds.size ||
+    entry.queued.size
+  )
+    return false
+  try {
+    conn.verifyExecutionConfig(config, entry.cachedMeta)
+    return true
+  } catch {
+    // Changed or missing values must take the normal strict open path.
+    return false
+  }
 }
 
 /**
@@ -262,6 +264,9 @@ export interface OpenSessionOptions extends ExecutionConfig {
     command: string
     args?: string[]
     env?: Record<string, string>
+    /** Host-only credentials are bound after warm admission and never
+     * included in the stable server fingerprint. */
+    bindEnv?: (handleId: string) => Record<string, string>
   }>
   /** Workspace registry specs; the fallback beneath `mcpServers`. */
   registryMcpServers?: McpServerSpec[]
@@ -297,12 +302,18 @@ export class SessionPool {
     Promise<AcpSessionMeta | null>
   >()
   private readonly configQueueByKey = new KeyedSerialExecutor<string>()
-  private readonly initializing = new Map<ChildProcess, ClientConnection>()
-  private readonly killTimers = new WeakMap<ChildProcess, NodeJS.Timeout>()
+  private readonly activeProbes = new Set<() => Promise<void>>()
   private readonly probeFailedUntil = new Map<string, number>()
   private state: "open" | "disposing" | "disposed" = "open"
   private disposal?: Promise<void>
-  private readonly opening = new Set<Promise<AcpSessionHandle>>()
+  private readonly opening = new Map<
+    Promise<AcpSessionHandle>,
+    { threadId?: string; controller: AbortController }
+  >()
+  private readonly closing = new Map<
+    string,
+    { threadId?: string; done: Promise<void> }
+  >()
   private readonly store: HephStore
   private readonly timings: PoolTimings
   private readonly presetOverrides: Record<
@@ -392,8 +403,9 @@ export class SessionPool {
     return true
   }
 
-  private assertOpen(): void {
+  private assertOpen(signal?: AbortSignal): void {
     if (this.state !== "open") throw new Error("ACP session pool is disposed")
+    signal?.throwIfAborted()
   }
 
   /**
@@ -404,10 +416,15 @@ export class SessionPool {
    */
   async openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle> {
     this.assertOpen()
-    const opening = this.openSessionInternal(opts)
-    this.opening.add(opening)
+    if (opts.threadId)
+      this.store.orchestrator.assertThreadAcceptingWork(opts.threadId)
+    const controller = new AbortController()
+    const opening = this.openSessionInternal(opts, controller.signal)
+    this.opening.set(opening, { threadId: opts.threadId, controller })
     try {
-      return await opening
+      const handle = await opening
+      this.assertOpen(controller.signal)
+      return handle
     } finally {
       this.opening.delete(opening)
     }
@@ -415,19 +432,20 @@ export class SessionPool {
 
   private async openSessionInternal(
     opts: OpenSessionOptions,
+    signal: AbortSignal,
   ): Promise<AcpSessionHandle> {
     // The ONE merge+validate site for MCP specs: registry fallback first,
     // explicit specs win by id, ids stay unique, every spec is validated
     // through the canonical `McpServerSpecSchema`, then mapped to the ACP v1
     // untagged `McpServerStdio` wire shape (`{ name, command, args, env }`).
     const merged = new Map<string, McpServerSpec>()
-    for (const spec of opts.registryMcpServers ?? []) {
-      merged.set(
-        spec.id,
-        McpServerSpecSchema.parse({ ...spec, args: spec.args ?? [] }),
-      )
-    }
-    for (const spec of opts.mcpServers ?? []) {
+    const explicitServers = new Map(
+      (opts.mcpServers ?? []).map((s) => [s.id, s]),
+    )
+    for (const spec of [
+      ...(opts.registryMcpServers ?? []),
+      ...(opts.mcpServers ?? []),
+    ]) {
       merged.set(
         spec.id,
         McpServerSpecSchema.parse({ ...spec, args: spec.args ?? [] }),
@@ -445,11 +463,10 @@ export class SessionPool {
         value,
       })),
     }))
-    const explicitMcpIds = new Set((opts.mcpServers ?? []).map((s) => s.id))
     const autoApproveMcpServerIds = [
       ...new Set(
         (opts.autoApproveMcpServerIds ?? []).filter((id) =>
-          explicitMcpIds.has(id),
+          explicitServers.has(id),
         ),
       ),
     ].sort(compareCodeUnits)
@@ -459,7 +476,8 @@ export class SessionPool {
       configOptions: opts.configOptions,
     })
     const explicit =
-      config.model !== undefined || config.configOptions !== undefined
+      config.model !== undefined ||
+      Object.keys(config.configOptions ?? {}).length > 0
     let { resumeSessionId } = opts
     if (resumeSessionId !== undefined) {
       for (const entry of this.entries.values()) {
@@ -478,25 +496,30 @@ export class SessionPool {
           break
         }
         if (
-          !explicit &&
-          !entry.conn.closed &&
-          !entry.conn.turnActive &&
           entry.conn.spec.cwd === opts.cwd &&
           entry.handle.permissionPolicy === opts.permissionPolicy &&
           (entry.conn.spec.hostToolsPolicy ?? "agent") ===
             (opts.hostToolsPolicy ?? "agent") &&
-          entry.mcpFingerprint === fingerprint
+          entry.mcpFingerprint === fingerprint &&
+          idleWithConfig(entry, config)
         ) {
           entry.conn.touchActivity()
           if (opts.permissionPolicy === "readonly") {
-            await this.enforcePolicyMode(
-              entry.conn,
-              opts.permissionPolicy,
-              false,
-            )
-            this.assertOpen()
-            if (entry.conn.closed) continue
+            const abort = () => void this.disposeHandle(entry.handle.handleId)
+            signal.addEventListener("abort", abort, { once: true })
+            try {
+              await this.enforcePolicyMode(
+                entry.conn,
+                opts.permissionPolicy,
+                false,
+              )
+            } finally {
+              signal.removeEventListener("abort", abort)
+            }
+            this.assertOpen(signal)
+            if (!idleWithConfig(entry, config)) continue
           }
+          entry.firstPromptConfig = explicit ? config : undefined
           return entry.handle
         }
       }
@@ -504,12 +527,20 @@ export class SessionPool {
     const preset = await resolvePreset(opts.providerId, this.presetOverrides, {
       extraDirs: extraBinaryDirs(this.homeDir),
     })
-    this.assertOpen()
+    this.assertOpen(signal)
+    const handleId = newHandleId()
+    for (const server of mcpServers) {
+      const bind = explicitServers.get(server.name)?.bindEnv
+      if (!bind) continue
+      const extra = McpServerSpecSchema.shape.env.unwrap().parse(bind(handleId))
+      for (const [name, value] of Object.entries(extra))
+        server.env.push({ name, value })
+    }
     const target: { current?: AcpSessionConnection } = {}
     const app = createAcpApp(target)
     const { child, connection } = spawnAcpConnection(app, preset, opts.cwd)
-    this.initializing.set(child, connection)
-    const handleId = newHandleId()
+    const abort = () => void closeAcpTransport(child, connection)
+    signal.addEventListener("abort", abort, { once: true })
     let authHints: string[] = []
     try {
       const agent = connection.agent
@@ -527,7 +558,7 @@ export class SessionPool {
           terminal: hostTools,
         },
       })
-      this.assertOpen()
+      this.assertOpen(signal)
       const rawAuthMethods = (
         init as {
           authMethods?: Array<{
@@ -627,7 +658,7 @@ export class SessionPool {
           })
           .start()
       }
-      this.assertOpen()
+      this.assertOpen(signal)
       const spec = {
         handleId,
         preset,
@@ -662,15 +693,30 @@ export class SessionPool {
         this.store,
         onMetaChange,
       )
-      const cachedMeta =
-        (key ? this.metaByThreadAgent.get(key) : undefined) ??
-        this.metaByProvider.get(opts.providerId)
+      let cachedMeta: AcpSessionMeta | undefined
       if (
-        !explicit &&
         resumeSessionId !== undefined &&
-        cachedMeta !== undefined
+        session.sessionId === resumeSessionId
       ) {
-        conn.sessionMeta = mergeMissingSessionMeta(conn.sessionMeta, cachedMeta)
+        const cached = key ? this.metaByThreadAgent.get(key) : undefined
+        // A sparse load can omit the catalog needed to reapply defaults.
+        // Never use another session's choices to admit an explicit request.
+        const fallback =
+          cached?.providerId === opts.providerId &&
+          cached.acpSessionId === resumeSessionId
+            ? cached
+            : !explicit
+              ? this.metaByProvider.get(opts.providerId)
+              : undefined
+        if (fallback) {
+          // Keep the cached objects identifiable until live updates replace
+          // them. A displayed selection alone cannot verify a future request.
+          cachedMeta = cloneSessionMeta(fallback)
+          conn.sessionMeta = mergeMissingSessionMeta(
+            conn.sessionMeta,
+            cachedMeta,
+          )
+        }
       }
       target.current = conn
       onMetaChange(conn.sessionMeta)
@@ -722,7 +768,7 @@ export class SessionPool {
         opts.permissionPolicy,
         userOverrodeMode,
       )
-      if (explicit) conn.verifyExecutionConfig(config)
+      if (explicit) conn.verifyExecutionConfig(config, cachedMeta)
       const handle: AcpSessionHandle = {
         handleId,
         providerId: opts.providerId,
@@ -741,13 +787,14 @@ export class SessionPool {
       }
       const entry: PoolEntry = {
         firstPromptConfig: explicit ? config : undefined,
-        cancelEpoch: 0,
+        cachedMeta,
+        queued: new Set(),
         handle,
         conn,
         mcpFingerprint: fingerprint,
         instructionPolicyHash: opts.instructionPolicyHash,
       }
-      this.assertOpen()
+      this.assertOpen(signal)
       conn.registerLive()
       this.observeHold(conn)
       this.entries.set(handleId, entry)
@@ -758,11 +805,11 @@ export class SessionPool {
             other.handle.threadId === opts.threadId &&
             other.conn.spec.agentProfileId === opts.agentProfileId &&
             !other.conn.turnActive &&
+            !other.queued.size &&
             other.conn.backgroundTasks === 0 &&
             other.conn.pendingGateIds.size === 0
           ) {
-            const dropped = this.closeEntry(otherId)
-            if (dropped) void dropped.conn.dispose().catch(() => {})
+            void this.disposeHandle(otherId).catch(() => {})
           }
         }
       }
@@ -780,17 +827,8 @@ export class SessionPool {
       }
       return handle
     } catch (error) {
-      try {
-        child.stdin?.end()
-      } catch {
-        // Already closed.
-      }
-      try {
-        connection.close()
-      } catch {
-        // Already closed.
-      }
-      this.killChild(child)
+      await closeAcpTransport(child, connection)
+      signal.throwIfAborted()
       if (
         authHints.length > 0 &&
         error instanceof Error &&
@@ -802,7 +840,7 @@ export class SessionPool {
       }
       throw error
     } finally {
-      this.initializing.delete(child)
+      signal.removeEventListener("abort", abort)
     }
   }
 
@@ -847,7 +885,7 @@ export class SessionPool {
       const forked = new ForkedSessionConn(entry.conn, spec, forkedSessionId)
       this.observeHold(forked)
       this.entries.set(handle.handleId, {
-        cancelEpoch: 0,
+        queued: new Set(),
         handle,
         conn: forked,
       })
@@ -871,14 +909,16 @@ export class SessionPool {
   ): Promise<PromptResult> {
     const entry = this.entries.get(handleId)
     if (!entry) throw new Error(`unknown acp session handle "${handleId}"`)
-    const startEpoch = entry.cancelEpoch
-    return await this.pool.enqueue("acp", async () => {
+    const cancelled = Promise.withResolvers<never>()
+    const cancel = () => cancelled.reject(new Error("acp prompt cancelled"))
+    entry.queued.add(cancel)
+    const run = this.pool.enqueue("acp", async () => {
       const { conn, handle } = entry
-      if (entry.cancelEpoch !== startEpoch || conn.closed)
+      if (!entry.queued.delete(cancel) || conn.closed)
         throw new Error("acp prompt cancelled or session closed")
       // Metadata can change while the turn waits in the ACP lane.
       if (entry.firstPromptConfig && conn instanceof AcpSessionConnection) {
-        conn.verifyExecutionConfig(entry.firstPromptConfig)
+        conn.verifyExecutionConfig(entry.firstPromptConfig, entry.cachedMeta)
         entry.firstPromptConfig = undefined
       }
       const startedAt = Date.now()
@@ -904,13 +944,19 @@ export class SessionPool {
         }
       }
     })
+    // A stopped queued turn must settle even if another thread holds the lane.
+    try {
+      return await Promise.race([run, cancelled.promise])
+    } finally {
+      entry.queued.delete(cancel)
+    }
   }
 
   /** Immediate control-lane cancel: notifies the agent and settles gates. */
   async cancel(handleId: string): Promise<void> {
     const entry = this.entries.get(handleId)
     if (!entry) return
-    entry.cancelEpoch += 1
+    cancelQueued(entry)
     await this.pool.enqueue("control", async () => {
       entry.conn.cancel()
       for (const gateId of entry.conn.pendingGateIds) {
@@ -921,6 +967,39 @@ export class SessionPool {
         }
       }
     })
+  }
+
+  cancelThread(threadId: string): Promise<void> {
+    return this.stopThread(threadId, false)
+  }
+
+  disposeThread(threadId: string): Promise<void> {
+    return this.stopThread(threadId, true)
+  }
+
+  private async stopThread(threadId: string, dispose: boolean): Promise<void> {
+    const pending: Promise<unknown>[] = []
+    for (const [opening, owner] of this.opening) {
+      if (owner.threadId !== threadId) continue
+      owner.controller.abort()
+      pending.push(opening.catch(() => {}))
+    }
+    for (const closing of this.closing.values()) {
+      if (closing.threadId === threadId) pending.push(closing.done)
+    }
+    for (const [id, entry] of this.entries) {
+      if (entry.handle.threadId !== threadId) continue
+      const { conn } = entry
+      const active =
+        conn.turnActive || conn.backgroundTasks || conn.pendingGateIds.size
+      if (!active && !entry.queued.size && !dispose) continue
+      pending.push(
+        this.cancel(id).then(() => {
+          if (dispose || conn.backgroundTasks) return this.disposeHandle(id)
+        }),
+      )
+    }
+    await Promise.all(pending)
   }
 
   /**
@@ -938,11 +1017,11 @@ export class SessionPool {
       const { conn } = entry
       if (conn.closed) {
         // Dead wire: drop from the pool and tear the remainder down.
-        const dropped = this.closeEntry(handleId)
-        if (dropped) void dropped.conn.dispose().catch(() => {})
+        void this.disposeHandle(handleId).catch(() => {})
         continue
       }
       if (
+        entry.queued.size ||
         !isAcpConnectionReapable(conn.lifecycleState, {
           ...this.timings,
           now,
@@ -952,11 +1031,8 @@ export class SessionPool {
         continue
       // Drop synchronously so observers see the reap immediately; the
       // connection teardown itself is async best-effort.
-      const dropped = this.closeEntry(handleId)
-      if (dropped) {
-        void dropped.conn.dispose().catch(() => {})
-        reaped += 1
-      }
+      void this.disposeHandle(handleId).catch(() => {})
+      reaped += 1
     }
     return reaped
   }
@@ -973,18 +1049,19 @@ export class SessionPool {
   }
 
   /** Marks a handle closed and removes it from the pool synchronously. */
-  private closeEntry(handleId: string): PoolEntry | undefined {
-    const entry = this.entries.get(handleId)
-    if (!entry) return undefined
-    this.entries.delete(handleId)
-    entry.handle.status = "closed" satisfies AcpSessionStatus
-    return entry
-  }
-
   private async disposeHandle(handleId: string): Promise<void> {
-    const entry = this.closeEntry(handleId)
-    if (!entry) return
-    await entry.conn.dispose()
+    const entry = this.entries.get(handleId)
+    if (!entry) return this.closing.get(handleId)?.done
+    this.entries.delete(handleId)
+    cancelQueued(entry)
+    entry.handle.status = "closed" satisfies AcpSessionStatus
+    const done = entry.conn.dispose()
+    this.closing.set(handleId, { threadId: entry.handle.threadId, done })
+    try {
+      await done
+    } finally {
+      this.closing.delete(handleId)
+    }
   }
 
   disposeAll(): Promise<void> {
@@ -995,26 +1072,14 @@ export class SessionPool {
   private async drain(): Promise<void> {
     this.state = "disposing"
     this.stopSweeper()
-    const exits = [...this.initializing].map(([child, connection]) => {
-      // Close the wire too: descendants may still hold the stdio pipes.
-      try {
-        connection.close()
-      } catch {
-        // Already closed.
-      }
-      if (child.exitCode !== null || child.signalCode !== null || !child.pid)
-        return Promise.resolve()
-      const exited = new Promise<void>((resolve) => {
-        child.once("exit", () => resolve())
-      })
-      this.killChild(child)
-      return exited
-    })
+    for (const { controller } of this.opening.values()) controller.abort()
     await Promise.allSettled([
-      ...exits,
+      ...Array.from(this.activeProbes, (close) => close()),
       this.configQueueByKey.drain(),
-      ...this.opening,
+      ...this.opening.keys(),
+      ...Array.from(this.closing.values(), ({ done }) => done),
       ...[...this.entries.keys()].map((id) => this.disposeHandle(id)),
+      this.pool.shutdown(),
       ...this.probingByProvider.values(),
     ])
     this.state = "disposed"
@@ -1277,7 +1342,7 @@ export class SessionPool {
     for (const entry of this.entries.values()) {
       if (
         entry.conn instanceof AcpSessionConnection &&
-        !entry.conn.closed &&
+        isLive(entry.conn) &&
         entry.conn.spec.threadId === threadId &&
         entry.conn.spec.agentProfileId === agentProfileId
       ) {
@@ -1285,34 +1350,6 @@ export class SessionPool {
       }
     }
     return matched
-  }
-
-  private killChild(child: ChildProcess): void {
-    if (child.exitCode !== null || child.signalCode !== null) return
-    if (this.killTimers.has(child)) return
-    try {
-      child.kill("SIGTERM")
-    } catch {
-      return
-    }
-    const killTimer = setTimeout(() => {
-      this.killTimers.delete(child)
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL")
-        } catch {
-          // Already exited.
-        }
-      }
-    }, SIGKILL_DELAY_MS)
-    killTimer.unref?.()
-    const clearKillTimer = () => {
-      clearTimeout(killTimer)
-      this.killTimers.delete(child)
-    }
-    this.killTimers.set(child, killTimer)
-    child.once("exit", clearKillTimer)
-    child.once("close", clearKillTimer)
   }
 
   private probeProviderMeta(
@@ -1326,47 +1363,20 @@ export class SessionPool {
     const existing = this.probingByProvider.get(providerId)
     if (existing) return existing
     const promise = (async (): Promise<AcpSessionMeta | null> => {
-      let child: ChildProcess | undefined
-      let connection:
-        | ReturnType<typeof spawnAcpConnection>["connection"]
-        | undefined
-      let timer: NodeJS.Timeout | undefined
       try {
         const preset = await resolvePreset(providerId, this.presetOverrides, {
           extraDirs: extraBinaryDirs(this.homeDir),
         })
         if (this.state !== "open") return null
-        const app = createAcpApp({})
-        const spawned = spawnAcpConnection(app, preset, cwd)
-        child = spawned.child
-        connection = spawned.connection
-        this.initializing.set(child, connection)
-        const timeout = new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            if (child) this.killChild(child)
-            reject(new Error(`acp meta probe timed out for "${providerId}"`))
-          }, 8_000)
-          timer.unref?.()
-        })
-        const initAndStart = (async () => {
-          await spawned.connection.agent.request("initialize", {
-            protocolVersion: 1,
-            clientCapabilities: {
-              fs: { readTextFile: false, writeTextFile: false },
-              terminal: false,
-            },
-          })
-          return await spawned.connection.agent
-            .buildSession({ cwd, mcpServers: [] })
-            .start()
-        })()
-        initAndStart.catch(() => {})
-        const session = await Promise.race([initAndStart, timeout])
-        if (this.state !== "open") return null
-        const meta = extractSessionMetaFromNewSession(
-          providerId,
-          session.newSessionResponse,
+        const meta = withoutSessionIds(
+          await probeTransientAcpSession({
+            preset,
+            cwd,
+            timeoutMs: 8_000,
+            activeProbes: this.activeProbes,
+          }),
         )
+        if (this.state !== "open") return null
         this.probeFailedUntil.delete(providerId)
         this.metaByProvider.set(providerId, cloneSessionMeta(meta))
         return meta
@@ -1379,16 +1389,6 @@ export class SessionPool {
         }
         return null
       } finally {
-        if (timer) clearTimeout(timer)
-        try {
-          connection?.close()
-        } catch {
-          // Already closed.
-        }
-        if (child) {
-          this.killChild(child)
-          this.initializing.delete(child)
-        }
         this.probingByProvider.delete(providerId)
       }
     })()

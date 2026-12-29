@@ -229,7 +229,8 @@ describe("project config", () => {
       const setup = join(wt.path, "setup.log")
       if (policy === "auto") expect(readFileSync(setup, "utf8")).toBe(expected)
       else expect(existsSync(setup)).toBe(false)
-      await manager.removeWorktree(wt.id)
+      await expect(manager.removeWorktree(wt.id)).rejects.toThrow(/ignored/)
+      await manager.removeWorktree(wt.id, { force: true })
       const settle = join(root, "settle.log")
       if (policy === "auto") expect(readFileSync(settle, "utf8")).toBe(expected)
       else expect(existsSync(settle)).toBe(false)
@@ -274,7 +275,7 @@ describe("project config", () => {
       write(wt.path, "ready", "")
       await expect.poll(() => warnings.join(" ")).toMatch(/setup/i)
     } finally {
-      await manager.removeWorktree(wt.id)
+      await manager.removeWorktree(wt.id, { force: true })
     }
   })
 

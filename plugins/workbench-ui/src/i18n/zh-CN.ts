@@ -125,6 +125,13 @@ export const zhCN = {
   cancelGate: "忽略",
   approvalRemaining: (n: number) => `剩余 ${n} 项`,
   approvalOnce: "仅本次请求",
+  acpPermission: {
+    allow_once: "允许一次",
+    allow_always: "始终允许",
+    reject_once: "拒绝一次",
+    reject_always: "始终拒绝",
+    invalid: "没有有效的权限选项",
+  },
   approvalSession: "仅本次或本次会话内的同一 Agent、线程和工具",
   approvalQuestion: "仅本次提问",
   approvalResource: "资源",
@@ -476,6 +483,7 @@ export const zhCN = {
   imagePreview: "图片预览",
   deleteThread: "删除对话",
   confirmDeleteThread: "确定删除这条对话？",
+  worktreesKept: "已保留工作树，等待检查",
   renameProject: "重命名项目",
   removeProject: "移除项目",
   confirmRemoveProject:

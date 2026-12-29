@@ -23,6 +23,8 @@ function emptyDraft() {
   return {
     editor: null as RichComposerHandle | null,
     snapshot: null as ReturnType<RichComposerHandle["getSnapshot"]>,
+    noteTurn: createStore<string | undefined>(undefined),
+    queueEdits: createStore<string[]>([]),
     attachments: createStore<UploadedAttachment[]>([]),
     contexts: createStore<DraftContext[]>([]),
   }
@@ -58,6 +60,12 @@ export function useComposerDraft(
   const getUploadEditor = useCallback(() => draft.editor, [draft])
   const attachments = useStore(draft.attachments)
   const contexts = useStore(draft.contexts)
+  const noteTurn = useStore(draft.noteTurn)
+  const [recoveredEdit] = useStore(draft.queueEdits)
+  const setNoteTurn = useCallback(
+    (turnId?: string) => draft.noteTurn.set(() => turnId),
+    [draft],
+  )
   const setAttachments = draft.attachments.set
   const setContexts = draft.contexts.set
   const [restoreDraft, setRestoreDraft] = useState<(() => void) | null>(null)
@@ -84,6 +92,7 @@ export function useComposerDraft(
       draft.editor = null
       if (
         !editor.getText() &&
+        !draft.queueEdits.getSnapshot().length &&
         !draft.attachments.getSnapshot().length &&
         !draft.contexts.getSnapshot().length
       ) {
@@ -93,6 +102,37 @@ export function useComposerDraft(
       draft.snapshot = editor.getSnapshot()
     }
   }, [draft, key, stores])
+
+  // A queue edit RPC can finish after switching modes or threads. Read the
+  // original draft's current mode before appending anything to its editor.
+  const restoreQueueEdit = useCallback(
+    (text: string) => {
+      const saved = drafts.get(stores)
+      const target = saved?.get(key) ?? draft
+      if (!target.editor || target.noteTurn.getSnapshot() !== undefined) {
+        target.queueEdits.set((edits) => [...edits, text])
+        saved?.set(key, target)
+        return
+      }
+      target.editor.appendText(text)
+      target.editor.focus()
+    },
+    [draft, key, stores],
+  )
+
+  function takeRecoveredEdit() {
+    if (
+      !draft.editor ||
+      draft.editor.getText() ||
+      draft.noteTurn.getSnapshot() !== undefined
+    )
+      return
+    const [text, ...rest] = draft.queueEdits.getSnapshot()
+    if (text === undefined) return
+    draft.queueEdits.set(() => rest)
+    draft.editor.setText(text)
+    draft.editor.focus()
+  }
 
   const setComposerError = useCallback((error: string | null) => {
     setRestoreDraft(null)
@@ -113,6 +153,7 @@ export function useComposerDraft(
       if (snapshot) editor.restoreSnapshot(snapshot)
       else editor.setText(rawBody)
       setBody(rawBody)
+      setNoteTurn(noteTurn)
       setFileIds(fileIds)
       setAttachments((current) => [
         ...current,
@@ -125,6 +166,11 @@ export function useComposerDraft(
       const text = editorRef.current?.getText()
       if (text === "") restore()
       else if (text !== rawBody) setRestoreDraft(() => restore)
+      else if (
+        noteTurn !== undefined &&
+        draft.noteTurn.getSnapshot() === undefined
+      )
+        setNoteTurn(noteTurn)
       setError(message)
     }
   }
@@ -143,5 +189,10 @@ export function useComposerDraft(
     setComposerError,
     captureDraft,
     restoreDraft,
+    restoreQueueEdit,
+    recoveredEdit,
+    takeRecoveredEdit,
+    noteTurn,
+    setNoteTurn,
   }
 }

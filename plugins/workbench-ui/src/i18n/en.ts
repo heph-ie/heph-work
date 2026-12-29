@@ -128,6 +128,13 @@ export const en: Dictionary = {
   cancelGate: "Dismiss",
   approvalRemaining: (n: number) => `${n} remaining`,
   approvalOnce: "This request only",
+  acpPermission: {
+    allow_once: "Allow once",
+    allow_always: "Always allow",
+    reject_once: "Deny once",
+    reject_always: "Always deny",
+    invalid: "No valid permission options",
+  },
   approvalSession: "Once or for this session · same agent, thread and tool",
   approvalQuestion: "This question only",
   approvalResource: "Resource",
@@ -485,6 +492,7 @@ export const en: Dictionary = {
   imagePreview: "Image preview",
   deleteThread: "Delete thread",
   confirmDeleteThread: "Delete this thread?",
+  worktreesKept: "Worktrees kept for review",
   renameProject: "Rename project",
   removeProject: "Remove project",
   confirmRemoveProject:

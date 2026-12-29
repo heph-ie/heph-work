@@ -196,6 +196,74 @@ it("uses the automation host for workspaces, queues, settings and run history", 
   ])
 })
 
+async function namesakes() {
+  const d = await start()
+  const { id: workspaceId } = d.store.workspaces.create({
+    name: "demo",
+    rootPath: home,
+  })
+  const global = d.store.agents.create({
+    name: "Alex",
+    providerId: "codex",
+    permissionPolicy: "full_access",
+  })
+  const local = d.store.agents.create({
+    workspaceId,
+    name: "Alex",
+    providerId: "codex",
+    permissionPolicy: "readonly",
+  })
+  return { d, workspaceId, global, local }
+}
+
+it("requires an explicit ID before running an ambiguous default or name", async () => {
+  const { d, workspaceId, local } = await namesakes()
+  for (const selector of [[], ["-a", "Alex"], ["-a", "aLeX"]]) {
+    const result = await invoke("run", "-p", "review", ...selector)
+    expect(result.code).toBe(1)
+    expect(result.err).toMatch(/agent.*ID/i)
+    expect(d.store.channels.listByWorkspace(workspaceId)).toEqual([])
+  }
+  d.ctx.rpc.register({
+    method: "channels.postHumanMessage",
+    handler: () => ({
+      messageId: "message",
+      queued: false,
+      dispatchedTurns: [
+        { id: "turn", status: "completed", completedReply: "ok" },
+      ],
+    }),
+  })
+  d.store.agents.create({ name: local.id, providerId: "codex" })
+  expect(await invoke("run", "-p", "review", "-a", local.id)).toMatchObject({
+    code: 0,
+  })
+  expect(d.store.channels.listByWorkspace(workspaceId)).toMatchObject([
+    { leadAgentId: local.id },
+  ])
+})
+
+it("leaves ambiguous todo defaults unassigned and respects explicit names or IDs", async () => {
+  const { d, workspaceId, global, local } = await namesakes()
+  const add = (...args: string[]) =>
+    json("todos", "add", "--title", "todo", ...args)
+  expect(await add()).toMatchObject({ assigneeKind: "unassigned" })
+  expect(
+    (await invoke("todos", "add", "--title", "bad", "-a", "Alex")).code,
+  ).toBe(1)
+  expect(
+    (await invoke("todos", "add", "--title", "unknown", "-a", "missing")).code,
+  ).toBe(1)
+  expect(await add("-a", global.id)).toMatchObject({
+    agentProfileId: global.id,
+  })
+  expect(await add("-a", local.id)).toMatchObject({ agentProfileId: local.id })
+  d.store.agents.update(global.id, { name: "Zoe" })
+  expect(await add("-a", "Zoe")).toMatchObject({ agentProfileId: global.id })
+  expect(await add()).toMatchObject({ agentProfileId: local.id })
+  expect(await json("todos", "list", "-w", workspaceId)).toHaveLength(5)
+})
+
 async function run(status: string, ...args: string[]) {
   const calls: { method: string; params: Record<string, unknown> }[] = []
   const workspace = { id: "w", name: "repo", rootPath: "/repo" }

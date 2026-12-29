@@ -75,6 +75,13 @@ export class ForkEngine {
     this.getWorktree = opts.getWorktree
   }
 
+  private activeThread(threadId: string): Thread {
+    this.store.orchestrator.assertThreadAcceptingWork(threadId)
+    const thread = this.store.threads.get(threadId)
+    if (!thread) throw new Error(`thread ${threadId} not found`)
+    return thread
+  }
+
   /**
    * B3: `thread.createFork` only validates thread + turn existence, so
    * the ancestor-chain check runs here BEFORE any write happens.
@@ -84,10 +91,7 @@ export class ForkEngine {
     forkFromTurnId: string
     title?: string
   }): Promise<ForkThreadResult> {
-    const source = this.store.threads.get(opts.threadId)
-    if (!source) {
-      throw new Error(`thread ${opts.threadId} not found`)
-    }
+    const source = this.activeThread(opts.threadId)
     this.store.threads.getAncestorChain(opts.threadId, opts.forkFromTurnId)
 
     const resolvedTitle =
@@ -147,7 +151,7 @@ export class ForkEngine {
       }
     }
     return {
-      thread: this.store.threads.get(child.id) as Thread,
+      thread: this.activeThread(child.id),
       inheritedEventCount,
     }
   }
@@ -195,8 +199,7 @@ export class ForkEngine {
     threadId: string,
     agentProfileId: string,
   ): Promise<AcpSessionHandle> {
-    const thread = this.store.threads.get(threadId)
-    if (!thread) throw new Error(`thread ${threadId} not found`)
+    const thread = this.activeThread(threadId)
     const agent = this.store.agents.get(agentProfileId)
     if (!agent) throw new Error(`agent profile ${agentProfileId} not found`)
     const row = this.store.memberSessions.getByThreadAgent(
@@ -214,7 +217,7 @@ export class ForkEngine {
           (h) => h.threadId === threadId && h.acpSessionId === row.acpSessionId,
         )
       if (live) return live
-      return await this.openAgentSession(thread, agent, {
+      return await this.openAgentSession(threadId, agent, {
         resumeSessionId: row.acpSessionId,
       })
     }
@@ -250,15 +253,15 @@ export class ForkEngine {
     let handle: AcpSessionHandle
     if (sourceSessionId) {
       try {
-        handle = await this.openAgentSession(thread, agent, {
+        handle = await this.openAgentSession(threadId, agent, {
           resumeSessionId: sourceSessionId,
         })
         resumedExisting = true
       } catch {
-        handle = await this.openAgentSession(thread, agent, {})
+        handle = await this.openAgentSession(threadId, agent, {})
       }
     } else {
-      handle = await this.openAgentSession(thread, agent, {})
+      handle = await this.openAgentSession(threadId, agent, {})
     }
     const shouldInjectPersona =
       personaBlock !== undefined &&
@@ -351,7 +354,7 @@ export class ForkEngine {
     // drop the companion from the pool. If the agent cannot resume the
     // forked session, fall back cleanly to the Logical Fork.
     try {
-      const handle = await this.openAgentSession(thread, agent, {
+      const handle = await this.openAgentSession(thread.id, agent, {
         resumeSessionId: companion.acpSessionId,
       })
       await this.pool.close(companion.handleId)
@@ -363,10 +366,13 @@ export class ForkEngine {
   }
 
   private async openAgentSession(
-    thread: Thread,
+    threadId: string,
     agent: AgentProfile,
     extra: { resumeSessionId?: string },
   ): Promise<AcpSessionHandle> {
+    // The child may have been deleted and its fence released while the
+    // parent's native fork was in flight. Re-read before every launch.
+    const thread = this.activeThread(threadId)
     return await this.openSession({
       providerId: agent.providerId,
       cwd: this.threadCwd(thread),

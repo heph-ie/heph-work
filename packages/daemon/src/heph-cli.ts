@@ -25,7 +25,7 @@ const usage = `Usage: heph [--home DIR] [--url URL] [--token TOKEN] COMMAND [--j
   automations run|enable|disable|runs ID [-w WORKSPACE]
   todos list [-w WORKSPACE]
   todos add --title TITLE [-p PROMPT] [--priority low|normal|high]
-            [--isolation worktree|shared] [-w WORKSPACE]
+            [--isolation worktree|shared] [-w WORKSPACE] [-a AGENT]
   todos run ID [-w WORKSPACE]
   mcp                         Serve MCP over stdin/stdout
 
@@ -79,6 +79,7 @@ async function taskCommand(
     if (!v.title?.trim()) throw new Error("Provide --title")
     return createTodo(client, {
       workspace: v.workspace,
+      agent: v.agent,
       title: v.title,
       prompt: v.prompt,
       priority: WorkTodoPrioritySchema.optional().parse(v.priority),

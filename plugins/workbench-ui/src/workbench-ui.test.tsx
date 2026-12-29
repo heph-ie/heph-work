@@ -2583,6 +2583,25 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
       )
     }
   })
+  it("surfaces retained worktrees for review after thread deletion", async () => {
+    const stores = createWorkbenchStores()
+    seedProjectGraph(stores)
+    const client = mockClient()
+    client.call.mockImplementation(async (method: string) =>
+      method === "thread.delete" ? { retainedWorktreeIds: ["one", "two"] } : {},
+    )
+    renderApp(stores, client, <WorkbenchShell />)
+    fireEvent.click(screen.getByTestId("thread-more-th_task_1"))
+    fireEvent.click(screen.getByRole("menuitem", { name: en.deleteThread }))
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: en.deleteThread,
+      }),
+    )
+    const toast = within(await screen.findByTestId("toaster"))
+    expect(toast.getByText(/Worktrees kept for review · 2/)).toBeTruthy()
+    expect(toast.getByRole("button", { name: en.workspaces })).toBeTruthy()
+  })
   it("switches sidebar actions at 256px and opens Quick Add outside the scroll area", () => {
     const stores = createWorkbenchStores()
     seedProjectGraph(stores)
@@ -3860,9 +3879,10 @@ describe("Settings suite (Task 9)", () => {
     ) as HTMLButtonElement
     expect(busyBtn.disabled).toBe(true)
     fireEvent.click(busyBtn)
-    expect(client.call).not.toHaveBeenCalledWith("worktree.remove", {
-      worktreeId: "wt_busy",
-    })
+    expect(client.call).not.toHaveBeenCalledWith(
+      "worktree.remove",
+      expect.objectContaining({ worktreeId: "wt_busy" }),
+    )
 
     fireEvent.click(screen.getByTestId("worktree-remove-wt_dirty"))
     expect(
@@ -3873,9 +3893,10 @@ describe("Settings suite (Task 9)", () => {
         .getByRole("button", { name: en.confirmRemove })
         .hasAttribute("disabled"),
     ).toBe(true)
-    expect(client.call).not.toHaveBeenCalledWith("worktree.remove", {
-      worktreeId: "wt_dirty",
-    })
+    expect(client.call).not.toHaveBeenCalledWith(
+      "worktree.remove",
+      expect.objectContaining({ worktreeId: "wt_dirty" }),
+    )
     fireEvent.click(screen.getByRole("button", { name: en.cancel }))
     expect(screen.queryByTestId("worktree-confirm-wt_dirty")).toBeNull()
     fireEvent.click(screen.getByTestId("worktree-remove-wt_clean"))
@@ -3884,6 +3905,7 @@ describe("Settings suite (Task 9)", () => {
     await waitFor(() => {
       expect(client.call).toHaveBeenCalledWith("worktree.remove", {
         worktreeId: "wt_clean",
+        expectedThreadIds: ["th_1"],
       })
       expect(screen.queryByTestId("worktree-row-wt_clean")).toBeNull()
     })
@@ -6004,6 +6026,10 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       request: {
         intent: "execute",
         title: "Run tests",
+        options: [
+          { kind: "allow_once", optionId: "run", name: "Run" },
+          { kind: "reject_once", optionId: "skip", name: "Skip" },
+        ],
         raw: { toolCall: { rawInput: { command: "pnpm test --silent" } } },
       },
     },
@@ -6118,7 +6144,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     fireEvent.click(screen.getByTestId("approval-approve"))
     expect(client.call).toHaveBeenCalledWith("gate.resolve", {
       gateId: approval.id,
-      resolution: { outcome: "approved" },
+      resolution: { outcome: "allow_once", optionId: "run" },
     })
     expect(buttons.every((button) => button.disabled)).toBe(true)
     fail()
@@ -6378,7 +6404,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     })
   })
 
-  it("renders running-subagents-pill, keeps SessionMeta on Lead, and sends mentionedAgentIds excluding code blocks in ChatComposer", async () => {
+  it("keeps SessionMeta on Lead and sends prose mentions without pinning recipients", async () => {
     const stores = createWorkbenchStores()
     seedSubagentStores(stores)
     const client = mockClient()
@@ -6408,7 +6434,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     )
 
     const textarea = screen.getByTestId("composer-input") as HTMLTextAreaElement
-    // Only prose @codex should be sent; fenced/inline @codex and Lead @claude excluded.
+    // Text-derived targets must be editable. Only API callers pin recipients.
     client.call.mockClear()
     fireEvent.change(textarea, {
       target: {
@@ -6419,13 +6445,11 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     fireEvent.click(screen.getByTestId("composer-send"))
 
     await waitFor(() => {
-      expect(client.call).toHaveBeenCalledWith(
-        "channels.postHumanMessage",
-        expect.objectContaining({
-          threadId: "th_1",
-          mentionedAgentIds: ["ag_2"],
-        }),
-      )
+      expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
+        threadId: "th_1",
+        body: "```\n@codex in fence\n```\n`@codex` inline and @claude please ask @codex",
+        deliveryMode: "queue",
+      })
     })
 
     // Code-only mention must omit mentionedAgentIds.
@@ -7656,6 +7680,7 @@ it("keeps Stop and pull notes available while the initial message RPC is in flig
     threadId: "th_1",
     body: "Please check the tests",
     deliveryMode: "note",
+    expectedTurnId: "turn_1",
   })
   expect(screen.getByTestId("composer-stop")).toBeTruthy()
 })

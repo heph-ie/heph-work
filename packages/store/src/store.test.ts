@@ -530,7 +530,11 @@ describe("@heph/store", () => {
         title: "Approval",
         payload,
       })
-    const first = raise({ request: {} })
+    const first = raise({
+      request: {
+        options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }],
+      },
+    })
     const second = raise({ source: "plugin_tool" })
     store.gates.resolve(first.id, { outcome: "approved" }, "human")
     store.memberSessions.upsert({ ...key, status: "running" })
@@ -672,6 +676,73 @@ describe("@heph/store", () => {
     expect(() => store.worktrees.remove("wt_none")).toThrow(/not found/i)
   })
 
+  it("rechecks pending gates, queue claims and runtime holds in worktree.remove", () => {
+    const { store, ws, ch, ag } = setup()
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: ws.rootPath,
+      path: "/tmp/demo/.heph/worktrees/review",
+      branch: "review",
+    })
+    const { id: threadId } = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+      worktreeId: wt.id,
+    })
+    const remove = () => store.worktrees.remove(wt.id)
+    const gate = store.gates.raise({
+      workspaceId: ws.id,
+      threadId,
+      kind: "question",
+      title: "ready?",
+      payload: {},
+    })
+    expect(remove).toThrow(/pending gate/)
+    expect(() => store.threads.reparentFromWorktree(wt.id, ws.id)).toThrow(
+      /pending gate/,
+    )
+    store.gates.cancel(gate.id)
+    const row = store.deliveries.enqueue(threadId, {
+      kind: "queue",
+      requestId: "review",
+      body: "continue",
+    })
+    expect(remove).toThrow(/delivery/)
+    store.deliveries.apply(threadId, { op: "pause" })
+    expect(remove).toThrow(/delivery/)
+    store.deliveries.apply(threadId, { op: "resume" })
+    store.deliveries.apply(threadId, { op: "claim" })
+    expect(remove).toThrow(/delivery/)
+    store.deliveries.apply(threadId, {
+      op: "failed",
+      id: row.id,
+      errorMessage: "closed",
+    })
+    const hold = (backgroundTaskCount: number) =>
+      store.orchestrator.dispatch({
+        type: "acp.hold_changed",
+        hold: {
+          threadId,
+          agentProfileId: ag.id,
+          heldSince: "2026-12-29",
+          handleId: "active",
+          backgroundTaskCount,
+        },
+      })
+    hold(1)
+    expect(remove).toThrow(/hold/)
+    expect(() =>
+      store.orchestrator.transaction(() => {
+        hold(0)
+        throw new Error("rollback")
+      }),
+    ).toThrow("rollback")
+    expect(remove).toThrow(/hold/)
+    expect(store.threads.get(threadId)?.worktreeId).toBe(wt.id)
+    hold(0)
+    expect(remove().status).toBe("removed")
+  })
+
   it("binds an existing thread to an active worktree and converges symmetrically on removal", () => {
     const { store, ws, ch } = setup()
     const wt = store.worktrees.create({
@@ -686,6 +757,16 @@ describe("@heph/store", () => {
       workspaceId: ws.id,
     })
     expect(thread.worktreeId).toBeUndefined()
+    const fork = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+      parentThreadId: thread.id,
+      repoPath: wt.path,
+    })
+    const updates: unknown[] = []
+    store.events.subscribe((event) => {
+      if (event.type === "thread.updated") updates.push(event.payload.thread)
+    })
     const bound = store.threads.bindWorktree(thread.id, wt.id)
     expect(bound.worktreeId).toBe(wt.id)
     expect(bound.repoPath).toBe("/tmp/demo/.heph/worktrees/wt-bind")
@@ -698,6 +779,17 @@ describe("@heph/store", () => {
     expect(after?.originCwd).toBe("/tmp/demo/.heph/worktrees/wt-bind")
     expect(after?.repoPath).toBe("/tmp/demo")
     expect(store.worktrees.get(wt.id)?.status).toBe("removed")
+    expect(updates[0]).toEqual(bound)
+    expect(updates.slice(1)).toEqual(
+      expect.arrayContaining([
+        after,
+        expect.objectContaining({
+          id: fork.id,
+          repoPath: ws.rootPath,
+          originCwd: wt.path,
+        }),
+      ]),
+    )
   })
 
   it("rejects thread.bindWorktree on missing, removed, or cross-workspace worktrees", () => {
@@ -1123,7 +1215,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 12,
+        user_version: 13,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1797,7 +1889,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 12,
+        user_version: 13,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
@@ -1918,6 +2010,11 @@ describe("@heph/store", () => {
     expect(bound.activeAgentProfileId).toBe(ag2.id)
     expect(bound.rootThreadId).toBe(root.id)
     expect(bound.permissionPolicyCeiling).toBe("readonly")
+    expect(() => store.threads.reparentFromWorktree(wt.id, ws.id)).toThrow(
+      /active turn/,
+    )
+    expect(store.threads.get(root.id)?.worktreeId).toBe(wt.id)
+    store.turns.complete({ turnId: turn.id })
     store.threads.reparentFromWorktree(wt.id, ws.id)
     const reparented = store.threads.get(root.id)
     expect(reparented?.worktreeId).toBeUndefined()
@@ -1960,6 +2057,8 @@ describe("@heph/store", () => {
       path: "/tmp/demo/wt",
       branch: "writer",
     })
+    store.threads.bindWorktree(parent.id, wt.id)
+    expect(() => store.worktrees.remove(wt.id)).toThrow(/active delegated task/)
     store.threads.bindWorktree(task.childThreadId, wt.id)
     expect(() => store.worktrees.remove(wt.id)).toThrow(/active delegated task/)
     store.delegatedTasks.update(task.id, { worktreeId: wt.id })
@@ -2916,6 +3015,7 @@ describe("v7 automation persistence", () => {
 
   const downgrade = `
 CREATE TABLE agent_templates AS SELECT * FROM agent_profiles WHERE 0;
+ALTER TABLE worktrees DROP COLUMN checkout_identity;
 DROP TABLE message_deliveries;
 ALTER TABLE delegated_tasks DROP COLUMN detached_at;
 ALTER TABLE channels DROP COLUMN origin_json;
@@ -3024,6 +3124,11 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
       threadId: thread.id,
     })
     expect(store.automationRuns.findRunningByThread(thread.id)).toEqual(running)
+    const paused = store.automationRuns.update(running.id, {
+      status: "queued",
+      executionPhase: "dispatching",
+    })
+    expect(store.automationRuns.findRunningByThread(thread.id)).toEqual(paused)
     const finished = store.automationRuns.update(queued.id, {
       status: "failed",
       error: "aborted",
@@ -3140,6 +3245,154 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
     expect(store.todos.get(task.id)?.sourceThreadId).toBeUndefined()
     store.todos.delete(task.id)
     expect(store.todos.listNotes(task.id)).toEqual([])
+  })
+
+  it("settles only linked agent attempts atomically when deleting a paused thread", () => {
+    const { store, ws, ch, automation, run, todo } = fixture()
+    const scope = { workspaceId: ws.id, channelId: ch.id }
+    store.threads.create(scope)
+    const { id: parentThreadId } = store.threads.create(scope)
+    const { id: threadId } = store.threads.create({ ...scope, parentThreadId })
+    const binding = {
+      threadId,
+      executionPhase: "dispatching",
+      executionAgentId: todo.agentProfileId,
+    } as const
+    const paused = store.automationRuns.create({
+      ...run,
+      ...binding,
+      executionAttemptId: "run",
+      executionMessageId: "run",
+    })
+    const changes = store.todos.create({
+      ...todo,
+      ...binding,
+      status: "running",
+      executionAttemptId: "changes",
+      executionMessageId: "changes",
+    })
+    for (const messageId of ["run", "changes"]) {
+      store.deliveries.enqueue(threadId, {
+        kind: "queue",
+        agentProfileId: todo.agentProfileId,
+        requestId: messageId,
+        messageId,
+        body: "pending",
+      })
+    }
+    store.deliveries.apply(threadId, { op: "pause" })
+    const provisioning = store.todos.create({
+      ...todo,
+      status: "running",
+      executionPhase: "provisioning",
+    })
+    const manual = store.todos.create({
+      ...todo,
+      status: "running",
+      assigneeKind: "human",
+      sourceThreadId: threadId,
+    })
+    expect(() =>
+      store.orchestrator.transaction(() => {
+        store.threads.delete(threadId)
+        throw new Error("undo deletion")
+      }),
+    ).toThrow("undo deletion")
+    expect(store.automationRuns.get(paused.id)).toEqual(paused)
+    expect(store.todos.get(changes.id)).toEqual(changes)
+    store.threads.delete(parentThreadId)
+    expect(store.automationRuns.get(paused.id)).toMatchObject({
+      status: "cancelled",
+      finishedAt: expect.any(String),
+    })
+    expect(store.automations.get(automation.id)).toMatchObject({
+      lastStatus: "cancelled",
+      lastRunAt: paused.startedAt,
+    })
+    expect(store.todos.get(changes.id)?.status).toBe("cancelled")
+    expect(store.todos.get(changes.id)?.executionPhase).toBeUndefined()
+    expect(store.todos.get(provisioning.id)).toEqual(provisioning)
+    expect(store.todos.get(manual.id)?.status).toBe("running")
+    // A poll that observed the paused queue before deletion can finish later.
+    store.automationRuns.update(paused.id, {
+      status: "queued",
+      executionPhase: "dispatching",
+    })
+    expect(store.automationRuns.listActive()).toEqual([])
+  })
+
+  it("uses committed results before thread deletion without replacing a newer run summary", () => {
+    const { store, ws, ch, automation, run, todo } = fixture()
+    const scope = { workspaceId: ws.id, channelId: ch.id }
+    store.threads.create(scope)
+    const { id: threadId } = store.threads.create(scope)
+    const { id: messageId } = store.messages.append({
+      threadId,
+      authorType: "human",
+      authorLabel: "Me",
+      body: "review",
+    })
+    const { id: memberSessionId } = store.memberSessions.upsert({
+      threadId,
+      agentProfileId: todo.agentProfileId,
+    })
+    const { id: turnId } = store.turns.start({
+      threadId,
+      memberSessionId,
+      triggerMessageId: messageId,
+    })
+    store.turns.complete({
+      turnId,
+      tokenUsage: { inputTokens: 1, outputTokens: 1, modelId: "used" },
+    })
+    const binding = {
+      threadId,
+      status: "running",
+      executionPhase: "running",
+      executionAgentId: todo.agentProfileId,
+      executionAttemptId: messageId,
+      executionMessageId: messageId,
+    } as const
+    const earlier = store.automationRuns.create({ ...run, ...binding })
+    const newer = store.automationRuns.create({ ...run, status: "failed" })
+    store.automations.update(automation.id, {
+      lastStatus: "failed",
+      lastRunAt: newer.startedAt,
+    })
+    const steered = store.todos.create({
+      ...todo,
+      ...binding,
+      executionTurnId: turnId,
+      executionMessageId: "steer",
+    })
+    const rejected = store.todos.create({
+      ...todo,
+      ...binding,
+      executionMessageId: "next",
+      executionAttemptId: "next",
+    })
+    const { id } = store.deliveries.enqueue(threadId, {
+      kind: "queue",
+      agentProfileId: todo.agentProfileId,
+      requestId: "next",
+      messageId: "next",
+      body: "next",
+    })
+    store.deliveries.apply(threadId, { op: "claim" })
+    store.deliveries.apply(threadId, {
+      op: "failed",
+      id,
+      errorMessage: "Unavailable",
+    })
+    store.threads.delete(threadId)
+    expect(store.automationRuns.get(earlier.id)).toMatchObject({
+      status: "completed",
+      executionTurnId: turnId,
+      model: "used",
+    })
+    expect(store.automations.get(automation.id)?.lastStatus).toBe("failed")
+    expect(store.todos.get(steered.id)?.status).toBe("review")
+    expect(store.todos.get(rejected.id)?.status).toBe("failed")
   })
 
   it("filters to-dos and detaches deleted threads before workspace deletion", () => {
