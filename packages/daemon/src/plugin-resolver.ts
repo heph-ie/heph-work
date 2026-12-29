@@ -209,7 +209,8 @@ function persistenceMethods(
   workspaceDir: string,
 ): ReadonlySet<string> | undefined {
   if (!manifest.permissions?.includes("rpc")) return
-  if (manifest.id !== "heph.automations" && manifest.id !== "heph.usage") return
+  if (!["heph.automations", "heph.todos", "heph.usage"].includes(manifest.id))
+    return
   if (
     !existsSync(workspaceDir) ||
     root !==
@@ -217,12 +218,27 @@ function persistenceMethods(
   )
     return
   if (manifest.id === "heph.usage") return new Set(["usage.aggregate"])
-  return new Set([
+  const launch = [
+    "workspace.list",
     "channel.create",
     "thread.create",
     "worktree.create",
     "channels.postHumanMessage",
     "turn.listByThread",
+  ]
+  if (manifest.id === "heph.todos")
+    return new Set([
+      ...launch,
+      "todos.store.list",
+      "todos.store.get",
+      "todos.store.create",
+      "todos.store.update",
+      "todos.store.delete",
+      "todos.store.findRunningByThread",
+    ])
+  return new Set([
+    ...launch,
+    "todos.create",
     "automations.store.list",
     "automations.store.get",
     "automations.store.create",
@@ -232,12 +248,6 @@ function persistenceMethods(
     "automations.store.createRun",
     "automations.store.updateRun",
     "automations.store.findRunningByThread",
-    "todos.store.list",
-    "todos.store.get",
-    "todos.store.create",
-    "todos.store.update",
-    "todos.store.delete",
-    "todos.store.findRunningByThread",
   ])
 }
 
@@ -302,6 +312,13 @@ export async function resolvePluginComponent(
     registerClient?.(ctx)
     if (!plugin) return
     const sandbox = createSandboxedHostContext(ctx as HostContext, options)
+    // The SDK has no discovery API. Expose only this optional integration.
+    if (options.additionalRpcMethods?.has("todos.create")) {
+      Object.assign(sandbox.rpc, {
+        has: (method: string) =>
+          method === "todos.create" && ctx.rpc.has(method),
+      })
+    }
     const cleanup =
       typeof plugin === "function"
         ? await plugin(sandbox, config)

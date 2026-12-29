@@ -11,24 +11,21 @@ import {
   type AutomationRun,
   type AutomationRunPatch,
   type Turn,
-  type WorkTodo,
-  WorkTodoCreateSchema,
-  type WorkTodoPatch,
-  WorkTodoPatchSchema,
 } from "@heph/protocol"
 import { z } from "zod"
 import { launch, workspaceRoot } from "./launch.js"
 import { nextRun, precheck } from "./schedule.js"
 
 const byId = z.object({ id: z.string().min(1) })
-const queueSchema = z.object({
-  autoRun: z.boolean(),
-  maxConcurrent: z.number().int().positive(),
+const actionSchema = z.enum(["run_thread", "enqueue_todo"])
+type Action = z.infer<typeof actionSchema>
+const withAction = z.object({ action: actionSchema.optional() }).passthrough()
+const preview = z.object({
+  cronExpr: z.string(),
+  timezone: z.string().optional(),
 })
 const now = () => new Date().toISOString()
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e))
-const priority = { high: 0, normal: 1, low: 2 }
-
 export default defineHostPlugin(async (ctx: HephHostContext) => {
   const controller = new AbortController()
   const { signal } = controller
@@ -42,8 +39,21 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     call<Automation>("automations.store.update", { id, patch })
   const updateRun = (id: string, patch: AutomationRunPatch) =>
     call<AutomationRun>("automations.store.updateRun", { id, patch })
-  const updateTask = (id: string, patch: WorkTodoPatch) =>
-    call<WorkTodo>("todos.store.update", { id, patch })
+  const hasTodos = () =>
+    "has" in ctx.rpc && typeof ctx.rpc.has === "function"
+      ? Boolean(ctx.rpc.has("todos.create"))
+      : undefined
+  const key = "automation-actions"
+  let actions = z.record(actionSchema).parse(ctx.storage.readJson(key) ?? {})
+  const actionFor = (id: string) => actions[id] ?? "run_thread"
+  function saveAction(id: string, action: Action) {
+    if (actionFor(id) === action) return
+    const next = { ...actions }
+    if (action === "run_thread") delete next[id]
+    else next[id] = action
+    ctx.storage.writeJson(key, next)
+    actions = next
+  }
   async function get(id: string) {
     const item = await call<Automation | null>("automations.store.get", { id })
     if (!item) throw new Error("Automation not found")
@@ -86,6 +96,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     )
   }
   async function run(item: Automation, trigger: "schedule" | "manual") {
+    const action = actionFor(item.id)
     let row = await call<AutomationRun>("automations.store.createRun", {
       automationId: item.id,
       workspaceId: item.workspaceId,
@@ -100,6 +111,28 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
           signal,
         )
         if (error) return finishRun(row, "skipped_precheck", error)
+      }
+      if (action === "enqueue_todo") {
+        signal.throwIfAborted()
+        const unavailable = "Enable heph.todos to enqueue tasks"
+        if (hasTodos() === false) throw new Error(unavailable)
+        try {
+          await call("todos.create", {
+            workspaceId: item.workspaceId,
+            title: item.name,
+            prompt: item.prompt,
+            agentProfileId: item.agentProfileId,
+            isolation: item.isolation,
+            priority: "normal",
+            status: "backlog",
+            sourceRef: `automation:${item.id}`,
+          })
+        } catch (error) {
+          if ((error as { code?: number } | null)?.code === -32601)
+            throw new Error(unavailable)
+          throw error
+        }
+        return finishRun(row, "completed")
       }
       const { posted } = await launch(
         ctx,
@@ -122,7 +155,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     }
   }
 
-  // Serialize queue claims and state changes. Git setup and agent turns run outside this section.
   let tail = Promise.resolve()
   function serial<T>(fn: () => Promise<T>) {
     const result = tail.then(fn)
@@ -132,77 +164,16 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     )
     return result
   }
-  let config = queueSchema.parse(
-    ctx.storage.readJson("queue") ?? { autoRun: false, maxConcurrent: 2 },
-  )
-  function claim(id: string) {
-    return updateTask(id, {
-      status: "running",
-      threadId: null,
-      channelId: null,
-      worktreeId: null,
-      completedAt: null,
-    })
-  }
-  async function start(task: WorkTodo) {
-    try {
-      const { posted } = await launch(
-        ctx,
-        task,
-        async ({ note, ...ids }) => {
-          task = await updateTask(task.id, {
-            ...ids,
-            ...(note ? { sourceRef: task.sourceRef ?? note } : {}),
-          })
-        },
-        signal,
-      )
-      monitor(task.threadId, posted)
-      return task
-    } catch (err) {
-      report(err)
-      const failed = await updateTask(task.id, { status: "failed" })
-      void drain().catch(report)
-      return failed
-    }
-  }
-  async function drain() {
-    if (!config.autoRun || signal.aborted) return
-    const tasks = await serial(async () => {
-      const all = await call<WorkTodo[]>("todos.store.list")
-      const available =
-        config.maxConcurrent - all.filter((t) => t.status === "running").length
-      if (!config.autoRun || available <= 0 || signal.aborted) return []
-      return Promise.all(
-        all
-          .filter((t) => t.status === "backlog")
-          .sort((a, b) => priority[a.priority] - priority[b.priority])
-          .slice(0, available)
-          .map((t) => claim(t.id)),
-      )
-    })
-    for (const task of tasks) void start(task).catch(report)
-  }
-
   type Outcome = "completed" | "cancelled" | "failed"
   async function settle(threadId: string, status: Outcome, error?: string) {
     if (signal.aborted) return
     await serial(async () => {
-      const task = await call<WorkTodo | null>(
-        "todos.store.findRunningByThread",
-        { threadId },
-      )
-      if (task)
-        await updateTask(task.id, {
-          status: status === "completed" ? "review" : status,
-        })
       const row = await call<AutomationRun | null>(
         "automations.store.findRunningByThread",
         { threadId },
       )
       if (row) await finishRun(row, status, error)
     })
-    await drain()
   }
   async function inspect(threadId: string) {
     if (signal.aborted) return
@@ -239,7 +210,24 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       )
   }
 
-  rpc("automations.list", (input) => call("automations.store.list", input))
+  rpc("automations.capabilities", () => ({
+    canEnqueueTodo: hasTodos() ?? false,
+  }))
+  rpc("automations.previewNextRun", (input) => {
+    const data = preview.parse(input)
+    try {
+      return {
+        valid: true,
+        nextRunAt: nextRun({ ...data, scheduleKind: "cron", enabled: true }),
+      }
+    } catch (error) {
+      return { valid: false, error: reason(error) }
+    }
+  })
+  rpc("automations.list", async (input) => {
+    const items = await call<Automation[]>("automations.store.list", input)
+    return items.map((item) => ({ ...item, action: actionFor(item.id) }))
+  })
   rpc("automations.listRuns", (input) =>
     call(
       "automations.store.listRuns",
@@ -252,21 +240,38 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         .parse(input),
     ),
   )
+  // A failed storage write must never launch a thread for an enqueue-only rule.
+  async function save(item: Automation, action?: Action) {
+    try {
+      if (action) saveAction(item.id, action)
+    } catch (error) {
+      schedules.delete(item.id)
+      await update(item.id, { enabled: false, nextRunAt: null })
+      throw error
+    }
+    return { ...arm(item), action: actionFor(item.id) }
+  }
   rpc("automations.create", async (input) => {
-    const data = AutomationCreateSchema.parse(input)
-    return arm(
+    const { action, ...fields } = withAction.parse(input)
+    const data = AutomationCreateSchema.parse(fields)
+    return save(
       await call<Automation>("automations.store.create", {
         ...data,
         nextRunAt: nextRun(data),
       }),
+      action,
     )
   })
   rpc("automations.update", (input) =>
     serial(async () => {
-      const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
-      const data = AutomationPatchSchema.parse(patch)
+      const { id, patch } = byId.extend({ patch: withAction }).parse(input)
+      const { action, ...fields } = patch
+      const data = AutomationPatchSchema.parse(fields)
       const nextRunAt = nextRun({ ...(await get(id)), ...data })
-      return arm(await update(id, { ...data, nextRunAt: nextRunAt ?? null }))
+      return save(
+        await update(id, { ...data, nextRunAt: nextRunAt ?? null }),
+        action,
+      )
     }),
   )
   rpc("automations.delete", (input) =>
@@ -274,73 +279,20 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       const { id } = byId.parse(input)
       const deleted = await call("automations.store.delete", { id })
       schedules.delete(id)
+      saveAction(id, "run_thread")
       return deleted
     }),
   )
   rpc("automations.runNow", async (input) =>
     run(await get(byId.parse(input).id), "manual"),
   )
-  rpc("todos.list", (input) => call("todos.store.list", input))
-  rpc("todos.create", async (input) => {
-    const data = WorkTodoCreateSchema.parse({
-      priority: "normal",
-      ...z.record(z.unknown()).parse(input),
-      status: "backlog",
-    })
-    const task = await call<WorkTodo>("todos.store.create", data)
-    await drain()
-    return task
-  })
-  rpc("todos.start", async (input) => {
-    const { id } = byId.parse(input)
-    return start(
-      await serial(async () => {
-        const task = await call<WorkTodo>("todos.store.get", { id })
-        if (!task || !["backlog", "failed"].includes(task.status))
-          throw new Error("Task is not runnable")
-        return claim(id)
-      }),
-    )
-  })
-  rpc("todos.update", async (input) => {
-    const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
-    const data = WorkTodoPatchSchema.parse(patch)
-    if (data.status === "done") data.completedAt = now()
-    const task = await serial(() => updateTask(id, data))
-    await drain()
-    return task
-  })
-  rpc("todos.delete", async (input) => {
-    const result = await serial(() =>
-      call("todos.store.delete", byId.parse(input)),
-    )
-    await drain()
-    return result
-  })
-  rpc("todos.queueConfig", async (input) => {
-    const changes = queueSchema
-      .partial()
-      .strict()
-      .parse(input ?? {})
-    if (Object.keys(changes).length) {
-      const next = { ...config, ...changes }
-      ctx.storage.writeJson("queue", next)
-      config = next
-      await drain()
-    }
-    return config
-  })
-
   // The current kernel forwards only gate events. Also recover terminal turns
   // after daemon restarts and when an event was missed.
   async function reconcile() {
     const active = await call<AutomationRun[]>("automations.store.listRuns", {
       active: true,
     })
-    const tasks = await call<WorkTodo[]>("todos.store.list", {
-      status: "running",
-    })
-    for (const item of [...active, ...tasks])
+    for (const item of active)
       if (item.threadId) await inspect(item.threadId).catch(report)
   }
   async function tick() {
@@ -378,12 +330,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     if (!row.threadId)
       await finishRun(row, "failed", "Daemon stopped before launch")
   }
-  for (const task of await call<WorkTodo[]>("todos.store.list", {
-    status: "running",
-  })) {
-    if (!task.threadId) await updateTask(task.id, { status: "failed" })
-  }
-  await drain()
   const unsubscribe = ctx.gates.registerHook(onEvent)
   let polling = false
   const poll = setInterval(() => {

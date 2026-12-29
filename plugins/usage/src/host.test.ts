@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import register, { type UsageSummary } from "./host.js"
 
 const zero = {
+  totalTokens: 0,
   inputTokens: 0,
   outputTokens: 0,
   cacheReadTokens: 0,
@@ -14,6 +15,8 @@ const empty = {
   byDay: [],
   byWorkspace: [],
   byAgent: [],
+  byModel: [],
+  costBuckets: [],
   topThreads: [],
 }
 function setup() {
@@ -71,28 +74,31 @@ it("keeps historical heatmap activity outside the selected range", async () => {
 })
 it("prices each project by its own model mix and sorts all rankings", async () => {
   const { dispatch, summary } = setup()
-  const agents = ["claude-code", "codex"].map((providerId, i) => ({
+  const buckets = ["claude-code", "codex"].map((providerId, i) => ({
     ...zero,
+    workspaceId: providerId,
     providerId,
+    modelId: i ? "gpt-5-codex" : "claude-sonnet-4",
     inputTokens: (i + 1) * 1e6,
+    cacheReadTokens: i * 1e6,
+    totalTokens: (2 * i + 1) * 1e6,
     turnCount: 1,
-    agentName: providerId,
-    agentProfileId: providerId,
   }))
-  dispatch
-    .mockResolvedValueOnce({
-      ...empty,
-      totals: { ...empty.totals, inputTokens: 3e6, cacheReadTokens: 1e6 },
-      byAgent: agents.map((a, i) => ({ ...a, cacheReadTokens: i * 1e6 })),
-      byWorkspace: agents.map((a) => ({ ...a, workspaceId: a.providerId })),
-      byDay: [{ ...zero, date: "2026-12-26", turnCount: 1 }],
-      topThreads: [{ totalTokens: 1 }, { totalTokens: 4 }],
-    })
-    .mockResolvedValueOnce({ ...empty, byAgent: [agents[0]] })
-    .mockResolvedValueOnce({
-      ...empty,
-      byAgent: [{ ...agents[1], cacheReadTokens: 1e6 }],
-    })
+  dispatch.mockResolvedValueOnce({
+    ...empty,
+    totals: {
+      ...empty.totals,
+      inputTokens: 3e6,
+      cacheReadTokens: 1e6,
+      totalTokens: 4e6,
+    },
+    byAgent: buckets,
+    byModel: buckets,
+    byWorkspace: buckets,
+    costBuckets: buckets,
+    byDay: [{ ...zero, date: "2026-12-26", turnCount: 1, totalTokens: 42 }],
+    topThreads: [{ totalTokens: 1 }, { totalTokens: 4 }],
+  })
   const result = await summary({ range: "all" })
   expect(result.daily.map((d) => d.turnCount)).toEqual([1, 0, 0])
   expect(result.byWorkspace.map((w) => w.estimatedCostUsd)).toEqual([2.625, 3])
@@ -102,9 +108,13 @@ it("prices each project by its own model mix and sorts all rankings", async () =
     cacheHitRate: 0.25,
   })
   expect(result.topThreads[0].totalTokens).toBe(4)
+  expect(result.byModel.map((row) => row.estimatedCostUsd)).toEqual([2.625, 3])
+  expect(result.byAgent[0].estimatedCostUsd).toBe(2.625)
+  expect(result.daily[0].totalTokens).toBe(42)
   expect(
-    dispatch.mock.calls.slice(1).map(([, args]) => args.workspaceId),
-  ).toEqual(["claude-code", "codex"])
+    result.heatmap.find((day) => day.date === "2026-12-26")?.totalTokens,
+  ).toBe(42)
+  expect(dispatch).toHaveBeenCalledOnce()
 })
 it("rejects invalid ranges before dispatch", async () => {
   const { summary, dispatch } = setup()

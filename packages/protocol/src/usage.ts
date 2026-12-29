@@ -13,6 +13,7 @@ export const UsageAggregateRowSchema = z.object({
   outputTokens: count,
   cacheReadTokens: count,
   cacheWriteTokens: count,
+  totalTokens: count,
   turnCount: count,
 })
 export type UsageAggregateRow = z.infer<typeof UsageAggregateRowSchema>
@@ -20,17 +21,17 @@ export type UsageAggregateRow = z.infer<typeof UsageAggregateRowSchema>
 const workspace = { workspaceId: id, workspaceName: z.string() }
 export const UsageAggregateResultSchema = z.object({
   totals: UsageAggregateRowSchema.extend({
-    totalTokens: count,
     durationMs: count,
   }),
   byDay: z.array(UsageAggregateRowSchema.extend({ date: z.iso.date() })),
   byWorkspace: z.array(UsageAggregateRowSchema.extend(workspace)),
-  byAgent: z.array(
+  byAgent: z.array(UsageAggregateRowSchema.extend({ providerId: id })),
+  byModel: z.array(UsageAggregateRowSchema.extend({ modelId: id })),
+  costBuckets: z.array(
     UsageAggregateRowSchema.extend({
-      agentProfileId: id,
-      agentName: z.string(),
+      workspaceId: id,
       providerId: id,
-      modelId: id.optional(),
+      modelId: id,
     }),
   ),
   topThreads: z
@@ -43,7 +44,6 @@ export const UsageAggregateResultSchema = z.object({
         threadId: id,
         channelId: id,
         title: z.string(),
-        totalTokens: count,
         lastActivityAt: z.string(),
       }),
     )

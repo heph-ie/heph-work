@@ -2,12 +2,7 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
-import type {
-  Automation,
-  AutomationRunStatus,
-  WorkTodo,
-  WorkTodoStatus,
-} from "@heph/protocol"
+import type { Automation, AutomationRunStatus } from "@heph/protocol"
 import {
   Button,
   Dialog,
@@ -60,7 +55,7 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
   )
   const t = translate(snapshot)
   const [workspace, setWorkspace] = useState("")
-  const [deleting, setDeleting] = useState<Automation | WorkTodo>()
+  const [deleting, setDeleting] = useState<Automation>()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
   async function mutate(method: string, params: unknown) {
@@ -93,11 +88,7 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
     <Dialog
       open
       size="sm"
-      title={
-        "title" in deleting
-          ? t("Delete task?", "删除任务？")
-          : t("Delete automation?", "删除自动化？")
-      }
+      title={t("Delete automation?", "删除自动化？")}
       closeLabel={t("Close", "关闭")}
       onClose={() => setDeleting(undefined)}
       footer={
@@ -109,10 +100,7 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
             variant="destructive"
             disabled={pending}
             onClick={() => {
-              void mutate(
-                "title" in deleting ? "todos.delete" : "automations.delete",
-                { id: deleting.id },
-              )
+              void mutate("automations.delete", { id: deleting.id })
               setDeleting(undefined)
             }}
           >
@@ -121,7 +109,7 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
         </>
       }
     >
-      {"title" in deleting ? deleting.title : deleting.name}
+      {deleting.name}
     </Dialog>
   )
   return {
@@ -169,7 +157,7 @@ export function Metadata({
   item,
   snapshot,
 }: {
-  item: Automation | WorkTodo
+  item: Automation
   snapshot: ReadonlyWorkbenchSnapshot
 }) {
   const t = translate(snapshot)
@@ -185,27 +173,18 @@ export function Metadata({
           t("Unassigned", "未分配")}
       </span>
       <span>
-        {"title" in item &&
-        item.isolation === "worktree" &&
-        item.threadId &&
-        !item.worktreeId &&
-        item.sourceRef?.startsWith("Non-Git workspace.")
-          ? t("Shared · non-Git", "共享 · 非 Git")
-          : item.isolation === "worktree"
-            ? t("Worktree", "工作树")
-            : t("Shared", "共享")}
+        {item.isolation === "worktree"
+          ? t("Worktree", "工作树")
+          : t("Shared", "共享")}
       </span>
     </div>
   )
 }
 
-type Status = AutomationRunStatus | WorkTodoStatus
+type Status = AutomationRunStatus
 const statuses: Record<Status, [StatusKind, string, string]> = {
-  backlog: ["idle", "Backlog", "待处理"],
   queued: ["queued", "Queued", "排队中"],
   running: ["running", "Running", "运行中"],
-  review: ["needs-you", "Review", "待审核"],
-  done: ["done", "Done", "已完成"],
   completed: ["done", "Completed", "已完成"],
   failed: ["failed", "Failed", "失败"],
   cancelled: ["idle", "Cancelled", "已取消"],

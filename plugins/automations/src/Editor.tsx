@@ -2,58 +2,124 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
-import type {
-  Automation,
-  AutomationIsolation,
-  WorkTodoPriority,
-} from "@heph/protocol"
+import type { Automation, AutomationIsolation } from "@heph/protocol"
 import {
   Button,
   Dialog,
+  DropdownMenu,
   Field,
   Input,
   isImeCompositionKey,
+  SegmentedControl,
   Select,
+  Switch,
   Textarea,
 } from "@heph/ui"
-import { useState } from "react"
+import { ChevronDown, ChevronRight, LayoutGrid } from "lucide-react"
+import { useEffect, useState } from "react"
+import { type AutomationTemplate, templates } from "./templates.js"
 import { type Translate, translate } from "./view.js"
+import "./editor.css"
+
+type Action = "run_thread" | "enqueue_todo"
+type Preview = { valid: boolean; nextRunAt?: string | null; error?: string }
+const weekdays = "0 9 * * 1-5"
 
 function presets(t: Translate) {
   return [
-    { value: "", label: t("Manual", "手动") },
     { value: "0 * * * *", label: t("Hourly", "每小时") },
     { value: "0 9 * * *", label: t("Daily 9:00", "每天 9:00") },
-    { value: "0 9 * * 1-5", label: t("Weekdays 9:00", "工作日 9:00") },
-    { value: "custom", label: t("Custom Cron", "自定义 Cron") },
+    { value: weekdays, label: t("Weekdays 9:00", "工作日 9:00") },
   ]
 }
 
 export function scheduleLabel(item: Automation, t: Translate) {
-  const expr = item.scheduleKind === "manual" ? "" : item.cronExpr
-  return presets(t).find((p) => p.value === expr)?.label ?? expr
+  if (item.scheduleKind === "manual") return t("Manual", "手动")
+  return (
+    presets(t).find((p) => p.value === item.cronExpr)?.label ??
+    templates(t).find((p) => p.cronExpr === item.cronExpr)?.schedule ??
+    item.cronExpr
+  )
+}
+
+function usePreview(
+  ctx: HephClientContext,
+  cronExpr: string | undefined,
+  timezone: string,
+) {
+  const [preview, setPreview] = useState<
+    Preview & { cronExpr: string; timezone: string }
+  >()
+  useEffect(() => {
+    setPreview(undefined)
+    if (cronExpr === undefined) return
+    let cancelled = false
+    const timer = setTimeout(async () => {
+      try {
+        const result = await ctx.rpc.call<Preview>(
+          "automations.previewNextRun",
+          {
+            cronExpr,
+            ...(timezone && { timezone }),
+          },
+        )
+        if (!cancelled) setPreview({ ...result, cronExpr, timezone })
+      } catch (error) {
+        if (!cancelled)
+          setPreview({ cronExpr, timezone, valid: false, error: String(error) })
+      }
+    }, 180)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [ctx, cronExpr, timezone])
+  return preview &&
+    preview.cronExpr === cronExpr &&
+    preview.timezone === timezone
+    ? preview
+    : undefined
+}
+
+function nextLabel(iso: string, timezone: string, t: Translate) {
+  const timeZone = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone
+  const date = new Date(iso)
+  const locale = t("en", "zh-CN")
+  const day = date.toLocaleDateString(locale, {
+    timeZone,
+    month: "short",
+    day: "numeric",
+    weekday: "short",
+  })
+  const time = date.toLocaleTimeString(locale, {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  })
+  return [day, time, "·", timeZone].join(" ")
 }
 
 export function Editor({
   ctx,
   snapshot,
   workspace,
-  task = false,
   item,
+  template,
   close,
   saved,
 }: {
   ctx: HephClientContext
   snapshot: ReadonlyWorkbenchSnapshot
   workspace: string
-  task?: boolean
-  item?: Automation
+  item?: Automation & { action?: Action }
+  template?: AutomationTemplate
   close: () => void
   saved: () => void
 }) {
   const t = translate(snapshot)
-  const [name, setName] = useState(item?.name ?? "")
-  const [prompt, setPrompt] = useState(item?.prompt ?? "")
+  const [name, setName] = useState(item?.name ?? template?.name ?? "")
+  const [prompt, setPrompt] = useState(item?.prompt ?? template?.prompt ?? "")
   const [workspaceId, setWorkspace] = useState(
     item?.workspaceId ||
       workspace ||
@@ -69,58 +135,65 @@ export function Editor({
   const [isolation, setIsolation] = useState<AutomationIsolation>(
     item?.isolation ?? "worktree",
   )
-  const [priority, setPriority] = useState<WorkTodoPriority>("normal")
-  const options = presets(t)
-  const [custom, setCustom] = useState(item?.cronExpr ?? "")
-  const [preset, setPreset] = useState(
-    item?.scheduleKind === "cron"
-      ? (options.find((p) => p.value === item.cronExpr)?.value ?? "custom")
-      : "",
+  const [action, setAction] = useState<Action>(item?.action ?? "run_thread")
+  const [canEnqueue, setCanEnqueue] = useState(false)
+  useEffect(() => {
+    void ctx.rpc
+      .call<{ canEnqueueTodo: boolean }>("automations.capabilities", {})
+      .then((result) => setCanEnqueue(result.canEnqueueTodo))
+      .catch(() => setCanEnqueue(false))
+  }, [ctx])
+  const [trigger, setTrigger] = useState<Automation["scheduleKind"]>(
+    item?.scheduleKind ?? "cron",
   )
+  const scheduled = trigger === "cron"
+  const options = presets(t)
+  const [cron, setCron] = useState(
+    item?.cronExpr ?? template?.cronExpr ?? weekdays,
+  )
+  const isCustom = (expr: string) => !options.some((p) => p.value === expr)
+  const [custom, setCustom] = useState(isCustom(cron))
+  const [advanced, setAdvanced] = useState(false)
   const [zone, setZone] = useState(item?.timezone ?? "")
   const [precheck, setPrecheck] = useState(item?.precheckCmd ?? "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
-  const cronExpr = preset === "custom" ? custom.trim() : preset
+  const preview = usePreview(
+    ctx,
+    scheduled ? cron.trim() : undefined,
+    zone.trim(),
+  )
   const valid = !!(
     name.trim() &&
     prompt.trim() &&
     agents.some((a) => a.id === agentProfileId) &&
-    (!preset || cronExpr)
+    (!scheduled || (cron.trim() && preview?.valid))
   )
+
   async function submit() {
     if (!valid || busy) return
     setBusy(true)
     setError("")
-    const base = { agentProfileId, isolation, prompt: prompt.trim() }
+    const empty = item ? null : undefined
+    const patch = {
+      agentProfileId,
+      isolation,
+      prompt: prompt.trim(),
+      name: name.trim(),
+      ...(canEnqueue && { action }),
+      scheduleKind: trigger,
+      cronExpr: scheduled ? cron.trim() : empty,
+      timezone: (scheduled && zone.trim()) || empty,
+      precheckCmd: precheck.trim() || empty,
+    }
     try {
-      if (task) {
-        await ctx.rpc.call("todos.create", {
-          ...base,
-          title: name.trim(),
+      if (item) await ctx.rpc.call("automations.update", { id: item.id, patch })
+      else
+        await ctx.rpc.call("automations.create", {
+          ...patch,
           workspaceId,
-          priority,
-          status: "backlog",
+          enabled: true,
         })
-      } else {
-        const empty = item ? null : undefined
-        const patch = {
-          ...base,
-          name: name.trim(),
-          scheduleKind: preset ? "cron" : "manual",
-          cronExpr: cronExpr || empty,
-          timezone: (preset && zone.trim()) || empty,
-          precheckCmd: precheck.trim() || empty,
-        }
-        if (item)
-          await ctx.rpc.call("automations.update", { id: item.id, patch })
-        else
-          await ctx.rpc.call("automations.create", {
-            ...patch,
-            workspaceId,
-            enabled: true,
-          })
-      }
       saved()
       close()
     } catch (e) {
@@ -128,25 +201,31 @@ export function Editor({
       setBusy(false)
     }
   }
-  const title = task
-    ? t("New task", "新建任务")
-    : item
-      ? t("Edit automation", "编辑自动化")
-      : t("New automation", "新建自动化")
-  const project = t("Workspace", "工作区")
-  const agentLabel = t("Agent", "智能体")
-  const mode = t("Isolation", "隔离方式")
-  const choice = task ? t("Priority", "优先级") : t("Schedule", "计划")
+
+  const isolated = t("Isolated worktree", "隔离工作树")
+  const actionLabel = t("Action", "操作")
+  const triggerLabel = t("Trigger", "触发方式")
+  const templateLabel = t("Templates", "模板")
   return (
     <Dialog
       open
-      title={title}
+      size="lg"
+      title={
+        item
+          ? t("Edit automation", "编辑自动化")
+          : t("New automation", "新建自动化")
+      }
       onClose={() => {
         if (!busy) close()
       }}
       closeLabel={t("Close", "关闭")}
       footer={
         <>
+          {error && (
+            <p className="ha-save-error" role="alert">
+              {error}
+            </p>
+          )}
           <Button onClick={close} disabled={busy}>
             {t("Cancel", "取消")}
           </Button>
@@ -164,28 +243,81 @@ export function Editor({
       <div
         className="ha-editor"
         onKeyDownCapture={(event) => {
-          if (isImeCompositionKey(event)) event.stopPropagation()
+          if (isImeCompositionKey(event)) {
+            event.stopPropagation()
+            return
+          }
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+            event.preventDefault()
+            if (!event.repeat) void submit()
+          }
         }}
       >
-        <Field label={task ? t("Title", "标题") : t("Name", "名称")}>
-          <Input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            onEnter={submit}
-          />
-        </Field>
-        <Field label={t("Prompt", "提示词")}>
-          <Textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-          />
-        </Field>
-        <div className="ha-grid">
-          <div>
-            {project}
+        <div className="ha-author">
+          <div className="ha-title-strip">
+            <Input
+              aria-label={t("Name", "名称")}
+              placeholder={t("Automation name…", "自动化名称…")}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+            <DropdownMenu
+              align="right"
+              triggerClassName="ha-template-picker"
+              ariaLabel={templateLabel}
+              trigger={
+                <>
+                  <LayoutGrid size={13} aria-hidden />
+                  {templateLabel}
+                  <ChevronDown size={12} aria-hidden />
+                </>
+              }
+              items={templates(t).map(({ icon: Icon, ...choice }) => ({
+                id: choice.cronExpr,
+                label: choice.name,
+                icon: <Icon size={15} aria-hidden />,
+                onSelect: () => {
+                  setName(choice.name)
+                  setPrompt(choice.prompt)
+                  setTrigger("cron")
+                  setCron(choice.cronExpr)
+                  setCustom(isCustom(choice.cronExpr))
+                },
+              }))}
+            />
+          </div>
+          <div className="ha-composer">
+            <Textarea
+              aria-label={t("Prompt", "提示词")}
+              value={prompt}
+              placeholder={t(
+                "What should the agent do?",
+                "希望智能体完成什么任务？",
+              )}
+              onChange={(event) => setPrompt(event.target.value)}
+            />
+            <div className="ha-tray">
+              <Select
+                ariaLabel={t("Agent", "智能体")}
+                size="sm"
+                variant="subtle"
+                value={agentProfileId ?? ""}
+                placeholder={t("Choose agent", "选择智能体")}
+                options={agents.map((a) => ({ value: a.id, label: a.name }))}
+                onChange={setAgent}
+              />
+              <span>{t("⌘↵ to save", "⌘↵ 保存")}</span>
+            </div>
+          </div>
+        </div>
+        <aside className="ha-settings">
+          <section>
+            <h3>{t("Target", "目标")}</h3>
             <Select
-              ariaLabel={project}
+              size="sm"
+              ariaLabel={t("Workspace", "工作区")}
               disabled={!!item}
+              placeholder={t("Choose workspace", "选择工作区")}
               value={workspaceId}
               options={snapshot.workspaces.map((w) => ({
                 value: w.id,
@@ -196,85 +328,138 @@ export function Editor({
                 setAgent(undefined)
               }}
             />
-          </div>
-          <div>
-            {agentLabel}
-            <Select
-              ariaLabel={agentLabel}
-              value={agentProfileId ?? ""}
-              placeholder={t("Choose agent", "选择智能体")}
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
-              onChange={setAgent}
-            />
-          </div>
-          <div>
-            {mode}
-            <Select<AutomationIsolation>
-              ariaLabel={mode}
-              value={isolation}
-              options={[
-                { value: "worktree", label: t("Worktree", "工作树") },
-                { value: "shared", label: t("Shared", "共享") },
-              ]}
-              onChange={setIsolation}
-            />
-          </div>
-          <div>
-            {choice}
-            {task ? (
-              <Select<WorkTodoPriority>
-                ariaLabel={choice}
-                value={priority}
+            <div className="ha-isolation">
+              {isolated}
+              <Switch
+                size="sm"
+                checked={isolation === "worktree"}
+                ariaLabel={isolated}
+                onChange={(on) => setIsolation(on ? "worktree" : "shared")}
+              />
+            </div>
+          </section>
+          {canEnqueue && (
+            <section>
+              <h3>{actionLabel}</h3>
+              <SegmentedControl<Action>
+                ariaLabel={actionLabel}
+                value={action}
+                onChange={setAction}
                 options={[
-                  { value: "low", label: t("Low", "低") },
-                  { value: "normal", label: t("Normal", "普通") },
-                  { value: "high", label: t("High", "高") },
+                  { value: "run_thread", label: t("Run thread", "运行会话") },
+                  {
+                    value: "enqueue_todo",
+                    label: t("Enqueue task", "加入任务队列"),
+                  },
                 ]}
-                onChange={setPriority}
               />
-            ) : (
-              <Select
-                ariaLabel={choice}
-                value={preset}
-                options={options}
-                onChange={setPreset}
-              />
-            )}
-          </div>
-        </div>
-        {!task && (
-          <>
-            {preset === "custom" && (
-              <Field label={t("Cron expression", "Cron 表达式")}>
-                <Input
-                  placeholder="0 9 * * 1-5"
-                  value={custom}
-                  onChange={(e) => setCustom(e.target.value)}
-                />
-              </Field>
-            )}
-            {preset && (
-              <Field label={t("Time zone", "时区")}>
-                <Input
-                  placeholder={t("Daemon default", "守护进程默认时区")}
-                  value={zone}
-                  onChange={(e) => setZone(e.target.value)}
-                />
-              </Field>
-            )}
-            <Field label={t("Precheck command", "预检命令")}>
-              <Input
-                value={precheck}
-                placeholder={t(
-                  "Optional · Scheduled runs only",
-                  "可选 · 仅定时运行时执行",
+            </section>
+          )}
+          <section>
+            <h3>{triggerLabel}</h3>
+            <SegmentedControl<Automation["scheduleKind"]>
+              ariaLabel={triggerLabel}
+              value={trigger}
+              onChange={setTrigger}
+              options={[
+                { value: "cron", label: t("Schedule", "定时") },
+                { value: "manual", label: t("Manual", "手动") },
+              ]}
+            />
+            {scheduled && (
+              <>
+                <div className="ha-presets">
+                  {options.map(({ value, label }) => (
+                    <button
+                      type="button"
+                      key={value}
+                      aria-pressed={!custom && cron === value}
+                      onClick={() => {
+                        setCron(value)
+                        setCustom(false)
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    aria-pressed={custom}
+                    onClick={() => setCustom(true)}
+                  >
+                    {t("Custom", "自定义")}
+                  </button>
+                </div>
+                {custom && (
+                  <Input
+                    size="sm"
+                    aria-label={t("Cron expression", "Cron 表达式")}
+                    placeholder={weekdays}
+                    value={cron}
+                    error={preview?.valid === false}
+                    onChange={(event) => setCron(event.target.value)}
+                  />
                 )}
-                onChange={(e) => setPrecheck(e.target.value)}
-              />
-            </Field>
-          </>
-        )}
-        {error && <p role="alert">{error}</p>}
+                <div className="ha-preview" aria-live="polite">
+                  {preview?.valid === false ? (
+                    <span role="alert">
+                      {t(
+                        preview.error || "Invalid cron expression",
+                        preview.error?.includes("timezone")
+                          ? "无效的时区"
+                          : "无法计算下次运行时间，请检查 Cron 表达式。",
+                      )}
+                    </span>
+                  ) : preview?.nextRunAt ? (
+                    <>
+                      {t("Next run: ", "下次运行：")}
+                      {nextLabel(preview.nextRunAt, zone.trim(), t)}
+                    </>
+                  ) : (
+                    t("Checking schedule…", "正在检查计划…")
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+          <section>
+            <button
+              type="button"
+              className="ha-advanced"
+              aria-expanded={advanced}
+              onClick={() => setAdvanced(!advanced)}
+            >
+              {advanced ? (
+                <ChevronDown size={14} aria-hidden />
+              ) : (
+                <ChevronRight size={14} aria-hidden />
+              )}
+              {t("Advanced", "高级选项")}
+            </button>
+            {advanced && (
+              <>
+                <Field label={t("Precheck command", "预检命令")}>
+                  <Input
+                    size="sm"
+                    value={precheck}
+                    placeholder={t("Scheduled runs only", "仅用于定时运行")}
+                    onChange={(event) => setPrecheck(event.target.value)}
+                  />
+                </Field>
+                {scheduled && (
+                  <Field label={t("Timezone", "时区")}>
+                    <Input
+                      size="sm"
+                      value={zone}
+                      placeholder={t("Daemon default", "守护进程默认时区")}
+                      onChange={(event) => setZone(event.target.value)}
+                    />
+                  </Field>
+                )}
+              </>
+            )}
+          </section>
+        </aside>
       </div>
     </Dialog>
   )

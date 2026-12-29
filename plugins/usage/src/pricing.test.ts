@@ -1,5 +1,11 @@
 import { expect, it } from "vitest"
-import { buildHeatmapDays, cacheHitRate, estimateCostUsd } from "./pricing.js"
+import {
+  buildHeatmapDays,
+  cacheHitRate,
+  estimateCostUsd,
+  normalizeModelId,
+  rollUpCosts,
+} from "./pricing.js"
 
 it.each([
   ["claude-code", "claude-opus-4-1", 110.25],
@@ -44,8 +50,7 @@ it("aligns UTC weeks and ranks active days independently of blank cells and outl
   const days = buildHeatmapDays(
     [1, 2, 3, 10000].map((outputTokens, i) => ({
       date: `2026-12-2${1 + i}`,
-      inputTokens: 1,
-      outputTokens,
+      totalTokens: outputTokens + 1,
       turnCount: 1,
     })),
     12,
@@ -56,4 +61,41 @@ it("aligns UTC weeks and ranks active days independently of blank cells and outl
   expect(days.at(-1)?.date).toBe("2026-12-27")
   expect(days.slice(-7).map((d) => d.level)).toEqual([1, 2, 3, 4, 0, 0, 0])
   expect(days.at(-4)?.totalTokens).toBe(10001)
+})
+
+it.each([
+  [null, "unknown"],
+  ["  ", "unknown"],
+  [" anthropic/claude-sonnet-4-5-20250929-thinking[1m] ", "claude-sonnet-4-5"],
+  ["openai/gpt-5.4-2025-05-14-xhigh", "gpt-5.4"],
+  ["claude-opus-4-6-v1:0:extended[200k]", "claude-opus-4-6"],
+  ["gemini-2.5-pro:thinking-high", "gemini-2.5-pro"],
+  ["mistral-medium", "mistral-medium"],
+  ["o3-low", "o3"],
+])("normalizes %s for pricing", (raw, key) =>
+  expect(normalizeModelId(raw)).toBe(key),
+)
+
+it("rolls model rates across both providers and projects", () => {
+  const bucket = {
+    workspaceId: "one",
+    providerId: "antigravity",
+    modelId: "gpt-5.4",
+    inputTokens: 1e6,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 1e6,
+    turnCount: 1,
+  }
+  const costs = rollUpCosts([
+    bucket,
+    { ...bucket, modelId: "claude-sonnet-4-5-thinking" },
+    { ...bucket, workspaceId: "two" },
+    { ...bucket, providerId: "codex" },
+  ])
+  expect(costs.total).toBe(10.5)
+  expect(costs.agents.get("antigravity")).toBe(8)
+  expect(costs.projects.get("one")).toBe(8)
+  expect(costs.models.get("gpt-5.4")).toBe(7.5)
 })

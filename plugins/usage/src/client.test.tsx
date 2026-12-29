@@ -24,14 +24,10 @@ const summary: UsageSummary = {
   daily,
   heatmap: buildHeatmapDays(daily, 12, new Date("2026-12-27")),
   byWorkspace: [{ ...priced, ...project }],
-  byAgent: [
-    {
-      ...priced,
-      agentProfileId: "a",
-      agentName: "Atlas",
-      providerId: "openai",
-      modelId: "o3",
-    },
+  byAgent: [{ ...priced, providerId: "antigravity" }],
+  byModel: [
+    { ...priced, modelId: "gpt-5.4" },
+    { ...priced, modelId: "unknown" },
   ],
   topThreads: [
     {
@@ -54,7 +50,6 @@ afterEach(async () => {
 
 async function mount(locale = "en", call = vi.fn().mockResolvedValue(summary)) {
   const slots = {} as UiSlotRegistry
-  const openThread = vi.fn()
   const snapshot = { locale, workspaces: [{ id: "p", name: "Bench" }] }
   register({
     ui: {
@@ -63,7 +58,6 @@ async function mount(locale = "en", call = vi.fn().mockResolvedValue(summary)) {
     },
     runtime: { react, reactDOMClient },
     workbench: { getSnapshot: () => snapshot, subscribe: () => () => {} },
-    nav: { openThread },
     rpc: { call },
   } as unknown as HephClientContext)
   const button = document.body.appendChild(document.createElement("button"))
@@ -81,11 +75,11 @@ async function mount(locale = "en", call = vi.fn().mockResolvedValue(summary)) {
       ),
     )
   })
-  return { slots, call, openThread, select }
+  return { slots, call, select }
 }
 
 it("opens the registered dashboard, renders metrics, charts and navigable breakdowns", async () => {
-  const { slots, openThread, select } = await mount()
+  const { slots, select } = await mount()
   expect(slots.sidebarItem.mainViewId).toBe("heph.usage.dashboard")
   expect(slots.mainView.id).toBe(slots.sidebarItem.mainViewId)
   expect(slots.command.id).toBe("heph.usage.open")
@@ -113,10 +107,16 @@ it("opens the registered dashboard, renders metrics, charts and navigable breakd
   fireEvent.pointerOver(grid.querySelector('rect[data-level="4"]') as Element)
   within(screen.getByRole("tooltip")).getByText("2026-12-27 UTC")
   fireEvent.click(screen.getByRole("tab", { name: "By Agent" }))
-  screen.getByText("Atlas")
-  fireEvent.click(screen.getByRole("tab", { name: "Top Threads" }))
-  fireEvent.click(screen.getByRole("button", { name: "Optimize queries" }))
-  expect(openThread).toHaveBeenCalledWith("c", "t")
+  screen.getByRole("rowheader", { name: "Antigravity" })
+  const table = within(screen.getByRole("table"))
+  table.getByText("250,000")
+  table.getByText("$3.25")
+  fireEvent.click(screen.getByRole("tab", { name: "By Model" }))
+  table.getByText("gpt-5.4")
+  table.getByText("Unknown")
+  fireEvent.click(screen.getByRole("tab", { name: "By Project" }))
+  table.getByText("Bench")
+  expect(screen.queryByRole("tab", { name: "Top Threads" })).toBeNull()
 })
 
 it("reloads the selected range and project and retries a failure", async () => {
@@ -158,6 +158,7 @@ it("renders empty Chinese data without fabricating activity", async () => {
       daily: [],
       heatmap: buildHeatmapDays([]),
       byAgent: [],
+      byModel: [],
       byWorkspace: [],
       topThreads: [],
     }),
@@ -171,4 +172,11 @@ it("renders empty Chinese data without fabricating activity", async () => {
     "所选时段暂无数据",
   ])
     screen.getByText(value)
+})
+
+it("localizes the breakdown tabs and missing model", async () => {
+  await mount("zh-CN")
+  for (const name of ["按项目", "按智能体", "按模型"])
+    fireEvent.click(screen.getByRole("tab", { name }))
+  screen.getByText("未知模型")
 })

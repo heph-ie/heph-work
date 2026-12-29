@@ -13,15 +13,6 @@ import register from "./client.js"
 
 const target = { workspaceId: "project", agentProfileId: "agent" }
 const thread = { channelId: "channel", threadId: "thread" }
-const task = {
-  ...target,
-  id: "todo",
-  title: "Triage",
-  prompt: "Check issues",
-  isolation: "worktree",
-  priority: "normal",
-  status: "backlog",
-}
 const automation = {
   ...target,
   id: "daily",
@@ -38,7 +29,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function fixture(view: "tasks" | "schedules", locale = "en") {
+async function fixture(locale = "en") {
   const slots: {
     sidebarItem: SidebarItemSpec[]
     mainView: MainViewSpec[]
@@ -51,11 +42,11 @@ async function fixture(view: "tasks" | "schedules", locale = "en") {
     agents: [{ id: "agent", workspaceId: "project", name: "Casey" }],
   }
   const responses: Record<string, unknown> = {
-    "todos.list": [],
-    "todos.queueConfig": { autoRun: false, maxConcurrent: 2 },
-    "todos.create": task,
-    "todos.start": { ...task, ...thread, status: "running" },
-    "todos.update": { ...task, ...thread, status: "done" },
+    "automations.capabilities": { canEnqueueTodo: false },
+    "automations.previewNextRun": {
+      valid: true,
+      nextRunAt: "2030-01-01T09:00:00Z",
+    },
     "automations.list": [],
     "automations.create": automation,
     "automations.update": { ...automation, enabled: false },
@@ -87,7 +78,7 @@ async function fixture(view: "tasks" | "schedules", locale = "en") {
   } as unknown as HephClientContext)
   async function mount() {
     const spec = slots.mainView.find(
-      (item) => item.id === `heph.automations.${view}`,
+      (item) => item.id === "heph.automations.schedules",
     )
     if (!spec) throw new Error("Missing main view")
     const container = document.body.appendChild(document.createElement("div"))
@@ -110,95 +101,135 @@ function fill(label: string, value: string) {
   return field
 }
 
-it("registers both ordered views and three commands", async () => {
-  const { slots } = await fixture("tasks")
-  expect(slots.sidebarItem).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        mainViewId: "heph.automations.tasks",
-        order: 20,
-      }),
-      expect.objectContaining({
-        mainViewId: "heph.automations.schedules",
-        order: 21,
-      }),
-    ]),
-  )
-  expect(slots.command).toHaveLength(3)
-  expect(new Set(slots.command.map((entry) => entry.id)).size).toBe(3)
+function tab(name: string) {
+  fireEvent.click(screen.getByRole("tab", { name }))
+}
+
+it("registers only the Automations sidebar, view and commands", async () => {
+  const { slots } = await fixture()
+  const id = "heph.automations.schedules"
+  expect(slots.sidebarItem).toEqual([
+    expect.objectContaining({ id, mainViewId: id, order: 21 }),
+  ])
+  expect(slots.mainView.map((v) => v.id)).toEqual([id])
+  expect(slots.command.map((c) => c.id)).toEqual([`${id}.open`, `${id}.new`])
 })
 
-it("creates and starts a worktree task, guarding IME keystrokes in both fields", async () => {
-  const { mount, call, responses } = await fixture("tasks")
+it("offers four starters and opens a prefilled split editor with live preview", async () => {
+  const { mount, call, responses } = await fixture()
+  responses["automations.capabilities"] = { canEnqueueTodo: true }
   await mount()
-  click("New task")
-  const fields = [fill("Title", task.title), fill("Prompt", task.prompt)]
+  expect(document.querySelectorAll(".ha-card")).toHaveLength(4)
+  fireEvent.click(screen.getByRole("button", { name: /Flaky Test Sweep/ }))
+  const dialog = screen.getByRole("dialog")
+  expect(dialog.querySelector(".ha-editor > .ha-author")).toBeTruthy()
+  expect(dialog.querySelector(".ha-editor > .ha-settings")).toBeTruthy()
+  screen.getByDisplayValue("Flaky Test Sweep")
+  screen.getByDisplayValue(/CI logs/)
+  expect(screen.queryByText("Precheck command")).toBeNull()
+  click("Advanced")
+  screen.getByRole("textbox", { name: "Precheck command" })
+  await screen.findByText(/Next run: .*·/)
+  expect(call).toHaveBeenCalledWith(
+    "automations.previewNextRun",
+    expect.objectContaining({ cronExpr: "0 8 * * 1" }),
+  )
+  tab("Enqueue task")
+  click("Create")
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "automations.create",
+      expect.objectContaining({
+        action: "enqueue_todo",
+        cronExpr: "0 8 * * 1",
+      }),
+    ),
+  )
+})
+
+it("applies a template in place and blocks invalid schedules", async () => {
+  const { mount, responses } = await fixture()
+  await mount()
+  click("Blank automation")
+  click("Templates")
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Dependency Health Check" }),
+  )
+  screen.getByDisplayValue("Dependency Health Check")
+  screen.getByDisplayValue(/lockfiles/)
+  await screen.findByText(/Next run: .*·/)
+  expect(screen.queryByRole("tab", { name: "Enqueue task" })).toBeNull()
+  responses["automations.previewNextRun"] = {
+    valid: false,
+    error: "Invalid cron expression",
+  }
+  fireEvent.change(screen.getByDisplayValue("0 10 * * 1"), {
+    target: { value: "bad" },
+  })
+  await screen.findByRole("alert")
+  expect(
+    (screen.getByRole("button", { name: "Create" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true)
+})
+
+it("guards title and prompt shortcuts during IME composition", async () => {
+  const { mount, call } = await fixture()
+  await mount()
+  click("New automation")
+  tab("Manual")
+  const fields = [fill("Name", "测试"), fill("Prompt", "详情")]
   const listener = vi.fn()
   document.addEventListener("keydown", listener)
   try {
     for (const field of fields) {
-      fireEvent.keyDown(field, { key: "Enter", isComposing: true })
-      fireEvent.keyDown(field, { key: "Enter", keyCode: 229 })
+      fireEvent.keyDown(field, {
+        key: "Enter",
+        metaKey: true,
+        isComposing: true,
+      })
+      fireEvent.keyDown(field, { key: "Enter", metaKey: true, keyCode: 229 })
       fireEvent.keyDown(field, { key: "Process" })
     }
     expect(listener).not.toHaveBeenCalled()
-    expect(call).not.toHaveBeenCalledWith("todos.create", expect.anything())
+    expect(call).not.toHaveBeenCalledWith(
+      "automations.create",
+      expect.anything(),
+    )
   } finally {
     document.removeEventListener("keydown", listener)
   }
-  responses["todos.list"] = [task]
-  click("Create")
-  await screen.findByText(task.title)
-  expect(call).toHaveBeenCalledWith(
-    "todos.create",
-    expect.objectContaining({
-      ...target,
-      title: task.title,
-      prompt: task.prompt,
-      isolation: "worktree",
-      priority: "normal",
-    }),
+
+  fireEvent.keyDown(fields[1], { key: "Enter", metaKey: true })
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("automations.create", expect.anything()),
   )
-  responses["todos.list"] = [responses["todos.start"]]
-  click("Run")
-  await screen.findByRole("button", { name: "Open thread" })
-  expect(call).toHaveBeenCalledWith("todos.start", { id: task.id })
-  expect(screen.queryByRole("button", { name: "Run" })).toBeNull()
 })
 
-it("opens a review thread, marks it done and requires dialog confirmation to delete", async () => {
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
-  const { mount, call, responses, openThread, invoke } = await fixture("tasks")
-  responses["todos.list"] = [{ ...task, ...thread, status: "review" }]
+it("filters paused rules and confirms deletion in a dialog", async () => {
+  const { mount, responses, call } = await fixture()
+  responses["automations.list"] = [
+    automation,
+    { ...automation, id: "paused", name: "Weekly", enabled: false },
+  ]
   await mount()
-  click("Open thread")
-  await waitFor(() =>
-    expect(openThread).toHaveBeenCalledWith("channel", "thread"),
-  )
-  expect(invoke).toHaveBeenCalledWith("workbench.hydrate")
-  responses["todos.list"] = [responses["todos.update"]]
-  click("Mark done")
-  await waitFor(() =>
-    expect(screen.queryByRole("button", { name: "Mark done" })).toBeNull(),
-  )
-  expect(call).toHaveBeenCalledWith("todos.update", {
-    id: task.id,
-    patch: expect.objectContaining({ status: "done" }),
-  })
+  tab("Paused")
+  expect(screen.queryByText(automation.name)).toBeNull()
   click("Delete")
-  const dialog = screen.getByRole("dialog")
-  expect(call).not.toHaveBeenCalledWith("todos.delete", { id: task.id })
-  responses["todos.list"] = []
-  fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }))
-  await waitFor(() => expect(screen.queryByText(task.title)).toBeNull())
-  expect(call).toHaveBeenCalledWith("todos.delete", { id: task.id })
-  expect(confirm).not.toHaveBeenCalled()
+  expect(call).not.toHaveBeenCalledWith("automations.delete", expect.anything())
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }),
+  )
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("automations.delete", { id: "paused" }),
+  )
 })
 
 it("creates a manual automation, disables it and runs it on demand", async () => {
-  const { mount, call, responses } = await fixture("schedules")
+  const { mount, call, responses } = await fixture()
   await mount()
   click("New automation")
+  tab("Manual")
   fill("Name", automation.name)
   fill("Prompt", automation.prompt)
   responses["automations.list"] = [automation]
@@ -230,7 +261,7 @@ it("creates a manual automation, disables it and runs it on demand", async () =>
 })
 
 it("shows skipped prechecks and navigates to completed runs in history", async () => {
-  const { mount, call, responses, openThread } = await fixture("schedules")
+  const { mount, call, responses, openThread } = await fixture()
   responses["automations.list"] = [automation]
   const run = { automationId: automation.id, startedAt: "2026-12-01T12:00:00Z" }
   responses["automations.listRuns"] = [
@@ -256,24 +287,14 @@ it("shows skipped prechecks and navigates to completed runs in history", async (
   )
 })
 
-it("saves auto-run without overriding the concurrency limit", async () => {
-  const { mount, call, responses } = await fixture("tasks")
-  await mount()
-  responses["todos.queueConfig"] = { autoRun: true, maxConcurrent: 2 }
-  fireEvent.click(
-    screen.getByRole("switch", { name: "Auto-run", checked: false }),
-  )
-  await screen.findByRole("switch", { checked: true })
-  expect(call).toHaveBeenCalledWith("todos.queueConfig", { autoRun: true })
-})
-
 it("edits an automation using the hourly schedule preset", async () => {
-  const { mount, responses, call } = await fixture("schedules")
+  const { mount, responses, call } = await fixture()
   responses["automations.list"] = [automation]
   await mount()
   click("Edit")
-  fireEvent.click(screen.getByRole("combobox", { name: "Schedule" }))
-  fireEvent.click(screen.getByRole("option", { name: "Hourly" }))
+  tab("Schedule")
+  click("Hourly")
+  await screen.findByText(/Next run: .*·/)
   click("Save")
   await waitFor(() =>
     expect(call).toHaveBeenCalledWith("automations.update", {
@@ -286,13 +307,15 @@ it("edits an automation using the hourly schedule preset", async () => {
   )
 })
 
-it("opens the task editor from the Chinese palette before the view has mounted", async () => {
-  const { slots, mount } = await fixture("tasks", "zh-CN")
+it("opens the automation editor from the Chinese palette before the view has mounted", async () => {
+  const { slots, mount } = await fixture("zh-CN")
   const button = document.createElement("button")
   const navigate = vi.fn()
   button.addEventListener("click", navigate)
-  const item = slots.sidebarItem.find((entry) => entry.getLabel?.() === "任务")
-  const command = slots.command.find((entry) => entry.label === "新建任务")
+  const item = slots.sidebarItem.find(
+    (entry) => entry.getLabel?.() === "自动化",
+  )
+  const command = slots.command.find((entry) => entry.label === "新建自动化")
   expect(command).toBeDefined()
   await act(async () => {
     const unmount = item?.iconMount?.(button)
@@ -304,27 +327,5 @@ it("opens the task editor from the Chinese palette before the view has mounted",
     }
   })
   await mount()
-  screen.getByRole("dialog", { name: "新建任务" })
-})
-
-it("filters the task list by status and retries failed tasks", async () => {
-  const { mount, responses, call } = await fixture("tasks")
-  const failed = {
-    ...task,
-    id: "retry",
-    status: "failed",
-    title: "Update docs",
-  }
-  responses["todos.list"] = [task, failed]
-  await mount()
-  click("Backlog")
-  screen.getByText(task.title)
-  expect(screen.queryByText(failed.title)).toBeNull()
-  click("All")
-  const row = screen.getByText(failed.title).closest("article")
-  if (!row) throw new Error("Missing failed task")
-  fireEvent.click(within(row).getByRole("button", { name: "Run" }))
-  await waitFor(() =>
-    expect(call).toHaveBeenCalledWith("todos.start", { id: "retry" }),
-  )
+  screen.getByRole("dialog", { name: "新建自动化" })
 })

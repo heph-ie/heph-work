@@ -8,13 +8,6 @@ import { afterEach, expect, it, vi } from "vitest"
 import host from "./host.js"
 import { precheck } from "./schedule.js"
 
-const task = {
-  title: "Review",
-  prompt: "Read the changes",
-  workspaceId: "w",
-  agentProfileId: "a",
-  isolation: "worktree",
-}
 const automation = {
   name: "Triage",
   prompt: "Find bugs",
@@ -34,27 +27,24 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function setup() {
+async function setup(available = true, stored: Record<string, string> = {}) {
+  const createTodo = vi.fn(async () => ({ id: "task" }))
   const methods = new Map<string, RpcMethodSpec>()
   let hook: GateHook
   let count = 0
-  const tasks: Row[] = [],
-    runs: Row[] = [],
+  const runs: Row[] = [],
     items: Row[] = []
   const turns = new Map<string, string>()
   const writeJson = vi.fn()
   const dispatch = vi.fn(
     async (method: string, input: Record<string, unknown> = {}) => {
+      if (method === "todos.create") return createTodo()
       if (method === "workspace.resolveRoot") return { rootPath: process.cwd() }
       if (method === "channels.postHumanMessage") return {}
       if (method === "turn.listByThread")
         return [{ status: turns.get(String(input.threadId)) }]
       if (!method.includes(".store.")) return { id: String(++count) }
-      const rows = method.startsWith("todos.")
-        ? tasks
-        : method.includes("Run")
-          ? runs
-          : items
+      const rows = method.includes("Run") ? runs : items
       const index = rows.findIndex((r) => r.id === input.id)
       switch (method.split(".").at(-1)) {
         case "get":
@@ -100,6 +90,7 @@ async function setup() {
   const close = await host({
     rpc: {
       dispatch,
+      has: (method: string) => available && method === "todos.create",
       register: (spec: RpcMethodSpec) => methods.set(spec.method, spec),
     },
     gates: {
@@ -108,7 +99,7 @@ async function setup() {
         return () => {}
       },
     },
-    storage: { readJson: () => undefined, writeJson },
+    storage: { readJson: () => stored, writeJson },
     logger: vi.fn(),
   } as unknown as HephHostContext)
   cleanups.add(close)
@@ -116,7 +107,18 @@ async function setup() {
     (await methods.get(method)?.handler(input)) as Row
   const emit = (threadId: unknown, type: string, status?: string) =>
     hook({ type, payload: { turn: { threadId, status } } } as StoreDomainEvent)
-  return { call, emit, close, dispatch, turns, tasks, items, runs, writeJson }
+  return {
+    createTodo,
+    call,
+    emit,
+    close,
+    dispatch,
+    turns,
+    methods,
+    items,
+    runs,
+    writeJson,
+  }
 }
 
 it("validates cron and timezone, computes the next occurrence, disarms and cleans up", async () => {
@@ -207,48 +209,122 @@ it("manual override bypasses the precheck, persists the launch, and preserves la
   })
   expect(items[0].lastStatus).toBe("failed")
 })
-it("claims a worktree task once and reconciles missed completion through the daemon", async () => {
+it("only registers automation methods and previews validated Croner occurrences", async () => {
   vi.useFakeTimers()
-  const { call, dispatch, tasks, turns } = await setup()
-  const { id } = await call("todos.create", task)
-  const [first, second] = await Promise.allSettled([
-    call("todos.start", { id }),
-    call("todos.start", { id }),
-  ])
-  expect(first.status).toBe("fulfilled")
-  expect(second.status).toBe("rejected")
-  expect(tasks[0].worktreeId).toBeTruthy()
-  expect(dispatch).toHaveBeenCalledWith("worktree.create", {
-    threadId: tasks[0].threadId,
-    workspaceId: "w",
-    repoPath: process.cwd(),
+  vi.setSystemTime(new Date("2026-12-01T01:00:00Z"))
+  const { call, methods, dispatch } = await setup()
+  expect(
+    [...methods.keys()].every((key) => key.startsWith("automations.")),
+  ).toBe(true)
+  expect(await call("automations.capabilities")).toEqual({
+    canEnqueueTodo: true,
   })
-  turns.set(String(tasks[0].threadId), "completed")
-  await vi.advanceTimersByTimeAsync(3000)
-  expect(tasks[0].status).toBe("review")
+  expect(
+    await call("automations.previewNextRun", {
+      cronExpr: "0 9 * * *",
+      timezone: "Asia/Tokyo",
+    }),
+  ).toEqual({ valid: true, nextRunAt: "2026-12-02T00:00:00.000Z" })
+  for (const input of [
+    { cronExpr: "oops" },
+    { cronExpr: "0 9 * * *", timezone: "Bad/Zone" },
+  ])
+    expect(await call("automations.previewNextRun", input)).toMatchObject({
+      valid: false,
+      error: expect.any(String),
+    })
+  expect(dispatch.mock.calls.some(([m]) => m.startsWith("todos."))).toBe(false)
 })
-it("caps concurrent auto-runs and refills the queue on terminal events", async () => {
-  const { call, tasks, emit, writeJson } = await setup()
-  await call("todos.queueConfig", { autoRun: true })
-  expect(writeJson).toHaveBeenCalledWith("queue", {
-    autoRun: true,
-    maxConcurrent: 2,
+it("persists enqueue separately, schedules a backlog task and clears the override on deletion", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-12-01T01:00:59Z"))
+  const { call, dispatch, runs, items, writeJson } = await setup()
+  const { id } = await call("automations.create", {
+    ...automation,
+    action: "enqueue_todo",
   })
-  await Promise.all(Array.from({ length: 5 }, () => call("todos.create", task)))
-  await vi.waitFor(() =>
-    expect(tasks.filter((t) => t.threadId)).toHaveLength(2),
-  )
-  await emit(tasks[0].threadId, "turn.completed", "completed")
-  await emit(tasks[1].threadId, "turn.completed", "failed")
-  await vi.waitFor(() =>
-    expect(tasks.filter((t) => t.threadId)).toHaveLength(4),
-  )
-  await emit(tasks[2].threadId, "turn.cancelled")
-  expect(tasks.map((t) => t.status)).toEqual([
-    "review",
-    "failed",
-    "cancelled",
-    "running",
-    "running",
+  expect(items[0]).not.toHaveProperty("action")
+  expect(writeJson).toHaveBeenCalledWith("automation-actions", {
+    [id]: "enqueue_todo",
+  })
+  await call("automations.update", { id, patch: { name: "Review" } })
+  expect(await call("automations.list")).toMatchObject([
+    { id, action: "enqueue_todo" },
   ])
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(dispatch).toHaveBeenCalledWith("todos.create", {
+    workspaceId: "w",
+    title: "Review",
+    prompt: automation.prompt,
+    agentProfileId: "a",
+    isolation: "shared",
+    priority: "normal",
+    status: "backlog",
+    sourceRef: `automation:${id}`,
+  })
+  expect(runs).toMatchObject([
+    {
+      status: "completed",
+      trigger: "schedule",
+      finishedAt: expect.any(String),
+    },
+  ])
+  expect(items[0].lastStatus).toBe("completed")
+  expect(dispatch).not.toHaveBeenCalledWith("channel.create", expect.anything())
+  await call("automations.delete", { id })
+  expect(writeJson).toHaveBeenLastCalledWith("automation-actions", {})
+})
+it("reports missing todos for a saved action and allows switching to thread execution", async () => {
+  const { call, dispatch } = await setup(false, { "1": "enqueue_todo" })
+  expect(await call("automations.capabilities")).toEqual({
+    canEnqueueTodo: false,
+  })
+  const { id } = await call("automations.create", automation)
+  expect(await call("automations.runNow", { id })).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("heph.todos"),
+  })
+  expect(dispatch).not.toHaveBeenCalledWith("channel.create", expect.anything())
+  await call("automations.update", { id, patch: { action: "run_thread" } })
+  expect(await call("automations.runNow", { id })).toMatchObject({
+    status: "running",
+  })
+})
+it("reconciles missed thread completion via polling", async () => {
+  vi.useFakeTimers()
+  const { call, turns, runs } = await setup()
+  const { id } = await call("automations.create", automation)
+  const row = await call("automations.runNow", { id })
+  turns.set(String(row.threadId), "completed")
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(runs[0].status).toBe("completed")
+})
+it("records a failed run if todos becomes unavailable after discovery", async () => {
+  const { call, createTodo } = await setup()
+  createTodo.mockRejectedValueOnce({ code: -32601 })
+  const { id } = await call("automations.create", {
+    ...automation,
+    action: "enqueue_todo",
+  })
+  expect(await call("automations.runNow", { id })).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("heph.todos"),
+  })
+})
+it("disarms an enqueue schedule if its action cannot be saved", async () => {
+  vi.useFakeTimers()
+  const { call, writeJson, runs, items } = await setup()
+  writeJson.mockImplementationOnce(() => {
+    throw new Error("storage full")
+  })
+  await expect(
+    call("automations.create", {
+      ...automation,
+      cronExpr: "* * * * * *",
+      action: "enqueue_todo",
+    }),
+  ).rejects.toThrow("storage full")
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(runs).toHaveLength(0)
+  expect(items[0].enabled).toBe(false)
 })

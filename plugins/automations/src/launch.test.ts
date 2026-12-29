@@ -3,18 +3,18 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { GitError, resolveGitToplevel } from "@heph/node-kit/git"
 import type { HephHostContext } from "@heph/plugin-sdk/host"
-import type { WorkTodo } from "@heph/protocol"
+import type { Automation } from "@heph/protocol"
 import { expect, it, vi } from "vitest"
 import { launch } from "./launch.js"
 
-const task: WorkTodo = {
-  id: "todo",
+const automation: Automation = {
+  id: "auto",
   workspaceId: "w",
   agentProfileId: "a",
   isolation: "worktree",
-  priority: "normal",
-  status: "running",
-  title: "Audit",
+  enabled: true,
+  scheduleKind: "manual",
+  name: "Audit",
   prompt: "Review test results",
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
@@ -41,7 +41,8 @@ function fixture(create: () => Promise<unknown>) {
     }
   })
   const ctx = { rpc: { dispatch } } as unknown as HephHostContext
-  const start = () => launch(ctx, task, record, new AbortController().signal)
+  const start = () =>
+    launch(ctx, automation, record, new AbortController().signal)
   return { start, dispatch, record, turn }
 }
 
@@ -59,7 +60,7 @@ it("records a shared-root note for a non-Git directory before posting", async ()
     })
     expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "t",
-      body: task.prompt,
+      body: automation.prompt,
     })
     turn.resolve({ dispatchedTurns: [] })
     await expect(posted).rejects.toThrow("No agent turn")

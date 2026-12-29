@@ -76,8 +76,7 @@
   margin-bottom: 5px;
 }
 .usage-metrics dd:last-child,
-.usage-layout p,
-.usage-table small {
+.usage-layout p {
   font-size: 11px;
   color: var(--ink-muted);
   margin: 0;
@@ -116,6 +115,7 @@
 .usage-table thead th {
   padding-block: 7px;
 }
+.usage-table .usage-model,
 .usage-table td {
   font:
     12px "JetBrains Mono",
@@ -126,24 +126,10 @@
   font-weight: 600;
   color: var(--ink-primary);
 }
-.usage-table tbody tr {
-  position: relative;
-}
 .usage-table tbody tr:hover {
   background: var(--bg-hover);
 }
-.usage-table button:not([role="tab"]) {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-}
-.usage-table th button::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-}
-.usage-table th :is(span, small) {
+.usage-table th span {
   display: block;
   max-width: clamp(140px, 32cqi, 530px);
   overflow: hidden;

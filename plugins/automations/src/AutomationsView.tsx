@@ -1,6 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { Automation, AutomationRun } from "@heph/protocol"
-import { Button, Switch } from "@heph/ui"
+import { Button, SegmentedControl, Switch } from "@heph/ui"
 import {
   ArrowUpRight,
   Clock,
@@ -10,8 +10,9 @@ import {
   Plus,
   Trash2,
 } from "lucide-react"
-import { useCallback, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { Editor, scheduleLabel } from "./Editor.js"
+import { type AutomationTemplate, templates } from "./templates.js"
 import {
   Action,
   Badge,
@@ -21,6 +22,17 @@ import {
   useLive,
   useView,
 } from "./view.js"
+
+function relative(iso: string, t: Translate) {
+  const minutes = (Date.parse(iso) - Date.now()) / 60000
+  if (minutes < 1) return t("Due now", "即将运行")
+  const format = new Intl.RelativeTimeFormat(t("en", "zh-CN"), {
+    style: "short",
+  })
+  if (minutes < 60) return format.format(Math.round(minutes), "minute")
+  if (minutes < 1440) return format.format(Math.round(minutes / 60), "hour")
+  return format.format(Math.round(minutes / 1440), "day")
+}
 
 function timestamp(iso: string, t: Translate) {
   return new Date(iso).toLocaleString(t("en", "zh-CN"), {
@@ -76,7 +88,13 @@ function RunHistory({
   )
 }
 
-export function AutomationsView({ ctx }: { ctx: HephClientContext }) {
+export function AutomationsView({
+  ctx,
+  onReady,
+}: {
+  ctx: HephClientContext
+  onReady: (open: () => void) => () => void
+}) {
   const live = useLive(
     useCallback(
       () => ctx.rpc.call<Automation[]>("automations.list", {}),
@@ -94,32 +112,95 @@ export function AutomationsView({ ctx }: { ctx: HephClientContext }) {
     mutate,
     error,
   } = useView(ctx, live.refresh)
-  const [editing, setEditing] = useState<Automation | "new">()
+  const [editing, setEditing] = useState<{
+    item?: Automation
+    template?: AutomationTemplate
+  }>()
+  const [status, setStatus] = useState("all")
+  useEffect(() => onReady(() => setEditing({})), [onReady])
   const [expanded, setExpanded] = useState<string>()
   const rows = live.data?.filter(
-    (row) => !workspace || row.workspaceId === workspace,
+    (row) =>
+      (!workspace || row.workspaceId === workspace) &&
+      (status === "all" || row.enabled === (status === "enabled")),
   )
   return (
     <div className="ha-page">
       <div className="ha-toolbar">
         {filter}
+        <SegmentedControl
+          ariaLabel={t("Status", "状态")}
+          options={[
+            { value: "all", label: t("All", "全部") },
+            { value: "enabled", label: t("Enabled", "已启用") },
+            { value: "paused", label: t("Paused", "已暂停") },
+          ]}
+          value={status}
+          onChange={setStatus}
+        />
         <Button
           className="ha-end"
           variant="ink"
           size="sm"
-          onClick={() => setEditing("new")}
+          onClick={() => setEditing({})}
         >
           <Plus size={14} />
           {t("New automation", "新建自动化")}
         </Button>
       </div>
       {(error || live.error) && <p role="alert">{error || live.error}</p>}
-      {rows?.length === 0 && (
-        <p className="ha-empty">{t("No automations", "暂无自动化")}</p>
-      )}
+      {rows?.length === 0 &&
+        (status !== "all" ? (
+          <p className="ha-empty">
+            {t("No matching automations", "没有匹配的自动化")}
+          </p>
+        ) : (
+          <section className="ha-empty">
+            <h2>{t("Start with a template", "从模板开始")}</h2>
+            <div className="ha-cards">
+              {templates(t).map((template) => {
+                const Icon = template.icon
+                return (
+                  <button
+                    key={template.cronExpr}
+                    type="button"
+                    className="ha-card"
+                    onClick={() => setEditing({ template })}
+                  >
+                    <span className="ha-card-title">
+                      <Icon size={17} aria-hidden />
+                      {template.name}
+                    </span>
+                    <span>{template.description}</span>
+                    <span className="ha-cadence">
+                      <Clock size={12} aria-hidden />
+                      {template.schedule}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => setEditing({})}>
+              <Plus size={14} />
+              {t("Blank automation", "空白自动化")}
+            </Button>
+          </section>
+        ))}
       {rows?.map((row) => (
         <article key={row.id}>
           <div className="ha-row">
+            <Switch
+              size="sm"
+              checked={row.enabled}
+              ariaLabel={t("Enabled", "启用")}
+              disabled={pending}
+              onChange={(enabled) =>
+                void mutate("automations.update", {
+                  id: row.id,
+                  patch: { enabled },
+                })
+              }
+            />
             <div className="ha-main">
               <h3 title={row.name}>{row.name}</h3>
               <Metadata snapshot={snapshot} item={row} />
@@ -131,8 +212,11 @@ export function AutomationsView({ ctx }: { ctx: HephClientContext }) {
                 {row.scheduleKind === "cron" && row.timezone}
               </span>
               {row.enabled && row.nextRunAt && (
-                <time dateTime={row.nextRunAt}>
-                  {t("Next", "下次")} {timestamp(row.nextRunAt, t)}
+                <time
+                  dateTime={row.nextRunAt}
+                  title={timestamp(row.nextRunAt, t)}
+                >
+                  {t("Next", "下次")} {relative(row.nextRunAt, t)}
                 </time>
               )}
             </div>
@@ -144,23 +228,11 @@ export function AutomationsView({ ctx }: { ctx: HephClientContext }) {
                 disabled={pending}
                 run={() => void mutate("automations.runNow", { id: row.id })}
               />
-              <Switch
-                size="sm"
-                checked={row.enabled}
-                ariaLabel={t("Enabled", "启用")}
-                disabled={pending}
-                onChange={(enabled) =>
-                  void mutate("automations.update", {
-                    id: row.id,
-                    patch: { enabled },
-                  })
-                }
-              />
               <Action
                 label={t("Edit", "编辑")}
                 icon={Pencil}
                 disabled={pending}
-                run={() => setEditing(row)}
+                run={() => setEditing({ item: row })}
               />
               <Action
                 label={t("History", "历史记录")}
@@ -186,8 +258,12 @@ export function AutomationsView({ ctx }: { ctx: HephClientContext }) {
           ctx={ctx}
           snapshot={snapshot}
           workspace={workspace}
-          item={editing === "new" ? undefined : editing}
-          saved={live.refresh}
+          item={editing.item}
+          template={editing.template}
+          saved={() => {
+            setStatus("all")
+            live.refresh()
+          }}
           close={() => setEditing(undefined)}
         />
       )}

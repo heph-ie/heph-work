@@ -1,6 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import { Button, SegmentedControl, Select, StatusBadge } from "@heph/ui"
-import { ArrowUpRight, CalendarDays, RefreshCw } from "lucide-react"
+import { CalendarDays, RefreshCw } from "lucide-react"
 import { useEffect, useState, useSyncExternalStore } from "react"
 import { DailyChart, Heatmap } from "./charts.js"
 import type { UsageSummary } from "./host.js"
@@ -15,7 +15,7 @@ const dollars = new Intl.NumberFormat("en-US", {
 })
 const count = (n: number) => n.toLocaleString("en-US")
 type Range = "7d" | "30d" | "90d" | "all"
-type Group = "byWorkspace" | "byAgent" | "topThreads"
+type Group = "byWorkspace" | "byAgent" | "byModel"
 
 function Metrics({
   totals: t,
@@ -62,18 +62,17 @@ function Metrics({
   )
 }
 
-function Breakdown({
-  ctx,
-  summary,
-  zh,
-}: {
-  ctx: HephClientContext
-  summary: UsageSummary
-  zh: boolean
-}) {
+const providers = new Map([
+  ["claude-code", "Claude Code"],
+  ["codex", "Codex"],
+  ["opencode", "OpenCode"],
+  ["antigravity", "Antigravity"],
+  ["pi", "Pi"],
+])
+
+function Breakdown({ summary, zh }: { summary: UsageSummary; zh: boolean }) {
   const [group, setGroup] = useState<Group>("byWorkspace")
   const rows = summary[group]
-  const threads = group === "topThreads"
   const first = rows[0]?.totalTokens || 1
   return (
     <section className="usage-card usage-table">
@@ -83,7 +82,7 @@ function Breakdown({
         options={[
           { value: "byWorkspace", label: zh ? "按项目" : "By Project" },
           { value: "byAgent", label: zh ? "按智能体" : "By Agent" },
-          { value: "topThreads", label: zh ? "热门话题" : "Top Threads" },
+          { value: "byModel", label: zh ? "按模型" : "By Model" },
         ]}
         value={group}
         onChange={setGroup}
@@ -92,62 +91,47 @@ function Breakdown({
         <table>
           <thead>
             <tr>
-              <th>
-                {threads
-                  ? zh
-                    ? "话题"
-                    : "Thread"
-                  : group === "byAgent"
-                    ? zh
-                      ? "智能体 / 模型"
-                      : "Agent / Model"
-                    : zh
-                      ? "项目"
-                      : "Project"}
-              </th>
+              <th>{zh ? "名称" : "Name"}</th>
               <th>{zh ? "轮次" : "Turns"}</th>
               <th>{zh ? "输入" : "Input"}</th>
               <th>{zh ? "输出" : "Output"}</th>
+              <th>{zh ? "缓存" : "Cache"}</th>
               <th>Tokens</th>
-              {!threads && <th>{zh ? "估算价值" : "Est. value"}</th>}
+              <th>{zh ? "估算价值" : "Est. value"}</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((row) => {
-              const thread = "threadId" in row
-              const agent = "agentProfileId" in row
-              const title = thread
-                ? row.title || row.threadId
-                : agent
-                  ? row.agentName
-                  : row.workspaceName
-              const key = thread
-                ? row.threadId
-                : agent
-                  ? JSON.stringify([row.agentProfileId, row.modelId])
-                  : row.workspaceId
+              const model = "modelId" in row
+              const [key, title] = model
+                ? [
+                    row.modelId,
+                    row.modelId === "unknown"
+                      ? zh
+                        ? "未知模型"
+                        : "Unknown"
+                      : row.modelId,
+                  ]
+                : "providerId" in row
+                  ? [
+                      row.providerId,
+                      providers.get(row.providerId) ?? row.providerId,
+                    ]
+                  : [row.workspaceId, row.workspaceName]
               return (
                 <tr key={key}>
                   <th scope="row">
-                    {thread ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          ctx.nav.openThread(row.channelId, row.threadId)
-                        }
-                      >
-                        <span title={title}>{title}</span>
-                        <ArrowUpRight aria-hidden size={13} />
-                      </button>
-                    ) : (
-                      <span title={title}>{title}</span>
-                    )}
-                    {thread && <small>{row.workspaceName}</small>}
-                    {agent && <small>{row.modelId || row.providerId}</small>}
+                    <span
+                      className={model ? "usage-model" : undefined}
+                      title={title}
+                    >
+                      {title}
+                    </span>
                   </th>
                   <td>{count(row.turnCount)}</td>
                   <td>{count(row.inputTokens)}</td>
                   <td>{count(row.outputTokens)}</td>
+                  <td>{count(row.cacheReadTokens + row.cacheWriteTokens)}</td>
                   <td>
                     <strong>{count(row.totalTokens)}</strong>
                     <div
@@ -155,7 +139,7 @@ function Breakdown({
                       style={{ width: `${(100 * row.totalTokens) / first}%` }}
                     />
                   </td>
-                  {!thread && <td>{dollars.format(row.estimatedCostUsd)}</td>}
+                  <td>{dollars.format(row.estimatedCostUsd)}</td>
                 </tr>
               )
             })}
@@ -271,7 +255,7 @@ export function UsageView({ ctx }: { ctx: HephClientContext }) {
                 <Heatmap data={summary.heatmap} zh={zh} />
               </section>
             </div>
-            <Breakdown ctx={ctx} summary={summary} zh={zh} />
+            <Breakdown summary={summary} zh={zh} />
             <p>
               {zh
                 ? "按 API 牌价估算等值费用，实际订阅账单可能不同。"

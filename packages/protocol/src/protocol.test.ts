@@ -1333,6 +1333,7 @@ describe("token accounting", () => {
       outputTokens: 10,
       cacheReadTokens: 10,
       cacheWriteTokens: 2,
+      totalTokens: 30,
       turnCount: 1,
     }
     const thread = {
@@ -1351,11 +1352,12 @@ describe("token accounting", () => {
       totals: { ...row, totalTokens: 30, durationMs: 50 },
       byDay: [{ ...row, date: "2026-12-24" }],
       byWorkspace: [{ ...row, workspaceId: "w", workspaceName: "project" }],
-      byAgent: [
+      byAgent: [{ ...row, providerId: agent.providerId }],
+      byModel: [{ ...row, modelId: "model" }],
+      costBuckets: [
         {
           ...row,
-          agentProfileId: agent.id,
-          agentName: agent.name,
+          workspaceId: "w",
           providerId: agent.providerId,
           modelId: "model",
         },

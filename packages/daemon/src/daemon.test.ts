@@ -1081,7 +1081,7 @@ async function rpc(
 }
 
 describe("automation, to-do and usage persistence RPCs", () => {
-  it.each(["automations", "usage"])(
+  it.each(["automations", "todos", "usage"])(
     "grants only the bundled %s plugin its persistence methods",
     async (name) => {
       const pluginsDir = tmpDir("bundled-")
@@ -1131,7 +1131,12 @@ describe("automation, to-do and usage persistence RPCs", () => {
           "usage.aggregate",
         ]) {
           const result = daemon.ctx.rpc.dispatch("fixture.probe", method)
-          const owner = method === "usage.aggregate" ? "usage" : "automations"
+          const owner =
+            method === "usage.aggregate"
+              ? "usage"
+              : method.startsWith("todos.")
+                ? "todos"
+                : "automations"
           if (bundled && name === owner) {
             await expect(result).resolves.toBeDefined()
           } else {
@@ -1391,7 +1396,7 @@ describe("bundled profile assembly", () => {
         : []
       if (profile === "desktop")
         clients.push("heph.open-in", "heph.session-import")
-      if (withUi) clients.push("heph.automations", "heph.usage")
+      if (withUi) clients.push("heph.todos", "heph.automations", "heph.usage")
       for (const method of [
         "sessionImport.scanProject",
         "sessionImport.importSelected",

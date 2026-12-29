@@ -1,0 +1,180 @@
+/* The shared dialog caps its inline width at 560px. Keep its focus trap,
+   scroll container, footer and dismissal behavior. */
+[data-heph-modal]:has(> div > .ha-editor) {
+  min-width: min(960px, calc(100vw - 32px));
+}
+:where([data-heph-modal]) > div:has(> .ha-editor) {
+  padding: 0;
+}
+[data-heph-modal]:has(> div > .ha-editor) > header {
+  padding-block: 14px;
+  align-items: center;
+}
+.ha-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 288px;
+  border-top: 0.5px solid var(--border-hairline);
+}
+.ha-author,
+.ha-composer {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ha-author {
+  gap: 16px;
+  padding: 20px;
+  min-height: clamp(350px, 54vh, 500px);
+}
+.ha-title-strip,
+.ha-tray,
+.ha-isolation,
+.ha-advanced {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.ha-title-strip input {
+  padding-inline: 0;
+  font-size: 18px;
+  font-weight: 600;
+  background: transparent;
+  box-shadow: none;
+  outline-offset: 3px;
+}
+.ha-template-picker {
+  gap: 5px;
+  padding: 6px 8px;
+  color: var(--ink-secondary);
+  border-radius: var(--r-sm);
+  box-shadow: var(--shadow-hairline);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ha-composer {
+  flex: 1;
+  border-radius: var(--r-composer);
+  box-shadow: var(--shadow-sheet);
+  overflow: hidden;
+}
+.ha-composer:focus-within {
+  box-shadow:
+    var(--shadow-composer),
+    0 0 0 1px var(--focus-ring);
+}
+.ha-composer textarea {
+  flex: 1;
+  resize: none;
+  padding: 16px;
+  min-height: 160px;
+  line-height: 1.75;
+  font-size: 14px;
+  outline: none;
+  box-shadow: none;
+}
+.ha-tray {
+  padding: 10px 12px;
+  border-top: 0.5px solid var(--border-hairline);
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+.ha-tray > div {
+  min-width: 0;
+  max-width: 65%;
+}
+.ha-tray > span {
+  white-space: nowrap;
+}
+.ha-settings {
+  padding-inline: 18px;
+  border-left: 0.5px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+.ha-settings section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-block: 16px;
+}
+.ha-settings section + section {
+  border-top: 0.5px solid var(--border-hairline);
+}
+.ha-settings h3 {
+  font-weight: 600;
+}
+.ha-settings [role="tablist"] {
+  box-shadow: var(--shadow-hairline);
+}
+.ha-settings [role="tab"] {
+  flex: 1;
+  justify-content: center;
+  padding-inline: 4px;
+}
+.ha-settings input {
+  font-family: "JetBrains Mono", monospace;
+}
+.ha-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ha-presets button {
+  padding: 4px 9px;
+  border-radius: var(--r-full);
+  box-shadow: var(--shadow-hairline);
+  font-size: 11px;
+  cursor: pointer;
+}
+.ha-template-picker:hover,
+.ha-template-picker[aria-expanded="true"],
+.ha-presets button:hover {
+  background: var(--bg-hover);
+}
+.ha-presets button[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 0.5px var(--focus-ring);
+}
+.ha-preview {
+  color: var(--ink-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ha-save-error,
+.ha-editor [role="alert"] {
+  color: var(--status-fail-fg);
+  overflow-wrap: anywhere;
+}
+.ha-save-error {
+  margin-right: auto;
+  font-size: 12px;
+  max-height: 4rem;
+  overflow-y: auto;
+}
+.ha-advanced {
+  cursor: pointer;
+  justify-content: start;
+  gap: 5px;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+.ha-advanced:hover {
+  color: var(--ink-primary);
+}
+@media (width < 720px) {
+  .ha-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ha-author {
+    min-height: 300px;
+    padding: 14px;
+  }
+  .ha-settings {
+    border-left: none;
+    border-top: 0.5px solid var(--border-hairline);
+  }
+}

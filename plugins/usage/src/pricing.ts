@@ -1,4 +1,4 @@
-import type { UsageAggregateRow } from "@heph/protocol"
+import type { UsageAggregateResult, UsageAggregateRow } from "@heph/protocol"
 
 // Standard text tier, USD per million. Assume 5-minute Claude writes,
 // ordinary input rates for writes without a separate token price.
@@ -52,18 +52,46 @@ const providers: [RegExp, ReturnType<typeof rate>][] = [
   [/deepseek/, deepseek],
   [/openai|codex|opencode/, codex],
 ]
-type Usage = Omit<UsageAggregateRow, "turnCount">
+// Only pricing uses aliases. Display and grouping retain the reported ID.
+export function normalizeModelId(raw?: string | null): string {
+  let key = (raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:anthropic|google|openai|deepseek|openrouter|vertex_ai)\//, "")
+  while (key) {
+    const bare = key
+      .replace(
+        /(?:\[\d+(?:\.\d+)?[km]\]|:thinking|:extended|-thinking|-v\d+:\d+|[-@]\d{4}-?\d{2}-?\d{2})$/,
+        "",
+      )
+      .trim()
+    const candidate = bare.replace(
+      /-(?:minimal|none|low|medium|high|xhigh)$/,
+      "",
+    )
+    const next = /[-\d]/.test(candidate) ? candidate : bare
+    if (next === key) return key
+    key = next
+  }
+  return "unknown"
+}
+
+function resolveRate(providerId: string, modelId?: string) {
+  const key = normalizeModelId(modelId)
+  return (
+    models.find(([pattern]) => pattern.test(key))?.[1] ??
+    providers.find(([pattern]) =>
+      pattern.test(providerId.toLowerCase()),
+    )?.[1] ??
+    codex
+  )
+}
+
+type Usage = Omit<UsageAggregateRow, "turnCount" | "totalTokens">
 export function estimateCostUsd(
   row: Usage & { providerId: string; modelId?: string },
 ) {
-  const prices =
-    models.find(([pattern]) =>
-      pattern.test(row.modelId?.toLowerCase() ?? ""),
-    )?.[1] ??
-    providers.find(([pattern]) =>
-      pattern.test(row.providerId.toLowerCase()),
-    )?.[1] ??
-    codex
+  const prices = resolveRate(row.providerId, row.modelId)
   return (
     (row.inputTokens * prices.input +
       row.outputTokens * prices.output +
@@ -72,6 +100,22 @@ export function estimateCostUsd(
     1e6
   )
 }
+export function rollUpCosts(buckets: UsageAggregateResult["costBuckets"]) {
+  const projects = new Map<string, number>()
+  const agents = new Map<string, number>()
+  const models = new Map<string, number>()
+  let total = 0
+  for (const bucket of buckets) {
+    const value = estimateCostUsd(bucket)
+    total += value
+    const { workspaceId, providerId, modelId } = bucket
+    projects.set(workspaceId, (projects.get(workspaceId) ?? 0) + value)
+    agents.set(providerId, (agents.get(providerId) ?? 0) + value)
+    models.set(modelId, (models.get(modelId) ?? 0) + value)
+  }
+  return { total, projects, agents, models }
+}
+
 export function cacheHitRate({
   inputTokens,
   cacheReadTokens,
@@ -84,7 +128,7 @@ export function utcDay(now: Date) {
   return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
 }
 export function buildHeatmapDays(
-  byDay: readonly (Pick<Usage, "inputTokens" | "outputTokens"> & {
+  byDay: readonly (Pick<UsageAggregateRow, "totalTokens"> & {
     date: string
     turnCount: number
   })[],
@@ -100,7 +144,7 @@ export function buildHeatmapDays(
     const row = time <= today ? lookup.get(date) : undefined
     return {
       date,
-      totalTokens: row ? row.inputTokens + row.outputTokens : 0,
+      totalTokens: row?.totalTokens ?? 0,
       turnCount: row?.turnCount ?? 0,
     }
   })

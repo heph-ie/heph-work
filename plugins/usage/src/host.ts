@@ -1,11 +1,11 @@
 import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
-import type { UsageAggregateResult, UsageAggregateRow } from "@heph/protocol"
+import type { UsageAggregateResult } from "@heph/protocol"
 import { z } from "zod"
 import {
   buildHeatmapDays,
   cacheHitRate,
   dayMs,
-  estimateCostUsd,
+  rollUpCosts,
   utcDay,
 } from "./pricing.js"
 
@@ -15,14 +15,8 @@ const query = z
     workspaceId: z.string().min(1).optional(),
   })
   .strict()
-function counted<T extends UsageAggregateRow>(row: T) {
-  return { ...row, totalTokens: row.inputTokens + row.outputTokens }
-}
 function descending(a: { totalTokens: number }, b: { totalTokens: number }) {
   return b.totalTokens - a.totalTokens
-}
-function cost(result: UsageAggregateResult) {
-  return result.byAgent.reduce((sum, row) => sum + estimateCostUsd(row), 0)
 }
 async function summary(ctx: HephHostContext, raw: unknown) {
   const { range, workspaceId } = query.parse(raw)
@@ -32,9 +26,9 @@ async function summary(ctx: HephHostContext, raw: unknown) {
     range === "all"
       ? undefined
       : today - (Number.parseInt(range, 10) - 1) * dayMs
-  function aggregate(from: number | undefined, id = workspaceId) {
+  function aggregate(from: number | undefined) {
     return ctx.rpc.dispatch("usage.aggregate", {
-      ...(id ? { workspaceId: id } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
       ...(from === undefined ? {} : { sinceIso: new Date(from).toISOString() }),
     }) as Promise<UsageAggregateResult>
   }
@@ -54,42 +48,42 @@ async function summary(ctx: HephHostContext, raw: unknown) {
   for (let time = first; time <= today; time += dayMs) {
     const date = new Date(time).toISOString().slice(0, 10)
     daily.push(
-      counted(
-        days.get(date) ?? {
-          date,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          turnCount: 0,
-        },
-      ),
+      days.get(date) ?? {
+        date,
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        turnCount: 0,
+      },
     )
   }
-  const estimatedCostUsd = cost(result)
-  // The protocol groups models independently of projects. Resolve each
-  // project's mix only when the first snapshot covers multiple projects.
-  const byWorkspace = []
-  for (const row of result.byWorkspace) {
-    const value =
-      result.byWorkspace.length === 1
-        ? estimatedCostUsd
-        : cost(await aggregate(start, row.workspaceId))
-    byWorkspace.push({ ...counted(row), estimatedCostUsd: value })
-  }
+  const costs = rollUpCosts(result.costBuckets)
   return {
     totals: {
       ...result.totals,
-      estimatedCostUsd,
+      estimatedCostUsd: costs.total,
       cacheHitRate: cacheHitRate(result.totals),
     },
     daily,
     heatmap: buildHeatmapDays(history.byDay, 12, now),
-    byWorkspace: byWorkspace.sort(descending),
+    byWorkspace: result.byWorkspace
+      .map((row) => ({
+        ...row,
+        estimatedCostUsd: costs.projects.get(row.workspaceId) ?? 0,
+      }))
+      .sort(descending),
     byAgent: result.byAgent
       .map((row) => ({
-        ...counted(row),
-        estimatedCostUsd: estimateCostUsd(row),
+        ...row,
+        estimatedCostUsd: costs.agents.get(row.providerId) ?? 0,
+      }))
+      .sort(descending),
+    byModel: result.byModel
+      .map((row) => ({
+        ...row,
+        estimatedCostUsd: costs.models.get(row.modelId) ?? 0,
       }))
       .sort(descending),
     topThreads: [...result.topThreads].sort(descending),

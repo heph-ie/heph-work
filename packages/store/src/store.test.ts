@@ -2575,6 +2575,7 @@ describe("usage.aggregate", () => {
       outputTokens: 4,
       cacheReadTokens: 5,
       cacheWriteTokens: 4,
+      totalTokens: 22,
       turnCount: 2,
     }
     const result = store.usage.aggregate({})
@@ -2590,14 +2591,10 @@ describe("usage.aggregate", () => {
     expect(result.byWorkspace).toEqual([
       { ...counts, workspaceId: ws.id, workspaceName: ws.name },
     ])
-    expect(result.byAgent).toMatchObject([
-      { agentProfileId: ag.id, inputTokens: 4 },
-      {
-        agentName: ag.name,
-        providerId: ag.providerId,
-        modelId: "alpha",
-        inputTokens: 10,
-      },
+    expect(result.byAgent).toEqual([{ ...counts, providerId: ag.providerId }])
+    expect(result.byModel).toMatchObject([
+      { modelId: "alpha", totalTokens: 17 },
+      { modelId: "unknown", totalTokens: 5 },
     ])
     expect(result.topThreads).toEqual([
       {
@@ -2632,8 +2629,101 @@ describe("usage.aggregate", () => {
       byDay: [],
       byWorkspace: [],
       byAgent: [],
+      byModel: [],
+      costBuckets: [],
       topThreads: [],
     })
+    store.db.close()
+  })
+
+  it("combines Antigravity profiles across projects while retaining reported models for pricing", () => {
+    const { store, ws } = setup()
+    const other = store.workspaces.create({
+      name: "other",
+      rootPath: "/tmp/other",
+    })
+    const providerId = "antigravity"
+    const counters = {
+      inputTokens: 1,
+      outputTokens: 2,
+      cacheReadTokens: 3,
+      cacheWriteTokens: 4,
+    }
+    for (const workspaceId of [ws.id, other.id]) {
+      const agent = store.agents.create({
+        workspaceId,
+        name: "Gravity",
+        providerId,
+      })
+      const channel = store.channels.create({
+        workspaceId,
+        kind: "channel",
+        name: "gravity",
+        leadAgentId: agent.id,
+        memberAgentIds: [agent.id],
+      })
+      const thread = store.threads.create({
+        workspaceId,
+        channelId: channel.id,
+      })
+      const session = store.memberSessions.upsert({
+        threadId: thread.id,
+        agentProfileId: agent.id,
+      })
+      for (const modelId of workspaceId === ws.id
+        ? [" gemini-2.5-pro ", "gemini-2.5-pro", "gemini-2.5-pro-thinking"]
+        : ["gemini-2.5-pro"]) {
+        const turn = store.turns.start({
+          threadId: thread.id,
+          memberSessionId: session.id,
+        })
+        store.turns.complete({
+          turnId: turn.id,
+          tokenUsage: { ...counters, modelId },
+        })
+      }
+    }
+    const result = store.usage.aggregate()
+    expect(result.byAgent).toEqual([
+      {
+        providerId,
+        inputTokens: 4,
+        outputTokens: 8,
+        cacheReadTokens: 12,
+        cacheWriteTokens: 16,
+        totalTokens: 40,
+        turnCount: 4,
+      },
+    ])
+    expect(result.byModel).toMatchObject([
+      { modelId: "gemini-2.5-pro", totalTokens: 30 },
+      { modelId: "gemini-2.5-pro-thinking", totalTokens: 10 },
+    ])
+    expect(result.byWorkspace.map((row) => row.totalTokens)).toEqual([30, 10])
+    const bucket = {
+      ...counters,
+      providerId,
+      modelId: "gemini-2.5-pro",
+      turnCount: 1,
+      totalTokens: 10,
+    }
+    expect(result.costBuckets).toHaveLength(3)
+    expect(result.costBuckets).toEqual(
+      expect.arrayContaining([
+        {
+          ...bucket,
+          workspaceId: ws.id,
+          turnCount: 2,
+          totalTokens: 20,
+          inputTokens: 2,
+          outputTokens: 4,
+          cacheReadTokens: 6,
+          cacheWriteTokens: 8,
+        },
+        { ...bucket, workspaceId: ws.id, modelId: "gemini-2.5-pro-thinking" },
+        { ...bucket, workspaceId: other.id },
+      ]),
+    )
     store.db.close()
   })
 

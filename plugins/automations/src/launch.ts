@@ -1,6 +1,6 @@
 import { GitError } from "@heph/node-kit/git"
 import type { HephHostContext } from "@heph/plugin-sdk/host"
-import type { Automation, WorkTodo } from "@heph/protocol"
+import type { Automation } from "@heph/protocol"
 import { z } from "zod"
 
 const entity = z.object({ id: z.string().min(1) })
@@ -21,13 +21,12 @@ interface LaunchIds {
 
 export async function launch(
   ctx: HephHostContext,
-  item: Automation | WorkTodo,
+  item: Automation,
   record: (ids: LaunchIds) => Promise<void>,
   signal: AbortSignal,
 ) {
   const { workspaceId, agentProfileId } = item
-  if (!agentProfileId) throw new Error("Select an agent before starting a task")
-  const title = "name" in item ? `[Auto] ${item.name}` : `[Task] ${item.title}`
+  const title = `[Auto] ${item.name}`
   async function create(method: string, params: object) {
     signal.throwIfAborted()
     return entity.parse(await ctx.rpc.dispatch(method, params)).id

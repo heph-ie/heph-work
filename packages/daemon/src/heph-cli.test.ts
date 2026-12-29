@@ -83,7 +83,7 @@ it("discovers flags, environment and files independently, without leaking bad in
 async function start() {
   writeFileSync(
     join(home, "headless.cordis.patch.yml"),
-    "plugins:\n  heph.automations:\n    enabled: true\n",
+    "plugins:\n  heph.automations:\n    enabled: true\n  heph.todos:\n    enabled: true\n",
   )
   daemon = await startDaemon({
     homeDir: home,

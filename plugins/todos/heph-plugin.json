@@ -1,0 +1,15 @@
+{
+  "$schema": "../../packages/plugin-sdk/schemas/heph-plugin.v1.schema.json",
+  "id": "heph.todos",
+  "name": "Tasks",
+  "nameZh": "任务看板",
+  "description": "Unattended Kanban task board with isolated Git worktree execution and review flow.",
+  "descriptionZh": "支持独立 Git Worktree 后台执行与审阅流转的无人值守 Kanban 任务看板。",
+  "version": "0.1.0",
+  "kind": "hybrid",
+  "apiVersion": 1,
+  "host": "dist/host.js",
+  "client": "dist/client.js",
+  "styles": ["dist/client.css"],
+  "permissions": ["rpc", "storage", "gates", "ui"]
+}
