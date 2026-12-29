@@ -42,8 +42,12 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
   const { client, t } = useApp()
   const [submitting, setSubmitting] = useState(false)
   if (gate.status !== "pending") return null
-  const fields = describePayload(gate.payload, gate.title)
-  async function submit(outcome: "cancelled" | "approved" | "rejected") {
+  const payload = record(gate.payload)
+  const plugin = gate.kind === "permission" && payload.source === "plugin_tool"
+  const fields = plugin ? [] : describePayload(gate.payload, gate.title)
+  async function submit(
+    outcome: "cancelled" | "approved" | "rejected" | "approve_session",
+  ) {
     if (submitting) return
     setSubmitting(true)
     const gateId = gate.id
@@ -68,6 +72,11 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
           </div>
         </div>
       </div>
+      {plugin && typeof payload.detail === "string" && payload.detail ? (
+        <p className="whitespace-pre-wrap break-words px-[15px] py-2.5 text-[12px] text-ink-secondary">
+          {payload.detail}
+        </p>
+      ) : null}
       {fields.length > 0 ? (
         <div className="grid grid-cols-[82px_1fr] gap-y-1.5 px-[15px] py-2.5 text-[12px]">
           {fields.map((field) => (
@@ -81,16 +90,18 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
         </div>
       ) : null}
       <div className="flex items-center justify-between border-t border-hairline bg-tray px-[15px] py-[9px]">
-        <Button
-          data-testid="approval-cancel"
-          disabled={submitting}
-          onClick={() => void submit("cancelled")}
-          size="sm"
-          variant="ghost"
-        >
-          {t.cancelGate}
-        </Button>
-        <div className="flex items-center gap-1.5">
+        {!plugin && (
+          <Button
+            data-testid="approval-cancel"
+            disabled={submitting}
+            onClick={() => void submit("cancelled")}
+            size="sm"
+            variant="ghost"
+          >
+            {t.cancelGate}
+          </Button>
+        )}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
           <Button
             data-testid="approval-deny"
             disabled={submitting}
@@ -98,7 +109,7 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
             size="sm"
             variant="ghost"
           >
-            {t.deny}
+            {plugin ? t.reject : t.deny}
           </Button>
           <Button
             data-testid="approval-approve"
@@ -109,6 +120,17 @@ export function ApprovalCard({ gate }: { gate: DecisionGate }) {
           >
             {t.approve}
           </Button>
+          {plugin && payload.allowSessionOption === true && (
+            <Button
+              data-testid="approval-approve-session"
+              disabled={submitting}
+              onClick={() => void submit("approve_session")}
+              size="sm"
+              variant="secondary"
+            >
+              {t.approveSession}
+            </Button>
+          )}
         </div>
       </div>
     </div>

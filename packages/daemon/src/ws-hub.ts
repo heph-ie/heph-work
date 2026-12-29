@@ -20,6 +20,7 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
       break
     }
     case "turn.started":
+    case "turn.updated":
     case "turn.completed": {
       const { turn } = event.payload
       threadId = turn.threadId

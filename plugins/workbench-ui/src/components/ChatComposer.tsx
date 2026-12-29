@@ -412,7 +412,9 @@ export function ChatComposer({
     !isSubagent &&
     !canSend &&
     turns.some(
-      (turn) => turn.threadId === threadId && turn.status === "running",
+      (turn) =>
+        turn.threadId === threadId &&
+        (turn.status === "running" || turn.status === "waiting_gate"),
     )
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
@@ -438,7 +440,9 @@ export function ChatComposer({
       : activeAgents.find((a) => activeMemberIds.includes(a.id))
 
   const running = memberSessions.some(
-    (session) => session.threadId === threadId && session.status === "running",
+    (session) =>
+      session.threadId === threadId &&
+      (session.status === "running" || session.status === "waiting_gate"),
   )
 
   // Keep SessionMeta (Model/Mode selectors) pinned to the Lead agent;

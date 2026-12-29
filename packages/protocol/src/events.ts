@@ -69,6 +69,7 @@ export const StoreDomainEventSchema = z.discriminatedUnion("type", [
   event("member_session.removed", { memberSessionId: z.string().min(1) }),
   event("message.appended", { message: MessageSchema }),
   event("turn.started", { turn: TurnSchema }),
+  event("turn.updated", { turn: TurnSchema }),
   event("turn_event.appended", { turnEvent: TurnEventSchema }),
   event("turn.completed", { turn: TurnSchema }),
   event("gate.raised", { gate: DecisionGateSchema }),

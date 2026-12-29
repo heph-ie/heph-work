@@ -487,6 +487,40 @@ export class ThreadsRepo {
     ).map(mapThread)
   }
 
+  listRecentByWorkspace(workspaceId: string, limit: number) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new RangeError("Invalid recent thread limit")
+    }
+    // Threads are hard-deleted. Last activity is the most recent ledger
+    // entry, or creation time for an empty thread.
+    return this.store
+      .sql(
+        `SELECT t.id AS threadId, c.id AS channelId,
+          coalesce(nullif(t.title, ''), c.name) AS title,
+          coalesce(last.created_at, t.created_at) AS updatedAt,
+          (SELECT count(*) FROM messages WHERE thread_id = t.id) AS messageCount,
+          a.name AS leadAgentName,
+          coalesce(substr(last.body, 1, 120), '') AS lastMessagePreview
+         FROM threads t
+         JOIN channels c ON c.id = t.channel_id AND c.workspace_id = t.workspace_id
+         JOIN agent_profiles a ON a.id = c.lead_agent_id
+         LEFT JOIN messages last ON last.id = (
+           SELECT id FROM messages WHERE thread_id = t.id ORDER BY sequence DESC LIMIT 1
+         )
+         WHERE t.workspace_id = ?
+         ORDER BY updatedAt DESC, last.rowid DESC, t.rowid DESC LIMIT ?`,
+      )
+      .all(workspaceId, limit) as unknown as {
+      threadId: string
+      channelId: string
+      title: string
+      updatedAt: string
+      messageCount: number
+      leadAgentName: string
+      lastMessagePreview: string
+    }[]
+  }
+
   /**
    * Deterministic root -> threadId ancestry path. With `forkFromTurnId`,
    * validates that the fork point's turn sits on this chain.
@@ -703,7 +737,7 @@ export class MessagesRepo {
           "c.name AS channelTitle, coalesce(t.title, '') AS threadTitle, " +
           "m.body AS snippet, m.created_at AS createdAt " +
           "FROM messages m JOIN threads t ON m.thread_id = t.id " +
-          "JOIN channels c ON t.channel_id = c.id " +
+          "JOIN channels c ON t.channel_id = c.id AND t.workspace_id = c.workspace_id " +
           "WHERE (? IS NULL OR c.workspace_id = ?) AND (" +
           "m.body LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\' OR " +
           "t.title LIKE ? ESCAPE '\\') " +

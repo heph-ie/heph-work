@@ -234,6 +234,7 @@ function makeRig(): Rig {
   }
 
   const deps: CollabMcpDeps = {
+    agentTools: ctx.agentTools,
     store,
     engine,
     gates,
@@ -293,7 +294,11 @@ function startTurn(
   })
 }
 
-function linkDelegatedTask(rig: Rig, childThread = rig.subagentThread) {
+function linkDelegatedTask(
+  rig: Rig,
+  childThread = rig.subagentThread,
+  permissionPolicy: PermissionPolicy = "accept_edits",
+) {
   return rig.store.delegatedTasks.create({
     workspaceId: rig.workspaceId,
     parentThreadId: rig.leadThread.id,
@@ -305,7 +310,7 @@ function linkDelegatedTask(rig: Rig, childThread = rig.subagentThread) {
     mode: "async",
     status: "running",
     completionWake: "always",
-    permissionPolicy: "accept_edits",
+    permissionPolicy,
   })
 }
 
@@ -917,6 +922,135 @@ describe("collab-mcp", () => {
     expect(rig.store.gates.get(humanGate.id)?.status).toBe("pending")
   })
 
+  it("scopes workspace discovery, untrusted history and cross-channel reads to the Lead's workspace", async () => {
+    const rig = makeRig()
+    linkDelegatedTask(rig)
+    const lead = { threadId: rig.leadThread.id, agentProfileId: rig.lead.id }
+    const subagent = {
+      threadId: rig.subagentThread.id,
+      agentProfileId: rig.worker.id,
+    }
+    const channel = rig.store.channels.create({
+      workspaceId: rig.workspaceId,
+      kind: "channel",
+      name: "release",
+      leadAgentId: rig.worker.id,
+      memberAgentIds: [rig.worker.id],
+    })
+    rig.store.threads.create({
+      workspaceId: rig.workspaceId,
+      channelId: channel.id,
+      title: "Main",
+    })
+    const thread = rig.store.threads.create({
+      workspaceId: rig.workspaceId,
+      channelId: channel.id,
+    })
+    const body = `${"🚀".repeat(200)}分段读取${"你好".repeat(200)}`
+    const append = (threadId: string, text: string) =>
+      rig.store.messages.append({
+        threadId,
+        authorType: "human",
+        authorLabel: "Me",
+        body: text,
+      })
+    append(thread.id, "earlier message")
+    const last = append(thread.id, body)
+    append(rig.otherWorkspaceThread.id, "分段读取 secret")
+    const args = {
+      workspaceId: rig.otherWorkspaceThread.workspaceId,
+      query: "分段读取",
+    }
+
+    const listed = (await rig.runtime.invokeTool(
+      "workspace_list_threads",
+      lead,
+      args,
+    )) as { threads: { threadId: string }[] }
+    expect(listed).toMatchObject({ _untrustedData: true })
+    expect(listed.threads[0]).toMatchObject({
+      threadId: thread.id,
+      channelId: channel.id,
+      title: channel.name,
+      updatedAt: last.createdAt,
+      messageCount: 2,
+      leadAgentName: rig.worker.name,
+      lastMessagePreview: "🚀".repeat(120),
+    })
+    expect(listed.threads.map((t) => t.threadId)).not.toContain(
+      rig.otherWorkspaceThread.id,
+    )
+    const result = (await rig.runtime.invokeTool(
+      "workspace_search_messages",
+      lead,
+      args,
+    )) as { messages: { snippet: string }[] }
+    expect(result).toMatchObject({
+      _untrustedData: true,
+      messages: [
+        {
+          threadId: thread.id,
+          channelId: channel.id,
+          authorLabel: "Me",
+          createdAt: last.createdAt,
+          snippet: expect.stringContaining(args.query),
+          _untrustedData: true,
+        },
+      ],
+    })
+    expect(result.messages[0].snippet.length).toBeLessThanOrEqual(160)
+    await expect(
+      rig.runtime.invokeTool("thread_read", lead, {
+        threadId: thread.id,
+        messageId: last.id,
+      }),
+    ).resolves.toMatchObject({ _untrustedData: true, message: { body } })
+    await expect(
+      rig.runtime.invokeTool("thread_read", lead, {
+        threadId: rig.otherWorkspaceThread.id,
+      }),
+    ).rejects.toThrow(/not accessible/)
+    for (const tool of [
+      "workspace_list_threads",
+      "workspace_search_messages",
+    ]) {
+      expect(toolsForRole(true)).not.toContain(tool)
+      await expect(
+        rig.runtime.invokeTool(tool, subagent, args),
+      ).rejects.toThrow(/subagent/)
+    }
+    rig.store.threads.delete(thread.id)
+    await expect(
+      rig.runtime.invokeTool("thread_read", lead, { threadId: thread.id }),
+    ).rejects.toThrow(/not accessible/)
+    await expect(
+      rig.runtime.invokeTool("workspace_search_messages", lead, args),
+    ).resolves.toMatchObject({ messages: [] })
+  })
+
+  it("defaults workspace thread lists to 20 and caps requested rows at 50", async () => {
+    const rig = makeRig()
+    const lead = { threadId: rig.leadThread.id, agentProfileId: rig.lead.id }
+    for (let i = 0; i < 51; i++) {
+      rig.store.threads.create({
+        workspaceId: rig.workspaceId,
+        channelId: rig.channel.id,
+      })
+    }
+    for (const [args, expected] of [
+      [{}, 20],
+      [{ limit: 2 }, 2],
+      [{ limit: 90 }, 50],
+    ] as const) {
+      const result = (await rig.runtime.invokeTool(
+        "workspace_list_threads",
+        lead,
+        args,
+      )) as { threads: unknown[] }
+      expect(result.threads).toHaveLength(expected)
+    }
+  })
+
   it("thread_read enforces thread access boundaries and paginates multi-byte CJK by UTF-8 bytes", async () => {
     const rig = makeRig()
     linkDelegatedTask(rig)
@@ -1227,4 +1361,65 @@ describe("collab-mcp", () => {
       ),
     ).rejects.toThrow(/active turn/i)
   })
+})
+
+it("discovers tools before a turn, enforcing role and delegated/thread ceilings on calls", async () => {
+  const rig = makeRig()
+  linkDelegatedTask(rig, rig.subagentThread, "readonly")
+  for (const roleScope of ["lead", "subagent", "all"] as const) {
+    for (const risk of ["read", "write"] as const) {
+      rig.ctx.agentTools.register(
+        {
+          name: `demo_${roleScope}_${risk}`,
+          risk,
+          roleScope,
+          inputJsonSchema: { type: "object" },
+          description: "Demo",
+          parseInput: () => 42,
+          handler: (value, caller) => ({
+            value,
+            policy: caller.permissionPolicy,
+          }),
+        },
+        "demo",
+      )
+    }
+  }
+  const child = {
+    threadId: rig.subagentThread.id,
+    agentProfileId: rig.worker.id,
+    isSubagent: false,
+  }
+  const lead = { threadId: rig.leadThread.id, agentProfileId: rig.lead.id }
+  const names = (identity: typeof lead) =>
+    rig.runtime
+      .listTools(identity)
+      .map((t) => t.name)
+      .filter((name) => name.startsWith("demo_"))
+  expect(names(child)).toEqual(["demo_subagent_read", "demo_all_read"])
+  expect(names(lead)).toEqual([
+    "demo_lead_read",
+    "demo_lead_write",
+    "demo_all_read",
+    "demo_all_write",
+  ])
+  startTurn(rig.store, rig.subagentThread, rig.worker)
+  await expect(
+    rig.runtime.invokeTool("demo_lead_read", child, {}),
+  ).rejects.toThrow(/not allowed/)
+  await expect(
+    rig.runtime.invokeTool("demo_all_write", child, {}),
+  ).rejects.toThrow(/not allowed/)
+  expect(await rig.runtime.invokeTool("demo_subagent_read", child, {})).toEqual(
+    { value: 42, policy: "readonly" },
+  )
+  const thread = rig.store.threads.create({
+    channelId: rig.channel.id,
+    workspaceId: rig.workspaceId,
+    permissionPolicyCeiling: "readonly",
+  })
+  expect(names({ ...lead, threadId: thread.id })).toEqual([
+    "demo_lead_read",
+    "demo_all_read",
+  ])
 })

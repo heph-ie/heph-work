@@ -118,7 +118,9 @@
           "gates",
           "ui",
           "desktop.browser",
-          "desktop.browser.inspect"
+          "desktop.browser.inspect",
+          "desktop.browser.control",
+          "agentTools"
         ]
       }
     }

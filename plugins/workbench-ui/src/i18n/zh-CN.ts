@@ -88,6 +88,8 @@ export const zhCN = {
   changes: "更改",
   diff: "Diff",
   terminal: "终端",
+  reject: "拒绝",
+  approveSession: "本次会话内批准",
   approve: "批准",
   deny: "拒绝",
   cancelGate: "忽略",

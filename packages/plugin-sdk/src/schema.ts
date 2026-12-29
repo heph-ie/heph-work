@@ -1,3 +1,4 @@
+import { HephPluginPermissionSchema } from "@heph/protocol"
 import { z } from "zod"
 export const ALLOWED_THEME_CSS_TOKENS = [
   "--accent-bg",
@@ -134,21 +135,8 @@ const declaration = z.strictObject({
   pairLabelZh: text.optional(),
   path,
 })
-export const HephPluginPermissionSchema = z.enum([
-  "http",
-  "ws",
-  "rpc",
-  "commands",
-  "mcp",
-  "storage",
-  "locks",
-  "import",
-  "artifacts",
-  "gates",
-  "ui",
-  "desktop.browser",
-  "desktop.browser.inspect",
-])
+
+export { HephPluginPermissionSchema }
 export const HephPluginManifestSchema = z
   .strictObject({
     ...metadata,

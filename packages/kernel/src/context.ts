@@ -13,6 +13,7 @@ import {
   type ResolvedPluginTree,
 } from "./patch-loader.js"
 import {
+  AgentToolRegistryService,
   ArtifactService,
   ClientPluginRegistryService,
   CommandRegistryService,
@@ -182,6 +183,7 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
   new EffectRegistryService(ctx)
   new RpcRegistryService(ctx)
   new CommandRegistryService(ctx)
+  new AgentToolRegistryService(ctx)
   new McpRegistryService(ctx)
   new ClientPluginRegistryService(ctx)
   new ArtifactService(ctx, opts.store)
@@ -260,6 +262,7 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
         ...config
       } = { ...tree.plugins[id], ...meta?.config }
       const scope = ctx.extend({
+        pluginId: id,
         storage: ctx.storageFor(id),
         reportHealth: (update: Partial<PluginRuntimeHealth>) =>
           ctx.reportPluginHealth(id, update),
@@ -392,6 +395,25 @@ export function createSandboxedHostContext(
       execute(name, input) {
         check("commands")
         return scope.commands.execute(name, input)
+      },
+    },
+    // Raw handlers bypass the collaboration permission pipeline. Only the
+    // trusted host can inspect other plugins’ registrations.
+    agentTools: {
+      register(spec) {
+        check("agentTools")
+        scope.agentTools.register(spec, pluginId)
+      },
+      list() {
+        check("agentTools")
+        return scope.agentTools
+          .list()
+          .filter((tool) => tool.pluginId === pluginId)
+      },
+      get(name) {
+        check("agentTools")
+        const tool = scope.agentTools.get(name)
+        return tool?.pluginId === pluginId ? tool : undefined
       },
     },
     mcpRegistry: {

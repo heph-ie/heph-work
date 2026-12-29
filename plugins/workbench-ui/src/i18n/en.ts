@@ -92,6 +92,8 @@ export const en: Dictionary = {
   changes: "Changes",
   diff: "Diff",
   terminal: "Terminal",
+  reject: "Reject",
+  approveSession: "Approve for session",
   approve: "Approve",
   deny: "Deny",
   cancelGate: "Dismiss",

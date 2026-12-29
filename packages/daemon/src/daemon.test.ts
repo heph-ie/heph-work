@@ -1633,6 +1633,44 @@ describe("bundled profile assembly", () => {
 })
 
 describe("daemon plugin management", () => {
+  it.each([
+    { bundled: true, permissions: [], allowed: true },
+    { bundled: false, permissions: ["agentTools"], allowed: true },
+    { bundled: false, permissions: ["rpc"], allowed: false },
+  ])(
+    "checks agent tool registration for bundled=$bundled permissions=$permissions",
+    async ({ bundled, permissions, allowed }) => {
+      const homeDir = tmpDir("plugin-home-")
+      const pluginsDir = tmpDir("bundled-")
+      const id = "probe"
+      const dir = pluginFixture(
+        path.join(bundled ? pluginsDir : path.join(homeDir, "plugins"), id),
+        id,
+        { permissions },
+      )
+      writeFileSync(
+        path.join(dir, "index.js"),
+        `export default function(ctx) {
+      ctx.agentTools.register({name:"probe_read",pluginId:"spoof",description:"read",inputJsonSchema:{type:"object"},risk:"read",handler(){}})
+    }`,
+      )
+      const daemon = await startTestDaemon({
+        homeDir,
+        pluginsDir,
+        extraPatches: [writeExtraPatch(id)],
+      })
+      expect(daemon.ctx.agentTools.get("probe_read")?.pluginId).toBe(
+        allowed ? id : undefined,
+      )
+      if (!allowed)
+        expect(
+          daemon.ctx.plugins?.find((plugin) => plugin.id === id)?.error,
+        ).toContain('Permission "agentTools" required by plugin "probe"')
+      await daemon.ctx.dispose()
+      expect(daemon.ctx.agentTools.list()).toEqual([])
+    },
+  )
+
   it("resolves explicit paths before workspace packages and scans managed package names", async () => {
     const homeDir = tmpDir("plugin-home-")
     const workspaceDir = tmpDir("workspace-")
@@ -3737,6 +3775,20 @@ describe("daemon ownership and capabilities", () => {
       })
     expect(await (await post({})).json()).toEqual({ result: "done" })
     expect(invoke).toHaveBeenCalledWith(body)
+    const list = vi.fn(() => [])
+    daemon.ctx.rpc.register({
+      method: "collab.listTools",
+      internal: true,
+      handler: list,
+    })
+    expect(await (await post({ method: "collab.listTools" })).json()).toEqual({
+      result: [],
+    })
+    expect(list).toHaveBeenCalledWith(session)
+    expect(
+      (await post({ method: "collab.listTools", threadId: "other" })).status,
+    ).toBe(401)
+    expect(list).toHaveBeenCalledTimes(1)
     for (const patch of [
       { threadId: "other" },
       { agentProfileId: "other" },

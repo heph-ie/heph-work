@@ -501,6 +501,49 @@ describe("@heph/store", () => {
     expect(rowidAfter?.rowid).toBe(rowidBefore?.rowid)
   })
 
+  it("waits for all concurrent permission gates and broadcasts each transition once", () => {
+    const { store, ws, ch, ag } = setup()
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const key = { threadId: thread.id, agentProfileId: ag.id }
+    const session = store.memberSessions.upsert({ ...key, status: "running" })
+    const turn = store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+      triggerSequence: 1,
+    })
+    const transitions: string[] = []
+    store.events.subscribe((event) => {
+      if (event.type === "turn.updated")
+        transitions.push(event.payload.turn.status)
+    })
+    const raise = (payload: unknown) =>
+      store.gates.raise({
+        workspaceId: ws.id,
+        threadId: thread.id,
+        turnId: turn.id,
+        kind: "permission",
+        title: "Approval",
+        payload,
+      })
+    const first = raise({ request: {} })
+    const second = raise({ source: "plugin_tool" })
+    store.gates.resolve(first.id, { outcome: "approved" }, "human")
+    store.memberSessions.upsert({ ...key, status: "running" })
+    expect(
+      store.memberSessions.getByThreadAgent(thread.id, ag.id)?.status,
+    ).toBe("waiting_gate")
+    expect(store.turns.get(turn.id)?.status).toBe("waiting_gate")
+    store.gates.cancel(second.id)
+    expect(
+      store.memberSessions.getByThreadAgent(thread.id, ag.id)?.status,
+    ).toBe("running")
+    expect(store.turns.get(turn.id)?.status).toBe("running")
+    expect(transitions).toEqual(["waiting_gate", "running"])
+  })
+
   it("resolves decision gates only for the human actor", () => {
     const { store, ws, ch } = setup()
     const thread = store.threads.create({

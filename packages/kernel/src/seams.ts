@@ -1,9 +1,11 @@
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
 import type {
+  AgentToolSpec,
   ClientPluginEntry,
   HttpRouteResponse,
   PluginStorage,
+  RegisteredAgentTool,
 } from "@heph/plugin-sdk/host"
 import type {
   ArtifactRef,
@@ -337,6 +339,58 @@ export class CommandRegistryService extends Service {
   }
 }
 
+const reservedAgentTools = new Set([
+  "list_team_agents",
+  "delegate_task",
+  "task_status",
+  "task_send",
+  "task_cancel",
+  "thread_read",
+  "pending_request",
+  "ask_parent",
+  "ask_human_gate",
+  "thread_post_artifact",
+  "check_user_feedback",
+  "workspace_list_threads",
+  "workspace_search_messages",
+])
+
+export class AgentToolRegistryService extends Service {
+  private readonly tools = new Map<string, RegisteredAgentTool>()
+
+  constructor(ctx: Context) {
+    super(ctx, "agentTools")
+  }
+
+  register(spec: AgentToolSpec, pluginId = this.ctx.pluginId): void {
+    if (!pluginId)
+      throw new Error("Agent tool registration requires a plugin ID")
+    const tool = Object.freeze({ ...spec, pluginId })
+    const { name } = tool
+    if (typeof name !== "string" || !/^[a-z][a-z0-9_]{1,63}$/.test(name))
+      throw new Error(`Invalid agent tool name "${name}"`)
+    if (reservedAgentTools.has(name))
+      throw new Error(`Reserved agent tool name "${name}"`)
+    if (this.tools.has(name)) throw new Error(`Duplicate agent tool "${name}"`)
+    if (!["read", "write", "confirm"].includes(tool.risk))
+      throw new Error(`Invalid risk for agent tool "${name}"`)
+    this.ctx.effect(() => {
+      this.tools.set(name, tool)
+      return () => {
+        this.tools.delete(name)
+      }
+    }, `agentTools.register(${name})`)
+  }
+
+  list(): readonly RegisteredAgentTool[] {
+    return [...this.tools.values()]
+  }
+
+  get(name: string): RegisteredAgentTool | undefined {
+    return this.tools.get(name)
+  }
+}
+
 export interface McpServerSpec {
   id: string
   command: string
@@ -558,6 +612,8 @@ export function rootContext(ctx: Context): Context {
 
 declare module "cordis" {
   interface Context {
+    readonly pluginId?: string
+    agentTools: AgentToolRegistryService
     readonly storage: PluginStorage
     reportHealth(update: Partial<PluginRuntimeHealth>): void
     locks: PathWriteLock

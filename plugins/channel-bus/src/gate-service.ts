@@ -1,3 +1,7 @@
+import type {
+  AgentToolCallerContext,
+  AgentToolConfirmPresentation,
+} from "@heph/plugin-sdk/host"
 import type { DecisionGate, StoreDomainEvent } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import { ResolutionWaiter } from "./resolution-waiter.js"
@@ -27,13 +31,8 @@ export interface GateServiceOptions {
 /**
  * Unified "Needs you" decision-gate service (Task 10, Review Focus #1).
  *
- * Ownership boundary (BF-1): this service owns QUESTION-kind gates
- * (`ask_human_gate`) plus the unified human RPCs that resolve BOTH gate
- * kinds over `store.gates`. ACP permission gates are raised by
- * `@core/acp-runtime`'s client (`store.gates.raise` + domain-event wait)
- * and flow through the same resolution RPCs — channel-bus never raises a
- * permission gate, and nothing agent-reachable resolves any gate
- * (Red Line #4: the only actor is the hardcoded server-side "human").
+ * Owns question and plugin tool gates. ACP raises its own permission
+ * requests. Both paths share the same human-only resolution RPC.
  */
 export class GateService {
   private readonly store: HephStore
@@ -62,7 +61,7 @@ export class GateService {
   /**
    * Raises a structured agent question gate (`kind: "question"`) that
    * blocks the calling turn inside `Needs you` until resolved or
-   * cancelled. Permission gates are NEVER raised here (BF-1).
+   * cancelled.
    */
   raiseQuestionGate(input: {
     workspaceId: string
@@ -79,6 +78,58 @@ export class GateService {
       title: input.title,
       payload: input.payload ?? {},
     })
+  }
+
+  async requestPluginPermission(
+    caller: AgentToolCallerContext,
+    presentation: AgentToolConfirmPresentation & {
+      pluginId: string
+      toolName: string
+      allowSessionOption: boolean
+    },
+  ): Promise<{
+    outcome: "approved" | "approve_session" | "rejected" | "cancelled"
+    gateId?: string
+  }> {
+    const { workspaceId, threadId, turnId, signal } = caller
+    if (!turnId) throw new Error("plugin permission requires an active turn")
+    if (signal.aborted) return { outcome: "cancelled" }
+    const gate = this.store.gates.raise({
+      workspaceId,
+      threadId,
+      turnId,
+      kind: "permission",
+      title: presentation.title,
+      payload: { ...presentation, source: "plugin_tool" },
+    })
+    const gateId = gate.id
+    const cancel = () => {
+      if (this.store.gates.get(gateId)?.status === "pending")
+        this.cancelGate(gateId)
+    }
+    signal.addEventListener("abort", cancel, { once: true })
+    try {
+      if (signal.aborted) cancel()
+      const resolution = await this.awaitResolution(gateId)
+      if (signal.aborted) return { gateId, outcome: "cancelled" }
+      const outcome =
+        resolution && typeof resolution === "object" && "outcome" in resolution
+          ? resolution.outcome
+          : undefined
+      if (
+        outcome === "approved" ||
+        (outcome === "approve_session" && presentation.allowSessionOption)
+      ) {
+        return { gateId, outcome }
+      }
+      return { gateId, outcome: "rejected" }
+    } catch (error) {
+      if (!(error instanceof GateCancelledError)) throw error
+      cancel()
+      return { gateId, outcome: "cancelled" }
+    } finally {
+      signal.removeEventListener("abort", cancel)
+    }
   }
 
   /**
@@ -138,6 +189,7 @@ export class GateService {
           ? "answered"
           : decision.approved === true ||
               choice === "approved" ||
+              choice === "approve_session" ||
               choice === "allow_once" ||
               choice === "allow_always"
             ? "approved"

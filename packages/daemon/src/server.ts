@@ -1928,11 +1928,14 @@ async function bootDaemon(
         )
       )
         return sendJson(res, 401, { error: "unauthorized" })
-      const result = await ctx.rpc.dispatch("collab.invoke", {
-        tool,
-        ...session,
-        params,
-      })
+      const result =
+        body.method === "collab.listTools"
+          ? await ctx.rpc.dispatch("collab.listTools", session)
+          : await ctx.rpc.dispatch("collab.invoke", {
+              tool,
+              ...session,
+              params,
+            })
       sendJson(res, 200, { result: result ?? null })
     } catch (error) {
       if (error instanceof PayloadTooLargeError)

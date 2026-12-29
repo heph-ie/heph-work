@@ -33,12 +33,10 @@ import { type Context, Service } from "cordis"
 import { z } from "zod"
 import {
   COLLAB_MCP_SERVER_ID,
-  COLLAB_TOOLS,
   type CollabBridgeEnv,
   type CollabEnginePort,
   type CollabMcpDeps,
   CollabMcpRuntime,
-  type CollabToolName,
   collabMcpServerSpec,
   RUNNING_TASK_NEXT,
 } from "./collab-mcp.js"
@@ -354,6 +352,10 @@ export class ChannelBusEngine implements CollabEnginePort {
         this.taskWaiters.resolve(task.id, undefined)
       }
     })
+  }
+
+  turnCeiling(id: string) {
+    return this.activeTurnCeilingByTurnId.get(id)
   }
 
   dispose(): void {
@@ -2555,6 +2557,9 @@ export class ChannelBusService extends Service {
       recoverStaleDelegations(host.store)
     }
     const collabDeps: CollabMcpDeps = {
+      agentTools: host.agentTools,
+      audit: (record) => host.logger(JSON.stringify(record)),
+      turnCeiling: (id) => this.engine.turnCeiling(id),
       store: host.store,
       engine: this.engine,
       gates: this.gates,
@@ -2649,9 +2654,20 @@ export class ChannelBusService extends Service {
       },
     })
     this.ctx.rpc.register({
+      method: "collab.listTools",
+      inputSchema: z.object({
+        threadId: z.string().min(1),
+        agentProfileId: z.string().min(1),
+      }),
+      handler: (params) =>
+        this.collab.listTools(
+          params as { threadId: string; agentProfileId: string },
+        ),
+    })
+    this.ctx.rpc.register({
       method: "collab.invoke",
       inputSchema: z.object({
-        tool: z.enum(COLLAB_TOOLS),
+        tool: z.string().min(1),
         threadId: z.string().min(1),
         agentProfileId: z.string().min(1),
         params: z.unknown().optional(),
@@ -2663,7 +2679,7 @@ export class ChannelBusService extends Service {
           agentProfileId,
           params: toolParams,
         } = params as {
-          tool: CollabToolName
+          tool: string
           threadId: string
           agentProfileId: string
           params?: unknown

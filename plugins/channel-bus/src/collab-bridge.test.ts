@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest"
-import { createCollabInvoke } from "./collab-bridge.js"
+import {
+  createCollabBridgeServer,
+  createCollabInvoke,
+} from "./collab-bridge.js"
 import { collabMcpServerSpec } from "./collab-mcp.js"
 
 const session = {
@@ -74,4 +77,38 @@ it("wraps legacy harness requests in collab.invoke RPC", async () => {
     method: "collab.invoke",
     params: payload,
   })
+})
+
+it("lists and invokes plugin tools over the session-bound bridge", async () => {
+  const { env } = collabMcpServerSpec(session, {
+    ...bridge,
+    mintCollabToken: () => "scoped",
+  })
+  const tools = [
+    {
+      name: "plugin_read",
+      description: "Read",
+      inputSchema: { type: "object" },
+    },
+  ]
+  const post = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ result: tools }))
+    .mockResolvedValueOnce(Response.json({ result: 42 }))
+  vi.stubGlobal("fetch", post)
+  const invoke = createCollabInvoke(env)
+  const server = createCollabBridgeServer(invoke, {
+    isSubagent: true,
+    listTools: invoke.listTools,
+  })
+  expect(await server.listTools()).toEqual(tools)
+  expect(await server.callTool("plugin_read", {})).toMatchObject({
+    content: [{ text: "42" }],
+  })
+  expect(
+    post.mock.calls.map(([, init]) => JSON.parse(String(init?.body))),
+  ).toEqual([
+    { method: "collab.listTools", ...session },
+    { tool: "plugin_read", params: {}, ...session },
+  ])
 })

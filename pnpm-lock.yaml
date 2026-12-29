@@ -526,6 +526,9 @@ importers:
       '@heph/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@heph/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
       '@heph/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

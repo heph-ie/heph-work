@@ -73,6 +73,63 @@ function writeProfilesDir(profile: string, patch: string): string {
   return dir
 }
 
+describe("agent tool registry", () => {
+  const spec = {
+    name: "my_tool",
+    risk: "read" as const,
+    description: "Read data",
+    inputJsonSchema: { type: "object" },
+    handler: () => "result",
+  }
+
+  it("validates names, stamps native scopes and releases registrations on disposal", async () => {
+    const ctx = createHostContext({
+      homeDir: tmpDir("heph-home-"),
+      profile: "test",
+      profilesDir: writeProfilesDir("test", "plugins: { first: {} }"),
+      store: openStore(":memory:"),
+      resolvePlugin: () => (fiber) => {
+        fiber.agentTools.register(spec)
+      },
+    })
+    await ctx.start()
+    expect(ctx.agentTools.list()).toEqual([{ ...spec, pluginId: "first" }])
+    expect(ctx.agentTools.get(spec.name)).toBe(ctx.agentTools.list()[0])
+    const sandbox = createSandboxedHostContext(ctx, {
+      pluginId: "second",
+      permissions: new Set(["agentTools"]),
+    })
+    expect(sandbox.agentTools.list()).toEqual([])
+    expect(sandbox.agentTools.get(spec.name)).toBeUndefined()
+    expect(() => sandbox.agentTools.register(spec)).toThrow(/duplicate/i)
+    for (const name of ["", "x", "a".repeat(65), "a-b", "Ab", "1abc", "_tool"])
+      expect(() => sandbox.agentTools.register({ ...spec, name })).toThrow(
+        /invalid/i,
+      )
+    for (const name of [
+      "list_team_agents",
+      "delegate_task",
+      "task_status",
+      "task_send",
+      "task_cancel",
+      "thread_read",
+      "pending_request",
+      "ask_parent",
+      "ask_human_gate",
+      "thread_post_artifact",
+      "check_user_feedback",
+      "workspace_list_threads",
+      "workspace_search_messages",
+    ])
+      expect(() => sandbox.agentTools.register({ ...spec, name })).toThrow(
+        /reserved/i,
+      )
+    await ctx.dispose()
+    expect(ctx.agentTools.list()).toEqual([])
+    expect(ctx.agentTools.get(spec.name)).toBeUndefined()
+  })
+})
+
 describe("native plugin storage", () => {
   it("isolates fiber storage and persists private JSON after disposal", async () => {
     const homeDir = tmpDir("heph-home-")

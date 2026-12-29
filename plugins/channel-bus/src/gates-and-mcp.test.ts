@@ -329,6 +329,7 @@ async function seedTurn(
     ...(opts.hopCount !== undefined ? { hopCount: opts.hopCount } : {}),
   })
   const session = rig.store.memberSessions.upsert({
+    status: "running",
     threadId: rig.thread.id,
     agentProfileId: rig.agents[agentName].id,
   })
@@ -771,12 +772,7 @@ describe("collab MCP bridge whitelist (BF-4)", () => {
       ...SUBAGENT_COLLAB_TOOLS,
     ])
 
-    for (const forbidden of [
-      "gate.resolve",
-      "gate.cancel",
-      "stopThread",
-      "rm_rf",
-    ]) {
+    for (const forbidden of ["gate.resolve", "gate.cancel", "stopThread"]) {
       await expect(leadBridge.callTool(forbidden, {})).rejects.toThrow(
         /unknown collab tool/,
       )
@@ -1246,4 +1242,221 @@ it("advertises and enforces nonblank MCP parameters", async () => {
       { targetAgent: "agent", task: "  " },
     ),
   ).rejects.toThrow(/task/)
+})
+
+describe("plugin tool permissions", () => {
+  async function setup(
+    policy: AgentProfile["permissionPolicy"],
+    risk: "read" | "write" | "confirm",
+  ) {
+    const rig = await makeRig({ permissionPolicy: policy })
+    const { ChannelBusService } = await import("./channel-service.js")
+    const service = new ChannelBusService(rig.ctx)
+    const identity = {
+      threadId: rig.thread.id,
+      agentProfileId: rig.agents.claude.id,
+    }
+    let signal: AbortSignal | undefined
+    let calls = 0
+    rig.ctx.agentTools.register(
+      {
+        name: "demo_tool",
+        risk,
+        description: "Demo",
+        inputJsonSchema: { type: "object" },
+        confirmSummary: (input, caller) => {
+          signal = caller.signal
+          return (input as { sensitive?: boolean }).sensitive
+            ? { title: "Sensitive action" }
+            : null
+        },
+        handler: (input, caller) => {
+          calls++
+          return {
+            thread: caller.threadId,
+            policy: caller.permissionPolicy,
+            input,
+          }
+        },
+      },
+      "demo",
+    )
+    return {
+      ...rig,
+      service,
+      identity,
+      getSignal: () => signal,
+      calls: () => calls,
+      invoke: (params: unknown = {}) =>
+        rig.ctx.rpc.dispatch("collab.invoke", {
+          tool: "demo_tool",
+          ...identity,
+          params,
+        }),
+      resolve: async (outcome: string) => {
+        await waitUntil(() => rig.store.gates.listPending().length > 0)
+        const gate = rig.store.gates.listPending()[0]
+        await rig.ctx.rpc.dispatch("gate.resolve", {
+          gateId: gate.id,
+          resolution: { outcome },
+        })
+        return gate
+      },
+    }
+  }
+  for (const [policy, expected] of [
+    ["readonly", ["allow", "deny", "deny"]],
+    ["ask", ["allow", "session", "gate"]],
+    ["accept_edits", ["allow", "allow", "gate"]],
+    ["full_access", ["allow", "allow", "allow"]],
+  ] as const) {
+    for (const [i, risk] of (["read", "write", "confirm"] as const).entries()) {
+      it(`${policy} / ${risk}`, async () => {
+        const rig = await setup(policy, risk)
+        const action = expected[i]
+        const tools = (await rig.ctx.rpc.dispatch(
+          "collab.listTools",
+          rig.identity,
+        )) as { name: string }[]
+        expect(tools.some((t) => t.name === "demo_tool")).toBe(
+          action !== "deny",
+        )
+        await expect(rig.invoke()).rejects.toThrow(/active turn/)
+        const turn = await seedTurn(rig, "claude")
+        const result = rig.invoke({
+          threadId: "spoof",
+          token: "sensitive-token",
+        })
+        if (action === "deny") {
+          await expect(result).rejects.toThrow(/not allowed/)
+          expect(rig.calls()).toBe(0)
+          return
+        }
+        if (action === "session" || action === "gate") {
+          await waitUntil(() => rig.store.gates.listPending().length === 1)
+          expect(rig.store.turns.get(turn.id)?.status).toBe("waiting_gate")
+          expect(
+            rig.store.memberSessions.getByThreadAgent(
+              rig.thread.id,
+              turn.agentProfileId,
+            )?.status,
+          ).toBe("waiting_gate")
+          const gate = await rig.resolve(
+            action === "session" ? "approve_session" : "approved",
+          )
+          expect(gate.payload).toMatchObject({
+            source: "plugin_tool",
+            pluginId: "demo",
+            toolName: "demo_tool",
+            allowSessionOption: action === "session",
+          })
+          expect(JSON.stringify(gate.payload)).not.toContain("sensitive-token")
+        }
+        await expect(result).resolves.toMatchObject({
+          thread: rig.thread.id,
+          policy,
+        })
+        expect(rig.store.turns.get(turn.id)?.status).toBe("running")
+        expect(
+          rig.store.memberSessions.getByThreadAgent(
+            rig.thread.id,
+            turn.agentProfileId,
+          )?.status,
+        ).toBe("running")
+        expect(rig.calls()).toBe(1)
+        const event = rig.store.turnEvents.listByTurn(turn.id).at(-1)
+        expect(event).toMatchObject({
+          kind: "tool_result",
+          payload: {
+            source: "plugin_tool",
+            tool: "demo_tool",
+            pluginId: "demo",
+            risk,
+            outcome: "success",
+            durationMs: expect.any(Number),
+          },
+        })
+        expect(JSON.stringify(event)).not.toContain("sensitive-token")
+      })
+    }
+  }
+  it("caches session approval but still gates escalated calls", async () => {
+    const rig = await setup("ask", "write")
+    await seedTurn(rig, "claude")
+    const first = rig.invoke()
+    await rig.resolve("approve_session")
+    await first
+    await rig.invoke()
+    const escalated = rig.invoke({ sensitive: true })
+    const gate = await rig.resolve("rejected")
+    expect(gate.payload).toMatchObject({
+      title: "Sensitive action",
+      allowSessionOption: false,
+    })
+    await expect(escalated).resolves.toMatchObject({
+      ok: false,
+      rejected: true,
+    })
+    expect(rig.calls()).toBe(2)
+  })
+  it("escalates under accept_edits and Stop aborts the pending call", async () => {
+    const rig = await setup("accept_edits", "write")
+    await seedTurn(rig, "claude")
+    const pending = rig.invoke({ sensitive: true })
+    await waitUntil(() => rig.store.gates.listPending().length === 1)
+    const gate = rig.store.gates.listPending()[0]
+    await rig.service.stopThread(rig.thread.id)
+    await expect(pending).resolves.toMatchObject({ ok: false, rejected: true })
+    expect(rig.getSignal()?.aborted).toBe(true)
+    expect(rig.store.gates.get(gate.id)?.status).toBe("cancelled")
+    expect(rig.calls()).toBe(0)
+  })
+  it("bounds UTF-8 before returning to HTTP and rejects invalid inputs and unknown tools", async () => {
+    const rig = await setup("full_access", "write")
+    await seedTurn(rig, "claude")
+    await expect(rig.invoke([])).rejects.toThrow(/plain object/)
+    await expect(
+      rig.service.collab.invokeTool("rm_rf", rig.identity, {}),
+    ).rejects.toThrow(/unknown collab tool/)
+    const result = await rig.invoke({
+      sensitive: true,
+      text: "中🪴".repeat(9000),
+    })
+    expect(result).toMatchObject({ truncated: true })
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(30000)
+  })
+})
+
+it("propagates Stop to a running plugin handler", async () => {
+  const rig = await makeRig()
+  const { ChannelBusService } = await import("./channel-service.js")
+  const service = new ChannelBusService(rig.ctx)
+  const turn = await seedTurn(rig, "claude")
+  let signal: AbortSignal | undefined
+  rig.ctx.agentTools.register(
+    {
+      name: "wait_for_stop",
+      description: "Wait",
+      inputJsonSchema: { type: "object" },
+      risk: "read",
+      handler: (_, caller) =>
+        new Promise<void>((resolve) => {
+          signal = caller.signal
+          signal.addEventListener("abort", () => resolve(), { once: true })
+        }),
+    },
+    "demo",
+  )
+  const pending = service.collab.invokeTool(
+    "wait_for_stop",
+    collabCtx(rig, turn),
+    {},
+  )
+  await waitUntil(() => signal !== undefined)
+  await service.stopThread(rig.thread.id)
+  expect(signal?.aborted).toBe(true)
+  await expect(pending).resolves.toMatchObject({
+    ok: false,
+    reason: "cancelled",
+  })
 })

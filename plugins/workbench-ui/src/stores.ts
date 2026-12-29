@@ -398,14 +398,11 @@ export function createWorkbenchStores(): WorkbenchStores {
         message.set((prev) => upsertById(prev, appended))
         return
       }
-      case "turn.started": {
-        const started = (payload as { turn: Turn }).turn
-        turn.set((prev) => upsertById(prev, started))
-        return
-      }
+      case "turn.started":
+      case "turn.updated":
       case "turn.completed": {
-        const completed = (payload as { turn: Turn }).turn
-        turn.set((prev) => upsertById(prev, completed))
+        const current = (payload as { turn: Turn }).turn
+        turn.set((prev) => upsertById(prev, current))
         return
       }
       case "turn_event.appended": {

@@ -4,6 +4,7 @@ import jsonSchema from "../schemas/heph-plugin.v1.schema.json" with {
   type: "json",
 }
 import {
+  type AgentToolSpec,
   ALLOWED_THEME_CSS_TOKENS,
   type ClientPluginEntry,
   type ComposerContextInput,
@@ -18,8 +19,10 @@ import {
   type FilePreviewerSpec,
   type FilePreviewTarget,
   type HephClientContext,
+  type HephHostContext,
   type HttpRouteResponse,
   type PickElementOptions,
+  type RegisteredAgentTool,
   type ResourcePriority,
   type UiMount,
 } from "./index.js"
@@ -55,6 +58,21 @@ it.each(entries)("accepts $kind", (entry) => {
 it("accepts the import permission for host plugins", () => {
   const value = { ...plugin, kind: "host", host, permissions: ["import"] }
   expect(manifest.parse(value)).toEqual(value)
+})
+it("exposes plain JSON schemas and host-stamped agent tools", () => {
+  const value = { ...plugin, kind: "host", host, permissions: ["agentTools"] }
+  expect(manifest.parse(value)).toEqual(value)
+  type Tools = HephHostContext["agentTools"]
+  expectTypeOf<Tools["register"]>().parameters.toEqualTypeOf<[AgentToolSpec]>()
+  expectTypeOf<AgentToolSpec["inputJsonSchema"]>().toEqualTypeOf<
+    Record<string, unknown>
+  >()
+  expectTypeOf<Tools["list"]>().returns.toEqualTypeOf<
+    readonly RegisteredAgentTool[]
+  >()
+  expectTypeOf<Tools["get"]>().returns.toEqualTypeOf<
+    RegisteredAgentTool | undefined
+  >()
 })
 it("keeps the published schema synchronized", () =>
   expect(z.toJSONSchema(manifest)).toEqual(jsonSchema))
@@ -340,7 +358,11 @@ it("exposes v1.1 host and client contracts through the package entry", () => {
 })
 
 it("accepts desktop browser permissions and exposes optional client services", () => {
-  const permissions = ["desktop.browser", "desktop.browser.inspect"]
+  const permissions = [
+    "desktop.browser",
+    "desktop.browser.inspect",
+    "desktop.browser.control",
+  ]
   expect(
     manifest.parse({ ...base, kind: "ui", apiVersion: 1, client, permissions })
       .permissions,

@@ -5970,6 +5970,58 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     },
   )
 
+  it.each([
+    ["en", "approval", true],
+    ["zh-CN", "needs-you", true],
+    ["zh-CN", "approval", false],
+    ["en", "needs-you", false],
+  ] as const)(
+    "renders %s plugin permission in %s with session choice %s",
+    async (locale, surface, allowSessionOption) => {
+      const stores = createWorkbenchStores()
+      seedStores(stores, { channelKind: "channel" })
+      const client = mockClient()
+      const payload = {
+        source: "plugin_tool",
+        pluginId: "example",
+        toolName: "todo_create",
+        title: "Create task",
+        detail: "Plan the next release",
+        allowSessionOption,
+      }
+      stores.gate.set(() => [{ ...approval, title: payload.title, payload }])
+      render(
+        <AppProvider stores={stores} client={client} initialLocale={locale}>
+          {surface === "approval" ? (
+            <PendingApprovalDock threadId="th_1" />
+          ) : (
+            <NeedsYouInbox onClose={() => {}} />
+          )}
+        </AppProvider>,
+      )
+      const labels = locale === "en" ? en : zhCN
+      expect(screen.getByText(payload.detail)).toBeTruthy()
+      expect(screen.queryByText("plugin_tool")).toBeNull()
+      expect(screen.getByTestId(`${surface}-deny`).textContent).toBe(
+        labels.reject,
+      )
+      expect(screen.getByTestId(`${surface}-approve`).textContent).toBe(
+        labels.approve,
+      )
+      if (allowSessionOption) {
+        await act(async () => {
+          fireEvent.click(screen.getByText(labels.approveSession))
+        })
+        expect(client.call).toHaveBeenCalledWith("gate.resolve", {
+          gateId: approval.id,
+          resolution: { outcome: "approve_session" },
+        })
+      } else {
+        expect(screen.queryByText(labels.approveSession)).toBeNull()
+      }
+    },
+  )
+
   it("shows the request title once and locks all actions during resolution", async () => {
     const stores = createWorkbenchStores()
     stores.gate.set(() => [
@@ -6006,6 +6058,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
 
   it.each([
     ["approved", "rejected"],
+    ["approve_session", "rejected"],
     ["allow_once", "reject_once"],
     ["allow_always", "reject_always"],
   ])(

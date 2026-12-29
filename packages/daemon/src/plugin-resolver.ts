@@ -297,14 +297,17 @@ export async function resolvePluginComponent(
   const client = resolveNativeClientEntry(dir, manifest)
   const registerClient =
     client && withClient(pluginId, root, client.clientFile, manifest)
+  const workspaceDir = opts.workspaceDir ?? workspacePluginsDir()
+  const permissions = new Set(manifest.permissions ?? [])
+  if (
+    existsSync(workspaceDir) &&
+    path.dirname(root) === realpathSync(workspaceDir)
+  )
+    permissions.add("agentTools")
   const options = {
     pluginId,
-    permissions: new Set(manifest.permissions ?? []),
-    additionalRpcMethods: persistenceMethods(
-      manifest,
-      root,
-      opts.workspaceDir ?? workspacePluginsDir(),
-    ),
+    permissions,
+    additionalRpcMethods: persistenceMethods(manifest, root, workspaceDir),
     hasClient: Boolean(client),
   }
   const plugin = host as HephHostPlugin | undefined

@@ -102,7 +102,67 @@ export interface UpgradeSocket extends AsyncIterable<Uint8Array> {
   destroy(error?: Error): void
 }
 
+export type AgentToolRisk = "read" | "write" | "confirm"
+export type AgentToolRoleScope = "lead" | "subagent" | "all"
+export type EffectivePermissionPolicy =
+  "readonly" | "ask" | "accept_edits" | "full_access"
+
+export interface AgentToolCallerContext {
+  readonly workspaceId: string
+  readonly channelId: string
+  readonly threadId: string
+  /** Present only during invocation. */
+  readonly turnId?: string
+  readonly agentProfileId: string
+  /** Lowest policy allowed by the profile, thread and delegated task. */
+  readonly permissionPolicy: EffectivePermissionPolicy
+  readonly isSubagent: boolean
+  readonly worktreePath?: string
+  readonly signal: AbortSignal
+}
+
+export interface AgentToolConfirmPresentation {
+  /** Short title shown to the reviewer in Needs you. */
+  title: string
+  /** Optional concise markdown/plain detail shown to the human reviewer. */
+  detail?: string
+}
+
+export interface AgentToolSpec {
+  /** Globally unique snake_case tool name, such as `todo_create`. */
+  name: string
+  /** Clear model-facing description including usage constraints. */
+  description: string
+  /** Plain object JSON Schema advertised to MCP without a shared validator. */
+  inputJsonSchema: Record<string, unknown>
+  /** Defaults to checking for a plain object. */
+  parseInput?: (raw: unknown) => unknown
+  /** Defaults to all roles. */
+  roleScope?: AgentToolRoleScope
+  /** The host enforces this risk against the caller's effective policy. */
+  risk: AgentToolRisk
+  /** Return a summary to request confirmation below full access. */
+  confirmSummary?: (
+    input: unknown,
+    caller: AgentToolCallerContext,
+  ) =>
+    | AgentToolConfirmPresentation
+    | null
+    | Promise<AgentToolConfirmPresentation | null>
+  handler: (
+    input: unknown,
+    caller: AgentToolCallerContext,
+  ) => unknown | Promise<unknown>
+}
+
+export type RegisteredAgentTool = AgentToolSpec & { readonly pluginId: string }
+
 export interface HephHostContext {
+  /** Sandboxed plugins can inspect only their own registered handlers. */
+  agentTools: Registry<AgentToolSpec> & {
+    list(): readonly RegisteredAgentTool[]
+    get(name: string): RegisteredAgentTool | undefined
+  }
   http: Registry<
     | {
         path: string

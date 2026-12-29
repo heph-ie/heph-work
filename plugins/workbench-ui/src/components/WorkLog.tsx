@@ -49,6 +49,7 @@ function ApprovalChip({ gate }: { gate: DecisionGate }) {
     gate.status === "cancelled" || outcome === "cancelled"
       ? [t.cancelled, "text-ink-muted"]
       : outcome === "approved" ||
+          outcome === "approve_session" ||
           outcome === "allow_once" ||
           outcome === "allow_always"
         ? [t.approved, "text-m-eucalyptus"]

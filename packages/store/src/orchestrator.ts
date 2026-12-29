@@ -1773,7 +1773,15 @@ export class Orchestrator {
             ...(command.acpSessionId !== undefined
               ? { acpSessionId: command.acpSessionId }
               : {}),
-            ...(command.status !== undefined ? { status: command.status } : {}),
+            // ACP may finish its own request while a plugin gate is still open.
+            status:
+              command.status === "running" &&
+              current.status === "waiting_gate" &&
+              this.sql(
+                "SELECT 1 FROM turns WHERE member_session_id = ? AND status = 'waiting_gate' LIMIT 1",
+              ).get(current.id)
+                ? "waiting_gate"
+                : (command.status ?? current.status),
             lastSeenSequence: Math.max(
               current.lastSeenSequence,
               command.lastSeenSequence ?? current.lastSeenSequence,
@@ -2156,7 +2164,10 @@ export class Orchestrator {
         })
         return {
           value: gate,
-          events: [this.event("gate.raised", gate.workspaceId, { gate })],
+          events: [
+            ...this.syncPermissionWait(gate),
+            this.event("gate.raised", gate.workspaceId, { gate }),
+          ],
           effects: this.effectsOf(command),
         }
       }
@@ -2178,6 +2189,7 @@ export class Orchestrator {
         return {
           value: resolved,
           events: [
+            ...this.syncPermissionWait(gate),
             this.event("gate.resolved", gate.workspaceId, { gate: resolved }),
           ],
           effects: this.effectsOf(command),
@@ -2194,6 +2206,7 @@ export class Orchestrator {
         return {
           value: true,
           events: [
+            ...this.syncPermissionWait(gate),
             this.event("gate.cancelled", gate.workspaceId, { gateId: gate.id }),
           ],
           effects: this.effectsOf(command),
@@ -2687,6 +2700,33 @@ export class Orchestrator {
   // -------------------------------------------------------------------------
   // Shared helpers
   // -------------------------------------------------------------------------
+
+  // A turn may have several parallel permission requests. Commit the
+  // projection with the gate so observers never resume on a partial approval.
+  private syncPermissionWait(gate: DecisionGate): StoreDomainEvent[] {
+    if (gate.kind !== "permission" || !gate.turnId) return []
+    const turn = this.mustTurn(gate.turnId)
+    if (turn.threadId !== gate.threadId)
+      throw new Error("gate turn belongs to a different thread")
+    if (turn.status !== "running" && turn.status !== "waiting_gate") return []
+    const pending = this.sql(
+      "SELECT 1 FROM decision_gates WHERE turn_id = ? AND kind = 'permission' AND status = 'pending' LIMIT 1",
+    ).get(turn.id)
+    const status = pending ? "waiting_gate" : "running"
+    if (turn.status === status) return []
+    this.sql("UPDATE turns SET status = ? WHERE id = ?").run(status, turn.id)
+    this.sql(
+      "UPDATE member_sessions SET status = ?, updated_at = ? WHERE id = ?",
+    ).run(status, now(), turn.memberSessionId)
+    return [
+      this.event("turn.updated", gate.workspaceId, {
+        turn: { ...turn, status },
+      }),
+      this.event("member_session.upserted", gate.workspaceId, {
+        memberSession: this.mustMemberSession(turn.memberSessionId),
+      }),
+    ]
+  }
 
   private effectsOf(command: StoreCommand): OutboxRecord[] {
     return (command.effects ?? []).map((effect) => ({

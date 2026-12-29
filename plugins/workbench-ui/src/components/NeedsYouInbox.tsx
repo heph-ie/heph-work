@@ -42,12 +42,22 @@ function firstNonEmptyString(...values: unknown[]): string | undefined {
 }
 
 function extractPermissionDetails(gate: DecisionGate): {
+  pluginTool?: boolean
+  allowSessionOption?: boolean
   command?: string
   path?: string
   description?: string
   extraFields: { key: string; value: string }[]
 } {
   const payload = isRecord(gate.payload) ? gate.payload : undefined
+  if (gate.kind === "permission" && payload?.source === "plugin_tool") {
+    return {
+      pluginTool: true,
+      allowSessionOption: payload.allowSessionOption === true,
+      description: firstNonEmptyString(payload.detail),
+      extraFields: [],
+    }
+  }
   const request =
     payload && isRecord(payload.request) ? payload.request : undefined
   const raw = request && isRecord(request.raw) ? request.raw : undefined
@@ -416,7 +426,10 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   )
 
   const resolvePermission = useCallback(
-    (gate: DecisionGate, outcome: "approved" | "rejected") => {
+    (
+      gate: DecisionGate,
+      outcome: "approved" | "rejected" | "approve_session",
+    ) => {
       const trimmedNote = note.trim()
       const resolution =
         trimmedNote.length > 0 ? { outcome, note: trimmedNote } : { outcome }
@@ -587,7 +600,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     if (outcome === "rejected") {
       return { kind: "failed", label: t.rejected }
     }
-    if (outcome === "approved") {
+    if (outcome === "approved" || outcome === "approve_session") {
       return { kind: "done", label: t.approved }
     }
     if (outcome === "answered") {
@@ -932,7 +945,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             {focused.kind === "permission" && focusedPermission ? (
               <div className="flex flex-col gap-3">
                 {focusedPermission.description ? (
-                  <p className="text-[13.5px] leading-relaxed text-ink-secondary">
+                  <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink-secondary">
                     {focusedPermission.description}
                   </p>
                 ) : null}
@@ -1091,10 +1104,10 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                   <span className="break-all">{resolveError}</span>
                 </div>
               ) : null}
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <input
                   aria-label={t.decisionNotePlaceholder}
-                  className="h-9 min-w-0 flex-1 rounded-[var(--r-md)] bg-canvas px-3 text-[13px] text-ink-primary shadow-hairline outline-none placeholder:text-ink-placeholder focus:shadow-[0_0_0_1px_var(--accent-bg)]"
+                  className="h-9 min-w-[120px] flex-1 rounded-[var(--r-md)] bg-canvas px-3 text-[13px] text-ink-primary shadow-hairline outline-none placeholder:text-ink-placeholder focus:shadow-[0_0_0_1px_var(--accent-bg)]"
                   data-testid="needs-you-note-input"
                   onChange={(event) => setNote(event.target.value)}
                   onKeyDown={(event) => {
@@ -1131,7 +1144,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                       size="md"
                       variant="destructive"
                     >
-                      {t.deny}
+                      {focusedPermission?.pluginTool ? t.reject : t.deny}
                     </Button>
                     <Button
                       data-testid="needs-you-approve"
@@ -1144,6 +1157,19 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                     >
                       {t.approve}
                     </Button>
+                    {focusedPermission?.allowSessionOption && (
+                      <Button
+                        data-testid="needs-you-approve-session"
+                        disabled={resolving}
+                        onClick={() =>
+                          void resolvePermission(focused, "approve_session")
+                        }
+                        size="md"
+                        variant="secondary"
+                      >
+                        {t.approveSession}
+                      </Button>
+                    )}
                   </>
                 ) : (
                   <Button
