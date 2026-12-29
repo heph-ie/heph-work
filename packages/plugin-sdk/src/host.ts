@@ -128,6 +128,11 @@ export interface AgentToolConfirmPresentation {
   detail?: string
 }
 
+export interface PreparedAgentAction {
+  confirm?: AgentToolConfirmPresentation | null
+  execute: () => unknown | Promise<unknown>
+}
+
 export interface AgentToolSpec {
   /** Globally unique snake_case tool name, such as `todo_create`. */
   name: string
@@ -141,6 +146,11 @@ export interface AgentToolSpec {
   roleScope?: AgentToolRoleScope
   /** The host enforces this risk against the caller's effective policy. */
   risk: AgentToolRisk
+  /** Capture the reviewed target once. Supersedes confirmSummary and handler. */
+  prepare?: (
+    input: unknown,
+    caller: AgentToolCallerContext,
+  ) => PreparedAgentAction | Promise<PreparedAgentAction>
   /** Return a summary to request confirmation below full access. */
   confirmSummary?: (
     input: unknown,

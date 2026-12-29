@@ -1,4 +1,4 @@
-import type { HephHostContext } from "@heph/plugin-sdk/host"
+import type { AgentToolSpec, HephHostContext } from "@heph/plugin-sdk/host"
 import type {
   Automation,
   AutomationCreate,
@@ -95,12 +95,31 @@ function describe(item: Automation) {
   }
 }
 
+export type AutomationTarget = Automation & {
+  action: "run_thread" | "enqueue_todo"
+}
+
 interface Operations {
   list(workspaceId: string): Promise<Automation[]>
-  get(id: string, workspaceId: string): Promise<Automation>
+  get(id: string, workspaceId: string): Promise<AutomationTarget>
   create(data: AutomationCreate): Promise<Automation>
-  toggle(id: string, enabled: boolean, workspaceId: string): Promise<Automation>
-  runNow(id: string, workspaceId: string): Promise<AutomationRun>
+  toggle(target: AutomationTarget, enabled: boolean): Promise<Automation>
+  runNow(target: AutomationTarget): Promise<AutomationRun>
+}
+
+// Keep direct SDK callers on the same validation and execution path.
+function prepared(
+  prepare: NonNullable<AgentToolSpec["prepare"]>,
+): Pick<AgentToolSpec, "prepare" | "handler" | "confirmSummary"> {
+  return {
+    prepare,
+    async confirmSummary(input, caller) {
+      return (await prepare(input, caller)).confirm ?? null
+    },
+    async handler(input, caller) {
+      return (await prepare(input, caller)).execute()
+    },
+  }
 }
 
 export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
@@ -127,14 +146,14 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     risk: "confirm",
     roleScope: "lead",
     ...input(create),
-    confirmSummary(raw, caller) {
+    ...prepared((raw, caller) => {
       const { workspaceId } = workspace.parse(caller)
       const data = fields(raw, workspaceId)
       const next = nextRun(data)
       const interval = intervalFor(data)
       const prompt =
         data.prompt.length > 500 ? `${data.prompt.slice(0, 500)}…` : data.prompt
-      return {
+      const confirm = {
         title: `Create automation “${data.name}”`,
         detail: [
           `Schedule: ${data.cronExpr ? `cron ${data.cronExpr} (${data.timezone ?? "local"})` : "manual"}`,
@@ -147,11 +166,8 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
           `Prompt: ${prompt}`,
         ].join("\n"),
       }
-    },
-    async handler(raw, caller) {
-      const { workspaceId } = workspace.parse(caller)
-      return describe(await ops.create(fields(raw, workspaceId)))
-    },
+      return { confirm, execute: async () => describe(await ops.create(data)) }
+    }),
   })
   ctx.agentTools.register({
     name: "automation_toggle",
@@ -159,19 +175,18 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     risk: "confirm",
     roleScope: "lead",
     ...input(toggle),
-    async confirmSummary(raw, caller) {
+    ...prepared(async (raw, caller) => {
       const { workspaceId } = workspace.parse(caller)
       const { id, enabled } = toggle.parse(raw)
       const item = await ops.get(id, workspaceId)
       return {
-        title: `${enabled ? "Enable" : "Disable"} automation “${item.name}”`,
+        confirm: {
+          title: `${enabled ? "Enable" : "Disable"} automation “${item.name}”`,
+          detail: targetDetail(item),
+        },
+        execute: async () => describe(await ops.toggle(item, enabled)),
       }
-    },
-    async handler(raw, caller) {
-      const { workspaceId } = workspace.parse(caller)
-      const { id, enabled } = toggle.parse(raw)
-      return describe(await ops.toggle(id, enabled, workspaceId))
-    },
+    }),
   })
   ctx.agentTools.register({
     name: "automation_run_now",
@@ -180,14 +195,27 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
     risk: "confirm",
     roleScope: "lead",
     ...input(byId),
-    async confirmSummary(raw, caller) {
+    ...prepared(async (raw, caller) => {
       const { workspaceId } = workspace.parse(caller)
       const item = await ops.get(byId.parse(raw).id, workspaceId)
-      return { title: `Run automation “${item.name}” now` }
-    },
-    handler(raw, caller) {
-      const { workspaceId } = workspace.parse(caller)
-      return ops.runNow(byId.parse(raw).id, workspaceId)
-    },
+      return {
+        confirm: {
+          title: `Run automation “${item.name}” now`,
+          detail: targetDetail(item),
+        },
+        execute: () => ops.runNow(item),
+      }
+    }),
   })
+}
+
+function targetDetail(item: AutomationTarget) {
+  return [
+    `Revision: ${item.updatedAt}`,
+    `Action: ${item.action}`,
+    `Agent: ${item.agentProfileId}`,
+    `Isolation: ${item.isolation}`,
+    ...(item.precheckCmd ? [`Scheduled precheck: ${item.precheckCmd}`] : []),
+    `Prompt: ${item.prompt}`,
+  ].join("\n")
 }

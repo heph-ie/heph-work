@@ -47,6 +47,14 @@ async function workspaceRoots(ctx: HephHostContext, workspaceId: string) {
   )
 }
 
+function contains(roots: (string | null)[], path: string) {
+  return roots.some((root) => {
+    if (!root) return false
+    const rel = relative(root, path)
+    return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)
+  })
+}
+
 export default defineHostPlugin((ctx: HephHostContext) => {
   let disposed = false
   const ptys = new PtyHost()
@@ -62,9 +70,17 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       threadId: z.string().min(1).optional(),
       cwd: z.string().min(1),
     }),
-    handler: (params: unknown) => {
+    handler: async (params: unknown) => {
+      const options = params as Parameters<PtyHost["openShellPty"]>[0]
+      const { workspaceId } = options
+      let cwd = options.cwd
+      if (workspaceId !== undefined) {
+        cwd = await realpath(cwd)
+        if (!contains(await workspaceRoots(ctx, workspaceId), cwd))
+          throw new Error("Terminal directory outside workspace")
+      }
       if (disposed) throw new Error("Terminal plugin disposed")
-      return ptys.openShellPty(params as Parameters<PtyHost["openShellPty"]>[0])
+      return ptys.openShellPty({ ...options, cwd })
     },
   })
   ctx.rpc.register({
@@ -117,20 +133,11 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       exitCode,
     } of ptys.listRetained()) {
       if (id !== undefined && ptyId !== id) continue
-      if (owner !== workspaceId) {
+      if (owner !== undefined && owner !== workspaceId) continue
+      if (owner === undefined) {
         roots ??= await workspaceRoots(ctx, workspaceId)
         const path = await realpath(cwd).catch(() => null)
-        if (
-          !path ||
-          !roots.some((root) => {
-            if (!root) return false
-            const rel = relative(root, path)
-            return (
-              !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)
-            )
-          })
-        )
-          continue
+        if (!path || !contains(roots, path)) continue
       }
       result.push({ ptyId, cwd, threadId, exited, exitCode })
     }

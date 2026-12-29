@@ -458,7 +458,7 @@ it("names the target and state before toggling and running manually", async () =
   const toggle = findTool("automation_toggle")
   for (const enabled of [false, true]) {
     const input = { id, enabled }
-    expect(await toggle.confirmSummary?.(input, caller)).toEqual({
+    expect(await toggle.confirmSummary?.(input, caller)).toMatchObject({
       title: `${enabled ? "Enable" : "Disable"} automation “Triage”`,
     })
     expect(items[0].enabled).toBe(!enabled)
@@ -466,7 +466,7 @@ it("names the target and state before toggling and running manually", async () =
     expect(items[0].enabled).toBe(enabled)
   }
   const run = findTool("automation_run_now")
-  expect(await run.confirmSummary?.({ id }, caller)).toEqual({
+  expect(await run.confirmSummary?.({ id }, caller)).toMatchObject({
     title: "Run automation “Triage” now",
   })
   expect(runs).toHaveLength(0)
@@ -485,7 +485,7 @@ it("rejects missing caller scope before reading an automation", async () => {
   dispatch.mockClear()
   const invalid = { ...caller, workspaceId: "" }
   await expect(run.confirmSummary?.({ id }, invalid)).rejects.toThrow()
-  expect(() => run.handler({ id }, invalid)).toThrow()
+  await expect(run.handler({ id }, invalid)).rejects.toThrow()
   expect(dispatch).not.toHaveBeenCalled()
 })
 
@@ -518,4 +518,33 @@ it("uses exact UTC cron steps for aligned intervals and rejects uneven intervals
       scheduleKind: "cron",
     })
   }
+})
+
+it("rejects stale approvals for edits including action-only changes", async () => {
+  const { findTool, call, items, runs, createTodo } = await setup()
+  const { id } = await call("automations.create", automation)
+  for (const patch of [{ prompt: "new task" }, { action: "enqueue_todo" }]) {
+    const toggle = await findTool("automation_toggle").prepare?.(
+      { id, enabled: false },
+      caller,
+    )
+    const run = await findTool("automation_run_now").prepare?.({ id }, caller)
+    if (!toggle || !run) throw new Error("missing prepared tools")
+    await call("automations.update", { id, patch })
+    await expect(toggle.execute()).rejects.toThrow(/changed during approval/)
+    await expect(run.execute()).rejects.toThrow(/changed during approval/)
+    expect(items[0].enabled).toBe(true)
+    expect(runs).toHaveLength(0)
+    expect(createTodo).not.toHaveBeenCalled()
+  }
+})
+
+it("creates exactly the reviewed automation when the input is mutated", async () => {
+  const { findTool, items } = await setup()
+  const input = { ...request }
+  const prepared = await findTool("automation_create").prepare?.(input, caller)
+  if (!prepared) throw new Error("missing preparation")
+  input.prompt = "changed"
+  await prepared.execute()
+  expect(items[0].prompt).toBe(request.prompt)
 })

@@ -1380,6 +1380,63 @@ describe("plugin tool permissions", () => {
       })
     }
   }
+  it("prepares once and executes only the reviewed action after approval", async () => {
+    const rig = await setup("ask", "confirm")
+    await seedTurn(rig, "claude")
+    let target = "original"
+    let preparations = 0
+    let executions = 0
+    const unexpected = () => {
+      throw new Error("legacy path invoked")
+    }
+    rig.ctx.agentTools.register(
+      {
+        name: "prepared_tool",
+        description: "Preview",
+        risk: "confirm",
+        inputJsonSchema: { type: "object" },
+        parseInput: () => ({ parsed: true }),
+        prepare: async (input) => {
+          expect(input).toEqual({ parsed: true })
+          preparations++
+          const reviewed = target
+          return {
+            confirm: { title: reviewed, detail: "review detail" },
+            execute: () => {
+              executions++
+              return { reviewed }
+            },
+          }
+        },
+        confirmSummary: unexpected,
+        handler: unexpected,
+      },
+      "demo",
+    )
+    const invoke = () =>
+      rig.ctx.rpc.dispatch("collab.invoke", {
+        tool: "prepared_tool",
+        ...rig.identity,
+        params: {},
+      })
+    const result = invoke()
+    await waitUntil(() => rig.store.gates.listPending().length === 1)
+    expect(executions).toBe(0)
+    target = "changed"
+    const gate = await rig.resolve("approved")
+    expect(gate.payload).toMatchObject({
+      title: "original",
+      detail: "review detail",
+    })
+    await expect(result).resolves.toEqual({ reviewed: "original" })
+    expect(preparations).toBe(1)
+    expect(executions).toBe(1)
+    const denied = invoke()
+    await rig.resolve("rejected")
+    await expect(denied).resolves.toMatchObject({ rejected: true })
+    expect(preparations).toBe(2)
+    expect(executions).toBe(1)
+  })
   it("caches session approval but still gates escalated calls", async () => {
     const rig = await setup("ask", "write")
     await seedTurn(rig, "claude")

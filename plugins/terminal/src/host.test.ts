@@ -227,6 +227,8 @@ it("limits terminal reads to explicit ownership or canonical workspace and activ
     "inactive",
   ].map((name) => join(base, name))
   for (const path of [root, outside, tree, inactive]) mkdirSync(path)
+  const nested = join(root, "nested")
+  mkdirSync(nested)
   const outsideLink = join(root, "link")
   symlinkSync(outside, outsideLink)
   const onData = vi.fn(),
@@ -242,7 +244,12 @@ it("limits terminal reads to explicit ownership or canonical workspace and activ
   onTestFinished(() => dispose())
   rpc.register({
     method: "workspace.resolveRoot",
-    handler: () => ({ rootPath: root }),
+    handler: (input) => ({
+      rootPath:
+        (input as { workspaceId: string }).workspaceId === "other"
+          ? nested
+          : root,
+    }),
   })
   rpc.register({
     method: "worktree.listByWorkspace",
@@ -258,14 +265,17 @@ it("limits terminal reads to explicit ownership or canonical workspace and activ
       cols: 80,
       rows: 24,
     })) as PtyHandle
-  const tagged = await open(outside, "ws")
+  await expect(open(outside, "ws")).rejects.toThrow(/outside workspace/)
+  await expect(open(outsideLink, "ws")).rejects.toThrow(/outside workspace/)
+  expect(spawn).not.toHaveBeenCalled()
+  const tagged = await open(nested, "ws")
   onData.mock.calls[0][0]("old\r\n\x1b[31")
   onData.mock.calls[0][0]("mred\x1b[0m\r\n")
   onExit.mock.calls[0][0]({ exitCode: 17 })
   const main = await open(root),
     active = await open(tree)
   const foreign = [
-    await open(outside, "other"),
+    await open(nested, "other"),
     await open(outsideLink),
     await open(inactive),
   ]
@@ -291,6 +301,9 @@ it("limits terminal reads to explicit ownership or canonical workspace and activ
   for (const { ptyId } of foreign)
     await expect(read.handler({ ptyId }, caller)).rejects.toThrow(/Unknown/)
   const { ptyId } = tagged
+  await expect(
+    read.handler({ ptyId }, { ...caller, workspaceId: "other" }),
+  ).rejects.toThrow(/Unknown/)
   expect(read.parseInput?.({ ptyId })).toEqual({
     ptyId,
     maxLines: 120,

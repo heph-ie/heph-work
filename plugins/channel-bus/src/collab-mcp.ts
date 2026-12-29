@@ -278,6 +278,7 @@ export interface CollabEnginePort {
     next?: string
   }
   sendToDelegatedTask(input: {
+    parentTurnId: string
     parentThreadId: string
     childThreadId: string
     message: string
@@ -526,7 +527,7 @@ async function taskSend(
   params: unknown,
 ): Promise<unknown> {
   requireLead(ctx, "task_send")
-  requireActiveTurnId(ctx, "task_send")
+  const parentTurnId = requireActiveTurnId(ctx, "task_send")
   const record = parseInput(inputs.task_send, params)
   const childThreadId = record.childThreadId
   const message = record.message
@@ -545,6 +546,7 @@ async function taskSend(
 
   const actor = deps.store.agents.get(ctx.agentProfileId)
   return deps.engine.sendToDelegatedTask({
+    parentTurnId,
     parentThreadId: ctx.threadId,
     childThreadId,
     message,
@@ -1075,8 +1077,15 @@ export class CollabMcpRuntime {
       status = "error"
       const raw = params === undefined ? {} : params
       const input = spec.parseInput ? spec.parseInput(raw) : plainObject(raw)
+      const prepared = spec.prepare
+        ? await spec.prepare(input, caller)
+        : undefined
+      if (spec.prepare && typeof prepared?.execute !== "function")
+        throw new Error("Invalid prepared agent action")
       if (permissionPolicy !== "full_access") {
-        const summary = await spec.confirmSummary?.(input, caller)
+        const summary = prepared
+          ? prepared.confirm
+          : await spec.confirmSummary?.(input, caller)
         signal.throwIfAborted()
         const key = JSON.stringify([
           session.threadId,
@@ -1112,7 +1121,9 @@ export class CollabMcpRuntime {
       signal.throwIfAborted()
       if (this.deps.agentTools?.get(tool) !== spec)
         throw new Error("plugin tool unloaded")
-      const output = await spec.handler(input, caller)
+      const output = prepared
+        ? await prepared.execute()
+        : await spec.handler(input, caller)
       signal.throwIfAborted()
       const result = JSON.parse(
         boundToolResultJson(JSON.stringify(output ?? {}), MCP_RESULT_MAX_BYTES),

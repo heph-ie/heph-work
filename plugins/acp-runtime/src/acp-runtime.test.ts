@@ -230,6 +230,93 @@ describe("@core/acp-runtime", () => {
     }
   })
 
+  it("binds each permission gate and listener to the current turn on a reused connection", async () => {
+    const rig = await buildRig()
+    const svc = makeService(rig, mockOverrides(["--scenario", "permission"]), {
+      gateTimeoutMs: 5000,
+      idleTimeoutMs: 5000,
+    })
+    const options = {
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "ask" as const,
+      workspaceId: rig.workspaceId,
+      threadId: rig.threadId,
+      agentProfileId: rig.agentProfileId,
+      store: rig.store,
+    }
+    const first = await svc.openSession(options)
+    const member = rig.store.memberSessions.getByThreadAgent(
+      rig.threadId,
+      rig.agentProfileId,
+    )
+    if (!member) throw new Error("missing member")
+    const listeners = [vi.fn(), vi.fn()]
+    for (const listener of listeners) {
+      const handle = await svc.openSession({
+        ...options,
+        resumeSessionId: first.acpSessionId,
+      })
+      expect(handle.handleId).toBe(first.handleId)
+      const turn = rig.store.turns.start({
+        threadId: rig.threadId,
+        memberSessionId: member.id,
+        agentProfileId: rig.agentProfileId,
+      })
+      const result = svc.sendPrompt(handle.handleId, {
+        blocks: [{ type: "text", text: "request permission" }],
+        turnId: turn.id,
+        onPermission: listener,
+      })
+      await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce())
+      const [gate] = rig.store.gates.listPending(rig.workspaceId)
+      expect(gate?.turnId).toBe(turn.id)
+      expect(rig.store.turns.get(turn.id)?.status).toBe("waiting_gate")
+      if (!gate) throw new Error("missing gate")
+      rig.store.gates.resolve(
+        gate.id,
+        { outcome: "allow_once", optionId: "allow" },
+        "human",
+      )
+      await result
+      rig.store.turns.complete({ turnId: turn.id, completedReply: "done" })
+    }
+    for (const listener of listeners) expect(listener).toHaveBeenCalledOnce()
+  })
+
+  it("drains an initializing child even when it ignores SIGTERM and rejects new opens", async () => {
+    const rig = await buildRig()
+    const pidPath = path.join(rig.cwd, "init.pid")
+    const script = `
+      process.on("SIGTERM", () => {})
+      process.stdin.once("data", () => {
+        require("node:fs").writeFileSync("init.pid", String(process.pid))
+      })
+      setInterval(() => {}, 1000)
+    `
+    const svc = makeService(rig, {
+      mock: { command: process.execPath, args: ["-e", script] },
+    })
+    const open = () =>
+      svc.pool.openSession({
+        providerId: "mock",
+        cwd: rig.cwd,
+        permissionPolicy: "ask",
+        store: rig.store,
+      })
+    const opening = expect(open()).rejects.toThrow()
+    await vi.waitFor(() => expect(existsSync(pidPath)).toBe(true), {
+      timeout: 3000,
+    })
+    const pid = Number(readFileSync(pidPath, "utf8"))
+    const shutdown = svc.pool.disposeAll()
+    await expect(open()).rejects.toThrow(/disposed/)
+    await Promise.all([opening, shutdown, svc.pool.disposeAll()])
+    expect(svc.pool.listHandles()).toEqual([])
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/)
+    await expect(open()).rejects.toThrow(/disposed/)
+  })
+
   it("routes writer+ask through a real DecisionGate and resumes only on human resolve", async () => {
     const rig = await buildRig()
     const svc = makeService(rig, mockOverrides(["--scenario", "permission"]))

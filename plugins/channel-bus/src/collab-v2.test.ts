@@ -793,7 +793,7 @@ describe("collab-mcp", () => {
 
   it("refuses task_send when child has a pending delegated question", async () => {
     const rig = makeRig()
-    startTurn(rig.store, rig.leadThread, rig.lead)
+    const leadTurn = startTurn(rig.store, rig.leadThread, rig.lead)
     const task = linkDelegatedTask(rig)
     const question = rig.store.delegatedQuestions.raise({
       workspaceId: rig.workspaceId,
@@ -846,6 +846,9 @@ describe("collab-mcp", () => {
       status: "dispatched",
       childThreadId: rig.subagentThread.id,
     })
+    expect(rig.engine.sendToDelegatedTask).toHaveBeenCalledWith(
+      expect.objectContaining({ parentTurnId: leadTurn.id }),
+    )
   })
 
   it("pending_request reads/answers delegated_questions only and never touches decision_gates", async () => {

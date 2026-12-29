@@ -546,6 +546,59 @@ describe("@heph/store", () => {
     expect(transitions).toEqual(["waiting_gate", "running"])
   })
 
+  it.each(["completed", "failed", "cancelled"] as const)(
+    "settles a waiting turn as %s without reviving it on late resolution",
+    (status) => {
+      const { store, ws, ch, ag } = setup()
+      const thread = store.threads.create({
+        workspaceId: ws.id,
+        channelId: ch.id,
+      })
+      const key = { threadId: thread.id, agentProfileId: ag.id }
+      const session = store.memberSessions.upsert({ ...key, status: "running" })
+      const turn = store.turns.start({
+        threadId: thread.id,
+        memberSessionId: session.id,
+      })
+      const raise = () =>
+        store.gates.raise({
+          workspaceId: ws.id,
+          threadId: thread.id,
+          turnId: turn.id,
+          kind: "permission",
+          title: "Approval",
+          payload: {},
+        })
+      const gates = [raise(), raise()]
+      expect(store.turns.get(turn.id)?.status).toBe("waiting_gate")
+      const cancelled: string[] = []
+      store.events.subscribe((event) => {
+        if (event.type === "gate.cancelled")
+          cancelled.push(event.payload.gateId)
+      })
+      if (status === "completed")
+        store.turns.complete({ turnId: turn.id, lastSeenSequence: 3 })
+      else if (status === "failed") store.turns.fail(turn.id, "failed")
+      else store.turns.cancel(turn.id)
+      expect(cancelled.sort()).toEqual(gates.map((g) => g.id).sort())
+      for (const gate of gates) {
+        expect(store.gates.get(gate.id)?.status).toBe("cancelled")
+        expect(() => store.gates.resolve(gate.id, {}, "human")).toThrow(
+          /not pending/,
+        )
+      }
+      expect(raise).toThrow(/already finished/)
+      expect(() => store.turns.cancel(turn.id)).toThrow(/already finished/)
+      expect(store.turns.get(turn.id)?.status).toBe(status)
+      expect(
+        store.memberSessions.getByThreadAgent(thread.id, ag.id),
+      ).toMatchObject({
+        status: status === "failed" ? "error" : "idle",
+        lastSeenSequence: status === "completed" ? 3 : 0,
+      })
+    },
+  )
+
   it("resolves decision gates only for the human actor", () => {
     const { store, ws, ch } = setup()
     const thread = store.threads.create({
@@ -1905,6 +1958,50 @@ describe("@heph/store", () => {
     expect(reparented?.activeAgentProfileId).toBe(ag2.id)
     expect(reparented?.rootThreadId).toBe(root.id)
     expect(reparented?.permissionPolicyCeiling).toBe("readonly")
+  })
+
+  it("reserves one child and protects a queued writer through worktree provisioning", () => {
+    const { store, ws, ch, ag2 } = setup()
+    const parent = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const reserve = () =>
+      store.delegatedTasks.reserve({
+        workspaceId: ws.id,
+        parentThreadId: parent.id,
+        targetAgentProfileId: ag2.id,
+        title: "write",
+        prompt: "submit",
+        isolation: "worktree",
+        mode: "async",
+        completionWake: "always",
+        permissionPolicy: "ask",
+        repoPath: ws.rootPath,
+        clientRequestId: "same",
+      })
+    const { task, created } = reserve()
+    expect(created).toBe(true)
+    expect(reserve()).toEqual({ task, created: false })
+    expect(
+      store.threads
+        .listByChannel(ch.id)
+        .filter((thread) => thread.parentThreadId === parent.id),
+    ).toHaveLength(1)
+    const wt = store.worktrees.create({
+      workspaceId: ws.id,
+      repoPath: ws.rootPath,
+      path: "/tmp/demo/wt",
+      branch: "writer",
+    })
+    store.threads.bindWorktree(task.childThreadId, wt.id)
+    expect(() => store.worktrees.remove(wt.id)).toThrow(/active delegated task/)
+    store.delegatedTasks.update(task.id, { worktreeId: wt.id })
+    expect(() => store.worktrees.remove(wt.id)).toThrow(/active delegated task/)
+    expect(store.threads.get(task.childThreadId)?.worktreeId).toBe(wt.id)
+    store.delegatedTasks.update(task.id, { status: "cancelled" })
+    store.worktrees.remove(wt.id)
+    expect(store.threads.get(task.childThreadId)?.worktreeId).toBeUndefined()
   })
 
   it("manages delegated tasks with clientRequestId idempotency and lifecycle updates", () => {

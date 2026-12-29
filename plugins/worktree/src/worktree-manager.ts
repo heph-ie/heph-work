@@ -378,8 +378,8 @@ export class WorktreeManager {
    * `worktree.remove` command transaction re-parents bound threads to the
    * workspace (preserving `originCwd`) and appends a `worktree.remove`
    * outbox effect on the `worktree` lane; disk removal happens strictly
-   * after the synchronous SQLite transaction commits. Refuses removal if
-   * any bound thread still has a `running` or `waiting_gate` turn. A
+   * after the synchronous SQLite transaction commits. The store rejects removal
+   * atomically while any bound turn or delegated task remains active. A
    * second call for an already-removed (or missing) worktree skips the
    * dispatch and still ensures disk cleanup — idempotent unless disk cleanup fails.
    */
@@ -391,12 +391,6 @@ export class WorktreeManager {
         path: worktree?.path,
       })
       return
-    }
-    const activeTurns = this.activeTurnCountForWorktree(worktree)
-    if (activeTurns > 0) {
-      throw new Error(
-        `cannot remove worktree ${worktreeId}: ${activeTurns} active turn(s) still running or waiting for a gate`,
-      )
     }
     this.store.orchestrator.dispatch({
       type: "worktree.remove",

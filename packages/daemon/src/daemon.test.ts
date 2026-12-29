@@ -989,6 +989,13 @@ describe("@heph/daemon lifecycle", () => {
         threadId,
         turnId: orphan.id,
         kind: "permission",
+        title: "orphaned approval",
+        payload: {},
+      })
+      const independent = daemonA.store.gates.raise({
+        workspaceId,
+        threadId,
+        kind: "question",
         title: "still pending",
         payload: {},
       })
@@ -1011,8 +1018,8 @@ describe("@heph/daemon lifecycle", () => {
         daemonB.store.memberSessions.getByThreadAgent(threadId, agent.id)
           ?.status,
       ).toBe("idle")
-      // Pending gates stay intact so reload/hydration continues working.
-      expect(daemonB.store.gates.get(gate.id)?.status).toBe("pending")
+      expect(daemonB.store.gates.get(gate.id)?.status).toBe("cancelled")
+      expect(daemonB.store.gates.get(independent.id)?.status).toBe("pending")
 
       const rpc = await fetch(`${daemonB.url}/api/rpc`, {
         method: "POST",

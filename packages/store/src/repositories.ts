@@ -792,6 +792,8 @@ export class TurnsRepo {
   complete(input: {
     turnId: string
     completedReply?: string
+    lastSeenSequence?: number
+    clearPendingForkPrefix?: string
     tokenUsage?: Turn["tokenUsage"]
     durationMs?: number
     artifactIds?: string[]
@@ -1053,26 +1055,41 @@ export class ArtifactsRepo {
   }
 }
 
+type CreateDelegatedTask = {
+  workspaceId: string
+  parentThreadId: string
+  parentTurnId?: string
+  childThreadId: string
+  targetAgentProfileId: string
+  title: string
+  prompt: string
+  isolation: DelegatedTask["isolation"]
+  mode: DelegatedTask["mode"]
+  status?: DelegatedTask["status"]
+  completionWake: DelegatedTask["completionWake"]
+  permissionPolicy: DelegatedTask["permissionPolicy"]
+  worktreeId?: string
+  clientRequestId?: string
+  handoffVersion?: number
+}
+
+type DelegationReservation = { task: DelegatedTask; created: boolean }
+
 export class DelegatedTasksRepo {
   constructor(private readonly store: HephStore) {}
 
-  create(input: {
-    workspaceId: string
-    parentThreadId: string
-    parentTurnId?: string
-    childThreadId: string
-    targetAgentProfileId: string
-    title: string
-    prompt: string
-    isolation: DelegatedTask["isolation"]
-    mode: DelegatedTask["mode"]
-    status?: DelegatedTask["status"]
-    completionWake: DelegatedTask["completionWake"]
-    permissionPolicy: DelegatedTask["permissionPolicy"]
-    worktreeId?: string
-    clientRequestId?: string
-    handoffVersion?: number
-  }): DelegatedTask {
+  reserve(
+    input: Omit<CreateDelegatedTask, "childThreadId" | "worktreeId"> & {
+      repoPath: string
+    },
+  ): DelegationReservation {
+    return this.store.orchestrator.dispatch<DelegationReservation>({
+      type: "delegated_task.reserve",
+      ...input,
+    }).value
+  }
+
+  create(input: CreateDelegatedTask): DelegatedTask {
     return this.store.orchestrator.dispatch<DelegatedTask>({
       type: "delegated_task.create",
       ...input,

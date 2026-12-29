@@ -33,7 +33,7 @@ import type {
 import { extraBinaryDirs, resolvePreset } from "./presets.js"
 
 const PROBE_FAILURE_BACKOFF_MS = 30_000
-const PROBE_SIGKILL_DELAY_MS = 500
+const SIGKILL_DELAY_MS = 500
 
 interface PreferredSessionConfig {
   configOptions: Record<string, string>
@@ -266,7 +266,6 @@ export interface OpenSessionOptions {
   resumeSessionId?: string
   workspaceId?: string
   threadId?: string
-  turnId?: string
   agentProfileId?: string
   store: HephStore
 }
@@ -290,10 +289,12 @@ export class SessionPool {
     Promise<AcpSessionMeta | null>
   >()
   private readonly configQueueByKey = new Map<string, Promise<unknown>>()
-  private readonly activeProbeChildren = new Set<ChildProcess>()
-  private readonly probeKillTimers = new WeakMap<ChildProcess, NodeJS.Timeout>()
+  private readonly initializing = new Map<ChildProcess, ClientConnection>()
+  private readonly killTimers = new WeakMap<ChildProcess, NodeJS.Timeout>()
   private readonly probeFailedUntil = new Map<string, number>()
-  private disposed = false
+  private state: "open" | "disposing" | "disposed" = "open"
+  private disposal?: Promise<void>
+  private readonly opening = new Set<Promise<AcpSessionHandle>>()
   private readonly store: HephStore
   private readonly timings: PoolTimings
   private readonly presetOverrides: Record<
@@ -324,7 +325,7 @@ export class SessionPool {
   }
 
   startSweeper(): void {
-    if (this.sweeper) return
+    if (this.state !== "open" || this.sweeper) return
     this.sweeper = setInterval(() => {
       this.sweep()
     }, this.timings.sweepIntervalMs)
@@ -354,6 +355,10 @@ export class SessionPool {
     return true
   }
 
+  private assertOpen(): void {
+    if (this.state !== "open") throw new Error("ACP session pool is disposed")
+  }
+
   /**
    * Spawns the agent CLI, negotiates capabilities and creates the ACP
    * session. MCP specs are normalized then merged (explicit ids win,
@@ -361,6 +366,19 @@ export class SessionPool {
    * attaching them.
    */
   async openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle> {
+    this.assertOpen()
+    const opening = this.openSessionInternal(opts)
+    this.opening.add(opening)
+    try {
+      return await opening
+    } finally {
+      this.opening.delete(opening)
+    }
+  }
+
+  private async openSessionInternal(
+    opts: OpenSessionOptions,
+  ): Promise<AcpSessionHandle> {
     // The ONE merge+validate site for MCP specs: registry fallback first,
     // explicit specs win by id, ids stay unique, every spec is validated
     // through the canonical `McpServerSpecSchema`, then mapped to the ACP v1
@@ -419,6 +437,7 @@ export class SessionPool {
               opts.permissionPolicy,
               false,
             )
+            this.assertOpen()
             if (entry.conn.closed) continue
           }
           return entry.handle
@@ -428,9 +447,11 @@ export class SessionPool {
     const preset = await resolvePreset(opts.providerId, this.presetOverrides, {
       extraDirs: extraBinaryDirs(this.homeDir),
     })
+    this.assertOpen()
     const target: { current?: AcpSessionConnection } = {}
     const app = createAcpApp(target)
     const { child, connection } = spawnAcpConnection(app, preset, opts.cwd)
+    this.initializing.set(child, connection)
     const handleId = newHandleId()
     let authHints: string[] = []
     try {
@@ -449,6 +470,7 @@ export class SessionPool {
           terminal: hostTools,
         },
       })
+      this.assertOpen()
       const rawAuthMethods = (
         init as {
           authMethods?: Array<{
@@ -532,6 +554,7 @@ export class SessionPool {
           })
           .start()
       }
+      this.assertOpen()
       const spec = {
         handleId,
         preset,
@@ -541,7 +564,6 @@ export class SessionPool {
         resumeSessionId: opts.resumeSessionId,
         workspaceId: opts.workspaceId,
         threadId: opts.threadId,
-        turnId: opts.turnId,
         agentProfileId: opts.agentProfileId,
         attachmentsDir: this.attachmentsDir,
         gateTimeoutMs: this.timings.gateTimeoutMs,
@@ -553,6 +575,7 @@ export class SessionPool {
           ? threadAgentKey(opts.threadId, opts.agentProfileId)
           : undefined
       const onMetaChange = (meta: AcpSessionMeta) => {
+        if (this.state !== "open") return
         this.metaByProvider.set(opts.providerId, withoutSessionIds(meta))
         if (key) {
           this.metaByThreadAgent.set(key, cloneSessionMeta(meta))
@@ -643,6 +666,8 @@ export class SessionPool {
         conn,
         mcpFingerprint: fingerprint,
       }
+      this.assertOpen()
+      conn.registerLive()
       this.entries.set(handleId, entry)
       if (opts.threadId !== undefined && opts.agentProfileId !== undefined) {
         for (const [otherId, other] of this.entries) {
@@ -683,7 +708,7 @@ export class SessionPool {
       } catch {
         // Already closed.
       }
-      this.killProbeChild(child)
+      this.killChild(child)
       if (
         authHints.length > 0 &&
         error instanceof Error &&
@@ -694,6 +719,8 @@ export class SessionPool {
         })
       }
       throw error
+    } finally {
+      this.initializing.delete(child)
     }
   }
 
@@ -734,6 +761,7 @@ export class SessionPool {
         cwd: opts.cwd,
         resumeSessionId: undefined,
       }
+      this.assertOpen()
       this.entries.set(handle.handleId, {
         cancelEpoch: 0,
         handle,
@@ -765,8 +793,7 @@ export class SessionPool {
       if (entry.cancelEpoch !== startEpoch || conn.closed)
         throw new Error("acp prompt cancelled or session closed")
       const startedAt = Date.now()
-      conn.dispatch({ type: "turn_started", now: startedAt })
-      const { generation } = conn.lifecycleState
+      const generation = conn.beginTurn(opts, startedAt)
       handle.status = projectAcpHandleStatus(conn.lifecycleState)
       try {
         const hydrated =
@@ -871,18 +898,36 @@ export class SessionPool {
     await entry.conn.dispose()
   }
 
-  async disposeAll(): Promise<void> {
-    this.disposed = true
+  disposeAll(): Promise<void> {
+    this.disposal ??= this.drain()
+    return this.disposal
+  }
+
+  private async drain(): Promise<void> {
+    this.state = "disposing"
     this.stopSweeper()
-    for (const child of this.activeProbeChildren) {
-      this.killProbeChild(child)
-    }
-    const ids = [...this.entries.keys()]
-    const inFlightProbes = [...this.probingByProvider.values()]
+    const exits = [...this.initializing].map(([child, connection]) => {
+      // Close the wire too: descendants may still hold the stdio pipes.
+      try {
+        connection.close()
+      } catch {
+        // Already closed.
+      }
+      if (child.exitCode !== null || child.signalCode !== null || !child.pid)
+        return Promise.resolve()
+      const exited = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve())
+      })
+      this.killChild(child)
+      return exited
+    })
     await Promise.allSettled([
-      ...ids.map((id) => this.disposeHandle(id)),
-      ...inFlightProbes,
+      ...exits,
+      ...this.opening,
+      ...[...this.entries.keys()].map((id) => this.disposeHandle(id)),
+      ...this.probingByProvider.values(),
     ])
+    this.state = "disposed"
   }
 
   /**
@@ -1134,16 +1179,16 @@ export class SessionPool {
     return matched
   }
 
-  private killProbeChild(child: ChildProcess): void {
+  private killChild(child: ChildProcess): void {
     if (child.exitCode !== null || child.signalCode !== null) return
-    if (this.probeKillTimers.has(child)) return
+    if (this.killTimers.has(child)) return
     try {
       child.kill("SIGTERM")
     } catch {
       return
     }
     const killTimer = setTimeout(() => {
-      this.probeKillTimers.delete(child)
+      this.killTimers.delete(child)
       if (child.exitCode === null && child.signalCode === null) {
         try {
           child.kill("SIGKILL")
@@ -1151,13 +1196,13 @@ export class SessionPool {
           // Already exited.
         }
       }
-    }, PROBE_SIGKILL_DELAY_MS)
+    }, SIGKILL_DELAY_MS)
     killTimer.unref?.()
     const clearKillTimer = () => {
       clearTimeout(killTimer)
-      this.probeKillTimers.delete(child)
+      this.killTimers.delete(child)
     }
-    this.probeKillTimers.set(child, killTimer)
+    this.killTimers.set(child, killTimer)
     child.once("exit", clearKillTimer)
     child.once("close", clearKillTimer)
   }
@@ -1166,7 +1211,7 @@ export class SessionPool {
     providerId: string,
     cwd: string,
   ): Promise<AcpSessionMeta | null> {
-    if (this.disposed) return Promise.resolve(null)
+    if (this.state !== "open") return Promise.resolve(null)
     if (Date.now() < (this.probeFailedUntil.get(providerId) ?? 0)) {
       return Promise.resolve(null)
     }
@@ -1182,15 +1227,15 @@ export class SessionPool {
         const preset = await resolvePreset(providerId, this.presetOverrides, {
           extraDirs: extraBinaryDirs(this.homeDir),
         })
-        if (this.disposed) return null
+        if (this.state !== "open") return null
         const app = createAcpApp({})
         const spawned = spawnAcpConnection(app, preset, cwd)
         child = spawned.child
         connection = spawned.connection
-        this.activeProbeChildren.add(child)
+        this.initializing.set(child, connection)
         const timeout = new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
-            if (child) this.killProbeChild(child)
+            if (child) this.killChild(child)
             reject(new Error(`acp meta probe timed out for "${providerId}"`))
           }, 8_000)
           timer.unref?.()
@@ -1209,7 +1254,7 @@ export class SessionPool {
         })()
         initAndStart.catch(() => {})
         const session = await Promise.race([initAndStart, timeout])
-        if (this.disposed) return null
+        if (this.state !== "open") return null
         const meta = extractSessionMetaFromNewSession(
           providerId,
           session.newSessionResponse,
@@ -1218,7 +1263,7 @@ export class SessionPool {
         this.metaByProvider.set(providerId, cloneSessionMeta(meta))
         return meta
       } catch {
-        if (!this.disposed) {
+        if (this.state === "open") {
           this.probeFailedUntil.set(
             providerId,
             Date.now() + PROBE_FAILURE_BACKOFF_MS,
@@ -1233,8 +1278,8 @@ export class SessionPool {
           // Already closed.
         }
         if (child) {
-          this.killProbeChild(child)
-          this.activeProbeChildren.delete(child)
+          this.killChild(child)
+          this.initializing.delete(child)
         }
         this.probingByProvider.delete(providerId)
       }

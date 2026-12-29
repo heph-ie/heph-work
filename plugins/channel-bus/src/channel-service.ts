@@ -58,6 +58,7 @@ import { GateService } from "./gate-service.js"
 import { extractMentions } from "./mention-parser.js"
 import {
   clampPermissionPolicy,
+  PermissionEscalationError,
   resolveChildPermissionPolicy,
 } from "./permission-ceiling.js"
 import {
@@ -121,9 +122,11 @@ export interface PostHumanMessageInput {
 }
 
 interface QueuedDispatchIntent {
+  ceiling?: PermissionPolicy
   message: Message
   requireApproval?: boolean
-  mentionedAgentIds?: string[]
+  lead: AgentProfile
+  mentionedAgents?: AgentProfile[]
   rootRequestId: string
 }
 
@@ -178,6 +181,7 @@ export interface DelegatedTaskView {
 }
 
 export interface SendToDelegatedTaskInput {
+  parentTurnId?: string
   parentThreadId: string
   childThreadId: string
   message: string
@@ -421,8 +425,8 @@ export class ChannelBusEngine implements CollabEnginePort {
       throw new Error(`workspace ${thread.workspaceId} not found`)
     }
 
-    const message = await this.enqueue(thread.id, () =>
-      this.store.messages.append({
+    const admission = await this.enqueue(thread.id, () => {
+      const message = this.store.messages.append({
         threadId: thread.id,
         authorType: "human",
         authorLabel: input.authorName ?? "human",
@@ -430,35 +434,41 @@ export class ChannelBusEngine implements CollabEnginePort {
         ...(input.attachmentArtifactIds?.length
           ? { artifactIds: input.attachmentArtifactIds }
           : {}),
-      }),
-    )
-
-    const intent: QueuedDispatchIntent = {
-      message,
-      rootRequestId: message.id,
-      requireApproval: input.requireApproval,
-      mentionedAgentIds: input.mentionedAgentIds?.slice(),
-    }
-    if (this.isThreadBusy(thread.id)) {
-      if ((input.mode ?? "steer") === "steer") {
-        this.addSteering(message)
-        return {
-          message,
-          queued: false,
-          dispatchedTurns: [],
-          spawnedChildThreads: [],
-        }
-      }
-      this.queueIntent(intent)
-      return {
+      })
+      const lead = this.resolveLeadAgent(thread, channel)
+      const mentionedAgents =
+        thread.relationshipToParent === "subagent" || channel.kind !== "channel"
+          ? []
+          : this.resolveMentionedTeammates(
+              channel,
+              thread.workspaceId,
+              message.body,
+              input.mentionedAgentIds,
+            )
+      const intent: QueuedDispatchIntent = {
         message,
-        queued: true,
-        dispatchedTurns: [],
-        spawnedChildThreads: [],
+        rootRequestId: message.id,
+        requireApproval: input.requireApproval,
+        lead,
+        mentionedAgents,
       }
+      if (!this.isThreadBusy(thread.id)) {
+        this.acquireBusy(thread.id, message.id)
+        return { intent }
+      }
+      const queued = input.mode === "queue"
+      if (queued) this.queueIntent(intent)
+      else this.addSteering(message)
+      return { message, queued }
+    })
+    if (admission.intent)
+      return this.dispatchIntent(thread, workspace, admission.intent)
+    return {
+      message: admission.message,
+      queued: admission.queued,
+      dispatchedTurns: [],
+      spawnedChildThreads: [],
     }
-
-    return this.dispatchIntent(thread, channel, workspace, intent)
   }
 
   private addSteering(message: Message) {
@@ -504,40 +514,73 @@ export class ChannelBusEngine implements CollabEnginePort {
 
   private async dispatchIntent(
     thread: Thread,
-    channel: Channel,
     workspace: Workspace,
     intent: QueuedDispatchIntent,
   ): Promise<PostHumanMessageResult> {
     const { message } = intent
-    const spawnedChildThreads: Thread[] = []
-    const lead = this.resolveLeadAgent(thread, channel)
-    const mentionedAgents =
-      thread.relationshipToParent === "subagent" || channel.kind !== "channel"
-        ? []
-        : this.resolveMentionedTeammates(
-            channel,
-            thread.workspaceId,
-            message.body,
-            intent.mentionedAgentIds,
-          )
-    const root = this.writableRoot(thread, workspace)
-    const turn = await this.dispatchTurn({
-      thread,
-      agent: lead,
-      trigger: message,
-      cwd: root,
-      ...(lead.permissionPolicy !== "readonly" ? { lockPath: root } : {}),
-      rootRequestId: intent.rootRequestId,
-      spawnedChildThreads,
-      ...(intent.requireApproval ? { requireApproval: true } : {}),
-      ...(mentionedAgents.length > 0 ? { mentionedAgents } : {}),
-    })
-    return {
-      message,
-      queued: false,
-      dispatchedTurns: [turn],
-      spawnedChildThreads,
+    try {
+      const spawnedChildThreads: Thread[] = []
+      const { lead, mentionedAgents, ceiling } = intent
+      const root = this.writableRoot(thread, workspace)
+      const turn = await this.dispatchTurn({
+        thread,
+        agent: lead,
+        ceiling,
+        trigger: message,
+        cwd: root,
+        ...(lead.permissionPolicy !== "readonly" ? { lockPath: root } : {}),
+        rootRequestId: intent.rootRequestId,
+        spawnedChildThreads,
+        ...(intent.requireApproval ? { requireApproval: true } : {}),
+        mentionedAgents,
+      })
+      return {
+        message,
+        queued: false,
+        dispatchedTurns: [turn],
+        spawnedChildThreads,
+      }
+    } finally {
+      // Turn start normally transfers ownership from the message to the turn.
+      if (
+        !this.isThreadBusy(thread.id) ||
+        this.busyTurnsByThread.get(thread.id)?.has(message.id)
+      ) {
+        this.releaseBusy(thread.id, message.id)
+        await this.drainThread(thread.id)
+      }
     }
+  }
+
+  private delegationCeiling(
+    parent: Thread,
+    actorId: string,
+    turnId: string | undefined,
+    target: AgentProfile,
+    requested?: PermissionPolicy | "inherit",
+    childLimit: PermissionPolicy = "full_access",
+  ) {
+    const actor = this.store.agents.get(actorId)
+    if (!actor) throw new Error("Parent agent unavailable")
+    let limit = clampPermissionPolicy(
+      parent.permissionPolicyCeiling ?? "full_access",
+      actor.permissionPolicy,
+    )
+    if (turnId !== undefined) {
+      if (
+        !this.isParentTurnActive(parent.id, turnId) ||
+        this.store.turns.get(turnId)?.agentProfileId !== actor.id
+      )
+        throw new Error("delegation requires an active parent turn")
+      limit = clampPermissionPolicy(
+        limit,
+        this.activeTurnCeilingByTurnId.get(turnId) ?? "ask",
+      )
+    }
+    return clampPermissionPolicy(
+      childLimit,
+      resolveChildPermissionPolicy(limit, requested, target),
+    )
   }
 
   /**
@@ -607,21 +650,12 @@ export class ChannelBusEngine implements CollabEnginePort {
       throw new Error("cannot delegate a task to yourself")
     }
 
-    let parentCeiling = clampPermissionPolicy(
-      parentThread.permissionPolicyCeiling ?? "full_access",
-      parentActor.permissionPolicy,
-    )
-    if (input.parentTurnId !== undefined) {
-      const turnCeiling = this.activeTurnCeilingByTurnId.get(input.parentTurnId)
-      parentCeiling =
-        turnCeiling !== undefined
-          ? clampPermissionPolicy(parentCeiling, turnCeiling)
-          : clampPermissionPolicy(parentCeiling, "ask")
-    }
-    const permissionPolicy = resolveChildPermissionPolicy(
-      parentCeiling,
-      input.permissionPolicy,
+    const permissionPolicy = this.delegationCeiling(
+      parentThread,
+      parentActor.id,
+      input.parentTurnId,
       targetAgent,
+      input.permissionPolicy,
     )
 
     const parentRoot = this.writableRoot(parentThread, workspace)
@@ -659,215 +693,136 @@ export class ChannelBusEngine implements CollabEnginePort {
     const isolation: DelegatedTaskIsolation = gitWorkspace
       ? "worktree"
       : "shared"
-    let childThread: Thread | undefined
-    let worktreeId: string | undefined
-    let worktreePath: string | undefined
-    let task: DelegatedTask
-    let stoppedBeforeLaunch = false
-    childThread = await this.enqueue(parentThread.id, () => {
-      if (isParentStopped()) return undefined
-      return this.store.threads.create({
-        channelId: parentThread.channelId,
+    const reservation = await this.enqueue(parentThread.id, () => {
+      if (isParentStopped()) return
+      return this.store.delegatedTasks.reserve({
         workspaceId: parentThread.workspaceId,
         parentThreadId: parentThread.id,
-        relationshipToParent: "subagent",
-        rootThreadId: parentThread.rootThreadId ?? parentThread.id,
-        permissionPolicyCeiling: permissionPolicy,
-        activeAgentProfileId: targetAgent.id,
-        title,
+        parentTurnId: input.parentTurnId,
         repoPath: parentRoot,
-      })
-    })
-    if (!childThread) {
-      return makeCancelledView({ isolation })
-    }
-
-    if (isolation === "worktree") {
-      if (isParentStopped()) {
-        return makeCancelledView({ childThreadId: childThread.id, isolation })
-      }
-      const worktreeHost = this.mustWorktree()
-      const created = await worktreeHost.createForThread({
-        workspaceId: parentThread.workspaceId,
-        repoPath: parentRoot,
-        threadId: childThread.id,
-      })
-      worktreeId = created.id
-      worktreePath = created.path
-    }
-
-    const completionWake: DelegatedTask["completionWake"] =
-      mode === "wait" ? "settled_only" : "always"
-    const createdChildThreadId = childThread.id
-    const taskResult = await this.enqueue(parentThread.id, () => {
-      if (isParentStopped()) {
-        const cancelledTask = this.store.delegatedTasks.create({
-          workspaceId: parentThread.workspaceId,
-          parentThreadId: parentThread.id,
-          ...(input.parentTurnId !== undefined
-            ? { parentTurnId: input.parentTurnId }
-            : {}),
-          childThreadId: createdChildThreadId,
-          targetAgentProfileId: targetAgent.id,
-          title,
-          prompt: input.task,
-          isolation,
-          mode,
-          status: "cancelled",
-          completionWake: "none",
-          permissionPolicy,
-          ...(worktreeId !== undefined ? { worktreeId } : {}),
-          ...(input.clientRequestId !== undefined
-            ? { clientRequestId: input.clientRequestId }
-            : {}),
-          handoffVersion: 1,
-        })
-        const updated = this.store.delegatedTasks.update(cancelledTask.id, {
-          errorMessage: "Stopped by parent thread",
-        })
-        return { stopped: true as const, task: updated }
-      }
-      const queuedTask = this.store.delegatedTasks.create({
-        workspaceId: parentThread.workspaceId,
-        parentThreadId: parentThread.id,
-        ...(input.parentTurnId !== undefined
-          ? { parentTurnId: input.parentTurnId }
-          : {}),
-        childThreadId: createdChildThreadId,
         targetAgentProfileId: targetAgent.id,
         title,
         prompt: input.task,
         isolation,
         mode,
         status: "queued",
-        completionWake,
+        completionWake: mode === "wait" ? "settled_only" : "always",
         permissionPolicy,
-        ...(worktreeId !== undefined ? { worktreeId } : {}),
-        ...(input.clientRequestId !== undefined
-          ? { clientRequestId: input.clientRequestId }
-          : {}),
+        clientRequestId: input.clientRequestId,
         handoffVersion: 1,
       })
-      return { stopped: false as const, task: queuedTask }
     })
-    task = taskResult.task
-    stoppedBeforeLaunch = taskResult.stopped
-
-    if (stoppedBeforeLaunch || !childThread) {
-      return this.buildDelegatedTaskView(task, { worktreePath })
-    }
-    const createdChildThread = childThread
-
-    const parentTurn = input.parentTurnId
-      ? this.store.turns.get(input.parentTurnId)
-      : undefined
-    const limit = parentTurn?.triggerSequence ?? 0
-    const parentMessages = this.store.messages
-      .listByThread(parentThread.id)
-      .filter((m) => limit <= 0 || m.sequence <= limit)
-    const trigger = parentMessages.find(
-      (m) => m.id === parentTurn?.triggerMessageId,
-    )
-    const ownerMessage =
-      parentMessages.find(
-        (m) =>
-          m.authorType === "human" &&
-          m.id === (trigger?.rootRequestId ?? trigger?.id),
-      ) ??
-      [...parentMessages]
-        .reverse()
-        .find((message) => message.authorType === "human")
-    const ownerRequest = ownerMessage?.body ?? input.task
-    const referenceContext = input.includeReferenceContext
-      ? selectHistoryBudgeted({
-          threadId: parentThread.id,
-          messages: parentMessages,
+    if (!reservation) return makeCancelledView({ isolation })
+    let { task } = reservation
+    if (!reservation.created)
+      return mode === "wait"
+        ? this.awaitDelegatedTask(task.id, input.timeoutMs)
+        : this.buildDelegatedTaskView(task)
+    const createdChildThread = this.store.threads.get(task.childThreadId)
+    if (!createdChildThread) throw new Error("Reserved child missing")
+    let worktreePath: string | undefined
+    try {
+      if (isolation === "worktree" && !isParentStopped()) {
+        const created = await this.mustWorktree().createForThread({
+          workspaceId: parentThread.workspaceId,
+          repoPath: parentRoot,
+          threadId: task.childThreadId,
         })
-      : undefined
-    const cwd = worktreePath ?? parentRoot
-    const bundle = renderDelegationBundle({
-      ownerRequest,
-      taskContract: {
-        task: input.task,
-        targetAgentName: targetAgent.name,
-        permissionPolicy,
-        isolation,
-        cwd,
-        ...(worktreePath !== undefined ? { worktreePath } : {}),
-      },
-      ...(input.relayNote !== undefined
-        ? { leadRelayNote: input.relayNote }
-        : {}),
-      ...(referenceContext !== undefined ? { referenceContext } : {}),
-      handoffVersion: 1,
-    })
-
-    const initialHandoff = await this.enqueue(createdChildThread.id, () =>
-      this.store.contextHandoffs.record({
-        workspaceId: parentThread.workspaceId,
-        threadId: createdChildThread.id,
-        targetAgentProfileId: targetAgent.id,
-        strategy: "delegation_bundle",
-        version: 1,
-        coveredFromSeq: referenceContext?.coveredFromSeq ?? 0,
-        coveredToSeq: referenceContext?.coveredToSeq ?? 0,
-        omittedMessageIds: referenceContext?.omittedMessageIds ?? [],
-        renderedText: bundle,
-        deliveryStatus: "inline",
-      }),
-    )
-
-    const childTaskMessage = await this.enqueue(createdChildThread.id, () =>
-      this.store.messages.append({
-        threadId: createdChildThread.id,
-        authorType: "system",
-        authorLabel: parentActor.name,
-        notice: {
-          kind: "context_handoff",
-          handoffId: initialHandoff.id,
-          toVersion: 1,
-          strategy: initialHandoff.strategy,
-          preview: truncateUtf8(input.task, 240),
-        },
-        body: `[handoff v1] ${truncateUtf8(input.task, 240)}`,
-      }),
-    )
-
-    const shouldLaunch = await this.enqueue(parentThread.id, () => {
-      if (isParentStopped()) {
-        const current = this.store.delegatedTasks.get(task.id)
-        if (current && !isTerminalTaskStatus(current.status)) {
-          this.store.delegatedTasks.update(task.id, {
+        task = this.store.delegatedTasks.update(task.id, {
+          worktreeId: created.id,
+        })
+        worktreePath = created.path
+      }
+      const { worktreeId } = task
+      if (isParentStopped() || isTerminalTaskStatus(task.status)) {
+        if (!isTerminalTaskStatus(task.status))
+          task = this.store.delegatedTasks.update(task.id, {
             status: "cancelled",
             completionWake: "none",
-            errorMessage: "Stopped by parent thread",
           })
-        }
-        return false
+        this.taskWaiters.resolve(task.id, undefined)
+        return this.buildDelegatedTaskView(task, { worktreePath })
       }
-      this.store.messages.append({
-        threadId: parentThread.id,
-        authorType: "system",
-        authorLabel: "system",
-        notice: {
-          kind: "delegation_started",
-          taskId: task.id,
-          childThreadId: createdChildThread.id,
-          targetAgentProfileId: targetAgent.id,
+      const parentTurn = input.parentTurnId
+        ? this.store.turns.get(input.parentTurnId)
+        : undefined
+      const limit = parentTurn?.triggerSequence ?? 0
+      const parentMessages = this.store.messages
+        .listByThread(parentThread.id)
+        .filter((m) => limit <= 0 || m.sequence <= limit)
+      const trigger = parentMessages.find(
+        (m) => m.id === parentTurn?.triggerMessageId,
+      )
+      const ownerMessage =
+        parentMessages.find(
+          (m) =>
+            m.authorType === "human" &&
+            m.id === (trigger?.rootRequestId ?? trigger?.id),
+        ) ??
+        [...parentMessages]
+          .reverse()
+          .find((message) => message.authorType === "human")
+      const ownerRequest = ownerMessage?.body ?? input.task
+      const referenceContext = input.includeReferenceContext
+        ? selectHistoryBudgeted({
+            threadId: parentThread.id,
+            messages: parentMessages,
+          })
+        : undefined
+      const cwd = worktreePath ?? parentRoot
+      const bundle = renderDelegationBundle({
+        ownerRequest,
+        taskContract: {
+          task: input.task,
           targetAgentName: targetAgent.name,
-          title,
+          permissionPolicy,
           isolation,
-          ...(worktreeId !== undefined ? { worktreeId } : {}),
+          cwd,
+          ...(worktreePath !== undefined ? { worktreePath } : {}),
         },
-        body: worktreeId
-          ? `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (worktree ${worktreeId}).`
-          : `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (shared workspace).`,
+        ...(input.relayNote !== undefined
+          ? { leadRelayNote: input.relayNote }
+          : {}),
+        ...(referenceContext !== undefined ? { referenceContext } : {}),
+        handoffVersion: 1,
       })
-      return true
-    })
-    if (!shouldLaunch || isParentStopped()) {
-      if (shouldLaunch) {
-        await this.enqueue(parentThread.id, () => {
+
+      const initialHandoff = await this.enqueue(createdChildThread.id, () =>
+        this.store.contextHandoffs.record({
+          workspaceId: parentThread.workspaceId,
+          threadId: createdChildThread.id,
+          targetAgentProfileId: targetAgent.id,
+          strategy: "delegation_bundle",
+          version: 1,
+          coveredFromSeq: referenceContext?.coveredFromSeq ?? 0,
+          coveredToSeq: referenceContext?.coveredToSeq ?? 0,
+          omittedMessageIds: referenceContext?.omittedMessageIds ?? [],
+          renderedText: bundle,
+          deliveryStatus: "inline",
+        }),
+      )
+
+      const childTaskMessage = await this.enqueue(createdChildThread.id, () =>
+        this.store.messages.append({
+          threadId: createdChildThread.id,
+          authorType: "system",
+          authorLabel: parentActor.name,
+          notice: {
+            kind: "context_handoff",
+            handoffId: initialHandoff.id,
+            toVersion: 1,
+            strategy: initialHandoff.strategy,
+            preview: truncateUtf8(input.task, 240),
+          },
+          body: `[handoff v1] ${truncateUtf8(input.task, 240)}`,
+        }),
+      )
+
+      const shouldLaunch = await this.enqueue(parentThread.id, () => {
+        if (
+          isParentStopped() ||
+          this.store.delegatedTasks.get(task.id)?.status !== "queued"
+        ) {
           const current = this.store.delegatedTasks.get(task.id)
           if (current && !isTerminalTaskStatus(current.status)) {
             this.store.delegatedTasks.update(task.id, {
@@ -876,27 +831,69 @@ export class ChannelBusEngine implements CollabEnginePort {
               errorMessage: "Stopped by parent thread",
             })
           }
+          return false
+        }
+        this.store.messages.append({
+          threadId: parentThread.id,
+          authorType: "system",
+          authorLabel: "system",
+          notice: {
+            kind: "delegation_started",
+            taskId: task.id,
+            childThreadId: createdChildThread.id,
+            targetAgentProfileId: targetAgent.id,
+            targetAgentName: targetAgent.name,
+            title,
+            isolation,
+            ...(worktreeId !== undefined ? { worktreeId } : {}),
+          },
+          body: worktreeId
+            ? `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (worktree ${worktreeId}).`
+            : `Delegated task ${task.id} to @${targetAgent.name} in child thread ${createdChildThread.id} (shared workspace).`,
         })
+        return true
+      })
+      if (!shouldLaunch || isParentStopped()) {
+        if (shouldLaunch) {
+          await this.enqueue(parentThread.id, () => {
+            const current = this.store.delegatedTasks.get(task.id)
+            if (current && !isTerminalTaskStatus(current.status)) {
+              this.store.delegatedTasks.update(task.id, {
+                status: "cancelled",
+                completionWake: "none",
+                errorMessage: "Stopped by parent thread",
+              })
+            }
+          })
+        }
+        const cancelled = this.store.delegatedTasks.get(task.id) ?? task
+        return this.buildDelegatedTaskView(cancelled, { worktreePath })
       }
-      const cancelled = this.store.delegatedTasks.get(task.id) ?? task
-      return this.buildDelegatedTaskView(cancelled, { worktreePath })
+
+      const abortController = new AbortController()
+      this.taskAbortControllers.set(task.id, abortController)
+      this.handoffVersionByTrigger.set(childTaskMessage, task.handoffVersion)
+      const launch = this.launchDelegatedChild({
+        taskId: task.id,
+        parentThreadId: parentThread.id,
+        childThreadId: createdChildThread.id,
+        targetAgent,
+        trigger: childTaskMessage,
+        cwd,
+        rootRequestId: ownerMessage?.id ?? childTaskMessage.id,
+        abortController,
+      })
+      void launch.catch(() => {})
+    } catch (error) {
+      const current = this.store.delegatedTasks.get(task.id)
+      if (current && !isTerminalTaskStatus(current.status))
+        this.store.delegatedTasks.update(task.id, {
+          status: "failed",
+          errorMessage: String(error),
+        })
+      this.taskWaiters.resolve(task.id, undefined)
+      throw error
     }
-
-    const abortController = new AbortController()
-    this.taskAbortControllers.set(task.id, abortController)
-    this.handoffVersionByTrigger.set(childTaskMessage, task.handoffVersion)
-    const launch = this.launchDelegatedChild({
-      taskId: task.id,
-      parentThreadId: parentThread.id,
-      childThreadId: createdChildThread.id,
-      targetAgent,
-      trigger: childTaskMessage,
-      cwd,
-      rootRequestId: ownerMessage?.id ?? childTaskMessage.id,
-      abortController,
-    })
-    void launch.catch(() => {})
-
     if (mode === "wait") {
       return this.awaitDelegatedTask(task.id, input.timeoutMs, worktreePath)
     }
@@ -948,9 +945,8 @@ export class ChannelBusEngine implements CollabEnginePort {
     if (!agent) throw new Error(`agent ${agentId} not found`)
 
     const sanitizedMessage = quoteSlashCommands(input.message)
-    const { message, nextVersion, dispatchOutcome } = await this.enqueue(
-      childThread.id,
-      () => {
+    const { message, nextVersion, dispatchOutcome, ceiling } =
+      await this.enqueue(childThread.id, () => {
         const freshTask = this.store.delegatedTasks.get(task.id)
         if (!freshTask) {
           throw new Error(`delegated task ${task.id} not found`)
@@ -968,8 +964,41 @@ export class ChannelBusEngine implements CollabEnginePort {
           )
         }
 
-        const busy = this.isThreadBusy(childThread.id)
+        const parent = this.store.threads.get(input.parentThreadId)
+        if (!parent) throw new Error("Parent thread unavailable")
+        const channel = this.store.channels.get(parent.channelId)
+        if (!channel) throw new Error("Parent channel unavailable")
+        const actorId =
+          input.parentTurnId !== undefined
+            ? this.store.turns.get(input.parentTurnId)?.agentProfileId
+            : this.resolveLeadAgent(parent, channel).id
+        if (!actorId)
+          throw new Error("delegation requires an active parent turn")
+        const ceiling = this.delegationCeiling(
+          parent,
+          actorId,
+          input.parentTurnId,
+          agent,
+          undefined,
+          clampPermissionPolicy(
+            freshTask.permissionPolicy,
+            childThread.permissionPolicyCeiling ?? "full_access",
+          ),
+        )
+        this.checkTaskBinding(freshTask, childThread)
+        const busy =
+          freshTask.status === "queued" || this.isThreadBusy(childThread.id)
         if (busy && input.mode !== "queue") {
+          const owners = this.busyTurnsByThread.get(childThread.id)
+          for (const id of owners ?? [freshTask.id]) {
+            const live =
+              this.activeTurnCeilingByTurnId.get(id) ??
+              freshTask.permissionPolicy
+            if (clampPermissionPolicy(live, ceiling) !== live)
+              throw new PermissionEscalationError(
+                "Live child exceeds parent ceiling",
+              )
+          }
           const message = this.store.messages.append({
             threadId: childThread.id,
             authorType: "system",
@@ -979,6 +1008,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           this.addSteering(message)
           return {
             message,
+            ceiling,
             nextVersion: freshTask.handoffVersion,
             dispatchOutcome: "steered" as const,
           }
@@ -990,15 +1020,18 @@ export class ChannelBusEngine implements CollabEnginePort {
         )
         if (busy)
           this.queueIntent({
+            ceiling,
+            lead: agent,
             message: follow.message,
             rootRequestId: follow.message.id,
           })
+        else this.acquireBusy(childThread.id, follow.message.id)
         return {
           ...follow,
+          ceiling,
           dispatchOutcome: busy ? ("queued" as const) : ("dispatched" as const),
         }
-      },
-    )
+      })
 
     if (dispatchOutcome !== "dispatched") {
       return {
@@ -1008,16 +1041,10 @@ export class ChannelBusEngine implements CollabEnginePort {
       }
     }
 
-    const cwd = this.writableRoot(childThread, workspace)
-    void this.dispatchTurn({
-      thread: childThread,
-      agent,
-      trigger: message,
-      cwd,
-      ...(childThread.permissionPolicyCeiling !== "readonly" &&
-      agent.permissionPolicy !== "readonly"
-        ? { lockPath: cwd }
-        : {}),
+    void this.dispatchIntent(childThread, workspace, {
+      lead: agent,
+      message,
+      ceiling,
       rootRequestId: message.id,
     }).catch(() => {})
     return {
@@ -1273,7 +1300,7 @@ export class ChannelBusEngine implements CollabEnginePort {
         this.store.memberSessions.advanceStoppedThrough(threadId, maxSeq)
 
         for (const gate of this.store.gates.listPending()) {
-          if (gate.threadId !== threadId) continue
+          if (gate.threadId !== threadId || gate.turnId) continue
           try {
             this.store.gates.cancel(gate.id)
           } catch {
@@ -1415,6 +1442,21 @@ export class ChannelBusEngine implements CollabEnginePort {
     return result
   }
 
+  private checkTaskBinding(task: DelegatedTask, thread: Thread, cwd?: string) {
+    if (task.isolation !== "worktree") return
+    const wt = task.worktreeId
+      ? this.store.worktrees.get(task.worktreeId)
+      : undefined
+    if (
+      wt?.status !== "active" ||
+      thread.worktreeId !== wt.id ||
+      thread.id !== task.childThreadId ||
+      wt.workspaceId !== thread.workspaceId ||
+      (cwd !== undefined && wt.path !== cwd)
+    )
+      throw new Error("Delegated worktree binding changed")
+  }
+
   private async launchDelegatedChild(opts: {
     taskId: string
     parentThreadId: string
@@ -1436,13 +1478,15 @@ export class ChannelBusEngine implements CollabEnginePort {
       if (!latestTask || isTerminalTaskStatus(latestTask.status)) {
         return
       }
-      this.store.delegatedTasks.update(opts.taskId, { status: "running" })
       const childThread = this.store.threads.get(opts.childThreadId)
       if (!childThread) {
         throw new Error(`child thread ${opts.childThreadId} not found`)
       }
+      this.checkTaskBinding(latestTask, childThread, opts.cwd)
+      this.store.delegatedTasks.update(opts.taskId, { status: "running" })
       await this.dispatchTurn({
         thread: childThread,
+        ceiling: latestTask.permissionPolicy,
         agent: opts.targetAgent,
         trigger: opts.trigger,
         cwd: opts.cwd,
@@ -1460,8 +1504,9 @@ export class ChannelBusEngine implements CollabEnginePort {
       const current = this.store.delegatedTasks.get(opts.taskId)
       if (
         current &&
-        current.handoffVersion ===
-          this.handoffVersionByTrigger.get(opts.trigger) &&
+        (current.status === "queued" ||
+          current.handoffVersion ===
+            this.handoffVersionByTrigger.get(opts.trigger)) &&
         !isTerminalTaskStatus(current.status)
       ) {
         const message = error instanceof Error ? error.message : String(error)
@@ -1470,6 +1515,8 @@ export class ChannelBusEngine implements CollabEnginePort {
           status: cancelled ? "cancelled" : "failed",
           errorMessage: message,
         })
+        if (current.status === "queued")
+          this.queuedByThread.delete(opts.childThreadId)
         this.cancelPendingQuestionsForChild(opts.childThreadId)
         this.taskWaiters.resolve(opts.taskId, undefined)
         if (!cancelled && current.completionWake === "always") {
@@ -1702,6 +1749,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     agent: AgentProfile
     trigger: Message
     cwd: string
+    ceiling?: PermissionPolicy
     lockPath?: string
     rootRequestId: string
     requireApproval?: boolean
@@ -1717,20 +1765,30 @@ export class ChannelBusEngine implements CollabEnginePort {
           this.store.delegatedTasks.getByChildThread(thread.id)?.handoffVersion)
         : undefined
 
-    const session = await this.enqueue(thread.id, () =>
-      this.memberSession(thread.id, agent.id),
-    )
-    const turn = await this.enqueue(thread.id, () =>
-      this.store.turns.start({
+    // Queued dispatches, wakes and initial child launches enter here directly.
+    this.acquireBusy(thread.id, trigger.id)
+    const { session, turn } = await this.enqueue(thread.id, () => {
+      const delegated =
+        thread.relationshipToParent === "subagent"
+          ? this.store.delegatedTasks.getByChildThread(thread.id)
+          : undefined
+      if (delegated) {
+        const fresh = this.store.threads.get(thread.id)
+        if (!fresh || delegated.status === "cancelled")
+          throw new Error("Child no longer available")
+        this.checkTaskBinding(delegated, fresh, opts.cwd)
+      }
+      const session = this.memberSession(thread.id, agent.id)
+      const turn = this.store.turns.start({
         threadId: thread.id,
         memberSessionId: session.id,
         agentProfileId: agent.id,
         triggerMessageId: trigger.id,
         triggerSequence: trigger.sequence,
-      }),
-    )
-
-    this.acquireBusy(thread.id, turn.id)
+      })
+      this.acquireBusy(thread.id, turn.id)
+      return { session, turn }
+    }).finally(() => this.releaseBusy(thread.id, trigger.id))
 
     let settledTurn: Turn | undefined
     let settledError: unknown
@@ -1754,13 +1812,6 @@ export class ChannelBusEngine implements CollabEnginePort {
           }
         }
         release?.()
-        await this.enqueue(thread.id, () => {
-          this.store.memberSessions.upsert({
-            threadId: thread.id,
-            agentProfileId: agent.id,
-            status: "idle",
-          })
-        })
         settledTurn = this.store.turns.get(turn.id) ?? current
         return settledTurn as Turn
       }
@@ -1776,13 +1827,13 @@ export class ChannelBusEngine implements CollabEnginePort {
         const basePermissionPolicy = opts.requireApproval
           ? clampPermissionPolicy(activeAgent.permissionPolicy, "ask")
           : activeAgent.permissionPolicy
-        const effectivePermissionPolicy =
-          thread.permissionPolicyCeiling !== undefined
-            ? clampPermissionPolicy(
-                basePermissionPolicy,
-                thread.permissionPolicyCeiling,
-              )
-            : basePermissionPolicy
+        const effectivePermissionPolicy = clampPermissionPolicy(
+          clampPermissionPolicy(
+            basePermissionPolicy,
+            thread.permissionPolicyCeiling ?? "full_access",
+          ),
+          opts.ceiling ?? "full_access",
+        )
         this.activeTurnCeilingByTurnId.set(turn.id, effectivePermissionPolicy)
         const isSubagent = thread.relationshipToParent === "subagent"
         const targets = opts.mentionedAgents ?? []
@@ -1842,6 +1893,8 @@ export class ChannelBusEngine implements CollabEnginePort {
         })
         const needsReset = activeSession.needsSessionReset === true
         const resumed =
+          (opts.ceiling === undefined ||
+            opts.ceiling === thread.permissionPolicyCeiling) &&
           !activeSession.pendingForkPrefix &&
           !needsReset &&
           activeSession.status !== "error" &&
@@ -1882,11 +1935,6 @@ export class ChannelBusEngine implements CollabEnginePort {
                 // Settled concurrently — already terminal.
               }
             }
-            this.store.memberSessions.upsert({
-              threadId: thread.id,
-              agentProfileId: activeAgent.id,
-              status: "idle",
-            })
             return false
           }
           this.store.memberSessions.upsert({
@@ -2149,14 +2197,11 @@ export class ChannelBusEngine implements CollabEnginePort {
         )
         await this.enqueue(thread.id, () => {
           const currentTurn = this.store.turns.get(turn.id)
-          if (currentTurn?.status !== "running") {
-            this.store.memberSessions.upsert({
-              threadId: thread.id,
-              agentProfileId: activeAgent.id,
-              status: "idle",
-            })
+          if (
+            currentTurn?.status !== "running" &&
+            currentTurn?.status !== "waiting_gate"
+          )
             return
-          }
           for (const handoff of admitted) {
             this.store.contextHandoffs.markDelivered(
               handoff.id,
@@ -2180,29 +2225,13 @@ export class ChannelBusEngine implements CollabEnginePort {
               ? { tokenUsage: result.tokenUsage }
               : {}),
             durationMs: result.durationMs,
-          })
-          const latest = this.store.memberSessions.getByThreadAgent(
-            thread.id,
-            activeAgent.id,
-          )
-          // Advance past our own reply only when contiguous with deliveredSequence
-          // so another message inserted concurrently is never skipped.
-          const selfAdvance =
-            replyMessage.sequence === deliveredSequence + 1
-              ? replyMessage.sequence
-              : deliveredSequence
-          this.store.memberSessions.upsert({
-            threadId: thread.id,
-            agentProfileId: activeAgent.id,
-            status: "idle",
-            ...(activeSession.pendingForkPrefix &&
-            latest?.pendingForkPrefix === activeSession.pendingForkPrefix
-              ? { pendingForkPrefix: "" }
-              : {}),
-            lastSeenSequence: Math.max(
-              latest?.lastSeenSequence ?? 0,
-              selfAdvance,
-            ),
+            clearPendingForkPrefix:
+              activeSession.pendingForkPrefix || undefined,
+            // Skip our own reply only when contiguous with delivered history.
+            lastSeenSequence:
+              replyMessage.sequence === deliveredSequence + 1
+                ? replyMessage.sequence
+                : deliveredSequence,
           })
           const latestAgent = this.store.agents.get(activeAgent.id)
           if (
@@ -2226,21 +2255,20 @@ export class ChannelBusEngine implements CollabEnginePort {
       settledError = error
       await this.enqueue(thread.id, () => {
         const currentTurn = this.store.turns.get(turn.id)
-        if (currentTurn?.status === "running") {
+        if (
+          currentTurn?.status === "running" ||
+          currentTurn?.status === "waiting_gate"
+        ) {
           this.store.turns.fail(
             turn.id,
             error instanceof Error ? error.message : String(error),
           )
         }
-        this.store.memberSessions.upsert({
-          threadId: thread.id,
-          agentProfileId: agent.id,
-          status: currentTurn?.status === "cancelled" ? "idle" : "error",
-        })
       })
       settledTurn = this.store.turns.get(turn.id)
       throw error
     } finally {
+      const settledCeiling = this.activeTurnCeilingByTurnId.get(turn.id)
       this.activeTurnCeilingByTurnId.delete(turn.id)
       this.releaseBusy(thread.id, turn.id)
       const cursor = this.steerCursorByTurn.get(turn.id) ?? 0
@@ -2261,7 +2289,12 @@ export class ChannelBusEngine implements CollabEnginePort {
               task,
               unread.map((note) => note.body).join("\n\n"),
             )
-            this.queueIntent({ message, rootRequestId: opts.rootRequestId })
+            this.queueIntent({
+              lead: agent,
+              message,
+              ceiling: settledCeiling,
+              rootRequestId: opts.rootRequestId,
+            })
           }
         }
       }
@@ -2393,7 +2426,7 @@ export class ChannelBusEngine implements CollabEnginePort {
             : undefined
           if (!thread || !channel || !workspace) return
           if (this.getStopEpoch(threadId) !== epoch) return
-          await this.dispatchIntent(thread, channel, workspace, queuedIntent)
+          await this.dispatchIntent(thread, workspace, queuedIntent)
           continue
         }
         this.queuedByThread.delete(threadId)

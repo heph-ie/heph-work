@@ -1281,3 +1281,188 @@ describe("Single-Lead routing & delegation engine", () => {
     ).rejects.toThrow(/not a fork/i)
   })
 })
+
+async function admissionRig(rig: Rig, limiter?: DelegateLaunchLimiter) {
+  const acp = makeFakeAcp(rig.store)
+  const wt = makeFakeWorktree(rig.store)
+  const engine = new ChannelBusEngine({
+    store: rig.store,
+    getAcp: () => acp,
+    getWorktree: () => wt,
+    limiter,
+  })
+  disposers.push(() => engine.dispose())
+  return { ...rig, acp, wt, engine }
+}
+
+it("reserves a readonly human dispatch before admitting a simultaneous post", async () => {
+  const { engine, acp, thread, store } = await admissionRig(
+    await makeRig({
+      members: [{ name: "lead", permissionPolicy: "readonly", lead: true }],
+    }),
+  )
+  acp.hold("lead")
+  const first = engine.postHumanMessage({ threadId: thread.id, body: "first" })
+  const second = engine.postHumanMessage({
+    threadId: thread.id,
+    body: "second",
+    mode: "queue",
+  })
+  await waitUntil(() => acp.started.length > 0)
+  expect(store.turns.listByThread(thread.id)).toHaveLength(1)
+  acp.release("lead")
+  const [a, b] = await Promise.all([first, second])
+  expect(a.dispatchedTurns).toHaveLength(1)
+  expect(b.queued).toBe(true)
+  expect(b.dispatchedTurns).toHaveLength(0)
+  expect(acp.started).toHaveLength(2)
+  expect(engine.isThreadBusy(thread.id)).toBe(false)
+})
+
+it("provisions one child and worktree for simultaneous identical requests", async () => {
+  const { engine, acp, wt, thread, agents, store } = await admissionRig(
+    await makeRig({ repoPath: await tmpGitRepo() }),
+  )
+  const request = {
+    parentThreadId: thread.id,
+    parentAgentProfileId: agents.lead.id,
+    targetAgent: "worker1",
+    task: "once",
+    clientRequestId: "same",
+    mode: "wait" as const,
+  }
+  const [a, b] = await Promise.all([
+    engine.delegateTask(request),
+    engine.delegateTask(request),
+  ])
+  expect(a.taskId).toBe(b.taskId)
+  expect(a.childThreadId).toBe(b.childThreadId)
+  expect(
+    store.threads
+      .listByChannel(thread.channelId)
+      .filter((t) => t.parentThreadId === thread.id),
+  ).toHaveLength(1)
+  expect(wt.createCalls).toHaveLength(1)
+  expect(store.worktrees.list()).toHaveLength(1)
+  expect(acp.started).toEqual(["worker1"])
+})
+
+it("rejects privileged steering and limits queued and immediate follow-ups to the active parent", async () => {
+  const { engine, acp, thread, agents, store } = await admissionRig(
+    await makeRig({ repoPath: await tmpGitRepo() }),
+  )
+  acp.hold("worker1")
+  const task = await engine.delegateTask({
+    parentThreadId: thread.id,
+    parentAgentProfileId: agents.lead.id,
+    targetAgent: "worker1",
+    task: "privileged",
+  })
+  await waitUntil(() => acp.started.includes("worker1"))
+  acp.hold("lead")
+  const parent = engine.postHumanMessage({
+    threadId: thread.id,
+    body: "restricted",
+    requireApproval: true,
+  })
+  await waitUntil(() => acp.started.includes("lead"))
+  const send = {
+    parentThreadId: thread.id,
+    parentTurnId: store.turns.listByThread(thread.id)[0].id,
+    childThreadId: task.childThreadId,
+    message: "restricted follow-up",
+  }
+  await expect(engine.sendToDelegatedTask(send)).rejects.toThrow(
+    PermissionEscalationError,
+  )
+  expect(store.messages.listByThread(task.childThreadId)).toHaveLength(1)
+  expect(
+    (await engine.sendToDelegatedTask({ ...send, mode: "queue" })).status,
+  ).toBe("queued")
+  acp.release("worker1")
+  const done = () =>
+    store.delegatedTasks.get(task.taskId)?.status === "completed"
+  await waitUntil(done)
+  expect((await engine.sendToDelegatedTask(send)).status).toBe("dispatched")
+  await waitUntil(done)
+  expect(
+    acp.prompts
+      .filter((p) => p.agentName === "worker1")
+      .map((p) => [p.permissionPolicy, p.resumed]),
+  ).toEqual([
+    ["full_access", false],
+    ["ask", false],
+    ["ask", false],
+  ])
+  acp.release("lead")
+  await parent
+  await expect(engine.sendToDelegatedTask(send)).rejects.toThrow(
+    /active parent turn/,
+  )
+})
+
+it("protects a capacity-queued worktree and rejects a changed binding before launch", async () => {
+  const limiter = new DelegateLaunchLimiter({ maxConcurrentPerParent: 1 })
+  const { engine, acp, thread, agents, store, rootPath, workspaceId } =
+    await admissionRig(await makeRig({ repoPath: await tmpGitRepo() }), limiter)
+  const release = await limiter.acquire(
+    thread.id,
+    "mock",
+    new AbortController().signal,
+  )
+  const task = await engine.delegateTask({
+    parentThreadId: thread.id,
+    parentAgentProfileId: agents.lead.id,
+    targetAgent: "worker1",
+    task: "queued",
+  })
+  expect(store.delegatedTasks.get(task.taskId)?.status).toBe("queued")
+  expect(() => store.worktrees.remove(task.worktreeId ?? "")).toThrow()
+  const replacement = store.worktrees.create({
+    workspaceId,
+    repoPath: rootPath,
+    path: path.join(rootPath, "other"),
+    branch: "other",
+  })
+  store.threads.bindWorktree(task.childThreadId, replacement.id)
+  release()
+  await waitUntil(
+    () => store.delegatedTasks.get(task.taskId)?.status === "failed",
+  )
+  expect(store.delegatedTasks.get(task.taskId)?.errorMessage).toMatch(/binding/)
+  expect(acp.started).not.toContain("worker1")
+})
+
+it.each(["completed", "failed"])(
+  "settles a %s channel turn even with a pending permission",
+  async (status) => {
+    const { engine, acp, store, thread, workspaceId, agents } =
+      await admissionRig(await makeRig())
+    const send = acp.sendPrompt.bind(acp)
+    acp.sendPrompt = async (handle, opts) => {
+      store.gates.raise({
+        workspaceId,
+        threadId: thread.id,
+        turnId: opts.turnId,
+        kind: "permission",
+        title: "still pending",
+        payload: {},
+      })
+      expect(store.turns.listByThread(thread.id)[0].status).toBe("waiting_gate")
+      if (status === "failed") throw new Error("provider failed")
+      return send(handle, opts)
+    }
+    const post = engine.postHumanMessage({
+      threadId: thread.id,
+      body: "request",
+    })
+    if (status === "failed")
+      await expect(post).rejects.toThrow("provider failed")
+    else await post
+    expect(store.turns.listByThread(thread.id)[0].status).toBe(status)
+    expect(store.gates.listPending()).toHaveLength(0)
+    expect(
+      store.memberSessions.getByThreadAgent(thread.id, agents.lead.id)?.status,
+    ).toBe(status === "failed" ? "error" : "idle")
+  },
+)

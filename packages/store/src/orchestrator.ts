@@ -424,6 +424,22 @@ const TurnEventKind = z.enum([
   "error",
 ])
 
+const delegationFields = {
+  workspaceId: z.string().min(1),
+  parentThreadId: z.string().min(1),
+  parentTurnId: z.string().min(1).optional(),
+  targetAgentProfileId: z.string().min(1),
+  title: z.string().min(1),
+  prompt: z.string(),
+  isolation: DelegatedTaskIsolationSchema,
+  mode: DelegatedTaskModeSchema,
+  status: DelegatedTaskStatusSchema.optional(),
+  completionWake: DelegatedTaskCompletionWakeSchema,
+  permissionPolicy: PermissionPolicySchema,
+  clientRequestId: z.string().min(1).optional(),
+  handoffVersion: z.number().int().min(1).optional(),
+}
+
 const CommandSchemas = [
   cmd("outbox.recover", {}),
   cmd("outbox.claim", { id: z.string().min(1) }),
@@ -586,6 +602,8 @@ const CommandSchemas = [
   cmd("turn.complete", {
     turnId: z.string().min(1),
     completedReply: z.string().optional(),
+    lastSeenSequence: z.number().int().min(0).optional(),
+    clearPendingForkPrefix: z.string().optional(),
     tokenUsage: TurnSchema.shape.tokenUsage,
     durationMs: z.number().int().min(0).optional(),
     artifactIds: z.array(z.string().min(1)).optional(),
@@ -633,22 +651,14 @@ const CommandSchemas = [
     uri: z.string().min(1),
     metadata: z.unknown().optional(),
   }),
+  cmd("delegated_task.reserve", {
+    ...delegationFields,
+    repoPath: z.string().min(1),
+  }),
   cmd("delegated_task.create", {
-    workspaceId: z.string().min(1),
-    parentThreadId: z.string().min(1),
-    parentTurnId: z.string().min(1).optional(),
+    ...delegationFields,
     childThreadId: z.string().min(1),
-    targetAgentProfileId: z.string().min(1),
-    title: z.string().min(1),
-    prompt: z.string(),
-    isolation: DelegatedTaskIsolationSchema,
-    mode: DelegatedTaskModeSchema,
-    status: DelegatedTaskStatusSchema.optional(),
-    completionWake: DelegatedTaskCompletionWakeSchema,
-    permissionPolicy: PermissionPolicySchema,
     worktreeId: z.string().min(1).optional(),
-    clientRequestId: z.string().min(1).optional(),
-    handoffVersion: z.number().int().min(1).optional(),
   }),
   cmd("delegated_task.update", {
     taskId: z.string().min(1),
@@ -2029,43 +2039,37 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
-      case "turn.complete": {
+      case "turn.complete":
+      case "turn.fail":
+      case "turn.cancel": {
         const turn = this.mustTurn(command.turnId)
         this.mustNotFinished(turn)
-        this.sql(
-          `UPDATE turns
-             SET status = 'completed', completed_reply = ?, token_usage = ?,
-                 duration_ms = ?, artifact_ids = ?, completed_at = ?
-           WHERE id = ?`,
-        ).run(
-          command.completedReply ?? null,
-          jstr(command.tokenUsage),
-          command.durationMs ?? null,
-          jstr(command.artifactIds),
-          now(),
-          turn.id,
-        )
-        const finished = this.mustTurn(turn.id)
-        const thread = this.mustThread(finished.threadId)
-        return {
-          value: finished,
-          events: [
-            this.event("turn.completed", thread.workspaceId, {
-              turn: finished,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "turn.fail": {
-        const turn = this.mustTurn(command.turnId)
-        this.mustNotFinished(turn)
-        this.sql(
-          "UPDATE turns SET status = 'failed', completed_at = ? WHERE id = ?",
-        ).run(now(), turn.id)
-        const events: StoreDomainEvent[] = []
         const thread = this.mustThread(turn.threadId)
-        if (command.message !== undefined) {
+        const events: StoreDomainEvent[] = []
+        const timestamp = now()
+        const completion =
+          command.type === "turn.complete" ? command : undefined
+        const status = completion
+          ? "completed"
+          : command.type === "turn.fail"
+            ? "failed"
+            : "cancelled"
+        this.sql(
+          `UPDATE turns SET status = ?, completed_at = ? WHERE id = ?`,
+        ).run(status, timestamp, turn.id)
+        if (completion) {
+          this.sql(
+            `UPDATE turns SET completed_reply = ?, token_usage = ?,
+                 duration_ms = ?, artifact_ids = ? WHERE id = ?`,
+          ).run(
+            completion.completedReply ?? null,
+            jstr(completion.tokenUsage),
+            completion.durationMs ?? null,
+            jstr(completion.artifactIds),
+            turn.id,
+          )
+        }
+        if (command.type === "turn.fail" && command.message !== undefined) {
           const failed = this.appendTurnEvent(turn.id, {
             kind: "error",
             payload: { message: command.message },
@@ -2076,35 +2080,46 @@ export class Orchestrator {
             }),
           )
         }
+        // Settle every owner at once. Individual gate resolutions would
+        // transiently resume the member while cancelling the last gate.
+        const gates = this.sql(
+          `UPDATE decision_gates SET status = 'cancelled', resolved_at = ?
+           WHERE turn_id = ? AND status = 'pending' RETURNING id`,
+        ).all(timestamp, turn.id)
+        for (const gate of gates) {
+          events.push(
+            this.event("gate.cancelled", thread.workspaceId, {
+              gateId: gate.id,
+            }),
+          )
+        }
+        this.sql(
+          `UPDATE member_sessions SET
+             status = COALESCE((
+               SELECT status FROM turns WHERE member_session_id = ?
+               AND status IN ('running', 'waiting_gate')
+               ORDER BY status DESC LIMIT 1
+             ), ?),
+             last_seen_sequence = MAX(last_seen_sequence, ?),
+             pending_fork_prefix = CASE WHEN pending_fork_prefix = ?
+               THEN '' ELSE pending_fork_prefix END,
+             updated_at = ? WHERE id = ?`,
+        ).run(
+          turn.memberSessionId,
+          status === "failed" ? "error" : "idle",
+          completion?.lastSeenSequence ?? 0,
+          completion?.clearPendingForkPrefix ?? null,
+          timestamp,
+          turn.memberSessionId,
+        )
         const finished = this.mustTurn(turn.id)
         events.push(
-          this.event("turn.completed", thread.workspaceId, {
-            turn: finished,
+          this.event("member_session.upserted", thread.workspaceId, {
+            memberSession: this.mustMemberSession(turn.memberSessionId),
           }),
+          this.event("turn.completed", thread.workspaceId, { turn: finished }),
         )
-        return {
-          value: finished,
-          events,
-          effects: this.effectsOf(command),
-        }
-      }
-      case "turn.cancel": {
-        const turn = this.mustTurn(command.turnId)
-        this.mustNotFinished(turn)
-        this.sql(
-          "UPDATE turns SET status = 'cancelled', completed_at = ? WHERE id = ?",
-        ).run(now(), turn.id)
-        const finished = this.mustTurn(turn.id)
-        const thread = this.mustThread(finished.threadId)
-        return {
-          value: finished,
-          events: [
-            this.event("turn.completed", thread.workspaceId, {
-              turn: finished,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
+        return { value: finished, events, effects: this.effectsOf(command) }
       }
       case "turn.claimHandoff": {
         const turn = this.mustTurn(command.turnId)
@@ -2138,7 +2153,10 @@ export class Orchestrator {
           throw new Error("thread does not belong to the workspace")
         }
         if (command.turnId) {
-          this.mustTurn(command.turnId)
+          const owner = this.mustTurn(command.turnId)
+          if (owner.threadId !== thread.id)
+            throw new Error("gate turn belongs to a different thread")
+          this.mustNotFinished(owner)
         }
         const gate = DecisionGateSchema.parse({
           id: randomUUID(),
@@ -2252,6 +2270,25 @@ export class Orchestrator {
         if (worktree.status === "removed") {
           throw new Error("worktree already removed")
         }
+        if (
+          this.sql(
+            `SELECT 1 FROM turns JOIN threads ON turns.thread_id = threads.id
+           WHERE threads.worktree_id = ? AND turns.status IN ('queued', 'running', 'waiting_gate') LIMIT 1`,
+          ).get(worktree.id)
+        )
+          throw new Error(`cannot remove worktree ${worktree.id}: active turn`)
+        // Thread binding can precede recording the provisioned ID on the task.
+        if (
+          this.sql(
+            `SELECT 1 FROM delegated_tasks AS task
+           JOIN threads AS child ON child.id = task.child_thread_id
+           WHERE (task.worktree_id = ? OR child.worktree_id = ?)
+             AND task.status NOT IN ('completed', 'failed', 'cancelled') LIMIT 1`,
+          ).get(worktree.id, worktree.id)
+        )
+          throw new Error(
+            `cannot remove worktree ${worktree.id}: active delegated task`,
+          )
         this.reparentThreads(worktree.id, worktree.workspaceId)
         this.sql("UPDATE worktrees SET status = 'removed' WHERE id = ?").run(
           worktree.id,
@@ -2308,15 +2345,12 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
+      case "delegated_task.reserve":
       case "delegated_task.create": {
         this.mustWorkspace(command.workspaceId)
         const parentThread = this.mustThread(command.parentThreadId)
         if (parentThread.workspaceId !== command.workspaceId) {
           throw new Error("parent thread does not belong to the workspace")
-        }
-        const childThread = this.mustThread(command.childThreadId)
-        if (childThread.workspaceId !== command.workspaceId) {
-          throw new Error("child thread does not belong to the workspace")
         }
         const targetAgent = this.mustAgent(command.targetAgentProfileId)
         if (targetAgent.workspaceId !== command.workspaceId) {
@@ -2328,8 +2362,12 @@ export class Orchestrator {
             throw new Error("parent turn does not belong to parent thread")
           }
         }
-        if (command.worktreeId) {
-          const worktree = this.mustActiveWorktree(command.worktreeId)
+        const worktreeId =
+          command.type === "delegated_task.create"
+            ? command.worktreeId
+            : undefined
+        if (worktreeId) {
+          const worktree = this.mustActiveWorktree(worktreeId)
           if (worktree.workspaceId !== command.workspaceId) {
             throw new Error("worktree does not belong to the workspace")
           }
@@ -2340,12 +2378,35 @@ export class Orchestrator {
                WHERE parent_thread_id = ? AND client_request_id = ?`,
           ).get(parentThread.id, command.clientRequestId)
           if (existing) {
+            const task = mapDelegatedTask(existing as Row)
             return {
-              value: mapDelegatedTask(existing as Row),
+              value:
+                command.type === "delegated_task.reserve"
+                  ? { task, created: false }
+                  : task,
               events: [],
               effects: [],
             }
           }
+        }
+        // BEGIN IMMEDIATE holds the key through both inserts. Losing callers
+        // return above, before either a child or a provisioning event exists.
+        const childThread =
+          command.type === "delegated_task.reserve"
+            ? this.dispatch<Thread>({
+                type: "thread.create",
+                channelId: parentThread.channelId,
+                workspaceId: parentThread.workspaceId,
+                parentThreadId: parentThread.id,
+                relationshipToParent: "subagent",
+                permissionPolicyCeiling: command.permissionPolicy,
+                activeAgentProfileId: targetAgent.id,
+                title: command.title,
+                repoPath: command.repoPath,
+              }).value
+            : this.mustThread(command.childThreadId)
+        if (childThread.workspaceId !== command.workspaceId) {
+          throw new Error("child thread does not belong to the workspace")
         }
         const timestamp = now()
         const status = command.status ?? "queued"
@@ -2367,7 +2428,7 @@ export class Orchestrator {
           status,
           completionWake: command.completionWake,
           permissionPolicy: command.permissionPolicy,
-          worktreeId: command.worktreeId,
+          worktreeId,
           clientRequestId: command.clientRequestId,
           handoffVersion: command.handoffVersion ?? 1,
           createdAt: timestamp,
@@ -2398,7 +2459,10 @@ export class Orchestrator {
           completed_at: task.completedAt ?? null,
         })
         return {
-          value: task,
+          value:
+            command.type === "delegated_task.reserve"
+              ? { task, created: true }
+              : task,
           events: [
             this.event("delegated_task.created", task.workspaceId, {
               delegatedTask: task,

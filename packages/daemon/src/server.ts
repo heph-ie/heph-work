@@ -882,8 +882,7 @@ async function bootDaemon(
   resources.store = store
   store.outbox.recoverStaleDispatched()
   // Reconcile orphaned in-flight turns left behind by a prior daemon
-  // exit: ACP child processes do not survive daemon restarts. Leave
-  // pending DecisionGates intact so reload/hydration keeps working.
+  // exit. Cancel their gates with them, preserving independent decisions.
   const orphanTurns = store.db
     .prepare("SELECT id FROM turns WHERE status IN ('running','waiting_gate')")
     .all() as Array<{ id: string }>

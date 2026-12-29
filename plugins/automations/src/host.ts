@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util"
 import {
   defineHostPlugin,
   type GateHook,
@@ -13,7 +14,10 @@ import {
   type Turn,
 } from "@heph/protocol"
 import { z } from "zod"
-import { registerAutomationTools } from "./agent-tools.js"
+import {
+  type AutomationTarget,
+  registerAutomationTools,
+} from "./agent-tools.js"
 import { launch, workspaceRoot } from "./launch.js"
 import { nextRun, precheck } from "./schedule.js"
 
@@ -100,8 +104,11 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       }),
     )
   }
-  async function run(item: Automation, trigger: "schedule" | "manual") {
-    const action = actionFor(item.id)
+  async function run(
+    item: Automation,
+    trigger: "schedule" | "manual",
+    action = actionFor(item.id),
+  ) {
     let row = await call<AutomationRun>("automations.store.createRun", {
       automationId: item.id,
       workspaceId: item.workspaceId,
@@ -270,12 +277,26 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     )
   }
   rpc("automations.create", create)
-  const edit = (input: unknown, workspaceId?: string) =>
+  async function target(id: string, workspaceId: string) {
+    return { ...(await get(id, workspaceId)), action: actionFor(id) }
+  }
+
+  // Compare all fields, including the action sidecar and same-millisecond edits.
+  async function verify(expected: AutomationTarget) {
+    const current = await target(expected.id, expected.workspaceId)
+    if (!isDeepStrictEqual(current, expected))
+      throw new Error(
+        "Automation changed during approval. Request fresh approval.",
+      )
+  }
+
+  const edit = (input: unknown, expected?: AutomationTarget) =>
     serial(async () => {
       const { id, patch } = byId.extend({ patch: withAction }).parse(input)
       const { action, ...fields } = patch
       const data = AutomationPatchSchema.parse(fields)
-      const nextRunAt = nextRun({ ...(await get(id, workspaceId)), ...data })
+      if (expected) await verify(expected)
+      const nextRunAt = nextRun({ ...(expected ?? (await get(id))), ...data })
       return save(
         await update(id, { ...data, nextRunAt: nextRunAt ?? null }),
         action,
@@ -297,11 +318,14 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   registerAutomationTools(ctx, {
     list: (workspaceId) =>
       call<Automation[]>("automations.store.list", { workspaceId }),
-    get,
+    get: (id, workspaceId) => serial(() => target(id, workspaceId)),
     create,
-    toggle: (id, enabled, workspaceId) =>
-      edit({ id, patch: { enabled } }, workspaceId),
-    runNow,
+    toggle: (item, enabled) => edit({ id: item.id, patch: { enabled } }, item),
+    async runNow(item) {
+      // Admit against the reviewed revision under the edit lock. Launch outside it.
+      await serial(() => verify(item))
+      return run(item, "manual", item.action)
+    },
   })
   // The current kernel forwards only gate events. Also recover terminal turns
   // after daemon restarts and when an event was missed.

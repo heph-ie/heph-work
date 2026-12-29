@@ -63,7 +63,6 @@ export interface AcpSessionSpec {
   resumeSessionId?: string
   workspaceId?: string
   threadId?: string
-  turnId?: string
   agentProfileId?: string
   attachmentsDir?: string
   gateTimeoutMs: number
@@ -850,13 +849,35 @@ export class ConnectionLifecycle {
     lastActivityAt: Date.now(),
     lastKeepaliveAt: 0,
   }
+  protected activeTurn?: {
+    generation: number
+    turnId?: string
+    permissionListener?: SendPromptOptions["onPermission"]
+  }
+  beginTurn(opts: SendPromptOptions, now: number): number {
+    this.dispatch({ type: "turn_started", now })
+    const { generation } = this.state
+    this.activeTurn = {
+      generation,
+      turnId: opts.turnId,
+      permissionListener: opts.onPermission,
+    }
+    return generation
+  }
   get lifecycleState() {
     return this.state
   }
   dispatch(action: AcpConnectionAction) {
     const result = reduceAcpConnection(this.state, action)
     if (result.kind === "rejected") throw new Error(result.reason)
-    if (result.kind === "accepted") this.state = result.state
+    if (result.kind === "accepted") {
+      this.state = result.state
+      if (
+        this.state.phase === "closed" ||
+        this.state.foreground.phase !== "running"
+      )
+        this.activeTurn = undefined
+    }
   }
   get closed() {
     return this.state.phase === "closed"
@@ -909,8 +930,6 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   private pendingUpdate?: ReturnType<ActiveSession["nextUpdate"]>
 
   private readonly onMetaChange?: (meta: AcpSessionMeta) => void
-  /** Turn-scoped listener for escalated permission requests. */
-  private permissionListener?: (req: PermissionRequest) => void
   private cancelGraceTimer?: NodeJS.Timeout
   private disposeKillTimer?: NodeJS.Timeout
   private disposeSigkillSent = false
@@ -938,7 +957,10 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       spec.handleId,
       session.sessionId,
     )
-    liveConnectionsByHandleId.set(spec.handleId, this)
+  }
+
+  registerLive(): void {
+    liveConnectionsByHandleId.set(this.spec.handleId, this)
   }
 
   async decidePermission(params: RawRequestPermissionParams): Promise<unknown> {
@@ -970,7 +992,10 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   private async raisePermissionGate(
     request: PermissionRequest,
   ): Promise<unknown> {
+    const turn = this.activeTurn
     if (
+      !turn ||
+      turn.generation !== this.lifecycleState.generation ||
       !this.spec.workspaceId ||
       !this.spec.threadId ||
       !this.spec.agentProfileId
@@ -984,20 +1009,22 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     const gate = this.store.gates.raise({
       workspaceId: this.spec.workspaceId,
       threadId: this.spec.threadId,
-      turnId: this.spec.turnId,
+      turnId: turn.turnId,
       kind: "permission",
       title: `Agent permission: ${request.title}`,
       payload: { request },
     })
     this.dispatch({ type: "gate_raised", gateId: gate.id })
-    this.setMemberStatus()
+    // Persisted turns project member status transactionally in the store.
+    if (!turn.turnId) this.setMemberStatus()
     try {
-      this.permissionListener?.(request)
-      const decision = await this.awaitGate(gate, request)
+      const pending = this.awaitGate(gate, request)
+      turn.permissionListener?.(request)
+      const decision = await pending
       return decisionToAcpResponse(decision)
     } finally {
       this.dispatch({ type: "gate_settled", gateId: gate.id })
-      this.setMemberStatus()
+      if (!turn.turnId && this.activeTurn === turn) this.setMemberStatus()
     }
   }
 
@@ -1305,7 +1332,6 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   ): Promise<Omit<PromptResult, "durationMs">> {
     this.textParts.length = 0
     this.touchActivity()
-    this.permissionListener = opts.onPermission
     const promptPromise = this.session.prompt(hydratedBlocks as never)
     // Attach a rejection observer IMMEDIATELY: without it a CLI crash or
     // mid-turn JSON-RPC error rejects `promptPromise` unhandled (which
@@ -1373,7 +1399,6 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         this.cancelGraceTimer = undefined
       }
       this.forceCancelReject = undefined
-      this.permissionListener = undefined
     }
     return {
       stopReason,
