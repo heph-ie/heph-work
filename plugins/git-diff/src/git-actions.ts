@@ -1,6 +1,6 @@
 import { lstat, realpath } from "node:fs/promises"
 import { join, win32 } from "node:path"
-import { getGitStatus, resolveGitToplevel, runGit } from "@heph/node-kit/git"
+import { getGitStatus, requireGitRoot, runGit } from "@heph/node-kit/git"
 
 interface Target {
   worktreePath: string
@@ -9,15 +9,10 @@ interface Selection extends Target {
   paths?: string[]
 }
 
-export async function requireRoot(dir: string) {
-  const top = await resolveGitToplevel(dir)
-  if ((await realpath(dir)) !== top)
-    throw new Error("Expected a Git worktree root")
-  return top
-}
+export { requireGitRoot as requireRoot }
 
 async function validatePaths(dir: string, paths: string[]) {
-  await requireRoot(dir)
+  await requireGitRoot(dir)
   for (const path of paths) {
     const parts = path.split("/")
     if (
@@ -107,7 +102,7 @@ export async function commit({
   stageAll,
 }: Target & { message: string; stageAll?: boolean }) {
   if (!message.trim()) throw new Error("Commit message required")
-  await requireRoot(dir)
+  await requireGitRoot(dir)
   const branch = await currentBranch(dir)
   if (stageAll) await stage({ worktreePath: dir })
   await runGit(dir, ["commit", "-m", message.trim()])
@@ -122,7 +117,7 @@ export async function push({
   worktreePath: dir,
   setUpstream,
 }: Target & { setUpstream?: boolean }) {
-  await requireRoot(dir)
+  await requireGitRoot(dir)
   let branch = "",
     remote: string | undefined
   try {
@@ -170,11 +165,11 @@ export async function reviewTarget(top: string) {
 }
 
 export async function mainWorktree(dir: string) {
-  await requireRoot(dir)
+  await requireGitRoot(dir)
   const main = (await mainRecord(dir))[0].slice("worktree ".length)
   if ((await realpath(main)) === (await realpath(dir)))
     throw new Error("Expected a child worktree")
-  return requireRoot(main)
+  return requireGitRoot(main)
 }
 
 export async function merge(

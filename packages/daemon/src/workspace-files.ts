@@ -16,23 +16,42 @@ export function containedPath(root: string, input: string, allowRoot = false) {
 
 export function resolveWorkspaceRoot(
   store: HephStore,
-  workspaceId: string,
-  threadId?: string,
+  scope: { workspaceId: string; threadId?: string } | { worktreePath: string },
 ) {
+  // Path-only diff clients may look up an active managed root, never register one.
+  if ("worktreePath" in scope) {
+    const worktree = store.worktrees.activeByPath(scope.worktreePath)
+    return worktree
+      ? {
+          workspaceId: worktree.workspaceId,
+          rootPath: worktree.path,
+          worktreeId: worktree.id,
+          baseRef: worktree.baseRef,
+        }
+      : null
+  }
+  const { workspaceId, threadId } = scope
   const workspace = store.workspaces.get(workspaceId)
   if (!workspace) throw new Error(`workspace ${workspaceId} not found`)
-  if (!threadId) return workspace.rootPath
+  if (!threadId) return { workspaceId, rootPath: workspace.rootPath }
   const thread = store.threads.get(threadId)
   if (!thread || thread.workspaceId !== workspaceId) {
     throw new Error(`thread ${threadId} not found in workspace ${workspaceId}`)
   }
-  const worktree = thread.worktreeId && store.worktrees.get(thread.worktreeId)
-  if (
-    worktree &&
-    worktree.status === "active" &&
-    worktree.workspaceId === workspaceId
-  ) {
-    return worktree.path
+  if (!thread.worktreeId)
+    return {
+      workspaceId,
+      threadId,
+      rootPath: thread.repoPath || workspace.rootPath,
+    }
+  const worktree = store.worktrees.get(thread.worktreeId)
+  if (worktree?.status !== "active" || worktree.workspaceId !== workspaceId)
+    throw new Error("Invalid thread worktree")
+  return {
+    workspaceId,
+    threadId,
+    rootPath: worktree.path,
+    worktreeId: worktree.id,
+    baseRef: worktree.baseRef,
   }
-  return thread.repoPath || workspace.rootPath
 }

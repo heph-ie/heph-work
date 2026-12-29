@@ -601,6 +601,10 @@ const MIGRATIONS: Migration[] = [
   ALTER TABLE work_todos ADD COLUMN execution_turn_id TEXT;
   `,
   },
+  {
+    sql: `CREATE INDEX IF NOT EXISTS idx_worktrees_active_path
+          ON worktrees(path) WHERE status = 'active';`,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

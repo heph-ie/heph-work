@@ -11,6 +11,8 @@ import type {
 } from "@heph/protocol"
 import {
   Button,
+  ConfirmDialog,
+  createTranslator,
   Dialog,
   Field,
   Input,
@@ -18,17 +20,13 @@ import {
   Select,
   Switch,
   Textarea,
+  useAsyncResource,
+  useKeyedMutation,
 } from "@heph/ui"
 import { Pencil, Plus } from "lucide-react"
-import { useCallback, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { PriorityIcon, type TaskProps } from "./TaskCard.js"
-import {
-  Badge,
-  type CreateDraft,
-  openThread,
-  translate,
-  useLive,
-} from "./view.js"
+import { Badge, type CreateDraft, openThread } from "./view.js"
 
 import "./editor.css"
 
@@ -60,7 +58,7 @@ function Assignee({
   disabled: boolean
   onChange: (value: string) => void
 }) {
-  const t = translate(snapshot)
+  const t = createTranslator(snapshot.locale)
   const label = t("Assignee", "负责人")
   const agents = snapshot.agents.filter(
     (a) => a.workspaceId === workspaceId && !a.archivedAt,
@@ -96,7 +94,7 @@ function Assignee({
   )
 }
 
-function priorityLabels(t: ReturnType<typeof translate>) {
+function priorityLabels(t: ReturnType<typeof createTranslator>) {
   return {
     low: t("Low priority", "低优先级"),
     normal: t("Normal priority", "普通优先级"),
@@ -123,7 +121,7 @@ export function Editor({
   close: () => void
   saved: () => void
 }) {
-  const t = translate(snapshot)
+  const t = createTranslator(snapshot.locale)
   const [name, setName] = useState(item?.title ?? draft?.title ?? "")
   const [prompt, setPrompt] = useState(item?.prompt ?? draft?.prompt ?? "")
   const [workspaceId, setWorkspace] = useState(
@@ -146,8 +144,9 @@ export function Editor({
   const titleInput = useRef<HTMLInputElement>(null)
   const [another, setAnother] = useState(false)
   const [status, setStatus] = useState(item?.status ?? initialStatus)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
+  const save = useKeyedMutation()
+  const busy = save.isPending("save")
+  const error = save.error === undefined ? "" : String(save.error)
   const valid = !!(
     name.trim() &&
     workspaceId &&
@@ -161,8 +160,6 @@ export function Editor({
   )
   async function submit() {
     if (!valid || busy) return
-    setBusy(true)
-    setError("")
     const patch = {
       assigneeKind,
       agentProfileId: item ? agentProfileId : (agentProfileId ?? undefined),
@@ -175,33 +172,38 @@ export function Editor({
       assigneeKind === "agent" &&
       status === "running" &&
       item?.status !== "running"
-    try {
-      const task = item
-        ? await ctx.rpc.call<WorkTodo>("todos.update", {
-            id: item.id,
-            patch:
-              start || status === item.status ? patch : { ...patch, status },
-          })
-        : await ctx.rpc.call<WorkTodo>("todos.create", {
-            ...patch,
-            workspaceId,
-            sourceChannelId: origin?.sourceChannelId,
-            sourceThreadId: origin?.sourceThreadId,
-            status: start ? "backlog" : status,
-          })
-      if (start) {
-        // Creation already committed. A failed launch must not invite duplicate submissions.
-        try {
-          const result = await ctx.rpc.call<WorkTodo>("todos.start", {
-            id: task.id,
-          })
-          if (result.status === "failed")
-            throw new Error(t("Task failed to start", "任务启动失败"))
-        } catch (e) {
-          ctx.toast.show({ tone: "fail", title: String(e) })
+    const completed = await save
+      .run("save", async () => {
+        const task = item
+          ? await ctx.rpc.call<WorkTodo>("todos.update", {
+              id: item.id,
+              patch:
+                start || status === item.status ? patch : { ...patch, status },
+            })
+          : await ctx.rpc.call<WorkTodo>("todos.create", {
+              ...patch,
+              workspaceId,
+              sourceChannelId: origin?.sourceChannelId,
+              sourceThreadId: origin?.sourceThreadId,
+              status: start ? "backlog" : status,
+            })
+        if (start) {
+          // Creation already committed. A failed launch must not invite duplicate submissions.
+          try {
+            const result = await ctx.rpc.call<WorkTodo>("todos.start", {
+              id: task.id,
+            })
+            if (result.status === "failed")
+              throw new Error(t("Task failed to start", "任务启动失败"))
+          } catch (e) {
+            ctx.toast.show({ tone: "fail", title: String(e) })
+          }
         }
-      }
-      saved()
+        saved()
+        return true
+      })
+      .catch(() => false)
+    if (completed) {
       if (!another) close()
       else {
         setOrigin(undefined)
@@ -209,10 +211,6 @@ export function Editor({
         setPrompt("")
         titleInput.current?.focus()
       }
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setBusy(false)
     }
   }
   const title = item ? t("Edit task", "编辑任务") : t("Create task", "创建任务")
@@ -427,26 +425,23 @@ export function TaskDialog({
   const remove = t("Delete", "删除")
   if (deleting)
     return (
-      <Dialog
-        {...common}
-        size="sm"
+      <ConfirmDialog
+        open
+        tone="danger"
         title={t("Delete task?", "删除任务？")}
-        footer={
+        description={
           <>
-            <Button onClick={close}>{t("Cancel", "取消")}</Button>
-            <Button
-              variant="destructive"
-              disabled={pending}
-              onClick={() => act("delete")}
-            >
-              {remove}
-            </Button>
+            {item.title}
+            {error && <span role="alert">{error}</span>}
           </>
         }
-      >
-        {item.title}
-        {error && <p role="alert">{error}</p>}
-      </Dialog>
+        closeLabel={common.closeLabel}
+        cancelLabel={t("Cancel", "取消")}
+        confirmLabel={remove}
+        pending={pending}
+        onCancel={close}
+        onConfirm={() => act("delete")}
+      />
     )
   return (
     <Dialog
@@ -629,16 +624,14 @@ function Activity({
   todoId,
 }: Pick<TaskProps, "view"> & { todoId: string }) {
   const { t, ctx, snapshot, pending, mutate } = view
-  const notes = useLive(
-    useCallback(
-      () => ctx.rpc.call<WorkTodoNote[]>("todos.listNotes", { todoId }),
-      [ctx, todoId],
-    ),
+  const notes = useAsyncResource(
+    () => ctx.rpc.call<WorkTodoNote[]>("todos.listNotes", { todoId }),
+    { key: todoId, pollMs: 5000 },
   )
   return (
     <section className="htd-section">
       <h3>{t("Activity", "动态")}</h3>
-      {notes.error && <p role="alert">{notes.error}</p>}
+      {notes.status === "failed" && <p role="alert">{String(notes.error)}</p>}
       {notes.data?.map((note) => (
         <div className="htd-note" key={note.id}>
           <div className="htd-facts">
@@ -706,10 +699,8 @@ function Delivery({
   worktreeId: string
   close: () => void
 }) {
-  const [merging, setMerging] = useState(false)
-  const [failure, setFailure] = useState("")
-  const { data, error, refresh } = useLive(
-    useCallback(async () => {
+  const { data, error, refresh } = useAsyncResource(
+    async () => {
       const status = await ctx.rpc.call<{
         path: string
         branch: string
@@ -736,11 +727,22 @@ function Delivery({
           expectedTargetSha: targetSha,
         },
       }
-    }, [ctx, worktreeId]),
+    },
+    { key: worktreeId, pollMs: 5000 },
   )
   // Polling may update availability, but cannot change an open confirmation.
-  const [confirming, setConfirming] = useState<typeof data>()
-  if (error) return <p role="alert">{error}</p>
+  type Snapshot = NonNullable<typeof data>
+  const [state, setState] = useState<
+    | { kind: "idle" }
+    | { kind: "confirming"; snapshot: Snapshot }
+    | { kind: "merging"; snapshot: Snapshot }
+    | { kind: "failed"; message: string }
+  >({ kind: "idle" })
+  const mutation = useKeyedMutation()
+  const merging = state.kind === "merging"
+  const confirming =
+    state.kind === "confirming" || merging ? state.snapshot : undefined
+  if (error !== undefined) return <p role="alert">{String(error)}</p>
   if (!data)
     return data === null ? (
       <span>{t("Worktree unavailable", "工作树不可用")}</span>
@@ -760,34 +762,38 @@ function Delivery({
     (item.assigneeKind === "agent" && item.status === "running")
   async function merge() {
     if (blocked || !confirming) return
-    setFailure("")
-    setMerging(true)
+    setState({ kind: "merging", snapshot: confirming })
     try {
-      const result = await ctx.rpc.call<{
-        ok: boolean
-        error?: string
-        conflicts?: string[]
-        staleReview?: boolean
-        code?: string
-        message?: string
-      }>("worktree.merge", confirming.mergeParams)
+      const result = await mutation.run("merge", () =>
+        ctx.rpc.call<{
+          ok: boolean
+          error?: string
+          conflicts?: string[]
+          staleReview?: boolean
+          code?: string
+          message?: string
+        }>("worktree.merge", confirming.mergeParams),
+      )
+      if (!result) return
       if (!result.ok) {
         if (result.staleReview || result.code === "STALE_REVIEW") {
-          setFailure(stale)
+          setState({ kind: "failed", message: stale })
           return
         }
         const conflicts = result.conflicts?.join(", ")
-        setFailure(
-          conflicts
+        setState({
+          kind: "failed",
+          message: conflicts
             ? t(`Merge conflicts in ${conflicts}`, `合并冲突文件：${conflicts}`)
             : result.message || result.error || t("Merge failed", "合并失败"),
-        )
-      } else ctx.toast.show({ tone: "done", title: t("Merged", "已合并") })
+        })
+      } else {
+        setState({ kind: "idle" })
+        ctx.toast.show({ tone: "done", title: t("Merged", "已合并") })
+      }
     } catch (e) {
-      setFailure(String(e))
+      setState({ kind: "failed", message: String(e) })
     } finally {
-      setConfirming(undefined)
-      setMerging(false)
       refresh()
     }
   }
@@ -828,7 +834,7 @@ function Delivery({
               size="sm"
               variant="ghost"
               disabled={merging}
-              onClick={() => setConfirming(undefined)}
+              onClick={() => setState({ kind: "idle" })}
             >
               {t("Cancel", "取消")}
             </Button>
@@ -847,8 +853,7 @@ function Delivery({
             size="sm"
             disabled={blocked}
             onClick={() => {
-              setFailure("")
-              setConfirming(data)
+              setState({ kind: "confirming", snapshot: data })
             }}
           >
             {t("Merge", "合并")}
@@ -860,7 +865,7 @@ function Delivery({
           </span>
         )}
       </div>
-      {failure && <p role="alert">{failure}</p>}
+      {state.kind === "failed" && <p role="alert">{state.message}</p>}
     </>
   )
 }

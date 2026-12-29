@@ -2983,6 +2983,7 @@ describe("@heph/daemon workspace.resolveRoot & fs.listDirs", () => {
       repoPath: rootPath,
       path: tmpDir("worktree-"),
       branch: "test",
+      baseRef: "branch-point",
     })
     daemon.store.threads.bindWorktree(threadId, wt.id)
     const method = "workspace.resolveRoot"
@@ -2995,6 +2996,21 @@ describe("@heph/daemon workspace.resolveRoot & fs.listDirs", () => {
       threadId,
       rootPath: wt.path,
       worktreeId: wt.id,
+      baseRef: "branch-point",
+    })
+    expect(await rpc(daemon, method, { worktreePath: wt.path })).toEqual({
+      workspaceId,
+      rootPath: wt.path,
+      worktreeId: wt.id,
+      baseRef: "branch-point",
+    })
+    expect(await rpc(daemon, method, { worktreePath: rootPath })).toBeNull()
+    daemon.store.worktrees.remove(wt.id)
+    expect(await rpc(daemon, method, { worktreePath: wt.path })).toBeNull()
+    expect(await rpc(daemon, method, { workspaceId, threadId })).toEqual({
+      workspaceId,
+      threadId,
+      rootPath,
     })
     expect(
       (await rpcCall(daemon, method, { workspaceId: "missing" })).error

@@ -1,12 +1,16 @@
+import { createHash } from "node:crypto"
 import { createInterface } from "node:readline"
 import type { Readable } from "node:stream"
+import {
+  boundSerializedJson,
+  boundUtf8Envelope,
+  utf8Prefix,
+} from "@heph/node-kit/utf8"
 import {
   type Automation,
   AutomationIsolationSchema,
   type Channel,
-  type Message,
   type Thread,
-  type Turn,
   WorkTodoPrioritySchema,
 } from "@heph/protocol"
 import { z } from "zod"
@@ -19,6 +23,42 @@ import {
 } from "./heph-actions.js"
 import { postMessage } from "./heph-run.js"
 
+import { historyParams } from "./thread-history.js"
+
+const maxBytes = 30_000
+const continuation = z.strictObject({
+  offsetBytes: z.int().positive(),
+  digest: z.string().length(64),
+})
+
+function threadText(text: string, resume?: z.output<typeof continuation>) {
+  const originalBytes = Buffer.byteLength(text)
+  if (!resume && originalBytes <= maxBytes) return text
+  const digest = createHash("sha256").update(text).digest("hex")
+  if (resume && resume.digest !== digest)
+    throw new Error("Thread page changed. Read it again without continuation.")
+  const offsetBytes = resume?.offsetBytes ?? 0
+  const bytes = Buffer.from(text)
+  if (offsetBytes >= originalBytes || (bytes[offsetBytes] & 0xc0) === 0x80)
+    throw new Error("Invalid continuation offset")
+  // Budget metadata and JSON escaping as well as the UTF-8 fragment.
+  return boundUtf8Envelope(
+    bytes.toString("utf8", offsetBytes),
+    maxBytes,
+    (preview) => {
+      const next = offsetBytes + Buffer.byteLength(preview)
+      return {
+        truncated: true,
+        originalBytes,
+        offsetBytes,
+        preview,
+        continuation:
+          next < originalBytes ? { offsetBytes: next, digest } : null,
+      }
+    },
+  )
+}
+
 const nonblank = z.string().regex(/\S/)
 const workspaceId = nonblank.optional().describe("Workspace ID, name or path")
 const scope = z.strictObject({ workspaceId })
@@ -27,17 +67,26 @@ function tool<T extends z.ZodObject>(
   name: string,
   description: string,
   schema: T,
-  execute: (input: z.output<T>) => Promise<unknown>,
+  execute: (input: z.output<T>, client: DaemonClient) => Promise<unknown>,
+  format: (text: string, input: z.output<T>) => string = (text) =>
+    boundSerializedJson(text, maxBytes),
 ) {
   const { $schema, ...inputSchema } = z.toJSONSchema(schema, { io: "input" })
   return {
     definition: { name, description, inputSchema },
-    call: (args: unknown) => execute(schema.parse(args)),
+    call: async (args: unknown, client: DaemonClient) => {
+      const input = schema.parse(args)
+      const result = await execute(input, client)
+      const text = JSON.stringify(result ?? null, (_key, value) =>
+        typeof value === "string" ? client.redact(value) : value,
+      )
+      return format(client.redact(text), input)
+    },
   }
 }
 
-function outsideTools(client: DaemonClient) {
-  async function filter(selector?: string) {
+function outsideTools() {
+  async function filter(client: DaemonClient, selector?: string) {
     return selector
       ? { workspaceId: (await resolveWorkspace(client, selector)).id }
       : {}
@@ -48,7 +97,7 @@ function outsideTools(client: DaemonClient) {
       "heph_status",
       "Read daemon health, workspaces and pending gate count",
       z.strictObject({}),
-      async () => ({
+      async (_, client) => ({
         ...(await status(client)),
         workspaces: await workspaces(client),
       }),
@@ -57,13 +106,13 @@ function outsideTools(client: DaemonClient) {
       "heph_list_workspaces",
       "List registered workspaces",
       z.strictObject({}),
-      () => workspaces(client),
+      (_, client) => workspaces(client),
     ),
     tool(
       "heph_list_threads",
       "List channels and threads in one workspace",
       scope,
-      async ({ workspaceId }) => {
+      async ({ workspaceId }, client) => {
         const workspace = await resolveWorkspace(client, workspaceId)
         const channels = await client.rpc<Channel[]>("channel.list", {
           workspaceId: workspace.id,
@@ -78,49 +127,11 @@ function outsideTools(client: DaemonClient) {
     ),
     tool(
       "heph_get_thread",
-      "Read recent messages and turns, oldest first",
-      z.strictObject({
-        threadId: nonblank,
-        limit: z.int().min(1).max(100).default(20),
-      }),
-      async ({ threadId, limit }) => {
-        const [messages, turns] = await Promise.all([
-          client.rpc<Message[]>("message.listByThread", { threadId }),
-          client.rpc<Turn[]>("turn.listByThread", { threadId }),
-        ])
-        return {
-          threadId,
-          messages: messages
-            .slice(-limit)
-            .map(
-              ({ id, sequence, authorType, authorLabel, body, createdAt }) => ({
-                id,
-                sequence,
-                authorType,
-                authorLabel,
-                body,
-                createdAt,
-              }),
-            ),
-          turns: turns
-            .slice(-limit)
-            .map(
-              ({
-                id,
-                status,
-                agentProfileId,
-                triggerMessageId,
-                completedReply,
-              }) => ({
-                id,
-                status,
-                agentProfileId,
-                triggerMessageId,
-                completedReply,
-              }),
-            ),
-        }
-      },
+      "Read recent messages and turns oldest first. Pass nextCursor as cursor for older rows. For truncated JSON, repeat with the same arguments and returned continuation until null, then join preview fragments and parse.",
+      historyParams.extend({ continuation: continuation.optional() }),
+      ({ continuation: _resume, ...params }, client) =>
+        client.rpc("thread.historyPage", params),
+      (text, input) => threadText(text, input.continuation),
     ),
     tool(
       "heph_post_message",
@@ -131,7 +142,7 @@ function outsideTools(client: DaemonClient) {
         body: nonblank,
         worktree: z.boolean().optional(),
       }),
-      ({ workspaceId, threadId, agentProfileId, body, worktree }) =>
+      ({ workspaceId, threadId, agentProfileId, body, worktree }, client) =>
         postMessage(client, {
           workspace: workspaceId,
           thread: threadId,
@@ -144,8 +155,8 @@ function outsideTools(client: DaemonClient) {
       "heph_list_todos",
       "List unattended to-dos, optionally by workspace",
       scope,
-      async ({ workspaceId }) =>
-        client.rpc("todos.list", await filter(workspaceId)),
+      async ({ workspaceId }, client) =>
+        client.rpc("todos.list", await filter(client, workspaceId)),
     ),
     tool(
       "heph_create_todo",
@@ -157,17 +168,17 @@ function outsideTools(client: DaemonClient) {
         isolation: AutomationIsolationSchema.optional(),
         start: z.boolean().optional(),
       }),
-      ({ workspaceId, ...input }) =>
+      ({ workspaceId, ...input }, client) =>
         createTodo(client, { workspace: workspaceId, ...input }),
     ),
     tool(
       "heph_list_automations",
       "List automations, optionally by workspace",
       scope,
-      async ({ workspaceId }) => {
+      async ({ workspaceId }, client) => {
         const automations = await client.rpc<Automation[]>(
           "automations.list",
-          await filter(workspaceId),
+          await filter(client, workspaceId),
         )
         // Keep shell prechecks and prompt templates private.
         return automations.map(
@@ -195,14 +206,16 @@ function outsideTools(client: DaemonClient) {
       "heph_run_automation",
       "Run an automation now",
       z.strictObject({ id: nonblank }),
-      ({ id }) => client.rpc("automations.runNow", { id }),
+      ({ id }, client) => client.rpc("automations.runNow", { id }),
     ),
   ]
 }
 
+const requestId = z.union([z.string(), z.number()])
+const cancellation = z.object({ requestId })
 const request = z.object({
   jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number()]).optional(),
+  id: requestId.optional(),
   method: z.string(),
   params: z.unknown().optional(),
 })
@@ -217,8 +230,8 @@ function failure(id: string | number | null, code: number, message: string) {
 }
 
 export function createOutsideMcpHandler(client: DaemonClient) {
-  const tools = outsideTools(client)
-  return async (input: unknown) => {
+  const tools = outsideTools()
+  return async (input: unknown, signal?: AbortSignal) => {
     const parsed = request.safeParse(input)
     if (!parsed.success) return failure(null, -32600, "Invalid request")
     const { method, params } = parsed.data
@@ -254,13 +267,11 @@ export function createOutsideMcpHandler(client: DaemonClient) {
         )
         if (!tool) return failure(id, -32602, "Unknown tool")
         try {
-          const result = await tool.call(
+          const text = await tool.call(
             call.data.arguments === undefined ? {} : call.data.arguments,
+            signal ? client.withCancellation(signal) : client,
           )
-          const text = JSON.stringify(result ?? null, (_key, value) =>
-            typeof value === "string" ? client.redact(value) : value,
-          )
-          return ok({ content: [{ type: "text", text: client.redact(text) }] })
+          return ok({ content: [{ type: "text", text }] })
         } catch (error) {
           const message =
             error instanceof z.ZodError
@@ -270,7 +281,12 @@ export function createOutsideMcpHandler(client: DaemonClient) {
                 : "Tool failed"
           return ok({
             isError: true,
-            content: [{ type: "text", text: client.redact(message) }],
+            content: [
+              {
+                type: "text",
+                text: utf8Prefix(client.redact(message), maxBytes),
+              },
+            ],
           })
         }
       }
@@ -286,6 +302,20 @@ export async function serveOutsideMcp(
   stdout: { write(s: string): unknown },
 ) {
   const handle = createOutsideMcpHandler(client)
+  const pending = new Map<string | number, AbortController>()
+  const queue: (() => Promise<void>)[] = []
+  let active = 0
+  const workers = new Set<Promise<void>>()
+  const write = (frame: unknown) => stdout.write(`${JSON.stringify(frame)}\n`)
+  async function drain() {
+    active++
+    try {
+      while (queue.length) await queue.shift()?.()
+    } finally {
+      active--
+    }
+  }
+
   for await (const line of createInterface({
     input: stdin,
     crlfDelay: Infinity,
@@ -294,10 +324,48 @@ export async function serveOutsideMcp(
     try {
       input = JSON.parse(line)
     } catch {
-      stdout.write(`${JSON.stringify(failure(null, -32700, "Parse error"))}\n`)
+      write(failure(null, -32700, "Parse error"))
       continue
     }
-    const response = await handle(input)
-    if (response) stdout.write(`${JSON.stringify(response)}\n`)
+    const frame = request.safeParse(input)
+    if (!frame.success) {
+      write(failure(null, -32600, "Invalid request"))
+      continue
+    }
+    const { id, method, params } = frame.data
+    if (id === undefined) {
+      if (method === "notifications/cancelled") {
+        const cancel = cancellation.safeParse(params)
+        if (cancel.success) pending.get(cancel.data.requestId)?.abort()
+      }
+      continue
+    }
+    const safeId = typeof id === "string" ? client.redact(id) : id
+    if (pending.has(id)) {
+      write(failure(safeId, -32600, "Duplicate request ID"))
+      continue
+    }
+    // Keep reading cancellation notifications even when all slots are busy.
+    if (queue.length >= 64) {
+      write(failure(safeId, -32000, "Request queue full"))
+      continue
+    }
+    const controller = new AbortController()
+    pending.set(id, controller)
+    queue.push(async () => {
+      const { signal } = controller
+      try {
+        if (signal.aborted) return
+        const response = await handle(input, signal)
+        if (response && !signal.aborted) write(response)
+      } finally {
+        pending.delete(id)
+      }
+    })
+    if (active < 8) {
+      const worker = drain().finally(() => workers.delete(worker))
+      workers.add(worker)
+    }
   }
+  await Promise.all(workers)
 }

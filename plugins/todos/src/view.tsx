@@ -1,67 +1,34 @@
-import type {
-  HephClientContext,
-  ReadonlyWorkbenchSnapshot,
-} from "@heph/plugin-sdk/client"
+import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
-import { IconButton, StatusBadge, type StatusKind } from "@heph/ui"
+import {
+  createTranslator,
+  IconButton,
+  StatusBadge,
+  type StatusKind,
+  useKeyedMutation,
+} from "@heph/ui"
 import type { LucideIcon } from "lucide-react"
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { useSyncExternalStore } from "react"
 
-export function translate(snapshot: ReadonlyWorkbenchSnapshot) {
-  return (en: string, zh: string) => (snapshot.locale === "zh-CN" ? zh : en)
-}
-type Translate = ReturnType<typeof translate>
-export function useLive<T>(load: () => Promise<T>) {
-  const [data, setData] = useState<T>()
-  const [error, setError] = useState("")
-  const [revision, setRevision] = useState(0)
-  const refresh = useCallback(() => setRevision((v) => v + 1), [])
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh cancels stale requests and restarts polling following a mutation
-  useEffect(() => {
-    let disposed = false
-    let timer: ReturnType<typeof setTimeout>
-    async function poll() {
-      try {
-        const result = await load()
-        if (!disposed) {
-          setData(result)
-          setError("")
-        }
-      } catch (e) {
-        if (!disposed) setError(String(e))
-      }
-      if (!disposed) timer = setTimeout(poll, 5000)
-    }
-    void poll()
-    return () => {
-      disposed = true
-      clearTimeout(timer)
-    }
-  }, [load, revision])
-  return { data, error, refresh }
-}
-
+type Translate = ReturnType<typeof createTranslator>
 export function useView(ctx: HephClientContext, refresh: () => void) {
   const snapshot = useSyncExternalStore(
     ctx.workbench.subscribe,
     ctx.workbench.getSnapshot,
   )
-  const t = translate(snapshot)
-  const [pending, setPending] = useState(false)
-  const [error, setError] = useState("")
+  const t = createTranslator(snapshot.locale)
+  const mutation = useKeyedMutation()
+  const pending = mutation.isPending("board")
+  const error = mutation.error === undefined ? "" : String(mutation.error)
   async function mutate(method: string, params: unknown) {
-    if (pending) return
-    setPending(true)
-    setError("")
-    try {
-      await ctx.rpc.call(method, params)
-      refresh()
-      return true
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setPending(false)
-    }
+    const saved = await mutation
+      .run("board", async () => {
+        await ctx.rpc.call(method, params)
+        return true
+      })
+      .catch(() => false)
+    if (saved) refresh()
+    return saved
   }
   return { ctx, snapshot, t, pending, mutate, error }
 }

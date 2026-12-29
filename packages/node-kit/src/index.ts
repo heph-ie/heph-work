@@ -1,3 +1,5 @@
 export * from "./exec.js"
 export * from "./fs.js"
 export * from "./git.js"
+export * from "./keyed-serial-executor.js"
+export * from "./utf8.js"

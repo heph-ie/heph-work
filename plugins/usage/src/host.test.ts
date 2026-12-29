@@ -45,8 +45,10 @@ function setup() {
   return {
     dispatch,
     tool,
-    invoke: (input: unknown, workspaceId = "w") =>
-      tool.handler(input, { workspaceId } as AgentToolCallerContext),
+    invoke: async (input: unknown, workspaceId = "w") =>
+      tool.handler(tool.parseInput?.(input), {
+        workspaceId,
+      } as AgentToolCallerContext),
     summary: (input: unknown) => run(input) as Promise<UsageSummary>,
   }
 }
@@ -162,7 +164,7 @@ it.each([
       costBuckets: [{ ...agent, ...model, workspaceId: "project" }],
       topThreads: [{ title: "private" }],
     })
-    expect(await invoke(tool.parseInput?.(input), "project")).toEqual({
+    expect(await invoke(input, "project")).toEqual({
       turns: 2,
       inputTokens: 1e6,
       outputTokens: 0,

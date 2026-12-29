@@ -329,3 +329,53 @@ it("opens the automation editor from the Chinese palette before the view has mou
   await mount()
   screen.getByRole("dialog", { name: "新建自动化" })
 })
+
+it.each(["reject", "resolve"] as const)(
+  "keeps the replacement editor when a previous save settles (%s)",
+  async (settlement) => {
+    const { mount, slots, responses, call } = await fixture()
+    const save = Promise.withResolvers<unknown>()
+    responses["automations.create"] = save.promise
+    await mount()
+    click("New automation")
+    tab("Manual")
+    fill("Name", "First")
+    fill("Prompt", "First prompt")
+    click("Create")
+    expect(call).toHaveBeenCalledWith("automations.create", expect.anything())
+
+    const command = slots.command.find(
+      (item) => item.label === "New automation",
+    )
+    await act(async () => {
+      await command?.run()
+    })
+    expect(screen.queryByDisplayValue("First")).toBeNull()
+    fill("Name", "Second")
+    await act(async () => {
+      if (settlement === "reject") save.reject(new Error("Old failure"))
+      else save.resolve(automation)
+    })
+    const dialog = screen.getByRole("dialog", { name: "New automation" })
+    within(dialog).getByDisplayValue("Second")
+    expect(within(dialog).queryByRole("alert")).toBeNull()
+  },
+)
+
+it("keeps a failed save editable and accepts a retry", async () => {
+  const { mount, responses } = await fixture()
+  responses["automations.list"] = [automation]
+  const save = Promise.withResolvers<unknown>()
+  responses["automations.update"] = save.promise
+  await mount()
+  click("Edit")
+  fill("Name", "Edited")
+  click("Save")
+  await act(async () => save.reject(new Error("Unavailable")))
+  const dialog = screen.getByRole("dialog")
+  expect(within(dialog).getByRole("alert").textContent).toContain("Unavailable")
+  within(dialog).getByDisplayValue("Edited")
+  responses["automations.update"] = automation
+  click("Save")
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+})

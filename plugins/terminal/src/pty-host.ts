@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { EOL } from "node:os"
 import { stripVTControlCharacters } from "node:util"
+import { utf8Suffix } from "@heph/node-kit/utf8"
 import ptyModule from "@lydell/node-pty"
 
 export interface PtyHandle {
@@ -178,17 +179,17 @@ export class PtyHost {
     const maxLines = Math.min(400, Math.max(1, opts.maxLines ?? 120))
     // A final newline terminates the last line without adding an empty one.
     const lines = text.split(/(?<=\n)/)
-    const bytes = Buffer.from(lines.slice(-maxLines).join(""))
-    let start = Math.max(0, bytes.length - 16 * 1024)
-    while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+    const selected = lines.slice(-maxLines).join("")
+    const output = utf8Suffix(selected, 16 * 1024)
     return {
       ptyId,
       cwd,
       threadId,
       exited: entry.exited,
       exitCode: entry.exitCode,
-      output: bytes.toString("utf8", start),
-      truncated: !!entry.ringTrimmed || lines.length > maxLines || start > 0,
+      output,
+      truncated:
+        !!entry.ringTrimmed || lines.length > maxLines || output !== selected,
     }
   }
 

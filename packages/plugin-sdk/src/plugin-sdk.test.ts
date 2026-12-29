@@ -5,12 +5,14 @@ import jsonSchema from "../schemas/heph-plugin.v1.schema.json" with {
 }
 import { bindDesktopControls, type DesktopControlBridge } from "./client.js"
 import {
+  type AgentToolCallerContext,
   type AgentToolSpec,
   ALLOWED_THEME_CSS_TOKENS,
   type ClientPluginEntry,
   type ComposerContextInput,
   type DesktopBrowserService,
   type DesktopBrowserView,
+  defineAgentTool,
   defineClientPlugin,
   defineHostPlugin,
   type ElementSelection,
@@ -448,4 +450,38 @@ it("binds controls only to a browser with explicit control permission", async ()
   expect(await allowed.click?.({ ref: "2", generation: "g" })).toEqual({
     ok: true,
   })
+})
+
+it("passes one transformed input to every agent tool callback", async () => {
+  let calls = 0
+  const tool = defineAgentTool({
+    name: "sample_tool",
+    description: "Read a number",
+    risk: "read",
+    inputJsonSchema: { type: "string" },
+    parseInput(raw) {
+      calls++
+      return z.string().transform(Number).parse(raw)
+    },
+    confirmSummary(input) {
+      expectTypeOf(input).toEqualTypeOf<number>()
+      return { title: input.toFixed(1) }
+    },
+    prepare(input) {
+      expectTypeOf(input).toEqualTypeOf<number>()
+      return { execute: () => input + 1 }
+    },
+    handler(input) {
+      expectTypeOf(input).toEqualTypeOf<number>()
+      return input + 2
+    },
+  })
+  const caller = {} as AgentToolCallerContext
+  const parsed = tool.parseInput("10")
+  expectTypeOf(parsed).toEqualTypeOf<number>()
+  expect(await tool.confirmSummary?.(parsed, caller)).toEqual({ title: "10.0" })
+  expect((await tool.prepare?.(parsed, caller))?.execute()).toBe(11)
+  expect(await tool.handler(parsed, caller)).toBe(12)
+  expect(calls).toBe(1)
+  expect(() => tool.parseInput(10)).toThrow()
 })

@@ -16,6 +16,10 @@
       "types": "./dist/fs.d.ts",
       "import": "./dist/fs.js"
     },
+    "./utf8": {
+      "types": "./dist/utf8.d.ts",
+      "import": "./dist/utf8.js"
+    },
     "./exec": {
       "types": "./dist/exec.d.ts",
       "import": "./dist/exec.js"

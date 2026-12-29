@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
+import { KeyedSerialExecutor } from "@heph/node-kit"
 import {
   defineHostPlugin,
   type ExecutionPost,
@@ -184,14 +185,9 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     }
   }
 
-  let tail = Promise.resolve()
+  const mutations = new KeyedSerialExecutor<"schedules">()
   function serial<T>(fn: () => Promise<T>) {
-    const result = tail.then(fn)
-    tail = result.then(
-      () => {},
-      () => {},
-    )
-    return result
+    return mutations.run("schedules", fn)
   }
   async function inspect(
     threadId: string,

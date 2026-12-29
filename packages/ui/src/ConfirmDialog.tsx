@@ -22,6 +22,7 @@ export interface ConfirmOptions {
 
 export function ConfirmDialog({
   open,
+  pending = false,
   onConfirm,
   onCancel,
   confirmLabel = "Confirm",
@@ -29,6 +30,7 @@ export function ConfirmDialog({
   tone = "default",
   ...labels
 }: ConfirmOptions & {
+  pending?: boolean
   open: boolean
   onConfirm: () => void
   onCancel: () => void
@@ -39,13 +41,14 @@ export function ConfirmDialog({
       open={open}
       size="sm"
       onClose={onCancel}
-      onEnter={onConfirm}
+      onEnter={pending ? undefined : onConfirm}
       footer={
         <>
           <Button variant="secondary" onClick={onCancel}>
             {cancelLabel}
           </Button>
           <Button
+            disabled={pending}
             variant={tone === "danger" ? "destructive" : "primary"}
             onKeyDown={(event) => {
               if (event.key === "Enter" && isImeCompositionKey(event))

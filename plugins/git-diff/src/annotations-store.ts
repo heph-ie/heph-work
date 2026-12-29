@@ -1,5 +1,5 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { z } from "zod"
+import { z } from "zod/v4"
 
 export const annotationInputSchema = z.object({
   filePath: z.string().min(1),

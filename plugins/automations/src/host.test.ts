@@ -619,7 +619,7 @@ it("uses exact UTC cron steps for aligned intervals and rejects uneven intervals
     [120, "0 */2 * * *"],
     [1440, "0 0 * * *"],
   ] as const) {
-    const input = { ...interval, intervalMinutes }
+    const input = create.parseInput?.({ ...interval, intervalMinutes })
     const preview = await create.confirmSummary?.(input, caller)
     expect(preview?.detail).toContain(cronExpression)
     expect(preview?.detail).toContain(`every ${intervalMinutes} minutes`)
@@ -652,8 +652,9 @@ it("rejects stale approvals for edits including action-only changes", async () =
 
 it("creates exactly the reviewed automation when the input is mutated", async () => {
   const { findTool, items } = await setup()
-  const input = { ...request }
-  const prepared = await findTool("automation_create").prepare?.(input, caller)
+  const create = findTool("automation_create")
+  const input = create.parseInput?.(request) as typeof request
+  const prepared = await create.prepare?.(input, caller)
   if (!prepared) throw new Error("missing preparation")
   input.prompt = "changed"
   await prepared.execute()
@@ -664,8 +665,9 @@ it("presents enqueue semantics and revision for each agent tool", async () => {
   const { findTool, items } = await setup()
   const create = findTool("automation_create")
   const input = { ...request, action: "enqueue_todo" }
-  const preview = await create.confirmSummary?.(input, caller)
-  await create.handler(input, caller)
+  const parsed = create.parseInput?.(input)
+  const preview = await create.confirmSummary?.(parsed, caller)
+  await create.handler(parsed, caller)
   const { id, updatedAt } = items[0]
   expect(await findTool("automation_list").handler({}, caller)).toMatchObject([
     {

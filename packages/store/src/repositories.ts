@@ -761,6 +761,19 @@ export class MessagesRepo {
     }))
   }
 
+  recentByThread(
+    threadId: string,
+    limit: number,
+    beforeSequence = Number.MAX_SAFE_INTEGER,
+  ): Message[] {
+    const rows = this.store
+      .sql(
+        "SELECT * FROM messages WHERE thread_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT ?",
+      )
+      .all(threadId, beforeSequence, limit) as ReadRow[]
+    return rows.map(mapMessage)
+  }
+
   listByThread(threadId: string, afterSequence?: number): Message[] {
     const rows = afterSequence
       ? (this.store
@@ -832,6 +845,22 @@ export class TurnsRepo {
   get(id: string): Turn | undefined {
     const row = this.store.sql("SELECT * FROM turns WHERE id = ?").get(id)
     return row ? mapTurn(row as ReadRow) : undefined
+  }
+
+  recentByThread(threadId: string, limit: number, beforeId?: string): Turn[] {
+    const rows = this.store
+      .sql(
+        "SELECT * FROM turns WHERE thread_id = ? AND (? IS NULL OR rowid < " +
+          "(SELECT rowid FROM turns WHERE thread_id = ? AND id = ?)) ORDER BY rowid DESC LIMIT ?",
+      )
+      .all(
+        threadId,
+        beforeId ?? null,
+        threadId,
+        beforeId ?? null,
+        limit,
+      ) as ReadRow[]
+    return rows.map(mapTurn)
   }
 
   listByThread(threadId: string): Turn[] {
@@ -1001,6 +1030,15 @@ export class WorktreesRepo {
 
   get(id: string): Worktree | undefined {
     const row = this.store.sql("SELECT * FROM worktrees WHERE id = ?").get(id)
+    return row ? mapWorktree(row as ReadRow) : undefined
+  }
+
+  activeByPath(path: string): Worktree | undefined {
+    const row = this.store
+      .sql(
+        "SELECT * FROM worktrees WHERE status = 'active' AND path = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(path)
     return row ? mapWorktree(row as ReadRow) : undefined
   }
 

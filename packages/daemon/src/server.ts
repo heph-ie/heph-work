@@ -106,6 +106,7 @@ import {
   saveDaemonSettings,
 } from "./settings-store.js"
 import { loadPluginMetadataAndThemes } from "./theme-loader.js"
+import { historyPage, historyParams } from "./thread-history.js"
 import { resolveWorkspaceRoot } from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
@@ -1031,26 +1032,20 @@ async function bootDaemon(
     method: "workspace.list",
     handler: async () => store.workspaces.list(),
   })
-  const workspaceScope = z.object({
-    workspaceId: z.string().min(1),
-    threadId: z.string().min(1).optional(),
-  })
+  const workspaceScope = z.union([
+    z
+      .object({
+        workspaceId: z.string().min(1),
+        threadId: z.string().min(1).optional(),
+      })
+      .strict(),
+    z.object({ worktreePath: z.string().min(1) }).strict(),
+  ])
   ctx.rpc.register({
     method: "workspace.resolveRoot",
     inputSchema: workspaceScope,
-    handler: (params) => {
-      const { workspaceId, threadId } = params as z.infer<typeof workspaceScope>
-      const rootPath = resolveWorkspaceRoot(store, workspaceId, threadId)
-      const id = threadId && store.threads.get(threadId)?.worktreeId
-      const worktree = id && store.worktrees.get(id)
-      const worktreeId =
-        worktree &&
-        worktree.status === "active" &&
-        worktree.workspaceId === workspaceId
-          ? id
-          : undefined
-      return { rootPath, workspaceId, threadId, worktreeId }
-    },
+    handler: (params) =>
+      resolveWorkspaceRoot(store, params as z.infer<typeof workspaceScope>),
   })
   const search = z.object({
     query: z.string(),
@@ -1215,6 +1210,12 @@ async function bootDaemon(
     inputSchema: z.object({ channelId: z.string().min(1) }),
     handler: async (params: unknown) =>
       store.threads.listByChannel((params as { channelId: string }).channelId),
+  })
+  ctx.rpc.register({
+    method: "thread.historyPage",
+    inputSchema: historyParams,
+    handler: async (params: unknown) =>
+      historyPage(store, params as z.output<typeof historyParams>),
   })
   ctx.rpc.register({
     method: "message.listByThread",

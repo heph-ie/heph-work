@@ -1123,7 +1123,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 9,
+        user_version: 10,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1855,7 +1855,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 9,
+        user_version: 10,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(

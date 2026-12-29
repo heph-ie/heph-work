@@ -133,7 +133,7 @@ export interface PreparedAgentAction {
   execute: () => unknown | Promise<unknown>
 }
 
-export interface AgentToolSpec {
+export interface AgentToolSpec<Input = unknown> {
   /** Globally unique snake_case tool name, such as `todo_create`. */
   name: string
   /** Clear model-facing description including usage constraints. */
@@ -141,28 +141,41 @@ export interface AgentToolSpec {
   /** Plain object JSON Schema advertised to MCP without a shared validator. */
   inputJsonSchema: Record<string, unknown>
   /** Defaults to checking for a plain object. */
-  parseInput?: (raw: unknown) => unknown
+  parseInput?: (raw: unknown) => Input
   /** Defaults to all roles. */
   roleScope?: AgentToolRoleScope
   /** The host enforces this risk against the caller's effective policy. */
   risk: AgentToolRisk
   /** Capture the reviewed target once. Supersedes confirmSummary and handler. */
   prepare?: (
-    input: unknown,
+    input: Input,
     caller: AgentToolCallerContext,
   ) => PreparedAgentAction | Promise<PreparedAgentAction>
   /** Return a summary to request confirmation below full access. */
   confirmSummary?: (
-    input: unknown,
+    input: Input,
     caller: AgentToolCallerContext,
   ) =>
     | AgentToolConfirmPresentation
     | null
     | Promise<AgentToolConfirmPresentation | null>
   handler: (
-    input: unknown,
+    input: Input,
     caller: AgentToolCallerContext,
   ) => unknown | Promise<unknown>
+}
+
+type ParsedAgentTool<Input, CallbackInput = Input> = Omit<
+  AgentToolSpec<CallbackInput>,
+  "parseInput"
+> & { parseInput: (raw: unknown) => Input }
+
+/** The host parses once before calling any callback with the same input.
+ * Only the heterogeneous registry needs to erase that input type. */
+export function defineAgentTool<Input>(
+  spec: ParsedAgentTool<Input>,
+): ParsedAgentTool<Input, unknown> {
+  return spec as ParsedAgentTool<Input, unknown>
 }
 
 export type RegisteredAgentTool = AgentToolSpec & { readonly pluginId: string }

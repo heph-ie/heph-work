@@ -173,8 +173,19 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
   for (const invalid of ["Foreign", "linked", "folder"]) {
     await expect(fetch(invalid)).rejects.toThrow("Skill not found")
   }
+  const properties = read.inputJsonSchema.properties as {
+    name: { pattern: string }
+  }
+  const pattern = new RegExp(properties.name.pattern, "u")
+  for (const name of ["Local", " code-review ", "中文"]) {
+    expect(pattern.test(name)).toBe(true)
+    expect(read.parseInput?.({ name })).toEqual({ name: name.trim() })
+  }
   for (const name of [
     "",
+    " ",
+    " . ",
+    " .. ",
     ".",
     "..",
     "../bad",
@@ -183,6 +194,7 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
     "a/b",
     "a\0b",
   ]) {
+    expect(pattern.test(name)).toBe(false)
     expect(() => read.parseInput?.({ name })).toThrow()
     await expect(fetch(name)).rejects.toThrow()
   }

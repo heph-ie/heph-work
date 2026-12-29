@@ -1,6 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { Automation, AutomationRun } from "@heph/protocol"
-import { Button, SegmentedControl, Switch } from "@heph/ui"
+import { Button, SegmentedControl, Switch, useAsyncResource } from "@heph/ui"
 import {
   ArrowUpRight,
   Clock,
@@ -19,7 +19,6 @@ import {
   Metadata,
   openThread,
   type Translate,
-  useLive,
   useView,
 } from "./view.js"
 
@@ -50,19 +49,20 @@ function RunHistory({
   id: string
   t: Translate
 }) {
-  const { data, error } = useLive(
-    useCallback(
-      () =>
-        ctx.rpc.call<AutomationRun[]>("automations.listRuns", {
-          automationId: id,
-          limit: 10,
-        }),
-      [ctx, id],
-    ),
+  const { data, error, status } = useAsyncResource(
+    () =>
+      ctx.rpc.call<AutomationRun[]>("automations.listRuns", {
+        automationId: id,
+        limit: 10,
+      }),
+    { key: id, pollMs: 5000 },
   )
   return (
-    <div className="ha-history">
-      {error && <p role="alert">{error}</p>}
+    <div
+      className="ha-history"
+      aria-busy={status === "loading" || status === "refreshing"}
+    >
+      {status === "failed" && <p role="alert">{String(error)}</p>}
       {data?.length === 0 && t("No runs yet", "暂无运行记录")}
       {data?.map((run) => (
         <div className="ha-run" key={run.id}>
@@ -88,6 +88,8 @@ function RunHistory({
   )
 }
 
+type Draft = { item?: Automation; template?: AutomationTemplate }
+
 export function AutomationsView({
   ctx,
   onReady,
@@ -95,11 +97,9 @@ export function AutomationsView({
   ctx: HephClientContext
   onReady: (open: () => void) => () => void
 }) {
-  const live = useLive(
-    useCallback(
-      () => ctx.rpc.call<Automation[]>("automations.list", {}),
-      [ctx],
-    ),
+  const live = useAsyncResource(
+    () => ctx.rpc.call<Automation[]>("automations.list", {}),
+    { key: ctx, pollMs: 5000 },
   )
   const {
     snapshot,
@@ -108,16 +108,20 @@ export function AutomationsView({
     filter,
     confirmation,
     setDeleting,
-    pending,
+    isPending,
     mutate,
     error,
   } = useView(ctx, live.refresh)
-  const [editing, setEditing] = useState<{
-    item?: Automation
-    template?: AutomationTemplate
-  }>()
+  const [editing, setEditing] = useState<Draft & { generation: number }>()
   const [status, setStatus] = useState("all")
-  useEffect(() => onReady(() => setEditing({})), [onReady])
+  // The palette can replace an editor even while its save is in flight.
+  const openEditor = useCallback((draft: Draft = {}) => {
+    setEditing((previous) => ({
+      ...draft,
+      generation: (previous?.generation ?? 0) + 1,
+    }))
+  }, [])
+  useEffect(() => onReady(openEditor), [onReady, openEditor])
   const [expanded, setExpanded] = useState<string>()
   const rows = live.data?.filter(
     (row) =>
@@ -125,7 +129,10 @@ export function AutomationsView({
       (status === "all" || row.enabled === (status === "enabled")),
   )
   return (
-    <div className="ha-page">
+    <div
+      className="ha-page"
+      aria-busy={live.status === "loading" || live.status === "refreshing"}
+    >
       <div className="ha-toolbar">
         {filter}
         <SegmentedControl
@@ -142,13 +149,14 @@ export function AutomationsView({
           className="ha-end"
           variant="ink"
           size="sm"
-          onClick={() => setEditing({})}
+          onClick={() => openEditor()}
         >
           <Plus size={14} />
           {t("New automation", "新建自动化")}
         </Button>
       </div>
-      {(error || live.error) && <p role="alert">{error || live.error}</p>}
+      {error !== undefined && <p role="alert">{String(error)}</p>}
+      {live.status === "failed" && <p role="alert">{String(live.error)}</p>}
       {rows?.length === 0 &&
         (status !== "all" ? (
           <p className="ha-empty">
@@ -165,7 +173,7 @@ export function AutomationsView({
                     key={template.cronExpr}
                     type="button"
                     className="ha-card"
-                    onClick={() => setEditing({ template })}
+                    onClick={() => openEditor({ template })}
                   >
                     <span className="ha-card-title">
                       <Icon size={17} aria-hidden />
@@ -180,7 +188,7 @@ export function AutomationsView({
                 )
               })}
             </div>
-            <Button variant="ghost" size="sm" onClick={() => setEditing({})}>
+            <Button variant="ghost" size="sm" onClick={() => openEditor()}>
               <Plus size={14} />
               {t("Blank automation", "空白自动化")}
             </Button>
@@ -193,7 +201,7 @@ export function AutomationsView({
               size="sm"
               checked={row.enabled}
               ariaLabel={t("Enabled", "启用")}
-              disabled={pending}
+              disabled={isPending(row.id)}
               onChange={(enabled) =>
                 void mutate("automations.update", {
                   id: row.id,
@@ -225,14 +233,14 @@ export function AutomationsView({
               <Action
                 label={t("Run now", "立即运行")}
                 icon={Play}
-                disabled={pending}
+                disabled={isPending(row.id)}
                 run={() => void mutate("automations.runNow", { id: row.id })}
               />
               <Action
                 label={t("Edit", "编辑")}
                 icon={Pencil}
-                disabled={pending}
-                run={() => setEditing({ item: row })}
+                disabled={isPending(row.id)}
+                run={() => openEditor({ item: row })}
               />
               <Action
                 label={t("History", "历史记录")}
@@ -245,7 +253,7 @@ export function AutomationsView({
               <Action
                 label={t("Delete", "删除")}
                 icon={Trash2}
-                disabled={pending}
+                disabled={isPending(row.id)}
                 run={() => setDeleting(row)}
               />
             </div>
@@ -255,6 +263,7 @@ export function AutomationsView({
       ))}
       {editing && (
         <Editor
+          key={editing.generation}
           ctx={ctx}
           snapshot={snapshot}
           workspace={workspace}
@@ -264,7 +273,9 @@ export function AutomationsView({
             setStatus("all")
             live.refresh()
           }}
-          close={() => setEditing(undefined)}
+          close={() =>
+            setEditing((current) => (current === editing ? undefined : current))
+          }
         />
       )}
       {confirmation}

@@ -62,10 +62,17 @@ export class DaemonClient {
   readonly #token: string
   #id = 0
 
-  constructor({ url, token }: Connection) {
+  constructor(
+    { url, token }: Connection,
+    private readonly cancellation?: AbortSignal,
+  ) {
     this.url = daemonUrl(url)
     if (!token || /\s/.test(token)) throw new Error("Invalid daemon token")
     this.#token = token
+  }
+
+  withCancellation(signal: AbortSignal) {
+    return new DaemonClient({ url: this.url, token: this.#token }, signal)
   }
 
   redact(text: string) {
@@ -73,6 +80,8 @@ export class DaemonClient {
   }
 
   async #request(path: string, body?: string, signal?: AbortSignal) {
+    signal ??= AbortSignal.timeout(30_000)
+    if (this.cancellation) signal = AbortSignal.any([this.cancellation, signal])
     const response = await fetch(this.url + path, {
       method: body === undefined ? "GET" : "POST",
       headers: {
@@ -81,7 +90,7 @@ export class DaemonClient {
       },
       body,
       redirect: "error",
-      signal: signal ?? AbortSignal.timeout(30_000),
+      signal,
     }).catch(() => {
       signal?.throwIfAborted()
       throw new Error(

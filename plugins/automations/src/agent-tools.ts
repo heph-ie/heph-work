@@ -1,4 +1,8 @@
-import type { AgentToolSpec, HephHostContext } from "@heph/plugin-sdk/host"
+import {
+  type AgentToolSpec,
+  defineAgentTool,
+  type HephHostContext,
+} from "@heph/plugin-sdk/host"
 import {
   type Automation,
   AutomationActionSchema,
@@ -58,21 +62,24 @@ const create = z
     "Supply intervalMinutes exactly for interval schedules, which use UTC",
   )
 
-function input(schema: z.ZodType) {
+function input<T extends z.ZodType>(schema: T) {
   return {
     inputJsonSchema: z.toJSONSchema(schema, { io: "input" }),
     parseInput: (raw: unknown) => schema.parse(raw),
   }
 }
 
-function fields(raw: unknown, workspaceId: string): AutomationCreate {
+function fields(
+  raw: z.output<typeof create>,
+  workspaceId: string,
+): AutomationCreate {
   const {
     cronExpression,
     precheckCommand,
     intervalMinutes,
     scheduleKind,
     ...data
-  } = create.parse(raw)
+  } = raw
   return {
     ...data,
     workspaceId,
@@ -109,10 +116,14 @@ interface Operations {
 }
 
 // Keep direct SDK callers on the same validation and execution path.
-function prepared(
-  prepare: NonNullable<AgentToolSpec["prepare"]>,
-): Pick<AgentToolSpec, "prepare" | "handler" | "confirmSummary"> {
-  return {
+function prepared<T extends z.ZodType>(
+  schema: T,
+  prepare: NonNullable<AgentToolSpec<z.output<T>>["prepare"]>,
+) {
+  const callbacks: Pick<
+    AgentToolSpec<z.output<T>>,
+    "prepare" | "handler" | "confirmSummary"
+  > = {
     prepare,
     async confirmSummary(input, caller) {
       return (await prepare(input, caller)).confirm ?? null
@@ -121,95 +132,107 @@ function prepared(
       return (await prepare(input, caller)).execute()
     },
   }
+  return { ...input(schema), ...callbacks }
 }
 
 export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
-  ctx.agentTools.register({
-    name: "automation_list",
-    description:
-      "List automations in this workspace without prompts or shell commands.",
-    risk: "read",
-    roleScope: "lead",
-    ...input(list),
-    async handler(raw, caller) {
-      const { workspaceId } = workspace.parse(caller)
-      list.parse(raw)
-      const items = await ops.list(workspaceId)
-      return items
-        .filter((item) => item.workspaceId === workspaceId)
-        .map(describe)
-    },
-  })
-  ctx.agentTools.register({
-    name: "automation_create",
-    description:
-      "Create a manual, UTC interval or recurring cron automation in this workspace. Optional precheckCommand runs in a shell before scheduled runs.",
-    risk: "confirm",
-    roleScope: "lead",
-    ...input(create),
-    ...prepared((raw, caller) => {
-      const { workspaceId } = workspace.parse(caller)
-      const data = fields(raw, workspaceId)
-      const next = nextRun(data)
-      const interval = intervalFor(data)
-      const prompt =
-        data.prompt.length > 500 ? `${data.prompt.slice(0, 500)}…` : data.prompt
-      const confirm = {
-        title: `Create automation “${data.name}”`,
-        detail: [
-          `Schedule: ${data.cronExpr ? `cron ${data.cronExpr} (${data.timezone ?? "local"})` : "manual"}`,
-          ...(interval ? [`Interval: every ${interval} minutes`] : []),
-          `Enabled: ${data.enabled}`,
-          ...(next ? [`Next run: ${next}`] : []),
-          `Action: ${data.action}`,
-          "Revision: new",
-          `Agent: ${data.agentProfileId}`,
-          `Isolation: ${data.isolation}`,
-          ...(data.precheckCmd ? [`precheckCommand: ${data.precheckCmd}`] : []),
-          `Prompt: ${prompt}`,
-        ].join("\n"),
-      }
-      return { confirm, execute: async () => describe(await ops.create(data)) }
+  ctx.agentTools.register(
+    defineAgentTool({
+      name: "automation_list",
+      description:
+        "List automations in this workspace without prompts or shell commands.",
+      risk: "read",
+      roleScope: "lead",
+      ...input(list),
+      async handler(_, caller) {
+        const { workspaceId } = workspace.parse(caller)
+        const items = await ops.list(workspaceId)
+        return items
+          .filter((item) => item.workspaceId === workspaceId)
+          .map(describe)
+      },
     }),
-  })
-  ctx.agentTools.register({
-    name: "automation_toggle",
-    description: "Enable or disable an automation in this workspace by id.",
-    risk: "confirm",
-    roleScope: "lead",
-    ...input(toggle),
-    ...prepared(async (raw, caller) => {
-      const { workspaceId } = workspace.parse(caller)
-      const { id, enabled } = toggle.parse(raw)
-      const item = await ops.get(id, workspaceId)
-      return {
-        confirm: {
-          title: `${enabled ? "Enable" : "Disable"} automation “${item.name}”`,
-          detail: targetDetail(item),
-        },
-        execute: async () => describe(await ops.toggle(item, enabled)),
-      }
+  )
+  ctx.agentTools.register(
+    defineAgentTool({
+      name: "automation_create",
+      description:
+        "Create a manual, UTC interval or recurring cron automation in this workspace. Optional precheckCommand runs in a shell before scheduled runs.",
+      risk: "confirm",
+      roleScope: "lead",
+      ...prepared(create, (raw, caller) => {
+        const { workspaceId } = workspace.parse(caller)
+        const data = fields(raw, workspaceId)
+        const next = nextRun(data)
+        const interval = intervalFor(data)
+        const prompt =
+          data.prompt.length > 500
+            ? `${data.prompt.slice(0, 500)}…`
+            : data.prompt
+        const confirm = {
+          title: `Create automation “${data.name}”`,
+          detail: [
+            `Schedule: ${data.cronExpr ? `cron ${data.cronExpr} (${data.timezone ?? "local"})` : "manual"}`,
+            ...(interval ? [`Interval: every ${interval} minutes`] : []),
+            `Enabled: ${data.enabled}`,
+            ...(next ? [`Next run: ${next}`] : []),
+            `Action: ${data.action}`,
+            "Revision: new",
+            `Agent: ${data.agentProfileId}`,
+            `Isolation: ${data.isolation}`,
+            ...(data.precheckCmd
+              ? [`precheckCommand: ${data.precheckCmd}`]
+              : []),
+            `Prompt: ${prompt}`,
+          ].join("\n"),
+        }
+        return {
+          confirm,
+          execute: async () => describe(await ops.create(data)),
+        }
+      }),
     }),
-  })
-  ctx.agentTools.register({
-    name: "automation_run_now",
-    description:
-      "Run a workspace automation immediately, bypassing scheduled prechecks.",
-    risk: "confirm",
-    roleScope: "lead",
-    ...input(byId),
-    ...prepared(async (raw, caller) => {
-      const { workspaceId } = workspace.parse(caller)
-      const item = await ops.get(byId.parse(raw).id, workspaceId)
-      return {
-        confirm: {
-          title: `Run automation “${item.name}” now`,
-          detail: targetDetail(item),
-        },
-        execute: () => ops.runNow(item),
-      }
+  )
+  ctx.agentTools.register(
+    defineAgentTool({
+      name: "automation_toggle",
+      description: "Enable or disable an automation in this workspace by id.",
+      risk: "confirm",
+      roleScope: "lead",
+      ...prepared(toggle, async (raw, caller) => {
+        const { workspaceId } = workspace.parse(caller)
+        const { id, enabled } = raw
+        const item = await ops.get(id, workspaceId)
+        return {
+          confirm: {
+            title: `${enabled ? "Enable" : "Disable"} automation “${item.name}”`,
+            detail: targetDetail(item),
+          },
+          execute: async () => describe(await ops.toggle(item, enabled)),
+        }
+      }),
     }),
-  })
+  )
+  ctx.agentTools.register(
+    defineAgentTool({
+      name: "automation_run_now",
+      description:
+        "Run a workspace automation immediately, bypassing scheduled prechecks.",
+      risk: "confirm",
+      roleScope: "lead",
+      ...prepared(byId, async (raw, caller) => {
+        const { workspaceId } = workspace.parse(caller)
+        const item = await ops.get(raw.id, workspaceId)
+        return {
+          confirm: {
+            title: `Run automation “${item.name}” now`,
+            detail: targetDetail(item),
+          },
+          execute: () => ops.runNow(item),
+        }
+      }),
+    }),
+  )
 }
 
 function targetDetail(item: Automation) {

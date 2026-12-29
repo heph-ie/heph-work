@@ -1,13 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Readable } from "node:stream"
+import { PassThrough, Readable } from "node:stream"
 import { WorkTodoCreateSchema } from "@heph/protocol"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { z } from "zod"
 import { DaemonClient } from "./client-connection.js"
 import { runHephCli } from "./heph-cli.js"
-import { createOutsideMcpHandler } from "./outside-mcp.js"
+import { createOutsideMcpHandler, serveOutsideMcp } from "./outside-mcp.js"
 import { type DaemonHandle, startDaemon } from "./server.js"
 
 const token = "mcp-secret-423902"
@@ -180,10 +180,48 @@ it("negotiates March MCP, reports status, and limits thread history", async () =
     authorLabel: "System",
     body: `sensitive ${token}`,
   })
-  expect(await call("heph_get_thread", { threadId, limit: 2 })).toMatchObject({
+  const page = await call("heph_get_thread", { threadId, limit: 2 })
+  expect(page).toMatchObject({
     messages: [{ body: "Second question" }, { body: "sensitive [redacted]" }],
     turns: [],
   })
+  expect(
+    await call("heph_get_thread", {
+      threadId,
+      limit: 2,
+      cursor: page.nextCursor,
+    }),
+  ).toMatchObject({
+    messages: [{ body: "Initial question" }],
+    turns: [],
+  })
+
+  const body = '中🙂"\\'.repeat(5000)
+  daemon.store.messages.append({
+    threadId,
+    authorType: "human",
+    authorLabel: "Tester",
+    body: token + body,
+  })
+  let preview = ""
+  let continuation: unknown
+  do {
+    const chunk = await call("heph_get_thread", {
+      threadId,
+      limit: 1,
+      continuation,
+    })
+    expect(Buffer.byteLength(JSON.stringify(chunk))).toBeLessThanOrEqual(30_000)
+    expect(chunk).toMatchObject({
+      truncated: true,
+      offsetBytes: Buffer.byteLength(preview),
+    })
+    expect(chunk.preview.length).toBeGreaterThan(0)
+    preview += chunk.preview
+    continuation = chunk.continuation
+  } while (continuation)
+  expect(JSON.parse(preview).messages[0].body).toBe(`[redacted]${body}`)
+  expect(preview).not.toContain(token)
 })
 
 it("creates, starts and lists to-dos and dispatches an automation by ID", async () => {
@@ -266,4 +304,89 @@ it("rejects unsupported RPCs and malformed tool arguments without leaking creden
   )
   expect(failure).toMatchObject({ result: { isError: true } })
   expect(JSON.stringify(failure)).not.toContain(token)
+})
+
+it("returns ping and status while a post is pending, then drains on EOF", async () => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  daemon.ctx.rpc.register({
+    method: "channels.postHumanMessage",
+    inputSchema: z.object({}),
+    handler: async () => {
+      started.resolve()
+      await release.promise
+      return { message: { id: "slow" }, queued: true, dispatchedTurns: [] }
+    },
+  })
+  const stdin = new PassThrough()
+  const responses: (string | number)[] = []
+  const serving = serveOutsideMcp(
+    new DaemonClient({ url: daemon.url, token }),
+    stdin,
+    {
+      write(line) {
+        responses.push(JSON.parse(line).id)
+      },
+    },
+  )
+  const send = (frame: unknown) => stdin.write(`${JSON.stringify(frame)}\n`)
+  send(
+    request(
+      "tools/call",
+      { name: "heph_post_message", arguments: { workspaceId, body: "wait" } },
+      "slow",
+    ),
+  )
+  try {
+    await started.promise
+    send(request("ping", {}, 0))
+    send(request("tools/call", { name: "heph_status" }, "status"))
+    stdin.end()
+    await vi.waitFor(() => expect(responses).toEqual([0, "status"]))
+  } finally {
+    release.resolve()
+    await serving
+  }
+  expect(responses).toEqual([0, "status", "slow"])
+})
+
+it("bounds active requests and accepts cancellation at saturation", async () => {
+  const release = Promise.withResolvers<void>()
+  let calls = 0
+  daemon.ctx.rpc.register({
+    method: "todos.list",
+    inputSchema: z.object({}),
+    handler: async () => {
+      calls++
+      await release.promise
+      return []
+    },
+  })
+  const stdin = new PassThrough()
+  const responses: number[] = []
+  const serving = serveOutsideMcp(
+    new DaemonClient({ url: daemon.url, token }),
+    stdin,
+    {
+      write(line) {
+        responses.push(JSON.parse(line).id)
+      },
+    },
+  )
+  for (let i = 0; i < 9; i++)
+    stdin.write(
+      `${JSON.stringify(request("tools/call", { name: "heph_list_todos" }, i))}\n`,
+    )
+  try {
+    await vi.waitFor(() => expect(calls).toBe(8))
+    stdin.end(
+      `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 0 } })}\n`,
+    )
+    await vi.waitFor(() => expect(calls).toBe(9))
+  } finally {
+    release.resolve()
+    stdin.end()
+    await serving
+  }
+  expect(responses.sort()).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
 })

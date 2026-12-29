@@ -1,7 +1,14 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { Button, SegmentedControl, Select, StatusBadge } from "@heph/ui"
+import {
+  Button,
+  createTranslator,
+  SegmentedControl,
+  Select,
+  StatusBadge,
+  useAsyncResource,
+} from "@heph/ui"
 import { CalendarDays, RefreshCw } from "lucide-react"
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { useState, useSyncExternalStore } from "react"
 import { DailyChart, Heatmap } from "./charts.js"
 import type { UsageSummary } from "./host.js"
 
@@ -19,34 +26,34 @@ type Group = "byWorkspace" | "byAgent" | "byModel"
 
 function Metrics({
   totals: t,
-  zh,
+  translate,
 }: {
   totals: UsageSummary["totals"]
-  zh: boolean
+  translate: ReturnType<typeof createTranslator>
 }) {
   const average = t.turnCount
     ? `${(t.durationMs / t.turnCount / 1000).toFixed(1)}s`
     : "—"
   const metrics = [
     [
-      zh ? "Token 总量" : "Total Tokens",
+      translate("Total Tokens", "Token 总量"),
       tokens.format(t.totalTokens),
-      `${zh ? "输入" : "In"} ${tokens.format(t.inputTokens)} / ${zh ? "输出" : "Out"} ${tokens.format(t.outputTokens)}`,
+      `${translate("In", "输入")} ${tokens.format(t.inputTokens)} / ${translate("Out", "输出")} ${tokens.format(t.outputTokens)}`,
     ],
     [
-      zh ? "缓存命中率" : "Cache Hit Rate",
+      translate("Cache Hit Rate", "缓存命中率"),
       `${(t.cacheHitRate * 100).toFixed(1)}%`,
-      `${zh ? "缓存读取" : "Cache read"} ${tokens.format(t.cacheReadTokens)}`,
+      `${translate("Cache read", "缓存读取")} ${tokens.format(t.cacheReadTokens)}`,
     ],
     [
-      zh ? "API 估算价值" : "Est. API Value",
+      translate("Est. API Value", "API 估算价值"),
       dollars.format(t.estimatedCostUsd),
-      zh ? "按 API 牌价折算" : "API list estimate",
+      translate("API list estimate", "按 API 牌价折算"),
     ],
     [
-      zh ? "对话轮次" : "Turns",
+      translate("Turns", "对话轮次"),
       count(t.turnCount),
-      `${zh ? "平均耗时" : "Avg. duration"} ${average}`,
+      `${translate("Avg. duration", "平均耗时")} ${average}`,
     ],
   ]
   return (
@@ -70,19 +77,25 @@ const providers = new Map([
   ["pi", "Pi"],
 ])
 
-function Breakdown({ summary, zh }: { summary: UsageSummary; zh: boolean }) {
+function Breakdown({
+  summary,
+  translate,
+}: {
+  summary: UsageSummary
+  translate: ReturnType<typeof createTranslator>
+}) {
   const [group, setGroup] = useState<Group>("byWorkspace")
   const rows = summary[group]
   const first = rows[0]?.totalTokens || 1
   return (
     <section className="usage-card usage-table">
       <SegmentedControl<Group>
-        ariaLabel={zh ? "用量明细" : "Usage breakdown"}
+        ariaLabel={translate("Usage breakdown", "用量明细")}
         variant="minimal"
         options={[
-          { value: "byWorkspace", label: zh ? "按项目" : "By Project" },
-          { value: "byAgent", label: zh ? "按智能体" : "By Agent" },
-          { value: "byModel", label: zh ? "按模型" : "By Model" },
+          { value: "byWorkspace", label: translate("By Project", "按项目") },
+          { value: "byAgent", label: translate("By Agent", "按智能体") },
+          { value: "byModel", label: translate("By Model", "按模型") },
         ]}
         value={group}
         onChange={setGroup}
@@ -91,13 +104,13 @@ function Breakdown({ summary, zh }: { summary: UsageSummary; zh: boolean }) {
         <table>
           <thead>
             <tr>
-              <th>{zh ? "名称" : "Name"}</th>
-              <th>{zh ? "轮次" : "Turns"}</th>
-              <th>{zh ? "输入" : "Input"}</th>
-              <th>{zh ? "输出" : "Output"}</th>
-              <th>{zh ? "缓存" : "Cache"}</th>
+              <th>{translate("Name", "名称")}</th>
+              <th>{translate("Turns", "轮次")}</th>
+              <th>{translate("Input", "输入")}</th>
+              <th>{translate("Output", "输出")}</th>
+              <th>{translate("Cache", "缓存")}</th>
               <th>Tokens</th>
-              <th>{zh ? "估算价值" : "Est. value"}</th>
+              <th>{translate("Est. value", "估算价值")}</th>
             </tr>
           </thead>
           <tbody>
@@ -107,9 +120,7 @@ function Breakdown({ summary, zh }: { summary: UsageSummary; zh: boolean }) {
                 ? [
                     row.modelId,
                     row.modelId === "unknown"
-                      ? zh
-                        ? "未知模型"
-                        : "Unknown"
+                      ? translate("Unknown", "未知模型")
                       : row.modelId,
                   ]
                 : "providerId" in row
@@ -147,7 +158,7 @@ function Breakdown({ summary, zh }: { summary: UsageSummary; zh: boolean }) {
         </table>
       </div>
       {!rows.length && (
-        <p>{zh ? "所选时段暂无数据" : "No data for this period"}</p>
+        <p>{translate("No data for this period", "所选时段暂无数据")}</p>
       )}
     </section>
   )
@@ -158,43 +169,35 @@ export function UsageView({ ctx }: { ctx: HephClientContext }) {
     ctx.workbench.subscribe,
     ctx.workbench.getSnapshot,
   )
+  const translate = createTranslator(locale)
   const zh = locale === "zh-CN"
-  const [query, setQuery] = useState<{ range: Range }>({ range: "30d" })
+  const [range, setRange] = useState<Range>("30d")
   const [project, setProject] = useState("")
   const workspaceId = workspaces.find((item) => item.id === project)?.id
-  const [summary, setSummary] = useState<UsageSummary>()
-  const [failed, setFailed] = useState(false)
-  const loading = !summary && !failed
-  useEffect(() => {
-    let current = true
-    setFailed(false)
-    setSummary(undefined)
-    ctx.rpc.call<UsageSummary>("usage.summary", { ...query, workspaceId }).then(
-      (result) => {
-        if (current) setSummary(result)
-      },
-      () => {
-        if (current) setFailed(true)
-      },
-    )
-    return () => {
-      current = false
-    }
-  }, [ctx, query, workspaceId])
-  const refreshLabel = zh ? "刷新" : "Refresh"
+  const {
+    data: summary,
+    status,
+    refresh,
+  } = useAsyncResource(
+    () => ctx.rpc.call<UsageSummary>("usage.summary", { range, workspaceId }),
+    { key: JSON.stringify([range, workspaceId]) },
+  )
+  const loading = status === "idle" || status === "loading"
+  const busy = loading || status === "refreshing"
+  const refreshLabel = translate("Refresh", "刷新")
   return (
-    <div className="heph-usage" aria-busy={loading}>
+    <div className="heph-usage" aria-busy={busy}>
       <div className="usage-layout">
         <div className="usage-controls">
           <SegmentedControl<Range>
-            ariaLabel={zh ? "时间范围" : "Date range"}
-            value={query.range}
-            onChange={(range) => setQuery({ range })}
+            ariaLabel={translate("Date range", "时间范围")}
+            value={range}
+            onChange={setRange}
             options={[
               { value: "7d", label: "7D" },
               { value: "30d", label: "30D" },
               { value: "90d", label: "90D" },
-              { value: "all", label: zh ? "全部" : "All" },
+              { value: "all", label: translate("All", "全部") },
             ]}
           />
           <span className="usage-zone">
@@ -202,11 +205,11 @@ export function UsageView({ ctx }: { ctx: HephClientContext }) {
           </span>
           <Select
             size="sm"
-            ariaLabel={zh ? "项目" : "Project"}
+            ariaLabel={translate("Project", "项目")}
             value={workspaceId ?? ""}
             onChange={setProject}
             options={[
-              { value: "", label: zh ? "全部项目" : "All projects" },
+              { value: "", label: translate("All projects", "全部项目") },
               ...workspaces.map((w) => ({ value: w.id, label: w.name })),
             ]}
             className="usage-filter"
@@ -216,50 +219,54 @@ export function UsageView({ ctx }: { ctx: HephClientContext }) {
             variant="ghost"
             aria-label={refreshLabel}
             title={refreshLabel}
-            disabled={loading}
-            onClick={() => setQuery({ ...query })}
+            disabled={busy}
+            onClick={refresh}
           >
             <RefreshCw aria-hidden size={14} />
           </Button>
         </div>
-        {failed && (
+        {status === "failed" && (
           <div role="alert">
             <StatusBadge
               kind="failed"
-              label={
-                zh
-                  ? "加载失败，请刷新重试"
-                  : "Unable to load usage. Refresh to retry."
-              }
+              label={translate(
+                "Unable to load usage. Refresh to retry.",
+                "加载失败，请刷新重试",
+              )}
             />
           </div>
         )}
-        {loading && (
+        {busy && (
           <div role="status">
             <StatusBadge
               kind="running"
-              label={zh ? "加载中…" : "Loading usage…"}
+              label={
+                loading
+                  ? translate("Loading usage…", "加载中…")
+                  : translate("Refreshing usage…", "刷新中…")
+              }
             />
           </div>
         )}
         {summary && (
           <>
-            <Metrics totals={summary.totals} zh={zh} />
+            <Metrics totals={summary.totals} translate={translate} />
             <div className="usage-charts">
               <section className="usage-card">
-                <h2>{zh ? "每日 Token 趋势" : "Daily Token Trend"}</h2>
+                <h2>{translate("Daily Token Trend", "每日 Token 趋势")}</h2>
                 <DailyChart data={summary.daily} zh={zh} />
               </section>
               <section className="usage-card">
-                <h2>{zh ? "12 周活跃度" : "12-Week Activity"}</h2>
+                <h2>{translate("12-Week Activity", "12 周活跃度")}</h2>
                 <Heatmap data={summary.heatmap} zh={zh} />
               </section>
             </div>
-            <Breakdown summary={summary} zh={zh} />
+            <Breakdown summary={summary} translate={translate} />
             <p>
-              {zh
-                ? "按 API 牌价估算等值费用，实际订阅账单可能不同。"
-                : "API-equivalent estimates use list prices. Subscription charges may differ."}
+              {translate(
+                "API-equivalent estimates use list prices. Subscription charges may differ.",
+                "按 API 牌价估算等值费用，实际订阅账单可能不同。",
+              )}
             </p>
           </>
         )}

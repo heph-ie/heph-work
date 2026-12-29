@@ -764,3 +764,33 @@ it("pins the reviewed merge through polling and refreshes a stale review", async
     vi.useRealTimers()
   }
 })
+
+it.each(["resolve", "reject"] as const)(
+  "keeps a replacement editor open when a previous delete settles (%s)",
+  async (outcome) => {
+    const { actions, responses, call } = await fixture()
+    const request = Promise.withResolvers<void>()
+    responses["todos.delete"] = request.promise
+    fireEvent.click(screen.getByText(task.title))
+    const remove = () =>
+      fireEvent.click(
+        within(screen.getByRole("dialog")).getByRole("button", {
+          name: "Delete",
+        }),
+      )
+    remove()
+    remove()
+    expect(call).toHaveBeenCalledWith("todos.delete", { id: task.id })
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    await act(async () => {
+      actions.get("todos.openCreateModal")?.({ title: "Replacement" })
+    })
+    const replacement = screen.getByDisplayValue("Replacement")
+    await act(async () => {
+      if (outcome === "reject") request.reject(new Error("Delete failed"))
+      else request.resolve()
+    })
+    expect(screen.getByDisplayValue("Replacement")).toBe(replacement)
+    expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull()
+  },
+)

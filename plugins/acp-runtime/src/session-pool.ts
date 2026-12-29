@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process"
 import type { ActiveSession, ClientConnection } from "@agentclientprotocol/sdk"
+import { KeyedSerialExecutor } from "@heph/node-kit"
 import type { PermissionPolicy } from "@heph/protocol"
 import {
   isAcpConnectionReapable,
@@ -288,7 +289,7 @@ export class SessionPool {
     string,
     Promise<AcpSessionMeta | null>
   >()
-  private readonly configQueueByKey = new Map<string, Promise<unknown>>()
+  private readonly configQueueByKey = new KeyedSerialExecutor<string>()
   private readonly initializing = new Map<ChildProcess, ClientConnection>()
   private readonly killTimers = new WeakMap<ChildProcess, NodeJS.Timeout>()
   private readonly probeFailedUntil = new Map<string, number>()
@@ -923,6 +924,7 @@ export class SessionPool {
     })
     await Promise.allSettled([
       ...exits,
+      this.configQueueByKey.drain(),
       ...this.opening,
       ...[...this.entries.keys()].map((id) => this.disposeHandle(id)),
       ...this.probingByProvider.values(),
@@ -991,6 +993,7 @@ export class SessionPool {
       agentProfileId: string
     } & AcpSessionConfigPatch,
   ): Promise<AcpSessionMeta | null> {
+    this.assertOpen()
     if (!this.store.threads.get(opts.threadId)) {
       throw new Error(`unknown thread "${opts.threadId}"`)
     }
@@ -998,18 +1001,9 @@ export class SessionPool {
       throw new Error(`unknown agent profile "${opts.agentProfileId}"`)
     }
     const key = threadAgentKey(opts.threadId, opts.agentProfileId)
-    const previous = this.configQueueByKey.get(key) ?? Promise.resolve()
-    const task = previous
-      .catch(() => {})
-      .then(() => this.applySetSessionConfig(key, opts))
-    this.configQueueByKey.set(key, task)
-    try {
-      return await task
-    } finally {
-      if (this.configQueueByKey.get(key) === task) {
-        this.configQueueByKey.delete(key)
-      }
-    }
+    return this.configQueueByKey.run(key, () =>
+      this.applySetSessionConfig(key, opts),
+    )
   }
 
   private async applySetSessionConfig(

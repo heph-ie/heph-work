@@ -1,6 +1,7 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs"
 import path from "node:path"
 
+import { isLexicallyContained } from "@heph/node-kit/fs"
 import type { PermissionPolicy } from "@heph/protocol"
 
 export type { PermissionPolicy }
@@ -249,16 +250,7 @@ export function isPathWithinWorkspace(
   )
   if (canonicalTarget === null) return false
 
-  const relative = path.relative(canonicalRoot, canonicalTarget)
-  if (relative === "") return true
-  if (
-    relative === ".." ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  ) {
-    return false
-  }
-  return true
+  return isLexicallyContained(canonicalRoot, canonicalTarget)
 }
 
 const RAW_INPUT_PATH_KEYS = [

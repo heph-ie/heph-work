@@ -7,10 +7,16 @@ import { z } from "zod"
 import type { HephHostContext } from "./host.js"
 
 const entity = z.object({ id: z.string().min(1) })
-const root = z.object({ rootPath: z.string().min(1) })
+export const WorkspaceRootSchema = z.object({
+  rootPath: z.string().min(1),
+  workspaceId: z.string().min(1).optional(),
+  threadId: z.string().min(1).optional(),
+  worktreeId: z.string().min(1).optional(),
+  baseRef: z.string().min(1).optional(),
+})
 
 export async function workspaceRoot(ctx: HephHostContext, workspaceId: string) {
-  return root.parse(
+  return WorkspaceRootSchema.parse(
     await ctx.rpc.dispatch("workspace.resolveRoot", { workspaceId }),
   ).rootPath
 }

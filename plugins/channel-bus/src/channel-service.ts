@@ -7,6 +7,7 @@ import type {
 import { runGit, WorktreeService } from "@core/worktree"
 import type { HostContext } from "@heph/kernel"
 import { rootContext } from "@heph/kernel"
+import { KeyedSerialExecutor } from "@heph/node-kit"
 import {
   type AgentProfile,
   type Channel,
@@ -320,7 +321,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   private readonly getCollab: () => CollabBridgeEnv | undefined
   readonly limiter: DelegateLaunchLimiter
 
-  private readonly threadQueues = new Map<string, Promise<unknown>>()
+  private readonly threadQueues = new KeyedSerialExecutor<string>()
   private readonly busyTurnsByThread = new Map<string, Set<string>>()
   private readonly steeringByThread = new Map<string, Message[]>()
   private readonly steerCursorByTurn = new Map<string, number>()
@@ -369,7 +370,6 @@ export class ChannelBusEngine implements CollabEnginePort {
     this.taskAbortControllers.clear()
     this.questionWaiters.dispose()
     this.taskWaiters.dispose()
-    this.threadQueues.clear()
     this.busyTurnsByThread.clear()
     this.steeringByThread.clear()
     this.steerCursorByTurn.clear()
@@ -2561,19 +2561,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   }
 
   private enqueue<T>(threadId: string, op: () => T | Promise<T>): Promise<T> {
-    const previous = this.threadQueues.get(threadId) ?? Promise.resolve()
-    const result = previous.then(op, op)
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    )
-    this.threadQueues.set(threadId, tail)
-    void tail.then(() => {
-      if (this.threadQueues.get(threadId) === tail) {
-        this.threadQueues.delete(threadId)
-      }
-    })
-    return result
+    return this.threadQueues.run(threadId, op)
   }
 }
 

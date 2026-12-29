@@ -4,14 +4,7 @@ export function utf8ByteLength(text: string): number {
   return Buffer.byteLength(text, "utf8")
 }
 
-export function truncateUtf8(text: string, maxBytes: number): string {
-  if (!(maxBytes > 0)) return ""
-  if (utf8ByteLength(text) <= maxBytes) return text
-  const bytes = Buffer.from(text)
-  let end = Math.floor(maxBytes)
-  while ((bytes[end] & 0xc0) === 0x80) end--
-  return bytes.toString("utf8", 0, end)
-}
+export { utf8Prefix as truncateUtf8 } from "@heph/node-kit/utf8"
 
 const priority = {
   authority: 0,

@@ -84,6 +84,12 @@ async function discover(cwd: string, flag: string) {
 export function resolveGitToplevel(cwd: string) {
   return discover(cwd, "--show-toplevel")
 }
+export async function requireGitRoot(dir: string) {
+  const top = await resolveGitToplevel(dir)
+  if ((await realpath(dir)) !== top)
+    throw new Error("Expected a Git worktree root")
+  return top
+}
 export function resolveGitCommonDir(cwd: string) {
   return discover(cwd, "--git-common-dir")
 }
@@ -189,9 +195,7 @@ export function parsePorcelainStatusV2(output: string) {
 }
 export type GitStatus = ReturnType<typeof parsePorcelainStatusV2>
 export async function getGitStatus(worktreePath: string) {
-  const dir = await resolveGitToplevel(worktreePath)
-  if (dir !== (await realpath(worktreePath)))
-    throw new Error("Expected a Git worktree root")
+  const dir = await requireGitRoot(worktreePath)
   const [{ stdout }, index, work] = await Promise.all([
     runGit(dir, [
       "status",
@@ -303,8 +307,7 @@ export async function stageIntoScratchIndex(
     ),
   )
   if (Number.isNaN(limit)) throw new Error("Invalid file size limit")
-  if ((await resolveGitToplevel(top)) !== (await realpath(top)))
-    throw new Error("Expected a Git worktree root")
+  await requireGitRoot(top)
   const base =
     opts.baseRef === undefined
       ? []

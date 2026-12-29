@@ -182,14 +182,42 @@ export async function readVerifiedRegularFile(
   try {
     if (size > maxBytes)
       throw Object.assign(new Error("File too large"), { code: "EFBIG" })
-    const data = Buffer.alloc(size)
-    let offset = 0
-    while (offset < size) {
-      const { bytesRead } = await file.read(data, offset, size - offset, offset)
-      if (bytesRead === 0) break
-      offset += bytesRead
-    }
-    return data.subarray(0, offset)
+    return await readBytes(file, size)
+  } finally {
+    await file.close()
+  }
+}
+
+async function readBytes(file: FileHandle, size: number) {
+  const data = Buffer.alloc(size)
+  let offset = 0
+  while (offset < size) {
+    const { bytesRead } = await file.read(data, offset, size - offset, offset)
+    if (bytesRead === 0) break
+    offset += bytesRead
+  }
+  return data.subarray(0, offset)
+}
+
+/** Read a canonical file without following even newly substituted parent links. */
+export async function readVerifiedUtf8Prefix(target: string, maxBytes: number) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    throw new RangeError("Invalid byte limit")
+  const { root } = path.parse(target)
+  if (!path.isAbsolute(target) || path.normalize(target) !== target)
+    throw denied("Expected canonical path")
+  const { file, size } = await openVerifiedRegularFile(
+    root,
+    path.relative(root, target),
+  )
+  try {
+    const data = await readBytes(file, Math.min(size, maxBytes))
+    const truncated = size > maxBytes && data.length === maxBytes
+    // A partial final code point is only valid when clipped by the byte budget.
+    const content = new TextDecoder("utf-8", { fatal: true }).decode(data, {
+      stream: truncated,
+    })
+    return { content, truncated }
   } finally {
     await file.close()
   }

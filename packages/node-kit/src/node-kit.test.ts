@@ -23,10 +23,13 @@ import {
   GitError,
   getGitStatus,
   gitDiagnostic,
+  isLexicallyContained,
   isNonGitError,
   openVerifiedRegularFile,
   parsePorcelainStatusV2,
   readVerifiedRegularFile,
+  readVerifiedUtf8Prefix,
+  requireGitRoot,
   resolveContainedPath,
   resolveExecutable,
   resolveExecutableSync,
@@ -342,4 +345,44 @@ it("classifies only an explicit non-repository probe failure", () => {
   expect(isNonGitError(failure(["checkout"]))).toBe(false)
   expect(isNonGitError(failure(probe, "permission denied"))).toBe(false)
   expect(isNonGitError(new Error("not a git repository"))).toBe(false)
+})
+
+it("requires the repository root and rejects a nested folder", async () => {
+  await init()
+  await mkdir(path("nested"))
+  await expect(requireGitRoot(root)).resolves.toBe(root)
+  await expect(requireGitRoot(path("nested"))).rejects.toThrow(
+    "Expected a Git worktree root",
+  )
+})
+
+it("checks lexical boundaries including root and dot-prefixed names", () => {
+  expect(isLexicallyContained(root, root)).toBe(true)
+  expect(isLexicallyContained(root, path("..child"))).toBe(true)
+  expect(isLexicallyContained(root, path("../other"))).toBe(false)
+  expect(isLexicallyContained(root, `${root}-sibling`)).toBe(false)
+})
+
+it("verifies prefixes and omits only clipped UTF-8 sequences", async () => {
+  const target = path("skill")
+  await writeFile(target, "文🌙")
+  await expect(readVerifiedUtf8Prefix(target, 5)).resolves.toEqual({
+    content: "文",
+    truncated: true,
+  })
+  await expect(readVerifiedUtf8Prefix(target, 7)).resolves.toEqual({
+    content: "文🌙",
+    truncated: false,
+  })
+  await writeFile(target, Buffer.from([0xf0, 0x9f]))
+  await expect(readVerifiedUtf8Prefix(target, 2)).rejects.toThrow()
+})
+
+it("rejects a replaced parent directory on a verified prefix read", async () => {
+  await mkdir(path("original"))
+  await writeFile(path("original/skill"), "secret")
+  await symlink(path("original"), path("replaced"), "junction")
+  await expect(
+    readVerifiedUtf8Prefix(path("replaced/skill"), 8),
+  ).rejects.toThrow()
 })

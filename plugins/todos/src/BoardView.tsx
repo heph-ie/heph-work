@@ -1,6 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
-import { Button, SegmentedControl, Select } from "@heph/ui"
+import { Button, SegmentedControl, Select, useAsyncResource } from "@heph/ui"
 import {
   Check,
   CircleDashed,
@@ -13,7 +13,7 @@ import {
 import { useCallback, useEffect, useState } from "react"
 import { type TaskAction, TaskCard } from "./TaskCard.js"
 import { Editor, TaskDialog } from "./TaskDialogs.js"
-import { type CreateDraft, openThread, useLive, useView } from "./view.js"
+import { type CreateDraft, openThread, useView } from "./view.js"
 
 const ranks = { high: 0, normal: 1, low: 2 }
 function lane(status: WorkTodoStatus) {
@@ -33,8 +33,9 @@ export function BoardView({
   ctx: HephClientContext
   onReady?: (show: (draft?: CreateDraft) => void) => () => void
 }) {
-  const live = useLive(
-    useCallback(() => ctx.rpc.call<WorkTodo[]>("todos.list", {}), [ctx]),
+  const live = useAsyncResource(
+    () => ctx.rpc.call<WorkTodo[]>("todos.list", {}),
+    { key: ctx, pollMs: 5000 },
   )
   const view = useView(ctx, live.refresh)
   const { t, snapshot, mutate, error } = view
@@ -46,7 +47,15 @@ export function BoardView({
   const [workspace, setWorkspace] = useState("")
   const [agent, setAgent] = useState("")
   const [priority, setPriority] = useState("")
-  const [modal, setModal] = useState<Modal>()
+  const [{ modal, generation }, setDialog] = useState<{
+    modal?: Modal
+    generation: number
+  }>({ generation: 0 })
+  const setModal = useCallback(
+    (modal: Modal) =>
+      setDialog((prev) => ({ modal, generation: prev.generation + 1 })),
+    [],
+  )
   const [drag, setDrag] = useState("")
   const [over, setOver] = useState("")
   function endDrag() {
@@ -55,10 +64,13 @@ export function BoardView({
   }
   const create = useCallback(
     (draft?: CreateDraft) => setModal({ mode: "create", draft }),
-    [],
+    [setModal],
   )
   useEffect(() => onReady?.(create), [create, onReady])
-  const close = () => setModal(undefined)
+  const close = () =>
+    setDialog((prev) =>
+      prev.generation === generation ? { generation } : prev,
+    )
   const tasks = live.data ?? []
   const selected = tasks.find((item) => item.id === modal?.id)
   const count = [workspace, priority, agent].filter(Boolean).length
@@ -133,7 +145,10 @@ export function BoardView({
   )
   const sortLabel = t("Sort by", "排序")
   return (
-    <div className="htd-page">
+    <div
+      className="htd-page"
+      aria-busy={live.status === "loading" || live.status === "refreshing"}
+    >
       <div className="htd-tools">
         <div className="htd-owners">
           <SegmentedControl
@@ -257,7 +272,9 @@ export function BoardView({
         />
         {add}
       </div>
-      {(error || live.error) && <p role="alert">{error || live.error}</p>}
+      {(error || live.status === "failed") && (
+        <p role="alert">{error || String(live.error)}</p>
+      )}
       {live.data &&
         (list && !rows.length ? (
           <div className="htd-empty">
@@ -331,6 +348,7 @@ export function BoardView({
         ))}
       {(modal?.mode === "create" || (modal?.mode === "edit" && selected)) && (
         <Editor
+          key={generation}
           ctx={ctx}
           snapshot={snapshot}
           initialStatus={modal.mode === "create" ? modal.status : undefined}
@@ -343,6 +361,7 @@ export function BoardView({
       )}
       {selected && (modal?.mode === "detail" || modal?.mode === "delete") && (
         <TaskDialog
+          key={generation}
           item={selected}
           view={view}
           deleting={modal.mode === "delete"}

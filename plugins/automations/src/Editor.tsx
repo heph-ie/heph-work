@@ -5,6 +5,7 @@ import type {
 import type { Automation, AutomationIsolation } from "@heph/protocol"
 import {
   Button,
+  createTranslator,
   Dialog,
   DropdownMenu,
   Field,
@@ -14,11 +15,13 @@ import {
   Select,
   Switch,
   Textarea,
+  useAsyncResource,
+  useKeyedMutation,
 } from "@heph/ui"
 import { ChevronDown, ChevronRight, LayoutGrid } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { type AutomationTemplate, templates } from "./templates.js"
-import { type Translate, translate } from "./view.js"
+import type { Translate } from "./view.js"
 import "./editor.css"
 
 type Action = Automation["action"]
@@ -47,38 +50,27 @@ function usePreview(
   cronExpr: string | undefined,
   timezone: string,
 ) {
-  const [preview, setPreview] = useState<
-    Preview & { cronExpr: string; timezone: string }
-  >()
+  const load = useCallback(
+    () =>
+      ctx.rpc.call<Preview>("automations.previewNextRun", {
+        cronExpr,
+        ...(timezone && { timezone }),
+      }),
+    [ctx, cronExpr, timezone],
+  )
+  const [debounced, setDebounced] = useState<typeof load>()
   useEffect(() => {
-    setPreview(undefined)
     if (cronExpr === undefined) return
-    let cancelled = false
-    const timer = setTimeout(async () => {
-      try {
-        const result = await ctx.rpc.call<Preview>(
-          "automations.previewNextRun",
-          {
-            cronExpr,
-            ...(timezone && { timezone }),
-          },
-        )
-        if (!cancelled) setPreview({ ...result, cronExpr, timezone })
-      } catch (error) {
-        if (!cancelled)
-          setPreview({ cronExpr, timezone, valid: false, error: String(error) })
-      }
-    }, 180)
-    return () => {
-      cancelled = true
-      clearTimeout(timer)
-    }
-  }, [ctx, cronExpr, timezone])
-  return preview &&
-    preview.cronExpr === cronExpr &&
-    preview.timezone === timezone
-    ? preview
-    : undefined
+    const timer = setTimeout(() => setDebounced(() => load), 180)
+    return () => clearTimeout(timer)
+  }, [load, cronExpr])
+  const preview = useAsyncResource(load, {
+    key: load,
+    enabled: debounced === load,
+  })
+  return preview.status === "failed"
+    ? { valid: false, error: String(preview.error) }
+    : preview.data
 }
 
 function nextLabel(iso: string, timezone: string, t: Translate) {
@@ -117,7 +109,7 @@ export function Editor({
   close: () => void
   saved: () => void
 }) {
-  const t = translate(snapshot)
+  const t = createTranslator(snapshot.locale)
   const [name, setName] = useState(item?.name ?? template?.name ?? "")
   const [prompt, setPrompt] = useState(item?.prompt ?? template?.prompt ?? "")
   const [workspaceId, setWorkspace] = useState(
@@ -136,13 +128,12 @@ export function Editor({
     item?.isolation ?? "worktree",
   )
   const [action, setAction] = useState<Action>(item?.action ?? "run_thread")
-  const [canEnqueue, setCanEnqueue] = useState(false)
-  useEffect(() => {
-    void ctx.rpc
-      .call<{ canEnqueueTodo: boolean }>("automations.capabilities", {})
-      .then((result) => setCanEnqueue(result.canEnqueueTodo))
-      .catch(() => setCanEnqueue(false))
-  }, [ctx])
+  const capabilities = useAsyncResource(
+    () =>
+      ctx.rpc.call<{ canEnqueueTodo: boolean }>("automations.capabilities", {}),
+    { key: ctx },
+  )
+  const canEnqueue = capabilities.data?.canEnqueueTodo
   const [trigger, setTrigger] = useState<Automation["scheduleKind"]>(
     item?.scheduleKind ?? "cron",
   )
@@ -156,8 +147,8 @@ export function Editor({
   const [advanced, setAdvanced] = useState(false)
   const [zone, setZone] = useState(item?.timezone ?? "")
   const [precheck, setPrecheck] = useState(item?.precheckCmd ?? "")
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
+  const { run, isPending, error } = useKeyedMutation()
+  const busy = isPending("save")
   const preview = usePreview(
     ctx,
     scheduled ? cron.trim() : undefined,
@@ -172,8 +163,6 @@ export function Editor({
 
   async function submit() {
     if (!valid || busy) return
-    setBusy(true)
-    setError("")
     const empty = item ? null : undefined
     const patch = {
       agentProfileId,
@@ -186,7 +175,7 @@ export function Editor({
       timezone: (scheduled && zone.trim()) || empty,
       precheckCmd: precheck.trim() || empty,
     }
-    try {
+    const changed = await run("save", async () => {
       if (item) await ctx.rpc.call("automations.update", { id: item.id, patch })
       else
         await ctx.rpc.call("automations.create", {
@@ -194,11 +183,11 @@ export function Editor({
           workspaceId,
           enabled: true,
         })
+      return true
+    }).catch(() => false)
+    if (changed) {
       saved()
       close()
-    } catch (e) {
-      setError(String(e))
-      setBusy(false)
     }
   }
 
@@ -221,9 +210,9 @@ export function Editor({
       closeLabel={t("Close", "关闭")}
       footer={
         <>
-          {error && (
+          {error !== undefined && (
             <p className="ha-save-error" role="alert">
-              {error}
+              {String(error)}
             </p>
           )}
           <Button onClick={close} disabled={busy}>

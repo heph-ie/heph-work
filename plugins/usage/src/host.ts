@@ -1,6 +1,10 @@
-import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
+import {
+  defineAgentTool,
+  defineHostPlugin,
+  type HephHostContext,
+} from "@heph/plugin-sdk/host"
 import type { UsageAggregateResult } from "@heph/protocol"
-import { z } from "zod"
+import { z } from "zod/v4"
 import {
   buildHeatmapDays,
   cacheHitRate,
@@ -117,40 +121,31 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     method: "usage.summary",
     handler: (raw) => summary(ctx, raw),
   })
-  ctx.agentTools.register({
-    name: "usage_summary",
-    description:
-      "Summarize this workspace's turns, token usage and estimated USD costs by agent and model over UTC calendar days.",
-    risk: "read",
-    roleScope: "lead",
-    inputJsonSchema: {
-      type: "object",
-      properties: {
-        range: {
-          type: "string",
-          enum: ranges,
-          default: "30d",
-        },
+  ctx.agentTools.register(
+    defineAgentTool({
+      name: "usage_summary",
+      description:
+        "Summarize this workspace's turns, token usage and estimated USD costs by agent and model over UTC calendar days.",
+      risk: "read",
+      roleScope: "lead",
+      inputJsonSchema: z.toJSONSchema(toolQuery, { io: "input" }),
+      parseInput: toolQuery.parse,
+      async handler({ range }, caller) {
+        const workspaceId = z.string().min(1).parse(caller.workspaceId)
+        const { start, aggregate } = usageWindow(ctx, { range, workspaceId })
+        const result = await aggregate(start)
+        const costs = rollUpCosts(result.costBuckets)
+        const { turnCount, inputTokens, outputTokens, totalTokens } =
+          result.totals
+        return {
+          turns: turnCount,
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          estimatedCostUsd: costs.total,
+          ...rankings(result, costs),
+        }
       },
-      additionalProperties: false,
-    },
-    parseInput: (raw) => toolQuery.parse(raw),
-    async handler(raw, caller) {
-      const { range } = toolQuery.parse(raw)
-      const workspaceId = z.string().min(1).parse(caller.workspaceId)
-      const { start, aggregate } = usageWindow(ctx, { range, workspaceId })
-      const result = await aggregate(start)
-      const costs = rollUpCosts(result.costBuckets)
-      const { turnCount, inputTokens, outputTokens, totalTokens } =
-        result.totals
-      return {
-        turns: turnCount,
-        inputTokens,
-        outputTokens,
-        totalTokens,
-        estimatedCostUsd: costs.total,
-        ...rankings(result, costs),
-      }
-    },
-  })
+    }),
+  )
 })

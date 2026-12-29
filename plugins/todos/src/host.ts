@@ -1,6 +1,7 @@
 import {
   type AgentToolCallerContext,
   type AgentToolSpec,
+  defineAgentTool,
   defineHostPlugin,
   type ExecutionPost,
   type GateHook,
@@ -413,15 +414,17 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     handler: (input: z.output<T>, caller: AgentToolCallerContext) => unknown,
     roleScope: AgentToolSpec["roleScope"] = "all",
   ) {
-    ctx.agentTools.register({
-      name,
-      description,
-      risk,
-      roleScope,
-      inputJsonSchema: z.toJSONSchema(schema),
-      parseInput: (raw) => schema.parse(raw),
-      handler: (input, caller) => handler(schema.parse(input), caller),
-    })
+    ctx.agentTools.register(
+      defineAgentTool({
+        name,
+        description,
+        risk,
+        roleScope,
+        inputJsonSchema: z.toJSONSchema(schema, { io: "input" }),
+        parseInput: (raw) => schema.parse(raw),
+        handler,
+      }),
+    )
   }
   const assignee = z.enum(WorkTodoAssigneeKindSchema.options).optional()
   tool(

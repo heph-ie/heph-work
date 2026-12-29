@@ -1,37 +1,21 @@
 import { realpath } from "node:fs/promises"
-import { sep } from "node:path"
 import { resolveGitToplevel } from "@heph/node-kit/git"
-import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
+import {
+  defineHostPlugin,
+  type HephHostContext,
+  WorkspaceRootSchema,
+} from "@heph/plugin-sdk/host"
 import { z } from "zod"
 import { registerAnnotations } from "./annotations-host.js"
 import { getReviewSnapshot } from "./diff.js"
 import * as actions from "./git-actions.js"
 
-// Managed worktrees retain the original branch point even after local commits.
-async function defaultBase(ctx: HephHostContext, top: string) {
-  if (!top.includes(`${sep}.heph${sep}worktrees${sep}`)) return "HEAD"
-  const workspaces = (await ctx.rpc.dispatch("workspace.list", {})) as {
-    id: string
-  }[]
-  for (const { id } of workspaces) {
-    const rows = (await ctx.rpc.dispatch("worktree.listByWorkspace", {
-      workspaceId: id,
-    })) as { status: string; path: string; baseRef: string }[]
-    for (const row of rows) {
-      if (
-        row.status === "active" &&
-        (await realpath(row.path).catch(() => row.path)) === top
-      )
-        return row.baseRef
-    }
-  }
-  return "HEAD"
-}
-
 export default defineHostPlugin((ctx: HephHostContext) => {
   registerAnnotations(ctx)
   const target = z.object({ worktreePath: z.string().min(1) })
   const diffInput = target.extend({
+    workspaceId: z.string().min(1).optional(),
+    threadId: z.string().min(1).optional(),
     baseRef: z
       .string()
       .min(1)
@@ -41,9 +25,20 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   ctx.rpc.register({
     method: "worktree.diff",
     handler: async (raw) => {
-      const { worktreePath, baseRef } = diffInput.parse(raw)
+      const { worktreePath, workspaceId, threadId, baseRef } =
+        diffInput.parse(raw)
+      if (threadId && !workspaceId) throw new Error("Missing workspaceId")
       const top = await resolveGitToplevel(worktreePath)
-      return getReviewSnapshot(top, baseRef ?? (await defaultBase(ctx, top)))
+      if (baseRef && !workspaceId) return getReviewSnapshot(top, baseRef)
+      const root = WorkspaceRootSchema.nullable().parse(
+        await ctx.rpc.dispatch(
+          "workspace.resolveRoot",
+          workspaceId ? { workspaceId, threadId } : { worktreePath: top },
+        ),
+      )
+      if (workspaceId && (!root || (await realpath(root.rootPath)) !== top))
+        throw new Error("Git root does not match workspace scope")
+      return getReviewSnapshot(top, baseRef ?? root?.baseRef ?? "HEAD")
     },
   })
   const paths = z.array(z.string().min(1))

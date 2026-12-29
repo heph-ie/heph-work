@@ -22,6 +22,7 @@
     "@core/acp-runtime": "workspace:*",
     "@core/worktree": "workspace:*",
     "@heph/kernel": "workspace:*",
+    "@heph/node-kit": "workspace:*",
     "@heph/plugin-sdk": "workspace:*",
     "@heph/protocol": "workspace:*",
     "@heph/store": "workspace:*",

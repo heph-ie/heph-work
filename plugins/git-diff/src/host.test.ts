@@ -109,6 +109,7 @@ async function delivery() {
   const root = tmpDir("heph-delivery-")
   const repo = realpathSync(await initFixtureRepo(root))
   const { scope } = createHost(root)
+  scope.rpc.register({ method: "workspace.resolveRoot", handler: () => null })
   return {
     repo,
     root,
@@ -175,13 +176,15 @@ describe("Git delivery", () => {
     const worktreePath = path.join(root, ".heph", "worktrees", "child")
     await git(repo, ["worktree", "add", "-b", "child", worktreePath])
     const baseRef = (await git(repo, ["rev-parse", "HEAD"])).trim()
+    const resolveRoot = vi.fn(() => ({
+      workspaceId: "ws",
+      rootPath: worktreePath,
+      worktreeId: "wt",
+      baseRef,
+    }))
     scope.rpc.register({
-      method: "workspace.list",
-      handler: () => [{ id: "ws" }],
-    })
-    scope.rpc.register({
-      method: "worktree.listByWorkspace",
-      handler: () => [{ path: worktreePath, status: "active", baseRef }],
+      method: "workspace.resolveRoot",
+      handler: resolveRoot,
     })
     tmpFile(worktreePath, "added", "content")
     await call("commit", { worktreePath, message: "child", stageAll: true })
@@ -194,6 +197,17 @@ describe("Git delivery", () => {
       targetBranch: "main",
       targetSha,
     })
+    expect(resolveRoot).toHaveBeenCalledWith({
+      worktreePath: realpathSync(worktreePath),
+    })
+    const scopeInput = { workspaceId: "ws", threadId: "th" }
+    expect(await call("diff", { worktreePath, ...scopeInput })).toMatchObject({
+      diff: expect.stringContaining("b/added"),
+    })
+    expect(resolveRoot).toHaveBeenCalledWith(scopeInput)
+    await expect(call("diff", scopeInput)).rejects.toThrow(
+      "Git root does not match",
+    )
     expect(await call("diff", { worktreePath, baseRef: "HEAD" })).toMatchObject(
       { diff: "", headSha, targetSha },
     )

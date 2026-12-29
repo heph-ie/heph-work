@@ -1,7 +1,7 @@
-import { constants } from "node:fs"
-import { lstat, open, readdir, realpath } from "node:fs/promises"
+import { readdir, realpath } from "node:fs/promises"
 import { homedir } from "node:os"
-import { isAbsolute, join, relative, sep } from "node:path"
+import { join } from "node:path"
+import { isLexicallyContained, readVerifiedUtf8Prefix } from "@heph/node-kit/fs"
 import { parse } from "yaml"
 import { z } from "zod/v4"
 
@@ -20,46 +20,8 @@ export interface ListSkillsOptions {
   extraRoots?: Array<{ dir: string; source: "workspace" | "user" }>
 }
 
-function inside(root: string, path: string) {
-  const rel = relative(root, path)
-  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)
-}
-
-async function readPrefix(path: string, limit: number) {
-  const file = await open(
-    path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
-  )
-  try {
-    if (!(await file.stat()).isFile() || (await realpath(path)) !== path)
-      throw new Error("Invalid skill file")
-    const buffer = Buffer.allocUnsafe(limit + 1)
-    let count = 0
-    while (count < buffer.length) {
-      const { bytesRead } = await file.read(
-        buffer,
-        count,
-        buffer.length - count,
-      )
-      if (!bytesRead) break
-      count += bytesRead
-    }
-    const truncated = count > limit
-    // Streaming leaves an incomplete final code point out of a clipped prefix.
-    const content = new TextDecoder("utf-8", { fatal: true }).decode(
-      buffer.subarray(0, Math.min(count, limit)),
-      { stream: truncated },
-    )
-    return { content, truncated }
-  } finally {
-    await file.close()
-  }
-}
-
 export function readSkillContent(skill: InstalledSkill) {
-  return readPrefix(skill.path, 24 * 1024).catch(() => {
+  return readVerifiedUtf8Prefix(skill.path, 24 * 1024).catch(() => {
     throw new Error("Unable to read skill")
   })
 }
@@ -121,10 +83,15 @@ export async function listInstalledSkills(
         const child = join(dir, folder)
         const path = join(await realpath(child), "SKILL.md")
         // Workspace checkouts can contain links to other projects or private files.
-        if (source === "workspace" && workspace && !inside(workspace, path))
+        if (
+          source === "workspace" &&
+          workspace &&
+          !isLexicallyContained(workspace, path)
+        )
           continue
-        if (!(await lstat(path)).isFile()) continue
-        const fields = metadata((await readPrefix(path, 8192)).content)
+        const fields = metadata(
+          (await readVerifiedUtf8Prefix(path, 8192)).content,
+        )
         const name = fields.name || folder
         const key = name.toLowerCase()
         if (
