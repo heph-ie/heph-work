@@ -2,8 +2,10 @@ import {
   type AgentToolCallerContext,
   type AgentToolSpec,
   defineHostPlugin,
+  type ExecutionPost,
   type GateHook,
   type HephHostContext,
+  postExecutionMessage,
 } from "@heph/plugin-sdk/host"
 import {
   type AgentProfile,
@@ -18,15 +20,29 @@ import {
   WorkTodoPatchSchema,
   WorkTodoPrioritySchema,
   WorkTodoStatusSchema,
+  workTodoBindingPatch,
 } from "@heph/protocol"
 import { z } from "zod/v4"
-import { launch, postMessage } from "./launch.js"
+import { launch } from "./launch.js"
 
 const text = z.string().trim().min(1)
 const byId = z.strictObject({ id: text })
 const byTodo = z.strictObject({ todoId: text })
 const note = byTodo.extend({ body: text })
 const now = () => new Date().toISOString()
+// Only launch and reconciliation can bind a card to execution resources.
+const bindingFields = {
+  threadId: true,
+  channelId: true,
+  worktreeId: true,
+  executionAttemptId: true,
+  executionAgentId: true,
+  executionPhase: true,
+  executionMessageId: true,
+  executionTurnId: true,
+} as const
+const createInput = WorkTodoCreateSchema.omit(bindingFields)
+const patchInput = WorkTodoPatchSchema.omit(bindingFields)
 
 export default defineHostPlugin(async (ctx: HephHostContext) => {
   const controller = new AbortController()
@@ -64,7 +80,10 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     return profile
   }
   // A user can cancel an in-flight checkout before it binds a thread.
-  const pending = new Map<string, WorkTodo>()
+  const pending = new Map<
+    string,
+    { task: WorkTodo; controller: AbortController }
+  >()
   async function start(
     id: string,
     ceiling?: PermissionPolicy,
@@ -89,94 +108,152 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       signal.throwIfAborted()
       const task = await updateTask(id, {
         status: "running",
+        executionAttemptId: crypto.randomUUID(),
+        executionAgentId: current.agentProfileId,
+        executionPhase: "provisioning",
+        executionMessageId: null,
+        executionTurnId: null,
         threadId: null,
         channelId: null,
         worktreeId: null,
         completedAt: null,
       })
-      pending.set(id, task)
-      return task
+      const attempt = { task, controller: new AbortController() }
+      pending.set(id, attempt)
+      return attempt
     })
-    let task = claimed
+    const signals = [signal, claimed.controller.signal]
+    if (caller) signals.push(caller.signal)
+    const launchSignal = AbortSignal.any(signals)
+    let task = claimed.task
     try {
       const { posted } = await launch(
         ctx,
         task,
         async ({ note, ...ids }) => {
           task = await serial(async () => {
-            if (pending.get(id) !== claimed || signal.aborted)
-              throw new Error("Task launch superseded")
+            launchSignal.throwIfAborted()
             return updateTask(id, {
               ...ids,
+              executionPhase: "dispatching",
+              executionMessageId: task.executionAttemptId,
               ...(note ? { sourceRef: task.sourceRef ?? note } : {}),
             })
           })
         },
-        caller ? AbortSignal.any([signal, caller.signal]) : signal,
+        launchSignal,
         caller?.permissionPolicy ?? ceiling,
       )
-      monitor(task.threadId, posted)
-      return task
+      return await serial(() => submitted(task, posted))
     } catch (err) {
       report(err)
       const failed = await serial(async () => {
         if (pending.get(id) !== claimed || signal.aborted) throw err
-        return updateTask(id, { status: "failed" })
+        return updateTask(id, {
+          status: "failed",
+          executionPhase: null,
+          executionAgentId: null,
+          channelId: null,
+          threadId: null,
+          worktreeId: null,
+        })
       })
       return failed
     } finally {
       if (pending.get(id) === claimed) pending.delete(id)
     }
   }
-  type Outcome = "completed" | "cancelled" | "failed"
-  async function settle(threadId: string, status: Outcome) {
-    if (signal.aborted) return
-    await serial(async () => {
-      const task = await call<WorkTodo | null>(
-        "todos.store.findRunningByThread",
-        { threadId },
+  function matches(task: WorkTodo, turn: Turn) {
+    return (
+      task.executionAgentId === turn.agentProfileId &&
+      (task.executionTurnId
+        ? task.executionTurnId === turn.id
+        : !!task.executionMessageId &&
+          task.executionMessageId === turn.triggerMessageId)
+    )
+  }
+
+  // Every asynchronous completion must still own the persisted attempt.
+  function updateAttempt(task: WorkTodo, patch: WorkTodoPatch) {
+    return serial(async () => {
+      if (signal.aborted) return
+      const live = await call<WorkTodo | null>("todos.store.get", {
+        id: task.id,
+      })
+      if (
+        live?.status === "running" &&
+        live.executionAttemptId === task.executionAttemptId
       )
-      if (task?.assigneeKind === "agent")
-        await updateTask(task.id, {
-          status: status === "completed" ? "review" : status,
-        })
+        return updateTask(task.id, patch)
     })
   }
-  // While the channel bus queues a follow-up, its latest turn may still
-  // belong to the previous review. Inspect again once the post resolves.
-  const posting = new Set<string>()
-  async function inspect(threadId: string) {
-    if (signal.aborted || posting.has(threadId)) return
-    const turn = (await call<Turn[]>("turn.listByThread", { threadId })).at(-1)
-    if (
-      turn &&
-      (turn.status === "completed" ||
-        turn.status === "failed" ||
-        turn.status === "cancelled")
-    )
-      await settle(threadId, turn.status)
+  function settle(
+    task: WorkTodo,
+    status: "completed" | "cancelled" | "failed",
+  ) {
+    return updateAttempt(task, {
+      status: status === "completed" ? "review" : status,
+      executionPhase: null,
+    })
   }
-  function monitor(threadId: string | undefined, posted: Promise<unknown>) {
+  async function inspect(task: WorkTodo, startup = false) {
+    if (signal.aborted) return
+    if (!task.threadId || task.executionPhase !== "running") {
+      if (startup) await settle(task, "failed")
+      return
+    }
+    const turns = await call<Turn[]>("turn.listByThread", {
+      threadId: task.threadId,
+    })
+    const turn = turns.find((candidate) => matches(task, candidate))
+    if (!turn || turn.status === "queued") {
+      // A live queue can still dispatch. A restarted bus cannot replay it.
+      if (startup) await settle(task, "failed")
+      return
+    }
+    if (
+      turn.status === "completed" ||
+      turn.status === "failed" ||
+      turn.status === "cancelled"
+    )
+      await settle(task, turn.status)
+  }
+
+  // Called inside serial. The post itself may stay open for the full ACP turn.
+  function submitted(task: WorkTodo, posted: Promise<ExecutionPost>) {
     void posted
       .then(
-        () => (threadId ? inspect(threadId) : undefined),
-        (err) => (threadId ? settle(threadId, "failed") : report(err)),
+        async (result) => {
+          const bound = await updateAttempt(task, {
+            executionMessageId: result.messageId,
+            executionTurnId: result.turnId ?? null,
+          })
+          if (bound) await inspect(bound)
+        },
+        (err) => {
+          report(err)
+          return settle(task, "failed")
+        },
       )
       .catch(report)
+    return updateTask(task.id, { executionPhase: "running" })
   }
-  const onEvent: GateHook = (event) => {
-    const type: string = event.type
-    if (!["turn.completed", "turn.failed", "turn.cancelled"].includes(type))
-      return
-    const payload = event.payload as { turn?: Turn; threadId?: string }
-    const id = payload.turn?.threadId ?? payload.threadId
-    const status =
-      type === "turn.completed" ? payload.turn?.status : type.slice(5)
-    if (id)
-      return settle(
-        id,
-        status === "failed" || status === "cancelled" ? status : "completed",
-      )
+
+  const onEvent: GateHook = async (event) => {
+    if (event.type !== "turn.completed") return
+    const { turn } = event.payload
+    const task = await call<WorkTodo | null>(
+      "todos.store.findRunningByThread",
+      { threadId: turn.threadId },
+    )
+    if (
+      task &&
+      matches(task, turn) &&
+      (turn.status === "completed" ||
+        turn.status === "cancelled" ||
+        turn.status === "failed")
+    )
+      await settle(task, turn.status)
   }
 
   async function create(input: unknown) {
@@ -189,7 +266,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       (fields.status === "running" && assigneeKind !== "agent")
         ? fields.status
         : "backlog"
-    const data = WorkTodoCreateSchema.parse({
+    const data = createInput.parse({
       priority: "normal",
       isolation: "worktree",
       ...fields,
@@ -243,8 +320,16 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         throw new Error("Use todos.start to run an agent task")
       if (data.status) data.completedAt = data.status === "done" ? now() : null
       caller?.signal.throwIfAborted()
-      const updated = await updateTask(id, data)
-      if (data.status) pending.delete(id)
+      const attempt = pending.get(id)
+      if (attempt && data.status) {
+        data.executionPhase = null
+        data.executionAgentId = null
+      }
+      const updated = await updateTask(id, workTodoBindingPatch(task, data))
+      if (attempt && data.status) {
+        pending.delete(id)
+        attempt.controller.abort(new Error("Task launch superseded"))
+      }
       return updated
     })
   }
@@ -272,7 +357,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   })
   rpc("todos.update", (input) => {
     const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
-    return update(id, WorkTodoPatchSchema.parse(patch))
+    return update(id, patchInput.parse(patch))
   })
   rpc("todos.delete", (input) => {
     const { id } = byId.parse(input)
@@ -292,22 +377,31 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       if (
         task.assigneeKind !== "agent" ||
         task.status === "running" ||
-        !task.threadId
+        !task.threadId ||
+        !task.agentProfileId ||
+        task.executionAgentId !== task.agentProfileId
       )
         throw new Error("An idle agent execution thread is required")
+      await agent(task.workspaceId, task.agentProfileId)
+      const attemptId = crypto.randomUUID()
       const updated = await updateTask(id, {
         status: "running",
         completedAt: null,
+        executionAttemptId: attemptId,
+        executionMessageId: attemptId,
+        executionTurnId: null,
+        executionPhase: "dispatching",
       })
-      const { threadId } = task
-      posting.add(threadId)
-      monitor(
-        threadId,
-        postMessage(ctx, threadId, body).finally(() =>
-          posting.delete(threadId),
-        ),
+      return submitted(
+        updated,
+        postExecutionMessage(ctx, {
+          threadId: task.threadId,
+          body,
+          agentProfileId: task.agentProfileId,
+          signal,
+          attemptId,
+        }),
       )
-      return updated
     })
   })
 
@@ -416,22 +510,19 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
 
   // The current kernel forwards only gate events. Also recover terminal turns
   // after daemon restarts and when an event was missed.
-  async function reconcile() {
+  async function reconcile(startup = false) {
     const tasks = await call<WorkTodo[]>("todos.store.list", {
       status: "running",
     })
-    for (const item of tasks)
-      if (item.assigneeKind === "agent" && item.threadId)
-        await inspect(item.threadId).catch(report)
+    for (const item of tasks) {
+      if (item.assigneeKind !== "agent") continue
+      if (startup) await inspect(item, true)
+      else await inspect(item).catch(report)
+    }
   }
   // Core persistence RPCs are registered during synchronous daemon assembly.
   await Promise.resolve()
-  for (const task of await call<WorkTodo[]>("todos.store.list", {
-    status: "running",
-  })) {
-    if (task.assigneeKind === "agent" && !task.threadId)
-      await updateTask(task.id, { status: "failed" })
-  }
+  await reconcile(true)
   const unsubscribe = ctx.gates.registerHook(onEvent)
   let polling = false
   const poll = setInterval(() => {

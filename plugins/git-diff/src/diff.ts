@@ -3,6 +3,16 @@ import {
   runGit,
   withScratchIndex,
 } from "@heph/node-kit/git"
+import { head, reviewTarget } from "./git-actions.js"
+
+export async function getReviewSnapshot(top: string, base: string) {
+  const headSha = await head(top)
+  const target = await reviewTarget(top)
+  const diff = await getUnifiedDiffForTop(top, base === "HEAD" ? headSha : base)
+  if ((await head(top)) !== headSha)
+    throw new Error("HEAD changed during review. Refresh the diff.")
+  return { diff, headSha, ...target }
+}
 
 /**
  * Unified diff of the worktree's full state (tracked edits, untracked-but-

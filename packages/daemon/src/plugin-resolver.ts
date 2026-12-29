@@ -223,6 +223,9 @@ function persistenceMethods(
     "channel.create",
     "thread.create",
     "worktree.create",
+    "worktree.remove",
+    "thread.delete",
+    "channel.delete",
     "channels.postHumanMessage",
     "turn.listByThread",
   ]

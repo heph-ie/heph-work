@@ -694,3 +694,73 @@ it("requests a follow-up and locks assignment until the turn settles", async () 
   ).toBe(true)
   expect(dialog.queryByText("Mark done")).toBeNull()
 })
+
+it("pins the reviewed merge through polling and refreshes a stale review", async () => {
+  const worktreePath = "/example/feature"
+  const { call, responses } = await fixture([{ ...review, worktreeId: "tree" }])
+  responses["worktree.status"] = {
+    isGit: true,
+    activeTurns: 0,
+    dirty: false,
+    branch: "feature",
+    path: worktreePath,
+  }
+  responses["worktree.diff"] = {
+    diff: "diff --git a/f b/f",
+    headSha: "reviewed",
+    targetBranch: "main",
+    targetSha: "base",
+  }
+  responses["worktree.merge"] = { ok: false, code: "STALE_REVIEW" }
+  vi.useFakeTimers()
+  try {
+    await act(async () => {
+      fireEvent.click(screen.getByText(task.title))
+    })
+    const dialog = within(screen.getByRole("dialog"))
+    fireEvent.click(dialog.getByText("Merge"))
+    responses["worktree.diff"] = {
+      diff: "",
+      sourceSha: "new",
+      targetBranch: "next",
+      targetSha: "new-base",
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
+    })
+    expect(call.mock.calls.filter(([m]) => m === "worktree.diff")).toHaveLength(
+      2,
+    )
+    dialog.getByText("Merge feature into main?")
+    dialog.getByText("+0 / -0 · 1 file")
+    await act(async () => {
+      fireEvent.click(dialog.getByText("Confirm merge"))
+    })
+    expect(call).toHaveBeenCalledWith("worktree.merge", {
+      worktreePath,
+      expectedSourceSha: "reviewed",
+      targetBranch: "main",
+      expectedTargetSha: "base",
+    })
+    dialog.getByText(/Review the refreshed diff/)
+    dialog.getByText("+0 / -0 · 0 files")
+    expect(call.mock.calls.filter(([m]) => m === "worktree.diff")).toHaveLength(
+      3,
+    )
+    fireEvent.click(dialog.getByText("Merge"))
+    responses["worktree.merge"] = { ok: false, staleReview: true }
+    dialog.getByText("Merge feature into next?")
+    await act(async () => {
+      fireEvent.click(dialog.getByText("Confirm merge"))
+    })
+    expect(call).toHaveBeenCalledWith("worktree.merge", {
+      worktreePath,
+      expectedSourceSha: "new",
+      targetBranch: "next",
+      expectedTargetSha: "new-base",
+    })
+    dialog.getByText(/Review the refreshed diff/)
+  } finally {
+    vi.useRealTimers()
+  }
+})

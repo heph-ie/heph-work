@@ -4,7 +4,7 @@ import { resolveGitToplevel } from "@heph/node-kit/git"
 import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
 import { z } from "zod"
 import { registerAnnotations } from "./annotations-host.js"
-import { getUnifiedDiffForTop } from "./diff.js"
+import { getReviewSnapshot } from "./diff.js"
 import * as actions from "./git-actions.js"
 
 // Managed worktrees retain the original branch point even after local commits.
@@ -43,7 +43,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     handler: async (raw) => {
       const { worktreePath, baseRef } = diffInput.parse(raw)
       const top = await resolveGitToplevel(worktreePath)
-      return getUnifiedDiffForTop(top, baseRef ?? (await defaultBase(ctx, top)))
+      return getReviewSnapshot(top, baseRef ?? (await defaultBase(ctx, top)))
     },
   })
   const paths = z.array(z.string().min(1))
@@ -86,6 +86,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
     targetBranch: z.string().min(1).optional(),
     squash: z.boolean().optional(),
     expectedSourceSha: z.string().min(1).optional(),
+    expectedTargetSha: z.string().min(1).optional(),
   })
   const method = "worktree.merge"
   ctx.rpc.register({

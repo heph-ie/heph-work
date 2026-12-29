@@ -23,24 +23,54 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function setup(worktree?: () => Promise<{ id: string }>) {
+async function setup(
+  worktree?: () => Promise<{ id: string }>,
+  tasks: Row[] = [],
+  outcome: "steered" | "queued" | "dispatched" = "dispatched",
+  turns = new Map<string, string>(),
+) {
   const methods = new Map<string, RpcMethodSpec>()
   let hook: GateHook
   let count = 0
-  const tasks: Row[] = []
-  const turns = new Map<string, string>()
   const unsubscribe = vi.fn()
   const tools = new Map<string, AgentToolSpec>()
   const notes: Record<string, unknown>[] = []
   const dispatch = vi.fn(
     async (method: string, input: Record<string, unknown> = {}) => {
       if (method === "agent.list")
-        return [{ id: "a", name: "Ada", workspaceId: input.workspaceId }]
+        return [
+          { id: "a", name: "Ada", workspaceId: input.workspaceId },
+          { id: "b", name: "Ben", workspaceId: input.workspaceId },
+        ]
       if (method === "worktree.create" && worktree) return worktree()
       if (method === "workspace.resolveRoot") return { rootPath: process.cwd() }
-      if (method === "channels.postHumanMessage") return {}
-      if (method === "turn.listByThread")
-        return [{ status: turns.get(String(input.threadId)) }]
+      if (method === "channels.postHumanMessage")
+        return {
+          outcome,
+          messageId: input.executionAttemptId,
+          turnId:
+            outcome === "queued"
+              ? undefined
+              : `turn-${input.executionAttemptId}`,
+          dispatchedTurns:
+            outcome === "dispatched"
+              ? [{ id: `turn-${input.executionAttemptId}` }]
+              : [],
+        }
+      if (method === "turn.listByThread") {
+        const status = turns.get(String(input.threadId))
+        const task = tasks.find((item) => item.threadId === input.threadId)
+        return status
+          ? [
+              {
+                status,
+                id: `turn-${task?.executionAttemptId}`,
+                agentProfileId: "a",
+                triggerMessageId: task?.executionAttemptId,
+              },
+            ]
+          : []
+      }
       if (!method.includes(".store.")) return { id: String(++count) }
       const rows = tasks
       const index = rows.findIndex((r) => r.id === input.id)
@@ -102,8 +132,25 @@ async function setup(worktree?: () => Promise<{ id: string }>) {
   cleanups.add(close)
   const call = async (method: string, input: unknown = {}) =>
     (await methods.get(method)?.handler(input)) as Row
-  const emit = (threadId: unknown, type: string, status?: string) =>
-    hook({ type, payload: { turn: { threadId, status } } } as StoreDomainEvent)
+  const emit = (
+    threadId: unknown,
+    type: string,
+    attemptId = tasks.find(
+      (item) => item.threadId === threadId,
+    )?.executionAttemptId,
+  ) =>
+    hook({
+      type: "turn.completed",
+      payload: {
+        turn: {
+          threadId,
+          status: type.slice(5),
+          agentProfileId: "a",
+          id: `turn-${attemptId}`,
+          triggerMessageId: attemptId,
+        },
+      },
+    } as StoreDomainEvent)
   const invoke = async (name: string, input: unknown) => {
     const tool = tools.get(name)
     if (!tool?.parseInput) throw new Error(name)
@@ -232,6 +279,8 @@ it("starts a shared thread, handles failures and ignores late events after retry
   expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
     threadId: run.threadId,
     body: task.prompt,
+    expectedAgentId: "a",
+    executionAttemptId: run.executionAttemptId,
   })
   expect(dispatch.mock.calls.map(([method]) => method)).not.toContain(
     "worktree.create",
@@ -271,6 +320,12 @@ it("does not send a prompt or overwrite a card moved during Git setup", async ()
   release({ id: "wt" })
   await expect(run).rejects.toThrow("superseded")
   expect(tasks[0].status).toBe("done")
+  expect(dispatch).toHaveBeenCalledWith("worktree.remove", { worktreeId: "wt" })
+  expect(dispatch.mock.calls.slice(-3).map(([method]) => method)).toEqual([
+    "worktree.remove",
+    "thread.delete",
+    "channel.delete",
+  ])
   expect(dispatch.mock.calls.map(([method]) => method)).not.toContain(
     "channels.postHumanMessage",
   )
@@ -319,8 +374,9 @@ it.each(["human", "unassigned"])(
     await emit(run.threadId, "turn.completed")
     expect(await call("todos.update", transfer)).toMatchObject({
       agentProfileId: null,
-      threadId: run.threadId,
-      worktreeId: run.worktreeId,
+      threadId: null,
+      worktreeId: null,
+      executionAgentId: null,
     })
     await call("todos.update", { id, patch: { status: "running" } })
     await emit(run.threadId, "turn.failed")
@@ -412,6 +468,8 @@ it("quotes notes, uses title fallback, clamps permissions, and posts a review fo
   )
   expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
     threadId,
+    expectedAgentId: "a",
+    executionAttemptId: tasks[0].executionAttemptId,
     body: expect.stringMatching(
       /^Review changes.*Human note.*Agent note \\u003c\/card_notes>/s,
     ),
@@ -422,6 +480,8 @@ it("quotes notes, uses title fallback, clamps permissions, and posts a review fo
   ).toMatchObject({ status: "running" })
   expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
     threadId,
+    expectedAgentId: "a",
+    executionAttemptId: tasks[0].executionAttemptId,
     body: "Please retry",
   })
   await emit(threadId, "turn.completed")
@@ -451,14 +511,15 @@ it("caps concurrent agent-tool starts at four, excluding manual progress", async
 
 it("does not settle a pending follow-up against the previous completed turn", async () => {
   vi.useFakeTimers()
-  const { call, dispatch, tasks, turns } = await setup()
-  const { id } = await call("todos.create", {
-    ...task,
-    status: "review",
-    threadId: "previous",
-  })
-  turns.set("previous", "completed")
-  const posted = Promise.withResolvers<{ id: string }>()
+  const { call, dispatch, tasks, turns, emit } = await setup()
+  const { id } = await call("todos.create", task)
+  const run = await call("todos.start", { id })
+  await emit(run.threadId, "turn.completed")
+  const posted = Promise.withResolvers<{
+    outcome: string
+    messageId: unknown
+    turnId: string
+  }>()
   const original = dispatch.getMockImplementation()
   if (!original) throw new Error("Missing dispatch mock")
   dispatch.mockImplementation((method, input) =>
@@ -469,8 +530,158 @@ it("does not settle a pending follow-up against the previous completed turn", as
   await call("todos.requestChanges", { id, body: "Try again" })
   await vi.advanceTimersByTimeAsync(3000)
   expect(tasks[0].status).toBe("running")
-  turns.set("previous", "failed")
-  posted.resolve({ id: "retry" })
+  await emit(run.threadId, "turn.completed", run.executionAttemptId)
+  expect(tasks[0].status).toBe("running")
+  turns.set(String(run.threadId), "failed")
+  posted.resolve({
+    outcome: "dispatched",
+    messageId: tasks[0].executionAttemptId,
+    turnId: `turn-${tasks[0].executionAttemptId}`,
+  })
   await vi.advanceTimersByTimeAsync(0)
   expect(tasks[0].status).toBe("failed")
+})
+
+function reviewed() {
+  return {
+    ...task,
+    id: "card",
+    status: "review",
+    assigneeKind: "agent",
+    executionAgentId: "a",
+    executionAttemptId: "old",
+    threadId: "previous",
+    worktreeId: "tree",
+    channelId: "dm",
+    sourceThreadId: "source",
+  }
+}
+
+it.each(["provisioning", "dispatching", "running", undefined])(
+  "fails an interrupted %s claim on restart without replay",
+  async (executionPhase) => {
+    const { tasks, dispatch } = await setup(undefined, [
+      { ...reviewed(), executionPhase, status: "running" },
+    ])
+    expect(tasks[0].status).toBe("failed")
+    expect(dispatch).not.toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.anything(),
+    )
+  },
+)
+
+it.each([{ agentProfileId: "b" }, { isolation: "shared" }])(
+  "invalidates a reviewed thread on %o",
+  async (patch) => {
+    const { call, tasks, dispatch } = await setup(undefined, [reviewed()])
+    await call("todos.update", { id: "card", patch })
+    expect(tasks[0]).toMatchObject({
+      threadId: null,
+      channelId: null,
+      worktreeId: null,
+      executionAgentId: null,
+      sourceThreadId: "source",
+    })
+    await expect(
+      call("todos.requestChanges", { id: "card", body: "retry" }),
+    ).rejects.toThrow("execution thread")
+    expect(dispatch).not.toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.anything(),
+    )
+  },
+)
+
+it("rejects a mismatched execution agent even if a stale thread is present", async () => {
+  const { call, dispatch } = await setup(undefined, [
+    { ...reviewed(), agentProfileId: "b" },
+  ])
+  await expect(
+    call("todos.requestChanges", { id: "card", body: "retry" }),
+  ).rejects.toThrow("execution thread")
+  expect(dispatch).not.toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.anything(),
+  )
+})
+
+it.each(["steered", "queued"] as const)(
+  "follows the actual %s execution and ignores older turns",
+  async (outcome) => {
+    vi.useFakeTimers()
+    const { call, tasks, dispatch, emit } = await setup(
+      undefined,
+      [reviewed()],
+      outcome,
+    )
+    const run = await call("todos.requestChanges", {
+      id: "card",
+      body: "retry",
+    })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
+      threadId: "previous",
+      body: "retry",
+      expectedAgentId: "a",
+      executionAttemptId: run.executionAttemptId,
+    })
+    expect(tasks[0]).toMatchObject({
+      status: "running",
+      executionPhase: "running",
+      executionMessageId: run.executionAttemptId,
+      executionTurnId:
+        outcome === "steered" ? `turn-${run.executionAttemptId}` : null,
+    })
+    await emit("previous", "turn.completed", "old")
+    expect(tasks[0].status).toBe("running")
+    await emit("previous", "turn.completed")
+    expect(tasks[0].status).toBe("review")
+  },
+)
+
+it.each([
+  ["queued", "failed"],
+  ["completed", "review"],
+  ["cancelled", "cancelled"],
+])(
+  "recovers a persisted %s turn by message without redispatch",
+  async (status, expected) => {
+    const { tasks, dispatch } = await setup(
+      undefined,
+      [
+        {
+          ...reviewed(),
+          executionPhase: "running",
+          executionMessageId: "old",
+          status: "running",
+        },
+      ],
+      "dispatched",
+      new Map([["previous", status]]),
+    )
+    expect(tasks[0].status).toBe(expected)
+    expect(dispatch).not.toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.anything(),
+    )
+  },
+)
+
+it("recovers steering by the active turn ID even when another message triggered the turn", async () => {
+  const { tasks } = await setup(
+    undefined,
+    [
+      {
+        ...reviewed(),
+        executionPhase: "running",
+        executionMessageId: "steering",
+        executionTurnId: "turn-old",
+        status: "running",
+      },
+    ],
+    "steered",
+    new Map([["previous", "completed"]]),
+  )
+  expect(tasks[0].status).toBe("review")
 })

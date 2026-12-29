@@ -583,6 +583,24 @@ const MIGRATIONS: Migration[] = [
   CREATE INDEX idx_work_todo_notes_todo ON work_todo_notes(todo_id, created_at);
   `,
   },
+  // v9: commit automation policy with its schedule and correlate launches.
+  {
+    sql: `
+  ALTER TABLE automations ADD COLUMN action TEXT NOT NULL DEFAULT 'run_thread'
+    CHECK (action IN ('run_thread', 'enqueue_todo'));
+  ALTER TABLE automation_runs ADD COLUMN worktree_id TEXT REFERENCES worktrees(id) ON DELETE SET NULL;
+  ALTER TABLE automation_runs ADD COLUMN execution_attempt_id TEXT;
+  ALTER TABLE automation_runs ADD COLUMN execution_phase TEXT;
+  ALTER TABLE automation_runs ADD COLUMN execution_message_id TEXT;
+  ALTER TABLE automation_runs ADD COLUMN execution_agent_id TEXT;
+  ALTER TABLE automation_runs ADD COLUMN execution_turn_id TEXT;
+  ALTER TABLE work_todos ADD COLUMN execution_attempt_id TEXT;
+  ALTER TABLE work_todos ADD COLUMN execution_phase TEXT;
+  ALTER TABLE work_todos ADD COLUMN execution_message_id TEXT;
+  ALTER TABLE work_todos ADD COLUMN execution_agent_id TEXT;
+  ALTER TABLE work_todos ADD COLUMN execution_turn_id TEXT;
+  `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

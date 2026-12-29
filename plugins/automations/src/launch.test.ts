@@ -9,6 +9,7 @@ import { launch } from "./launch.js"
 
 const automation: Automation = {
   id: "auto",
+  action: "run_thread",
   workspaceId: "w",
   agentProfileId: "a",
   isolation: "worktree",
@@ -42,7 +43,7 @@ function fixture(create: () => Promise<unknown>) {
   })
   const ctx = { rpc: { dispatch } } as unknown as HephHostContext
   const start = () =>
-    launch(ctx, automation, record, new AbortController().signal)
+    launch(ctx, automation, record, new AbortController().signal, "attempt")
   return { start, dispatch, record, turn }
 }
 
@@ -61,6 +62,8 @@ it("records a shared-root note for a non-Git directory before posting", async ()
     expect(dispatch).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "t",
       body: automation.prompt,
+      executionAttemptId: "attempt",
+      expectedAgentId: "a",
     })
     turn.resolve({ dispatchedTurns: [] })
     await expect(posted).rejects.toThrow("No agent turn")

@@ -589,6 +589,7 @@ const CommandSchemas = [
     personaHash: z.string().min(1),
   }),
   cmd("message.append", {
+    executionAttemptId: z.uuid().optional(),
     ...MessageSchema.omit({ id: true, sequence: true, createdAt: true }).shape,
     hopCount: MessageSchema.shape.hopCount.optional(),
   }),
@@ -1960,7 +1961,7 @@ export class Orchestrator {
           ).next,
         )
         const message = MessageSchema.parse({
-          id: randomUUID(),
+          id: command.executionAttemptId ?? randomUUID(),
           threadId: thread.id,
           sequence,
           authorType: command.authorType,

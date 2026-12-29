@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { Message, Thread, Turn } from "./entities.js"
 
 /**
  * Content blocks accepted in prompts and message attachments over RPC.
@@ -74,3 +75,14 @@ export const DaemonEventEnvelopeSchema = z.object({
   payload: z.unknown(),
 })
 export type DaemonEventEnvelope = z.infer<typeof DaemonEventEnvelopeSchema>
+
+export type PostHumanMessageResult = {
+  messageId: string
+  message: Message
+  dispatchedTurns: Turn[]
+  spawnedChildThreads: Thread[]
+} & (
+  | { outcome: "dispatched"; queued: false; turnId: string }
+  | { outcome: "queued"; queued: true; turnId?: never }
+  | { outcome: "steered"; queued: false; turnId?: string }
+)

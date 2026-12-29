@@ -355,9 +355,9 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
       client
         .call<WorktreeGitStatus>("worktree.status", { worktreePath })
         .catch(() => null),
-      client.call<string>("worktree.diff", { worktreePath }),
+      client.call<{ diff: string }>("worktree.diff", { worktreePath }),
     ])
-      .then(([status, diff]) => {
+      .then(([status, { diff }]) => {
         if (!cancelled) {
           const parsed = reviewFiles(diff, status)
           setStatus(status)
@@ -488,14 +488,11 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
       }
       if (!result.attached || (submit && result.submitted !== true))
         throw new Error(t.review)
-      if (submit) {
-        const sent = new Map(batch.map((a) => [a.id, a.body]))
-        const ids = store
-          .getSnapshot()
-          .filter((a) => a.status === "open" && sent.get(a.id) === a.body)
-          .map((a) => a.id)
-        if (ids.length) store.markSent(ids)
-      }
+      if (submit)
+        store.markSent(
+          batch.map((a) => a.id),
+          batch,
+        )
     } catch (error) {
       toast.show({ title: t.failed, description: String(error), tone: "fail" })
     } finally {

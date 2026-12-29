@@ -21,6 +21,7 @@ import {
   isTerminalDelegatedTaskStatus as isTerminalTaskStatus,
   type Message,
   type PermissionPolicy,
+  type PostHumanMessageResult,
   type PromptBlock,
   personaConfigHash,
   reduceDelegatedTask,
@@ -112,6 +113,8 @@ export interface ChannelBusEngineOptions {
 }
 
 export interface PostHumanMessageInput {
+  expectedAgentId?: string
+  executionAttemptId?: string
   threadId: string
   body: string
   authorName?: string
@@ -130,12 +133,7 @@ interface QueuedDispatchIntent {
   rootRequestId: string
 }
 
-export interface PostHumanMessageResult {
-  message: Message
-  queued: boolean
-  dispatchedTurns: Turn[]
-  spawnedChildThreads: Thread[]
-}
+export type { PostHumanMessageResult } from "@heph/protocol"
 
 export interface StopThreadResult {
   cancelledTurnIds: string[]
@@ -426,7 +424,13 @@ export class ChannelBusEngine implements CollabEnginePort {
     }
 
     const admission = await this.enqueue(thread.id, () => {
+      const current = this.store.threads.get(thread.id)
+      if (!current) throw new Error("Execution thread no longer exists")
+      const lead = this.resolveLeadAgent(current, channel)
+      if (input.expectedAgentId && lead.id !== input.expectedAgentId)
+        throw new Error("Execution agent changed")
       const message = this.store.messages.append({
+        executionAttemptId: input.executionAttemptId,
         threadId: thread.id,
         authorType: "human",
         authorLabel: input.authorName ?? "human",
@@ -435,7 +439,6 @@ export class ChannelBusEngine implements CollabEnginePort {
           ? { artifactIds: input.attachmentArtifactIds }
           : {}),
       })
-      const lead = this.resolveLeadAgent(thread, channel)
       const mentionedAgents =
         thread.relationshipToParent === "subagent" || channel.kind !== "channel"
           ? []
@@ -456,16 +459,33 @@ export class ChannelBusEngine implements CollabEnginePort {
         this.acquireBusy(thread.id, message.id)
         return { intent }
       }
-      const queued = input.mode === "queue"
+      const active = Array.from(this.busyTurnsByThread.get(thread.id) ?? [])
+        .map((id) => this.store.turns.get(id))
+        .find(
+          (turn) =>
+            turn &&
+            (!input.expectedAgentId ||
+              turn.agentProfileId === input.expectedAgentId) &&
+            (turn.status === "running" || turn.status === "waiting_gate"),
+        )
+      const queued =
+        input.mode === "queue" || (!!input.expectedAgentId && !active)
       if (queued) this.queueIntent(intent)
       else this.addSteering(message)
-      return { message, queued }
+      return { message, queued, turnId: active?.id }
     })
     if (admission.intent)
       return this.dispatchIntent(thread, workspace, admission.intent)
     return {
+      ...(admission.queued
+        ? { outcome: "queued" as const, queued: true as const }
+        : {
+            outcome: "steered" as const,
+            queued: false as const,
+            turnId: admission.turnId,
+          }),
+      messageId: admission.message.id,
       message: admission.message,
-      queued: admission.queued,
       dispatchedTurns: [],
       spawnedChildThreads: [],
     }
@@ -536,6 +556,9 @@ export class ChannelBusEngine implements CollabEnginePort {
       })
       return {
         message,
+        outcome: "dispatched",
+        messageId: message.id,
+        turnId: turn.id,
         queued: false,
         dispatchedTurns: [turn],
         spawnedChildThreads,
@@ -2613,6 +2636,8 @@ export class ChannelBusService extends Service {
     this.ctx.rpc.register({
       method: "channels.postHumanMessage",
       inputSchema: z.object({
+        executionAttemptId: z.uuid().optional(),
+        expectedAgentId: z.string().min(1).optional(),
         threadId: z.string().min(1),
         body: z.string().min(1),
         authorName: z.string().optional(),

@@ -427,3 +427,13 @@ export async function withScratchIndex<T>(
     await cleanup(scratch.indexFile)
   }
 }
+
+/** Only a failed repository probe permits a shared-root fallback. */
+export function isNonGitError(error: unknown): boolean {
+  return (
+    error instanceof GitError &&
+    error.args[0] === "rev-parse" &&
+    error.args[1] === "--show-toplevel" &&
+    error.stderr.includes("not a git repository")
+  )
+}

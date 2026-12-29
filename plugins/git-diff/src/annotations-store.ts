@@ -12,6 +12,7 @@ export const annotationInputSchema = z.object({
 export const annotationSchema = annotationInputSchema
   .extend({
     id: z.string().min(1),
+    revision: z.number().int().positive().default(1),
     status: z.enum(["open", "sent", "resolved"]),
     resolutionNote: z.string().optional(),
     resolvedByAgentId: z.string().optional(),
@@ -19,11 +20,26 @@ export const annotationSchema = annotationInputSchema
     updatedAt: z.number(),
   })
   .refine((a) => a.startLine <= a.endLine)
+const annotations = annotationSchema.array()
+const mutationResult = z.union([
+  annotations,
+  z
+    .object({ conflict: z.literal(true), annotations })
+    .transform((result) => result.annotations),
+])
 export type Annotation = z.infer<typeof annotationSchema>
 type Input = z.infer<typeof annotationInputSchema>
 type Rpc = HephClientContext["rpc"]
 type Snapshot = readonly Annotation[]
 type Change = (notes: Snapshot) => Snapshot
+
+function identity(note: Annotation) {
+  return {
+    id: note.id,
+    expectedStatus: note.status,
+    expectedRevision: note.revision,
+  }
+}
 
 export function createAnnotationsStore(worktreePath: string, client: Rpc) {
   let confirmed: Snapshot = []
@@ -40,15 +56,38 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
 
   // Apply later optimistic edits over each daemon snapshot, including
   // refreshes that were already in flight when the user started editing.
-  function enqueue(method: string, params: object, change?: Change) {
+  function enqueue(
+    method: string,
+    params: object,
+    apply?: Change,
+    expected: Snapshot = [],
+  ) {
+    // A rejected optimistic edit can have the same revision as a remote
+    // edit. Only replay dependent actions against the text actually seen.
+    const matches = (snapshot: Snapshot) =>
+      expected.every((before) =>
+        snapshot.some(
+          (a) =>
+            a.id === before.id &&
+            a.revision === before.revision &&
+            a.status === before.status &&
+            a.body === before.body,
+        ),
+      )
+    const change =
+      apply &&
+      ((snapshot: Snapshot) => (matches(snapshot) ? apply(snapshot) : snapshot))
     if (change) pending.push(change)
     tail = tail.then(async () => {
       try {
-        const result = await client.call(`diff.annotations.${method}`, {
-          worktreePath,
-          ...params,
-        })
-        confirmed = annotationSchema.array().parse(result)
+        const result = matches(confirmed)
+          ? await client.call(`diff.annotations.${method}`, {
+              worktreePath,
+              ...params,
+            })
+          : await client.call("diff.annotations.list", { worktreePath })
+        // The daemon returns its locked snapshot on conflicts.
+        confirmed = mutationResult.parse(result)
         error = undefined
       } catch (cause) {
         error = cause instanceof Error ? cause.message : String(cause)
@@ -74,6 +113,7 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
           ? {
               ...a,
               status,
+              revision: a.revision + 1,
               body: body ?? a.body,
               updatedAt,
               resolutionNote: undefined,
@@ -106,27 +146,53 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
       enqueue("add", { ...fields, id }, (notes) => [...notes, note])
       return note
     },
-    update(id: string, body: string) {
+    update(id: string, body: string, before = notes.find((a) => a.id === id)) {
       const value = body.trim()
-      if (value)
-        enqueue("update", { id, body: value }, revise(id, "open", value))
+      if (value && before)
+        enqueue(
+          "update",
+          { ...identity(before), body: value },
+          revise(id, "open", value),
+          [before],
+        )
     },
     remove(id: string) {
-      enqueue("remove", { id }, (notes) => notes.filter((a) => a.id !== id))
+      const before = notes.find((a) => a.id === id)
+      if (before)
+        enqueue(
+          "remove",
+          identity(before),
+          (notes) => notes.filter((a) => a.id !== id),
+          [before],
+        )
     },
     setStatus(id: string, status: Annotation["status"]) {
-      enqueue("setStatus", { id, status }, revise(id, status))
+      const before = notes.find((a) => a.id === id)
+      if (before)
+        enqueue(
+          "setStatus",
+          { ...identity(before), status },
+          revise(id, status),
+          [before],
+        )
     },
-    markSent(ids: string[]) {
-      if (!ids.length) return
-      const sent = new Set(ids)
+    markSent(ids: string[], delivered: Snapshot = notes) {
+      const sent = delivered.filter(
+        (a) => a.status === "open" && ids.includes(a.id),
+      )
+      if (!sent.length) return
+      const revisions = Object.fromEntries(sent.map((a) => [a.id, a.revision]))
       const updatedAt = Date.now()
-      enqueue("markSent", { ids }, (notes) =>
-        notes.map((a) =>
-          sent.has(a.id) && a.status === "open"
-            ? { ...a, status: "sent", updatedAt }
-            : a,
-        ),
+      enqueue(
+        "markSent",
+        { ids: sent.map((a) => a.id), revisions },
+        (notes) =>
+          notes.map((a) =>
+            Object.hasOwn(revisions, a.id)
+              ? { ...a, status: "sent", revision: a.revision + 1, updatedAt }
+              : a,
+          ),
+        sent,
       )
     },
     clearResolved() {

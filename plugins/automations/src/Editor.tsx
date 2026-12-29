@@ -21,7 +21,7 @@ import { type AutomationTemplate, templates } from "./templates.js"
 import { type Translate, translate } from "./view.js"
 import "./editor.css"
 
-type Action = "run_thread" | "enqueue_todo"
+type Action = Automation["action"]
 type Preview = { valid: boolean; nextRunAt?: string | null; error?: string }
 const weekdays = "0 9 * * 1-5"
 
@@ -112,7 +112,7 @@ export function Editor({
   ctx: HephClientContext
   snapshot: ReadonlyWorkbenchSnapshot
   workspace: string
-  item?: Automation & { action?: Action }
+  item?: Automation
   template?: AutomationTemplate
   close: () => void
   saved: () => void

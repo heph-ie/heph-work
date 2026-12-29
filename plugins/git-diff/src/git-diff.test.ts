@@ -43,10 +43,17 @@ async function fixture() {
       },
     },
   } as unknown as HephHostContext)
-  const merge = (expectedSourceSha?: string, targetBranch?: string) =>
-    methods
-      .get("worktree.merge")
-      ?.handler({ worktreePath: child, expectedSourceSha, targetBranch })
+  const merge = (
+    expectedSourceSha?: string,
+    targetBranch?: string,
+    expectedTargetSha?: string,
+  ) =>
+    methods.get("worktree.merge")?.handler({
+      worktreePath: child,
+      expectedSourceSha,
+      targetBranch,
+      expectedTargetSha,
+    })
   return { main, child, runGit, sha, sourceSha, locks, merge }
 }
 
@@ -120,4 +127,61 @@ it("filters committed child blobs against the branch point and never stores over
   expect(diff).not.toContain("untracked")
   const oid = (await runGit(child, ["hash-object", "untracked"])).stdout.trim()
   await expect(runGit(child, ["cat-file", "-e", oid])).rejects.toThrow()
+})
+
+it.each(["source", "target"])(
+  "rejects a %s change while queued for the second lock",
+  async (side) => {
+    const { main, child, sha, sourceSha, locks, merge, runGit } =
+      await fixture()
+    const targetSha = await sha(main)
+    const release = await locks.acquire(main, "writer")
+    const acquire = vi.spyOn(locks, "acquire")
+    const pending = merge(sourceSha, "main", targetSha)
+    try {
+      await vi.waitFor(() =>
+        expect(acquire).toHaveBeenCalledWith(main, "worktree.merge"),
+      )
+      expect(locks.describe(child)).toBe("worktree.merge")
+      await runGit(side === "source" ? child : main, [
+        "commit",
+        "--allow-empty",
+        "-m",
+        "late",
+      ])
+    } finally {
+      release()
+    }
+    const response = await pending
+    expect(response).toMatchObject({
+      ok: false,
+      phase: `stale_${side}`,
+      staleReview: true,
+      code: "STALE_REVIEW",
+      actualSourceSha: await sha(child),
+      actualTargetSha: await sha(main),
+    })
+    expect(
+      (await runGit(main, ["log", "-1", "--format=%s"])).stdout.trim(),
+    ).toBe(side === "target" ? "late" : "base")
+  },
+)
+
+it("checks the named target and restores the original checkout on stale review", async () => {
+  const { main, sha, sourceSha, merge, runGit } = await fixture()
+  const base = await sha(main)
+  await runGit(main, ["commit", "--allow-empty", "-m", "advance main"])
+  expect(await merge(sourceSha, "release", await sha(main))).toMatchObject({
+    ok: false,
+    phase: "stale_target",
+    actualTargetSha: base,
+    checkoutRestored: true,
+  })
+  expect((await runGit(main, ["branch", "--show-current"])).stdout.trim()).toBe(
+    "main",
+  )
+  expect(await merge(sourceSha, "release", base)).toMatchObject({
+    ok: true,
+    integratedSha: sourceSha,
+  })
 })

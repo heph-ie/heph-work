@@ -44,7 +44,7 @@ const css = `
 type Draft = Pick<
   Annotation,
   "side" | "startLine" | "endLine" | "codeExcerpt" | "body"
-> & { id?: string }
+> & { original?: Annotation }
 function focusComment(input: HTMLTextAreaElement | null) {
   input?.focus()
 }
@@ -79,12 +79,13 @@ export default function RichDiff({
     return <span className="hgd-unavailable">{g.diffUnavailable}</span>
   function save() {
     if (!draft?.body.trim()) return
-    if (draft.id) store.update(draft.id, draft.body)
+    if (draft.original)
+      store.update(draft.original.id, draft.body, draft.original)
     else store.add({ ...draft, filePath: file.path })
     setDraft(null)
   }
   const rows: DiffLineAnnotation<Annotation | null>[] = notes
-    .filter((a) => a.id !== draft?.id)
+    .filter((a) => a.id !== draft?.original?.id)
     .map((a) => ({ side: a.side, lineNumber: a.endLine, metadata: a }))
   if (draft)
     rows.push({ side: draft.side, lineNumber: draft.endLine, metadata: null })
@@ -114,7 +115,8 @@ export default function RichDiff({
         },
         onLineNumberClick({ annotationSide: side, lineNumber, event }) {
           const added = side === "additions"
-          const extend = event.shiftKey && draft?.side === side && !draft.id
+          const extend =
+            event.shiftKey && draft?.side === side && !draft.original
           const startLine = extend
             ? Math.min(draft.startLine, lineNumber)
             : lineNumber
@@ -228,7 +230,7 @@ export default function RichDiff({
                 variant="ghost"
                 aria-label={g.edit}
                 title={g.edit}
-                onClick={() => setDraft(a)}
+                onClick={() => setDraft({ ...a, original: a })}
               >
                 <Pencil size={13} />
               </Button>

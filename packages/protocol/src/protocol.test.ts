@@ -1243,7 +1243,13 @@ describe("automation and unattended work contracts", () => {
       lastStatus: "skipped_precheck",
       nextRunAt: now,
     }
-    expect(AutomationSchema.parse(automation)).toEqual(automation)
+    expect(AutomationSchema.parse(automation)).toEqual({
+      ...automation,
+      action: "run_thread",
+    })
+    expect(
+      AutomationSchema.safeParse({ ...automation, action: "invalid" }).success,
+    ).toBe(false)
     for (const patch of [
       { scheduleKind: "hourly" },
       { isolation: "branch" },

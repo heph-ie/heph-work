@@ -1,8 +1,10 @@
 import type { AgentToolSpec, HephHostContext } from "@heph/plugin-sdk/host"
-import type {
-  Automation,
-  AutomationCreate,
-  AutomationRun,
+import {
+  type Automation,
+  AutomationActionSchema,
+  type AutomationCreate,
+  type AutomationRun,
+  type AutomationSummary,
 } from "@heph/protocol"
 import { z } from "zod/v4"
 import { nextRun } from "./schedule.js"
@@ -31,6 +33,7 @@ const toggle = byId.extend({ enabled: z.boolean() })
 const create = z
   .strictObject({
     name: text,
+    action: z.enum(AutomationActionSchema.options).default("run_thread"),
     prompt: z.string().min(1),
     agentProfileId: text,
     isolation: z.enum(["shared", "worktree"]),
@@ -80,9 +83,11 @@ function fields(raw: unknown, workspaceId: string): AutomationCreate {
   }
 }
 
-function describe(item: Automation) {
+function describe(item: Automation): AutomationSummary {
   return {
     id: item.id,
+    action: item.action,
+    updatedAt: item.updatedAt,
     name: item.name,
     scheduleKind: item.scheduleKind,
     cronExpression: item.cronExpr ?? null,
@@ -95,16 +100,12 @@ function describe(item: Automation) {
   }
 }
 
-export type AutomationTarget = Automation & {
-  action: "run_thread" | "enqueue_todo"
-}
-
 interface Operations {
   list(workspaceId: string): Promise<Automation[]>
-  get(id: string, workspaceId: string): Promise<AutomationTarget>
+  get(id: string, workspaceId: string): Promise<Automation>
   create(data: AutomationCreate): Promise<Automation>
-  toggle(target: AutomationTarget, enabled: boolean): Promise<Automation>
-  runNow(target: AutomationTarget): Promise<AutomationRun>
+  toggle(target: Automation, enabled: boolean): Promise<Automation>
+  runNow(target: Automation): Promise<AutomationRun>
 }
 
 // Keep direct SDK callers on the same validation and execution path.
@@ -160,6 +161,8 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
           ...(interval ? [`Interval: every ${interval} minutes`] : []),
           `Enabled: ${data.enabled}`,
           ...(next ? [`Next run: ${next}`] : []),
+          `Action: ${data.action}`,
+          "Revision: new",
           `Agent: ${data.agentProfileId}`,
           `Isolation: ${data.isolation}`,
           ...(data.precheckCmd ? [`precheckCommand: ${data.precheckCmd}`] : []),
@@ -209,7 +212,7 @@ export function registerAutomationTools(ctx: HephHostContext, ops: Operations) {
   })
 }
 
-function targetDetail(item: AutomationTarget) {
+function targetDetail(item: Automation) {
   return [
     `Revision: ${item.updatedAt}`,
     `Action: ${item.action}`,

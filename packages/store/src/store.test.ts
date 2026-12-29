@@ -1123,8 +1123,35 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 8,
+        user_version: 9,
       })
+      expect(
+        store.db.prepare("PRAGMA table_info(automations)").all(),
+      ).toContainEqual(
+        expect.objectContaining({
+          name: "action",
+          notnull: 1,
+          dflt_value: "'run_thread'",
+        }),
+      )
+      for (const table of ["work_todos", "automation_runs"]) {
+        expect(
+          store.db
+            .prepare(`PRAGMA table_info(${table})`)
+            .all()
+            .map((row) => row.name),
+        ).toEqual(
+          expect.arrayContaining([
+            "execution_attempt_id",
+            "execution_phase",
+            "execution_message_id",
+            "execution_agent_id",
+            "execution_turn_id",
+            "thread_id",
+            "worktree_id",
+          ]),
+        )
+      }
       expect(store.db.prepare("PRAGMA foreign_keys").get()).toEqual({
         foreign_keys: 1,
       })
@@ -1828,7 +1855,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 8,
+        user_version: 9,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
@@ -2993,13 +3020,15 @@ describe("v7 automation persistence", () => {
   })
 
   it("backfills v7 cards with and without an agent", () => {
-    const { store, todo } = fixture()
+    const { store, todo, automation } = fixture()
     const assigned = store.todos.create(todo)
     const unassigned = store.todos.create({
       ...todo,
       agentProfileId: undefined,
     })
     store.db.exec(`
+      ALTER TABLE automations DROP COLUMN action;
+      ALTER TABLE automation_runs DROP COLUMN worktree_id;
       DROP TABLE work_todo_notes;
       DROP INDEX idx_work_todos_assignee;
       ALTER TABLE work_todos DROP COLUMN assignee_kind;
@@ -3009,7 +3038,21 @@ describe("v7 automation persistence", () => {
       ALTER TABLE work_todos DROP COLUMN source_thread_id;
       PRAGMA user_version = 7;
     `)
+    for (const table of ["work_todos", "automation_runs"]) {
+      for (const field of [
+        "attempt_id",
+        "phase",
+        "message_id",
+        "agent_id",
+        "turn_id",
+      ])
+        store.db.exec(`ALTER TABLE ${table} DROP COLUMN execution_${field}`)
+    }
     runMigrations(store.db)
+    expect(store.automations.get(automation.id)?.action).toBe("run_thread")
+    expect(() =>
+      store.db.exec("UPDATE automations SET action = 'unknown'"),
+    ).toThrow(/CHECK/)
     expect(store.todos.list({ assigneeKind: "agent" })).toEqual([assigned])
     expect(store.todos.list({ assigneeKind: "unassigned" })).toEqual([
       unassigned,
@@ -3110,6 +3153,33 @@ describe("v7 automation persistence", () => {
     expect(store.todos.list()).toEqual([])
     expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
   })
+
+  it.each([{ assigneeKind: "human" }, { isolation: "shared" }] as const)(
+    "drops execution bindings on %o and keeps the source",
+    (patch) => {
+      const { store, todo, ch, ws } = fixture()
+      const thread = store.threads.create({
+        workspaceId: ws.id,
+        channelId: ch.id,
+      })
+      const task = store.todos.create({ ...todo, sourceThreadId: thread.id })
+      const binding = {
+        channelId: ch.id,
+        threadId: thread.id,
+        executionAgentId: todo.agentProfileId,
+        executionMessageId: "message",
+        executionTurnId: "turn",
+        executionAttemptId: "attempt",
+      }
+      store.todos.update(task.id, { ...binding, status: "review" })
+      expect(store.todos.get(task.id)).toMatchObject(binding)
+      store.todos.update(task.id, patch)
+      const stored = store.todos.get(task.id)
+      expect(stored?.sourceThreadId).toBe(thread.id)
+      for (const key of Object.keys(binding))
+        expect(stored).not.toHaveProperty(key)
+    },
+  )
 
   it("clears stale agent references when transferring ownership", () => {
     const { store, todo } = fixture()

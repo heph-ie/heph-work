@@ -22,7 +22,9 @@ const text = z.string().min(1)
 const timestamp = z.iso.datetime({ offset: true })
 const generated = { id: text, createdAt: timestamp, updatedAt: timestamp }
 
+export const AutomationActionSchema = z.enum(["run_thread", "enqueue_todo"])
 export const AutomationCreateSchema = z.strictObject({
+  action: AutomationActionSchema.default("run_thread"),
   workspaceId: text,
   name: text,
   prompt: text,
@@ -37,14 +39,32 @@ export const AutomationCreateSchema = z.strictObject({
   lastRunAt: timestamp.optional(),
   lastStatus: AutomationRunStatusSchema.optional(),
 })
-export type AutomationCreate = z.infer<typeof AutomationCreateSchema>
+export type AutomationCreate = z.input<typeof AutomationCreateSchema>
 export const AutomationSchema = AutomationCreateSchema.extend(generated)
 export type Automation = z.infer<typeof AutomationSchema>
+// Agent-facing projection excludes prompts and executable prechecks.
+export type AutomationSummary = Pick<
+  Automation,
+  | "id"
+  | "name"
+  | "action"
+  | "isolation"
+  | "agentProfileId"
+  | "updatedAt"
+  | "scheduleKind"
+  | "enabled"
+> & {
+  cronExpression: string | null
+  intervalMinutes: number | null
+  lastStatus: AutomationRunStatus | null
+  nextRunAt: string | null
+}
 export const AutomationPatchSchema = AutomationCreateSchema.omit({
   workspaceId: true,
 })
   .partial()
   .extend({
+    action: AutomationActionSchema.optional(),
     cronExpr: text.nullish(),
     timezone: text.nullish(),
     precheckCmd: text.nullish(),
@@ -54,7 +74,22 @@ export const AutomationPatchSchema = AutomationCreateSchema.omit({
   })
 export type AutomationPatch = z.infer<typeof AutomationPatchSchema>
 
+export const ExecutionPhaseSchema = z.enum([
+  "provisioning",
+  "dispatching",
+  "running",
+])
+const executionFields = {
+  executionAttemptId: text.optional(),
+  executionPhase: ExecutionPhaseSchema.optional(),
+  executionAgentId: text.optional(),
+  executionMessageId: text.optional(),
+  executionTurnId: text.optional(),
+}
+
 export const AutomationRunCreateSchema = z.strictObject({
+  ...executionFields,
+  worktreeId: text.optional(),
   automationId: text,
   workspaceId: text,
   channelId: text.optional(),
@@ -124,6 +159,7 @@ export const WorkTodoNoteSchema = WorkTodoNoteCreateSchema.extend({
 export type WorkTodoNote = z.infer<typeof WorkTodoNoteSchema>
 
 export const WorkTodoCreateSchema = z.strictObject({
+  ...executionFields,
   workspaceId: text,
   title: z.string().trim().min(1),
   prompt: z.string().default(""),
@@ -150,6 +186,11 @@ export const WorkTodoPatchSchema = WorkTodoCreateSchema.omit({
 })
   .partial()
   .extend({
+    executionAttemptId: text.nullish(),
+    executionAgentId: text.nullish(),
+    executionPhase: ExecutionPhaseSchema.nullish(),
+    executionMessageId: text.nullish(),
+    executionTurnId: text.nullish(),
     // Zod applies defaults even inside optional fields. Patches must stay sparse.
     prompt: z.string().optional(),
     assigneeKind: WorkTodoAssigneeKindSchema.optional(),
@@ -165,3 +206,29 @@ export const WorkTodoPatchSchema = WorkTodoCreateSchema.omit({
     completedAt: timestamp.nullish(),
   })
 export type WorkTodoPatch = z.infer<typeof WorkTodoPatchSchema>
+
+// Re-routing a card invalidates its execution destination, never its provenance.
+export function workTodoBindingPatch(
+  task: WorkTodo,
+  patch: WorkTodoPatch,
+): WorkTodoPatch {
+  if (
+    (patch.agentProfileId !== undefined &&
+      (patch.agentProfileId ?? undefined) !== task.agentProfileId) ||
+    (patch.assigneeKind !== undefined &&
+      patch.assigneeKind !== task.assigneeKind) ||
+    (patch.isolation !== undefined && patch.isolation !== task.isolation)
+  )
+    return {
+      ...patch,
+      channelId: null,
+      threadId: null,
+      worktreeId: null,
+      executionAttemptId: null,
+      executionAgentId: null,
+      executionPhase: null,
+      executionMessageId: null,
+      executionTurnId: null,
+    }
+  return patch
+}

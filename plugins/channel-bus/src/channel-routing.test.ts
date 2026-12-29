@@ -562,7 +562,15 @@ describe("@core/channel-bus routing & quoted history", () => {
 
     expect(r1.message.sequence).toBe(1)
     expect(r2.message.sequence).toBe(2)
-    expect(r2.queued).toBe(true)
+    expect(r1).toMatchObject({
+      outcome: "dispatched",
+      messageId: r1.message.id,
+    })
+    expect(r2).toMatchObject({
+      outcome: "queued",
+      messageId: r2.message.id,
+      queued: true,
+    })
     expect(r1.dispatchedTurns[0].id).not.toBe(
       rig.store.turns.listByThread(rig.thread.id).at(-1)?.id,
     )
@@ -1475,7 +1483,26 @@ it("drops consumed and unread steering when the last turn exits", async () => {
     if (!turn) throw new Error("missing running turn")
     expect(engine.takeSteeringSnapshot(threadId, turn.id).notes).toEqual([])
     if (body === "first") {
-      await engine.postHumanMessage({ threadId, body: "read" })
+      const executionAttemptId = crypto.randomUUID()
+      await expect(
+        engine.postHumanMessage({
+          threadId,
+          body: "wrong",
+          expectedAgentId: "other",
+        }),
+      ).rejects.toThrow("Execution agent changed")
+      const reply = await engine.postHumanMessage({
+        threadId,
+        body: "read",
+        executionAttemptId,
+        expectedAgentId: turn.agentProfileId,
+      })
+      expect(reply).toMatchObject({
+        outcome: "steered",
+        turnId: turn.id,
+        messageId: executionAttemptId,
+        message: { id: executionAttemptId, sequence: 2 },
+      })
       expect(engine.takeSteeringSnapshot(threadId, turn.id).notes).toHaveLength(
         1,
       )

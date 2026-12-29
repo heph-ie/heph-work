@@ -1335,19 +1335,83 @@ function pluginFixture(
 }
 
 describe("bundled profile assembly", () => {
-  async function startBundled(profile: "desktop" | "web" | "headless") {
+  async function startBundled(
+    profile: "desktop" | "web" | "headless",
+    dbPath = ":memory:",
+  ) {
     const homeDir = tmpDir("profile-home-")
     const profilesDir = defaultProfilesDir()
     return startTestDaemon({
       profile,
       profilesDir,
       homeDir,
+      dbPath,
       baselinePlugins: Object.fromEntries(
         CORE_PLUGIN_IDS.map((id) => [id, { enabled: true }]),
       ),
       ...(await resolveEnabledPlugins(homeDir, profile, profilesDir)),
     })
   }
+
+  it("settles interrupted SQLite claims without replaying their prompts on boot", async () => {
+    const dbPath = path.join(tmpDir("launch-recovery-"), "store.db")
+    const seed = openStore(dbPath)
+    const claims = (["provisioning", "dispatching", "running"] as const).map(
+      (executionPhase, i) => {
+        const { workspaceId, threadId } = createGraph(seed, `/tmp/demo-${i}`)
+        const agentProfileId = seed.agents.listByWorkspace(workspaceId)[0].id
+        const common = {
+          workspaceId,
+          agentProfileId,
+          isolation: "shared" as const,
+          prompt: "inspect",
+        }
+        const item = seed.automations.create({
+          ...common,
+          name: "inspect",
+          scheduleKind: "manual",
+          enabled: true,
+          action: "enqueue_todo",
+        })
+        const binding = {
+          threadId,
+          executionPhase,
+          executionAgentId: agentProfileId,
+          status: "running" as const,
+        }
+        const runId = crypto.randomUUID()
+        const run = seed.automationRuns.create({
+          ...binding,
+          workspaceId,
+          automationId: item.id,
+          trigger: "manual",
+          executionAttemptId: runId,
+          executionMessageId: runId,
+        })
+        const todo = seed.todos.create({
+          ...common,
+          title: "inspect",
+          priority: "normal",
+          status: "backlog",
+        })
+        const todoId = crypto.randomUUID()
+        seed.todos.update(todo.id, {
+          ...binding,
+          executionAttemptId: todoId,
+          executionMessageId: todoId,
+        })
+        return { run, todo, threadId, item }
+      },
+    )
+    seed.db.close()
+    const { store } = await startBundled("web", dbPath)
+    for (const { run, todo, threadId, item } of claims) {
+      expect(store.automationRuns.get(run.id)?.status).toBe("failed")
+      expect(store.todos.get(todo.id)?.status).toBe("failed")
+      expect(store.turns.listByThread(threadId)).toEqual([])
+      expect(store.automations.get(item.id)?.action).toBe("enqueue_todo")
+    }
+  })
 
   it("lists bundled metadata even when disabled at startup", async () => {
     const homeDir = tmpDir("profile-home-")

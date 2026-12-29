@@ -157,7 +157,11 @@ describe("Git delivery", () => {
     tmpFile(repo, ".gitignore", "dist/\n")
     tmpFile(repo, "dist/bundle.js", "ignored")
     tmpFile(repo, "big.bin", Buffer.alloc(5 * 1024 * 1024, 7))
-    const diff = await call("diff")
+    const { diff, headSha } = (await call("diff")) as {
+      diff: string
+      headSha: string
+    }
+    expect(headSha).toBe((await git(repo, ["rev-parse", "HEAD"])).trim())
     expect(diff).toContain("@@")
     expect(diff).toContain("b/src/app.ts")
     expect(diff).toContain("b/notes/new.ts")
@@ -181,8 +185,18 @@ describe("Git delivery", () => {
     })
     tmpFile(worktreePath, "added", "content")
     await call("commit", { worktreePath, message: "child", stageAll: true })
-    expect(await call("diff", { worktreePath })).toContain("b/added")
-    expect(await call("diff", { worktreePath, baseRef: "HEAD" })).toBe("")
+    await git(repo, ["commit", "--allow-empty", "-m", "advance main"])
+    const headSha = (await git(worktreePath, ["rev-parse", "HEAD"])).trim()
+    const targetSha = (await git(repo, ["rev-parse", "HEAD"])).trim()
+    expect(await call("diff", { worktreePath })).toMatchObject({
+      diff: expect.stringContaining("b/added"),
+      headSha,
+      targetBranch: "main",
+      targetSha,
+    })
+    expect(await call("diff", { worktreePath, baseRef: "HEAD" })).toMatchObject(
+      { diff: "", headSha, targetSha },
+    )
   })
   it("reports both sides of the index and discards only selected edits", async () => {
     const { repo, root, call } = await delivery()
@@ -320,7 +334,7 @@ describe("Git delivery", () => {
     const prevTmp = process.env.TMPDIR
     process.env.TMPDIR = missingTmp
     try {
-      const diff = (await call("diff")) as string
+      const { diff } = (await call("diff")) as { diff: string }
       expect(diff).toContain("+updated")
     } finally {
       if (prevTmp === undefined) delete process.env.TMPDIR
@@ -386,6 +400,7 @@ describe("Diff annotations", () => {
       {
         ...comment,
         id: expect.any(String),
+        revision: 1,
         status: "open",
         createdAt: expect.any(Number),
         updatedAt: expect.any(Number),
@@ -400,6 +415,93 @@ describe("Diff annotations", () => {
       call("update", { id: saved[0].id, body: " " }),
     ).rejects.toThrow()
     expect(await call("list")).toEqual(saved)
+  })
+
+  it("rejects stale sends atomically and checks revision and status on edits", async () => {
+    const { call } = review()
+    await call("add", { ...comment, id: "a" })
+    await call("add", { ...comment, id: "b" })
+    const edited = await call("update", {
+      id: "b",
+      body: "new",
+      expectedRevision: 1,
+      expectedStatus: "open",
+    })
+    expect(edited[1]).toMatchObject({ revision: 2, status: "open" })
+    const conflict = { conflict: true, annotations: edited }
+    expect(
+      await call("markSent", { ids: ["a", "b"], revisions: { a: 1, b: 1 } }),
+    ).toEqual(conflict)
+    expect(
+      await call("markSent", { ids: ["a", "b"], revisions: { a: 1 } }),
+    ).toEqual(conflict)
+    expect(
+      await call("update", { id: "b", body: "lost", expectedRevision: 1 }),
+    ).toEqual(conflict)
+    expect(
+      await call("setStatus", {
+        id: "b",
+        status: "resolved",
+        expectedRevision: 2,
+        expectedStatus: "sent",
+      }),
+    ).toEqual(conflict)
+    expect(await call("list")).toEqual(edited)
+    const sent = await call("markSent", {
+      ids: ["a", "b"],
+      revisions: { a: 1, b: 2 },
+    })
+    expect(sent).toMatchObject([
+      { status: "sent", revision: 2 },
+      { status: "sent", revision: 3 },
+    ])
+    expect(await call("markSent", { ids: ["b"], revisions: { b: 3 } })).toEqual(
+      { conflict: true, annotations: sent },
+    )
+    expect(
+      await call("setStatus", {
+        id: "b",
+        status: "open",
+        expectedRevision: 3,
+        expectedStatus: "sent",
+      }),
+    ).toMatchObject([{}, { revision: 4, status: "open" }])
+  })
+
+  it("preserves the first resolver's attribution across competing resolutions", async () => {
+    const { call, invoke } = review()
+    const [{ id }] = await call("add", comment)
+    const resolve = "diff_resolve_annotation"
+    await call("update", { id, body: "changed" })
+    expect(await invoke(resolve, { id, expectedRevision: 1 })).toMatchObject({
+      conflict: true,
+    })
+    const results = await Promise.all(
+      ["one", "two"].map((agentProfileId) =>
+        invoke(
+          resolve,
+          {
+            id,
+            expectedRevision: 2,
+            expectedStatus: "open",
+            resolutionNote: agentProfileId,
+          },
+          { agentProfileId },
+        ),
+      ),
+    )
+    const [winner] = await call("list")
+    expect(winner).toMatchObject({
+      revision: 3,
+      status: "resolved",
+      resolutionNote: winner.resolvedByAgentId,
+    })
+    expect(results).toContainEqual(winner)
+    expect(results).toContainEqual(expect.objectContaining({ conflict: true }))
+    expect(
+      await invoke(resolve, { id }, { agentProfileId: "third" }),
+    ).toMatchObject({ conflict: true })
+    expect(await call("list")).toEqual([winner])
   })
 
   it("marks only open notes sent, reopens edits and clears selectively", async () => {

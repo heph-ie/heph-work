@@ -1,0 +1,139 @@
+import type {
+  AutomationIsolation,
+  PermissionPolicy,
+  PostHumanMessageResult,
+} from "@heph/protocol"
+import { z } from "zod"
+import type { HephHostContext } from "./host.js"
+
+const entity = z.object({ id: z.string().min(1) })
+const root = z.object({ rootPath: z.string().min(1) })
+
+export async function workspaceRoot(ctx: HephHostContext, workspaceId: string) {
+  return root.parse(
+    await ctx.rpc.dispatch("workspace.resolveRoot", { workspaceId }),
+  ).rootPath
+}
+
+interface ExecutionRequest {
+  attemptId: string
+  agentProfileId: string
+  body: string
+  signal: AbortSignal
+}
+
+export type ExecutionPost = Pick<
+  PostHumanMessageResult,
+  "messageId" | "turnId" | "outcome"
+>
+
+export async function postExecutionMessage(
+  ctx: HephHostContext,
+  input: ExecutionRequest & { threadId: string },
+): Promise<ExecutionPost> {
+  input.signal.throwIfAborted()
+  const result = (await ctx.rpc.dispatch("channels.postHumanMessage", {
+    threadId: input.threadId,
+    body: input.body,
+    expectedAgentId: input.agentProfileId,
+    executionAttemptId: input.attemptId,
+  })) as PostHumanMessageResult
+  const { outcome, messageId } = result
+  const turnId = result.turnId ?? result.dispatchedTurns?.[0]?.id
+  if (
+    messageId !== input.attemptId ||
+    !(
+      outcome === "queued" ||
+      ((outcome === "steered" || outcome === "dispatched") && turnId)
+    )
+  )
+    throw new Error("No agent turn was dispatched for this attempt")
+  return { outcome, messageId, turnId }
+}
+
+interface LaunchIds {
+  channelId: string
+  threadId: string
+  worktreeId?: string
+  note?: string
+}
+
+interface LaunchRequest extends ExecutionRequest {
+  workspaceId: string
+  title: string
+  isolation: AutomationIsolation
+  permissionPolicyCeiling?: PermissionPolicy
+  record(ids: LaunchIds): Promise<void>
+  isNonGitError(error: unknown): boolean
+}
+
+/** Resources belong to this invocation until dispatch. Never tear down a live turn. */
+export async function launchIsolatedExecution(
+  ctx: HephHostContext,
+  input: LaunchRequest,
+) {
+  const { workspaceId, title, agentProfileId, signal } = input
+  const owned: [string, Record<string, string>][] = []
+  async function create(kind: string, params: object) {
+    signal.throwIfAborted()
+    const { id } = entity.parse(
+      await ctx.rpc.dispatch(`${kind}.create`, params),
+    )
+    owned.unshift([
+      kind === "worktree" ? "worktree.remove" : `${kind}.delete`,
+      { [`${kind}Id`]: id },
+    ])
+    return id
+  }
+  try {
+    const channelId = await create("channel", {
+      workspaceId,
+      kind: "dm",
+      name: title,
+      leadAgentId: agentProfileId,
+      memberAgentIds: [agentProfileId],
+    })
+    const threadId = await create("thread", {
+      workspaceId,
+      channelId,
+      title,
+      activeAgentProfileId: agentProfileId,
+      permissionPolicyCeiling: input.permissionPolicyCeiling,
+    })
+    const ids: LaunchIds = { channelId, threadId }
+    signal.throwIfAborted()
+    if (input.isolation === "worktree") {
+      const repoPath = await workspaceRoot(ctx, workspaceId)
+      try {
+        ids.worktreeId = await create("worktree", {
+          workspaceId,
+          repoPath,
+          threadId,
+        })
+      } catch (error) {
+        if (!input.isNonGitError(error)) throw error
+        ids.note = "Non-Git workspace. Running in the shared workspace root."
+      }
+    }
+    signal.throwIfAborted()
+    await input.record(ids)
+    signal.throwIfAborted()
+    // The RPC may stay open for the lifetime of the ACP turn.
+    return { posted: postExecutionMessage(ctx, { ...input, threadId }) }
+  } catch (error) {
+    const failures: unknown[] = []
+    for (const [method, params] of owned) {
+      try {
+        await ctx.rpc.dispatch(method, params)
+      } catch (failure) {
+        failures.push(failure)
+      }
+    }
+    if (failures.length)
+      throw new AggregateError(
+        [error, ...failures],
+        `${String(error)} (launch cleanup failed)`,
+      )
+    throw error
+  }
+}

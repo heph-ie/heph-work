@@ -23,6 +23,7 @@ import {
   GitError,
   getGitStatus,
   gitDiagnostic,
+  isNonGitError,
   openVerifiedRegularFile,
   parsePorcelainStatusV2,
   readVerifiedRegularFile,
@@ -331,4 +332,14 @@ it("updates a changed gitlink without descending into the nested worktree", asyn
       `160000 ${oid} 0\tnested\n`,
     )
   })
+})
+
+it("classifies only an explicit non-repository probe failure", () => {
+  const probe = ["rev-parse", "--show-toplevel"]
+  const failure = (args: string[], stderr = "fatal: not a git repository") =>
+    new GitError("failed", args, stderr, "")
+  expect(isNonGitError(failure(probe))).toBe(true)
+  expect(isNonGitError(failure(["checkout"]))).toBe(false)
+  expect(isNonGitError(failure(probe, "permission denied"))).toBe(false)
+  expect(isNonGitError(new Error("not a git repository"))).toBe(false)
 })

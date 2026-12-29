@@ -689,6 +689,14 @@ function summarize(diff: string) {
   return { files, additions, deletions }
 }
 
+interface DiffSnapshot {
+  diff: string
+  headSha?: string
+  sourceSha?: string
+  targetBranch?: string
+  targetSha?: string
+}
+
 function Delivery({
   item,
   view: { ctx, t, pending },
@@ -698,7 +706,6 @@ function Delivery({
   worktreeId: string
   close: () => void
 }) {
-  const [confirming, setConfirming] = useState(false)
   const [merging, setMerging] = useState(false)
   const [failure, setFailure] = useState("")
   const { data, error, refresh } = useLive(
@@ -711,26 +718,48 @@ function Delivery({
         activeTurns: number
       }>("worktree.status", { worktreeId })
       if (!status.isGit) return null
-      const diff = await ctx.rpc.call<string>("worktree.diff", {
-        worktreePath: status.path,
-      })
-      return { ...status, ...summarize(diff) }
+      const response = await ctx.rpc.call<string | DiffSnapshot>(
+        "worktree.diff",
+        {
+          worktreePath: status.path,
+        },
+      )
+      const { diff, headSha, sourceSha, targetBranch, targetSha } =
+        typeof response === "string" ? { diff: response } : response
+      return {
+        ...status,
+        ...summarize(diff),
+        mergeParams: {
+          worktreePath: status.path,
+          expectedSourceSha: headSha ?? sourceSha,
+          targetBranch,
+          expectedTargetSha: targetSha,
+        },
+      }
     }, [ctx, worktreeId]),
   )
+  // Polling may update availability, but cannot change an open confirmation.
+  const [confirming, setConfirming] = useState<typeof data>()
   if (error) return <p role="alert">{error}</p>
   if (!data)
     return data === null ? (
       <span>{t("Worktree unavailable", "工作树不可用")}</span>
     ) : null
-  const worktreePath = data.path
+  const review = confirming ?? data
+  const worktreePath = review.path
+  const stale = t(
+    "The repository changed. Review the refreshed diff before merging.",
+    "仓库已变更。请重新查看刷新后的差异再合并。",
+  )
   const blocked =
     pending ||
     merging ||
+    data.path !== worktreePath ||
     data.dirty ||
     data.activeTurns > 0 ||
     (item.assigneeKind === "agent" && item.status === "running")
   async function merge() {
-    if (blocked) return
+    if (blocked || !confirming) return
     setFailure("")
     setMerging(true)
     try {
@@ -738,19 +767,26 @@ function Delivery({
         ok: boolean
         error?: string
         conflicts?: string[]
-      }>("worktree.merge", { worktreePath })
+        staleReview?: boolean
+        code?: string
+        message?: string
+      }>("worktree.merge", confirming.mergeParams)
       if (!result.ok) {
+        if (result.staleReview || result.code === "STALE_REVIEW") {
+          setFailure(stale)
+          return
+        }
         const conflicts = result.conflicts?.join(", ")
         setFailure(
           conflicts
             ? t(`Merge conflicts in ${conflicts}`, `合并冲突文件：${conflicts}`)
-            : result.error || t("Merge failed", "合并失败"),
+            : result.message || result.error || t("Merge failed", "合并失败"),
         )
       } else ctx.toast.show({ tone: "done", title: t("Merged", "已合并") })
     } catch (e) {
       setFailure(String(e))
     } finally {
-      setConfirming(false)
+      setConfirming(undefined)
       setMerging(false)
       refresh()
     }
@@ -759,10 +795,10 @@ function Delivery({
     <>
       <div className="htd-facts">
         <span className="htd-stats">
-          +{data.additions} / -{data.deletions} ·{" "}
+          +{review.additions} / -{review.deletions} ·{" "}
           {t(
-            `${data.files} ${data.files === 1 ? "file" : "files"}`,
-            `${data.files} 个文件`,
+            `${review.files} ${review.files === 1 ? "file" : "files"}`,
+            `${review.files} 个文件`,
           )}
         </span>
         <Button
@@ -784,15 +820,15 @@ function Delivery({
           <>
             <span>
               {t(
-                `Merge ${data.branch} into the current project branch?`,
-                `将 ${data.branch} 合入项目当前分支？`,
+                `Merge ${review.branch} into ${review.mergeParams.targetBranch ?? "the current project branch"}?`,
+                `将 ${review.branch} 合入${review.mergeParams.targetBranch ?? "项目当前分支"}？`,
               )}
             </span>
             <Button
               size="sm"
               variant="ghost"
               disabled={merging}
-              onClick={() => setConfirming(false)}
+              onClick={() => setConfirming(undefined)}
             >
               {t("Cancel", "取消")}
             </Button>
@@ -812,7 +848,7 @@ function Delivery({
             disabled={blocked}
             onClick={() => {
               setFailure("")
-              setConfirming(true)
+              setConfirming(data)
             }}
           >
             {t("Merge", "合并")}

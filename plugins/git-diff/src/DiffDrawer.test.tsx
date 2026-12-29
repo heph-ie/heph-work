@@ -76,16 +76,20 @@ function setup(changes: Partial<typeof status> = {}, git = true, patch = diff) {
       case "diff.annotations.add":
         notes = [
           ...notes,
-          { ...input, status: "open", createdAt: 1, updatedAt: 1 },
+          { ...input, revision: 1, status: "open", createdAt: 1, updatedAt: 1 },
         ]
         return notes
       case "diff.annotations.update":
       case "diff.annotations.setStatus":
-        notes = notes.map((a) => (a.id === input.id ? { ...a, ...input } : a))
+        notes = notes.map((a) =>
+          a.id === input.id ? { ...a, ...input, revision: a.revision + 1 } : a,
+        )
         return notes
       case "diff.annotations.markSent":
         notes = notes.map((a) =>
-          input.ids.includes(a.id) ? { ...a, status: "sent" } : a,
+          input.ids.includes(a.id)
+            ? { ...a, status: "sent", revision: a.revision + 1 }
+            : a,
         )
         return notes
       case "diff.annotations.remove":
@@ -100,7 +104,7 @@ function setup(changes: Partial<typeof status> = {}, git = true, patch = diff) {
         if (!git) throw new Error("no git")
         return { ...status, ...changes }
       case "worktree.diff":
-        return patch
+        return { diff: patch, headSha: "abc" }
       default:
         return { ok: true }
     }
@@ -346,6 +350,7 @@ it.each([
         codeExcerpt: "+added",
         body: "Check the boundary",
         status: "sent",
+        revision: 1,
         createdAt: 1,
         updatedAt: 1,
       },
@@ -468,6 +473,54 @@ it("inserts then sends unresolved notes across files and keeps sent cards", asyn
   click("Clear all comments")
   expect(screen.queryByText("Sent")).toBeNull()
 })
+it("keeps a refreshed revision open even if its body matches a pending delivery", async () => {
+  drawer()
+  await line(42)
+  typeNote("same text")
+  click("Save comment")
+  await waitFor(() => expect(notes).toHaveLength(1))
+  const store = annotationsFor(worktreePath, ctx.rpc)
+  invoke.mockImplementationOnce(async () => {
+    notes = [{ ...notes[0], revision: 3 }]
+    await store.refresh()
+    return { attached: true, submitted: true }
+  })
+  await act(async () => {
+    click("Send 1")
+  })
+  expect(store.getSnapshot()[0]).toMatchObject({ status: "open", revision: 3 })
+  expect(call).not.toHaveBeenCalledWith(
+    "diff.annotations.markSent",
+    expect.anything(),
+  )
+})
+
+it("uses the delivered revision and restores a concurrent edit on send conflict", async () => {
+  const rpc = call.getMockImplementation()
+  call.mockImplementation(async (method, params) => {
+    if (method === "diff.annotations.markSent")
+      return { conflict: true, annotations: notes }
+    return rpc?.(method, params)
+  })
+  drawer()
+  await line(42)
+  typeNote("original")
+  click("Save comment")
+  await waitFor(() => expect(notes).toHaveLength(1))
+  invoke.mockImplementationOnce(async () => {
+    notes = [{ ...notes[0], body: "new text", revision: 2 }]
+    return { attached: true, submitted: true }
+  })
+  click("Send 1")
+  expect(await screen.findByText("new text")).toBeTruthy()
+  expect(call).toHaveBeenCalledWith("diff.annotations.markSent", {
+    worktreePath,
+    ids: [notes[0].id],
+    revisions: { [notes[0].id]: 1 },
+  })
+  expect(screen.queryByText("Sent")).toBeNull()
+})
+
 it("falls back to draft insertion when attachment is unavailable", async () => {
   render(
     <DiffDrawer

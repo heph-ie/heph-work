@@ -38,6 +38,7 @@ import {
   type WorkTodoPatch,
   WorkTodoPatchSchema,
   WorkTodoSchema,
+  workTodoBindingPatch,
 } from "@heph/protocol"
 import type { EffectLane, EffectWorkerPool } from "./effect-worker.js"
 import {
@@ -677,6 +678,7 @@ export class MessagesRepo {
   constructor(private readonly store: HephStore) {}
 
   append(input: {
+    executionAttemptId?: string
     threadId: string
     authorType: Message["authorType"]
     authorLabel: string
@@ -1417,6 +1419,8 @@ abstract class AutomationTable<
       const previous = id === undefined ? undefined : this.get(id)
       if (id !== undefined && !previous)
         throw new Error(`${this.table} not found: ${id}`)
+      if (previous && "assigneeKind" in previous)
+        values = workTodoBindingPatch(previous, values)
       const data: ReadRow = { ...previous, id: id ?? randomUUID() }
       for (const [key, value] of Object.entries(values)) {
         if (value === null) delete data[key]

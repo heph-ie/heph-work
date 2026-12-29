@@ -13,14 +13,19 @@ import {
 
 const text = z.string().trim().min(1)
 const target = z.object({ worktreePath: z.string().min(1) })
-const byId = target.extend({ id: text })
+
 const status = z.enum(["open", "sent", "resolved"])
+const revision = z.number().int().positive().safe()
+const guard = z.object({
+  id: text,
+  expectedRevision: revision.optional(),
+  expectedStatus: status.optional(),
+})
+const byId = target.merge(guard)
 const listInput = z
   .object({ status: status.or(z.literal("all")).optional() })
   .strict()
-const resolveInput = z
-  .object({ id: text, resolutionNote: text.optional() })
-  .strict()
+const resolveInput = guard.extend({ resolutionNote: text.optional() }).strict()
 
 function findNote(notes: Annotation[], id: string) {
   const note = notes.find((item) => item.id === id)
@@ -28,20 +33,55 @@ function findNote(notes: Annotation[], id: string) {
   return note
 }
 
-function setStatus(
-  note: Annotation,
-  next: Annotation["status"],
-  resolutionNote?: string,
-  resolvedByAgentId?: string,
-) {
-  note.status = next
-  note.updatedAt = Date.now()
-  delete note.resolutionNote
-  delete note.resolvedByAgentId
-  if (next === "resolved") {
-    if (resolutionNote) note.resolutionNote = resolutionNote
-    if (resolvedByAgentId) note.resolvedByAgentId = resolvedByAgentId
+type Conflict = { conflict: true; annotations: Annotation[] }
+type Result = Annotation[] | Conflict
+
+// Called only inside mutate. Check the entire batch before changing any note.
+function transition(
+  notes: Annotation[],
+  targets: z.infer<typeof guard>[],
+  change: {
+    status: Annotation["status"] | "remove"
+    body?: string
+    resolutionNote?: string
+    resolvedByAgentId?: string
+    agentResolve?: boolean
+  },
+): Result {
+  const selected = new Set<Annotation>()
+  const byId = new Map(notes.map((note) => [note.id, note]))
+  for (const { id, expectedRevision, expectedStatus } of targets) {
+    const note = byId.get(id)
+    if (
+      (expectedRevision !== undefined && note?.revision !== expectedRevision) ||
+      (expectedStatus !== undefined && note?.status !== expectedStatus) ||
+      (change.agentResolve && note?.status === "resolved")
+    ) {
+      return { conflict: true, annotations: notes }
+    }
+    if (!note) {
+      if (change.status === "remove") continue
+      throw new Error(`Annotation not found: ${id}`)
+    }
+    selected.add(note)
   }
+  if (change.status === "remove")
+    return notes.filter((note) => !selected.has(note))
+  const now = Date.now()
+  for (const note of selected) {
+    note.revision++
+    note.status = change.status
+    note.updatedAt = now
+    if (change.body !== undefined) note.body = change.body
+    delete note.resolutionNote
+    delete note.resolvedByAgentId
+    if (change.status === "resolved") {
+      if (change.resolutionNote) note.resolutionNote = change.resolutionNote
+      if (change.resolvedByAgentId)
+        note.resolvedByAgentId = change.resolvedByAgentId
+    }
+  }
+  return notes
 }
 
 export function registerAnnotations(ctx: HephHostContext) {
@@ -54,10 +94,7 @@ export function registerAnnotations(ctx: HephHostContext) {
   function read(key: string) {
     return annotationSchema.array().parse(ctx.storage.readJson(key) ?? [])
   }
-  async function mutate(
-    path: string,
-    change: (notes: Annotation[]) => Annotation[],
-  ) {
+  async function mutate(path: string, change: (notes: Annotation[]) => Result) {
     const key = await keyFor(path)
     // An ACP writer may already hold the worktree lock while calling a tool.
     return ctx.locks.withWriteLock(
@@ -65,7 +102,7 @@ export function registerAnnotations(ctx: HephHostContext) {
       "diff.annotations",
       () => {
         const next = change(read(key))
-        ctx.storage.writeJson(key, next)
+        if (Array.isArray(next)) ctx.storage.writeJson(key, next)
         return next
       },
     )
@@ -77,7 +114,7 @@ export function registerAnnotations(ctx: HephHostContext) {
   function register<T extends { worktreePath: string }>(
     name: string,
     schema: z.ZodType<T>,
-    change: (notes: Annotation[], params: T) => Annotation[],
+    change: (notes: Annotation[], params: T) => Result,
   ) {
     ctx.rpc.register({
       method: `diff.annotations.${name}`,
@@ -106,12 +143,9 @@ export function registerAnnotations(ctx: HephHostContext) {
       ]
     },
   )
-  register("update", byId.extend({ body: text }), (notes, { id, body }) => {
-    const note = findNote(notes, id)
-    note.body = body
-    setStatus(note, "open")
-    return notes
-  })
+  register("update", byId.extend({ body: text }), (notes, params) =>
+    transition(notes, [params], { status: "open", body: params.body }),
+  )
   register(
     "setStatus",
     byId.extend({
@@ -119,29 +153,36 @@ export function registerAnnotations(ctx: HephHostContext) {
       resolutionNote: text.optional(),
       resolvedByAgentId: text.optional(),
     }),
-    (notes, params) => {
-      setStatus(
-        findNote(notes, params.id),
-        params.status,
-        params.resolutionNote,
-        params.resolvedByAgentId,
-      )
-      return notes
-    },
+    (notes, params) => transition(notes, [params], params),
   )
   register(
     "markSent",
-    target.extend({ ids: z.array(text) }),
-    (notes, { ids }) => {
+    target.extend({
+      ids: z.array(text),
+      revisions: z.record(revision).optional(),
+    }),
+    (notes, { ids, revisions }) => {
+      if (revisions && ids.some((id) => !Object.hasOwn(revisions, id)))
+        return { conflict: true, annotations: notes }
       const sent = new Set(ids)
-      for (const note of notes) {
-        if (note.status === "open" && sent.has(note.id)) setStatus(note, "sent")
-      }
-      return notes
+      const selected = revisions
+        ? ids
+        : notes
+            .filter((note) => sent.has(note.id) && note.status === "open")
+            .map((note) => note.id)
+      return transition(
+        notes,
+        selected.map((id) => ({
+          id,
+          expectedRevision: revisions?.[id],
+          expectedStatus: "open",
+        })),
+        { status: "sent" },
+      )
     },
   )
-  register("remove", byId, (notes, { id }) =>
-    notes.filter((note) => note.id !== id),
+  register("remove", byId, (notes, params) =>
+    transition(notes, [params], { status: "remove" }),
   )
   register(
     "clear",
@@ -191,7 +232,7 @@ export function registerAnnotations(ctx: HephHostContext) {
   ctx.agentTools.register({
     name: "diff_resolve_annotation",
     description:
-      "Mark an inline diff annotation in the current worktree as resolved. Optionally summarize the fix.",
+      "Mark an inline diff annotation in the current worktree as resolved. Pass expectedRevision and expectedStatus from diff_list_annotations. Optionally summarize the fix.",
     risk: "write",
     roleScope: "all",
     inputJsonSchema: {
@@ -199,24 +240,27 @@ export function registerAnnotations(ctx: HephHostContext) {
       properties: {
         id: { type: "string", minLength: 1 },
         resolutionNote: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 1 },
+        expectedStatus: { type: "string", enum: status.options },
       },
       required: ["id"],
       additionalProperties: false,
     },
     parseInput: (raw) => resolveInput.parse(raw),
     async handler(raw, caller) {
-      const { id, resolutionNote } = resolveInput.parse(raw)
-      const notes = await mutate(await directory(caller), (notes) => {
+      const params = resolveInput.parse(raw)
+      const result = await mutate(await directory(caller), (notes) => {
         caller.signal.throwIfAborted()
-        setStatus(
-          findNote(notes, id),
-          "resolved",
-          resolutionNote,
-          caller.agentProfileId,
-        )
-        return notes
+        return transition(notes, [params], {
+          status: "resolved",
+          resolutionNote: params.resolutionNote,
+          resolvedByAgentId: caller.agentProfileId,
+          agentResolve: true,
+        })
       })
-      return findNote(notes, id)
+      return Array.isArray(result)
+        ? findNote(result, params.id)
+        : { conflict: true, id: params.id }
     },
   })
 }

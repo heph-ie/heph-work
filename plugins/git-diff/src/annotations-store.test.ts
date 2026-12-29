@@ -18,6 +18,7 @@ const note = {
   ...input,
   body: "simplify",
   id: "first",
+  revision: 1,
   status: "open" as const,
   createdAt: 1,
   updatedAt: 1,
@@ -51,9 +52,9 @@ it("keeps optimistic edits over late hydration and sends mutations in order", as
   expect(added.body).toBe("simplify")
   store.update(added.id, " revised ")
   expect(store.getSnapshot()).toEqual([
-    { ...added, body: "revised", updatedAt: expect.any(Number) },
+    { ...added, revision: 2, body: "revised", updatedAt: expect.any(Number) },
   ])
-  const saved = { ...added, body: "revised", updatedAt: 10 }
+  const saved = { ...added, revision: 2, body: "revised", updatedAt: 10 }
   call.mockResolvedValueOnce([note, added]).mockResolvedValue([note, saved])
   await hydration
   expect(store.getSnapshot().map((a) => a.body)).toEqual([
@@ -69,7 +70,13 @@ it("keeps optimistic edits over late hydration and sends mutations in order", as
     ],
     [
       "diff.annotations.update",
-      { worktreePath, id: added.id, body: "revised" },
+      {
+        worktreePath,
+        id: added.id,
+        body: "revised",
+        expectedRevision: 1,
+        expectedStatus: "open",
+      },
     ],
     ["diff.annotations.list", { worktreePath }],
   ])
@@ -86,6 +93,21 @@ it("protects resolutions from markSent, clears metadata on reopen and forwards d
   const call = vi
     .fn()
     .mockResolvedValueOnce([resolved, { ...note, id: "second" }])
+    .mockResolvedValueOnce([
+      resolved,
+      { ...note, id: "second", status: "sent", revision: 2 },
+    ])
+    .mockResolvedValueOnce([
+      { ...note, revision: 2 },
+      { ...note, id: "second", status: "sent", revision: 2 },
+    ])
+    .mockResolvedValueOnce([
+      { ...resolved, revision: 3 },
+      { ...note, id: "second", status: "sent", revision: 2 },
+    ])
+    .mockResolvedValueOnce([
+      { ...note, id: "second", status: "sent", revision: 2 },
+    ])
     .mockResolvedValue([])
   const store = createAnnotationsStore(worktreePath, { call })
   await store.refresh()
@@ -102,17 +124,40 @@ it("protects resolutions from markSent, clears metadata on reopen and forwards d
   store.clearAll()
   await store.refresh()
   expect(call.mock.calls.slice(1, -1)).toEqual([
-    ["diff.annotations.markSent", { worktreePath, ids: ["first", "second"] }],
     [
-      "diff.annotations.setStatus",
-      { worktreePath, id: "first", status: "open" },
+      "diff.annotations.markSent",
+      { worktreePath, ids: ["second"], revisions: { second: 1 } },
     ],
     [
       "diff.annotations.setStatus",
-      { worktreePath, id: "first", status: "resolved" },
+      {
+        worktreePath,
+        id: "first",
+        status: "open",
+        expectedRevision: 1,
+        expectedStatus: "resolved",
+      },
+    ],
+    [
+      "diff.annotations.setStatus",
+      {
+        worktreePath,
+        id: "first",
+        status: "resolved",
+        expectedRevision: 2,
+        expectedStatus: "open",
+      },
     ],
     ["diff.annotations.clear", { worktreePath, onlyResolved: true }],
-    ["diff.annotations.remove", { worktreePath, id: "second" }],
+    [
+      "diff.annotations.remove",
+      {
+        worktreePath,
+        id: "second",
+        expectedRevision: 2,
+        expectedStatus: "sent",
+      },
+    ],
     ["diff.annotations.clear", { worktreePath }],
   ])
 })
@@ -146,4 +191,38 @@ it("groups by file, orders ranges, preserves fences and omits resolved comments"
   expect(text.indexOf("####")).toBeLessThan(text.indexOf("### `b.ts`"))
   expect(text).not.toContain("omit")
   expect(formatReviewBatch([])).toBe("")
+})
+
+it("hydrates legacy notes and restores daemon text on a send conflict", async () => {
+  const remote = { ...note, revision: 2, body: "not delivered" }
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce([{ ...note, revision: undefined }])
+    .mockResolvedValueOnce({ conflict: true, annotations: [remote] })
+  const store = createAnnotationsStore(worktreePath, { call })
+  await store.refresh()
+  expect(store.getSnapshot()).toEqual([note])
+  store.markSent([note.id])
+  expect(store.getSnapshot()[0]).toMatchObject({ revision: 2, status: "sent" })
+  await vi.waitFor(() => expect(store.getSnapshot()).toEqual([remote]))
+  expect(store.getError()).toBeUndefined()
+})
+
+it("does not replay a queued send over a conflicting edit with the same revision", async () => {
+  const remote = { ...note, revision: 2, body: "remote" }
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce([note])
+    .mockResolvedValueOnce({ conflict: true, annotations: [remote] })
+    .mockResolvedValue([remote])
+  const store = createAnnotationsStore(worktreePath, { call })
+  await store.refresh()
+  store.update(note.id, "local")
+  store.markSent([note.id])
+  await store.refresh()
+  expect(store.getSnapshot()).toEqual([remote])
+  expect(call).not.toHaveBeenCalledWith(
+    "diff.annotations.markSent",
+    expect.anything(),
+  )
 })

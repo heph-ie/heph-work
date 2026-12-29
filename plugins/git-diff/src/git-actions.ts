@@ -150,13 +150,28 @@ export async function push({
   }
 }
 
+async function mainRecord(dir: string) {
+  return (await runGit(dir, ["worktree", "list", "--porcelain", "-z"])).stdout
+    .split("\0\0", 1)[0]
+    .split("\0")
+}
+
+export async function reviewTarget(top: string) {
+  const [path, commit, branch] = await mainRecord(top)
+  if (
+    !branch?.startsWith("branch refs/heads/") ||
+    (await realpath(path.slice("worktree ".length))) === top
+  )
+    return {}
+  return {
+    targetBranch: branch.slice("branch refs/heads/".length),
+    targetSha: commit.slice("HEAD ".length),
+  }
+}
+
 export async function mainWorktree(dir: string) {
   await requireRoot(dir)
-  const main = (
-    await runGit(dir, ["worktree", "list", "--porcelain", "-z"])
-  ).stdout
-    .split("\0")[0]
-    .slice("worktree ".length)
+  const main = (await mainRecord(dir))[0].slice("worktree ".length)
   if ((await realpath(main)) === (await realpath(dir)))
     throw new Error("Expected a child worktree")
   return requireRoot(main)
@@ -168,10 +183,12 @@ export async function merge(
     targetBranch,
     squash,
     expectedSourceSha,
+    expectedTargetSha,
   }: Target & {
     targetBranch?: string
     squash?: boolean
     expectedSourceSha?: string
+    expectedTargetSha?: string
   },
   lockedMain?: string,
 ) {
@@ -180,23 +197,14 @@ export async function merge(
     throw new Error("Main worktree changed while waiting for lock")
   const mergedBranch = await currentBranch(dir)
   const current = await currentBranch(main)
-  const sourceSha = (
-    await runGit(dir, [
-      "rev-parse",
-      "--verify",
-      `refs/heads/${mergedBranch}^{commit}`,
-    ])
-  ).stdout.trim()
   const result = {
     mergedBranch,
     targetBranch: targetBranch ?? current,
-    sourceSha,
+    sourceSha: await head(dir),
     conflicts: [] as string[],
     checkoutRestored: true,
     restoreError: undefined as string | undefined,
   }
-  if (expectedSourceSha !== undefined && sourceSha !== expectedSourceSha)
-    return { ...result, ok: false, phase: "stale_source" }
   try {
     if (
       result.targetBranch === mergedBranch ||
@@ -221,8 +229,26 @@ export async function merge(
     if ((await getGitStatus(main)).dirty)
       throw new Error("Main worktree has local changes")
     if (result.targetBranch !== current) await checkout(result.targetBranch)
-    let integratedSha: string
     try {
+      // Read the selected target after checkout, while both leases are held.
+      const [sourceSha, targetSha] = await Promise.all([head(dir), head(main)])
+      result.sourceSha = sourceSha
+      const staleSource =
+        expectedSourceSha !== undefined && sourceSha !== expectedSourceSha
+      if (
+        staleSource ||
+        (expectedTargetSha !== undefined && targetSha !== expectedTargetSha)
+      )
+        return Object.assign(result, {
+          ok: false as const,
+          staleReview: true as const,
+          code: "STALE_REVIEW" as const,
+          phase: staleSource ? "stale_source" : "stale_target",
+          actualSourceSha: sourceSha,
+          actualTargetSha: targetSha,
+          message:
+            "The reviewed commits changed. Refresh the diff before merging.",
+        })
       await runGit(main, [
         "merge",
         "--no-overwrite-ignore",
@@ -238,7 +264,12 @@ export async function merge(
       ])
       if (squash && (await getGitStatus(main)).staged.length)
         await runGit(main, ["commit", "-m", `Squash merge ${mergedBranch}`])
-      integratedSha = await head(main)
+      const integratedSha = await head(main)
+      return Object.assign(result, {
+        ok: true as const,
+        sha: integratedSha,
+        integratedSha,
+      })
     } catch (err) {
       result.conflicts = (
         await runGit(main, ["diff", "--name-only", "--diff-filter=U", "-z"])
@@ -262,7 +293,6 @@ export async function merge(
         }
       }
     }
-    return { ...result, ok: true, sha: integratedSha, integratedSha }
   } catch (err) {
     return { ...result, ok: false, error: String(err) }
   }
