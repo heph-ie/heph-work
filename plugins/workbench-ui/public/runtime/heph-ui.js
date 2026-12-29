@@ -1,6 +1,7 @@
 export const {
   Button,
   CommandMenu,
+  ConfirmDialog,
   Dialog,
   Drawer,
   DropdownMenu,
@@ -23,7 +24,10 @@ export const {
   Toaster,
   Tooltip,
   createToastController,
+  createTranslator,
   isImeCompositionKey,
   resolveTerminalTheme,
   resolveTheme,
+  useAsyncResource,
+  useKeyedMutation,
 } = globalThis.__HEPH_RUNTIME__.ui
