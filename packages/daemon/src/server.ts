@@ -1757,7 +1757,10 @@ async function bootDaemon(
     // assets from `staticDir` (non-API, non-plugin GETs) serve
     // unauthenticated so browser `<script>`/`<link>` subresources — which
     // never carry an Authorization header — load from a `/?token=` page.
-    const isApi = url.pathname.startsWith("/api/")
+    const isApi =
+      url.pathname.startsWith("/api/") ||
+      url.pathname === "/healthz" ||
+      url.pathname === "/ws"
     const isPluginRoute = ctx.http.has(req.method ?? "GET", url.pathname)
     const originAllowed = applyCorsHeaders(req, res)
     if (req.method === "OPTIONS" && (isApi || isPluginRoute)) {
@@ -1790,7 +1793,10 @@ async function bootDaemon(
       // working after a token rotation or `/?token=` entry navigation.
       ensureAuthCookie(req, res, token)
     }
-    if (req.method === "GET" && url.pathname === "/api/health")
+    if (
+      req.method === "GET" &&
+      (url.pathname === "/api/health" || url.pathname === "/healthz")
+    )
       return sendJson(res, 200, health)
     if (url.pathname === "/api/rpc" && req.method === "POST") {
       let body: string
@@ -1860,7 +1866,7 @@ async function bootDaemon(
         return serveMedia(res, file, type, attachmentLimit, 300)
       }
     }
-    if (url.pathname === "/api/events") {
+    if (url.pathname === "/api/events" || url.pathname === "/ws") {
       sendJson(res, 426, { error: "websocket upgrade required" })
       return
     }
@@ -2126,7 +2132,7 @@ async function bootDaemon(
     socket.on("close", () => {
       upgradedSockets.delete(socket)
     })
-    if (url.pathname === "/api/events") {
+    if (url.pathname === "/api/events" || url.pathname === "/ws") {
       wss.handleUpgrade(req, socket, head, (ws) => {
         hub.add(ws)
       })
@@ -2181,6 +2187,17 @@ async function bootDaemon(
   try {
     await ctx.start()
     store.orchestrator.replayPending(store.outbox.listPending())
+    if (opts.token === undefined) {
+      await writeFileAtomic(
+        path.join(opts.homeDir, "daemon.json"),
+        JSON.stringify({
+          url: ctx.daemonEndpoint.daemonUrl,
+          port,
+          pid: process.pid,
+          daemonInstanceId,
+        }),
+      )
+    }
   } catch (error) {
     await closeTransport()
     throw error

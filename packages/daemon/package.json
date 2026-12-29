@@ -38,6 +38,7 @@
     "vitest": "^5.1.2"
   },
   "bin": {
+    "heph": "./dist/heph-cli.js",
     "heph-workd": "./dist/cli.js"
   }
 }
