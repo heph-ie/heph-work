@@ -1,5 +1,5 @@
 import type { Channel, Thread, Workspace } from "@heph/protocol"
-import { Button, Input } from "@heph/ui"
+import { Button } from "@heph/ui"
 import {
   ArrowLeft,
   Blocks,
@@ -22,7 +22,6 @@ import {
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
-  clampSidebarWidth,
   SIDEBAR_COMPACT_THRESHOLD,
   SIDEBAR_WIDTH_DEFAULT,
   SIDEBAR_WIDTH_MAX,
@@ -32,7 +31,6 @@ import {
 import { useStore, useUiSlots } from "../hooks.js"
 import { sidebarLabels } from "../i18n/sidebar.js"
 import { isMacDesktop } from "../lib/desktop.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   conversationDisplayTitle,
   findWorkspaceChannels,
@@ -57,14 +55,15 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
 } from "../primitives/DropdownMenu.js"
-import { ResizeGrip } from "../primitives/ResizeGrip.js"
+import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
+import { InlineRenameInput } from "./InlineConversationTitle.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
 import { ThreadRow } from "./ThreadRow.js"
 
-function focusName(input: HTMLInputElement | null) {
-  input?.select()
+function rowKey(row: SidebarRow) {
+  return `${row.nested ? "thread" : "channel"}-${row.target.id}`
 }
 
 export function Sidebar({
@@ -165,7 +164,7 @@ export function Sidebar({
   >({})
 
   const asideRef = useRef<HTMLElement>(null)
-  const [draggingSidebar, setDragging] = useState(false)
+  const rowButtons = useRef(new Map<string, HTMLButtonElement>())
   const [editing, setEditing] = useState<string | null>(null)
   const [quickAdd, setQuickAdd] = useState<{
     id: string
@@ -173,54 +172,19 @@ export function Sidebar({
     top: number
   } | null>(null)
   const isCompact = sidebarWidth < SIDEBAR_COMPACT_THRESHOLD
-  const stopDrag = useRef<(() => void) | null>(null)
-  useEffect(() => () => stopDrag.current?.(), [])
-  function startDrag(event: React.MouseEvent) {
-    if (event.button !== 0) return
-    event.preventDefault()
-    const start = event.clientX
-    let frame = 0
-    let width = sidebarWidth
-    let compact = isCompact
-    setDragging(true)
-    function move(e: MouseEvent) {
-      width = clampSidebarWidth(sidebarWidth + e.clientX - start)
-      if (frame) return
-      frame = requestAnimationFrame(() => {
-        frame = 0
-        const aside = asideRef.current
-        if (!aside) return
-        aside.style.width = `${width}px`
-        const nextCompact = width < SIDEBAR_COMPACT_THRESHOLD
-        if (compact !== nextCompact) {
-          compact = nextCompact
-          aside.dataset.compact = String(compact)
-        }
-      })
-    }
-    function cleanup() {
-      cancelAnimationFrame(frame)
-      window.removeEventListener("mousemove", move)
-      window.removeEventListener("mouseup", finish)
-      window.removeEventListener("blur", finish)
-      stopDrag.current = null
-    }
-    function finish() {
-      cleanup()
-      if (asideRef.current) {
-        asideRef.current.style.width = `${width}px`
-        asideRef.current.dataset.compact = String(
-          width < SIDEBAR_COMPACT_THRESHOLD,
-        )
-      }
-      setSidebarWidth(width)
-      setDragging(false)
-    }
-    stopDrag.current = cleanup
-    window.addEventListener("mousemove", move)
-    window.addEventListener("mouseup", finish)
-    window.addEventListener("blur", finish)
-  }
+  const { dragging: draggingSidebar, gripProps } = useWidthResize({
+    width: sidebarWidth,
+    min: SIDEBAR_WIDTH_MIN,
+    max: SIDEBAR_WIDTH_MAX,
+    defaultWidth: SIDEBAR_WIDTH_DEFAULT,
+    preview(width) {
+      const aside = asideRef.current
+      if (!aside) return
+      aside.style.width = `${width}px`
+      aside.dataset.compact = String(width < SIDEBAR_COMPACT_THRESHOLD)
+    },
+    commit: setSidebarWidth,
+  })
   function openChannel(channel: Channel) {
     navigate({
       kind: "channel",
@@ -394,14 +358,12 @@ export function Sidebar({
       else navigate({ kind: "start", workspaceId: row.channel.workspaceId })
     }
     requestAnimationFrame(() => {
-      const id = next
-        ? `nav-${next.nested ? "thread" : "channel"}-${next.target.id}`
-        : "sidebar-filter"
-      Array.from(
-        asideRef.current?.querySelectorAll<HTMLElement>("[data-testid]") ?? [],
-      )
-        .find((el) => el.dataset.testid === id)
-        ?.focus()
+      const target = next
+        ? rowButtons.current.get(rowKey(next))
+        : asideRef.current?.querySelector<HTMLElement>(
+            '[data-testid="sidebar-filter"]',
+          )
+      target?.focus()
     })
   }
   async function archiveFinished(rows: SidebarRow[]) {
@@ -460,15 +422,9 @@ export function Sidebar({
       inert={collapsed || undefined}
     >
       <ResizeGrip
-        dragging={draggingSidebar}
+        {...gripProps("right")}
         data-testid="sidebar-resize-handle"
-        orientation="vertical"
         aria-label={t.sidebarResizeHint}
-        aria-valuemin={SIDEBAR_WIDTH_MIN}
-        aria-valuemax={SIDEBAR_WIDTH_MAX}
-        aria-valuenow={sidebarWidth}
-        onMouseDown={startDrag}
-        onDoubleClick={() => setSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
         className="inset-y-0 right-0 z-10"
       />
       <div
@@ -697,21 +653,13 @@ export function Sidebar({
                   <div className="flex flex-col gap-0.5" key={ws.id}>
                     <div className="group flex h-[32px] items-center gap-1 rounded-[8px] pl-1.5 pr-1 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
                       {renaming === ws.id ? (
-                        <Input
-                          size="sm"
-                          aria-label={t.renameProject}
-                          defaultValue={ws.name}
-                          ref={focusName}
+                        <InlineRenameInput
+                          title={ws.name}
+                          label={t.renameProject}
                           className="min-w-0 flex-1 rounded bg-surface px-1 text-[13.5px] text-ink-primary shadow-hairline"
-                          onBlur={() => setRenaming(null)}
-                          onKeyDown={(event) => {
-                            if (isImeCompositionKey(event)) return
-                            if (event.key === "Escape") setRenaming(null)
-                            if (event.key !== "Enter") return
-                            const name = event.currentTarget.value.trim()
-                            if (!name) return
+                          onFinish={(name) => {
                             setRenaming(null)
-                            if (name !== ws.name)
+                            if (name)
                               void client
                                 .call<Workspace>("workspace.update", {
                                   id: ws.id,
@@ -856,7 +804,7 @@ export function Sidebar({
                               Number(a.id === channel.leadAgentId),
                           )
                           const next = peers.find((c) => c.id !== id)
-                          let row: HTMLButtonElement | null = null
+                          const key = rowKey(entry)
                           const organization: DropdownMenuItem[] = [
                             {
                               id: "pin",
@@ -922,6 +870,7 @@ export function Sidebar({
                                       />
                                     ),
                                     onSelect: () => {
+                                      const row = rowButtons.current.get(key)
                                       if (!row) return
                                       const rect = row.getBoundingClientRect()
                                       setQuickAdd({
@@ -982,7 +931,7 @@ export function Sidebar({
                                   },
                                 ]
                           return (
-                            <div key={target.id}>
+                            <div key={key}>
                               {temporary && (
                                 <Button
                                   variant="ghost"
@@ -994,21 +943,13 @@ export function Sidebar({
                                 </Button>
                               )}
                               {!nested && editing === id ? (
-                                <Input
-                                  size="sm"
-                                  ref={focusName}
-                                  aria-label={t.renameConversation}
+                                <InlineRenameInput
+                                  title={title}
+                                  label={t.renameConversation}
                                   className="min-w-0 flex-1 rounded bg-surface px-1 text-[14px] shadow-hairline"
-                                  defaultValue={title}
-                                  onBlur={() => setEditing(null)}
-                                  onKeyDown={(event) => {
-                                    if (isImeCompositionKey(event)) return
-                                    if (event.key === "Escape") setEditing(null)
-                                    const name =
-                                      event.currentTarget.value.trim()
-                                    if (event.key !== "Enter" || !name) return
+                                  onFinish={(name) => {
                                     setEditing(null)
-                                    if (name !== channel.name)
+                                    if (name)
                                       void client
                                         .call<Channel>("channel.rename", {
                                           channelId: id,
@@ -1034,7 +975,8 @@ export function Sidebar({
                                   now={now}
                                   compact={isCompact}
                                   buttonRef={(node) => {
-                                    row = node
+                                    if (node) rowButtons.current.set(key, node)
+                                    else rowButtons.current.delete(key)
                                   }}
                                   onOpen={() => openRow(entry)}
                                   items={items}

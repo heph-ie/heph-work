@@ -4,21 +4,28 @@ import { CircleDashed, Clock, Ellipsis, GitBranch } from "lucide-react"
 import { type Ref, useRef } from "react"
 import { useApp } from "../app-context.js"
 import { sidebarLabels } from "../i18n/sidebar.js"
+import { formatRelativeTime } from "../lib/format.js"
 import type { SidebarRow } from "../lib/sidebar-rows.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 
 function TrailingValue({
   age,
+  rowId,
+  revision,
   worktreeId,
 }: {
   age: string
+  rowId: string
+  revision?: string
   worktreeId?: string
 }) {
   const anchor = useRef<HTMLSpanElement>(null)
   const diff = useWorktreeInspection(
     anchor,
     worktreeId ? { worktreeId } : undefined,
+    revision,
+    rowId,
   )
   return (
     <span ref={anchor}>
@@ -32,16 +39,6 @@ function TrailingValue({
       )}
     </span>
   )
-}
-
-function relativeAge(iso: string | undefined, now: number) {
-  if (!iso) return ""
-  const minutes = Math.max(0, Math.floor((now - Date.parse(iso)) / 60000))
-  return minutes < 60
-    ? `${minutes}m`
-    : minutes < 1440
-      ? `${Math.floor(minutes / 60)}h`
-      : `${Math.floor(minutes / 1440)}d`
 }
 
 export function ThreadRow({
@@ -143,8 +140,9 @@ export function ThreadRow({
       <span className="min-w-5 shrink-0 text-right text-[11px] text-ink-muted tabular-nums group-hover:invisible group-focus-within:invisible group-has-[[aria-expanded=true]]:invisible [@media(hover:none)]:mr-6 [@media(hover:none)]:visible!">
         {humanGateCount || (
           <TrailingValue
-            key={isolated ? `${isolated.id}-${stamp}` : undefined}
-            age={relativeAge(stamp, now)}
+            age={formatRelativeTime(stamp, locale, now)}
+            rowId={target.id}
+            revision={stamp}
             worktreeId={isolated?.id}
           />
         )}

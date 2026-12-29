@@ -5,12 +5,15 @@ import electron = require("electron")
  * default sandboxed renderer (`contextIsolation: true`, `sandbox: true`).
  * Injects both the daemon bootstrap and desktop platform metadata.
  */
-const params = new URLSearchParams(window.location.search)
-const token = params.get("token")
-const url = `${window.location.protocol}//${window.location.host}`
+const page = new URL(window.location.href)
+const token = page.searchParams.get("token")
+if (token !== null) {
+  page.searchParams.delete("token")
+  window.history.replaceState(window.history.state, "", page.href)
+}
 
 electron.contextBridge.exposeInMainWorld("__HEPH_DAEMON__", {
-  url,
+  url: page.origin,
   token: token ?? "",
 })
 

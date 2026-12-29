@@ -175,6 +175,19 @@ export function SettingsAgentsView() {
   )
 }
 
+// Avatar and CLI options are flat records. Re-selecting the same values in a
+// different order must not turn a reverted edit into a write.
+function sameRecord(
+  a: Record<string, string | undefined> | undefined,
+  b: Record<string, string | undefined> | undefined,
+) {
+  return (
+    a === b ||
+    (Object.keys(a ?? {}).length === Object.keys(b ?? {}).length &&
+      Object.entries(a ?? {}).every(([key, value]) => b?.[key] === value))
+  )
+}
+
 function AgentEditor({
   agent,
   close,
@@ -195,34 +208,56 @@ function AgentEditor({
   const [permissionPolicy, setPermission] = useState(
     () => agent?.permissionPolicy ?? readDefaultAccessLevel(),
   )
-  const [hostToolsPolicy, setPolicy] = useState(
-    () => agent?.hostToolsPolicy ?? readDefaultHostToolsPolicy(),
+  const [hostToolsPolicy, setPolicy] = useState(() =>
+    agent ? agent.hostToolsPolicy : readDefaultHostToolsPolicy(),
   )
-  const [defaults, setDefaults] = useState({
+  const savedDefaults = {
     modelId: agent?.defaultModel,
     configOptions: agent?.defaultConfigOptions,
-  })
+  }
+  const [defaults, setDefaults] = useState(savedDefaults)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
+  const fields = {
+    name: name.trim(),
+    description: description.trim(),
+    systemPrompt,
+    avatar,
+    providerId,
+    permissionPolicy,
+    hostToolsPolicy,
+    defaultModel: defaults.modelId ?? (agent ? null : undefined),
+    defaultConfigOptions: defaults.configOptions ?? {},
+  }
+  // Compare with the profile captured on open so live updates to unrelated
+  // fields are never overwritten by a stale form.
+  const patch: Partial<typeof fields> = {}
+  if (agent) {
+    if (fields.name !== agent.name.trim()) patch.name = fields.name
+    if (fields.description !== (agent.description ?? "").trim())
+      patch.description = fields.description
+    if (systemPrompt !== (agent.systemPrompt ?? ""))
+      patch.systemPrompt = systemPrompt
+    if (!sameRecord(avatar, agent.avatar)) patch.avatar = avatar
+    if (providerId !== agent.providerId) patch.providerId = providerId
+    if (permissionPolicy !== agent.permissionPolicy)
+      patch.permissionPolicy = permissionPolicy
+    if (hostToolsPolicy !== agent.hostToolsPolicy)
+      patch.hostToolsPolicy = hostToolsPolicy
+    if (defaults.modelId !== agent.defaultModel)
+      patch.defaultModel = fields.defaultModel
+    if (!sameRecord(defaults.configOptions, agent.defaultConfigOptions))
+      patch.defaultConfigOptions = fields.defaultConfigOptions
+  }
+  const canSave = !!fields.name && (!agent || Object.keys(patch).length > 0)
   async function save() {
-    if (!name.trim() || saving) return
+    if (!canSave || saving) return
     setSaving(true)
     setError("")
     try {
       const updated = await client.call<AgentProfile>(
         agent ? "agent.update" : "agent.create",
-        {
-          ...(agent ? { agentId: agent.id } : {}),
-          name: name.trim(),
-          description: description.trim(),
-          systemPrompt,
-          avatar,
-          providerId,
-          permissionPolicy,
-          hostToolsPolicy,
-          defaultModel: defaults.modelId ?? (agent ? null : undefined),
-          defaultConfigOptions: defaults.configOptions ?? {},
-        },
+        agent ? { agentId: agent.id, ...patch } : fields,
       )
       stores.agent.set((prev) => upsertEntity(prev, updated))
       close()
@@ -238,10 +273,11 @@ function AgentEditor({
       title={agent ? t.editAgent : t.newAgent}
       size="sm"
       closeLabel={t.close}
+      dismissible={!saving}
       onClose={close}
       footer={
         <>
-          <Button variant="ghost" size="sm" onClick={close}>
+          <Button variant="ghost" size="sm" disabled={saving} onClick={close}>
             {t.cancel}
           </Button>
           <Button
@@ -249,7 +285,7 @@ function AgentEditor({
             form={formId}
             size="sm"
             variant="primary"
-            disabled={!name.trim()}
+            disabled={!canSave}
             loading={saving}
           >
             {agent ? t.save : t.create}
@@ -294,7 +330,11 @@ function AgentEditor({
               onChange={(id) => {
                 if (id === providerId) return
                 setProvider(id)
-                setDefaults({ modelId: undefined, configOptions: undefined })
+                setDefaults(
+                  id === agent?.providerId
+                    ? savedDefaults
+                    : { modelId: undefined, configOptions: undefined },
+                )
               }}
             />
           </Field>
@@ -332,7 +372,15 @@ function AgentEditor({
             onChange={setPermission}
           />
         </Field>
-        <Policy value={hostToolsPolicy} onChange={setPolicy} />
+        <Policy
+          value={hostToolsPolicy}
+          onChange={setPolicy}
+          onInherit={
+            agent && !agent.hostToolsPolicy
+              ? () => setPolicy(undefined)
+              : undefined
+          }
+        />
         {error && (
           <p role="alert" className="break-words text-xs text-status-fail-fg">
             {error}

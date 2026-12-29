@@ -16,8 +16,6 @@ import {
 import { SheetHeader } from "../components/SheetHeader.js"
 import { useStore } from "../hooks.js"
 import {
-  accessLevelFromAgent,
-  agentFieldsFromAccessLevel,
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
@@ -30,11 +28,7 @@ import {
   uniqueEngineName,
   upsertEntity,
 } from "../lib/project-helpers.js"
-import {
-  type DraftEvent,
-  type StartDraftPhase,
-  startDraftReducer,
-} from "../lib/ui-lifecycles.js"
+import { startDraftReducer } from "../lib/ui-lifecycles.js"
 import { useEngineIds } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 
@@ -47,6 +41,15 @@ type DraftAgentCandidate =
 
 function keyOf(c: DraftAgentCandidate) {
   return c.kind === "existing" ? `agent:${c.agentId}` : `preset:${c.providerId}`
+}
+function existingCandidate(agent: AgentProfile): DraftAgentCandidate {
+  return {
+    kind: "existing",
+    agentId: agent.id,
+    name: agent.name,
+    providerId: agent.providerId,
+    avatar: agent.avatar,
+  }
 }
 function preset(providerId: string): DraftAgentCandidate {
   return {
@@ -67,7 +70,6 @@ function avatar(c: DraftAgentCandidate) {
   )
 }
 interface Progress {
-  agentsByKey: Map<string, AgentProfile>
   channel?: Channel
   thread?: Thread
   worktree?: Worktree
@@ -88,30 +90,24 @@ export function StartPageView({
   workspaceId?: string
   onOpenCreateProject?: () => void
 }) {
-  const { stores, t, navigate } = useApp()
+  const { client, stores, t, navigate } = useApp()
   const workspaces = useStore(stores.workspace)
   const workspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
   const available = useEngineIds()
   const [open, setOpen] = useState(false)
-  const [phase, dispatch] = useReducer(startDraftReducer, "editing")
-  const [draftId, setDraftId] = useState(workspace?.id)
-  if (draftId !== workspace?.id) {
-    setDraftId(workspace?.id)
-    dispatch({ type: "reset" })
-  }
+  const [draftId, setDraftId] = useState(0)
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-surface">
       <SheetHeader borderless left={null} />
       <div className="flex flex-1 flex-col items-center justify-center px-8 pb-16">
         {workspace ? (
           <ProjectDraft
-            key={workspace.id}
+            key={`${client.endpointGeneration}:${workspace.id}:${draftId}`}
             workspace={workspace}
             available={available}
-            phase={phase}
-            dispatch={dispatch}
-            projectSwitcher={
+            onDiscard={() => setDraftId((id) => id + 1)}
+            projectSwitcher={(submitting) => (
               <fieldset
                 className="relative"
                 onBlur={(e) => {
@@ -123,7 +119,7 @@ export function StartPageView({
               >
                 <button
                   type="button"
-                  disabled={phase === "submitting"}
+                  disabled={submitting}
                   data-testid="start-project-switcher"
                   className={pill}
                   aria-expanded={open}
@@ -163,7 +159,7 @@ export function StartPageView({
                   </div>
                 )}
               </fieldset>
-            }
+            )}
           />
         ) : (
           <>
@@ -188,16 +184,16 @@ function ProjectDraft({
   projectSwitcher,
   workspace,
   available,
-  phase,
-  dispatch,
+  onDiscard,
 }: {
-  projectSwitcher: ReactNode
+  projectSwitcher: (submitting: boolean) => ReactNode
   workspace: Workspace
   available: readonly string[]
-  phase: StartDraftPhase
-  dispatch: (event: DraftEvent) => void
+  onDiscard: () => void
 }) {
-  const { client, stores, t, navigate, preferences, toast, locale } = useApp()
+  const { client, stores, t, navigate, preferences, toast } = useApp()
+  const draftRef = useRef<HTMLDivElement>(null)
+  const [phase, dispatch] = useReducer(startDraftReducer, "editing")
   const workspaceId = workspace.id
   const profiles = useStore(stores.agent).filter(
     (a) => !a.workspaceId || a.workspaceId === workspaceId,
@@ -207,15 +203,7 @@ function ProjectDraft({
     useStore(stores.channel),
     workspaceId,
   )
-  const existing = agents.map(
-    (a): DraftAgentCandidate => ({
-      kind: "existing",
-      agentId: a.id,
-      name: a.name,
-      providerId: a.providerId,
-      avatar: a.avatar,
-    }),
-  )
+  const existing = agents.map(existingCandidate)
   const preferred = preferences.defaultAgentPresetId
   const initial =
     existing.find((a) => a.providerId === preferred) ??
@@ -232,7 +220,6 @@ function ProjectDraft({
 
   const baseId = useId()
   const [baseRef, setBaseRef] = useState("HEAD")
-  const zh = locale === "zh-CN"
   const probe = useAsyncResource(
     () =>
       client.call<{ isGit: boolean }>("worktree.inspect", {
@@ -241,52 +228,41 @@ function ProjectDraft({
       }),
     { key: workspaceId },
   )
-  const progressRef = useRef<Progress | null>(null)
+  const [retry, setRetry] = useState<Progress>()
+  const generation = client.endpointGeneration
 
   async function submit(payload: DraftSubmitPayload) {
+    const expired = () => generation !== client.endpointGeneration
+    if (expired()) return
     dispatch({ type: "submit" })
     setOpen(false)
     setSelection(selectedCandidates)
-    const progress: Progress = progressRef.current ?? {
-      agentsByKey: new Map(),
-      uploads: new Map(),
+    const progress: Progress = {
+      ...retry,
+      uploads: new Map(retry?.uploads),
     }
-    progressRef.current = progress
+    const resolved = [...selectedCandidates]
     try {
       const team: AgentProfile[] = []
-      const patch = agentFieldsFromAccessLevel(payload.accessLevel)
-      for (const candidate of selectedCandidates) {
-        const key = keyOf(candidate)
-        let agent = progress.agentsByKey.get(key)
-        if (!agent) {
-          if (candidate.kind === "existing") {
-            agent = agents.find((a) => a.id === candidate.agentId)
-            if (!agent) throw new Error(t.noActiveAgents)
-          } else {
-            agent = await client.call<AgentProfile>("agent.create", {
-              workspaceId,
-              name: uniqueEngineName(candidate.name, profiles),
-              providerId: candidate.providerId,
-              permissionPolicy: readDefaultAccessLevel(),
-              hostToolsPolicy: readDefaultHostToolsPolicy(),
-              ...(candidate === lead ? patch : {}),
-            })
-          }
+      for (const [index, candidate] of selectedCandidates.entries()) {
+        if (candidate.kind === "existing") {
+          const agent = agents.find((a) => a.id === candidate.agentId)
+          if (!agent) throw new Error(t.noActiveAgents)
+          team.push(agent)
+          continue
         }
-        if (
-          candidate === lead &&
-          accessLevelFromAgent(agent) !== payload.accessLevel
-        ) {
-          progress.agentsByKey.set(key, agent)
-          agent = await client.call<AgentProfile>("agent.update", {
-            agentId: agent.id,
-            ...patch,
-          })
-        }
-        progress.agentsByKey.set(key, agent)
-        const member = agent
-        stores.agent.set((prev) => upsertEntity(prev, member))
-        team.push(member)
+        const agent = await client.call<AgentProfile>("agent.create", {
+          workspaceId,
+          name: uniqueEngineName(candidate.name, profiles),
+          providerId: candidate.providerId,
+          permissionPolicy:
+            candidate === lead ? payload.accessLevel : readDefaultAccessLevel(),
+          hostToolsPolicy: readDefaultHostToolsPolicy(),
+        })
+        if (expired()) return
+        stores.agent.set((prev) => upsertEntity(prev, agent))
+        resolved[index] = existingCandidate(agent)
+        team.push(agent)
       }
       const leader = team[0]
       const title = deriveConversationTitle(payload.body, leader.name)
@@ -299,6 +275,7 @@ function ProjectDraft({
           leadAgentId: leader.id,
           memberAgentIds: team.map((a) => a.id),
         }))
+      if (expired()) return
       progress.channel = channel
       stores.channel.set((prev) => upsertEntity(prev, channel))
       const thread =
@@ -307,7 +284,9 @@ function ProjectDraft({
           workspaceId,
           channelId: channel.id,
           title: channel.name,
+          permissionPolicyCeiling: payload.accessLevel,
         }))
+      if (expired()) return
       progress.thread = thread
       stores.thread.set((prev) => upsertEntity(prev, thread))
       if (useWorktree && !progress.worktree) {
@@ -317,6 +296,7 @@ function ProjectDraft({
           threadId: thread.id,
           baseRef: baseRef.trim() || "HEAD",
         })
+        if (expired()) return
       }
       const worktree = progress.worktree
       if (worktree) {
@@ -340,6 +320,7 @@ function ProjectDraft({
             label: file.name,
             filename: file.name,
           })
+          if (expired()) return
           id = artifact.id
           progress.uploads.set(file, id)
         }
@@ -351,6 +332,7 @@ function ProjectDraft({
       void client
         .call("channels.postHumanMessage", {
           threadId: thread.id,
+          requestId: payload.requestId,
           body: payload.body || payload.files.map((f) => f.name).join(", "),
           deliveryMode: "auto",
           ...(payload.modelId || payload.configOptions
@@ -364,6 +346,7 @@ function ProjectDraft({
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
         })
         .catch((cause: unknown) => {
+          if (expired()) return
           toast.show({
             title:
               cause instanceof Error && cause.message.trim().length > 0
@@ -372,7 +355,9 @@ function ProjectDraft({
             tone: "fail",
           })
         })
-      progressRef.current = null
+      // A submitted draft can finish after the user switched projects.
+      if (!draftRef.current) return
+      setRetry(undefined)
       navigate({
         kind: "channel",
         channelId: channel.id,
@@ -380,6 +365,9 @@ function ProjectDraft({
       })
       dispatch({ type: "posted" })
     } catch (error) {
+      if (expired()) return
+      setSelection(resolved)
+      setRetry(progress)
       dispatch({ type: "failed", channelCreated: !!progress.channel })
       throw error
     }
@@ -480,14 +468,12 @@ function ProjectDraft({
       )}
     </fieldset>
   )
-  const locked = phase === "submitting" || !!progressRef.current?.worktree
+  const locked = phase === "submitting" || !!retry?.worktree
   const toggle = (
     <div className="mr-auto flex flex-wrap items-center gap-1 text-xs text-ink-secondary">
       {probe.data?.isGit === false ? (
         <span data-testid="start-worktree-toggle">
-          {zh
-            ? "本地目录 · 写入将自动串行加锁"
-            : "Local · writes run one at a time"}
+          {t.startPageLocalSerialized}
         </span>
       ) : (
         <>
@@ -498,7 +484,7 @@ function ProjectDraft({
             aria-pressed={!useWorktree}
             onClick={() => setUseWorktree(false)}
           >
-            {zh ? "本地目录" : "Local"}
+            {t.startPageLocal}
           </Button>
           <Button
             size="sm"
@@ -510,11 +496,11 @@ function ProjectDraft({
             onClick={() => setUseWorktree(!useWorktree)}
           >
             <GitBranch aria-hidden size={14} strokeWidth={1.75} />
-            {zh ? "新建工作树" : "New Worktree"}
+            {t.startPageNewWorktree}
           </Button>
           {useWorktree && (
             <label htmlFor={baseId} className="flex items-center gap-1">
-              {zh ? "基准引用" : "Base Ref"}
+              {t.startPageBaseRef}
               <Input
                 id={baseId}
                 size="sm"
@@ -535,9 +521,9 @@ function ProjectDraft({
     </div>
   )
   return (
-    <div className="w-full max-w-[820px]">
+    <div ref={draftRef} className="w-full max-w-[820px]">
       <div className="mb-5 flex items-center justify-center gap-2">
-        {projectSwitcher}
+        {projectSwitcher(phase === "submitting")}
         {picker}
       </div>
       <h1 className="mb-6 text-center text-[26px] font-semibold tracking-[-0.025em] text-ink-primary">
@@ -545,6 +531,7 @@ function ProjectDraft({
       </h1>
       <ChatComposer
         draftMode
+        draftAccessLocked={retry?.thread?.permissionPolicyCeiling}
         threadId=""
         workspaceId={workspaceId}
         workspacePath={workspace.rootPath}
@@ -557,6 +544,13 @@ function ProjectDraft({
         onSubmitDraft={submit}
         draftFooterSlot={toggle}
       />
+      {phase === "partial_failure" && (
+        <div className="mt-2 flex justify-center">
+          <Button size="sm" variant="ghost" onClick={onDiscard}>
+            {t.startPageDiscardDraft}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

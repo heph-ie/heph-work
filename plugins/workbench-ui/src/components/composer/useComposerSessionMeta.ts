@@ -1,7 +1,9 @@
 import { type AgentProfile, isReasoningOptionId } from "@heph/protocol"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../../app-context.js"
+import { useStore } from "../../hooks.js"
 import {
+  ACCESS_LEVELS,
   type AccessLevel,
   accessLevelFromAgent,
   agentFieldsFromAccessLevel,
@@ -10,27 +12,9 @@ import {
   readDefaultAccessLevel,
 } from "../../lib/permissions.js"
 import { upsertEntity } from "../../lib/project-helpers.js"
+import { type AcpConfigOption, flattenConfigOptions } from "./configOptions.js"
 
 const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
-
-interface AcpConfigOptionValue {
-  value: string
-  name?: string
-  description?: string | null
-}
-
-interface AcpConfigOptionGroup {
-  group?: string
-  options?: AcpConfigOptionValue[]
-}
-
-interface AcpConfigOption {
-  id: string
-  name?: string
-  category?: string | null
-  currentValue?: string
-  options?: Array<AcpConfigOptionValue | AcpConfigOptionGroup>
-}
 
 interface AcpModelInfo {
   modelId: string
@@ -129,33 +113,6 @@ function buildSessionConfigPayload(
   }
 }
 
-function flattenConfigOptions(
-  raw: AcpConfigOption["options"],
-): Array<{ value: string; label: string }> {
-  if (!Array.isArray(raw)) {
-    return []
-  }
-  const result: Array<{ value: string; label: string }> = []
-  for (const item of raw) {
-    if (!item || typeof item !== "object") {
-      continue
-    }
-    if ("options" in item && Array.isArray(item.options)) {
-      for (const nested of item.options) {
-        if (nested && typeof nested.value === "string") {
-          result.push({
-            value: nested.value,
-            label: nested.name ?? nested.value,
-          })
-        }
-      }
-    } else if ("value" in item && typeof item.value === "string") {
-      result.push({ value: item.value, label: item.name ?? item.value })
-    }
-  }
-  return result
-}
-
 function pickCurrentValue(
   candidate: string | null | undefined,
   options: ReadonlyArray<{ value: string; label: string }>,
@@ -186,6 +143,7 @@ export function useComposerSessionMeta({
   workspaceId,
   workspacePath,
   draftMode,
+  draftAccessLocked,
   draftCandidateKey,
   draftProviderId,
   targetAgent,
@@ -196,6 +154,7 @@ export function useComposerSessionMeta({
   workspaceId: string
   workspacePath?: string
   draftMode: boolean
+  draftAccessLocked?: AccessLevel
   draftCandidateKey?: string
   draftProviderId?: string
   targetAgent?: AgentProfile
@@ -203,6 +162,7 @@ export function useComposerSessionMeta({
   setComposerError: (message: string | null) => void
 }) {
   const { client, t, stores } = useApp()
+  const generation = client.endpointGeneration
   const targetAgentId = targetAgent?.id
   const [confirmedMeta, setConfirmedMeta] = useState<AcpSessionMeta | null>(
     null,
@@ -213,7 +173,7 @@ export function useComposerSessionMeta({
     select: DerivedSelect
     value: string
   } | null>(null)
-  const sessionMeta = useMemo(
+  const selectedMeta = useMemo(
     () =>
       confirmedMeta && optimisticPatch
         ? applyOptimisticSessionMeta(
@@ -250,19 +210,25 @@ export function useComposerSessionMeta({
     : undefined
   const cwd = draftMode ? workspacePath : undefined
   const metaKey = draftMode
-    ? JSON.stringify([workspaceId, targetAgentId, provider, draftCandidateKey])
+    ? JSON.stringify([
+        generation,
+        workspaceId,
+        targetAgentId,
+        provider,
+        draftCandidateKey,
+      ])
     : targetAgentId
-      ? `${threadId}:${targetAgentId}`
+      ? JSON.stringify([generation, threadId, targetAgentId])
       : ""
-  const activeMetaKeyRef = useRef(metaKey)
-  const prevMetaKeyRef = useRef<string | null>(null)
+  const activeMetaKeyRef = useRef<string | null>(null)
+  const [loadedKey, setLoadedKey] = useState<string | null>(null)
+  const sessionMeta = loadedKey === metaKey ? selectedMeta : null
 
   useEffect(() => {
     void metaRefreshTick
-    activeMetaKeyRef.current = metaKey
-    const keyChanged = prevMetaKeyRef.current !== metaKey
-    prevMetaKeyRef.current = metaKey
-    if (keyChanged) {
+    if (activeMetaKeyRef.current !== metaKey) {
+      activeMetaKeyRef.current = metaKey
+      setLoadedKey(metaKey)
       configReqRef.current += 1
       setOptimisticPatch(null)
       setConfirmedMeta(null)
@@ -378,12 +344,25 @@ export function useComposerSessionMeta({
     key: string
     level: AccessLevel
   }>()
-  const effectiveAccessLevel: AccessLevel =
-    draftMode && draftAccessLevel?.key === metaKey
-      ? draftAccessLevel.level
-      : targetAgent
-        ? accessLevelFromAgent(targetAgent)
-        : readDefaultAccessLevel()
+  const defaultAccessLevel = targetAgent
+    ? accessLevelFromAgent(targetAgent)
+    : readDefaultAccessLevel()
+  const requestedAccessLevel = draftMode
+    ? (draftAccessLocked ??
+      (draftAccessLevel?.key === metaKey
+        ? draftAccessLevel.level
+        : defaultAccessLevel))
+    : defaultAccessLevel
+  const threads = useStore(stores.thread)
+  const accessCeiling = draftMode
+    ? targetAgent?.permissionPolicy
+    : threads.find((thread) => thread.id === threadId)?.permissionPolicyCeiling
+  const effectiveAccessLevel =
+    accessCeiling &&
+    ACCESS_LEVELS.indexOf(requestedAccessLevel) >
+      ACCESS_LEVELS.indexOf(accessCeiling)
+      ? accessCeiling
+      : requestedAccessLevel
 
   const rawModeSelect = useMemo<DerivedSelect | null>(() => {
     if (!sessionMeta) {
@@ -425,7 +404,7 @@ export function useComposerSessionMeta({
       return null
     }
     const providerId = targetAgent?.providerId ?? ""
-    const isReadonlyTarget = targetAgent?.permissionPolicy === "readonly"
+    const isReadonlyTarget = effectiveAccessLevel === "readonly"
     const rawOptions = rawModeSelect.options
     const nonPermOptions = rawOptions.filter(
       (opt) => !isPermissionNativeMode(providerId, opt.value),
@@ -487,7 +466,7 @@ export function useComposerSessionMeta({
     rawModeSelect,
     t.cliDefaultOption,
     targetAgent?.providerId,
-    targetAgent?.permissionPolicy,
+    effectiveAccessLevel,
   ])
 
   const thoughtLevelSelect = useMemo<
@@ -703,11 +682,13 @@ export function useComposerSessionMeta({
         ...patch,
       })
       .then((updated) => {
+        if (client.endpointGeneration !== generation) return
         if (updated && typeof updated === "object" && "id" in updated) {
           stores.agent.set((prev) => upsertEntity(prev, updated))
         }
       })
       .catch((cause: unknown) => {
+        if (client.endpointGeneration !== generation) return
         stores.agent.set((prev) => upsertEntity(prev, prevAgent))
         setComposerError(
           cause instanceof Error && cause.message.trim().length > 0
@@ -772,6 +753,7 @@ export function useComposerSessionMeta({
     modelSelect,
     modeSelect,
     thoughtLevelSelect,
+    accessCeiling,
     effectiveAccessLevel,
     handleAccessLevelChange,
     handleModelChange,

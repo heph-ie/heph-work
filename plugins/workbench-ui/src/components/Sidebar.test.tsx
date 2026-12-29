@@ -14,6 +14,7 @@ import { AppProvider } from "../app-context.js"
 import { createClientKernel } from "../client-kernel.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
+import { InlineConversationTitle } from "./InlineConversationTitle.js"
 import { Sidebar } from "./Sidebar.js"
 
 afterEach(cleanup)
@@ -105,9 +106,18 @@ function setup() {
   const call = vi.fn(
     async (
       method: string,
-      p: { channelId: string; pinned?: boolean; archived?: boolean },
+      p: {
+        channelId?: string
+        pinned?: boolean
+        archived?: boolean
+        name?: string
+      },
     ) => {
+      if (method === "acp.probePresets") return []
+      if (method === "workspace.update")
+        return { ...stores.workspace.getSnapshot()[0], name: p.name }
       const row = stores.channel.getSnapshot().find((c) => c.id === p.channelId)
+      if (method === "channel.rename") return { ...row, name: p.name }
       if (method === "channel.setPinned")
         return { ...row, pinnedAt: p.pinned ? createdAt : undefined }
       if (method === "channel.setArchived")
@@ -136,6 +146,111 @@ function choose(trigger: string, name: string) {
 function rows() {
   return screen.getAllByTestId(/^nav-channel-/).map((row) => row.title)
 }
+it("anchors Quick Add to the chosen channel after a reorder with its menu open", () => {
+  const { stores } = setup()
+  const row = screen.getByTestId("nav-channel-b")
+  fireEvent.click(screen.getByTestId("channel-more-b"))
+  act(() =>
+    stores.channel.set((channels) =>
+      channels.map((channel) =>
+        channel.id === "b" ? { ...channel, pinnedAt: "2026-01-02" } : channel,
+      ),
+    ),
+  )
+  expect(rows()).toEqual(["main", "b", "pin", "a"])
+  row.getBoundingClientRect = () => new DOMRect(12, 70, 220, 32)
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add agent" }))
+  const anchor = screen.getByTestId("quick-add-agent-popover").parentElement
+  expect(anchor?.style.left).toBe("208px")
+  expect(anchor?.style.top).toBe("102px")
+})
+it.each([
+  ["project-more-w", "Rename project", "workspace.update", { id: "w" }],
+  [
+    "channel-more-b",
+    "Rename conversation",
+    "channel.rename",
+    { channelId: "b" },
+  ],
+] as const)(
+  "cancels %s with Escape and commits once on blur after IME selection",
+  async (trigger, name, method, target) => {
+    const { call } = setup()
+    function edit() {
+      choose(trigger, name)
+      const input = screen.getByRole("textbox", { name })
+      fireEvent.change(input, { target: { value: "  名称  " } })
+      return input
+    }
+    const cancelled = edit()
+    fireEvent.keyDown(cancelled, { key: "Escape" })
+    fireEvent.blur(cancelled)
+    expect(screen.queryByRole("textbox", { name })).toBeNull()
+    const input = edit()
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true })
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
+    fireEvent.keyDown(input, { key: "Process" })
+    expect(call).not.toHaveBeenCalled()
+    fireEvent.blur(input)
+    expect(call.mock.calls).toEqual([[method, { ...target, name: "名称" }]])
+    expect(await screen.findByText("名称")).toBeTruthy()
+  },
+)
+it("does not rename a DM when its display name is left unchanged", () => {
+  const { stores, call } = setup()
+  act(() =>
+    stores.channel.set((channels) =>
+      channels.map((channel) =>
+        channel.id === "a"
+          ? { ...channel, kind: "dm", name: "dm-Test" }
+          : channel,
+      ),
+    ),
+  )
+  choose("channel-more-a", "Rename conversation")
+  const input = screen.getByRole("textbox", { name: "Rename conversation" })
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(call).not.toHaveBeenCalled()
+})
+it("preserves newer titles on blur and only saves a confirmed Chinese thread name", async () => {
+  const stores = createWorkbenchStores()
+  const thread = { id: "child", workspaceId, channelId: "b", createdAt }
+  const call = vi.fn().mockResolvedValue({
+    ...thread,
+    title: "标题",
+  })
+  const client = { call } as unknown as DaemonRpcClient
+  const header = (title: string) => (
+    <AppProvider stores={stores} client={client} initialLocale="zh-CN">
+      <InlineConversationTitle title={title} channelId="b" threadId="child" />
+    </AppProvider>
+  )
+  const view = render(header("原名"))
+  fireEvent.click(screen.getByRole("button", { name: "重命名子线程" }))
+  view.rerender(header("新名"))
+  fireEvent.blur(screen.getByRole("textbox"))
+  expect(call).not.toHaveBeenCalled()
+  function edit() {
+    fireEvent.click(screen.getByRole("button", { name: "重命名子线程" }))
+    const input = screen.getByRole("textbox")
+    fireEvent.change(input, { target: { value: "  标题 " } })
+    return input
+  }
+  const cancelled = edit()
+  fireEvent.keyDown(cancelled, { key: "Escape" })
+  fireEvent.blur(cancelled)
+  const input = edit()
+  fireEvent.keyDown(input, { key: "Escape", isComposing: true })
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
+  expect(call).not.toHaveBeenCalled()
+  fireEvent.blur(input)
+  expect(call.mock.calls).toEqual([
+    ["thread.rename", { threadId: "child", title: "标题" }],
+  ])
+  await waitFor(() =>
+    expect(stores.thread.getSnapshot()[0]?.title).toBe("标题"),
+  )
+})
 it("orders main, pinned and last human sends with stable ties, excluding automation until pinned", async () => {
   const { stores, call } = setup()
   expect(rows()).toEqual(["main", "pin", "a", "b"])

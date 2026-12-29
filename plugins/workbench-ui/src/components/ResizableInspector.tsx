@@ -8,26 +8,19 @@ import {
   PinOff,
   X,
 } from "lucide-react"
-import {
-  Activity,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react"
+import { Activity, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp, useWorkbenchSnapshot } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { TypedStorage } from "../lib/async-resource.js"
 import { latestThreadId } from "../lib/project-helpers.js"
-import { providerSubagents } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
+import { isDelegatedTaskActive } from "../lib/thread-activity.js"
+import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { Button } from "../primitives/Button.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
-import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
 import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
 import { usePanelSelection } from "./usePanelSelection.js"
@@ -306,11 +299,7 @@ export function ResizableInspector({
           (task) => task.childThreadId === resolvedThread.id,
         )
       : undefined) ?? latestDelegatedTask
-  const events = useStore(stores.turnEvent)
-  const providers = useMemo(
-    () => providerSubagents(events, parentThreadId),
-    [events, parentThreadId],
-  )
+  const providers = useProviderSubagents(parentThreadId)
   const leadAgent = channel
     ? agents.find((a) => a.id === channel.leadAgentId)
     : undefined
@@ -531,7 +520,7 @@ export function ResizableInspector({
             />
             <div className="flex flex-1 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
               <div
-                aria-label="Inspector"
+                aria-label={t.openInInspector}
                 aria-orientation="vertical"
                 className="flex flex-col items-center gap-1"
                 role="tablist"

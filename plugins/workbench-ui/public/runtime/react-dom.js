@@ -1,5 +1,6 @@
 export default globalThis.__HEPH_RUNTIME__.reactDOM.default
 export const {
+  browser,
   createPortal,
   flushSync,
   preconnect,

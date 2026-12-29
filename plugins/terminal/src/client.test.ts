@@ -5,7 +5,9 @@ import type {
   UiSlotRegistry,
 } from "@heph/plugin-sdk/client"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import * as react from "react"
 import { createElement } from "react"
+import * as reactDOMClient from "react-dom/client"
 import { expect, it, vi } from "vitest"
 import { formatTerminalPath, terminalTarget } from "./BottomTerminalDrawer.js"
 import plugin from "./client.js"
@@ -71,6 +73,7 @@ it("retains tabs through Settings and closes each PTY on removal or unmount", as
   )
   const socket = vi.fn(() => ({ close: vi.fn() }))
   plugin({
+    runtime: { react, reactDOMClient },
     ui: {
       register(kind: string, spec: UiSlotRegistry["keybinding"]) {
         slots.set(kind, spec)
@@ -197,6 +200,49 @@ it("uses the selected DM agent and workspace when a checkout is unavailable", ()
 })
 
 const terminals: { disableStdin: boolean }[] = []
+it.each(["opening", "ready"])(
+  "does not send a revoked %s terminal's close to a replacement daemon",
+  async (phase) => {
+    const controller = new AbortController()
+    const opened = Promise.withResolvers<{ ptyId: string }>()
+    const call = vi
+      .fn()
+      .mockReturnValueOnce(opened.promise)
+      .mockResolvedValue({})
+    const close = vi.fn()
+    const open = vi.fn(() => ({ close }))
+    const view = render(
+      createElement(TerminalDrawer, {
+        ctx: {
+          rpc: { signal: controller.signal, call },
+          ws: { open },
+        } as unknown as HephClientContext,
+        snapshot: {
+          locale: "en",
+          preferences: { monoFontSize: 13 },
+          activeTerminalTheme: {},
+        } as unknown as ReadonlyWorkbenchSnapshot,
+        active: true,
+        visible: true,
+        threadId: "old",
+        cwd: "/repo",
+      }),
+    )
+    await waitFor(() => expect(call).toHaveBeenCalledOnce())
+    if (phase === "ready") {
+      opened.resolve({ ptyId: "old-shell" })
+      await waitFor(() => expect(open).toHaveBeenCalledOnce())
+    }
+    controller.abort()
+    view.unmount()
+    opened.resolve({ ptyId: "old-shell" })
+    await opened.promise
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["pty.open"])
+    if (phase === "ready") expect(close).toHaveBeenCalledOnce()
+    else expect(open).not.toHaveBeenCalled()
+  },
+)
+
 it("disables stdin on disconnect and reattaches a live shell, restarting after exit", async () => {
   const call = vi
     .fn()

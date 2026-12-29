@@ -12,21 +12,23 @@ import {
   Square,
   Unlink,
 } from "lucide-react"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import {
   type ChildWorktreeCardData,
-  isDelegatedTaskActive,
   isLive,
   latestStep,
   oneLine,
   type RosterEntry,
+  resolveSubagentWorktree,
   rosterRows,
   rosterSummary,
 } from "../lib/delegation-roster.js"
 import { formatDurationMs } from "../lib/format.js"
+import { isDelegatedTaskActive } from "../lib/thread-activity.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
+import { useNow } from "../lib/useNow.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
@@ -34,59 +36,54 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
 
-export type { ChildWorktreeCardData }
-export interface DelegationRosterProps {
+const empty: readonly never[] = []
+
+export interface RosterInput {
   tasks?: readonly DelegatedTask[]
   cards?: readonly ChildWorktreeCardData[]
   providers?: readonly ProviderSubagent[]
-  channelId?: string
-  workspaceId?: string
-  agents?: readonly AgentProfile[]
-  worktrees?: readonly Worktree[]
-  pendingQuestionTaskIds?: ReadonlySet<string>
-  onVisibleTaskIdsChange?: (ids: readonly string[]) => void
 }
 
-const empty: readonly never[] = []
-export function DelegationRoster({
-  tasks = empty,
-  cards = empty,
-  providers = empty,
-  channelId,
-  workspaceId,
-  agents,
-  worktrees,
-  pendingQuestionTaskIds,
-  onVisibleTaskIdsChange,
-}: DelegationRosterProps) {
-  const { stores, t } = useApp()
+// The timeline and the list must agree on visible assignments in the same
+// render, including immediately after expansion or a priority change.
+export function useDelegationRoster(
+  threadId: string,
+  { tasks = empty, cards = empty, providers = empty }: RosterInput,
+) {
+  const { t } = useApp()
   const input = useActivityInput()
-  const profiles = useStore(stores.agent)
-  const trees = useStore(stores.worktree)
-  const [expanded, setExpanded] = useState(false)
+  // TurnStream stays mounted across navigation. Expansion belongs to one
+  // visit, even when a detached child leads back to the same parent.
+  const visit = useMemo(() => Symbol(threadId), [threadId])
+  const [expandedVisit, setExpandedVisit] = useState<symbol>()
+  const expanded = expandedVisit === visit
   const rows = useMemo(
-    () => rosterRows(tasks, cards, providers, pendingQuestionTaskIds, input, t),
-    [tasks, cards, providers, pendingQuestionTaskIds, input, t],
+    () => rosterRows(tasks, cards, providers, input, t),
+    [tasks, cards, providers, input, t],
   )
   const grouped = rows.length > 3
-  const visible =
-    grouped && !expanded ? rows.slice(0, rows.some(isLive) ? 3 : 0) : rows
-  const ids = JSON.stringify(
-    visible.flatMap(({ task }) => (task ? [task.id] : [])),
+  const visible = useMemo(
+    () =>
+      grouped && !expanded ? rows.slice(0, rows.some(isLive) ? 3 : 0) : rows,
+    [grouped, expanded, rows],
   )
-  useLayoutEffect(() => {
-    if (!onVisibleTaskIdsChange) return
-    onVisibleTaskIdsChange(JSON.parse(ids))
-    return () => onVisibleTaskIdsChange([])
-  }, [ids, onVisibleTaskIdsChange])
-  const ticking = visible.some((row) => isLive(row) && row.startedAt)
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (!ticking) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [ticking])
+  const toggle = () => setExpandedVisit(expanded ? undefined : visit)
+  return { rows, visible, grouped, expanded, toggle }
+}
+
+export function DelegationRoster({
+  roster: { rows, visible, grouped, expanded, toggle },
+  channelId,
+  workspaceId,
+}: {
+  roster: ReturnType<typeof useDelegationRoster>
+  channelId?: string
+  workspaceId?: string
+}) {
+  const { stores, t } = useApp()
+  const agents = useStore(stores.agent)
+  const worktrees = useStore(stores.worktree)
+  const now = useNow(visible.some((row) => isLive(row) && row.startedAt))
   if (!rows.length) return null
   return (
     <div
@@ -98,7 +95,7 @@ export function DelegationRoster({
           type="button"
           data-testid="delegation-roster-summary"
           aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
+          onClick={toggle}
           className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs font-medium text-ink-secondary tabular-nums hover:bg-subtle"
         >
           <ChevronDown
@@ -116,8 +113,8 @@ export function DelegationRoster({
               key={row.key}
               row={row}
               now={now}
-              agents={agents ?? profiles}
-              worktrees={worktrees ?? trees}
+              agents={agents}
+              worktrees={worktrees}
               workspaceId={workspaceId}
               channelId={channelId}
             />
@@ -128,7 +125,7 @@ export function DelegationRoster({
         <button
           type="button"
           className="w-full border-t-[0.5px] border-hairline px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle"
-          onClick={() => setExpanded(true)}
+          onClick={toggle}
         >
           {t.rosterExpand(rows.length)}
         </button>
@@ -182,11 +179,11 @@ function RosterRow({
   const agent = agents.find((a) => a.id === profile)
   const name = agent?.name || card?.agentLabel || profile || t.subagent
   const worktreeId = task?.worktreeId ?? thread?.worktreeId
-  const tree = worktrees.find((w) =>
-    worktreeId ? w.id === worktreeId : w.path === card?.worktreePath,
+  const { tree, path: worktreePath } = resolveSubagentWorktree(
+    worktrees,
+    worktreeId,
+    card?.worktreePath,
   )
-  const worktreePath =
-    tree?.status === "removed" ? undefined : (tree?.path ?? card?.worktreePath)
   const byTurn = useStore(stores.turnEventsByTurnId)
   const events = turn ? (byTurn.get(turn.id) ?? empty) : empty
   const session = turn ? input.sessions.get(turn.memberSessionId) : undefined
@@ -209,6 +206,7 @@ function RosterRow({
       revision?.id,
       task?.updatedAt,
     ].join(":"),
+    row.key,
   )
   const branch =
     inspection?.isGit === false || inspection?.branch === null
@@ -417,19 +415,11 @@ function ManagedActions({
   active: boolean
 }) {
   const { t } = useApp()
-  const activeTask = isDelegatedTaskActive(task.status)
-  const { stop, stopping, stopTitle, canStop } = useStopExecution(
+  const { stop, stopping, stopScope, canStop } = useStopExecution(
     task.childThreadId,
-    activeTask ? task.id : undefined,
+    isDelegatedTaskActive(task.status) ? task.id : undefined,
   )
   const { detach, detaching } = useDetachSubagent(task.childThreadId)
-  const scope = stopping
-    ? t.stopping
-    : !activeTask
-      ? stopTitle
-      : stopTitle === t.stop
-        ? t.cancelTask
-        : `${t.cancelTask} ${stopTitle}`
   return (
     <>
       {task.status !== "queued" && task.status !== "starting" && (
@@ -446,14 +436,14 @@ function ManagedActions({
           <Unlink size={14} aria-hidden />
         </Button>
       )}
-      {active && (activeTask || canStop) && (
+      {active && (canStop || stopping) && (
         <Button
           size="icon-sm"
           variant="ghost"
           disabled={detaching}
           loading={stopping}
-          title={scope}
-          aria-label={scope}
+          title={stopScope}
+          aria-label={stopScope}
           onClick={stop}
           data-testid={`delegated-task-cancel-${task.id}`}
         >

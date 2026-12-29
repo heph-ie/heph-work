@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { useLayoutEffect, useRef } from "react"
+import { Profiler, useLayoutEffect, useRef } from "react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { createWorkbenchStores } from "../stores.js"
 import { useStreamScroll } from "./useStreamScroll.js"
 
 const history = (size: number) =>
@@ -196,6 +197,48 @@ it("ignores zoom, editing, composition and downward gestures", () => {
   expect(jump()).toBeNull()
 })
 
+it.each(["PageUp", "Home", "ArrowUp", " "])(
+  "only detaches on %j when the viewport itself receives the key",
+  (key) => {
+    render(<Stream />)
+    const keyEvent = { key, shiftKey: key === " " }
+    const button = screen.getByText("2")
+    const link = document.createElement("a")
+    link.href = "#details"
+    const details = document.createElement("details")
+    const summary = document.createElement("summary")
+    details.append(summary)
+    button.parentElement?.append(link, details)
+    for (const target of [button, link, details, summary]) {
+      fireEvent.keyDown(target, keyEvent)
+      expect(jump()).toBeNull()
+    }
+    fireEvent.keyDown(host(), keyEvent)
+    expect(jump()?.textContent).toBe("Jump 0")
+  },
+)
+
+it("skips commits for focus changes outside rows and within the same row", () => {
+  const onRender = vi.fn()
+  render(
+    <Profiler id="stream" onRender={onRender}>
+      <Stream />
+    </Profiler>,
+  )
+  onRender.mockClear()
+  const edit = screen.getByLabelText("edit")
+  act(() => edit.focus())
+  act(() => edit.blur())
+  expect(onRender).not.toHaveBeenCalled()
+  const first = screen.getByText("2")
+  const second = document.createElement("button")
+  first.parentElement?.append(second)
+  act(() => first.focus())
+  onRender.mockClear()
+  act(() => second.focus())
+  expect(onRender).not.toHaveBeenCalled()
+})
+
 it("lets a nested tool log consume upward gestures until it reaches its top", () => {
   render(<Stream />)
   const log = document.createElement("pre")
@@ -326,6 +369,147 @@ it("restores a detached offset on reload after delayed hydration", () => {
   expect(host().scrollTop).toBe(180)
   expect(jump()?.textContent).toBe("Jump 0")
 })
+
+it("uses the incoming thread's rows when layout runs during observer setup", () => {
+  const { rerender } = render(<Stream />)
+  fireEvent.wheel(host(), { deltaY: -120 })
+  scrollTo(127)
+  rerender(<Stream threadId="other" entries={history(3)} />)
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly callback: () => void) {}
+      observe() {
+        this.callback()
+      }
+      disconnect() {}
+    },
+  )
+  rerender(<Stream />)
+  expect(jump()?.textContent).toBe("Jump 0")
+  expect(host().scrollTop).toBe(127)
+})
+
+it("removes the persisted anchor immediately when returning to follow mode", () => {
+  render(<Stream />)
+  fireEvent.wheel(host(), { deltaY: -120 })
+  scrollTo(127)
+  fireEvent(window, new Event("pagehide"))
+  expect(localStorage.length).toBeGreaterThan(0)
+  fireEvent.click(screen.getByText("Jump 0"))
+  expect(localStorage.length).toBe(0)
+})
+
+it("discards a stored follow marker when the thread opens", () => {
+  const key = 'heph.stream.v1.["daemon","workspace","thread"]'
+  localStorage.setItem(key, JSON.stringify({ following: true }))
+  render(<Stream />)
+  expect(host().scrollTop).toBe(300)
+  expect(localStorage.getItem(key)).toBeNull()
+})
+
+it("remembers the 50 most recently read threads without evicting other settings", () => {
+  localStorage.setItem("heph.streamWidth", "640")
+  const { rerender, unmount } = render(<Stream threadId="0" />)
+  for (let i = 0; i < 50; i++) {
+    if (i) rerender(<Stream threadId={String(i)} />)
+    fireEvent.wheel(host(), { deltaY: -120 })
+    scrollTo(130)
+  }
+  rerender(<Stream threadId="0" />)
+  expect(host().scrollTop).toBe(130)
+  rerender(<Stream threadId="50" />)
+  fireEvent.wheel(host(), { deltaY: -120 })
+  scrollTo(140)
+  unmount()
+  const next = render(<Stream threadId="1" />)
+  expect(jump()).toBeNull()
+  next.rerender(<Stream threadId="2" />)
+  expect(host().scrollTop).toBe(130)
+  next.rerender(<Stream threadId="0" />)
+  expect(host().scrollTop).toBe(130)
+  next.rerender(<Stream threadId="50" />)
+  expect(host().scrollTop).toBe(140)
+  expect(localStorage.getItem("heph.streamWidth")).toBe("640")
+})
+
+it("evicts deletions missed while offline only after a successful full snapshot", () => {
+  const stores = createWorkbenchStores()
+  stores.daemon.set((prev) => ({ ...prev, endpoint: { url: "daemon" } }))
+  const { rerender, unmount } = render(<Stream daemonId="other" />)
+  fireEvent.wheel(host(), { deltaY: -120 })
+  scrollTo(100)
+  rerender(<Stream threadId="live" />)
+  fireEvent.wheel(host(), { deltaY: -120 })
+  scrollTo(110)
+  rerender(<Stream />)
+  fireEvent.wheel(host(), { deltaY: -120 })
+  scrollTo(120)
+  fireEvent(window, new Event("pagehide"))
+  stores.beginHydration().finish()
+  expect(localStorage.length).toBe(3)
+  const fence = stores.beginHydration()
+  stores.thread.set(() => [
+    {
+      id: "live",
+      workspaceId: "workspace",
+      channelId: "channel",
+      createdAt: "2026-12-24T00:00:00.000Z",
+    },
+  ])
+  fence.finish(10)
+  unmount()
+  const next = render(<Stream />)
+  expect(jump()).toBeNull()
+  next.rerender(<Stream daemonId="other" />)
+  expect(host().scrollTop).toBe(100)
+  next.rerender(<Stream threadId="live" />)
+  expect(host().scrollTop).toBe(110)
+})
+
+it.each(["thread.deleted", "channel.deleted", "workspace.deleted"])(
+  "evicts only matching anchors on %s even before unmount",
+  (type) => {
+    const stores = createWorkbenchStores()
+    stores.daemon.set((prev) => ({ ...prev, endpoint: { url: "daemon" } }))
+    const createdAt = "2026-12-24T00:00:00.000Z"
+    const workspaceId = "workspace"
+    const channelId = "channel"
+    stores.thread.set(() => [
+      { id: "thread", channelId, workspaceId, createdAt },
+    ])
+    const { rerender, unmount } = render(<Stream daemonId="other" />)
+    fireEvent.wheel(host(), { deltaY: -120 })
+    scrollTo(100)
+    rerender(<Stream workspaceId="other" />)
+    fireEvent.wheel(host(), { deltaY: -120 })
+    scrollTo(110)
+    rerender(<Stream threadId="unrelated" />)
+    fireEvent.wheel(host(), { deltaY: -120 })
+    scrollTo(120)
+    rerender(<Stream />)
+    fireEvent.wheel(host(), { deltaY: -120 })
+    scrollTo(130)
+    fireEvent(window, new Event("pagehide"))
+    stores.applyEnvelope({
+      type,
+      workspaceId,
+      id: "evt",
+      seq: 1,
+      createdAt,
+      payload: { threadId: "thread", channelId, workspaceId },
+    })
+    unmount()
+    const next = render(<Stream />)
+    expect(jump()).toBeNull()
+    next.rerender(<Stream daemonId="other" />)
+    expect(host().scrollTop).toBe(100)
+    next.rerender(<Stream workspaceId="other" />)
+    expect(host().scrollTop).toBe(110)
+    next.rerender(<Stream threadId="unrelated" />)
+    expect(host().scrollTop).toBe(type === "workspace.deleted" ? 300 : 120)
+  },
+)
 
 it("follows the current thread if a stored row no longer exists", () => {
   const { unmount } = render(<Stream />)

@@ -5,13 +5,19 @@ import type {
   ProviderSubagent,
   Turn,
   TurnEvent,
+  Worktree,
 } from "@heph/protocol"
 import type { Dictionary } from "../i18n/index.js"
 import type { StatusKind } from "../primitives/StatusBadge.js"
 import { providerKey } from "./provider-subagents.js"
 import { providerText } from "./provider-text.js"
-import { type indexActivity, selectThreadActivity } from "./thread-activity.js"
-import { record, shellCommand, shortenPath } from "./turn-event-format.js"
+import { asRecord, firstNonBlank } from "./record.js"
+import {
+  type indexActivity,
+  isDelegatedTaskActive,
+  selectThreadActivity,
+} from "./thread-activity.js"
+import { shellCommand, shortenPath } from "./turn-event-format.js"
 
 export interface ChildWorktreeCardData {
   threadId: string
@@ -26,13 +32,17 @@ export interface ChildWorktreeCardData {
   worktreePath?: string
 }
 
-export function isDelegatedTaskActive(status: DelegatedTaskStatus): boolean {
-  return (
-    status === "queued" ||
-    status === "starting" ||
-    status === "running" ||
-    status === "waiting_question"
+export function resolveSubagentWorktree(
+  worktrees: readonly Worktree[],
+  id?: string,
+  fallbackPath?: string,
+) {
+  const tree = worktrees.find((item) =>
+    id ? item.id === id : item.path === fallbackPath,
   )
+  const path =
+    tree?.status === "removed" ? undefined : (tree?.path ?? fallbackPath)
+  return { tree, path }
 }
 
 // A human can continue the conversation after the original assignment ends.
@@ -114,7 +124,6 @@ export function rosterRows(
   tasks: readonly DelegatedTask[],
   cards: readonly ChildWorktreeCardData[],
   providers: readonly ProviderSubagent[],
-  pending: ReadonlySet<string> | undefined,
   input: Activity,
   t: Dictionary,
 ) {
@@ -133,7 +142,6 @@ export function rosterRows(
     )
     const question =
       status === "waiting_question" ||
-      pending?.has(task.id) ||
       input.questions.get(task.childThreadId)?.some((q) => q.taskId === task.id)
     const gate = approval(task.childThreadId)
     const badge = gate
@@ -225,17 +233,15 @@ export function latestStep(events: readonly TurnEvent[], failed: boolean) {
     sequence = -1
   for (const { kind, payload, sequence: seq } of events) {
     if (seq <= sequence || !payload || typeof payload !== "object") continue
-    const p = record(payload)
+    const p = asRecord(payload)
     let values: unknown[]
     if (failed && kind === "error") values = [p.message, p.summary]
     else if (!failed && (kind === "tool_call" || kind === "tool_result")) {
-      const input = record(p.rawInput)
+      const input = asRecord(p.rawInput)
       const command = shellCommand(
         input.command ?? input.cmd ?? input.CommandLine ?? p.command,
       )
-      const name = [p.title, p.tool, p.name].find(
-        (v): v is string => typeof v === "string" && !!v.trim(),
-      )
+      const name = firstNonBlank(p.title, p.tool, p.name)
       const path = input.file_path ?? input.filePath ?? input.path ?? p.path
       const target =
         input.query ??
@@ -255,8 +261,8 @@ export function latestStep(events: readonly TurnEvent[], failed: boolean) {
         p.title,
       ]
     else continue
-    const value = values.find((v) => typeof v === "string" && v.trim())
-    if (typeof value === "string") {
+    const value = firstNonBlank(...values)
+    if (value) {
       latest = value
       sequence = seq
     }

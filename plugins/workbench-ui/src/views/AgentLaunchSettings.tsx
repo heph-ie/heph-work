@@ -13,19 +13,26 @@ export function argsOf(value: string) {
 export function Policy({
   value,
   onChange,
+  onInherit,
 }: {
-  value: HostToolsPolicy
+  value: HostToolsPolicy | undefined
   onChange: (v: HostToolsPolicy) => void
+  onInherit?: () => void
 }) {
   const { t } = useApp()
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="font-medium text-label">{t.hostToolsPolicy}</span>
-      <SegmentedControl<HostToolsPolicy>
+      <SegmentedControl<HostToolsPolicy | "inherit">
         ariaLabel={t.hostToolsPolicy}
-        value={value}
-        onChange={onChange}
+        value={value ?? "inherit"}
+        onChange={(next) =>
+          next === "inherit" ? onInherit?.() : onChange(next)
+        }
         options={[
+          ...(onInherit
+            ? [{ value: "inherit" as const, label: t.hostToolsInherited }]
+            : []),
           { value: "agent", label: t.hostToolsAgent },
           { value: "host", label: t.hostToolsHost },
         ]}

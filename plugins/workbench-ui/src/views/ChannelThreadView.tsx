@@ -434,11 +434,7 @@ export function ChannelThreadView({
             />
           </div>
           <div className="isolate flex shrink-0 flex-col pt-2">
-            <PendingApprovalDock
-              threadId={thread.id}
-              workspaceId={channel.workspaceId}
-              channelId={channel.id}
-            />
+            <PendingApprovalDock threadId={thread.id} channelId={channel.id} />
             <ChatComposer
               channelId={channel.id}
               key={thread.id}

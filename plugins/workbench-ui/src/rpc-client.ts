@@ -149,7 +149,7 @@ export interface HostPluginEntry extends SdkHostPluginEntry {
  * (RFC-4122 v4) or timestamp/random when `crypto.randomUUID` is unavailable
  * on non-secure HTTP origins (e.g. LAN IPs like `http://172.x.x.x:8787`).
  */
-function generateRequestId(): string {
+export function generateRequestId(): string {
   if (
     typeof crypto !== "undefined" &&
     typeof crypto.randomUUID === "function"
@@ -321,6 +321,8 @@ export class DaemonRpcClient {
   readonly #keepalive: KeepaliveOptions | undefined
   readonly #backoff: { baseMs: number; maxMs: number }
   #generation = 0
+  #endpointGeneration = 0
+  #endpointLifetime = new AbortController()
   #ws: WebSocket | null = null
   /** Live + draining sockets, keyed by the endpoint URL they target. */
   readonly #sockets = new Map<WebSocket, string>()
@@ -372,6 +374,7 @@ export class DaemonRpcClient {
    * Ephemeral store caches are cleared via `onSwitch` before connecting.
    */
   switchDaemon(endpoint: DaemonEndpoint): void {
+    this.#revokeEndpoint()
     this.#endpoint = endpoint
     this.#daemonInstanceId = undefined
     this.#lastSeq = null
@@ -379,6 +382,21 @@ export class DaemonRpcClient {
     this.#onEndpointSwitch?.(endpoint)
     this.#onSwitch?.()
     this.#beginRun()
+  }
+
+  /** Changes before teardown, even on a same-URL token switch. Reconnects retain it. */
+  get endpointGeneration(): number {
+    return this.#endpointGeneration
+  }
+
+  get endpointSignal(): AbortSignal {
+    return this.#endpointLifetime.signal
+  }
+
+  #revokeEndpoint() {
+    this.#endpointGeneration++
+    this.#endpointLifetime.abort()
+    if (!this.#closed) this.#endpointLifetime = new AbortController()
   }
 
   /** URL of the currently-connected endpoint (for auxiliary channels). */
@@ -717,6 +735,7 @@ export class DaemonRpcClient {
   /** Full teardown; the client cannot be reused afterwards. */
   close(): void {
     this.#closed = true
+    this.#revokeEndpoint()
     this.#teardownRun()
     this.#setState("closed")
   }
@@ -970,15 +989,26 @@ export class DaemonRpcClient {
     init: RequestInit,
     what: string,
   ): Promise<unknown> {
+    // A body already buffered by fetch can finish decoding after abort().
+    const endpoint = this.endpointSignal
+    function checkEndpoint() {
+      if (endpoint.aborted)
+        throw new RequestAbortedError(`${what} aborted by the client`)
+    }
+    checkEndpoint()
     let response: Response
     try {
       response = await fetch(url, { ...init, signal: this.#abort.signal })
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
+      if (
+        endpoint.aborted ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
         throw new RequestAbortedError(`${what} aborted by the client`)
       }
       throw new TransportError(`${what} transport failed: ${String(error)}`)
     }
+    checkEndpoint()
     if (response.status === 401) {
       throw new DaemonAuthError("daemon rejected the Bearer token")
     }
@@ -988,11 +1018,15 @@ export class DaemonRpcClient {
         response.status,
       )
     }
+    let body: unknown
     try {
-      return await response.json()
+      body = await response.json()
     } catch {
+      checkEndpoint()
       throw new TransportError(`${what} response was not JSON`)
     }
+    checkEndpoint()
+    return body
   }
 
   #setState(state: ConnectionState): void {
@@ -1003,6 +1037,36 @@ export class DaemonRpcClient {
       missedEvents: this.#missedEvents,
     }))
   }
+}
+
+/** A plugin may keep a callback longer than its endpoint or its Cordis fiber. */
+export function createScopedRpcClient(
+  client: Pick<
+    DaemonRpcClient,
+    "call" | "endpointGeneration" | "endpointSignal"
+  >,
+  isCurrent: () => boolean,
+) {
+  const generation = client.endpointGeneration
+  const lifetime = new AbortController()
+  const signal = client.endpointSignal
+    ? AbortSignal.any([client.endpointSignal, lifetime.signal])
+    : lifetime.signal
+  const active = () =>
+    !signal.aborted && generation === client.endpointGeneration && isCurrent()
+  function check() {
+    if (!active()) throw new RequestAbortedError("Plugin connection expired")
+  }
+  const rpc = Object.freeze({
+    signal,
+    async call<T = unknown>(...args: Parameters<DaemonRpcClient["call"]>) {
+      check()
+      const result = await client.call<T>(...args)
+      check()
+      return result
+    },
+  })
+  return { rpc, active, check, revoke: () => lifetime.abort() }
 }
 
 export { DaemonRpcClient as RpcClient }

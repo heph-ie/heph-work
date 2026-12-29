@@ -5,8 +5,13 @@ import {
   useRef,
   useState,
 } from "react"
-import { TypedStorage } from "./async-resource.js"
 import { isImeCompositionKey } from "./ime.js"
+import {
+  type Anchor,
+  readAnchor,
+  streamAnchorKey,
+  trackAnchor,
+} from "./stream-anchors.js"
 
 interface StreamEntry {
   id: string
@@ -25,27 +30,6 @@ interface StreamScrollOptions {
 
 const PAGE_SIZE = 80
 const ROW = "[data-entry-key]"
-
-interface Anchor {
-  entryId: string
-  offset: number
-}
-
-function readAnchor(key: string) {
-  return TypedStorage.get<Anchor | undefined>(
-    key,
-    (raw) => {
-      const value = JSON.parse(raw)
-      if (
-        value?.following === false &&
-        typeof value.entryId === "string" &&
-        Number.isFinite(value.offset)
-      )
-        return { entryId: value.entryId, offset: value.offset }
-    },
-    undefined,
-  )
-}
 
 function scrollable(node: HTMLElement) {
   return (
@@ -111,7 +95,7 @@ export function useStreamScroll({
   entries,
   activityKey,
 }: StreamScrollOptions) {
-  const key = `heph.stream.v1.${JSON.stringify([daemonId, workspaceId, threadId])}`
+  const key = streamAnchorKey(daemonId, workspaceId, threadId)
   const initial = useMemo<Position>(() => {
     const anchor = readAnchor(key)
     return anchor ? { phase: "restoring", anchor } : { phase: "following" }
@@ -148,11 +132,22 @@ export function useStreamScroll({
   const latest = useRef({ entries, startIndex })
   const controller = useRef<Controller | null>(null)
 
+  // Observer callbacks can run as soon as the incoming stream is attached.
+  useLayoutEffect(() => {
+    void activityKey
+    void position
+    latest.current = { entries, startIndex }
+    controller.current?.layout()
+  }, [activityKey, entries, position, startIndex])
+
   useLayoutEffect(() => {
     const content = contentRef.current
     if (!content) return
     const viewport = findViewport(content)
+    const storage = trackAnchor(key)
+    if (initial.phase === "following") storage.clear()
     let mode: Position = initial
+    let focusedRow: string | undefined
     let anchor = initial.phase === "restoring" ? initial.anchor : undefined
     let node: HTMLElement | undefined
     let previousTop = viewport.scrollTop
@@ -172,17 +167,11 @@ export function useStreamScroll({
       if (node && entryId) anchor = { entryId, offset: offset(node) }
     }
     const persist = () => {
-      if (mode.phase === "detached" && anchor)
-        TypedStorage.set(key, JSON.stringify({ following: false, ...anchor }))
+      if (mode.phase === "detached" && anchor) storage.save(anchor)
     }
     const transition = (position: Position) => {
       mode = position
-      setView((previous) => ({
-        initial,
-        position,
-        focusedId:
-          previous.initial === initial ? previous.focusedId : undefined,
-      }))
+      setView({ initial, position, focusedId: focusedRow })
     }
     const detach = (earlier = false) => {
       const { entries: rows, startIndex: start } = latest.current
@@ -204,7 +193,7 @@ export function useStreamScroll({
     const jump = () => {
       readingUp = false
       anchor = node = undefined
-      TypedStorage.set(key, JSON.stringify({ following: true }))
+      storage.clear()
       transition({ phase: "following" })
     }
     const layout = () => {
@@ -214,8 +203,10 @@ export function useStreamScroll({
           (row) => row.dataset.entryKey === anchor?.entryId,
         )
       if (mode.phase === "restoring") {
-        if (node) detach()
-        else jump()
+        if (node) {
+          detach()
+          persist()
+        } else jump()
       }
       if (mode.phase === "following") {
         if (viewport === content)
@@ -282,14 +273,7 @@ export function useStreamScroll({
         gesture(event, touchY > previous)
     }
     const keyDown = (event: KeyboardEvent) => {
-      if (
-        isImeCompositionKey(event) ||
-        (event.target instanceof Element &&
-          event.target.closest(
-            'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
-          ))
-      )
-        return
+      if (event.target !== viewport || isImeCompositionKey(event)) return
       if (
         ["PageUp", "Home", "ArrowUp"].includes(event.key) ||
         (event.shiftKey && event.key === " ")
@@ -303,6 +287,8 @@ export function useStreamScroll({
         target instanceof Element && content.contains(target)
           ? target.closest<HTMLElement>(ROW)?.dataset.entryKey
           : undefined
+      if (focusedRow === id) return
+      focusedRow = id
       setView({ initial, position: mode, focusedId: id })
     }
     controller.current = { layout, jump, earlier }
@@ -321,20 +307,15 @@ export function useStreamScroll({
     viewport.addEventListener("touchmove", touchMove, options)
     viewport.addEventListener("keydown", keyDown, options)
     window.addEventListener("pagehide", persist, options)
+    layout()
     return () => {
       persist()
+      storage.close()
       controller.current = null
       observer?.disconnect()
       listeners.abort()
     }
   }, [contentRef, initial, key])
-
-  useLayoutEffect(() => {
-    void activityKey
-    void position
-    latest.current = { entries, startIndex }
-    controller.current?.layout()
-  }, [activityKey, entries, position, startIndex])
 
   return {
     detached: position.phase === "detached",

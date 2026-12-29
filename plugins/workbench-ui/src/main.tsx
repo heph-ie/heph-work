@@ -5,7 +5,6 @@ import * as react from "react"
 import * as jsxRuntime from "react/jsx-runtime"
 import * as reactDOM from "react-dom"
 import * as reactDOMClient from "react-dom/client"
-import { TypedStorage } from "./lib/async-resource.js"
 import { desktopServices } from "./lib/desktop-browser.js"
 
 import "./styles/tokens.css"
@@ -24,7 +23,7 @@ import {
 } from "./lib/project-helpers.js"
 import { initialRoute, settingsRoute } from "./nav.js"
 import { consumePluginRestart } from "./plugin-restart.js"
-import { DaemonRpcClient } from "./rpc-client.js"
+import { createScopedRpcClient, DaemonRpcClient } from "./rpc-client.js"
 import {
   createStore,
   createWorkbenchStores,
@@ -75,11 +74,13 @@ export async function loadClientPlugins(
   kernel: ClientKernel,
   client: DaemonRpcClient,
   stores: WorkbenchStores,
-  isCurrent: () => boolean,
+  isMounted: () => boolean,
   timeoutMs = 10_000,
 ): Promise<void> {
+  const generation = client.endpointGeneration
+  const isCurrent = () =>
+    generation === client.endpointGeneration && isMounted()
   if (!isCurrent()) return
-  const rpc = Object.freeze({ call: client.call.bind(client) })
   kernel.ui.clearMountedClientPlugins()
   stores.clientPluginErrors.set(() => ({}))
   let entries: ClientPluginEntryDto[]
@@ -100,16 +101,9 @@ export async function loadClientPlugins(
   })
   const services = {
     runtime: frontendRuntime,
-    hasAction: actions.hasAction,
-    invokeActionResult: actions.invokeActionResult,
-    rpc,
-    workbench,
-    inspector,
-    bottomPanel,
-    resourceUrl: (path) => client.resourceUrl(path),
-    ws: { open: (path, query) => client.openWebSocket(path, query) },
     toast: {
       show: (input) =>
+        isCurrent() &&
         kernel.toast.show({
           ...input,
           tone: input.tone === "info" ? "neutral" : input.tone,
@@ -117,14 +111,17 @@ export async function loadClientPlugins(
     },
     nav: {
       openThread(channelId, threadId) {
+        if (!isCurrent()) return
         nav.closeMainView()
         nav.openThread({ channelId, threadId })
       },
       openStart() {
+        if (!isCurrent()) return
         nav.closeMainView()
         nav.setRoute({ kind: "start" })
       },
       openSettings(page) {
+        if (!isCurrent()) return
         nav.closeMainView()
         nav.setRoute(
           settingsRoute(page ?? "preferences") ?? {
@@ -133,7 +130,7 @@ export async function loadClientPlugins(
         )
       },
     },
-  } satisfies Omit<sdk.HephClientContext, "ui" | "events" | "actions">
+  } satisfies Pick<sdk.HephClientContext, "runtime" | "toast" | "nav">
   await Promise.allSettled(
     entries.map(async (entry) => {
       if (!isCurrent()) return
@@ -185,6 +182,12 @@ export async function loadClientPlugins(
         const fiber = kernel.ctx.plugin({
           name: entry.id,
           apply(ctx) {
+            if (!isCurrent()) return
+            const { active, check, rpc, revoke } = createScopedRpcClient(
+              client,
+              isCurrent,
+            )
+            ctx.effect(() => revoke)
             for (const path of entry.styles ?? []) {
               const link = document.createElement("link")
               link.rel = "stylesheet"
@@ -195,7 +198,9 @@ export async function loadClientPlugins(
                 return () => link.remove()
               })
             }
-            // Keep plugin subscriptions tied to this fiber across daemon switches.
+            // Subscriptions can race fiber disposal during an asynchronous unmount.
+            const own = (subscribe: () => () => void) =>
+              active() ? ctx.effect(subscribe) : () => {}
             const scoped = <
               T extends Pick<sdk.ReadonlyWorkbenchReader, "subscribe">,
             >(
@@ -203,14 +208,45 @@ export async function loadClientPlugins(
             ) => ({
               ...service,
               subscribe: (listener: () => void) =>
-                ctx.effect(() => service.subscribe(listener)),
+                own(() =>
+                  service.subscribe(() => {
+                    if (active()) listener()
+                  }),
+                ),
             })
+            const capabilities: Required<sdk.ActionCapabilities> = {
+              hasAction: (name) => active() && actions.hasAction(name),
+              async invokeActionResult<T>(name: string, payload?: unknown) {
+                if (!active()) return { status: "unsupported" }
+                return actions.invokeActionResult<T>(name, payload)
+              },
+            }
             const slots = ctx.ui as Pick<
               sdk.HephClientContext["ui"],
               "register"
             >
             const context: sdk.HephClientContext = {
               ...services,
+              ...capabilities,
+              rpc,
+              resourceUrl(path) {
+                check()
+                return client.resourceUrl(path)
+              },
+              ws: {
+                open(path, query) {
+                  check()
+                  const socket = client.openWebSocket(path, query)
+                  const close = () => socket.close()
+                  rpc.signal.addEventListener("abort", close, { once: true })
+                  socket.addEventListener(
+                    "close",
+                    () => rpc.signal.removeEventListener("abort", close),
+                    { once: true },
+                  )
+                  return socket
+                },
+              },
               desktop: canBrowse
                 ? desktopServices(
                     browserBridge,
@@ -225,23 +261,34 @@ export async function loadClientPlugins(
               ui: {
                 list: (kind) => ctx.ui.get(kind),
                 subscribe: (listener) =>
-                  ctx.effect(() => ctx.ui.subscribe(listener)),
+                  own(() =>
+                    ctx.ui.subscribe(() => {
+                      if (active()) listener()
+                    }),
+                  ),
                 register(kind, spec) {
-                  slots.register(kind, spec)
+                  if (active()) slots.register(kind, spec)
                 },
               },
               events: {
                 subscribe: (listener) =>
-                  ctx.effect(() => client.subscribeEvents(listener)),
+                  own(() =>
+                    client.subscribeEvents((event) => {
+                      if (active()) listener(event)
+                    }),
+                  ),
               },
               actions: {
                 register: (name, handler) =>
-                  ctx.effect(() =>
-                    kernel.ui.pluginActions.register(name, handler),
+                  own(() =>
+                    kernel.ui.pluginActions.register(name, (payload) =>
+                      active() ? handler(payload) : undefined,
+                    ),
                   ),
-                invoke: actions.invoke,
-                hasAction: actions.hasAction,
-                invokeActionResult: actions.invokeActionResult,
+                async invoke<T>(name: string, payload?: unknown) {
+                  if (active()) return actions.invoke<T>(name, payload)
+                },
+                ...capabilities,
               },
             }
             return Promise.race([deadline, apply(context, entry.config)])
@@ -277,12 +324,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
   const stores = createWorkbenchStores()
   const hydratedStore = createStore(false)
   const kernel = createClientKernel(stores)
-  const storedRoute =
-    TypedStorage.get("heph-work.route", String, null) ??
-    TypedStorage.get("heph.route", String, null) ??
-    TypedStorage.get("heph-work.settingsSection", String, null) ??
-    TypedStorage.get("heph.settingsSection", String, null)
-  kernel.nav.setRoute(initialRoute(new URL(window.location.href), storedRoute))
+  kernel.nav.setRoute(initialRoute(new URL(window.location.href)))
   void kernel.start()
   const locale = detectLocale()
   stores.localeStore.set(() => locale)
@@ -300,6 +342,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
     onEnvelope: (envelope) => stores.applyEnvelope(envelope),
     onSwitch: () => {
       hydrateGen += 1
+      kernel.toast.clear()
       const cleanup = kernel.dispose().catch((error) => {
         console.error("Failed to dispose client plugins", error)
       })

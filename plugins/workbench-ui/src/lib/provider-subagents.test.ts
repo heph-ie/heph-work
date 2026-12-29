@@ -1,5 +1,6 @@
 import type { ProviderSubagent, TurnEvent } from "@heph/protocol"
 import { expect, it } from "vitest"
+import { createWorkbenchStores } from "../stores.js"
 import { providerSubagents } from "./provider-subagents.js"
 
 const started: ProviderSubagent = {
@@ -24,6 +25,89 @@ function event(sequence: number, providerSubagent: unknown): TurnEvent {
     createdAt: started.startedAt,
   }
 }
+
+function append(
+  stores: ReturnType<typeof createWorkbenchStores>,
+  turnEvent: TurnEvent,
+) {
+  stores.applyEnvelope({
+    id: `evt_${turnEvent.id}`,
+    type: "turn_event.appended",
+    seq: turnEvent.sequence,
+    workspaceId: "workspace",
+    createdAt: started.startedAt,
+    payload: { turnEvent },
+  })
+}
+
+it("shares an immutable empty selection across missing threads and snapshots", () => {
+  const empty = providerSubagents([], "thread")
+  expect(empty).toEqual([])
+  expect(Object.isFrozen(empty)).toBe(true)
+  expect(providerSubagents([event(1, started)], "unrelated")).toBe(empty)
+})
+
+it("indexes a live token without revisiting events in settled turns", () => {
+  const stores = createWorkbenchStores()
+  const settled = event(1, started)
+  let reads = 0
+  stores.turnEvent.set(() => [
+    {
+      ...settled,
+      get id() {
+        reads++
+        return settled.id
+      },
+      get turnId() {
+        reads++
+        return settled.turnId
+      },
+      get payload() {
+        reads++
+        return settled.payload
+      },
+    },
+  ])
+  const before = stores.turnEventsByTurnId.getSnapshot()
+  const providers = stores.providerEventsByThreadId.getSnapshot()
+  const initialReads = reads
+  append(stores, {
+    ...event(2, null),
+    kind: "text_delta",
+    turnId: "live",
+    payload: { text: "hello" },
+  })
+  const after = stores.turnEventsByTurnId.getSnapshot()
+  expect(stores.providerEventsByThreadId.getSnapshot()).toBe(providers)
+  expect(after.get("live")).toHaveLength(1)
+  expect(after.get("turn")).toBe(before.get("turn"))
+  expect(before.has("live")).toBe(false)
+  expect(reads).toBe(initialReads)
+})
+
+it("invalidates only the recorded parent on a late provider update", () => {
+  const stores = createWorkbenchStores()
+  const other = { ...started, parentThreadId: "other" }
+  stores.turnEvent.set(() => [event(1, started), event(2, other)])
+  const read = (threadId: string) =>
+    providerSubagents(
+      stores.providerEventsByThreadId.getSnapshot().get(threadId),
+      threadId,
+    )
+  const previous = read("thread")
+  const untouched = read("other")
+  append(stores, { ...event(3, null), kind: "text_delta" })
+  expect(read("thread")).toBe(previous)
+  const finished = { ...started, status: "completed", summary: "Done" }
+  append(stores, { ...event(4, finished), turnId: "subsequent-turn" })
+  expect(read("thread")).toEqual([finished])
+  expect(previous).toEqual([started])
+  expect(read("other")).toBe(untouched)
+  append(stores, { ...event(4, null), turnId: "subsequent-turn" })
+  expect(read("thread")).toEqual([started])
+  stores.resetEphemeral()
+  expect(read("thread")).toEqual([])
+})
 
 it("projects the last provider update exactly once across replay and out-of-order events", () => {
   const finished = {

@@ -566,7 +566,11 @@ export interface HephClientContext extends ActionCapabilities {
     subscribe(listener: () => void): () => void
   }
   workbench: ReadonlyWorkbenchReader
-  rpc: { call<T = unknown>(method: string, params?: unknown): Promise<T> }
+  rpc: {
+    /** Aborted when this plugin is disposed or its daemon is replaced. */
+    readonly signal?: AbortSignal
+    call<T = unknown>(method: string, params?: unknown): Promise<T>
+  }
   inspector: {
     openTab(tabIdOrKind: string, params?: Record<string, unknown>): void
     openResource(uri: string, params?: Record<string, unknown>): boolean
@@ -605,7 +609,13 @@ export interface HephClientContext extends ActionCapabilities {
   }
   readonly runtime: Readonly<
     Record<
-      "react" | "jsxRuntime" | "reactDOM" | "reactDOMClient" | "ui" | "icons",
+      | "react"
+      | "jsxRuntime"
+      | "reactDOM"
+      | "reactDOMClient"
+      | "ui"
+      | "icons"
+      | "sdk",
       Readonly<Record<string, unknown>>
     >
   >

@@ -8,6 +8,7 @@ import {
   screen,
   within,
 } from "@testing-library/react"
+import { Profiler } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
 import { createClientKernel } from "../client-kernel.js"
@@ -101,7 +102,7 @@ function setup(kind: "channel" | "dm" = "channel") {
         )}
       </AppProvider>,
     )
-  return { stores, show, call }
+  return { stores, show, call, client }
 }
 afterEach(() => {
   cleanup()
@@ -473,8 +474,37 @@ it("shows a single mixed roster, hides only its exact started notice and keeps a
   ).toContain("Started test")
 })
 
+it("collapses the parent roster on returning from a detached child", () => {
+  const { stores, client } = setup()
+  const tasks = ["a", "b", "c", "d", "e"].map((id) => ({
+    ...task(id),
+    status: "completed" as const,
+  }))
+  stores.delegatedTask.set(() => tasks)
+  stores.turn.set(() => [turn])
+  stores.message.set(() => [message(1, "human", "Go")])
+  const view = (threadId: string) => (
+    <AppProvider stores={stores} client={client} initialLocale="en">
+      <TurnStream threadId={threadId} channelId="room" workspaceId="ws" />
+    </AppProvider>
+  )
+  const { rerender } = render(view("parent"))
+  const summary = () => screen.getByTestId("delegation-roster-summary")
+  fireEvent.click(summary())
+  expect(summary().getAttribute("aria-expanded")).toBe("true")
+  act(() => stores.delegatedTask.set(() => tasks.slice(1)))
+  rerender(view(tasks[0].childThreadId))
+  expect(screen.queryByTestId("delegation-roster-summary")).toBeNull()
+  rerender(view("parent"))
+  expect(summary().getAttribute("aria-expanded")).toBe("false")
+  fireEvent.click(summary())
+  expect(
+    within(screen.getByTestId("delegated-task-stack")).getAllByRole("listitem"),
+  ).toHaveLength(4)
+})
+
 it("preserves explicit roster expansion as work moves to the newest parent turn and restores hidden notices on collapse", () => {
-  const { stores, show } = setup()
+  const { stores, client } = setup()
   const tasks = ["a", "b", "c", "d"].map(task)
   stores.delegatedTask.set(() => tasks)
   stores.message.set(() => [
@@ -483,7 +513,25 @@ it("preserves explicit roster expansion as work moves to the newest parent turn 
     ...tasks.map((task, i) => started(i + 3, task.id)),
   ])
   stores.turn.set(() => [turn])
-  show()
+  const duplicates: string[] = []
+  render(
+    <AppProvider stores={stores} client={client} initialLocale="en">
+      <Profiler
+        id="roster"
+        onRender={() => {
+          for (const task of tasks) {
+            if (
+              screen.queryByTestId(`delegated-task-row-${task.id}`) &&
+              screen.queryByText(new RegExp(`Started ${task.id}`))
+            )
+              duplicates.push(task.id)
+          }
+        }}
+      >
+        <TurnStream threadId="parent" channelId="room" workspaceId="ws" />
+      </Profiler>
+    </AppProvider>,
+  )
   expect(screen.getByText(/Started d/)).toBeTruthy()
   expect(screen.queryByText(/Started a/)).toBeNull()
   fireEvent.click(screen.getByRole("button", { name: "Show all 4" }))
@@ -512,6 +560,7 @@ it("preserves explicit roster expansion as work moves to the newest parent turn 
   fireEvent.click(header)
   expect(screen.getByText(/Started d/)).toBeTruthy()
   expect(screen.getByText(/Started a/)).toBeTruthy()
+  expect(duplicates).toEqual([])
 })
 
 it("keeps only the recent history and preserves a live reply's identity through streaming and canonical settlement", () => {

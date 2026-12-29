@@ -2,10 +2,12 @@ import type { DecisionGate, Turn } from "@heph/protocol"
 import { ChevronDown, ChevronRight } from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
+import { useStore } from "../hooks.js"
 import type { Dictionary } from "../i18n/index.js"
 import { formatDurationMs } from "../lib/format.js"
 import { providerText } from "../lib/provider-text.js"
-import { approvalToolId, denied, record } from "../lib/turn-event-format.js"
+import { asRecord } from "../lib/record.js"
+import { approvalToolId, denied } from "../lib/turn-event-format.js"
 import {
   type ActivitySegment,
   classifyToolIcon,
@@ -30,6 +32,7 @@ interface WorkLogProps extends Omit<FileContext, "threadId"> {
   gates: readonly DecisionGate[]
   defaultExpanded: boolean
   allTools?: readonly ToolTraceSummary[]
+  showUnmatched?: boolean
   disclosure?: Map<string, boolean>
   paused?: boolean
 }
@@ -79,7 +82,8 @@ function ActivityLog({
   isRunning,
   gates,
   defaultExpanded,
-  allTools,
+  allTools = segment.tools,
+  showUnmatched = true,
   disclosure,
   disclosureKey,
   paused,
@@ -88,6 +92,7 @@ function ActivityLog({
   worktreePath,
 }: WorkLogProps & { disclosureKey: string }) {
   const { t, stores } = useApp()
+  const workspaces = useStore(stores.workspace)
   const { tools, thinkingText, isTail } = segment
   const [manual, setManual] = useState(() => disclosure?.get(disclosureKey))
   const open = manual ?? defaultExpanded
@@ -106,9 +111,7 @@ function ActivityLog({
     channelId,
     workspaceId,
     worktreePath:
-      worktreePath ??
-      stores.workspace.getSnapshot().find((w) => w.id === workspaceId)
-        ?.rootPath,
+      worktreePath ?? workspaces.find((w) => w.id === workspaceId)?.rootPath,
   }
   const byTool = new Map<string, DecisionGate[]>()
   const unmatched: DecisionGate[] = []
@@ -120,7 +123,7 @@ function ActivityLog({
     )
       continue
     const id = approvalToolId(gate)
-    if (allTools && !allTools.some((tool) => tool.id === id))
+    if (showUnmatched && !allTools.some((tool) => tool.id === id))
       unmatched.push(gate)
     else if (id) {
       const matches = byTool.get(id) ?? []
@@ -149,7 +152,7 @@ function ActivityLog({
     const gate = byTool.get(tool.id)?.find(denied)
     if (!gate || tool.status === "failed" || tool.status === "completed")
       return tool
-    const reason = record(gate.resolution).reason
+    const reason = asRecord(gate.resolution).reason
     return {
       ...tool,
       status: "failed" as const,
@@ -167,7 +170,7 @@ function ActivityLog({
     (tool) => tool.status === "pending" || tool.status === "in_progress",
   )
   const Chevron = open ? ChevronDown : ChevronRight
-  if (!live && !thinking && !tools.length) return null
+  if (!live && !thinking && !tools.length && !unmatched.length) return null
   return (
     <div
       className="flex min-w-0 flex-col gap-0.5 text-[12.5px] leading-[1.55] text-ink-secondary"
@@ -234,6 +237,7 @@ function ActivityLog({
             ) : (
               <ExploreGroup
                 group={group}
+                gatesByTool={byTool}
                 scope={scope}
                 expanded={!thinking && groups.length === 1 && !live}
               />
@@ -241,7 +245,7 @@ function ActivityLog({
           </div>
         )
       })}
-      {(open || !collapsible) &&
+      {(open || !collapsible || !tools.length) &&
         unmatched.map((gate) => (
           <div key={gate.id} className="flex items-center gap-2 text-ink-muted">
             <span className="truncate">{providerText(gate.title)}</span>

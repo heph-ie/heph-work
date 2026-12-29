@@ -10,6 +10,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest"
 import {
   CommandMenu,
+  ConfirmDialog,
   ConfirmProvider,
   createToastController,
   Toaster,
@@ -61,6 +62,41 @@ it("queues localized confirmations, guards IME, and cancels pending requests on 
   fireEvent.click(screen.getByTestId("dialog-backdrop"))
   unmount()
   expect(await Promise.all(pending)).toEqual([true, false, false, false, false])
+})
+
+it("locks all confirmation dismissal paths only while a mutation is pending", () => {
+  const onCancel = vi.fn()
+  const onConfirm = vi.fn()
+  const view = (pending: boolean) => (
+    <ConfirmDialog
+      open
+      title="Archive?"
+      pending={pending}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    />
+  )
+  const { rerender } = render(view(true))
+  const cancel = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Cancel",
+  })
+  const close = screen.getByRole<HTMLButtonElement>("button", { name: "Close" })
+  function dismiss() {
+    fireEvent.click(cancel)
+    fireEvent.click(close)
+    fireEvent.keyDown(document, { key: "Escape" })
+    fireEvent.click(screen.getByTestId("dialog-backdrop"))
+  }
+  dismiss()
+  fireEvent.click(screen.getByRole("button", { name: "Confirm" }))
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Enter" })
+  expect(onCancel).not.toHaveBeenCalled()
+  expect(onConfirm).not.toHaveBeenCalled()
+  expect(cancel.disabled).toBe(true)
+  expect(close.disabled).toBe(true)
+  rerender(view(false))
+  dismiss()
+  expect(onCancel).toHaveBeenCalledTimes(4)
 })
 
 it("localizes toast dismissal", () => {

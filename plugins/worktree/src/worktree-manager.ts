@@ -17,7 +17,12 @@ import type { Worktree } from "@heph/protocol"
 import type { EffectRequest, HephStore } from "@heph/store"
 import { type CheckpointOutcome, writeCheckpoint } from "./checkpoint.js"
 import { status } from "./git-actions.js"
-import { checkoutIdentity, diskBlockers, inspectGit } from "./inspect.js"
+import {
+  checkoutIdentity,
+  checkoutPath,
+  diskBlockers,
+  inspectGit,
+} from "./inspect.js"
 import { parseProjectConfig, runWorktreeHook } from "./project-config.js"
 import {
   applySharedDirectories,
@@ -38,6 +43,12 @@ export interface CreateForThreadInput {
   repoPath: string
   threadId: string
   baseRef?: string
+}
+
+interface IsolateInput {
+  sourceThreadId: string
+  title: string
+  baseRef: string
 }
 
 export interface WorktreeStatus extends Awaited<ReturnType<typeof status>> {
@@ -159,7 +170,7 @@ export class WorktreeManager {
     return this.locks.acquire(targetPath, ownerId)
   }
 
-  private readonly provisioning = new Map<Promise<Worktree>, string>()
+  private readonly provisioning = new Map<Promise<unknown>, string>()
 
   async waitForProvisioning(threadIds: string[]) {
     const targets = new Set(threadIds)
@@ -171,9 +182,20 @@ export class WorktreeManager {
   }
 
   async createForThread(input: CreateForThreadInput): Promise<Worktree> {
-    this.store.orchestrator.assertThreadAcceptingWork(input.threadId)
-    const job = this.provision(input)
-    this.provisioning.set(job, input.threadId)
+    return (await this.trackProvision(input, input.threadId)).worktree
+  }
+
+  async isolate(input: IsolateInput) {
+    return this.trackProvision(input, input.sourceThreadId)
+  }
+
+  private async trackProvision(
+    input: CreateForThreadInput | IsolateInput,
+    id: string,
+  ) {
+    this.store.orchestrator.assertThreadAcceptingWork(id)
+    const job = this.provision(input, id)
+    this.provisioning.set(job, id)
     try {
       return await job
     } finally {
@@ -181,34 +203,40 @@ export class WorktreeManager {
     }
   }
 
-  private async provision(input: CreateForThreadInput) {
-    const workspace = this.store.workspaces.get(input.workspaceId)
-    if (!workspace) {
-      throw new Error(`workspace ${input.workspaceId} not found`)
-    }
-    let path = managedWorktreePath(workspace.rootPath, input.threadId)
-    const release = await this.acquireWriteLock(canonical(path), input.threadId)
+  private async provision(
+    input: CreateForThreadInput | IsolateInput,
+    id: string,
+  ) {
+    const existing = this.store.threads.get(id)
+    if (!existing) throw new Error(`thread ${id} not found`)
+    const workspaceId =
+      "workspaceId" in input ? input.workspaceId : existing.workspaceId
+    const workspace = this.store.workspaces.get(workspaceId)
+    if (!workspace) throw new Error(`workspace ${workspaceId} not found`)
+    // An isolated sibling has no database identity until Git succeeds.
+    const checkoutId = "threadId" in input ? input.threadId : randomUUID()
+    let path = managedWorktreePath(workspace.rootPath, checkoutId)
+    const release = await this.acquireWriteLock(canonical(path), checkoutId)
     try {
-      const thread = this.store.threads.get(input.threadId)
-      if (!thread) {
-        throw new Error(`thread ${input.threadId} not found`)
-      }
-      if (thread.workspaceId !== input.workspaceId) {
+      const thread = this.store.threads.get(id)
+      if (!thread) throw new Error(`thread ${id} not found`)
+      if (thread.workspaceId !== workspaceId)
         throw new Error("thread does not belong to the workspace")
-      }
-      if (thread.worktreeId) {
-        const existing = this.store.worktrees.get(thread.worktreeId)
-        if (existing?.status === "active") {
-          throw new Error(
-            `thread ${input.threadId} already has an active worktree`,
-          )
+      if ("threadId" in input && thread.worktreeId) {
+        const bound = this.store.worktrees.get(thread.worktreeId)
+        if (bound?.status === "active") {
+          throw new Error(`thread ${id} already has an active worktree`)
         }
       }
 
       if (this.activeWorktreeForTop(path)) {
         throw new Error("path already has an active worktree")
       }
-      const top = await resolveGitToplevel(input.repoPath)
+      const repo =
+        "repoPath" in input
+          ? input.repoPath
+          : checkoutPath(this.store, workspace, thread)
+      const top = await resolveGitToplevel(repo)
       const baseRef = (
         await runGit(top, [
           "rev-parse",
@@ -223,7 +251,8 @@ export class WorktreeManager {
       const registered = (
         await runGit(top, ["worktree", "list", "--porcelain", "-z"])
       ).stdout.split("\0")
-      let slug = input.threadId
+      const primary = registered[0].slice("worktree ".length)
+      let slug = checkoutId
       let branch = `heph/${slug}`
       path = managedWorktreePath(workspace.rootPath, slug)
       if (
@@ -235,14 +264,13 @@ export class WorktreeManager {
           registered.includes(`worktree ${path}`) ||
           this.activeWorktreeForTop(path)
         ) {
-          slug = `${input.threadId}-${randomUUID()}`
+          slug = `${checkoutId}-${randomUUID()}`
           path = managedWorktreePath(workspace.rootPath, slug)
         }
         await mkdir(dirname(path), { recursive: true })
         if (realpathSync(dirname(path)) !== dirname(path))
           throw new Error("Invalid managed root")
         branch = await this.addWorktree(top, path, slug, baseRef)
-        const primary = registered[0].slice("worktree ".length)
         await this.prepare(primary, path, workspace.name)
       }
 
@@ -251,15 +279,32 @@ export class WorktreeManager {
       // Publish the checkout and its binding together after all Git I/O.
       return this.store.orchestrator.transaction(() => {
         const worktree = this.store.worktrees.create({
-          workspaceId: input.workspaceId,
-          repoPath: top,
+          workspaceId,
+          repoPath: primary,
           path,
           branch,
           baseRef,
           checkoutIdentity: identity,
         })
-        this.store.threads.bindWorktree(input.threadId, worktree.id)
-        return worktree
+        if ("threadId" in input) {
+          return {
+            thread: this.store.threads.bindWorktree(id, worktree.id),
+            worktree,
+          }
+        }
+        const source = this.store.threads.get(id)
+        if (!source || checkoutPath(this.store, workspace, source) !== repo)
+          throw new Error("Source checkout changed")
+        const sibling = this.store.threads.create({
+          workspaceId,
+          channelId: source.channelId,
+          title: input.title,
+          activeAgentProfileId: source.activeAgentProfileId,
+          permissionPolicyCeiling: source.permissionPolicyCeiling,
+          worktreeId: worktree.id,
+          repoPath: worktree.path,
+        })
+        return { thread: sibling, worktree }
       })
     } finally {
       release()

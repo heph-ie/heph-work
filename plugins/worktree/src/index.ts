@@ -121,6 +121,16 @@ export class WorktreeService extends Service {
         })
       },
     })
+    const isolate = z.object({
+      sourceThreadId: z.string().min(1),
+      title: z.string().min(1),
+      baseRef: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    })
+    host.rpc.register({
+      method: "worktree.isolate",
+      inputSchema: isolate,
+      handler: (raw) => this.manager.isolate(isolate.parse(raw)),
+    })
     const target = z.object({ worktreePath: z.string().min(1) })
     const revertInput = target.extend({ checkpointId: z.string().min(1) })
     this.ctx.rpc.register({

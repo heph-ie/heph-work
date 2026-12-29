@@ -25,6 +25,42 @@ const note = {
 }
 const worktreePath = "/one"
 
+it.each(["resolve", "reject"] as const)(
+  "drops queued writes and ignores a late list %s after revocation",
+  async (settlement) => {
+    const lifetime = new AbortController()
+    const first = Promise.withResolvers<unknown>()
+    const call = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValue([])
+    const client = { call, signal: lifetime.signal }
+    const store = annotationsFor(worktreePath, client)
+    const loading = store.refresh()
+    await Promise.resolve()
+    store.add(input)
+    store.clearAll()
+    store.add(input)
+    expect(store.getSnapshot()).toHaveLength(1)
+    lifetime.abort()
+    if (settlement === "resolve") first.resolve([note])
+    else first.reject(new Error("old daemon closed"))
+    await loading
+    await store.refresh()
+    expect(call.mock.calls).toEqual([
+      ["diff.annotations.list", { worktreePath }],
+    ])
+    expect(store.getSnapshot()).toEqual([])
+    expect(store.getError()).toBeUndefined()
+    const next = annotationsFor(worktreePath, {
+      call: vi.fn().mockResolvedValue([note]),
+    })
+    await next.refresh()
+    expect(next.getSnapshot()).toEqual([note])
+    expect(store.getSnapshot()).toEqual([])
+  },
+)
+
 it("shares a stable snapshot only within a client and worktree", async () => {
   const call = vi.fn().mockResolvedValue([note])
   const client = { call }

@@ -521,10 +521,19 @@ export function ComposerOptionsPopover({
             const target = event.target
             if (!(target instanceof HTMLElement)) return
             if (modelsCol.current?.contains(target)) {
-              if (
-                event.key === "ArrowRight" &&
-                !(target instanceof HTMLInputElement)
-              ) {
+              if (target instanceof HTMLInputElement) {
+                if (event.key !== "ArrowDown") return
+                const first =
+                  modelsCol.current.querySelector<HTMLButtonElement>(
+                    "button:enabled",
+                  )
+                if (!first) return
+                event.preventDefault()
+                event.stopPropagation()
+                first.focus()
+                return
+              }
+              if (event.key === "ArrowRight") {
                 event.preventDefault()
                 focusEffortColumn()
                 return

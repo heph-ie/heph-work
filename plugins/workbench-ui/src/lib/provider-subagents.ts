@@ -4,9 +4,14 @@ import {
   type TurnEvent,
 } from "@heph/protocol"
 
+export const EMPTY_PROVIDER_SUBAGENTS: readonly ProviderSubagent[] =
+  Object.freeze([])
+
 export function providerKey(task: ProviderSubagent) {
   return JSON.stringify([task.parentThreadId, task.parentTurnId, task.id])
 }
+
+const parsed = new WeakMap<object, ProviderSubagent | null>()
 
 export function providerSubagentOf(payload: unknown, threadId?: string) {
   if (
@@ -15,29 +20,39 @@ export function providerSubagentOf(payload: unknown, threadId?: string) {
     !("providerSubagent" in payload)
   )
     return
-  const result = ProviderSubagentSchema.safeParse(payload.providerSubagent)
-  if (result.success && (!threadId || result.data.parentThreadId === threadId))
-    return result.data
+  let task = parsed.get(payload)
+  if (task === undefined) {
+    const result = ProviderSubagentSchema.safeParse(payload.providerSubagent)
+    task = result.success ? result.data : null
+    parsed.set(payload, task)
+  }
+  if (task && (!threadId || task.parentThreadId === threadId)) return task
 }
 
-// The stream and inspector share an immutable event snapshot. Late updates
-// can arrive during a subsequent turn, so use the recorded parent identity.
+export function providerForEvent(event: TurnEvent) {
+  if (event.kind === "tool_call" || event.kind === "tool_result")
+    return providerSubagentOf(event.payload)
+}
+
+// The stream and inspector share the immutable provider events of one parent.
+// A late result can be recorded during a subsequent turn.
 const snapshots = new WeakMap<
   readonly TurnEvent[],
   Map<string, ProviderSubagent[]>
 >()
 
 export function providerSubagents(
-  events: readonly TurnEvent[],
+  events: readonly TurnEvent[] | undefined,
   parentThreadId: string,
 ): readonly ProviderSubagent[] {
+  if (!events?.length) return EMPTY_PROVIDER_SUBAGENTS
   const cached = snapshots.get(events)
-  if (cached) return cached.get(parentThreadId) ?? []
+  if (cached) return cached.get(parentThreadId) ?? EMPTY_PROVIDER_SUBAGENTS
   const latest = new Map<string, { task: ProviderSubagent; sequence: number }>()
-  for (const { kind, payload, sequence } of events) {
-    if (kind !== "tool_call" && kind !== "tool_result") continue
-    const task = providerSubagentOf(payload)
+  for (const event of events) {
+    const task = providerForEvent(event)
     if (!task) continue
+    const { sequence } = event
     const key = providerKey(task)
     // A hold can settle after the parent has answered. Prefer the provider's
     // timestamp, with event sequence resolving same-millisecond updates.
@@ -54,5 +69,5 @@ export function providerSubagents(
     (task) => task.parentThreadId,
   )
   snapshots.set(events, byThread)
-  return byThread.get(parentThreadId) ?? []
+  return byThread.get(parentThreadId) ?? EMPTY_PROVIDER_SUBAGENTS
 }

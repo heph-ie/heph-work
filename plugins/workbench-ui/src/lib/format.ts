@@ -1,4 +1,5 @@
 import type { Turn, TurnEvent } from "@heph/protocol"
+import { dictionaryFor, type Locale } from "../i18n/index.js"
 
 /**
  * Formats a non-negative millisecond duration compactly (`240ms`, `1.8s`,
@@ -84,28 +85,29 @@ export function readEventDurationMs(
  */
 export function formatRelativeTime(
   iso: string | undefined,
-  locale: "en" | "zh-CN" = "en",
+  locale: Locale = "en",
   nowMs: number = Date.now(),
 ): string {
-  if (!iso) {
+  if (!iso || !Number.isFinite(nowMs)) {
     return ""
   }
   const ts = Date.parse(iso)
   if (!Number.isFinite(ts)) {
     return ""
   }
+  const { relativeTime } = dictionaryFor(locale)
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000))
   if (diffSec < 60) {
-    return locale === "zh-CN" ? "刚刚" : "now"
+    return relativeTime.now
   }
   const diffMin = Math.floor(diffSec / 60)
   if (diffMin < 60) {
-    return locale === "zh-CN" ? `${diffMin}分钟前` : `${diffMin}m`
+    return relativeTime.minutes(diffMin)
   }
   const diffHr = Math.floor(diffMin / 60)
   if (diffHr < 24) {
-    return locale === "zh-CN" ? `${diffHr}小时前` : `${diffHr}h`
+    return relativeTime.hours(diffHr)
   }
   const diffDay = Math.floor(diffHr / 24)
-  return locale === "zh-CN" ? `${diffDay}天前` : `${diffDay}d`
+  return relativeTime.days(diffDay)
 }

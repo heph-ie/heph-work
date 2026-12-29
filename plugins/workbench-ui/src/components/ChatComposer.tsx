@@ -24,7 +24,11 @@ import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
-import { type AccessLevel, readDefaultAccessLevel } from "../lib/permissions.js"
+import {
+  ACCESS_LEVELS,
+  type AccessLevel,
+  readDefaultAccessLevel,
+} from "../lib/permissions.js"
 import { isActiveAgent } from "../lib/project-helpers.js"
 import {
   dispatchInsertComposerQuote,
@@ -92,7 +96,12 @@ function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
 let commandResultId = 0
 let nextContextId = 0
 
+function revealSelection(node: HTMLButtonElement | null) {
+  node?.scrollIntoView?.({ block: "nearest" })
+}
+
 export interface DraftSubmitPayload {
+  requestId: string
   body: string
   files: File[]
   accessLevel: AccessLevel
@@ -192,6 +201,7 @@ export function ChatComposer({
   workspacePath,
 
   draftMode = false,
+  draftAccessLocked,
   onSubmitDraft,
   draftFooterSlot,
   draftProviderId,
@@ -207,8 +217,8 @@ export function ChatComposer({
   isSubagent?: boolean
   worktreePath?: string
   workspacePath?: string
-  hideMemberStrip?: boolean
   draftMode?: boolean
+  draftAccessLocked?: AccessLevel
   onSubmitDraft?: (payload: DraftSubmitPayload) => Promise<void>
   draftFooterSlot?: ReactNode
   draftProviderId?: string
@@ -221,7 +231,6 @@ export function ChatComposer({
     stores,
     ui,
     toast,
-    locale,
     preferences,
     streamWidth,
     t,
@@ -248,6 +257,12 @@ export function ChatComposer({
     setContexts,
     composerError,
     setComposerError,
+    visit,
+    generation,
+    deliveryChoice,
+    sending,
+    sendInFlight,
+    beginSend,
     captureDraft,
     restoreDraft,
     restoreQueueEdit,
@@ -259,7 +274,6 @@ export function ChatComposer({
   const dragDepth = useRef(0)
   const [readingFiles, setReadingFiles] = useState(0)
   const [dragging, setDragging] = useState(false)
-  const [sending, setSending] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
     function appendQuote({
@@ -359,6 +373,7 @@ export function ChatComposer({
     modelSelect,
     modeSelect,
     thoughtLevelSelect,
+    accessCeiling,
     effectiveAccessLevel,
     handleAccessLevelChange,
     handleModelChange,
@@ -369,6 +384,7 @@ export function ChatComposer({
     workspaceId,
     workspacePath,
     draftMode,
+    draftAccessLocked,
     draftCandidateKey,
     draftProviderId,
     targetAgent,
@@ -463,7 +479,6 @@ export function ChatComposer({
     editorRef.current?.focus()
   }
 
-  const sendInFlight = useRef(false)
   async function submit(contextId?: string, ids: (string | undefined)[] = []) {
     if (
       contextId &&
@@ -475,15 +490,10 @@ export function ChatComposer({
       return false
     const rawBody = editorRef.current?.getText() ?? body
     const trimmed = rawBody.trim()
-    if (
-      (trimmed === "" && !staged) ||
-      uploading ||
-      sendInFlight.current ||
-      noteBlocked
-    ) {
+    if ((trimmed === "" && !staged) || uploading || noteBlocked) {
       return
     }
-    const recover = captureDraft(rawBody)
+    const { requestId, recover, confirm, resetNote } = captureDraft(rawBody)
     const notes = new Set(
       contexts.flatMap(({ note }) =>
         note && !trimmed.includes(note) ? [note] : [],
@@ -494,11 +504,10 @@ export function ChatComposer({
       .join("\n\n")
     const sentAttachments = attachments
     const sentFileIds = [...fileIds]
-    let released = false
-    sendInFlight.current = true
-    setSending(true)
-    setComposerError(null)
+    const finishSend = beginSend(rawBody)
+    if (!finishSend) return
     try {
+      setComposerError(null)
       const name = contextId || note ? undefined : /^\/(\S+)/.exec(trimmed)?.[1]
       const local = name && clientCommands.get(name)
       if (local) {
@@ -528,13 +537,26 @@ export function ChatComposer({
       // Wait for discovery before routing even a pasted, immediately sent command.
       const request = commandRequest.current
       if (name && !request) throw new Error(t.connectPrompt)
-      const commands = name && request ? await request : []
-      if (request !== commandRequest.current) return
-      if (name && (editorRef.current?.getText() ?? body) !== rawBody) return
+      const commands =
+        name && request
+          ? await request.catch((cause: unknown) => ({ cause }))
+          : []
+      const current = currentDraft.current?.()
+      if (
+        request !== commandRequest.current ||
+        current?.visit !== visit ||
+        current.deliveryMode !== deliveryMode ||
+        current.deliveryChoice !== deliveryChoice ||
+        current.activeTurnId !== activeTurn?.id ||
+        current.text !== rawBody
+      )
+        return
+      if (!Array.isArray(commands)) throw commands.cause
       const command = commands.find((entry) => entry.name === name)
       if (draftMode && !command) {
         if (!onSubmitDraft) throw new Error(t.requestFailed)
         await onSubmitDraft({
+          requestId,
           body: messageBody,
           files: sentAttachments.map((a) => a.file),
           accessLevel: effectiveAccessLevel,
@@ -543,6 +565,7 @@ export function ChatComposer({
             ? { [thoughtLevelSelect.configId]: thoughtLevelSelect.currentValue }
             : undefined,
         })
+        if (currentDraft.current?.().visit !== visit) return true
       }
       const attachmentArtifactIds = [
         ...sentFileIds,
@@ -568,7 +591,11 @@ export function ChatComposer({
           threadId: threadId || undefined,
           workspaceId,
         })
-        if (stores.daemon.getSnapshot().endpoint?.url !== endpoint) return
+        if (
+          client.endpointGeneration !== generation ||
+          stores.daemon.getSnapshot().endpoint?.url !== endpoint
+        )
+          return
         if (result.ok === false || result.error) {
           throw new Error(result.error || t.requestFailed)
         }
@@ -604,30 +631,27 @@ export function ChatComposer({
         return
       }
       if (!draftMode) {
-        const request = client.call<{
+        resetNote()
+        const receipt = await client.call<{
           outcome: string
           delivery?: { status: string }
         }>("channels.postHumanMessage", {
           threadId,
+          requestId,
           body: messageBody,
           deliveryMode,
           ...(note ? { expectedTurnId: noteTurn } : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
         })
-        // The initial RPC can stay open for the entire turn. Keep follow-ups available.
-        if (!contexts.length) {
-          released = true
-          sendInFlight.current = false
-          setSending(false)
-        }
-        setNoteTurn(undefined)
-        const receipt = await request
-        if (receipt?.outcome === "queued")
+        confirm()
+        const visible = currentDraft.current?.().visit === visit
+        if (visible && receipt?.outcome === "queued")
           toast.show({
             title:
               receipt.delivery?.status === "paused" ? t.queuePaused : t.queued,
           })
-        if (receipt?.outcome === "noted") toast.show({ title: t.notePending })
+        if (visible && receipt?.outcome === "noted")
+          toast.show({ title: t.notePending })
       }
       if (contexts.length) {
         setContexts((current) => current.filter((c) => !contexts.includes(c)))
@@ -643,10 +667,7 @@ export function ChatComposer({
           : t.requestFailed,
       )
     } finally {
-      if (!released) {
-        sendInFlight.current = false
-        setSending(false)
-      }
+      finishSend()
     }
   }
 
@@ -738,12 +759,14 @@ export function ChatComposer({
   // Read the committed draft after uploads. Removing a chip or switching
   // composers while an upload is pending must invalidate direct submission.
   const readDraft = () => ({
+    visit: generation === client.endpointGeneration ? visit : null,
+    deliveryMode,
+    deliveryChoice,
+    activeTurnId: activeTurn?.id,
     text: editorRef.current?.getText() ?? body,
     contextIds: contexts.map((context) => context.id),
     attachmentIds: attachments.map((attachment) => attachment.id),
     fileIds,
-    workspaceId,
-    threadId,
     submit,
   })
   const currentDraft = useRef<typeof readDraft | null>(null)
@@ -769,7 +792,7 @@ export function ChatComposer({
         ) {
           return targetMismatch()
         }
-        if (sending || sendInFlight.current) return { attached: false }
+        if (sendInFlight.getSnapshot().length) return { attached: false }
         const initial = direct ? currentDraft.current?.() : undefined
         const id = String(++nextContextId)
         const stage = () => {
@@ -788,8 +811,7 @@ export function ChatComposer({
           !active ||
           !initial ||
           !current ||
-          current.workspaceId !== initial.workspaceId ||
-          current.threadId !== initial.threadId ||
+          current.visit !== initial.visit ||
           !current.contextIds.includes(id)
         ) {
           setContexts((prev) => prev.filter((context) => context.id !== id))
@@ -799,6 +821,9 @@ export function ChatComposer({
         const expectedContexts = [...initial.contextIds, id]
         const expectedAttachments = [...initial.attachmentIds, ...ids]
         const unchanged =
+          current.deliveryMode === initial.deliveryMode &&
+          current.deliveryChoice === initial.deliveryChoice &&
+          current.activeTurnId === initial.activeTurnId &&
           current.text === initial.text &&
           current.contextIds.length === expectedContexts.length &&
           current.contextIds.every(
@@ -820,7 +845,7 @@ export function ChatComposer({
     }
   }, [
     isSubagent,
-    sending,
+    sendInFlight,
     ui,
     uploadFile,
     workspaceId,
@@ -870,14 +895,10 @@ export function ChatComposer({
       if (path) return attachPath(path)
       const text = await readDroppedText(file)
       const current = currentDraft.current?.()
-      if (current?.workspaceId === workspaceId && current.threadId === threadId)
-        attachPath(file.name, text)
+      if (current?.visit === visit) attachPath(file.name, text)
     } catch {
       toast.show({
-        title:
-          locale === "zh-CN"
-            ? `${file.name}：请选择不超过 256 KiB 的 UTF-8 文本文件`
-            : `${file.name}: Choose a UTF-8 text file up to 256 KiB`,
+        title: t.invalidDroppedText(file.name),
         tone: "warn",
       })
     } finally {
@@ -903,18 +924,17 @@ export function ChatComposer({
       // Other drag sources can also supply this MIME type.
     }
     toast.show({
-      title:
-        locale === "zh-CN"
-          ? "请从当前工作区的文件树拖放"
-          : "Drag from the active workspace file tree",
+      title: t.dropFromCurrentWorkspace,
       tone: "warn",
     })
   }
 
   const accessSelect = {
     currentValue: effectiveAccessLevel,
-    options: accessOptions,
-    disabled: !draftMode && !targetAgent,
+    options: accessCeiling
+      ? accessOptions.slice(0, ACCESS_LEVELS.indexOf(accessCeiling) + 1)
+      : accessOptions,
+    disabled: draftMode ? draftAccessLocked !== undefined : !targetAgent,
   }
   const permissionsChip = (
     <ComposerPermissionsChip
@@ -1079,6 +1099,8 @@ export function ChatComposer({
                             : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
                         }`}
                         key={`agent:${mention.id}`}
+                        ref={selected ? revealSelection : undefined}
+                        onMouseDown={(event) => event.preventDefault()}
                         onClick={() => applyMention(mention)}
                         onMouseEnter={() => setIndex(index)}
                         role="option"
@@ -1126,6 +1148,8 @@ export function ChatComposer({
                             : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
                         }`}
                         key={`file:${mention.id}`}
+                        ref={selected ? revealSelection : undefined}
+                        onMouseDown={(event) => event.preventDefault()}
                         onClick={() => applyMention(mention)}
                         onMouseEnter={() => setIndex(index)}
                         role="option"
@@ -1166,12 +1190,7 @@ export function ChatComposer({
                           ? "bg-hover text-ink-primary"
                           : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
                       }`}
-                      ref={
-                        selected
-                          ? (node) =>
-                              node?.scrollIntoView?.({ block: "nearest" })
-                          : undefined
-                      }
+                      ref={selected ? revealSelection : undefined}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => applySlashCommand(cmd)}
                       onMouseEnter={() => setIndex(index)}
@@ -1253,9 +1272,7 @@ export function ChatComposer({
                   disabled={note || uploading || !plainText || body !== ""}
                   onClick={takeRecoveredEdit}
                 >
-                  {locale === "zh-CN"
-                    ? "恢复排队消息草稿"
-                    : "Restore queue edit"}
+                  {t.restoreQueueEdit}
                 </button>
               </div>
             )}
@@ -1273,7 +1290,7 @@ export function ChatComposer({
                     type="button"
                     onClick={restoreDraft}
                   >
-                    {locale === "zh-CN" ? "恢复草稿" : "Restore draft"}
+                    {t.restoreDraft}
                   </button>
                 )}
               </div>
@@ -1365,7 +1382,7 @@ export function ChatComposer({
                   modelSelect={modelSelect}
                   thoughtLevelSelect={thoughtLevelSelect}
                   modeSelect={draftMode ? null : modeSelect}
-                  readonlyMode={targetAgent?.permissionPolicy === "readonly"}
+                  readonlyMode={effectiveAccessLevel === "readonly"}
                   onModelChange={handleModelChange}
                   onThoughtLevelChange={handleThoughtLevelChange}
                   onModeChange={handleModeChange}

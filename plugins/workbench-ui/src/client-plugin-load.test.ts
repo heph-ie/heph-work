@@ -1,6 +1,9 @@
 /** @vitest-environment jsdom */
 
-import { decodeWorkspaceFileUri } from "@heph/plugin-sdk/client"
+import {
+  decodeWorkspaceFileUri,
+  type HephClientContext,
+} from "@heph/plugin-sdk/client"
 import { act, renderHook } from "@testing-library/react"
 import * as React from "react"
 import { expect, it, vi } from "vitest"
@@ -8,9 +11,100 @@ import { AppProvider, useApp } from "./app-context.js"
 import { createClientKernel } from "./client-kernel.js"
 
 import { loadClientPlugins } from "./main.js"
-import { DaemonRpcClient } from "./rpc-client.js"
+import { DaemonRpcClient, RequestAbortedError } from "./rpc-client.js"
 
 import { createWorkbenchStores } from "./stores.js"
+
+it("revokes A before teardown and cannot use B through a delayed plugin callback", async () => {
+  const stores = createWorkbenchStores()
+  const kernel = createClientKernel(stores)
+  const a = { url: "https://a.test", token: "a" }
+  const b = { url: "https://b.test", token: "b" }
+  const list = Promise.withResolvers<Response>()
+  const requests: string[] = []
+  const source = `export function apply(ctx) {
+    ctx.actions.register("capture", () => ctx)
+  }`
+  const url = `data:text/javascript,${encodeURIComponent(source)}`
+  vi.stubGlobal("fetch", async (address: string, init: RequestInit) => {
+    const { method, id } = JSON.parse(String(init.body))
+    if (method === "daemon.health") return new Response(null, { status: 401 })
+    requests.push(`${address} ${method}`)
+    if (method === "diff.annotations.list") return list.promise
+    return Response.json({
+      id,
+      result: method === "plugin.clientEntries" ? [{ id: "probe", url }] : [],
+    })
+  })
+  let teardown: Promise<unknown> | undefined
+  let disposing: Promise<void> | undefined
+  let revokedBeforeTeardown = false
+  let old: HephClientContext
+  const client = new DaemonRpcClient({
+    endpoint: a,
+    daemonStore: stores.daemon,
+    onSwitch() {
+      revokedBeforeTeardown = old.rpc.signal?.aborted === true
+      teardown = old.rpc.call("pty.close", { ptyId: "A" })
+      disposing = kernel.dispose()
+      stores.resetEphemeral()
+    },
+  })
+  const resolve = client.resourceUrl.bind(client)
+  vi.spyOn(client, "resourceUrl").mockImplementation((path) =>
+    path === url ? path : resolve(path),
+  )
+  const subscribed = vi.spyOn(client, "subscribeEvents")
+  const socket = Object.assign(new EventTarget(), { close: vi.fn() })
+  vi.spyOn(client, "openWebSocket").mockReturnValue(
+    socket as unknown as WebSocket,
+  )
+  async function mount() {
+    await loadClientPlugins(kernel, client, stores, () => true)
+    const ctx = await kernel.actions.invoke<HephClientContext>("capture")
+    if (!ctx) throw new Error("Plugin did not mount")
+    return ctx
+  }
+  try {
+    client.connect()
+    old = await mount()
+    client.connect()
+    await old.rpc.call("pty.list")
+    old.ws.open("/api/pty")
+    requests.length = 0
+    const delayed = old.rpc.call("diff.annotations.list")
+    client.switchDaemon(b)
+    await expect(teardown).rejects.toBeInstanceOf(RequestAbortedError)
+    await disposing
+    // Simulate a server completing even though the browser aborted the request.
+    list.resolve(Response.json({ id: "old", result: [] }))
+    await expect(delayed).rejects.toBeInstanceOf(RequestAbortedError)
+    expect(revokedBeforeTeardown).toBe(true)
+    await expect(old.rpc.call("diff.annotations.clear")).rejects.toBeInstanceOf(
+      RequestAbortedError,
+    )
+    old.events.subscribe(vi.fn())()
+    expect(subscribed).not.toHaveBeenCalled()
+    expect(socket.close).toHaveBeenCalled()
+    expect(() => old.ws.open("/api/pty")).toThrow(RequestAbortedError)
+    expect(() => old.resourceUrl("/secret")).toThrow(RequestAbortedError)
+    const current = await mount()
+    await current.rpc.call("pty.list")
+    expect(requests).toEqual([
+      "https://a.test/api/rpc diff.annotations.list",
+      "https://b.test/api/rpc plugin.clientEntries",
+      "https://b.test/api/rpc pty.list",
+    ])
+    await kernel.dispose()
+    await expect(current.rpc.call("pty.list")).rejects.toBeInstanceOf(
+      RequestAbortedError,
+    )
+  } finally {
+    client.close()
+    await kernel.dispose()
+    vi.unstubAllGlobals()
+  }
+})
 
 it("isolates import, validation and mount failures and clears stale errors", async () => {
   const stores = createWorkbenchStores()

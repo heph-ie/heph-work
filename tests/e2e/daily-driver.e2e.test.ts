@@ -9,6 +9,7 @@ import {
   initGitRepo,
   REPO_ROOT,
   rmTmp,
+  rpcCall,
   type SeedOutput,
   seedWorkbench,
   startDaemon,
@@ -71,6 +72,52 @@ test("Settings has six pages", async ({ page }) => {
     await nav.click()
     await expect(page.getByTestId(`settings-${key}-view`)).toBeVisible()
   }
+})
+
+test("branch isolation opens a bound sibling at the inspected commit and survives reload", async ({
+  page,
+}) => {
+  const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: repo,
+    encoding: "utf8",
+  }).trim()
+  const channelId = seed.dmChannelIds.claude
+  await page.getByTestId(`nav-channel-${channelId}`).click()
+  const branch = page.getByRole("button", { name: "Branch and worktree" })
+  await branch.click()
+  const popover = page.getByRole("dialog", { name: "Branch and worktree" })
+  await expect(popover).toContainText(head.slice(0, 8))
+  await popover
+    .getByRole("button", { name: "New isolated thread from here" })
+    .click()
+  await expect(branch).toContainText("heph/")
+  const { threads, worktrees } = await rpcCall<{
+    threads: {
+      id: string
+      channelId: string
+      worktreeId?: string
+      repoPath?: string
+    }[]
+    worktrees: { id: string; path: string; branch: string; baseRef: string }[]
+  }>(daemon.url, "workbench.snapshot")
+  const siblings = threads.filter(
+    (thread) =>
+      thread.channelId === channelId && thread.id !== seed.dmThreadIds.claude,
+  )
+  expect(siblings).toHaveLength(1)
+  expect(worktrees).toHaveLength(1)
+  const [tree] = worktrees
+  expect(tree.baseRef).toBe(head)
+  expect(siblings[0]).toMatchObject({
+    worktreeId: tree.id,
+    repoPath: tree.path,
+  })
+  await page.reload()
+  await page.getByTestId(`nav-thread-${siblings[0].id}`).click()
+  await expect(branch).toContainText(tree.branch)
+  await branch.click()
+  await expect(popover).toContainText(tree.path)
+  await expect(popover).toContainText(head.slice(0, 8))
 })
 
 test("review, discard and revert with recoverable safety snapshot", async ({

@@ -1,7 +1,8 @@
 import type { ComposerContextInput } from "@heph/plugin-sdk/client"
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react"
 import { useApp } from "../../app-context.js"
 import { useStore } from "../../hooks.js"
+import { generateRequestId } from "../../rpc-client.js"
 import { createStore, type WorkbenchStores } from "../../stores.js"
 import type { RichComposerHandle } from "../RichComposerEditor.js"
 
@@ -19,11 +20,26 @@ interface UploadedAttachment {
   artifactId?: string
 }
 
+interface PendingSend {
+  note: boolean
+  text: string
+}
+
+interface DraftError {
+  message: string
+  restore?: () => void
+}
+
 function emptyDraft() {
   return {
     editor: null as RichComposerHandle | null,
     snapshot: null as ReturnType<RichComposerHandle["getSnapshot"]>,
-    noteTurn: createStore<string | undefined>(undefined),
+    body: createStore(""),
+    fileIds: createStore(new Set<string>()),
+    error: createStore<DraftError | null>(null),
+    sendInFlight: createStore<PendingSend[]>([]),
+    retry: null as { payload: string; requestId: string } | null,
+    deliveryChoice: createStore<{ turnId?: string }>({}),
     queueEdits: createStore<string[]>([]),
     attachments: createStore<UploadedAttachment[]>([]),
     contexts: createStore<DraftContext[]>([]),
@@ -32,10 +48,16 @@ function emptyDraft() {
 
 // Keep private drafts in this app session only. Detached inspectors unmount
 // their editor, but an in-flight upload still belongs to the original draft.
-const drafts = new WeakMap<
-  WorkbenchStores,
-  Map<string, ReturnType<typeof emptyDraft>>
->()
+interface DraftCache {
+  generation: number
+  entries: Map<string, ReturnType<typeof emptyDraft>>
+}
+const drafts = new WeakMap<WorkbenchStores, DraftCache>()
+
+function savedDrafts(stores: WorkbenchStores, generation: number) {
+  const cache = drafts.get(stores)
+  return cache?.generation === generation ? cache?.entries : undefined
+}
 
 export function useComposerDraft(
   workspaceId: string,
@@ -44,44 +66,75 @@ export function useComposerDraft(
 ) {
   const { stores, client } = useApp()
   const daemon = useStore(stores.daemon)
-  const key =
-    threadId && !draftMode
-      ? JSON.stringify([
-          daemon.endpoint?.url ?? client.url,
-          workspaceId,
-          threadId,
-        ])
-      : ""
-  const draft = useMemo(
-    () => drafts.get(stores)?.get(key) ?? emptyDraft(),
-    [stores, key],
+  const generation = client.endpointGeneration
+  const key = JSON.stringify([
+    daemon.endpoint?.url ?? client.url,
+    workspaceId,
+    threadId,
+    draftMode,
+  ])
+  const cacheDraft = !!threadId && !draftMode
+  const { draft, visit } = useMemo(
+    () => ({
+      draft: savedDrafts(stores, generation)?.get(key) ?? emptyDraft(),
+      visit: Symbol(),
+    }),
+    [stores, generation, key],
   )
   const editorRef = useRef<RichComposerHandle>(null)
   const getUploadEditor = useCallback(() => draft.editor, [draft])
   const attachments = useStore(draft.attachments)
   const contexts = useStore(draft.contexts)
-  const noteTurn = useStore(draft.noteTurn)
+  const deliveryChoice = useStore(draft.deliveryChoice)
+  const noteTurn = deliveryChoice.turnId
   const [recoveredEdit] = useStore(draft.queueEdits)
   const setNoteTurn = useCallback(
-    (turnId?: string) => draft.noteTurn.set(() => turnId),
+    (turnId?: string) => {
+      if (turnId === draft.deliveryChoice.getSnapshot().turnId) return
+      draft.retry = null
+      draft.deliveryChoice.set(() => ({ turnId }))
+    },
     [draft],
   )
   const setAttachments = draft.attachments.set
   const setContexts = draft.contexts.set
-  const [restoreDraft, setRestoreDraft] = useState<(() => void) | null>(null)
-  const [body, setBody] = useState("")
-  const [composerError, setError] = useState<string | null>(null)
-  const [fileIds, setFileIds] = useState(new Set<string>())
+  const body = useStore(draft.body)
+  const error = useStore(draft.error)
+  const fileIds = useStore(draft.fileIds)
+  const pending = useStore(draft.sendInFlight)
+  function setBody(text: string) {
+    if (text !== draft.body.getSnapshot()) draft.retry = null
+    draft.body.set(() => text)
+  }
+  function setFileIds(ids: Set<string>) {
+    draft.fileIds.set(() => ids)
+  }
+
+  const forgetEmptyDraft = useCallback(() => {
+    const saved = savedDrafts(stores, generation)
+    if (
+      !draft.editor &&
+      !draft.body.getSnapshot() &&
+      !draft.error.getSnapshot()?.restore &&
+      !draft.sendInFlight.getSnapshot().length &&
+      !draft.queueEdits.getSnapshot().length &&
+      !draft.attachments.getSnapshot().length &&
+      !draft.contexts.getSnapshot().length &&
+      saved?.get(key) === draft
+    )
+      saved.delete(key)
+  }, [draft, generation, key, stores])
 
   useLayoutEffect(() => {
-    if (!key) return
     const editor = editorRef.current
     if (!editor) return
     // On Detach, the main composer can mount while the inspector is still
     // animating out. Transfer ownership before the old editor unmounts.
-    const saved = drafts.get(stores) ?? new Map()
-    saved.set(key, draft)
-    drafts.set(stores, saved)
+    if (cacheDraft) {
+      const entries = savedDrafts(stores, generation) ?? new Map()
+      entries.set(key, draft)
+      drafts.set(stores, { generation, entries })
+    }
     const snapshot = draft.editor?.getSnapshot() ?? draft.snapshot
     draft.editor = editor
     draft.snapshot = null
@@ -90,26 +143,22 @@ export function useComposerDraft(
     return () => {
       if (draft.editor !== editor) return
       draft.editor = null
-      if (
-        !editor.getText() &&
-        !draft.queueEdits.getSnapshot().length &&
-        !draft.attachments.getSnapshot().length &&
-        !draft.contexts.getSnapshot().length
-      ) {
-        saved.delete(key)
-        return
-      }
       draft.snapshot = editor.getSnapshot()
+      forgetEmptyDraft()
     }
-  }, [draft, key, stores])
+  }, [cacheDraft, draft, generation, key, stores, forgetEmptyDraft])
 
   // A queue edit RPC can finish after switching modes or threads. Read the
   // original draft's current mode before appending anything to its editor.
   const restoreQueueEdit = useCallback(
     (text: string) => {
-      const saved = drafts.get(stores)
+      if (client.endpointGeneration !== generation) return
+      const saved = savedDrafts(stores, generation)
       const target = saved?.get(key) ?? draft
-      if (!target.editor || target.noteTurn.getSnapshot() !== undefined) {
+      if (
+        !target.editor ||
+        target.deliveryChoice.getSnapshot().turnId !== undefined
+      ) {
         target.queueEdits.set((edits) => [...edits, text])
         saved?.set(key, target)
         return
@@ -117,14 +166,14 @@ export function useComposerDraft(
       target.editor.appendText(text)
       target.editor.focus()
     },
-    [draft, key, stores],
+    [client, draft, generation, key, stores],
   )
 
   function takeRecoveredEdit() {
     if (
       !draft.editor ||
       draft.editor.getText() ||
-      draft.noteTurn.getSnapshot() !== undefined
+      draft.deliveryChoice.getSnapshot().turnId !== undefined
     )
       return
     const [text, ...rest] = draft.queueEdits.getSnapshot()
@@ -134,47 +183,92 @@ export function useComposerDraft(
     draft.editor.focus()
   }
 
-  const setComposerError = useCallback((error: string | null) => {
-    setRestoreDraft(null)
-    setError(error)
-  }, [])
-  const generation = useRef({ workspaceId, threadId })
-  useLayoutEffect(() => {
-    generation.current = { workspaceId, threadId }
-    setComposerError(null)
-  }, [workspaceId, threadId, setComposerError])
+  const setComposerError = useCallback(
+    (message: string | null) => {
+      draft.error.set(() => (message === null ? null : { message }))
+    },
+    [draft],
+  )
+
+  // The first post may wait for its entire turn. Only a distinct, explicit
+  // pull note may run alongside it. Each attempt releases its own lock.
+  function blocked(sends: PendingSend[], text: string) {
+    return sends.some(
+      (send) =>
+        send.note || noteTurn === undefined || send.text === text.trim(),
+    )
+  }
+  function beginSend(text: string) {
+    const sends = draft.sendInFlight
+    if (blocked(sends.getSnapshot(), text)) return
+    const attempt = { text: text.trim(), note: noteTurn !== undefined }
+    sends.set((current) => [...current, attempt])
+    return () => {
+      sends.set((current) => current.filter((send) => send !== attempt))
+      forgetEmptyDraft()
+    }
+  }
 
   function captureDraft(rawBody: string) {
-    const submittedIn = generation.current
+    const payload = JSON.stringify([
+      rawBody,
+      noteTurn,
+      ...fileIds,
+      attachments.map((attachment) => attachment.id),
+      contexts.map((context) => context.id),
+    ])
+    const requestId =
+      draft.retry?.payload === payload
+        ? draft.retry.requestId
+        : generateRequestId()
     const snapshot = editorRef.current?.getSnapshot()
+    // Remember the automatic reset separately from a later explicit choice,
+    // including a switch to note and back to queue on the same turn.
+    let submittedChoice = deliveryChoice
+    function resetNote() {
+      if (noteTurn === undefined) return
+      submittedChoice = {}
+      draft.deliveryChoice.set(() => submittedChoice)
+    }
     function restore() {
-      const editor = editorRef.current
-      if (!editor) return
-      if (snapshot) editor.restoreSnapshot(snapshot)
+      const editor = draft.editor
+      if (!editor) draft.snapshot = snapshot ?? null
+      else if (snapshot) editor.restoreSnapshot(snapshot)
       else editor.setText(rawBody)
       setBody(rawBody)
       setNoteTurn(noteTurn)
       setFileIds(fileIds)
       setAttachments((current) => [
-        ...current,
-        ...attachments.filter((a) => !current.includes(a)),
+        ...attachments,
+        ...current.filter((a) => !attachments.includes(a)),
       ])
+      draft.retry = { payload, requestId }
       setComposerError(null)
     }
-    return (message: string) => {
-      if (submittedIn !== generation.current || !editorRef.current) return
-      const text = editorRef.current?.getText()
-      if (text === "") restore()
-      else if (text !== rawBody) setRestoreDraft(() => restore)
-      else if (
-        noteTurn !== undefined &&
-        draft.noteTurn.getSnapshot() === undefined
-      )
-        setNoteTurn(noteTurn)
-      setError(message)
+    function recover(message: string) {
+      const text = draft.body.getSnapshot()
+      if (
+        (text && text !== rawBody) ||
+        draft.deliveryChoice.getSnapshot() !== submittedChoice
+      ) {
+        draft.error.set(() => ({ message, restore }))
+        return
+      }
+      restore()
+      setComposerError(message)
     }
+    function confirm() {
+      if (draft.retry?.requestId === requestId) draft.retry = null
+    }
+    return { requestId, recover, confirm, resetNote }
   }
   return {
+    visit,
+    generation,
+    deliveryChoice,
+    sending: blocked(pending, body),
+    sendInFlight: draft.sendInFlight,
+    beginSend,
     editorRef,
     getUploadEditor,
     body,
@@ -185,10 +279,10 @@ export function useComposerDraft(
     setAttachments,
     contexts,
     setContexts,
-    composerError,
+    composerError: error?.message ?? null,
     setComposerError,
     captureDraft,
-    restoreDraft,
+    restoreDraft: error?.restore,
     restoreQueueEdit,
     recoveredEdit,
     takeRecoveredEdit,

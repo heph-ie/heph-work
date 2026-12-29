@@ -99,6 +99,36 @@ function setup(origin = "http://localhost:1234") {
   }
 }
 
+function runPreload(ipcRenderer: unknown, href = "http://localhost:1234/") {
+  const { outputText } = ts.transpileModule(
+    readFileSync(new URL("./preload.cts", import.meta.url), "utf8"),
+    {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2024,
+      },
+    },
+  )
+  const location = new URL(href)
+  const history = {
+    state: { route: "thread" },
+    replaceState(state: { route: string }, _title: string, url: string) {
+      this.state = state
+      location.href = new URL(url, location).href
+    },
+  }
+  const exposeInMainWorld = vi.fn()
+  runInNewContext(outputText, {
+    exports: {},
+    URL,
+    URLSearchParams,
+    window: { location, history },
+    process: { platform: "darwin" },
+    require: () => ({ contextBridge: { exposeInMainWorld }, ipcRenderer }),
+  })
+  return { exposeInMainWorld, history, location }
+}
+
 describe("browser service", () => {
   it("enforces the shared origin in the main process and resets on navigation", async () => {
     const { wc, id, invoke } = setup()
@@ -191,6 +221,24 @@ describe("browser service", () => {
     expect(() => invoke("dispose", id)).toThrow("Unexpected")
   })
 
+  it("rejects malformed browser callers and ignores their cancellation events", () => {
+    const { caller, invoke, id, pick, cancel, wc } = setup()
+    caller.senderFrame.url = "http://["
+    expect(() => invoke("dispose", id)).toThrow("Unexpected browser caller")
+    expect(pick).toThrow("Unexpected browser caller")
+    expect(() => cancel("request")).not.toThrow()
+    expect(wc.close).not.toHaveBeenCalled()
+  })
+
+  it("rejects malformed navigation URLs before comparing origins", () => {
+    const { invoke, id, wc } = setup()
+    wc.emit("did-navigate")
+    expect(() =>
+      invoke("navigate", id, { url: "http://[", expectedOrigin: wc.getURL() }),
+    ).toThrow("Forbidden browser URL")
+    expect(wc.loadURL).not.toHaveBeenCalled()
+  })
+
   it("isolates sessions and blocks unsafe navigation, redirects, popups and downloads", () => {
     const { invoke, id, view, profile, wc, win } = setup()
     const partition = view.options.webPreferences.partition
@@ -244,6 +292,9 @@ describe("browser service", () => {
 
   it("refreshes daemon protection for shared sessions and reports unsupported migration", async () => {
     const { profile, win, invoke } = setup()
+    expect(() => invoke("requestProfileMigration", "")).toThrow(
+      "Invalid profile",
+    )
     expect(await invoke("requestProfileMigration", "profile")).toEqual({
       status: "unsupported",
     })
@@ -265,16 +316,20 @@ describe("browser service", () => {
     expect(callback).toHaveBeenCalledWith({ cancel: true })
   })
 
-  it("scopes preload cancellation and promise cleanup to a single pick", async () => {
-    const { outputText } = ts.transpileModule(
-      readFileSync(new URL("./preload.cts", import.meta.url), "utf8"),
-      {
-        compilerOptions: {
-          module: ts.ModuleKind.CommonJS,
-          target: ts.ScriptTarget.ES2024,
-        },
-      },
+  it("exposes the first token and strips every copy before the workbench loads", () => {
+    const { exposeInMainWorld, location, history } = runPreload(
+      {},
+      "http://localhost:1234/work?token=a%2Bb&tab=files&token=ignored#diff",
     )
+    expect(exposeInMainWorld).toHaveBeenCalledWith("__HEPH_DAEMON__", {
+      url: "http://localhost:1234",
+      token: "a+b",
+    })
+    expect(location.href).toBe("http://localhost:1234/work?tab=files#diff")
+    expect(history.state).toEqual({ route: "thread" })
+  })
+
+  it("scopes preload cancellation and promise cleanup to a single pick", async () => {
     const a = Promise.withResolvers<null>()
     const b = Promise.withResolvers<null>()
     const ipcRenderer = {
@@ -284,14 +339,7 @@ describe("browser service", () => {
         .mockReturnValueOnce(b.promise),
       send: vi.fn(),
     }
-    const exposeInMainWorld = vi.fn()
-    runInNewContext(outputText, {
-      exports: {},
-      URLSearchParams,
-      window: { location: {} },
-      process: { platform: "darwin" },
-      require: () => ({ contextBridge: { exposeInMainWorld }, ipcRenderer }),
-    })
+    const { exposeInMainWorld } = runPreload(ipcRenderer)
     const bridge = exposeInMainWorld.mock.lastCall?.[1].consumeBrowser()
     expect(bridge.migrationSupported).toBe(false)
     const first = bridge.pickElement("view", { requestId: "a" })

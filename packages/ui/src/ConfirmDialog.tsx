@@ -40,11 +40,12 @@ export function ConfirmDialog({
       {...labels}
       open={open}
       size="sm"
+      dismissible={!pending}
       onClose={onCancel}
       onEnter={pending ? undefined : onConfirm}
       footer={
         <>
-          <Button variant="secondary" onClick={onCancel}>
+          <Button variant="secondary" disabled={pending} onClick={onCancel}>
             {cancelLabel}
           </Button>
           <Button

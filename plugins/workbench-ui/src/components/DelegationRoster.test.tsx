@@ -23,7 +23,8 @@ import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import {
   DelegationRoster,
-  type DelegationRosterProps,
+  type RosterInput,
+  useDelegationRoster,
 } from "./DelegationRoster.js"
 
 afterEach(() => {
@@ -86,22 +87,28 @@ function Probe() {
     </>
   )
 }
+function Roster(input: RosterInput) {
+  const roster = useDelegationRoster(parentThreadId, input)
+  return (
+    <DelegationRoster
+      roster={roster}
+      workspaceId={workspaceId}
+      channelId={channelId}
+    />
+  )
+}
+
 function mount(
   tasks: DelegatedTask[],
-  extra: DelegationRosterProps = {},
+  extra: RosterInput = {},
   stores = createWorkbenchStores(),
   call = vi.fn().mockResolvedValue({}),
 ) {
   const client = { call } as unknown as DaemonRpcClient
   const { ui } = createClientKernel(stores)
-  const view = (next: DelegatedTask[], props: DelegationRosterProps) => (
+  const view = (next: DelegatedTask[], props: RosterInput) => (
     <AppProvider client={client} stores={stores} ui={ui} initialLocale="en">
-      <DelegationRoster
-        tasks={next}
-        workspaceId={workspaceId}
-        channelId={channelId}
-        {...props}
-      />
+      <Roster tasks={next} {...props} />
       <Probe />
     </AppProvider>
   )
@@ -192,7 +199,7 @@ it("prioritizes human decisions, failures and running tasks over peer questions,
     task("peer", "waiting_question"),
     task("gate"),
   ]
-  const props: DelegationRosterProps = {
+  const props: RosterInput = {
     cards: [card],
     providers: [{ ...provider, status: "failed", summary: "Failed to review" }],
   }
@@ -378,17 +385,17 @@ function event(
     createdAt,
   }
 }
-it("reports only visible managed IDs, with no feedback on equal ID arrays and cleanup on unmount", () => {
-  const onVisibleTaskIdsChange = vi.fn()
+it("keeps visible assignments stable when the task list is refreshed and drops removed rows", () => {
   const tasks = [task("a"), task("b"), task("c"), task("d")]
-  const { update } = mount(tasks, { onVisibleTaskIdsChange })
-  expect(onVisibleTaskIdsChange).toHaveBeenCalledWith(["a", "b", "c"])
+  const { update } = mount(tasks)
+  const first = row("a")
+  expect(screen.queryByTestId("delegated-task-row-d")).toBeNull()
   update([...tasks])
-  expect(onVisibleTaskIdsChange).toHaveBeenCalledTimes(1)
+  expect(row("a")).toBe(first)
   fireEvent.click(screen.getByRole("button", { name: "Show all 4" }))
-  expect(onVisibleTaskIdsChange).toHaveBeenLastCalledWith(["a", "b", "c", "d"])
-  cleanup()
-  expect(onVisibleTaskIdsChange).toHaveBeenLastCalledWith([])
+  expect(row("d")).toBeTruthy()
+  update([])
+  expect(screen.queryByTestId("delegated-task-stack")).toBeNull()
 })
 it("shows a sanitized current step, prioritizes a foreign lock and drops stale progress on settlement", async () => {
   const stores = createWorkbenchStores()
@@ -471,7 +478,7 @@ it("shows a sanitized current step, prioritizes a foreign lock and drops stale p
   expect(row("a").textContent).toContain("Build failed")
   expect(row("a").textContent).not.toMatch(/snapshots|trace/)
 })
-it("shows only fresh Git counts and opens the exact child diff, then drops removed tree actions", async () => {
+it("keeps Git counts during refresh, opens the exact child diff, then drops removed tree actions", async () => {
   vi.useFakeTimers()
   const stores = createWorkbenchStores()
   stores.turn.set(() => [turn])
@@ -529,9 +536,11 @@ it("shows only fresh Git counts and opens the exact child diff, then drops remov
     worktreePath: tree.path,
   })
   act(() => stores.turnEvent.set(() => [event(1, "diff", { path: "new" })]))
-  expect(row("a").textContent).not.toContain("+9")
+  expect(row("a").textContent).toContain("+9")
   await act(() => vi.advanceTimersByTimeAsync(350))
-  expect(row("a").textContent).not.toMatch(/\+0|-0|heph\/recorded|fix\/live/)
+  expect(row("a").textContent).not.toMatch(
+    /\+9|-4|\+0|-0|heph\/recorded|fix\/live/,
+  )
   act(() => stores.worktree.set(() => [{ ...tree, status: "removed" }]))
   expect(screen.queryByRole("button", { name: en.diff })).toBeNull()
 })

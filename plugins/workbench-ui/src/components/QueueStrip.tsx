@@ -4,6 +4,48 @@ import { ArrowUpToLine, Paperclip, Pencil, X } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { createStore, type WorkbenchStores } from "../stores.js"
+
+type Deliveries = WorkbenchStores["messageDeliveries"]
+interface QueueEdit {
+  draft?: Pick<MessageDelivery, "id" | "revision" | "body">
+  saving?: symbol
+}
+
+// A composer can unmount during a thread switch, including mid-save.
+const editors = new WeakMap<Deliveries, ReturnType<typeof createEditors>>()
+
+function createEditors(deliveries: Deliveries) {
+  const edits = createStore<ReadonlyMap<string, QueueEdit>>(new Map())
+  let unsubscribe: (() => void) | undefined
+  function update(id: string, edit?: QueueEdit) {
+    const next = new Map(edits.getSnapshot())
+    if (edit) next.set(id, edit)
+    else next.delete(id)
+    edits.set(() => next)
+    if (!next.size) {
+      unsubscribe?.()
+      unsubscribe = undefined
+    } else {
+      unsubscribe ??= deliveries.subscribe(() => {
+        const rows = deliveries.getSnapshot()
+        for (const key of edits.getSnapshot().keys()) {
+          if (!rows.some((row) => row.id === key)) update(key)
+        }
+      })
+    }
+  }
+  return { ...edits, update }
+}
+
+function editorsFor(deliveries: Deliveries) {
+  let store = editors.get(deliveries)
+  if (!store) {
+    store = createEditors(deliveries)
+    editors.set(deliveries, store)
+  }
+  return store
+}
 
 function pending(item: MessageDelivery) {
   return (
@@ -35,16 +77,24 @@ export function QueueStrip({
     )
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
   const [expanded, setExpanded] = useState(false)
-  const [busy, setBusy] = useState(false)
-  // Keep the original revision even if another client edits the queue.
-  const [edit, setEdit] = useState<MessageDelivery>()
-  const current = edit && rows.find((item) => item.id === edit.id)
+  const [acting, setActing] = useState(false)
+  const deliveries = stores.messageDeliveries
+  const editor = editorsFor(deliveries)
+  const edits = useStore(editor)
+  const current = rows.find((row) => edits.has(row.id))
+  const session = current && edits.get(current.id)
+  // Untouched editors follow the server. Pin the revision on the first change.
+  const edit = session?.draft ?? current
+  const busy = acting || !!session?.saving
   useEffect(() => {
     // The worker can claim a message while the editor is still open.
     // A successful edit may be dispatched before its RPC response arrives.
-    if (busy || !edit || !current || pending(current)) return
-    setEdit(undefined)
-    onRestore(edit.body)
+    if (busy || !current || pending(current)) return
+    const active = editor.getSnapshot().get(current.id)
+    if (!active || active.saving) return
+    editor.update(current.id)
+    if (!active.draft) return
+    onRestore(active.draft.body)
     toast.show({
       title:
         current.status === "claimed" || current.status === "dispatched"
@@ -52,59 +102,79 @@ export function QueueStrip({
           : t.queueChanged,
       tone: "warn",
     })
-  }, [busy, edit, current, onRestore, t, toast])
+  }, [busy, editor, current, onRestore, t, toast])
 
   const items = [...queue, ...notes]
   if (!items.length) return null
-  const visible = expanded ? items : items.slice(0, 2)
+  const open = expanded || !!edit
+  const visible = open ? items : items.slice(0, 2)
 
   async function run(
-    op: "edit" | "reorder" | "promote" | "cancel" | "resume" | "discard",
+    op: "reorder" | "promote" | "cancel" | "resume" | "discard",
     fields: Record<string, unknown> = {},
   ) {
-    setBusy(true)
+    setActing(true)
     try {
       await client.call(`delivery.${op}`, { threadId, ...fields })
-      if (op === "edit") setEdit(undefined)
     } catch (error) {
-      if (op === "edit" && edit) {
-        // Reconcile if the RPC beats the WS event. Avoid treating arbitrary
-        // network errors as evidence that a worker has started.
-        const deliveries = stores.messageDeliveries
-        const latest = () =>
-          deliveries.getSnapshot().find((row) => row.id === edit.id)
-        const before = latest()
-        if (before && pending(before) && before.revision === edit.revision) {
-          const snapshot = await client
-            .call<MessageDelivery[]>("delivery.list", { threadId })
-            .catch(() => undefined)
-          const fresh = snapshot?.find((row) => row.id === edit.id)
-          if (fresh && fresh.revision > before.revision)
+      toast.show({
+        title: error instanceof Error ? error.message : t.requestFailed,
+        tone: "fail",
+      })
+    } finally {
+      setActing(false)
+    }
+  }
+  async function save() {
+    if (!edit?.body.trim() || busy) return
+    const { id, revision, body } = edit
+    const saving = Symbol()
+    const endpoint = client.endpointGeneration
+    const isCurrent = () =>
+      client.endpointGeneration === endpoint &&
+      editor.getSnapshot().get(id)?.saving === saving
+    editor.update(id, { ...session, saving })
+    try {
+      await client.call("delivery.edit", { threadId, id, revision, body })
+      if (isCurrent()) editor.update(id)
+    } catch (error) {
+      if (!isCurrent()) return
+      // The RPC can beat its WS event. Reconcile against a matching revision
+      // even when hydration replaced the row object during the list request.
+      const latest = () => deliveries.getSnapshot().find((row) => row.id === id)
+      const before = latest()
+      if (before && pending(before) && before.revision === revision) {
+        const snapshot = await client
+          .call<MessageDelivery[]>("delivery.list", { threadId })
+          .catch(() => undefined)
+        if (!isCurrent()) return
+        if (Array.isArray(snapshot) && latest()?.revision === revision) {
+          const fresh = snapshot.find((row) => row.id === id)
+          if (!fresh)
+            deliveries.set((prev) => prev.filter((row) => row.id !== id))
+          else if (fresh.revision > revision)
             deliveries.set((prev) =>
-              prev.map((row) => (row === before ? fresh : row)),
+              prev.map((row) => (row.id === id ? fresh : row)),
             )
         }
-        const row = latest()
-        if (row && !pending(row)) return
-        if (row && row.revision !== edit.revision) {
-          setEdit(undefined)
-          onRestore(edit.body)
+      }
+      const row = latest()
+      if (!row || !pending(row)) return
+      if (row.revision !== revision) {
+        editor.update(id)
+        if (session?.draft) {
+          onRestore(body)
           toast.show({ title: t.queueChanged, tone: "warn" })
-          return
         }
+        return
       }
       toast.show({
         title: error instanceof Error ? error.message : t.requestFailed,
         tone: "fail",
       })
     } finally {
-      setBusy(false)
+      if (isCurrent()) editor.update(id, session)
     }
-  }
-  function save() {
-    if (!edit?.body.trim() || busy) return
-    const { id, revision, body } = edit
-    void run("edit", { id, revision, body })
   }
 
   return (
@@ -171,18 +241,24 @@ export function QueueStrip({
                   value={edit.body}
                   disabled={busy}
                   onChange={(event) =>
-                    setEdit({ ...edit, body: event.target.value })
+                    editor.update(id, {
+                      draft: {
+                        id,
+                        revision: edit.revision,
+                        body: event.target.value,
+                      },
+                    })
                   }
                   onKeyDown={(event) => {
                     if (event.key === "Escape") {
                       event.stopPropagation()
-                      setEdit(undefined)
+                      editor.update(id)
                     }
                   }}
                   onEnter={(event) => {
                     if (!event.shiftKey) {
                       event.preventDefault()
-                      save()
+                      void save()
                     }
                   }}
                 />
@@ -209,7 +285,7 @@ export function QueueStrip({
                   size="sm"
                   variant="ghost"
                   disabled={busy}
-                  onClick={() => setEdit(undefined)}
+                  onClick={() => editor.update(id)}
                 >
                   {t.cancel}
                 </Button>
@@ -252,7 +328,7 @@ export function QueueStrip({
                   disabled={busy || !!edit}
                   onClick={() => {
                     setExpanded(true)
-                    setEdit(item)
+                    editor.update(id, {})
                   }}
                 >
                   <Pencil size={13} />
@@ -276,11 +352,11 @@ export function QueueStrip({
         <Button
           size="sm"
           variant="ghost"
-          aria-expanded={expanded}
+          aria-expanded={open}
           disabled={!!edit}
           onClick={() => setExpanded(!expanded)}
         >
-          {expanded ? t.showLess : `${t.showMore} (+${items.length - 2})`}
+          {open ? t.showLess : `${t.showMore} (+${items.length - 2})`}
         </Button>
       )}
     </section>

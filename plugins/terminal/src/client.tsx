@@ -3,8 +3,8 @@ import {
   type HephClientContext,
   type ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
+import { mountReactSlot } from "@heph/plugin-sdk/react-slot"
 import { Terminal } from "lucide-react"
-import { createRoot } from "react-dom/client"
 import {
   BottomTerminalDrawer,
   labels,
@@ -35,8 +35,10 @@ export default defineClientPlugin((ctx: HephClientContext) => {
     keepAlive: true,
     visibleWhen: "thread",
     mount(container) {
-      const root = createRoot(container)
-      root.render(
+      if (ctx.rpc.signal?.aborted) return
+      const dispose = mountReactSlot(
+        ctx.runtime,
+        container,
         <BottomTerminalDrawer
           ctx={ctx}
           panelId={id}
@@ -47,7 +49,7 @@ export default defineClientPlugin((ctx: HephClientContext) => {
       )
       return () => {
         hasTabs = false
-        queueMicrotask(() => root.unmount())
+        dispose()
       }
     },
   })
@@ -57,9 +59,11 @@ export default defineClientPlugin((ctx: HephClientContext) => {
     getLabel: () => text().toggle,
     testId: "inspector-terminal-button",
     iconMount(container) {
-      const root = createRoot(container)
-      root.render(<Terminal size={16} strokeWidth={1.75} />)
-      return () => queueMicrotask(() => root.unmount())
+      return mountReactSlot(
+        ctx.runtime,
+        container,
+        <Terminal size={16} strokeWidth={1.75} />,
+      )
     },
     getActive: () => bottomPanel.isOpen(id),
     isVisible,

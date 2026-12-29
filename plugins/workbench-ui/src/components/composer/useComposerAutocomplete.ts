@@ -54,6 +54,7 @@ export function useComposerAutocomplete({
   availableCommands?: AcpCommandInfo[]
 }) {
   const { client, t, stores, ui } = useApp()
+  const generation = client.endpointGeneration
   const [index, setIndex] = useState(0)
   const [dismissed, setDismissed] = useState(false)
   const [before, setPrefix] = useState("")
@@ -108,6 +109,7 @@ export function useComposerAutocomplete({
     const reqId = fileReqRef.current + 1
     fileReqRef.current = reqId
     const timer = setTimeout(() => {
+      if (generation !== client.endpointGeneration) return
       void client
         .call<Array<{ path: string; name: string }>>("workspace.listFiles", {
           workspaceId,
@@ -116,7 +118,11 @@ export function useComposerAutocomplete({
           limit: 8,
         })
         .then((res) => {
-          if (cancelled || fileReqRef.current !== reqId) {
+          if (
+            cancelled ||
+            generation !== client.endpointGeneration ||
+            fileReqRef.current !== reqId
+          ) {
             return
           }
           if (Array.isArray(res)) {
@@ -150,7 +156,7 @@ export function useComposerAutocomplete({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [client, dismissed, mentionQuery, threadId, workspaceId])
+  }, [client, dismissed, generation, mentionQuery, threadId, workspaceId])
 
   const mentionCandidates = useMemo<MentionCandidate[]>(() => {
     if (mentionQuery === null || dismissed) {
@@ -181,13 +187,17 @@ export function useComposerAutocomplete({
     commandRequest.current = request
     void request
       .then((commands) => {
-        if (commandRequest.current === request) setPluginCommands(commands)
+        if (
+          generation === client.endpointGeneration &&
+          commandRequest.current === request
+        )
+          setPluginCommands(commands)
       })
       .catch(() => {})
     return () => {
       commandRequest.current = null
     }
-  }, [client, endpoint, daemon.state])
+  }, [client, endpoint, generation, daemon.state])
 
   const [installedSkills, setInstalledSkills] = useState<AcpCommandInfo[]>([])
   const [mcpServers, setMcpServers] = useState<McpServer[]>([])
@@ -197,11 +207,20 @@ export function useComposerAutocomplete({
     setMcpServers([])
     async function loadSkills() {
       const skills = await client.skillsList(workspaceId)
-      if (active && Array.isArray(skills)) setInstalledSkills(skills)
+      if (
+        active &&
+        generation === client.endpointGeneration &&
+        Array.isArray(skills)
+      )
+        setInstalledSkills(skills)
     }
     async function loadServers() {
       const servers = await client.call<McpServer[]>("mcp.list")
-      if (active && Array.isArray(servers))
+      if (
+        active &&
+        generation === client.endpointGeneration &&
+        Array.isArray(servers)
+      )
         setMcpServers(
           servers.filter(
             (server) =>
@@ -214,7 +233,7 @@ export function useComposerAutocomplete({
     return () => {
       active = false
     }
-  }, [client, workspaceId])
+  }, [client, generation, workspaceId])
 
   const slashQuery =
     mentionQuery === null

@@ -8,6 +8,12 @@ import type { Terminal } from "@xterm/xterm"
 import { useEffect, useRef, useState } from "react"
 
 type Phase = "opening" | "connecting" | "ready" | "disconnected" | "failed"
+
+function closePty(rpc: HephClientContext["rpc"], ptyId: string) {
+  if (!rpc.signal?.aborted)
+    void rpc.call("pty.close", { ptyId }).catch(() => {})
+}
+
 const status = {
   en: {
     opening: "Opening terminal…",
@@ -42,6 +48,7 @@ export function TerminalDrawer({
   threadId: string
   cwd: string
 }) {
+  const { rpc, ws: sockets } = ctx
   const { preferences, activeTerminalTheme: palette, appearance } = snapshot
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
@@ -69,9 +76,9 @@ export function TerminalDrawer({
     return () => {
       const ptyId = shellRef.current?.ptyId
       shellRef.current = null
-      if (ptyId) void ctx.rpc.call("pty.close", { ptyId }).catch(() => {})
+      if (ptyId) closePty(rpc, ptyId)
     }
-  }, [ctx])
+  }, [rpc])
   const activeVisibleRef = useRef(active && visible)
   activeVisibleRef.current = active && visible
   const paletteRef = useRef(palette)
@@ -89,16 +96,16 @@ export function TerminalDrawer({
       if (!container) return
       const [{ Terminal: XTerm }, { FitAddon: XTermFitAddon }] =
         await Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")])
-      if (cancelled) return
+      if (cancelled || rpc.signal?.aborted) return
       const shell = shellRef.current
       if (shell && (shell.threadId !== threadId || shell.cwd !== cwd)) {
         shellRef.current = null
-        void ctx.rpc.call("pty.close", { ptyId: shell.ptyId }).catch(() => {})
+        closePty(rpc, shell.ptyId)
       }
       let ptyId = shellRef.current?.ptyId
       if (ptyId) {
-        const live = await ctx.rpc.call<{ ptyId: string }[]>("pty.list", {})
-        if (cancelled) return
+        const live = await rpc.call<{ ptyId: string }[]>("pty.list", {})
+        if (cancelled || rpc.signal?.aborted) return
         if (!live.some((handle) => handle.ptyId === ptyId)) {
           shellRef.current = null
           ptyId = undefined
@@ -106,7 +113,7 @@ export function TerminalDrawer({
       }
       if (!ptyId) {
         const { terminalShell } = preferencesRef.current
-        const handle = await ctx.rpc.call<{ ptyId: string }>("pty.open", {
+        const handle = await rpc.call<{ ptyId: string }>("pty.open", {
           threadId,
           workspaceId,
           ...(terminalShell ? { shell: terminalShell } : {}),
@@ -114,10 +121,8 @@ export function TerminalDrawer({
           cols: Math.max(20, Math.floor(container.clientWidth / 8)),
           rows: Math.max(8, Math.floor(container.clientHeight / 16)),
         })
-        if (cancelled) {
-          void ctx.rpc
-            .call("pty.close", { ptyId: handle.ptyId })
-            .catch(() => {})
+        if (cancelled || rpc.signal?.aborted) {
+          closePty(rpc, handle.ptyId)
           return
         }
         ptyId = handle.ptyId
@@ -136,7 +141,7 @@ export function TerminalDrawer({
       terminal.open(container)
       fitAddonRef.current = fit
       fit.fit()
-      const ws = ctx.ws.open("/api/pty", { ptyId })
+      const ws = sockets.open("/api/pty", { ptyId })
       socket = ws
       const disconnect = () => {
         if (cancelled) return
@@ -186,7 +191,7 @@ export function TerminalDrawer({
       terminalRef.current = null
       fitAddonRef.current = null
     }
-  }, [ctx, cwd, threadId, workspaceId, attempt])
+  }, [rpc, sockets, cwd, threadId, workspaceId, attempt])
 
   useEffect(() => {
     if (!(active && visible)) {

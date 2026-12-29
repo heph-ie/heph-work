@@ -38,6 +38,51 @@ function setup(options: unknown[]) {
 const persistent = { kind: "reject_always", optionId: "never", name: "批准" }
 const once = { kind: "allow_once", optionId: "ok", name: "批准" }
 
+it("shows argv, the working directory and every distinct ACP resource in the inbox", () => {
+  const { stores } = setup([once])
+  const payload = {
+    request: {
+      options: [once],
+      title: "Check changes",
+      raw: {
+        toolCall: {
+          locations: [null, { path: "a.ts" }, { path: "b.ts" }],
+          rawInput: { cmd: ["cat", "file name"], cwd: "/repo", path: "a.ts" },
+        },
+      },
+    },
+    reasonCode: 42,
+  }
+  act(() => stores.gate.set(([gate]) => [{ ...gate, payload }]))
+  expect(screen.getByText('["cat","file name"]')).toBeTruthy()
+  expect(screen.getByText("工作目录")).toBeTruthy()
+  expect(screen.getByText("/repo")).toBeTruthy()
+  expect(screen.getByText("a.ts")).toBeTruthy()
+  expect(screen.getByText("b.ts")).toBeTruthy()
+  expect(screen.getByText("Check changes")).toBeTruthy()
+  expect(screen.getByText("42")).toBeTruthy()
+  fireEvent.change(screen.getByTestId("needs-you-search"), {
+    target: { value: "b.ts" },
+  })
+  expect(screen.getByTestId("needs-you-item-perm")).toBeTruthy()
+})
+
+it("shows plugin identity without exposing internal plugin fields", () => {
+  const { stores } = setup([])
+  const payload = {
+    source: "plugin_tool",
+    pluginId: "notes",
+    toolName: "add_note",
+    detail: "Save note",
+    internal: "private metadata",
+  }
+  act(() => stores.gate.set(([gate]) => [{ ...gate, payload }]))
+  expect(screen.getByText("notes · add_note")).toBeTruthy()
+  expect(screen.getByText("Save note")).toBeTruthy()
+  expect(screen.queryByText("private metadata")).toBeNull()
+  expect(screen.queryByTestId("needs-you-approve-session")).toBeNull()
+})
+
 it("requires an explicit choice for persistent ACP decisions in the inbox", async () => {
   const { call, stores } = setup([
     persistent,

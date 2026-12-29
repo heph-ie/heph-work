@@ -8,8 +8,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react"
-import { afterEach, expect, it } from "vitest"
+import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../../app-context.js"
+import { createClientKernel } from "../../client-kernel.js"
+import { en } from "../../i18n/en.js"
 import type { DaemonRpcClient } from "../../rpc-client.js"
 import { createWorkbenchStores } from "../../stores.js"
 import { ChatComposer } from "../ChatComposer.js"
@@ -19,8 +21,12 @@ afterEach(() => {
   localStorage.clear()
 })
 
-function setup(call: (method: string, params?: unknown) => Promise<unknown>) {
+function setup(
+  call: (method: string, params?: unknown) => Promise<unknown>,
+  uploadAttachment?: (file: File) => Promise<{ id: string }>,
+) {
   const stores = createWorkbenchStores()
+  const { ui } = createClientKernel(stores)
   stores.agent.set(() => [
     {
       id: "agent",
@@ -29,10 +35,12 @@ function setup(call: (method: string, params?: unknown) => Promise<unknown>) {
       permissionPolicy: "ask",
     } as AgentProfile,
   ])
+  const client = { call, uploadAttachment, endpointGeneration: 0 }
   const composer = (threadId: string) => (
     <AppProvider
       stores={stores}
-      client={{ call } as unknown as DaemonRpcClient}
+      ui={ui}
+      client={client as unknown as DaemonRpcClient}
       initialLocale="en"
     >
       <ChatComposer
@@ -46,11 +54,488 @@ function setup(call: (method: string, params?: unknown) => Promise<unknown>) {
   const input = screen.getByTestId("composer-input")
   return {
     input,
-    switchThread: () => rerender(composer("other")),
+    stores,
+    ui,
+    switchCredentials: () =>
+      act(() => {
+        client.endpointGeneration++
+        stores.daemon.set((previous) => ({ ...previous }))
+      }),
+    switchThread: (id = "other") => rerender(composer(id)),
     type: (value: string) => fireEvent.change(input, { target: { value } }),
     send: () => fireEvent.click(screen.getByTestId("composer-send")),
   }
 }
+
+const runningTurn = {
+  id: "first",
+  threadId: "thread",
+  memberSessionId: "session",
+  agentProfileId: "agent",
+  triggerMessageId: "message",
+  triggerSequence: 1,
+  status: "running" as const,
+  handedOff: false,
+  createdAt: "2026-01-01T00:00:00Z",
+}
+
+function posts(...requests: Promise<unknown>[]) {
+  const sent: Array<{
+    requestId: string
+    body: string
+    threadId: string
+    deliveryMode: string
+    expectedTurnId?: string
+  }> = []
+  const view = setup(async (method, params) => {
+    if (method !== "channels.postHumanMessage") return []
+    sent.push(params as (typeof sent)[number])
+    return requests.shift() ?? { outcome: "queued" }
+  })
+  return { ...view, sent }
+}
+
+it("holds the send lock on the submitting thread until the RPC settles", async () => {
+  const pending = Promise.withResolvers()
+  const { input, type, send, switchThread, sent } = posts(pending.promise)
+  type("one")
+  send()
+  switchThread()
+  type("two")
+  await act(async () => send())
+  switchThread("thread")
+  type("three")
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(sent.map(({ body }) => body)).toEqual(["one", "two"])
+  expect(input.textContent).toBe("three")
+  await act(async () => pending.resolve({ outcome: "queued" }))
+  await act(async () => send())
+  expect(sent.map(({ body }) => body)).toEqual(["one", "two", "three"])
+})
+
+it.each([true, false])(
+  "keeps the latest selection when an earlier queue send fails (back to queue %s)",
+  async (backToQueue) => {
+    const pending = Promise.withResolvers()
+    const { input, type, send, stores, switchThread } = posts(pending.promise)
+    act(() => stores.turn.set(() => [runningTurn]))
+    type("original")
+    send()
+    fireEvent.click(screen.getByRole("combobox", { name: en.delivery }))
+    fireEvent.click(screen.getByRole("option", { name: /Send note/ }))
+    if (backToQueue) {
+      fireEvent.click(screen.getByRole("combobox", { name: en.delivery }))
+      fireEvent.click(screen.getByRole("option", { name: en.queueMessage }))
+    }
+    await act(async () => pending.reject(new Error("timeout")))
+    switchThread()
+    switchThread("thread")
+    expect(input.textContent).toBe("")
+    expect(
+      screen.getByRole("combobox", { name: en.delivery }).textContent,
+    ).toContain(backToQueue ? en.queueMessage : en.pullNote)
+    fireEvent.click(screen.getByRole("button", { name: en.restoreDraft }))
+    expect(input.textContent).toBe("original")
+    expect(
+      screen.getByRole("combobox", { name: en.delivery }).textContent,
+    ).toContain(en.queueMessage)
+  },
+)
+
+it("isolates failed drafts and submissions after switching credentials at the same URL", async () => {
+  const pending = Promise.withResolvers()
+  const { input, type, send, switchCredentials, sent } = posts(pending.promise)
+  type("private request")
+  send()
+  type("private draft")
+  switchCredentials()
+  expect(input.textContent).toBe("")
+  type("different account")
+  await act(async () => send())
+  await act(async () => pending.reject(new Error("old account")))
+  expect(input.textContent).toBe("")
+  expect(screen.queryByTestId("composer-error")).toBeNull()
+  expect(sent.map((post) => post.body)).toEqual([
+    "private request",
+    "different account",
+  ])
+})
+
+it("discards a local command result after a same-URL credential change", async () => {
+  const result = Promise.withResolvers()
+  const { input, type, send, stores, switchCredentials } = setup(
+    async (method) => {
+      if (method === "commands.list") return [{ name: "search" }]
+      if (method === "commands.execute") return result.promise
+      return []
+    },
+  )
+  type("/search source")
+  send()
+  await waitFor(() => expect(input.textContent).toBe(""))
+  switchCredentials()
+  await act(async () => result.resolve({ ok: true, text: "private result" }))
+  expect(stores.commandResult.getSnapshot()).toEqual([])
+})
+
+it("reloads models and slash commands under the new credentials", async () => {
+  let account = "first"
+  const { type, switchCredentials } = setup(async (method) => {
+    if (method === "commands.list") return [{ name: account }]
+    if (method === "acp.getSessionMeta")
+      return { models: { availableModels: [{ modelId: account }] } }
+    return []
+  })
+  const trigger = screen.getByTestId("composer-options-trigger")
+  await waitFor(() => expect(trigger.textContent).toContain("first"))
+  account = "second"
+  await act(async () => switchCredentials())
+  type("/")
+  expect(trigger.textContent).toContain("second")
+  expect(screen.getByTestId("slash-menu").textContent).toContain("/second")
+  expect(screen.getByTestId("slash-menu").textContent).not.toContain("/first")
+})
+
+it("prevents a delayed permission rollback from replacing a new account's agent", async () => {
+  const update = Promise.withResolvers()
+  const { stores, switchCredentials } = setup(async (method) =>
+    method === "agent.update" ? update.promise : [],
+  )
+  fireEvent.click(screen.getByTestId("composer-options-trigger"))
+  fireEvent.click(screen.getByTestId("composer-access-option-accept_edits"))
+  switchCredentials()
+  act(() =>
+    stores.agent.set((agents) =>
+      agents.map((agent) => ({ ...agent, name: "Current" })),
+    ),
+  )
+  await act(async () => update.reject(new Error("stale failure")))
+  expect(stores.agent.getSnapshot()[0].name).toBe("Current")
+})
+
+it.each([true, false])(
+  "recovers a rejected send in its original thread (return before rejection %s)",
+  async (returnFirst) => {
+    const pending = Promise.withResolvers()
+    const { input, type, send, switchThread, sent } = posts(pending.promise)
+    type("first draft")
+    send()
+    switchThread()
+    type("another thread")
+    if (returnFirst) switchThread("thread")
+    await act(async () => pending.reject(new Error("offline")))
+    if (!returnFirst) {
+      expect(input.textContent).toBe("another thread")
+      expect(screen.queryByTestId("composer-error")).toBeNull()
+      switchThread("thread")
+    }
+    expect(input.textContent).toBe("first draft")
+    expect(screen.getByTestId("composer-error").textContent).toContain(
+      "offline",
+    )
+    await act(async () => send())
+    expect(sent[0].requestId).toEqual(expect.any(String))
+    expect(sent[1]).toEqual(sent[0])
+    switchThread()
+    expect(input.textContent).toBe("another thread")
+  },
+)
+
+it("reuses the request ID only for an unedited retry, even across a turn start", async () => {
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const { type, send, sent, stores } = posts(first.promise, second.promise)
+  type("hello")
+  send()
+  act(() => stores.turn.set(() => [runningTurn]))
+  await act(async () => first.reject(new Error("timeout")))
+  send()
+  await act(async () => second.reject(new Error("timeout")))
+  type("changed")
+  type("hello")
+  await act(async () => send())
+  type("hello")
+  await act(async () => send())
+  const ids = sent.map((post) => post.requestId)
+  expect(ids[0]).toEqual(expect.any(String))
+  expect(ids[1]).toBe(ids[0])
+  expect(new Set(ids).size).toBe(3)
+})
+
+it.each([true, false])(
+  "abandons a queued slash send when delivery changes on the same turn (back to queue %s)",
+  async (backToQueue) => {
+    const commands = Promise.withResolvers()
+    const sent: unknown[] = []
+    const { type, send, input, stores } = setup(async (method, params) => {
+      if (method === "commands.list") return commands.promise
+      if (method === "channels.postHumanMessage") sent.push(params)
+      return []
+    })
+    act(() => stores.turn.set(() => [runningTurn]))
+    type("/check this")
+    send()
+    fireEvent.click(screen.getByRole("combobox", { name: en.delivery }))
+    fireEvent.click(screen.getByRole("option", { name: /Send note/ }))
+    if (backToQueue) {
+      fireEvent.click(screen.getByRole("combobox", { name: en.delivery }))
+      fireEvent.click(screen.getByRole("option", { name: en.queueMessage }))
+    }
+    await act(async () => commands.resolve([]))
+    expect(sent).toHaveLength(0)
+    expect(input.textContent).toBe("/check this")
+    await act(async () => send())
+    expect(sent).toEqual([
+      {
+        threadId: "thread",
+        ...(backToQueue
+          ? { deliveryMode: "queue" }
+          : { deliveryMode: "note", expectedTurnId: "first" }),
+        requestId: expect.any(String),
+        body: "/check this",
+      },
+    ])
+  },
+)
+
+it.each([true, false])(
+  "ignores stale slash discovery after leaving and returning to its thread (success %s)",
+  async (success) => {
+    const commands = Promise.withResolvers()
+    const sent: unknown[] = []
+    const { type, send, input, switchThread } = setup(
+      async (method, params) => {
+        if (method === "commands.list") return commands.promise
+        if (method === "channels.postHumanMessage") sent.push(params)
+        return []
+      },
+    )
+    type("/inspect work")
+    send()
+    switchThread()
+    switchThread("thread")
+    await act(async () =>
+      success ? commands.resolve([]) : commands.reject(new Error("stale")),
+    )
+    expect(sent).toHaveLength(0)
+    expect(input.textContent).toBe("/inspect work")
+    expect(screen.queryByTestId("composer-error")).toBeNull()
+  },
+)
+
+it("preserves attachment order and request ID when retrying a mixed context upload", async () => {
+  const sent: unknown[] = []
+  const { input, ui, type, send } = setup(
+    async (method, params) => {
+      if (method !== "channels.postHumanMessage") return []
+      sent.push(params)
+      if (sent.length === 1) throw new Error("timeout")
+      return { outcome: "queued" }
+    },
+    async (file) => ({ id: file.name }),
+  )
+  const image = new File(["png"], "photo.png", { type: "image/png" })
+  type("review")
+  fireEvent.paste(input, { clipboardData: { files: [image] } })
+  await screen.findByTestId("remove-image-photo.png")
+  await act(async () => {
+    await ui.actions.invoke("composer.attachContext", {
+      title: "Issue",
+      text: "Details",
+      files: [new File(["log"], "logs.txt")],
+      submit: true,
+    })
+  })
+  expect(sent[0]).toMatchObject({
+    attachmentArtifactIds: ["photo.png", "logs.txt"],
+    requestId: expect.any(String),
+  })
+  await act(async () => send())
+  expect(sent[1]).toEqual(sent[0])
+})
+
+it("leaves a direct upload staged when the turn starts before completion", async () => {
+  const upload = Promise.withResolvers<{ id: string }>()
+  const sent: unknown[] = []
+  const { stores, ui, send } = setup(
+    async (method, params) => {
+      if (method === "channels.postHumanMessage") sent.push(params)
+      return []
+    },
+    () => upload.promise,
+  )
+  let result: Promise<unknown> | undefined
+  await act(async () => {
+    result = ui.actions.invoke("composer.attachContext", {
+      title: "Note",
+      text: "Details",
+      submit: true,
+      files: [new File(["log"], "logs.txt")],
+    })
+  })
+  act(() => stores.turn.set(() => [runningTurn]))
+  await act(async () => {
+    upload.resolve({ id: "artifact" })
+    expect(await result).toEqual({ attached: true, submitted: false })
+  })
+  expect(sent).toHaveLength(0)
+  await act(async () => send())
+  expect(sent[0]).toMatchObject({
+    deliveryMode: "queue",
+    attachmentArtifactIds: ["artifact"],
+  })
+})
+
+it("keeps focus in the editor and scrolls the selected agent or file into view", async () => {
+  const { type, input } = setup(async (method) =>
+    method === "workspace.listFiles"
+      ? [{ path: "src/app.ts", name: "app.ts" }]
+      : [],
+  )
+  type("@")
+  const agent = screen.getByRole("option", { name: /Helper/ })
+  const file = await screen.findByRole("option", { name: /app.ts/ })
+  for (const item of [file, agent]) {
+    item.scrollIntoView = vi.fn()
+    expect(fireEvent.mouseDown(item)).toBe(false)
+    fireEvent.keyDown(input, { key: "ArrowDown", isComposing: true })
+    expect(item.getAttribute("aria-selected")).toBe("false")
+    fireEvent.keyDown(input, { key: "ArrowDown" })
+    expect(item.getAttribute("aria-selected")).toBe("true")
+    expect(item.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" })
+  }
+})
+
+it("normalizes grouped and flat ACP configuration labels", async () => {
+  setup(async (method) =>
+    method === "acp.getSessionMeta"
+      ? {
+          configOptions: [
+            {
+              id: "model",
+              currentValue: "alpha",
+              options: [
+                { value: "alpha", name: "  " },
+                {
+                  group: "group",
+                  options: [{ value: "beta", name: "  Beta  " }],
+                },
+              ],
+            },
+          ],
+        }
+      : [],
+  )
+  fireEvent.click(screen.getByTestId("composer-options-trigger"))
+  expect(
+    (await screen.findByTestId("composer-model-option-alpha")).textContent,
+  ).toBe("alpha")
+  expect(screen.getByTestId("composer-model-option-beta").textContent).toBe(
+    "Beta",
+  )
+})
+
+it("caps existing draft roles and locks permissions when retrying after thread creation", () => {
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [
+    {
+      id: "existing",
+      name: "Helper",
+      providerId: "codex",
+      permissionPolicy: "ask",
+      createdAt: runningTurn.createdAt,
+    },
+  ])
+  const client = { call: async () => [] } as unknown as DaemonRpcClient
+  const draft = (
+    leadAgentId?: string,
+    locked?: AgentProfile["permissionPolicy"],
+  ) => (
+    <AppProvider stores={stores} client={client}>
+      <ChatComposer
+        draftMode
+        draftProviderId="codex"
+        draftFooterSlot={<span />}
+        draftAccessLocked={locked}
+        leadAgentId={leadAgentId}
+        memberAgentIds={[]}
+        threadId=""
+        workspaceId="ws"
+      />
+    </AppProvider>
+  )
+  const { rerender } = render(draft())
+  const chip = screen.getByTestId<HTMLButtonElement>(
+    "composer-permissions-chip",
+  )
+  fireEvent.click(chip)
+  fireEvent.click(screen.getByTestId("composer-access-option-full_access"))
+  expect(chip.dataset.accessValue).toBe("full_access")
+  rerender(draft("existing"))
+  fireEvent.click(chip)
+  expect(screen.queryByTestId("composer-access-option-accept_edits")).toBeNull()
+  fireEvent.click(screen.getByTestId("composer-access-option-readonly"))
+  rerender(draft("existing", "ask"))
+  expect(chip.dataset.accessValue).toBe("ask")
+  act(() =>
+    stores.agent.set((agents) =>
+      agents.map((agent) => ({
+        ...agent,
+        permissionPolicy: "readonly" as const,
+      })),
+    ),
+  )
+  expect(chip.dataset.accessValue).toBe("readonly")
+  expect(chip.disabled).toBe(true)
+  fireEvent.click(screen.getByTestId("composer-options-trigger"))
+  expect(
+    screen.getByTestId<HTMLButtonElement>("composer-access-option-readonly")
+      .disabled,
+  ).toBe(true)
+})
+
+it("applies a thread's lower access ceiling to the display and ACP mode", async () => {
+  const requests: unknown[] = []
+  const { stores } = setup(async (method, params) => {
+    if (method === "acp.getSessionMeta")
+      return {
+        modes: {
+          currentModeId: "default",
+          availableModes: [
+            "default",
+            "read-only",
+            "on-request",
+            "plan",
+            "code",
+          ].map((id) => ({ id })),
+        },
+      }
+    if (method === "acp.setSessionConfig") requests.push(params)
+    return []
+  })
+  act(() =>
+    stores.thread.set(() => [
+      {
+        id: "thread",
+        channelId: "channel",
+        workspaceId: "ws",
+        permissionPolicyCeiling: "readonly",
+        createdAt: runningTurn.createdAt,
+      },
+    ]),
+  )
+  await waitFor(() => expect(requests).toHaveLength(1))
+  expect(requests[0]).toEqual({
+    threadId: "thread",
+    agentProfileId: "agent",
+    modeId: "read-only",
+  })
+  const options = screen.getByTestId("composer-options-trigger")
+  expect(options.dataset.accessValue).toBe("readonly")
+  fireEvent.click(options)
+  expect(screen.queryByTestId("composer-mode-option-code")).toBeNull()
+  expect(stores.agent.getSnapshot()[0].permissionPolicy).toBe("ask")
+})
 
 it.each([true, false])(
   "rolls back both failed model changes to the server baseline (latest first: %s)",

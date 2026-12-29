@@ -2,6 +2,7 @@ import type {
   DecisionGate,
   DelegatedQuestion,
   DelegatedTask,
+  DelegatedTaskStatus,
   MemberSession,
   Message,
   MessageDelivery,
@@ -9,6 +10,7 @@ import type {
   ThreadRuntimeHold,
   Turn,
 } from "@heph/protocol"
+import { isTerminalDelegatedTaskStatus } from "@heph/protocol"
 
 export const activityPriority = [
   "idle",
@@ -68,12 +70,8 @@ export function indexActivity(input: ActivityInput) {
   }
 }
 
-export function isActiveTask(task: DelegatedTask) {
-  return (
-    task.status !== "failed" &&
-    task.status !== "completed" &&
-    task.status !== "cancelled"
-  )
+export function isDelegatedTaskActive(status: DelegatedTaskStatus) {
+  return !isTerminalDelegatedTaskStatus(status)
 }
 export function selectThreadActivity(
   input: ReturnType<typeof indexActivity>,
@@ -81,6 +79,9 @@ export function selectThreadActivity(
   scope: "tree" | "self" | "stop" = "tree",
 ) {
   const ids = new Set(typeof roots === "string" ? [roots] : roots)
+  // Threads and tasks arrive independently. A thread link must not suppress
+  // its matching task, but cycles must never count a root as its own child.
+  const assigned = new Set(ids)
   const tasks: DelegatedTask[] = []
   const waitingThreads = new Set<string>()
   const questions = new Map<string, DelegatedQuestion>()
@@ -105,7 +106,9 @@ export function selectThreadActivity(
       for (const child of input.children.get(id) ?? []) ids.add(child.id)
     if (scope !== "self") {
       for (const task of input.tasks.get(id) ?? []) {
-        if (scope === "stop" && !isActiveTask(task)) continue
+        if (scope === "stop" && !isDelegatedTaskActive(task.status)) continue
+        if (assigned.has(task.childThreadId)) continue
+        assigned.add(task.childThreadId)
         tasks.push(task)
         ids.add(task.childThreadId)
         record(task.updatedAt)
@@ -165,7 +168,7 @@ export function selectThreadActivity(
       }
     }
   }
-  const activeTasks = tasks.filter(isActiveTask)
+  const activeTasks = tasks.filter((task) => isDelegatedTaskActive(task.status))
   running ||= activeTasks.some(
     (t) =>
       t.status === "running" &&

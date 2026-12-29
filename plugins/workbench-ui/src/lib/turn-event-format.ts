@@ -1,6 +1,11 @@
 import type { DecisionGate, TurnEvent } from "@heph/protocol"
 import { providerSubagentOf } from "./provider-subagents.js"
 import { providerText } from "./provider-text.js"
+import {
+  isRecord,
+  asRecord as record,
+  firstNonBlank as text,
+} from "./record.js"
 import { editDiff, type ToolDiff, unifiedEdit } from "./tool-diff.js"
 
 export type ToolEntryStatus = "pending" | "in_progress" | "completed" | "failed"
@@ -69,17 +74,6 @@ export function classifyToolIcon(toolName: string): ToolIconKind {
 }
 
 type Payload = Record<string, unknown>
-
-export function record(value: unknown): Payload {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Payload)
-    : {}
-}
-
-function text(...values: unknown[]) {
-  for (const value of values)
-    if (typeof value === "string" && value.trim()) return value
-}
 
 function number(...values: unknown[]) {
   return values.find(
@@ -219,11 +213,7 @@ export function collectToolCalls(ordered: readonly TurnEvent[]) {
         (Array.isArray(value) && !value.length)
       )
         continue
-      if (
-        key === "rawInput" &&
-        typeof value === "object" &&
-        !Array.isArray(value)
-      )
+      if (key === "rawInput" && isRecord(value))
         call.payload[key] = { ...record(call.payload[key]), ...value }
       else call.payload[key] = value
     }

@@ -14,10 +14,17 @@ import {
 import { useMemo } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
-import { managedActivity } from "../lib/delegation-roster.js"
-import { providerKey, providerSubagents } from "../lib/provider-subagents.js"
+import {
+  delegatedTaskStatusMeta,
+  managedActivity,
+  resolveSubagentWorktree,
+} from "../lib/delegation-roster.js"
+import { providerKey } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
-import { selectThreadActivity } from "../lib/thread-activity.js"
+import {
+  isDelegatedTaskActive,
+  selectThreadActivity,
+} from "../lib/thread-activity.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useActivityInput, useMarkRead } from "../lib/useThreadActivity.js"
@@ -30,15 +37,11 @@ import {
 import { StatusBadge } from "../primitives/StatusBadge.js"
 import type { SubagentInspector } from "../routes.js"
 import { ChatComposer } from "./ChatComposer.js"
-import {
-  delegatedTaskStatusMeta,
-  isDelegatedTaskActive,
-} from "./DelegatedTaskRows.js"
 import { PendingApprovalDock } from "./PendingApprovalDock.js"
 import { TurnStream } from "./TurnStream.js"
 
 export type SubagentDrawerProps = SubagentInspector & {
-  providers?: readonly ProviderSubagent[]
+  providers: readonly ProviderSubagent[]
   embedded?: boolean
   fullScreen?: boolean
   onClose?: () => void
@@ -49,6 +52,7 @@ type WaitingBadge = { kind: "needs-you" | "queued"; label: string }
 export function SubagentDrawer(props: SubagentDrawerProps) {
   const {
     parentThreadId,
+    providers,
     channelId,
     workspaceId,
     embedded,
@@ -58,11 +62,7 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
   const { stores, t, setInspector } = useApp()
   const activity = useActivityInput()
   const agents = useStore(stores.agent)
-  const events = useStore(stores.turnEvent)
-  const providers = useMemo(
-    () => props.providers ?? providerSubagents(events, parentThreadId),
-    [events, parentThreadId, props.providers],
-  )
+  const worktrees = useStore(stores.worktree)
   const tasks = useMemo(
     () =>
       (activity.tasks.get(parentThreadId) ?? []).toSorted((a, b) =>
@@ -101,6 +101,7 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
   )
   const items: DropdownMenuItem[] = tasks.map((task, index) => {
     const agent = agents.find((a) => a.id === task.targetAgentProfileId)
+    const child = activity.threads.get(task.childThreadId)
     return {
       id: `heph:${task.id}`,
       label: task.title,
@@ -114,8 +115,11 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
           parentThreadId,
           title: task.title,
           workspaceId: task.workspaceId,
-          channelId:
-            activity.threads.get(task.childThreadId)?.channelId ?? channelId,
+          channelId: child?.channelId ?? channelId,
+          worktreePath: resolveSubagentWorktree(
+            worktrees,
+            task.worktreeId ?? child?.worktreeId,
+          ).path,
         }),
     }
   })
@@ -315,13 +319,9 @@ function ManagedSubagent({
   const resolvedChannelId =
     channelId ?? childThread?.channelId ?? parentThread?.channelId
   const worktreeId = task?.worktreeId ?? childThread?.worktreeId
-  const resolvedWorktree = worktrees.find((wt) =>
-    worktreeId ? wt.id === worktreeId : wt.path === worktreePath,
-  )
+  const { tree: resolvedWorktree, path: resolvedWorktreePath } =
+    resolveSubagentWorktree(worktrees, worktreeId, worktreePath)
   const removed = resolvedWorktree?.status === "removed"
-  const resolvedWorktreePath = removed
-    ? undefined
-    : (resolvedWorktree?.path ?? worktreePath)
   const displayTitle = task?.title || title
   const locationLabel = removed
     ? undefined
@@ -343,19 +343,10 @@ function ManagedSubagent({
     task.status !== "starting"
   const childGates = gates.filter((gate) => gate.threadId === childThreadId)
   const hasChildTurns = !!latestTurn
-  const {
-    stop: stopTask,
-    stopping,
-    stopTitle,
-    canStop,
-  } = useStopExecution(childThreadId, isActive ? task?.id : undefined)
-  const scope = stopping
-    ? t.stopping
-    : !isActive
-      ? stopTitle
-      : stopTitle === t.stop
-        ? t.cancelTask
-        : `${t.cancelTask} ${stopTitle}`
+  const { stop, stopping, stopTitle, canStop, stopScope } = useStopExecution(
+    childThreadId,
+    isActive ? task?.id : undefined,
+  )
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-3.5 py-2.5">
@@ -410,16 +401,16 @@ function ManagedSubagent({
               <FileDiff size={14} />
             </Button>
           ) : null}
-          {isActive || canStop || stopping ? (
-            <Tooltip content={scope}>
+          {canStop || stopping ? (
+            <Tooltip content={stopScope}>
               <Button
                 aria-label={stopping ? t.stopping : t.stop}
-                aria-description={scope}
+                aria-description={stopScope}
                 title={stopTitle}
                 data-testid="subagent-stop"
                 disabled={detaching}
                 loading={stopping}
-                onClick={stopTask}
+                onClick={stop}
                 size="icon-sm"
                 variant="ghost"
               >
@@ -491,13 +482,11 @@ function ManagedSubagent({
       <PendingApprovalDock
         compact
         threadId={childThreadId}
-        workspaceId={resolvedWorkspaceId}
         channelId={resolvedChannelId}
       />
       <ChatComposer
         channelId={resolvedChannelId}
         compact
-        hideMemberStrip
         isSubagent
         key={childThreadId}
         leadAgentId={targetAgentId}

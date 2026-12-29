@@ -162,12 +162,9 @@ function size(bytes: number) {
 }
 function Diagnostics() {
   const confirm = useDangerConfirm()
-  const { client, t, locale } = useApp()
+  const { client, t } = useApp()
   const [paths, setPaths] = useState<{ homeDir: string; dbPath: string }>()
   const [stats, setStats] = useState<Stats>()
-  const [level, setLevel] = useState<"all" | "warn" | "error">("all")
-
-  const [tick, refresh] = useState(0)
   const [feedback, setFeedback] = useState("")
   const [busy, setBusy] = useState(false)
   useEffect(() => {
@@ -191,12 +188,7 @@ function Diagnostics() {
   async function clear(all: boolean) {
     if (
       all &&
-      !(await confirm(
-        locale === "en"
-          ? "Clear all cached attachments?"
-          : "清空所有附件缓存？",
-        t.clearAllAttachments,
-      ))
+      !(await confirm(t.confirmClearAllAttachments, t.clearAllAttachments))
     )
       return
     setBusy(true)
@@ -205,7 +197,7 @@ function Diagnostics() {
         "storage.clearAttachments",
         { all },
       )
-      setFeedback((locale === "en" ? "Freed " : "已释放 ") + size(freedBytes))
+      setFeedback(t.storageFreed(size(freedBytes)))
       setStats(await client.call<Stats>("storage.stats"))
     } catch (error) {
       setFeedback(String(error))
@@ -214,8 +206,6 @@ function Diagnostics() {
     }
   }
   const card = "grid min-w-0 gap-3 p-4"
-  const count = (n: number) =>
-    locale === "en" ? n + (n === 1 ? " file" : " files") : `${n} 个文件`
   return (
     <>
       {paths && (
@@ -255,11 +245,11 @@ function Diagnostics() {
             [
               [t.databaseSize, stats.dbBytes],
               [
-                `${t.attachmentsCache} (${count(stats.attachmentsCount)})`,
+                `${t.attachmentsCache} (${t.filesChanged(stats.attachmentsCount)})`,
                 stats.attachmentsBytes,
               ],
               [
-                `${t.avatarsStorage} (${count(stats.avatarsCount)})`,
+                `${t.avatarsStorage} (${t.filesChanged(stats.avatarsCount)})`,
                 stats.avatarsBytes,
               ],
             ] as const
@@ -286,72 +276,83 @@ function Diagnostics() {
         </SurfaceCard>
       )}
       <SurfaceCard className={card}>
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="mr-auto font-semibold">{t.daemonLogs}</h2>
-          <SegmentedControl
-            ariaLabel={t.daemonLogs}
-            value={level}
-            onChange={setLevel}
-            options={[
-              { label: t.logFilterAll, value: "all" },
-              { label: t.logFilterWarn, value: "warn" },
-              { label: t.logFilterError, value: "error" },
-            ]}
-          />
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t.refresh}
-            title={t.refresh}
-            onClick={() => refresh(tick + 1)}
-          >
-            <RefreshCw size={14} />
-          </Button>
-        </div>
-        <LogBox key={tick} level={level} />
+        <LogBox />
       </SurfaceCard>
     </>
   )
 }
-function LogBox({ level }: { level: "all" | "warn" | "error" }) {
-  const { client } = useApp()
-  const [logs, setLogs] = useState<Entry[]>([])
-  useEffect(() => {
-    let active = true
-    void client
-      .call<{ entries: Entry[] }>("daemon.logs", { level })
-      .then((data) => {
-        if (active) setLogs(data?.entries ?? [])
+function LogBox() {
+  const { client, t } = useApp()
+  const [level, setLevel] = useState<"all" | "warn" | "error">("all")
+  const logs = useAsyncResource(
+    useCallback(async () => {
+      const data = await client.call<{ entries: Entry[] }>("daemon.logs", {
+        level,
       })
-      .catch(() => {
-        if (active) setLogs([])
-      })
-    return () => {
-      active = false
-    }
-  }, [client, level])
-
+      return data?.entries ?? []
+    }, [client, level]),
+  )
   const colors = {
     info: "bg-subtle text-ink-secondary",
     warn: "bg-status-warn text-status-warn-fg",
     error: "bg-status-fail text-status-fail-fg",
   }
   return (
-    <div className="max-h-[280px] overflow-auto rounded-lg bg-canvas p-3 font-mono text-[11px]">
-      {logs.length === 0
-        ? "—"
-        : logs.map((row) => (
-            <div key={row.seq} className="flex items-start gap-2 py-1">
-              <time className="text-ink-muted">{row.timestamp}</time>
-              <span className={`rounded px-1 ${colors[row.level]}`}>
-                {row.level}
-              </span>
-              <span className="whitespace-pre-wrap break-all">
-                {row.message}
-              </span>
-            </div>
-          ))}
-    </div>
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="mr-auto font-semibold">{t.daemonLogs}</h2>
+        <SegmentedControl
+          ariaLabel={t.daemonLogs}
+          value={level}
+          onChange={setLevel}
+          options={[
+            { label: t.logFilterAll, value: "all" },
+            { label: t.logFilterWarn, value: "warn" },
+            { label: t.logFilterError, value: "error" },
+          ]}
+        />
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t.refresh}
+          title={t.refresh}
+          onClick={() => void logs.refresh()}
+        >
+          <RefreshCw size={14} />
+        </Button>
+      </div>
+      {logs.status === "failed" ? (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 text-status-fail-fg"
+        >
+          <span className="break-words">
+            {t.daemonLogsFailed} · {String(logs.error)}
+          </span>
+          <Button size="sm" onClick={() => void logs.refresh()}>
+            {t.retry}
+          </Button>
+        </div>
+      ) : (
+        <div className="max-h-[280px] overflow-auto rounded-lg bg-canvas p-3 font-mono text-[11px]">
+          {!logs.data
+            ? t.loading
+            : logs.data.length === 0
+              ? "—"
+              : logs.data.map((row) => (
+                  <div key={row.seq} className="flex items-start gap-2 py-1">
+                    <time className="text-ink-muted">{row.timestamp}</time>
+                    <span className={`rounded px-1 ${colors[row.level]}`}>
+                      {row.level}
+                    </span>
+                    <span className="whitespace-pre-wrap break-all">
+                      {row.message}
+                    </span>
+                  </div>
+                ))}
+        </div>
+      )}
+    </>
   )
 }
 export function DaemonConnectionForm({ onSaved }: { onSaved?: () => void }) {

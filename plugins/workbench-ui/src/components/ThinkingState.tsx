@@ -9,9 +9,10 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { classifyToolIcon, type ToolIconKind } from "../lib/turn-segments.js"
+import { useNow } from "../lib/useNow.js"
 
 export const toolIcons = {
   file: FileText,
@@ -23,11 +24,6 @@ export const toolIcons = {
   tool: Wrench,
 } satisfies Record<ToolIconKind, typeof Globe>
 
-export interface ThinkingSource {
-  id: string
-  label: string
-}
-
 export interface ThinkingStateProps {
   paused?: boolean
   label?: string
@@ -36,85 +32,63 @@ export interface ThinkingStateProps {
   iconKind?: ToolIconKind
   expanded?: boolean
   onToggle?: () => void
-  sources?: ReadonlyArray<ThinkingSource>
-  thoughtText?: string
-  turnId?: string
 }
 
 const MATRIX_CELLS = [0, 1, 2, 3, 4, 5, 6, 7, 8] as const
-const MAX_VISIBLE_SOURCES = 4
 
-function computeElapsedSeconds(startedAt: string): number {
-  const parsed = Date.parse(startedAt)
-  if (Number.isNaN(parsed)) {
-    return 0
-  }
-  return Math.max(0, Math.floor((Date.now() - parsed) / 1000))
+function useElapsedSeconds(startedAt: string | undefined, paused: boolean) {
+  const now = useNow(!!startedAt && !paused)
+  const pausedAt = useRef<number | null>(null)
+  const [waitedMs, setWaitedMs] = useState(0)
+  useEffect(() => {
+    if (paused) {
+      pausedAt.current = Date.now()
+    } else if (pausedAt.current !== null) {
+      const wait = Date.now() - pausedAt.current
+      pausedAt.current = null
+      setWaitedMs((total) => total + wait)
+    }
+  }, [paused])
+  if (!startedAt) return null
+  const duration = now - Date.parse(startedAt) - waitedMs
+  return Math.max(0, Math.floor(duration / 1000) || 0)
 }
 
-/**
- * ThinkingState: 3×3 Morandi teal pixel matrix loader,
- * shimmer label, live elapsed seconds timer, optional collapsible live
- * reasoning text, and optional inline active step with hairline source pills.
- */
-export function ThinkingState({
+export function ThinkingState(props: ThinkingStateProps) {
+  const immediate = Boolean(
+    props.paused || props.activeStep?.trim() || props.onToggle,
+  )
+  // Delay only the initial empty frame. Gaps between steps stay visible.
+  const [visible, setVisible] = useState(immediate)
+  useEffect(() => {
+    if (visible) return
+    if (immediate) {
+      setVisible(true)
+      return
+    }
+    const timer = setTimeout(() => setVisible(true), 200)
+    return () => clearTimeout(timer)
+  }, [immediate, visible])
+
+  return visible || immediate ? (
+    <ThinkingHeader key={props.startedAt} {...props} />
+  ) : null
+}
+
+function ThinkingHeader({
   paused = false,
   label,
   startedAt,
   activeStep,
   iconKind,
-  expanded,
+  expanded = false,
   onToggle,
-  sources,
-  thoughtText,
-  turnId,
 }: ThinkingStateProps) {
   const { t } = useApp()
-  const [thoughtOpen, setThoughtOpen] = useState(true)
-  const [delayed, setDelayed] = useState(false)
-  const empty = !(
-    paused ||
-    activeStep?.trim() ||
-    thoughtText?.trim() ||
-    sources?.length ||
-    onToggle
-  )
-  useEffect(() => {
-    setDelayed(false)
-    if (!empty) return
-    const timer = setTimeout(() => setDelayed(true), 200)
-    return () => clearTimeout(timer)
-  }, [empty])
-  const [elapsedSec, setElapsedSec] = useState<number | null>(() =>
-    startedAt ? computeElapsedSeconds(startedAt) : null,
-  )
-
-  useEffect(() => {
-    if (!startedAt || paused) {
-      setElapsedSec(null)
-      return
-    }
-    setElapsedSec(computeElapsedSeconds(startedAt))
-    const timer = setInterval(() => {
-      setElapsedSec(computeElapsedSeconds(startedAt))
-    }, 1000)
-    return () => clearInterval(timer)
-  }, [startedAt, paused])
-
-  if (empty && !delayed) return null
-
+  const seconds = useElapsedSeconds(startedAt, paused)
   const trimmedStep = activeStep?.trim() ?? ""
-  const trimmedThought = thoughtText?.trim() ?? ""
-  const hasThought = trimmedThought.length > 0
-  const visibleSources = sources ? sources.slice(0, MAX_VISIBLE_SOURCES) : []
-  const overflowCount =
-    sources && sources.length > MAX_VISIBLE_SOURCES
-      ? sources.length - MAX_VISIBLE_SOURCES
-      : 0
-
   const Icon = toolIcons[iconKind ?? classifyToolIcon(trimmedStep)]
-  const open = expanded ?? thoughtOpen
-  const Chevron = open ? ChevronDown : ChevronRight
+  const Chevron = expanded ? ChevronDown : ChevronRight
   const headerContent = (
     <>
       <span
@@ -141,12 +115,12 @@ export function ThinkingState({
       >
         {paused ? t.waitingForInput : (label ?? t.thinking)}
       </span>
-      {!paused && elapsedSec !== null ? (
+      {seconds !== null ? (
         <span
           className="shrink-0 text-[12px] tabular-nums text-ink-muted"
           data-testid="thinking-elapsed"
         >
-          {elapsedSec}s
+          {t.elapsedSeconds(seconds)}
         </span>
       ) : null}
       {trimmedStep ? (
@@ -161,7 +135,7 @@ export function ThinkingState({
           </span>
         </>
       ) : null}
-      {hasThought || onToggle ? (
+      {onToggle ? (
         <Chevron aria-hidden className="shrink-0 text-ink-muted" size={13} />
       ) : null}
     </>
@@ -172,11 +146,11 @@ export function ThinkingState({
       className="flex min-h-6 flex-col gap-1 py-0.5"
       data-testid="thinking-state"
     >
-      {hasThought || onToggle ? (
+      {onToggle ? (
         <button
-          aria-expanded={open}
+          aria-expanded={expanded}
           className="inline-flex w-fit max-w-full cursor-pointer items-center gap-2 text-left motion-safe:transition-opacity hover:opacity-85"
-          onClick={onToggle ?? (() => setThoughtOpen((prev) => !prev))}
+          onClick={onToggle}
           type="button"
         >
           {headerContent}
@@ -184,32 +158,6 @@ export function ThinkingState({
       ) : (
         <div className="flex items-center gap-2">{headerContent}</div>
       )}
-      {hasThought && open ? (
-        <div
-          className="ml-1.5 max-h-[240px] overflow-y-auto whitespace-pre-wrap border-l border-hairline pl-3 text-[12.5px] leading-[1.55] text-ink-secondary"
-          data-testid={turnId ? `thinking-block-${turnId}` : undefined}
-        >
-          {trimmedThought}
-        </div>
-      ) : null}
-      {visibleSources.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5 pl-5">
-          {visibleSources.map((source) => (
-            <span
-              className="inline-flex max-w-[210px] items-center rounded-[6px] bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary shadow-hairline"
-              key={source.id}
-              title={source.label}
-            >
-              <span className="truncate">{source.label}</span>
-            </span>
-          ))}
-          {overflowCount > 0 ? (
-            <span className="text-[11.5px] text-ink-muted">
-              +{overflowCount}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
     </div>
   )
 }

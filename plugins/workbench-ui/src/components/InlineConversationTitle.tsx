@@ -4,6 +4,52 @@ import { useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { upsertEntity } from "../lib/project-helpers.js"
 
+function focusName(input: HTMLInputElement | null) {
+  input?.select()
+}
+
+export function InlineRenameInput({
+  title,
+  label,
+  className,
+  onFinish,
+}: {
+  title: string
+  label: string
+  className: string
+  onFinish: (name?: string) => void
+}) {
+  const [initial] = useState(title)
+  const finished = useRef(false)
+  function finish(value?: string) {
+    if (finished.current) return
+    finished.current = true
+    const name = value?.trim()
+    // An untouched draft must not overwrite a title changed during editing.
+    onFinish(
+      name && name !== initial.trim() && name !== title.trim()
+        ? name
+        : undefined,
+    )
+  }
+  return (
+    <Input
+      size="sm"
+      ref={focusName}
+      className={className}
+      aria-label={label}
+      defaultValue={initial}
+      onBlur={(event) => finish(event.currentTarget.value)}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" && event.key !== "Enter") return
+        event.preventDefault()
+        event.stopPropagation()
+        finish(event.key === "Enter" ? event.currentTarget.value : undefined)
+      }}
+    />
+  )
+}
+
 export function InlineConversationTitle({
   title,
   channelId,
@@ -13,24 +59,13 @@ export function InlineConversationTitle({
   channelId: string
   threadId?: string
 }) {
-  const { client, locale, stores, toast } = useApp()
-  const zh = locale === "zh-CN"
-  const label = threadId
-    ? zh
-      ? "重命名子线程"
-      : "Rename thread"
-    : zh
-      ? "重命名对话"
-      : "Rename conversation"
-  const [draft, setDraft] = useState<string>()
+  const { client, t, stores, toast } = useApp()
+  const label = threadId ? t.renameThread : t.renameConversation
+  const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
-  const editing = useRef(false)
-  async function finish(commit: boolean) {
-    if (!editing.current) return
-    editing.current = false
-    const name = draft?.trim()
-    setDraft(undefined)
-    if (!commit || !name || name === title) return
+  async function finish(name?: string) {
+    setEditing(false)
+    if (!name) return
     setSaving(true)
     try {
       if (threadId) {
@@ -52,38 +87,23 @@ export function InlineConversationTitle({
       setSaving(false)
     }
   }
-  return draft === undefined ? (
+  return editing ? (
+    <InlineRenameInput
+      title={title}
+      label={label}
+      className="app-no-drag max-w-56"
+      onFinish={finish}
+    />
+  ) : (
     <button
       type="button"
       className="app-no-drag min-w-0 cursor-text truncate rounded px-1 font-semibold text-ink-primary hover:bg-hover"
       title={label}
       aria-label={label}
       disabled={saving}
-      onClick={() => {
-        editing.current = true
-        setDraft(title)
-      }}
+      onClick={() => setEditing(true)}
     >
       {title}
     </button>
-  ) : (
-    <Input
-      size="sm"
-      className="app-no-drag max-w-56"
-      aria-label={label}
-      ref={(node) => {
-        if (node && node !== document.activeElement) node.select()
-      }}
-      value={draft}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => void finish(true)}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" || e.key === "Enter") {
-          e.preventDefault()
-          e.stopPropagation()
-          void finish(e.key === "Enter")
-        }
-      }}
-    />
   )
 }

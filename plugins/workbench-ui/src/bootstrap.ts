@@ -56,33 +56,28 @@ function injectedBootstrap(): DaemonBootstrap | null {
   return null
 }
 
-function urlBootstrap(): DaemonBootstrap | null {
+function consumeUrlBootstrap(): DaemonBootstrap | null {
   if (typeof window === "undefined") {
     return null
   }
   const url = new URL(window.location.href)
   const token = url.searchParams.get("token")
-  if (!token) {
+  if (token === null) {
     return null
   }
-  const daemon = url.searchParams.get("daemon") ?? url.origin
-  // Strip the credential from the address bar immediately; the endpoint
-  // is persisted so a refresh reconnects without it.
   url.searchParams.delete("token")
-  window.history.replaceState(null, "", url.pathname + url.search)
-  return { url: daemon, token }
+  window.history.replaceState(window.history.state, "", url.href)
+  return token
+    ? { url: url.searchParams.get("daemon") ?? url.origin, token }
+    : null
 }
 
 /** Resolves the daemon endpoint; `null` means "show the connect prompt". */
 export function resolveBootstrap(): DaemonBootstrap | null {
-  const injected = injectedBootstrap()
-  if (injected !== null) {
-    return injected
-  }
-  const fromUrl = urlBootstrap()
-  if (fromUrl !== null) {
-    persistEndpoint(fromUrl)
-    return fromUrl
-  }
-  return loadStoredEndpoint()
+  // Always consume the URL, even when the preload supplied credentials.
+  const fromUrl = consumeUrlBootstrap()
+  const endpoint = injectedBootstrap() ?? fromUrl
+  if (!endpoint) return loadStoredEndpoint()
+  persistEndpoint(endpoint)
+  return endpoint
 }

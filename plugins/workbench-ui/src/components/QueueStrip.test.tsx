@@ -75,6 +75,113 @@ function setup(...rows: MessageDelivery[]) {
 function button(name: string) {
   return screen.getByRole("button", { name })
 }
+function editBody(value: string) {
+  fireEvent.click(button(en.queueEdit))
+  fireEvent.change(screen.getByRole("textbox", { name: en.queueEdit }), {
+    target: { value },
+  })
+}
+
+it("expires a vanished edit and unlocks the next row without touching the composer", () => {
+  const { stores, toast } = setup(item)
+  const composer = screen.getByTestId("composer-input") as HTMLInputElement
+  fireEvent.change(composer, { target: { value: "unsent" } })
+  editBody("unfinished")
+  act(() => stores.messageDeliveries.set(() => []))
+  act(() =>
+    stores.messageDeliveries.set(() => [{ ...item, id: "q2", body: "second" }]),
+  )
+  fireEvent.click(button(en.queueEdit))
+  expect(screen.getByDisplayValue("second")).toBeTruthy()
+  expect(toast.store.getSnapshot()).toHaveLength(0)
+  expect(composer.value).toBe("unsent")
+})
+
+it("keeps dirty edits by delivery across remounts and clears them on cancel or save", async () => {
+  const other = { ...item, threadId: "other", id: "other", body: "other" }
+  const { stores, switchThread, call } = setup(item, other)
+  editBody("first draft")
+  switchThread("other")
+  editBody("other draft")
+  act(() =>
+    stores.messageDeliveries.set(() => [
+      other,
+      { ...item, body: "remote edit", revision: 3, position: 2 },
+    ]),
+  )
+  switchThread("thread")
+  expect(screen.getByDisplayValue("first draft")).toBeTruthy()
+  await act(async () => fireEvent.click(button(en.save)))
+  expect(call).toHaveBeenCalledWith("delivery.edit", {
+    threadId: "thread",
+    id: "q1",
+    revision: 2,
+    body: "first draft",
+  })
+  switchThread("other")
+  expect(screen.getByDisplayValue("other draft")).toBeTruthy()
+  fireEvent.click(button(en.cancel))
+  switchThread("thread")
+  expect(screen.queryByRole("textbox", { name: en.queueEdit })).toBeNull()
+  switchThread("other")
+  expect(screen.queryByRole("textbox", { name: en.queueEdit })).toBeNull()
+})
+
+it("follows refreshed queue contents until the editor becomes dirty", () => {
+  const { stores } = setup(item)
+  fireEvent.click(button(en.queueEdit))
+  act(() =>
+    stores.messageDeliveries.set(() => [
+      { ...item, revision: 3, body: "remote edit" },
+    ]),
+  )
+  expect(screen.getByDisplayValue("remote edit")).toBeTruthy()
+  act(() => stores.messageDeliveries.set(() => []))
+  expect((screen.getByTestId("composer-input") as HTMLInputElement).value).toBe(
+    "",
+  )
+})
+
+it("keeps a saving edit locked across a thread switch until its request resolves", async () => {
+  const { switchThread, call } = setup(item)
+  editBody("saving")
+  const save = Promise.withResolvers<void>()
+  call.mockReturnValueOnce(save.promise)
+  fireEvent.click(button(en.save))
+  switchThread("other")
+  switchThread("thread")
+  expect(
+    (screen.getByDisplayValue("saving") as HTMLTextAreaElement).disabled,
+  ).toBe(true)
+  await act(async () => save.resolve())
+  expect(screen.queryByRole("textbox", { name: en.queueEdit })).toBeNull()
+})
+
+it("expires detached drafts when the delivery disappears before a remount", () => {
+  const { switchThread, stores } = setup(item)
+  editBody("expired")
+  switchThread("other")
+  act(() => stores.messageDeliveries.set(() => []))
+  act(() => stores.messageDeliveries.set(() => [{ ...item }]))
+  switchThread("thread")
+  expect(screen.queryByRole("textbox", { name: en.queueEdit })).toBeNull()
+  fireEvent.click(button(en.queueEdit))
+  expect(screen.getByDisplayValue("first")).toBeTruthy()
+})
+
+it("keeps a dirty edit on transport failure and closes it on confirmed removal", async () => {
+  const { call, stores } = setup(item)
+  editBody("unfinished")
+  call
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new Error("offline"))
+  await act(async () => fireEvent.click(button(en.save)))
+  expect(screen.getByDisplayValue("unfinished")).toBeTruthy()
+  call.mockRejectedValueOnce(new Error("gone")).mockResolvedValueOnce([])
+  await act(async () => fireEvent.click(button(en.save)))
+  expect(screen.queryByRole("textbox", { name: en.queueEdit })).toBeNull()
+  expect(stores.messageDeliveries.getSnapshot()).toEqual([])
+})
 
 it("edits with the original revision and guards CJK confirmation Enter", async () => {
   const { call, stores } = setup(item)
@@ -208,6 +315,7 @@ it("queues by default during a turn and reports Stop separately without losing a
     threadId: "thread",
     body: "next",
     deliveryMode: "queue",
+    requestId: expect.any(String),
   })
   await waitFor(() =>
     expect(toast.store.getSnapshot().at(-1)?.title).toBe(en.queued),
@@ -246,6 +354,30 @@ it("reconciles a rejected edit before the dispatch event arrives", async () => {
   )
 })
 
+it.each([2, 4])(
+  "reconciles by id after row replacement at revision %i without overwriting newer events",
+  async (revision) => {
+    const { stores, call } = setup(item)
+    editBody("local draft")
+    const listing = Promise.withResolvers<MessageDelivery[]>()
+    call
+      .mockRejectedValueOnce(new Error("conflict"))
+      .mockReturnValueOnce(listing.promise)
+    await act(async () => fireEvent.click(button(en.save)))
+    expect(call).toHaveBeenCalledWith("delivery.list", { threadId: "thread" })
+    const current = { ...item, revision }
+    act(() => stores.messageDeliveries.set(() => [current]))
+    const dispatched = { ...item, revision: 3, status: "dispatched" as const }
+    await act(async () => listing.resolve([dispatched]))
+    expect(stores.messageDeliveries.getSnapshot()).toEqual([
+      revision === 2 ? dispatched : current,
+    ])
+    expect(
+      (screen.getByTestId("composer-input") as HTMLInputElement).value,
+    ).toBe("local draft")
+  },
+)
+
 function startNote(stores: ReturnType<typeof createWorkbenchStores>) {
   const turn = {
     id: "turn",
@@ -283,6 +415,7 @@ it("keeps an expired note blocked when a message is inserted into its thread", a
     threadId: "thread",
     body: "note for first turn\nquoted text",
     deliveryMode: "queue",
+    requestId: expect.any(String),
   })
 })
 
@@ -329,6 +462,7 @@ it.each(["active", "expired", "expired in another thread"])(
     expect(call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "thread",
       body: "note for first turn",
+      requestId: expect.any(String),
       ...(expired
         ? { deliveryMode: "queue" }
         : { deliveryMode: "note", expectedTurnId: "turn" }),
@@ -364,6 +498,7 @@ it.each([true, false])(
           body: "note for first turn",
           deliveryMode: "note",
           expectedTurnId: "turn",
+          requestId: expect.any(String),
         },
       ],
     ])
@@ -373,6 +508,7 @@ it.each([true, false])(
       threadId: "thread",
       body: "note for first turn",
       deliveryMode: "queue",
+      requestId: expect.any(String),
     })
   },
 )

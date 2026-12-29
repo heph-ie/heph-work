@@ -29,9 +29,10 @@ export function WorktreeRemovalDialog({
   trees: readonly Worktree[]
   onClose: () => void
 }) {
-  const { client, stores, t, locale, toast } = useApp()
+  const { client, stores, t, toast } = useApp()
   const threads = useStore(stores.thread)
-  const zh = locale === "zh-CN"
+  const { worktreeRemoval } = t
+  const labels: Record<string, string> = worktreeRemoval.labels
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const inspect = (worktreeId: string) =>
@@ -45,43 +46,6 @@ export function WorktreeRemovalDialog({
     },
     { key: trees.map((w) => w.id).join("\0") },
   )
-  const labels: Record<string, string> = zh
-    ? {
-        writer: "写锁占用",
-        turns: "活跃回合",
-        tasks: "活跃任务",
-        gates: "待审批",
-        deliveries: "排队消息",
-        holds: "后台任务",
-        ignored: "已忽略文件",
-        gitLocked: "Git 工作树已锁定",
-        hiddenIndex: "Git 索引隐藏了文件变化",
-        ownershipChanged: "工作树已被替换",
-        setup: "工作树初始化中",
-        terminals: "终端运行中",
-        dirty: "已修改文件",
-        untracked: "未跟踪文件",
-        unpushed: "未推送提交",
-        nested: "嵌套工作树",
-      }
-    : {
-        writer: "Write lock",
-        turns: "Active turns",
-        tasks: "Active tasks",
-        gates: "Pending gates",
-        deliveries: "Queued deliveries",
-        holds: "Background tasks",
-        ignored: "Ignored files",
-        gitLocked: "Git worktree locked",
-        hiddenIndex: "Hidden Git index entries",
-        ownershipChanged: "Checkout replaced",
-        setup: "Worktree setup in progress",
-        terminals: "Open terminals",
-        dirty: "Modified files",
-        untracked: "Untracked files",
-        unpushed: "Unpushed commits",
-        nested: "Nested worktree",
-      }
   const allowed =
     review.status === "ready" &&
     review.data.length > 0 &&
@@ -101,9 +65,7 @@ export function WorktreeRemovalDialog({
           JSON.stringify(latest.threadIds) !== JSON.stringify(impact.threadIds)
         ) {
           await review.refresh()
-          setError(
-            zh ? "影响范围已变更，请重新检查" : "Impact changed. Review again.",
-          )
+          setError(worktreeRemoval.impactChanged)
           return
         }
         await client.call("worktree.remove", {
@@ -124,13 +86,9 @@ export function WorktreeRemovalDialog({
   return (
     <Dialog
       open
-      title={zh ? "移除工作树" : "Remove worktree"}
+      title={worktreeRemoval.title}
       closeLabel={t.close}
-      description={
-        zh
-          ? "会话历史将保留，关联线程将返回项目目录。"
-          : "History is kept. Bound threads return to the project directory."
-      }
+      description={worktreeRemoval.description}
       onClose={() => {
         if (!busy) onClose()
       }}
@@ -179,7 +137,7 @@ export function WorktreeRemovalDialog({
             >
               <p className="break-all font-mono">{tree.path}</p>
               <p>
-                {zh ? "关联线程" : "Bound threads"} · {impact.threadIds.length}
+                {worktreeRemoval.boundThreads} · {impact.threadIds.length}
               </p>
               {impact.threadIds.map((id) => (
                 <div className="break-all" key={id}>
@@ -234,8 +192,12 @@ export function WorktreeRemovalDialog({
                   role="alert"
                   className="break-all rounded-md bg-status-warn p-2 text-status-warn-fg"
                 >
-                  {zh ? "无法移除" : "Removal blocked"} ·{" "}
-                  {impact.blockers.map((key) => labels[key] ?? key).join(" · ")}{" "}
+                  {worktreeRemoval.blocked} ·{" "}
+                  {impact.blockers
+                    .map((key) =>
+                      Object.hasOwn(labels, key) ? labels[key] : key,
+                    )
+                    .join(" · ")}{" "}
                   {impact.activeWriterThreadId}
                 </p>
               )}

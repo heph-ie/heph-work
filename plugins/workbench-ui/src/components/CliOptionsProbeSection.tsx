@@ -3,23 +3,10 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 
-interface AcpOptionValue {
-  value: string
-  name?: string
-}
-
-interface AcpOptionGroup {
-  group?: string
-  options?: AcpOptionValue[]
-}
-
-interface AcpDescribeConfigOption {
-  id: string
-  name?: string
-  category?: string | null
-  currentValue?: string
-  options?: Array<AcpOptionValue | AcpOptionGroup>
-}
+import {
+  type AcpConfigOption,
+  flattenConfigOptions,
+} from "./composer/configOptions.js"
 
 export interface AcpDescribeOptionsResult {
   providerId: string
@@ -29,7 +16,7 @@ export interface AcpDescribeOptionsResult {
     availableModes?: Array<{ id: string; name?: string }>
     currentModeId?: string
   } | null
-  configOptions?: AcpDescribeConfigOption[]
+  configOptions?: AcpConfigOption[]
   models?: {
     availableModels?: Array<{ modelId: string; name?: string }>
     currentModelId?: string
@@ -52,36 +39,6 @@ export interface CliOptionsProbeSectionProps {
 
 const DEFAULT_VALUE = ""
 const PROBE_DEBOUNCE_MS = 250
-
-function flattenConfigOptions(
-  raw: AcpDescribeConfigOption["options"],
-): Array<{ value: string; label: string }> {
-  if (!Array.isArray(raw)) {
-    return []
-  }
-  const result: Array<{ value: string; label: string }> = []
-  for (const item of raw) {
-    if (!item || typeof item !== "object") {
-      continue
-    }
-    if ("options" in item && Array.isArray(item.options)) {
-      for (const nested of item.options) {
-        if (nested && typeof nested.value === "string") {
-          result.push({
-            value: nested.value,
-            label: nested.name?.trim() || nested.value,
-          })
-        }
-      }
-    } else if ("value" in item && typeof item.value === "string") {
-      result.push({
-        value: item.value,
-        label: item.name?.trim() || item.value,
-      })
-    }
-  }
-  return result
-}
 
 function isDescribeResult(value: unknown): value is AcpDescribeOptionsResult {
   return (

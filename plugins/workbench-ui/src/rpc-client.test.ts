@@ -375,6 +375,39 @@ describe("DaemonRpcClient against real startDaemon", () => {
     await client.close()
   })
 
+  it("discards a JSON body decoded after a same-URL credential switch", async () => {
+    const endpoint = { url: "https://daemon.test", token: "first" }
+    const client = new DaemonRpcClient({ endpoint })
+    const decoding = Promise.withResolvers<void>()
+    const body = Promise.withResolvers<unknown>()
+    const response = Response.json({})
+    vi.spyOn(response, "json").mockImplementation(() => {
+      decoding.resolve()
+      return body.promise
+    })
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(response)
+      .mockResolvedValue(new Response(null, { status: 401 }))
+    vi.stubGlobal("fetch", fetch)
+    try {
+      const pending = client.call("agent.list")
+      await decoding.promise
+      client.switchDaemon({ ...endpoint, token: "second" })
+      body.resolve({ id: "stale", result: [{ id: "agent-A" }] })
+      await expect(pending).rejects.toBeInstanceOf(RequestAbortedError)
+      client.close()
+      fetch.mockClear()
+      await expect(client.call("agent.list")).rejects.toBeInstanceOf(
+        RequestAbortedError,
+      )
+      expect(fetch).not.toHaveBeenCalled()
+    } finally {
+      client.close()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("switches daemons without leaking subscriptions, sockets or events", async () => {
     const daemonA = await startTestDaemon()
     const daemonB = await startTestDaemon()

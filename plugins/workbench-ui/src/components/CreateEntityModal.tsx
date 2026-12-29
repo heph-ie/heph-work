@@ -97,7 +97,7 @@ export function CreateEntityModal({
     }
     const trimmedPath = wsPath.trim()
     if (!trimmedPath) {
-      throw new Error("Repository path is required")
+      throw new Error(t.workspacePathRequired)
     }
     const created = await client.call<Workspace>("workspace.create", {
       name: wsName.trim() || "workspace",
@@ -120,7 +120,7 @@ export function CreateEntityModal({
       if (mode === "agent") {
         const trimmedName = agentName.trim()
         if (!trimmedName) {
-          throw new Error("Agent name is required")
+          throw new Error(t.agentNameRequired)
         }
         const trimmedPrompt = agentPrompt.trim()
         const agent = await client.call<AgentProfile>("agent.create", {
@@ -149,13 +149,13 @@ export function CreateEntityModal({
       } else {
         const trimmedName = channelName.trim().replace(/^#/, "")
         if (!trimmedName) {
-          throw new Error("Channel name is required")
+          throw new Error(t.channelNameRequired)
         }
         const members = memberIds.filter((id) =>
           agents.some((a) => a.id === id),
         )
         if (members.length === 0) {
-          throw new Error("Select at least one member")
+          throw new Error(t.channelMemberRequired)
         }
         const effectiveLead = members.includes(leadId) ? leadId : members[0]
         const channel = await client.call<Channel>("channel.create", {
@@ -207,13 +207,19 @@ export function CreateEntityModal({
   return (
     <Dialog
       open
+      dismissible={!submitting}
       onClose={onClose}
       size="sm"
       closeLabel={t.close}
       title={mode === "agent" ? t.newAgent : t.newChannel}
       footer={
         <>
-          <Button onClick={onClose} size="sm" variant="ghost">
+          <Button
+            disabled={submitting}
+            onClick={onClose}
+            size="sm"
+            variant="ghost"
+          >
             {t.cancel}
           </Button>
           <Button
@@ -430,7 +436,10 @@ export function CreateEntityModal({
         )}
 
         {error ? (
-          <div className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg">
+          <div
+            role="alert"
+            className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg"
+          >
             {error}
           </div>
         ) : null}

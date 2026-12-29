@@ -23,7 +23,6 @@ import { AvatarPicker } from "./components/AvatarPicker.js"
 import { ChatComposer } from "./components/ChatComposer.js"
 import { CreateEntityModal } from "./components/CreateEntityModal.js"
 import { CreateProjectModal } from "./components/CreateProjectModal.js"
-import { DelegatedTaskRows } from "./components/DelegatedTaskRows.js"
 import { NeedsYouInbox } from "./components/NeedsYouInbox.js"
 import { PendingApprovalDock } from "./components/PendingApprovalDock.js"
 import {
@@ -41,11 +40,8 @@ import { isImeCompositionKey } from "./lib/ime.js"
 import { renderMarkdown, stripMarkdown } from "./lib/markdown.js"
 import { DEFAULT_ACCESS_LEVEL_STORAGE_KEY } from "./lib/permissions.js"
 import { PREFERENCES_STORAGE_KEY, readPreferences } from "./lib/preferences.js"
-import {
-  collectDescendantTasks,
-  conversationDisplayTitle,
-  threadSubagentSummary,
-} from "./lib/project-helpers.js"
+import { conversationDisplayTitle } from "./lib/project-helpers.js"
+import { selectThreadActivity } from "./lib/thread-activity.js"
 import { summarizeToolTrace } from "./lib/turn-event-format.js"
 import { LayoutState, NavService } from "./nav.js"
 import { AgentAvatar, MORANDI_AVATAR_TONES } from "./primitives/AgentAvatar.js"
@@ -658,6 +654,7 @@ describe("composer actions", () => {
     })
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
+      requestId: expect.any(String),
       deliveryMode: "queue",
       body: "Review\n\nFix spacing\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
       attachmentArtifactIds: ["art_2", "art_1"],
@@ -876,6 +873,7 @@ describe("composer actions", () => {
     await waitFor(() => expect(screen.queryByText(excerpt.title)).toBeNull())
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
+      requestId: expect.any(String),
       deliveryMode: "queue",
       body: "Explain\n\n````quoted_reference\nExcerpt\nBody\n```\n@codex\n````",
       attachmentArtifactIds: ["art_1"],
@@ -976,7 +974,7 @@ describe("Channel + Thread view", () => {
     // codex appears in sidebar, member strip AND the mention dropdown.
     expect(screen.getAllByText("codex").length).toBeGreaterThanOrEqual(2)
     // Child fan-out thread appears in both the expanded Project-First sidebar
-    // tree and as a compact ChildWorktreeCards row inside root thread th_1.
+    // tree and as a compact roster row inside root thread th_1.
     expect(screen.getByTestId("nav-thread-th_2").textContent).toContain(
       "codex fan-out",
     )
@@ -2985,6 +2983,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         channelId: "channel",
         workspaceId: "ws_1",
         title: "Inspect logs",
+        permissionPolicyCeiling: "accept_edits",
       })
       expect(client.uploadAttachment).toHaveBeenCalledTimes(1)
       expect(client.uploadAttachment).toHaveBeenCalledWith(
@@ -4867,6 +4866,7 @@ describe("Batch 2 UI & functional fixes", () => {
     expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
       body: "Review spec file:///tmp/spec.md",
+      requestId: expect.any(String),
       deliveryMode: "queue",
       attachmentArtifactIds: ["art_9"],
     })
@@ -5962,7 +5962,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     ])
   }
 
-  it("renders DelegatedTaskRows with avatar, branch and shared checkout, status badges, Open inspector action, and Cancel RPC", async () => {
+  it("shows both checkout types, agent status, inspector and Cancel in the thread roster", async () => {
     const stores = createWorkbenchStores()
     seedSubagentStores(stores)
     const client = mockClient()
@@ -5972,10 +5972,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       stores,
       client,
       <>
-        <DelegatedTaskRows
-          channelId="ch_1"
-          tasks={stores.delegatedTask.getSnapshot()}
-        />
+        <TurnStream threadId="th_1" channelId="ch_1" />
         <InspectorProbe />
       </>,
     )
@@ -6236,21 +6233,13 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       parentThreadId: grandchild.childThreadId,
       childThreadId: "th_1",
     }
-    const tasks = [grandchild, child, cycle, sibling]
-    expect(collectDescendantTasks("th_1", tasks)).toEqual([
-      child,
-      sibling,
-      grandchild,
-    ])
-    expect(collectDescendantTasks("", tasks)).toEqual([])
-    expect(
-      threadSubagentSummary(
-        "th_1",
-        tasks,
-        [{ ...approval, threadId: grandchild.childThreadId }],
-        [],
-      ),
-    ).toEqual({ runningCount: 3, hasNeedsYou: true })
+    stores.delegatedTask.set(() => [grandchild, child, cycle, sibling])
+    stores.gate.set(() => [{ ...approval, threadId: grandchild.childThreadId }])
+    const input = stores.activity.getSnapshot()
+    const summary = selectThreadActivity(input, "th_1")
+    expect(summary.activeTasks).toEqual([child, sibling, grandchild])
+    expect(selectThreadActivity(input, "").tasks).toEqual([])
+    expect(summary).toMatchObject({ backgroundCount: 3, humanGateCount: 1 })
   })
 
   it("opens a grandchild approval from the root and clears ancestor warnings on resolution", () => {
@@ -6448,6 +6437,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
         threadId: "th_1",
         body: "```\n@codex in fence\n```\n`@codex` inline and @claude please ask @codex",
+        requestId: expect.any(String),
         deliveryMode: "queue",
       })
     })
@@ -7679,6 +7669,7 @@ it("keeps Stop and pull notes available while the initial message RPC is in flig
   expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
     threadId: "th_1",
     body: "Please check the tests",
+    requestId: expect.any(String),
     deliveryMode: "note",
     expectedTurnId: "turn_1",
   })

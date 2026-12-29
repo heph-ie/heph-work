@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import type { DaemonEventEnvelope } from "@heph/protocol"
+import type { AgentProfile, DaemonEventEnvelope } from "@heph/protocol"
 import {
   act,
   cleanup,
@@ -14,11 +14,13 @@ import type { ReactNode } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, STREAM_WIDTH_STORAGE_KEY } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
+import { CreateEntityModal } from "../components/CreateEntityModal.js"
 import { en } from "../i18n/en.js"
 import {
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
   writeDefaultAccessLevel,
+  writeDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
 import { readPreferences } from "../lib/preferences.js"
 import { createToastController, Toaster } from "../primitives/Toaster.js"
@@ -43,6 +45,7 @@ function mount(
   view: ReactNode,
   stores = createWorkbenchStores(),
   call = vi.fn(async (_method: string): Promise<unknown> => ({})),
+  locale: "en" | "zh-CN" = "en",
 ) {
   const toast = createToastController()
   render(
@@ -50,7 +53,7 @@ function mount(
       client={{ call } as unknown as DaemonRpcClient}
       stores={stores}
       toast={toast}
-      initialLocale="en"
+      initialLocale={locale}
     >
       {view}
       <Toaster controller={toast} />
@@ -536,6 +539,201 @@ it("keeps guardrails locked after failed hydration and cancels cache clearing", 
   })
 })
 
+it("distinguishes log failures from empty logs and retries the selected level", async () => {
+  const retry = Promise.withResolvers<unknown>()
+  let failed = false
+  const call = mount(
+    <SettingsDaemonView />,
+    undefined,
+    vi.fn(async (method: string, params?: { level: string }) => {
+      if (method === "daemon.logs" && params?.level === "warn") {
+        if (failed) return retry.promise
+        failed = true
+        throw new Error("logs offline")
+      }
+      if (method === "settings.get")
+        return { idleTimeoutMinutes: 3, maxAutoHops: 5, gateTimeoutMinutes: 10 }
+      return { entries: [] }
+    }),
+  )
+  await screen.findByText("—")
+  expect(screen.queryByRole("alert")).toBeNull()
+  fireEvent.click(screen.getByRole("tab", { name: en.logFilterWarn }))
+  const alert = await screen.findByRole("alert")
+  expect(alert.textContent).toContain("logs offline")
+  expect(screen.queryByText("—")).toBeNull()
+  fireEvent.click(screen.getByRole("button", { name: en.retry }))
+  expect(call).toHaveBeenLastCalledWith("daemon.logs", { level: "warn" })
+  expect(screen.queryByRole("alert")).toBeNull()
+  await act(async () =>
+    retry.resolve({
+      entries: [
+        { seq: 1, timestamp: "10:00", level: "warn", message: "Back online" },
+      ],
+    }),
+  )
+  expect(screen.getByText("Back online")).toBeTruthy()
+})
+
+const scout: AgentProfile = {
+  id: "scout",
+  name: "Scout",
+  providerId: "codex",
+  permissionPolicy: "ask",
+  createdAt: "2026-12-24T00:00:00Z",
+}
+
+function tryDismissWhilePending() {
+  const dialog = screen.getByRole("dialog")
+  for (const name of [en.close, en.cancel]) {
+    const button = within(dialog).getByRole<HTMLButtonElement>("button", {
+      name,
+    })
+    expect(button.disabled).toBe(true)
+    fireEvent.click(button)
+  }
+  fireEvent.keyDown(dialog, { key: "Escape" })
+  fireEvent.click(screen.getByTestId("dialog-backdrop"))
+  expect(screen.getByRole("dialog")).toBe(dialog)
+}
+
+it("keeps entity creation open through pending RPCs and unlocks after a failure", async () => {
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [scout])
+  stores.workspace.set(() => [
+    {
+      id: "ws",
+      name: "Project",
+      rootPath: "/repo",
+      createdAt: scout.createdAt,
+    },
+  ])
+  const pending = Promise.withResolvers<unknown>()
+  const close = vi.fn()
+  mount(
+    <CreateEntityModal mode="channel" onClose={close} />,
+    stores,
+    vi.fn(async () => pending.promise),
+  )
+  fireEvent.change(screen.getByTestId("create-channel-name"), {
+    target: { value: "team" },
+  })
+  fireEvent.click(screen.getByTestId("create-modal-submit"))
+  tryDismissWhilePending()
+  expect(close).not.toHaveBeenCalled()
+  await act(async () => pending.reject(new Error("creation failed")))
+  expect(screen.getByText("creation failed")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: en.cancel }))
+  expect(close).toHaveBeenCalledOnce()
+})
+
+it("localizes entity creation validation in the active locale", async () => {
+  mount(
+    <CreateEntityModal mode="channel" onClose={vi.fn()} />,
+    undefined,
+    undefined,
+    "zh-CN",
+  )
+  fireEvent.click(screen.getByTestId("create-modal-submit"))
+  expect((await screen.findByRole("alert")).textContent).toContain("仓库路径")
+})
+
+it("keeps the editor open while saving and leaves inherited tools and concurrent changes alone", async () => {
+  writeDefaultHostToolsPolicy("host")
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [scout])
+  const pending = Promise.withResolvers<unknown>()
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) =>
+      method === "agent.update" ? pending.promise : [],
+    ),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  const name = screen.getByLabelText(en.agentName)
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
+  fireEvent.change(name, { target: { value: "Draft" } })
+  fireEvent.change(name, { target: { value: "Scout" } })
+  expect(save.disabled).toBe(true)
+  act(() =>
+    stores.agent.set(() => [{ ...scout, permissionPolicy: "readonly" }]),
+  )
+  fireEvent.change(name, { target: { value: "  Reviewer  " } })
+  fireEvent.click(save)
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: "scout",
+    name: "Reviewer",
+  })
+  tryDismissWhilePending()
+  await act(async () => pending.reject(new Error("save failed")))
+  expect(screen.getByRole("alert").textContent).toContain("save failed")
+  fireEvent.keyDown(document, { key: "Escape" })
+  expect(screen.queryByRole("dialog")).toBeNull()
+})
+
+it("allows an explicit tool policy even when it matches the local creation default", async () => {
+  writeDefaultHostToolsPolicy("host")
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [scout])
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) =>
+      method === "agent.update" ? { ...scout, hostToolsPolicy: "host" } : [],
+    ),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  const host = screen.getByRole("tab", { name: en.hostToolsHost })
+  const inherit = screen.getByRole("tab", {
+    name: en.hostToolsInherited,
+    selected: true,
+  })
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
+  fireEvent.click(host)
+  fireEvent.click(inherit)
+  expect(save.disabled).toBe(true)
+  fireEvent.click(host)
+  fireEvent.click(save)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: "scout",
+    hostToolsPolicy: "host",
+  })
+})
+
+it("clears saved engine defaults only if the provider change is kept", async () => {
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [
+    { ...scout, defaultModel: "old", defaultConfigOptions: { effort: "high" } },
+  ])
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) =>
+      method === "agent.update" ? { ...scout, providerId: "pi" } : [],
+    ),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: en.save })
+  function chooseProvider(name: string) {
+    fireEvent.click(screen.getByRole("combobox", { name: en.agentPreset }))
+    fireEvent.click(screen.getByRole("option", { name }))
+  }
+  chooseProvider("Pi")
+  chooseProvider("Codex")
+  expect(save.disabled).toBe(true)
+  chooseProvider("Pi")
+  fireEvent.click(save)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: "scout",
+    providerId: "pi",
+    defaultModel: null,
+    defaultConfigOptions: {},
+  })
+})
+
 it("creates, edits, archives and restores a global agent with native model and effort defaults", async () => {
   const agent = {
     id: "a",
@@ -591,16 +789,13 @@ it("creates, edits, archives and restores a global agent with native model and e
   })
   fireEvent.click(screen.getByRole("button", { name: en.save }))
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
-  expect(call).toHaveBeenCalledWith(
-    "agent.update",
-    expect.objectContaining({
-      agentId: "a",
-      description: "Code review",
-      defaultConfigOptions: agent.defaultConfigOptions,
-    }),
-  )
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: "a",
+    description: "Code review",
+  })
   fireEvent.click(screen.getByRole("button", { name: "Archive Scout" }))
   fireEvent.click(screen.getByRole("button", { name: en.archiveAgent }))
+  tryDismissWhilePending()
   await screen.findByText(en.noAgents)
   expect(call).toHaveBeenCalledWith("agent.archive", { agentId: "a" })
   fireEvent.click(screen.getByRole("switch", { name: en.showArchived }))

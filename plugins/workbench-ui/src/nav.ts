@@ -126,10 +126,7 @@ export function settingsRoute(id: string) {
     : null
 }
 
-export function initialRoute(
-  url: URL,
-  stored: string | null,
-): MainRoute | LegacyRoute | null {
+export function initialRoute(url: URL): MainRoute | LegacyRoute | null {
   const params = url.searchParams
   const target =
     params.get("settings") ??
@@ -137,43 +134,12 @@ export function initialRoute(
     params.get("kind") ??
     params.get("route") ??
     (url.hash.slice(1).replace(/^\/?settings\//, "") || null)
-  if (target) {
-    const channelId = params.get("channelId")
-    if (target === "dm" && channelId)
-      return {
-        kind: "dm",
-        channelId,
-        threadId: params.get("threadId") ?? undefined,
-      }
-    return settingsRoute(target)
-  }
-  if (!stored) return null
-  try {
-    const parsed: unknown = JSON.parse(stored)
-    if (typeof parsed === "string") return settingsRoute(parsed)
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      "kind" in parsed &&
-      typeof parsed.kind === "string"
-    ) {
-      if (
-        parsed.kind === "dm" &&
-        "channelId" in parsed &&
-        typeof parsed.channelId === "string"
-      )
-        return {
-          kind: "dm",
-          channelId: parsed.channelId,
-          threadId:
-            "threadId" in parsed && typeof parsed.threadId === "string"
-              ? parsed.threadId
-              : undefined,
-        }
-      return settingsRoute(parsed.kind)
+  const channelId = params.get("channelId")
+  if (target === "dm" && channelId)
+    return {
+      kind: "dm",
+      channelId,
+      threadId: params.get("threadId") ?? undefined,
     }
-    return null
-  } catch {
-    return settingsRoute(stored)
-  }
+  return target ? settingsRoute(target) : null
 }

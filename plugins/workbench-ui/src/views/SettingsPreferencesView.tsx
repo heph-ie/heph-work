@@ -183,8 +183,8 @@ export function SettingsPreferencesView() {
               showSettingsSaved(toast, dictionaryFor(next).saved)
             }}
             options={[
-              { value: "zh-CN", label: "简体中文" },
-              { value: "en", label: "English" },
+              { value: "zh-CN", label: dictionaryFor("zh-CN").languageName },
+              { value: "en", label: dictionaryFor("en").languageName },
             ]}
             value={locale}
           />

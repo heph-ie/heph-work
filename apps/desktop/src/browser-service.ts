@@ -13,7 +13,6 @@ import {
   WebContentsView,
 } from "electron"
 import { browserControl } from "./browser-control.js"
-import { requestProfileMigration } from "./browser-cookie-migration.js"
 
 export interface MountOptions {
   profileId?: string
@@ -21,9 +20,13 @@ export interface MountOptions {
   userAgentMode?: "default" | "chromium"
 }
 
-function partitionFor(profileId = "default") {
+function validateProfile(profileId: string) {
   if (typeof profileId !== "string" || !profileId.trim())
     throw new Error("Invalid profile")
+}
+
+function partitionFor(profileId = "default") {
+  validateProfile(profileId)
   return (
     "persist:heph-browser-" +
     createHash("sha256").update(profileId).digest("hex").slice(0, 16)
@@ -44,10 +47,9 @@ function isSameHostAndPort(candidateUrl: URL, daemonUrl: URL) {
   )
 }
 
-function allowed(url: string, daemonUrl: URL) {
-  if (typeof url !== "string" || !URL.canParse(url)) return false
-  const target = new URL(url)
+function allowed(target: URL | null, daemonUrl: URL): target is URL {
   return (
+    target !== null &&
     (target.protocol === "http:" || target.protocol === "https:") &&
     !isSameHostAndPort(target, daemonUrl)
   )
@@ -61,10 +63,9 @@ function isolate(profile: Session, daemonUrl: URL) {
     const frame =
       details.resourceType === "mainFrame" ||
       details.resourceType === "subFrame"
-    const daemon =
-      URL.canParse(details.url) &&
-      isSameHostAndPort(new URL(details.url), daemonUrl)
-    callback({ cancel: daemon || (frame && !allowed(details.url, daemonUrl)) })
+    const target = URL.parse(details.url)
+    const daemon = target !== null && isSameHostAndPort(target, daemonUrl)
+    callback({ cancel: daemon || (frame && !allowed(target, daemonUrl)) })
   })
   if (configured.has(profile)) return
   configured.add(profile)
@@ -234,7 +235,7 @@ function picker(wc: WebContents) {
 
 function createView(
   win: BrowserWindow,
-  origin: string,
+  daemonUrl: URL,
   id: string,
   options: MountOptions,
 ) {
@@ -242,7 +243,6 @@ function createView(
     options.persistent === false
       ? `heph-browser-${id}`
       : partitionFor(options.profileId)
-  const daemonUrl = new URL(origin)
   isolate(session.fromPartition(partition), daemonUrl)
   const view = new WebContentsView({
     webPreferences: {
@@ -258,7 +258,7 @@ function createView(
   if (options.userAgentMode === "chromium") wc.setUserAgent(chromiumUA())
   wc.setWindowOpenHandler(() => ({ action: "deny" }))
   const guard = (event: { url: string; preventDefault(): void }) => {
-    if (!allowed(event.url, daemonUrl)) event.preventDefault()
+    if (!allowed(URL.parse(event.url), daemonUrl)) event.preventDefault()
   }
   wc.on("will-frame-navigate", guard)
   wc.on("will-redirect", guard)
@@ -269,7 +269,7 @@ function createView(
   let navigationGeneration = 0
   const control = browserControl(
     wc,
-    () => status === "ready" && allowed(wc.getURL(), daemonUrl),
+    () => status === "ready" && allowed(URL.parse(wc.getURL()), daemonUrl),
   )
   const publish = () => {
     if (status === "disposed" || win.isDestroyed() || wc.isDestroyed()) return
@@ -320,13 +320,14 @@ function createView(
   return {
     control,
     navigate(url: string, expectedOrigin?: string) {
+      const target = typeof url === "string" ? URL.parse(url) : null
+      if (!allowed(target, daemonUrl)) throw new Error("Forbidden browser URL")
       if (
         expectedOrigin !== undefined &&
-        control.check(expectedOrigin) !== new URL(url).origin
+        control.check(expectedOrigin) !== target.origin
       )
         throw new Error("browser_cross_origin_blocked")
-      if (!allowed(url, daemonUrl)) throw new Error("Forbidden browser URL")
-      return wc.loadURL(new URL(url).href)
+      return wc.loadURL(target.href)
     },
     back() {
       if (history.canGoBack()) history.goBack()
@@ -342,7 +343,7 @@ function createView(
       status !== "crashed" &&
       status !== "disposed" &&
       view.getVisible() &&
-      allowed(wc.getURL(), daemonUrl)
+      allowed(URL.parse(wc.getURL()), daemonUrl)
         ? pick.start(navigationGeneration, options)
         : null,
     setBounds(bounds: Rectangle | null) {
@@ -378,6 +379,8 @@ function createView(
 }
 
 export function installBrowserService(win: BrowserWindow, origin: string) {
+  const daemonUrl = URL.parse(origin)
+  if (!daemonUrl) throw new Error("Invalid daemon origin")
   const views = new Map<string, ReturnType<typeof createView>>()
   function reset() {
     for (const view of views.values()) view.dispose()
@@ -393,7 +396,7 @@ export function installBrowserService(win: BrowserWindow, origin: string) {
       event.sender === win.webContents &&
       event.senderFrame !== null &&
       event.senderFrame === win.webContents.mainFrame &&
-      new URL(event.senderFrame.url).origin === origin
+      URL.parse(event.senderFrame.url)?.origin === origin
     )
   }
   function getView(id: string) {
@@ -429,11 +432,12 @@ export function installBrowserService(win: BrowserWindow, origin: string) {
       switch (action) {
         case "mount": {
           const key = randomUUID()
-          views.set(key, createView(win, origin, key, arg ?? {}))
+          views.set(key, createView(win, daemonUrl, key, arg ?? {}))
           return key
         }
         case "requestProfileMigration":
-          return requestProfileMigration(win, partitionFor(id), arg?.siteHost)
+          validateProfile(id)
+          return { status: "unsupported" }
         case "clearProfile":
           return session
             .fromPartition(partitionFor(id))

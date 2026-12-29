@@ -19,6 +19,8 @@ import type {
 } from "@heph/protocol"
 import { StoreDomainEventSchema } from "@heph/protocol"
 import type { Locale } from "./i18n/index.js"
+import { providerForEvent } from "./lib/provider-subagents.js"
+import { removeThreadAnchors } from "./lib/stream-anchors.js"
 import { indexActivity } from "./lib/thread-activity.js"
 
 export type WorkbenchEvent =
@@ -67,16 +69,31 @@ type TimelineIndex<T> = Pick<
 
 function indexBy<T>(
   source: Store<readonly T[]>,
-  key: (item: T) => string,
-): TimelineIndex<T> {
+  key: (item: T) => string | undefined,
+) {
   let previous: readonly T[] | undefined
   let groups = new Map<string, T[]>()
   return {
     subscribe: source.subscribe,
+    // Only the live append path knows the previous rows are unchanged.
+    append(before: readonly T[], after: readonly T[], row: T) {
+      if (previous !== before) return
+      previous = after
+      const id = key(row)
+      if (id === undefined) return
+      groups = new Map(groups).set(id, [...(groups.get(id) ?? []), row])
+    },
     getSnapshot() {
       const items = source.getSnapshot()
       if (previous === items) return groups
-      const next = Map.groupBy(items, key)
+      const next = new Map<string, T[]>()
+      for (const row of items) {
+        const id = key(row)
+        if (id === undefined) continue
+        const group = next.get(id)
+        if (group) group.push(row)
+        else next.set(id, [row])
+      }
       // Keep settled rows referentially stable when a token arrives elsewhere.
       for (const [id, rows] of next) {
         const old = groups.get(id)
@@ -90,6 +107,49 @@ function indexBy<T>(
       groups = next
       return groups
     },
+  }
+}
+
+function createTurnEventStore() {
+  const source = createStore<readonly TurnEvent[]>(EMPTY_ENTITIES)
+  const turnEventsByTurnId = indexBy(source, (event) => event.turnId)
+  const providerEventsByThreadId = indexBy(
+    source,
+    (event) => providerForEvent(event)?.parentThreadId,
+  )
+  const positions = new Map<string, number>()
+  const turnEvent: Store<readonly TurnEvent[]> = {
+    ...source,
+    set(update) {
+      source.set((previous) => {
+        const next = update(previous)
+        if (next === previous) return previous
+        positions.clear()
+        for (const [index, event] of next.entries())
+          positions.set(event.id, index)
+        return next
+      })
+    },
+  }
+
+  function appendTurnEvent(event: TurnEvent) {
+    source.set((previous) => {
+      const index = positions.get(event.id)
+      // Replays may replace an event, as can a fresh hydration. Let each
+      // index rebuild lazily from the replacement snapshot in those cases.
+      if (index !== undefined) return Object.freeze(previous.with(index, event))
+      const next = Object.freeze([...previous, event])
+      positions.set(event.id, previous.length)
+      turnEventsByTurnId.append(previous, next, event)
+      providerEventsByThreadId.append(previous, next, event)
+      return next
+    })
+  }
+  return {
+    turnEvent,
+    turnEventsByTurnId,
+    providerEventsByThreadId,
+    appendTurnEvent,
   }
 }
 
@@ -197,6 +257,7 @@ export interface WorkbenchStores {
   messagesByThreadId: TimelineIndex<Message>
   turnsByThreadId: TimelineIndex<Turn>
   turnEventsByTurnId: TimelineIndex<TurnEvent>
+  providerEventsByThreadId: TimelineIndex<TurnEvent>
   /** Explicit segment choices survive row windowing and inspector switches. */
   workLogDisclosure: Map<string, boolean>
   commandResult: Store<readonly CommandResultMessage[]>
@@ -219,6 +280,11 @@ export interface WorkbenchStores {
 const EMPTY_ENTITIES: readonly never[] = Object.freeze([])
 
 export function createWorkbenchStores(): WorkbenchStores {
+  const daemon = createStore<DaemonSnapshot>({
+    endpoint: null,
+    state: "idle",
+    missedEvents: false,
+  })
   const clientPluginErrors = createStore<Record<string, string>>({})
   const themeRevision = createStore(0)
   const workspace = createStore<readonly Workspace[]>(EMPTY_ENTITIES)
@@ -231,8 +297,24 @@ export function createWorkbenchStores(): WorkbenchStores {
     createStore<readonly CommandResultMessage[]>(EMPTY_ENTITIES)
   const message = createStore<readonly Message[]>(EMPTY_ENTITIES)
   const turn = createStore<readonly Turn[]>(EMPTY_ENTITIES)
-  const turnEvent = createStore<readonly TurnEvent[]>(EMPTY_ENTITIES)
+  const {
+    turnEvent,
+    turnEventsByTurnId,
+    providerEventsByThreadId,
+    appendTurnEvent,
+  } = createTurnEventStore()
   const workLogDisclosure = new Map<string, boolean>()
+  function pruneDisclosures(removed: (threadId: string) => boolean) {
+    for (const key of workLogDisclosure.keys()) {
+      if (removed(key.slice(0, key.indexOf(":")))) workLogDisclosure.delete(key)
+    }
+  }
+  // A refreshed snapshot can replace the thread list after missed deletions.
+  thread.subscribe(() => {
+    if (!workLogDisclosure.size) return
+    const live = new Set(thread.getSnapshot().map((t) => t.id))
+    pruneDisclosures((id) => !live.has(id))
+  })
   const gate = createStore<readonly DecisionGate[]>(EMPTY_ENTITIES)
   const worktree = createStore<readonly Worktree[]>(EMPTY_ENTITIES)
   const artifact = createStore<readonly ArtifactRef[]>(EMPTY_ENTITIES)
@@ -285,7 +367,17 @@ export function createWorkbenchStores(): WorkbenchStores {
     },
   }
 
-  function removeThreads(ids: Set<string>, workspaceId?: string): void {
+  function removeThreads(
+    ids: Set<string>,
+    scope: string,
+    deleteWorkspace = false,
+  ): void {
+    removeThreadAnchors(
+      daemon.getSnapshot().endpoint?.url ?? "local",
+      (workspace, id) =>
+        workspace === scope && (deleteWorkspace || ids.has(id)),
+    )
+    const workspaceId = deleteWorkspace ? scope : undefined
     const turnIds = new Set(
       turn
         .getSnapshot()
@@ -296,6 +388,7 @@ export function createWorkbenchStores(): WorkbenchStores {
       item.workspaceId === workspaceId ||
       ids.has(item.parentThreadId) ||
       ids.has(item.childThreadId)
+    pruneDisclosures((id) => ids.has(id))
     removeWhere(activeHolds, (h) => ids.has(h.threadId))
     removeWhere(messageDeliveries, (d) => ids.has(d.threadId))
     removeWhere(turnEvent, (e) => turnIds.has(e.turnId))
@@ -334,6 +427,15 @@ export function createWorkbenchStores(): WorkbenchStores {
         buffered = undefined
         for (const event of events ?? [])
           if (event.seq > seq) applyEnvelope(event)
+        // A complete snapshot reconciles deletions missed while offline.
+        // Failed or superseded hydrations cannot prove a thread is gone.
+        if (seq >= 0 && Number.isSafeInteger(seq)) {
+          const live = new Set(thread.getSnapshot().map((row) => row.id))
+          removeThreadAnchors(
+            daemon.getSnapshot().endpoint?.url ?? "local",
+            (_, id) => !live.has(id),
+          )
+        }
       },
     }
   }
@@ -390,6 +492,7 @@ export function createWorkbenchStores(): WorkbenchStores {
               .map((t) => t.id),
           ),
           workspaceId,
+          true,
         )
         removeWhere(channel, belongs)
         removeWhere(agent, belongs)
@@ -406,13 +509,14 @@ export function createWorkbenchStores(): WorkbenchStores {
               .filter((t) => t.channelId === channelId)
               .map((t) => t.id),
           ),
+          envelope.workspaceId,
         )
         channel.set((prev) => removeById(prev, channelId))
         return
       }
       case "thread.deleted": {
         const { threadId } = payload as { threadId: string }
-        removeThreads(new Set([threadId]))
+        removeThreads(new Set([threadId]), envelope.workspaceId)
         return
       }
       case "workspace.created":
@@ -480,7 +584,7 @@ export function createWorkbenchStores(): WorkbenchStores {
       }
       case "turn_event.appended": {
         const appended = (payload as { turnEvent: TurnEvent }).turnEvent
-        turnEvent.set((prev) => upsertById(prev, appended))
+        appendTurnEvent(appended)
         return
       }
       case "gate.raised":
@@ -598,11 +702,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     colorThemeStore: createStore<string>("default"),
     themeRevision,
     clientPluginErrors,
-    daemon: createStore<DaemonSnapshot>({
-      endpoint: null,
-      state: "idle",
-      missedEvents: false,
-    }),
+    daemon,
     workspace,
     activity,
     agent,
@@ -612,7 +712,8 @@ export function createWorkbenchStores(): WorkbenchStores {
     contextHandoff,
     messagesByThreadId: indexBy(message, (m) => m.threadId),
     turnsByThreadId: indexBy(turn, (t) => t.threadId),
-    turnEventsByTurnId: indexBy(turnEvent, (e) => e.turnId),
+    turnEventsByTurnId,
+    providerEventsByThreadId,
     workLogDisclosure,
     commandResult,
     message,

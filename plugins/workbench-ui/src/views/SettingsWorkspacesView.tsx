@@ -24,7 +24,7 @@ type SetupPolicy = "auto" | "skip"
 type ConfigStatus = Omit<ProjectConfigSummary, "config">
 
 function ProjectBadges({ workspaceId }: { workspaceId: string }) {
-  const { client, locale, t } = useApp()
+  const { client, t } = useApp()
   const [status, setStatus] = useState<ConfigStatus | null>()
   useEffect(() => {
     let active = true
@@ -62,7 +62,7 @@ function ProjectBadges({ workspaceId }: { workspaceId: string }) {
         <span title={status.warnings.join("\n")}>
           <StatusBadge
             kind="needs-you"
-            label={locale === "zh-CN" ? "配置警告" : "Config warnings"}
+            label={t.configWarnings}
             count={status.warnings.length}
           />
         </span>
@@ -83,7 +83,7 @@ type StatusEntry =
  * active turns and reviewing removal blockers.
  */
 export function SettingsWorkspacesView() {
-  const { client, stores, t, toast, locale } = useApp()
+  const { client, stores, t, toast } = useApp()
   const workspaces = useStore(stores.workspace)
   const worktrees = useStore(stores.worktree)
 
@@ -261,8 +261,6 @@ export function SettingsWorkspacesView() {
     }
   }
 
-  const zh = locale === "zh-CN"
-  const hooksLabel = zh ? "工作树初始化钩子" : "Worktree Setup Hooks"
   const [policy, setPolicy] = useState<SetupPolicy>()
   const [savingPolicy, setSavingPolicy] = useState(false)
   async function savePolicy(next: SetupPolicy) {
@@ -361,13 +359,13 @@ export function SettingsWorkspacesView() {
               disabled={savingPolicy}
               className="flex items-center gap-2 text-xs text-ink-muted"
             >
-              <span>{hooksLabel}</span>
+              <span>{t.worktreeSetupHooks}</span>
               <SegmentedControl<SetupPolicy>
-                ariaLabel={hooksLabel}
+                ariaLabel={t.worktreeSetupHooks}
                 value={policy}
                 options={[
-                  { value: "auto", label: zh ? "自动" : "Auto" },
-                  { value: "skip", label: zh ? "跳过" : "Skip" },
+                  { value: "auto", label: t.worktreeSetupAuto },
+                  { value: "skip", label: t.worktreeSetupSkip },
                 ]}
                 onChange={(next) => void savePolicy(next)}
               />

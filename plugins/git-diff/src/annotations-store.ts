@@ -42,6 +42,7 @@ function identity(note: Annotation) {
 }
 
 export function createAnnotationsStore(worktreePath: string, client: Rpc) {
+  const { signal } = client
   let confirmed: Snapshot = []
   let notes: Snapshot = []
   let error: string | undefined
@@ -54,6 +55,18 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
     for (const listener of listeners) listener()
   }
 
+  signal?.addEventListener(
+    "abort",
+    () => {
+      pending.length = 0
+      confirmed = []
+      error = undefined
+      publish(confirmed)
+      listeners.clear()
+    },
+    { once: true },
+  )
+
   // Apply later optimistic edits over each daemon snapshot, including
   // refreshes that were already in flight when the user started editing.
   function enqueue(
@@ -62,6 +75,7 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
     apply?: Change,
     expected: Snapshot = [],
   ) {
+    if (signal?.aborted) return Promise.resolve()
     // A rejected optimistic edit can have the same revision as a remote
     // edit. Only replay dependent actions against the text actually seen.
     const matches = (snapshot: Snapshot) =>
@@ -79,6 +93,7 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
       ((snapshot: Snapshot) => (matches(snapshot) ? apply(snapshot) : snapshot))
     if (change) pending.push(change)
     tail = tail.then(async () => {
+      if (signal?.aborted) return
       try {
         const result = matches(confirmed)
           ? await client.call(`diff.annotations.${method}`, {
@@ -86,10 +101,12 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
               ...params,
             })
           : await client.call("diff.annotations.list", { worktreePath })
+        if (signal?.aborted) return
         // The daemon returns its locked snapshot on conflicts.
         confirmed = mutationResult.parse(result)
         error = undefined
       } catch (cause) {
+        if (signal?.aborted) return
         error = cause instanceof Error ? cause.message : String(cause)
       }
       if (change) pending.shift()
@@ -127,6 +144,7 @@ export function createAnnotationsStore(worktreePath: string, client: Rpc) {
     getError: () => error,
     refresh: () => enqueue("list", {}),
     subscribe(listener: () => void) {
+      if (signal?.aborted) return () => {}
       listeners.add(listener)
       return () => {
         listeners.delete(listener)

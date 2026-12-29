@@ -43,6 +43,7 @@ import { SheetHeader } from "../components/SheetHeader.js"
 import { Sidebar } from "../components/Sidebar.js"
 import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { dictionaryFor } from "../i18n/index.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { useNotifications } from "../lib/notifications.js"
@@ -155,7 +156,6 @@ function ShellContent() {
     sidebarCollapsed,
     hydrated,
     t,
-    locale,
     setLocale,
     theme,
     route,
@@ -410,8 +410,7 @@ function ShellContent() {
     [ui],
   )
 
-  const groupNav = locale === "zh-CN" ? "导航" : "Navigation"
-  const groupAppearance = locale === "zh-CN" ? "外观" : "Appearance"
+  const { groupNav, groupAppearance } = t.globalSearch
 
   const [fileMode, setFileMode] = useState(false)
   const worktrees = useStore(stores.worktree)
@@ -524,14 +523,14 @@ function ShellContent() {
     },
     {
       id: "lang:zh-CN",
-      label: `${t.language}: 简体中文`,
+      label: `${t.language}: ${dictionaryFor("zh-CN").languageName}`,
       group: groupAppearance,
       icon: <CmdIcon kind="globe" />,
       run: () => setLocale("zh-CN"),
     },
     {
       id: "lang:en",
-      label: `${t.language}: English`,
+      label: `${t.language}: ${dictionaryFor("en").languageName}`,
       group: groupAppearance,
       icon: <CmdIcon kind="globe" />,
       run: () => setLocale("en"),

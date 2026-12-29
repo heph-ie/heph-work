@@ -36,18 +36,19 @@ import {
 } from "../lib/markdown.js"
 import { formatClockTime } from "../lib/preferences.js"
 import { upsertEntity } from "../lib/project-helpers.js"
-import { providerSubagents } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
+import { asRecord, firstNonEmpty } from "../lib/record.js"
 import { projectTimeline, type StreamEntry } from "../lib/stream-entries.js"
 import { type StreamBlock, streamSpacing } from "../lib/stream-spacing.js"
 import { projectTurnSegments } from "../lib/turn-segments.js"
+import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
-import { ResizeGrip } from "../primitives/ResizeGrip.js"
+import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { type MessageCard, readIndexedGroup } from "../stores.js"
-import { DelegationRoster } from "./DelegationRoster.js"
+import { DelegationRoster, useDelegationRoster } from "./DelegationRoster.js"
 import { HandoffStrip } from "./HandoffStrip.js"
 import {
   CopyMessage,
@@ -82,18 +83,6 @@ function statusOfTurn(turn: Turn | undefined): StatusKind | null {
   }
 }
 
-function firstNonEmpty(...values: unknown[]): string | undefined {
-  for (const value of values) {
-    if (typeof value === "string") {
-      const trimmed = value.trim()
-      if (trimmed.length > 0) {
-        return trimmed
-      }
-    }
-  }
-  return undefined
-}
-
 interface DiffChipItem {
   id: string
   label: string
@@ -110,7 +99,10 @@ function artifactChip(artifact: ArtifactRef): DiffChipItem {
     // The worktree plugin stores the checkpoint ID in the label and the SHA in the URI.
     checkpointId:
       artifact.kind === "git-checkpoint"
-        ? firstNonEmpty(record(artifact.metadata).checkpointId, artifact.label)
+        ? firstNonEmpty(
+            asRecord(artifact.metadata).checkpointId,
+            artifact.label,
+          )
         : undefined,
   }
 }
@@ -467,12 +459,6 @@ function ForkTurnButton({
   )
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object"
-    ? (value as Record<string, unknown>)
-    : {}
-}
-
 function isImageArtifact(artifact: ArtifactRef) {
   return (
     artifact.kind.toLowerCase() === "image" ||
@@ -751,22 +737,27 @@ const AssistantRow = memo(function AssistantRow({
     segments = segments.filter((s) => s.kind !== "prose")
     segments.push({ kind: "prose", id: `reply-${id}`, text: body })
   }
-  if (
+  const initial =
     running &&
     !segments.length &&
     !turnEvents.some((e) => e.kind === "tool_call" || e.kind === "tool_result")
-  ) {
-    segments.push({
+  // Providers can request permission without emitting a tool call.
+  const needsReceipts =
+    turn &&
+    gates.some((g) => g.kind === "permission" && g.status !== "pending") &&
+    !segments.some((s) => s.kind === "activity")
+  if (initial || needsReceipts) {
+    segments.unshift({
       kind: "activity",
       id: "initial",
       events: [],
       tools: [],
       thinkingText: "",
-      isTail: true,
+      isTail: initial,
     })
   }
   const activities = segments.filter((s) => s.kind === "activity")
-  const firstToolLog = activities.find((s) => s.tools.length)
+  const firstToolLog = activities.find((s) => s.tools.length) ?? activities[0]
   const allTools = activities.flatMap((s) => s.tools)
   const seen = new Set<string>()
   const content = segments.map((segment) => {
@@ -805,7 +796,8 @@ const AssistantRow = memo(function AssistantRow({
             channelId={channelId}
             worktreePath={worktreePath}
             gates={gates}
-            allTools={segment === firstToolLog ? allTools : undefined}
+            allTools={allTools}
+            showUnmatched={segment === firstToolLog}
             disclosure={stores.workLogDisclosure}
             isRunning={running}
             defaultExpanded={preferences.toolTraceDefault === "expanded"}
@@ -1159,12 +1151,34 @@ export function TurnStream({
     }),
     [t, worktreePath, workspaces, workspaceId],
   )
-  const dragWidthRef = useRef<number | null>(null)
   const widthPillRef = useRef<HTMLDivElement>(null)
-  const [draggingWidth, setDraggingWidth] = useState(false)
   const streamContainerRef = useRef<HTMLDivElement>(null)
-  const widthDragCleanupRef = useRef<(() => void) | null>(null)
-  useEffect(() => () => widthDragCleanupRef.current?.(), [])
+  const { dragging: draggingWidth, gripProps } = useWidthResize({
+    width: streamWidth === "full" ? STREAM_WIDTH_MAX : streamWidth,
+    min: STREAM_WIDTH_MIN,
+    max: STREAM_WIDTH_MAX,
+    defaultWidth: STREAM_WIDTH_DEFAULT,
+    step: 40,
+    // The column is centered, so both edges move for each pixel of drag.
+    scale: 2,
+    measure(mode) {
+      const el = streamContainerRef.current
+      const max = el ? availableStreamWidth(el) : STREAM_WIDTH_MAX
+      const width =
+        mode === "drag" || streamWidth === "full"
+          ? Math.round(el?.getBoundingClientRect().width ?? max)
+          : Math.min(max, streamWidth)
+      return { width, max }
+    },
+    preview(width) {
+      const container = streamContainerRef.current
+      if (!container) return
+      container.style.maxWidth = `${width}px`
+      container.dataset.streamWidth = String(width)
+      if (widthPillRef.current) widthPillRef.current.textContent = `${width}px`
+    },
+    commit: setStreamWidth,
+  })
 
   function availableStreamWidth(el: HTMLDivElement): number {
     const parent = el.parentElement
@@ -1178,91 +1192,6 @@ export function TurnStream({
     return Math.max(STREAM_WIDTH_MIN, Math.round(parent.clientWidth - padX))
   }
 
-  function startStreamWidthDrag(
-    side: "left" | "right",
-    event: React.MouseEvent<HTMLDivElement>,
-  ) {
-    event.preventDefault()
-    const el = streamContainerRef.current
-    const startX = event.clientX
-    if (!el) return
-    widthDragCleanupRef.current?.()
-    const rect = el.getBoundingClientRect()
-    const maxAvailable = availableStreamWidth(el)
-    const startWidth = Math.round(rect.width)
-    dragWidthRef.current = null
-    let frame: number | null = null
-    function paint() {
-      frame = null
-      const width = dragWidthRef.current
-      const container = streamContainerRef.current
-      if (width === null || !container) return
-      container.style.maxWidth = `${width}px`
-      container.dataset.streamWidth = String(width)
-      if (widthPillRef.current) widthPillRef.current.textContent = `${width}px`
-    }
-    setDraggingWidth(true)
-    const onMove = (moveEvent: MouseEvent) => {
-      // Centered column: moving either edge by dx changes total width by 2*dx.
-      const delta =
-        side === "right"
-          ? moveEvent.clientX - startX
-          : startX - moveEvent.clientX
-      dragWidthRef.current = Math.min(
-        STREAM_WIDTH_MAX,
-        maxAvailable,
-        Math.max(STREAM_WIDTH_MIN, Math.round(startWidth + delta * 2)),
-      )
-      if (frame === null) frame = requestAnimationFrame(paint)
-    }
-    const cleanup = () => {
-      if (frame !== null) cancelAnimationFrame(frame)
-      window.removeEventListener("mousemove", onMove)
-      window.removeEventListener("mouseup", onUp)
-      if (widthDragCleanupRef.current === cleanup) {
-        widthDragCleanupRef.current = null
-      }
-    }
-    const onUp = () => {
-      cleanup()
-      if (dragWidthRef.current !== null) {
-        paint()
-        setStreamWidth(dragWidthRef.current)
-        dragWidthRef.current = null
-      }
-      setDraggingWidth(false)
-    }
-    widthDragCleanupRef.current = cleanup
-    window.addEventListener("mousemove", onMove)
-    window.addEventListener("mouseup", onUp)
-  }
-
-  function onStreamWidthKeyDown(
-    side: "left" | "right",
-    event: React.KeyboardEvent<HTMLDivElement>,
-  ) {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
-      return
-    }
-    event.preventDefault()
-    const el = streamContainerRef.current
-    if (!el) return
-    const maxAvailable = availableStreamWidth(el)
-    const current =
-      streamWidth === "full"
-        ? Math.round(el.getBoundingClientRect().width)
-        : Math.min(maxAvailable, streamWidth)
-    const dir =
-      side === "right"
-        ? event.key === "ArrowRight"
-          ? 1
-          : -1
-        : event.key === "ArrowLeft"
-          ? 1
-          : -1
-    const next = current + dir * 40
-    setStreamWidth(Math.min(maxAvailable, Math.max(STREAM_WIDTH_MIN, next)))
-  }
   const agents = useStore(stores.agent)
   const messages = useStore(
     stores.messagesByThreadId ??
@@ -1351,39 +1280,36 @@ export function TurnStream({
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
     [allDelegatedTasks, threadId],
   )
-  const represented = new Set(delegatedTasks.map((task) => task.childThreadId))
-  const legacyChildThreads = threads.filter(
-    (th) =>
-      th.parentThreadId === threadId &&
-      !represented.has(th.id) &&
-      !th.relationshipToParent,
-  )
-  const childCards = legacyChildThreads.map((child) => {
-    const worktree = worktrees.find((wt) => wt.id === child.worktreeId)
-    const childTurn = readIndexedGroup(turns, child.id, (tr) => tr.threadId).at(
-      -1,
+  const childCards = useMemo(() => {
+    const children = threads.filter(
+      (th) => th.parentThreadId === threadId && !th.relationshipToParent,
     )
-    const childAgent = agents.find(
-      (a) => a.id === (childTurn?.agentProfileId ?? child.activeAgentProfileId),
-    )
-    return {
-      threadId: child.id,
-      title: child.title ?? childAgent?.name ?? t.subagent,
-      agentId: childAgent?.providerId ?? "?",
-      agentLabel: childAgent?.name ?? "",
-      avatar: childAgent?.avatar,
-      workspaceId: child.workspaceId,
-      channelId: child.channelId,
-      status: statusOfTurn(childTurn) ?? "queued",
-      worktreePath: worktree?.path,
-    }
-  })
+    return children.map((child) => {
+      const worktree = worktrees.find((wt) => wt.id === child.worktreeId)
+      const childTurn = readIndexedGroup(
+        turns,
+        child.id,
+        (tr) => tr.threadId,
+      ).at(-1)
+      const childAgent = agents.find(
+        (a) =>
+          a.id === (childTurn?.agentProfileId ?? child.activeAgentProfileId),
+      )
+      return {
+        threadId: child.id,
+        title: child.title ?? childAgent?.name ?? t.subagent,
+        agentId: childAgent?.providerId ?? "?",
+        agentLabel: childAgent?.name ?? "",
+        avatar: childAgent?.avatar,
+        workspaceId: child.workspaceId,
+        channelId: child.channelId,
+        status: statusOfTurn(childTurn) ?? "queued",
+        worktreePath: worktree?.path,
+      }
+    })
+  }, [threads, threadId, worktrees, turns, agents, t])
 
-  const eventSnapshot = useStore(stores.turnEvent)
-  const providers = useMemo(
-    () => providerSubagents(eventSnapshot, threadId),
-    [eventSnapshot, threadId],
-  )
+  const providers = useProviderSubagents(threadId)
   const eventCount = useMemo(
     () =>
       threadTurns.reduce(
@@ -1393,15 +1319,22 @@ export function TurnStream({
       ),
     [threadTurns, turnEvents],
   )
-  const [visibleTaskIds, setVisibleTaskIds] = useState<readonly string[]>([])
+  const roster = useDelegationRoster(threadId, {
+    tasks: delegatedTasks,
+    cards: childCards,
+    providers,
+  })
   const entries = useMemo(() => {
-    const visible = new Set(visibleTaskIds)
+    const visible = new Set(
+      roster.visible.flatMap(({ task }) => (task ? [task.id] : [])),
+    )
+    if (!visible.size) return timeline
     return timeline.filter(
       ({ message }) =>
         message?.notice?.kind !== "delegation_started" ||
         !visible.has(message.notice.taskId),
     )
-  }, [timeline, visibleTaskIds])
+  }, [timeline, roster.visible])
   const { detached, newReplies, jumpToBottom, startIndex, loadEarlier } =
     useStreamScroll({
       contentRef: streamContainerRef,
@@ -1418,18 +1351,6 @@ export function TurnStream({
   const rosterIndex = visibleEntries.findLastIndex(
     (row) => row.kind === "assistant" && row.turn && assigned.has(row.turn.id),
   )
-  const roster =
-    delegatedTasks.length || childCards.length || providers.length ? (
-      <DelegationRoster
-        tasks={delegatedTasks}
-        cards={childCards}
-        providers={providers}
-        workspaceId={workspaceId}
-        channelId={channelId}
-        onVisibleTaskIdsChange={setVisibleTaskIds}
-      />
-    ) : null
-
   function renderEntry(entry: StreamEntry, showIdentity: boolean) {
     switch (entry.kind) {
       case "command": {
@@ -1549,12 +1470,16 @@ export function TurnStream({
       </div>
     )
   })
-  if (roster)
+  if (roster.rows.length)
     rows.splice(
       rosterIndex < 0 ? rows.length : rosterIndex + 1,
       0,
       <div className="mt-1" key={`roster:${threadId}`}>
-        {roster}
+        <DelegationRoster
+          roster={roster}
+          workspaceId={workspaceId}
+          channelId={channelId}
+        />
       </div>,
     )
 
@@ -1577,38 +1502,18 @@ export function TurnStream({
         {!compact ? (
           <>
             <ResizeGrip
-              dragging={draggingWidth}
+              {...gripProps("left")}
               sticky
               aria-label={t.readingWidth}
-              orientation="vertical"
-              aria-valuemax={STREAM_WIDTH_MAX}
-              aria-valuemin={STREAM_WIDTH_MIN}
-              aria-valuenow={
-                streamWidth === "full" ? STREAM_WIDTH_MAX : streamWidth
-              }
               className="bottom-4 -left-4 top-4 z-10"
               data-testid="stream-width-handle-left"
-              onDoubleClick={() => setStreamWidth(STREAM_WIDTH_DEFAULT)}
-              onKeyDown={(e) => onStreamWidthKeyDown("left", e)}
-              onMouseDown={(e) => startStreamWidthDrag("left", e)}
-              tabIndex={0}
             />
             <ResizeGrip
-              dragging={draggingWidth}
+              {...gripProps("right")}
               sticky
               aria-label={t.readingWidth}
-              orientation="vertical"
-              aria-valuemax={STREAM_WIDTH_MAX}
-              aria-valuemin={STREAM_WIDTH_MIN}
-              aria-valuenow={
-                streamWidth === "full" ? STREAM_WIDTH_MAX : streamWidth
-              }
               className="bottom-4 -right-4 top-4 z-10"
               data-testid="stream-width-handle-right"
-              onDoubleClick={() => setStreamWidth(STREAM_WIDTH_DEFAULT)}
-              onKeyDown={(e) => onStreamWidthKeyDown("right", e)}
-              onMouseDown={(e) => startStreamWidthDrag("right", e)}
-              tabIndex={0}
             />
             {draggingWidth ? (
               <div

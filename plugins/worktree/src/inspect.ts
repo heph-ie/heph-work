@@ -8,7 +8,7 @@ import {
   resolveGitToplevel,
   runGit,
 } from "@heph/node-kit/git"
-import type { Worktree } from "@heph/protocol"
+import type { Thread, Workspace, Worktree } from "@heph/protocol"
 import { z } from "zod"
 import { inspectIndex } from "./git-actions.js"
 import type { WorktreeManager } from "./worktree-manager.js"
@@ -180,6 +180,22 @@ export function diskBlockers(git: Awaited<ReturnType<typeof inspectGit>>) {
     .map(([key]) => key)
 }
 
+export function checkoutPath(
+  store: HostContext["store"],
+  workspace: Workspace,
+  thread?: Thread,
+) {
+  const bound = thread?.worktreeId
+    ? store.worktrees.get(thread.worktreeId)
+    : undefined
+  if (
+    thread?.worktreeId &&
+    (bound?.status !== "active" || bound.workspaceId !== workspace.id)
+  )
+    throw new Error("Bound worktree unavailable")
+  return bound?.path ?? thread?.repoPath ?? workspace.rootPath
+}
+
 export function registerInspection(
   host: HostContext,
   manager: WorktreeManager,
@@ -208,15 +224,7 @@ export function registerInspection(
             : undefined
           if (params.threadId && thread?.workspaceId !== workspace.id)
             throw new Error("Thread unavailable")
-          const bound = thread?.worktreeId
-            ? store.worktrees.get(thread.worktreeId)
-            : undefined
-          if (
-            thread?.worktreeId &&
-            (bound?.status !== "active" || bound.workspaceId !== workspace.id)
-          )
-            throw new Error("Bound worktree unavailable")
-          const path = bound?.path ?? thread?.repoPath ?? workspace.rootPath
+          const path = checkoutPath(store, workspace, thread)
           const root = await resolveGitToplevel(path).catch(() => null)
           const owner = host.locks.describe(root ?? path)
           const lock = {

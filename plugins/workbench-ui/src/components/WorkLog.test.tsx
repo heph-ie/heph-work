@@ -330,6 +330,137 @@ const settled = {
   defaultExpanded: true,
 }
 
+function approval(id: string, toolCallId?: string): DecisionGate {
+  return {
+    id,
+    title: "Read sources",
+    kind: "permission",
+    status: "resolved",
+    turnId: turn.id,
+    threadId: turn.threadId,
+    workspaceId: context.workspaceId,
+    payload: toolCallId ? { toolCallId } : {},
+    resolution: { outcome: "allow_once" },
+    createdAt: turn.createdAt,
+  }
+}
+
+it("keeps each approval on its target when repeated reads share one row", () => {
+  const read = (path: string) => ({ title: "Read", rawInput: { path } })
+  render(
+    <WorkLog
+      {...settled}
+      gates={[approval("first", "t0"), approval("again", "t2")]}
+      segment={activity(read("a.ts"), read("b.ts"), read("a.ts"))}
+    />,
+  )
+  const repeated = screen.getByText("×2").parentElement
+  expect(repeated).toBe(screen.getByText("a.ts").parentElement)
+  const approvals = screen.getAllByText(en.approved)
+  expect(approvals).toHaveLength(2)
+  for (const chip of approvals) expect(chip.parentElement).toBe(repeated)
+})
+
+it("can render a standalone resolved permission without activity events", () => {
+  render(
+    <WorkLog
+      {...settled}
+      segment={{ ...segment, events: [], thinkingText: "", tools: [] }}
+      gates={[approval("orphan")]}
+    />,
+  )
+  expect(screen.getByText("Read sources")).toBeTruthy()
+  expect(screen.getByTestId("tool-approval-chip-orphan").textContent).toBe(
+    en.approved,
+  )
+})
+
+it.each(["empty", "text_delta", "thinking"] as const)(
+  "shows resolved permissions once with no tool call (%s), then attaches a late call",
+  (kind) => {
+    stores.turn.set(() => [{ ...turn, status: "completed" }])
+    stores.gate.set(() => [
+      approval("missing", "t0"),
+      { ...approval("anonymous"), status: "cancelled" },
+      { ...approval("pending"), status: "pending" },
+      { ...approval("question"), kind: "question" },
+    ])
+    if (kind !== "empty")
+      stores.turnEvent.set(() => [
+        { ...segment.events[0], kind, payload: { text: "Checked" } },
+      ])
+    render(<TurnStream compact threadId={turn.threadId} />)
+    expect(screen.getByTestId("tool-approval-chip-missing").textContent).toBe(
+      en.approved,
+    )
+    expect(screen.getByTestId("tool-approval-chip-anonymous").textContent).toBe(
+      en.cancelled,
+    )
+    expect(screen.getAllByTestId(/^tool-approval-chip-/)).toHaveLength(2)
+    const late = activity({ title: "Read", rawInput: { path: "a.ts" } })
+    act(() => stores.turnEvent.set((events) => [...events, ...late.events]))
+    const row = screen.getByTestId("tool-trace-item-t0")
+    expect(within(row).getByTestId("tool-approval-chip-missing")).toBeTruthy()
+    expect(screen.getAllByTestId(/^tool-approval-chip-/)).toHaveLength(2)
+  },
+)
+
+it("updates file links when the workspace root arrives or changes", () => {
+  const read = activity({ title: "Read", rawInput: { path: "/repo/a.ts" } })
+  render(<WorkLog {...settled} worktreePath={undefined} segment={read} />)
+  expect(screen.queryByRole("button")).toBeNull()
+  const workspace = {
+    id: "ws",
+    name: "Sources",
+    rootPath: "/repo",
+    createdAt: turn.createdAt,
+  }
+  act(() => stores.workspace.set(() => [workspace]))
+  fireEvent.click(screen.getByRole("button", { name: "a.ts" }))
+  expect(openFiles).toHaveBeenCalledWith({
+    ...context,
+    threadId: turn.threadId,
+    filePath: "a.ts",
+  })
+  act(() => stores.workspace.set(() => [{ ...workspace, rootPath: "/other" }]))
+  expect(screen.queryByRole("button")).toBeNull()
+})
+
+it("drops only deleted thread disclosures and clears the rest on daemon reset", () => {
+  const disclosure = stores.workLogDisclosure
+  const view = render(<WorkLog {...props} disclosure={disclosure} />)
+  fireEvent.click(screen.getByRole("button"))
+  const other = { ...turn, threadId: "thread-other" }
+  view.rerender(<WorkLog {...props} turn={other} disclosure={disclosure} />)
+  fireEvent.click(screen.getByRole("button"))
+  view.unmount()
+  stores.applyEnvelope({
+    id: "delete",
+    seq: 1,
+    type: "thread.deleted",
+    workspaceId: context.workspaceId,
+    createdAt: turn.createdAt,
+    payload: { threadId: turn.threadId, channelId: context.channelId },
+  })
+  expect([...disclosure]).toEqual([["thread-other:turn:segment", true]])
+  stores.resetEphemeral()
+  expect(disclosure.size).toBe(0)
+})
+
+it("prunes disclosures when a refreshed thread list omits a deleted thread", () => {
+  const thread = {
+    id: turn.threadId,
+    workspaceId: context.workspaceId,
+    channelId: context.channelId,
+    createdAt: turn.createdAt,
+  }
+  stores.thread.set(() => [thread, { ...thread, id: "other" }])
+  stores.workLogDisclosure.set("thread:turn:segment", true)
+  stores.workLogDisclosure.set("other:turn:segment", false)
+  stores.thread.set(() => [thread, { ...thread, id: "new" }])
+  expect([...stores.workLogDisclosure]).toEqual([["thread:turn:segment", true]])
+})
+
 it("keeps disclosure independent across segment and thread changes", () => {
   const disclosure = new Map<string, boolean>()
   const view = render(<WorkLog {...props} disclosure={disclosure} />)
@@ -452,6 +583,7 @@ it("shows the command stem, exit code and real duration then bounded, masked she
   expect(row.textContent).toContain("1.5s")
   fireEvent.click(within(row).getByRole("button"))
   expect(row.textContent).toContain("pnpm test --filter core")
+  expect(row.textContent).toContain(en.workingDirectoryLabel)
   expect(row.textContent).toContain("/repo/dir")
   expect(row.textContent).toContain(en.outputSize(5001, 10015))
   expect(row.textContent).not.toContain("private")

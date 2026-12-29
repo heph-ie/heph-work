@@ -304,6 +304,78 @@ it("keeps human and lead replies separate through IME confirmation and retries",
   })
 })
 
+it("unlocks a still-pending gate after each RPC and keeps the reply available for retry", async () => {
+  const { call } = setup([decision])
+  const input = screen.getByRole("textbox") as HTMLInputElement
+  fireEvent.change(input, { target: { value: "Europe" } })
+  const rpc = Promise.withResolvers<DecisionGate>()
+  call.mockReturnValueOnce(rpc.promise)
+  fireEvent.keyDown(input, { key: "Enter" })
+  expect(input.disabled).toBe(true)
+  await act(async () => rpc.resolve(decision))
+  expect(input.disabled).toBe(false)
+  call.mockRejectedValueOnce(new Error("offline"))
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }))
+  expect(screen.getByRole("alert").textContent).toBe("offline")
+  expect(input.disabled).toBe(false)
+  expect(input.value).toBe("Europe")
+  call.mockResolvedValueOnce({ ...decision, status: "resolved" })
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }))
+  expect(screen.queryByTestId("pending-approval-dock")).toBeNull()
+})
+
+it("ignores a late rejection after switching to the next pending gate", async () => {
+  const { stores, call } = setup([decision, permission])
+  const rpc = Promise.withResolvers<DecisionGate>()
+  call.mockReturnValueOnce(rpc.promise)
+  fireEvent.click(screen.getByTestId("approval-deny"))
+  act(() => stores.gate.set(() => [decision]))
+  const input = screen.getByRole("textbox") as HTMLInputElement
+  fireEvent.change(input, { target: { value: "Europe" } })
+  await act(async () => rpc.reject(new Error("stale error")))
+  expect(screen.queryByRole("alert")).toBeNull()
+  expect(input.disabled).toBe(false)
+  expect(input.value).toBe("Europe")
+})
+
+it.each(["removed", "resolved", "cancelled"] as const)(
+  "discards a %s gate's draft while retaining other pending replies",
+  (status) => {
+    const other = { ...decision, id: "other" }
+    const { stores } = setup([decision, other])
+    const input = () => screen.getByRole("textbox") as HTMLInputElement
+    fireEvent.change(input(), { target: { value: "First reply" } })
+    fireEvent.click(screen.getByTestId("approval-next"))
+    fireEvent.change(input(), { target: { value: "Second reply" } })
+    act(() =>
+      stores.gate.set(() =>
+        status === "removed" ? [other] : [{ ...decision, status }, other],
+      ),
+    )
+    act(() => stores.gate.set(() => [decision, other]))
+    expect(input().value).toBe("Second reply")
+    fireEvent.click(screen.getByTestId("approval-next"))
+    expect(input().value).toBe("")
+  },
+)
+
+it("skips blank command fields and preserves the full shell input in the dock", () => {
+  const script = "  echo 'x  y'\nprintf done\n"
+  setup([
+    {
+      ...permission,
+      payload: {
+        command: " ",
+        request: {
+          raw: { toolCall: { rawInput: { cmd: script, cwd: "/repo" } } },
+        },
+      },
+    },
+  ])
+  expect(screen.getByText(script, { normalizer: (text) => text })).toBeTruthy()
+  expect(screen.getByText("Working directory")).toBeTruthy()
+})
+
 it("shows plugin identity and only the scope actually offered by the service", () => {
   const plugin = {
     ...permission,

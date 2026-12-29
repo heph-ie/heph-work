@@ -1,85 +1,8 @@
-import type {
-  AgentProfile,
-  Channel,
-  DecisionGate,
-  DelegatedQuestion,
-  DelegatedTask,
-  Thread,
-  Workspace,
-} from "@heph/protocol"
+import type { AgentProfile, Channel, Thread, Workspace } from "@heph/protocol"
 import type { MainRoute } from "../routes.js"
-
-const ACTIVE_DELEGATION_STATUSES = new Set<DelegatedTask["status"]>([
-  "queued",
-  "starting",
-  "running",
-  "waiting_question",
-])
 
 export function isSubagentThread(thread: Thread): boolean {
   return thread.relationshipToParent === "subagent"
-}
-
-export interface ThreadSubagentSummary {
-  runningCount: number
-  hasNeedsYou: boolean
-}
-
-export function collectDescendantTasks(
-  rootThreadId: string,
-  delegatedTasks: readonly DelegatedTask[],
-): DelegatedTask[] {
-  if (!rootThreadId) return []
-  const children = new Map<string, DelegatedTask[]>()
-  for (const task of delegatedTasks) {
-    const siblings = children.get(task.parentThreadId)
-    if (siblings) siblings.push(task)
-    else children.set(task.parentThreadId, [task])
-  }
-
-  const visited = new Set([rootThreadId])
-  const queue = [rootThreadId]
-  const descendants: DelegatedTask[] = []
-  for (const threadId of queue) {
-    for (const task of children.get(threadId) ?? []) {
-      if (visited.has(task.childThreadId)) continue
-      visited.add(task.childThreadId)
-      queue.push(task.childThreadId)
-      descendants.push(task)
-    }
-  }
-  return descendants
-}
-
-export function threadSubagentSummary(
-  parentThreadId: string,
-  delegatedTasks: readonly DelegatedTask[],
-  gates: readonly DecisionGate[],
-  delegatedQuestions: readonly DelegatedQuestion[],
-): ThreadSubagentSummary {
-  if (!parentThreadId) {
-    return { runningCount: 0, hasNeedsYou: false }
-  }
-  const childTasks = collectDescendantTasks(parentThreadId, delegatedTasks)
-  const childThreadIds = new Set(childTasks.map((task) => task.childThreadId))
-  const runningCount = childTasks.filter((task) =>
-    ACTIVE_DELEGATION_STATUSES.has(task.status),
-  ).length
-  const hasPendingGate = gates.some(
-    (gate) =>
-      gate.status === "pending" &&
-      (gate.threadId === parentThreadId || childThreadIds.has(gate.threadId)),
-  )
-  const hasPendingQuestion = delegatedQuestions.some(
-    (q) =>
-      q.status === "pending" &&
-      (q.parentThreadId === parentThreadId ||
-        childThreadIds.has(q.childThreadId)),
-  )
-  return {
-    runningCount,
-    hasNeedsYou: hasPendingGate || hasPendingQuestion,
-  }
 }
 
 export const PRESET_LABELS: Record<string, string> = {
@@ -170,7 +93,7 @@ export function findWorkspaceChannels(
 }
 
 /** Threads sorted chronologically ascending (`createdAt`). */
-export function sortedChannelThreads(
+function sortedChannelThreads(
   threads: readonly Thread[],
   channelId: string,
 ): Thread[] {
@@ -199,21 +122,6 @@ export function mainRootThreadId(
   mainChannelId: string,
 ): string {
   return pickPrimaryRootThread(threads, mainChannelId)?.id ?? ""
-}
-
-/** Task and fork threads to nest beneath `✦ Main` (excludes root & subagents). */
-export function nestedMainThreads(
-  threads: readonly Thread[],
-  mainChannelId: string,
-): Thread[] {
-  const ordered = sortedChannelThreads(threads, mainChannelId).filter(
-    (th) => !isSubagentThread(th),
-  )
-  if (ordered.length <= 1) {
-    return []
-  }
-  const primaryRoot = pickPrimaryRootThread(ordered, mainChannelId)
-  return ordered.filter((th) => th.id !== primaryRoot?.id)
 }
 
 /**
@@ -253,19 +161,6 @@ export function activeChannelMemberIds(
     agents.filter(isActiveAgent).map((agent) => agent.id),
   )
   return channel.memberAgentIds.filter((id) => activeIds.has(id))
-}
-
-function isMainName(name: string) {
-  return /^(main|general)$/i.test(name)
-}
-
-export function workspacePeerChannels(
-  channels: readonly Channel[],
-  workspaceId: string,
-): Channel[] {
-  return channels
-    .filter((channel) => channel.workspaceId === workspaceId)
-    .sort((a, b) => Number(isMainName(b.name)) - Number(isMainName(a.name)))
 }
 
 export function conversationDisplayTitle(

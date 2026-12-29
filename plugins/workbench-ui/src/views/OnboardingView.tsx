@@ -50,15 +50,8 @@ export function OnboardingView({
   onSkip,
   onComplete: onDone,
 }: OnboardingViewProps) {
-  const {
-    client,
-    stores,
-    t,
-    locale,
-    navigate,
-    preferences,
-    updatePreferences,
-  } = useApp()
+  const { client, stores, t, navigate, preferences, updatePreferences } =
+    useApp()
   const [step, setStep] = useState<1 | 2>(1)
   const [name, setName] = useState("")
   const [rootPath, setRootPath] = useState("")
@@ -108,10 +101,7 @@ export function OnboardingView({
       return { kind: "idle", label: t.statusUnavailable }
     }
     if (probe?.available && probe.channel === "binary") {
-      return {
-        kind: "done",
-        label: locale === "zh-CN" ? "已安装" : "Installed",
-      }
+      return { kind: "done", label: t.installed }
     }
     if (
       probe?.available &&
@@ -183,7 +173,7 @@ export function OnboardingView({
             </span>
           </div>
           <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-            {locale === "zh-CN" ? `${step} / 2` : `Step ${step} of 2`}
+            {t.onboardingStep(step)}
           </span>
         </header>
 

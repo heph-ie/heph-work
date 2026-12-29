@@ -12,8 +12,9 @@ import type { Dictionary } from "../i18n/index.js"
 import { formatDurationMs } from "../lib/format.js"
 import { formatClockTime } from "../lib/preferences.js"
 import { providerText } from "../lib/provider-text.js"
+import { asRecord } from "../lib/record.js"
 import { secretMask } from "../lib/secret-mask.js"
-import { denied, record } from "../lib/turn-event-format.js"
+import { denied } from "../lib/turn-event-format.js"
 import {
   classifyToolIcon,
   type ToolGroup,
@@ -66,7 +67,7 @@ function FileLink({
 
 export function ApprovalChip({ gate }: { gate: DecisionGate }) {
   const { t, preferences } = useApp()
-  const outcome = record(gate.resolution).outcome ?? gate.resolution
+  const outcome = asRecord(gate.resolution).outcome ?? gate.resolution
   const [label, color] =
     gate.status === "cancelled" || outcome === "cancelled"
       ? [t.cancelled, "text-ink-muted"]
@@ -147,12 +148,14 @@ function ExploreRow({
 }
 
 function uniqueTargets(tools: readonly ToolTraceSummary[]) {
-  const targets = new Map<string, { tool: ToolTraceSummary; count: number }>()
-  for (const tool of tools) {
-    const id = tool.query ?? tool.path ?? tool.target ?? tool.id
-    targets.set(id, { tool, count: (targets.get(id)?.count ?? 0) + 1 })
-  }
-  return [...targets.values()]
+  const targets = Map.groupBy(
+    tools,
+    (tool) => tool.query ?? tool.path ?? tool.target ?? tool.id,
+  )
+  return [...targets.values()].map((calls) => ({
+    tool: calls[calls.length - 1],
+    calls,
+  }))
 }
 
 export function exploreSummary(t: Dictionary, group: ToolGroup) {
@@ -171,22 +174,24 @@ export function exploreSummary(t: Dictionary, group: ToolGroup) {
 
 export function ExploreGroup({
   group,
+  gatesByTool,
   scope,
   expanded,
 }: {
   group: ToolGroup
+  gatesByTool: ReadonlyMap<string, readonly DecisionGate[]>
   scope: FileContext
   expanded?: boolean
 }) {
   const { t } = useApp()
   if (group.kind === "single") return null
   const Icon = toolIcons[group.kind]
-  const rows = uniqueTargets(group.tools).map(({ tool, count }) => (
+  const rows = uniqueTargets(group.tools).map(({ tool, calls }) => (
     <ExploreRow
       key={tool.id}
       tool={tool}
-      count={count}
-      gates={[]}
+      count={calls.length}
+      gates={calls.flatMap(({ id }) => gatesByTool.get(id) ?? [])}
       scope={scope}
       live={false}
     />
@@ -255,7 +260,9 @@ function ToolDetails({ tool }: { tool: ToolTraceSummary }) {
         </>
       )}
       {tool.cwd && (
-        <span className="break-all font-mono">cwd · {tool.cwd}</span>
+        <span className="break-all font-mono">
+          {t.workingDirectoryLabel} · {tool.cwd}
+        </span>
       )}
       {output && (
         <>

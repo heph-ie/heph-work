@@ -4,7 +4,7 @@ import type {
   DelegatedTask,
 } from "@heph/protocol"
 import { ArrowUpRight } from "lucide-react"
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import {
@@ -169,7 +169,15 @@ function FocusedApproval({
     a.createdAt.localeCompare(b.createdAt),
   )
   const [focusId, setFocusId] = useState(pending[0].id)
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [drafts, setDrafts] = useState(() => new Map<string, string>())
+  useEffect(() => {
+    setDrafts((current) => {
+      if (!current.size) return current
+      const ids = new Set(gates.map((gate) => gate.id))
+      const kept = [...current].filter(([id]) => ids.has(id))
+      return kept.length === current.size ? current : new Map(kept)
+    })
+  }, [gates])
   const index = Math.max(
     0,
     pending.findIndex((gate) => gate.id === focusId),
@@ -226,9 +234,9 @@ function FocusedApproval({
         worktreePath={location}
         remaining={pending.length}
         onNext={() => setFocusId(pending[(index + 1) % pending.length].id)}
-        draft={drafts[gate.id] ?? ""}
+        draft={drafts.get(gate.id) ?? ""}
         setDraft={(draft) =>
-          setDrafts((current) => ({ ...current, [gate.id]: draft }))
+          setDrafts((current) => new Map(current).set(gate.id, draft))
         }
       />
     </div>
@@ -242,7 +250,6 @@ export function PendingApprovalDock({
   includeDescendants = true,
 }: {
   threadId: string
-  workspaceId?: string
   channelId?: string
   compact?: boolean
   includeDescendants?: boolean

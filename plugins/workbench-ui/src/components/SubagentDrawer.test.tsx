@@ -75,12 +75,17 @@ function Inspector({
     title: first.title,
   }
   return (
-    <ResizableInspector
-      inspector={pluginInspector ? null : (inspector ?? initial)}
-      pluginInspector={pluginInspector}
-      onClose={onClose}
-      onWidthChange={width}
-    />
+    <>
+      <output data-testid="selected-worktree">
+        {inspector?.origin !== "provider" && inspector?.worktreePath}
+      </output>
+      <ResizableInspector
+        inspector={pluginInspector ? null : (inspector ?? initial)}
+        pluginInspector={pluginInspector}
+        onClose={onClose}
+        onWidthChange={width}
+      />
+    </>
   )
 }
 
@@ -123,6 +128,32 @@ function setup() {
 }
 
 const switcher = () => screen.getByTestId("inspector-subagent-switcher")
+
+it("carries the selected sibling's current worktree into the inspector", () => {
+  const { stores } = setup()
+  act(() => {
+    stores.thread.set((threads) =>
+      threads.map((thread) => ({ ...thread, worktreeId: `wt-${thread.id}` })),
+    )
+    stores.worktree.set(() =>
+      ["a", "b"].map((id) => ({
+        id: `wt-${id}`,
+        workspaceId: "ws",
+        repoPath: "/repo",
+        path: `/repo/${id}`,
+        branch: id,
+        status: id === "a" ? "removed" : "active",
+        createdAt,
+      })),
+    )
+  })
+  fireEvent.click(switcher())
+  fireEvent.click(screen.getByRole("menuitem", { name: /Write/ }))
+  expect(screen.getByTestId("selected-worktree").textContent).toBe("/repo/b")
+  fireEvent.click(switcher())
+  fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }))
+  expect(screen.getByTestId("selected-worktree").textContent).toBe("")
+})
 
 it("shows the recorded branch and drops an obsolete remembered selection after detach", () => {
   const { stores } = setup()

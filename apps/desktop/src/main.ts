@@ -32,6 +32,24 @@ const launcher = new DaemonLauncher({
 
 let mainWindow: BrowserWindow | null = null
 
+function isCurrentWindow(win: BrowserWindow) {
+  return win === mainWindow && !win.isDestroyed()
+}
+
+async function loadWorkbench(
+  win: BrowserWindow,
+  { url, token }: { url: string; token: string },
+) {
+  if (!isCurrentWindow(win)) return
+  try {
+    // The preload consumes the credential and removes it from the URL.
+    await win.loadURL(`${url}/?token=${encodeURIComponent(token)}`)
+  } catch (error) {
+    // Closing the window mid-navigation aborts loadURL.
+    if (isCurrentWindow(win)) throw error
+  }
+}
+
 function buildMenu(): void {
   const menu = Menu.buildFromTemplate([
     {
@@ -78,8 +96,7 @@ async function openWindow(): Promise<void> {
     app.quit()
     return
   }
-  const { url, token } = daemon
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 960,
@@ -97,16 +114,21 @@ async function openWindow(): Promise<void> {
       nodeIntegration: false,
     },
   })
-  installBrowserService(mainWindow, launcher.url)
-  mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
-    if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
-      void shell.openExternal(targetUrl)
+  mainWindow = win
+  win.once("closed", () => {
+    if (mainWindow === win) mainWindow = null
+  })
+  installBrowserService(win, launcher.url)
+  win.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    const target = URL.parse(targetUrl)
+    if (target?.protocol === "http:" || target?.protocol === "https:") {
+      void shell.openExternal(target.href).catch(() => {
+        console.warn("Unable to open external link")
+      })
     }
     return { action: "deny" }
   })
-  // The daemon serves the static workbench UI; the token rides the URL
-  // once and is stripped by main.tsx (history.replaceState) after boot.
-  await mainWindow.loadURL(`${url}/?token=${encodeURIComponent(token)}`)
+  await loadWorkbench(win, daemon)
 }
 
 app.whenReady().then(() => {
@@ -118,7 +140,7 @@ app.whenReady().then(() => {
       win.isDestroyed() ||
       event.sender !== win.webContents ||
       event.senderFrame !== win.webContents.mainFrame ||
-      new URL(win.webContents.getURL()).origin !== launcher.url
+      URL.parse(win.webContents.getURL())?.origin !== launcher.url
     ) {
       throw new Error("Unexpected desktop IPC caller")
     }
@@ -139,9 +161,8 @@ app.whenReady().then(() => {
     const notification = new Notification({ title, body, silent })
     notification.once("click", () => {
       if (
-        win !== mainWindow ||
-        win.isDestroyed() ||
-        new URL(win.webContents.getURL()).origin !== launcher.url
+        !isCurrentWindow(win) ||
+        URL.parse(win.webContents.getURL())?.origin !== launcher.url
       )
         return
       if (win.isMinimized()) win.restore()
@@ -168,19 +189,9 @@ app.whenReady().then(() => {
     const win = trustedWindow(event)
     restarting ??= launcher
       .restartDaemon()
-      .then(({ url, token }) => {
-        setTimeout(() => {
-          restarting = undefined
-          if (!win.isDestroyed() && win === mainWindow) {
-            void win
-              .loadURL(`${url}/?token=${encodeURIComponent(token)}`)
-              .catch(console.error)
-          }
-        }, 50)
-      })
-      .catch((error) => {
+      .then((daemon) => loadWorkbench(win, daemon))
+      .finally(() => {
         restarting = undefined
-        throw error
       })
     return restarting
   })

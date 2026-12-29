@@ -12,7 +12,7 @@ import {
 import os from "node:os"
 import path from "node:path"
 import { createHostContext } from "@heph/kernel"
-import { WorktreeSchema } from "@heph/protocol"
+import { ThreadSchema, WorktreeSchema } from "@heph/protocol"
 import { EffectWorkerPool, openStore } from "@heph/store"
 import { afterEach, describe, expect, it } from "vitest"
 import {
@@ -172,6 +172,66 @@ afterEach(() => {
 })
 
 describe("@core/worktree", () => {
+  it("publishes a new thread only with its prepared checkout and source policy", async () => {
+    const { ctx, repo, baseSha, threadId, workspaceId } = await setup()
+    const { store, rpc } = ctx
+    const channelId = store.threads.get(threadId)?.channelId
+    if (!channelId) throw new Error("Missing test channel")
+    const source = store.threads.create({
+      channelId,
+      workspaceId,
+      repoPath: repo,
+      permissionPolicyCeiling: "readonly",
+    })
+    const isolate = (baseRef: string) =>
+      rpc.dispatch("worktree.isolate", {
+        sourceThreadId: source.id,
+        title: "Review",
+        baseRef,
+      })
+    const before = store.threads.listByChannel(channelId)
+    await expect(isolate("f".repeat(40))).rejects.toThrow()
+    expect(store.threads.listByChannel(channelId)).toEqual(before)
+    expect(store.worktrees.list()).toEqual([])
+    const result = (await isolate(baseSha)) as Record<string, unknown>
+    const thread = ThreadSchema.parse(result.thread)
+    const tree = WorktreeSchema.parse(result.worktree)
+    expect(store.threads.get(thread.id)).toMatchObject({
+      channelId,
+      worktreeId: tree.id,
+      repoPath: tree.path,
+      title: "Review",
+      permissionPolicyCeiling: "readonly",
+    })
+    expect(thread.id).not.toBe(source.id)
+    expect(store.threads.get(source.id)?.worktreeId).toBeUndefined()
+    expect((await git(tree.path, ["rev-parse", "HEAD"])).trim()).toBe(baseSha)
+    expect(store.threads.listByChannel(channelId)).toHaveLength(
+      before.length + 1,
+    )
+  })
+
+  it("can isolate a sibling from a managed source independently of its lifetime", async () => {
+    const h = await setup()
+    const { worktree, rpc, store } = h.ctx
+    const source = await worktree.createForThread({ ...h, repoPath: h.repo })
+    const result = (await rpc.dispatch("worktree.isolate", {
+      sourceThreadId: h.threadId,
+      title: "Sibling",
+      baseRef: h.baseSha,
+    })) as Record<string, unknown>
+    const sibling = WorktreeSchema.parse(result.worktree)
+    expect(sibling.repoPath).toBe(realpathSync(h.repo))
+    expect(sibling.path).not.toBe(source.path)
+    expect(store.threads.get(h.threadId)?.worktreeId).toBe(source.id)
+    await worktree.removeWorktree(source.id)
+    expect((await git(sibling.path, ["rev-parse", "HEAD"])).trim()).toBe(
+      h.baseSha,
+    )
+    await worktree.removeWorktree(sibling.id)
+    expect(existsSync(sibling.path)).toBe(false)
+  })
+
   it("probes non-Git workspaces and inspects shared checkout HEAD", async () => {
     const h = await setup()
     const probe = (workspaceId: string) =>

@@ -12,6 +12,7 @@ import { TurnStream } from "../../workbench-ui/src/components/TurnStream.js"
 import { en } from "../../workbench-ui/src/i18n/en.js"
 import { renderMarkdown } from "../../workbench-ui/src/lib/markdown.js"
 import { DaemonRpcClient } from "../../workbench-ui/src/rpc-client.js"
+import { createStore } from "../../workbench-ui/src/stores.js"
 
 const worktreePath = "/repo/worktrees/topic"
 const client = new DaemonRpcClient({
@@ -19,6 +20,7 @@ const client = new DaemonRpcClient({
 })
 const show = vi.fn()
 const stores = {
+  providerEventsByThreadId: createStore(new Map()),
   message: [] as unknown[],
   turn: [] as unknown[],
   worktree: [

@@ -1,1 +1,7 @@
-export const { defineClientPlugin } = globalThis.__HEPH_RUNTIME__.sdk
+export const {
+  bindDesktopControls,
+  decodeWorkspaceFileUri,
+  defineClientPlugin,
+  encodeWorkspaceFileUri,
+  sanitizeComposerMetadata,
+} = globalThis.__HEPH_RUNTIME__.sdk

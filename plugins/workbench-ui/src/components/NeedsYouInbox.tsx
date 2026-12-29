@@ -18,6 +18,8 @@ import { useStore } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { formatRelativeTime } from "../lib/format.js"
 import { isImeCompositionKey } from "../lib/ime.js"
+import { permissionDetails } from "../lib/permission-details.js"
+import { asRecord, firstNonBlank, isRecord } from "../lib/record.js"
 import { submitGate } from "../lib/submit-gate.js"
 import { selectThreadActivity } from "../lib/thread-activity.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
@@ -31,103 +33,20 @@ import { SheetHeader } from "./SheetHeader.js"
 type InboxTab = "open" | "resolved"
 type ContextTab = "context" | "artifacts"
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function firstNonEmptyString(...values: unknown[]): string | undefined {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim().length > 0) {
-      return value
-    }
-  }
-  return undefined
-}
-
-function extractPermissionDetails(gate: DecisionGate): {
-  pluginTool?: boolean
-  allowSessionOption?: boolean
-  command?: string
-  path?: string
-  description?: string
-  extraFields: { key: string; value: string }[]
-} {
-  const payload = isRecord(gate.payload) ? gate.payload : undefined
-  if (gate.kind === "permission" && payload?.source === "plugin_tool") {
-    return {
-      pluginTool: true,
-      allowSessionOption: payload.allowSessionOption === true,
-      description: firstNonEmptyString(payload.detail),
-      extraFields: [],
-    }
-  }
-  const request =
-    payload && isRecord(payload.request) ? payload.request : undefined
-  const raw = request && isRecord(request.raw) ? request.raw : undefined
-  const toolCall = raw && isRecord(raw.toolCall) ? raw.toolCall : undefined
-  const rawInput =
-    toolCall && isRecord(toolCall.rawInput) ? toolCall.rawInput : undefined
-  const locations =
-    toolCall && Array.isArray(toolCall.locations) ? toolCall.locations : []
-  const firstLocation = locations.find(isRecord)
-
-  const command = firstNonEmptyString(
-    payload?.command,
-    payload?.cmd,
-    rawInput?.command,
-    rawInput?.cmd,
-  )
-  const path = firstNonEmptyString(
-    payload?.path,
-    payload?.filePath,
-    payload?.file_path,
-    payload?.cwd,
-    firstLocation?.path,
-    rawInput?.path,
-    rawInput?.filePath,
-    rawInput?.file_path,
-    rawInput?.cwd,
-  )
-  const description = firstNonEmptyString(payload?.description, payload?.reason)
-
-  const omittedKeys = new Set([
-    "command",
-    "cmd",
-    "path",
-    "filePath",
-    "file_path",
-    "cwd",
-    "description",
-    "reason",
-    "request",
-  ])
-  const extraFields = payload
-    ? Object.entries(payload)
-        .filter(
-          ([key, value]) =>
-            !omittedKeys.has(key) &&
-            (typeof value === "string" || typeof value === "number"),
-        )
-        .map(([key, value]) => ({ key, value: String(value) }))
-    : []
-
-  return { command, path, description, extraFields }
-}
-
 function extractQuestionDetails(gate: DecisionGate): {
   question?: string
   context?: string
   options: NormalizedGateOption[]
 } {
-  const payload = isRecord(gate.payload) ? gate.payload : undefined
-  const question = firstNonEmptyString(payload?.question)
+  const payload = asRecord(gate.payload)
+  const question = firstNonBlank(payload.question)
   const context =
-    typeof payload?.context === "string"
+    typeof payload.context === "string"
       ? payload.context.trim() || undefined
-      : payload?.context !== undefined
+      : payload.context !== undefined
         ? JSON.stringify(payload.context, null, 2)
         : undefined
-  const rawOptions = Array.isArray(payload?.options) ? payload.options : []
+  const rawOptions = Array.isArray(payload.options) ? payload.options : []
   const options = rawOptions
     .map((raw) => normalizeGateOption(raw))
     .filter((opt): opt is NormalizedGateOption => opt !== undefined)
@@ -330,7 +249,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     }
     return tabGates.filter((gate) => {
       const meta = getGateMeta(gate)
-      const perm = extractPermissionDetails(gate)
+      const perm = permissionDetails(gate)
       const ques = extractQuestionDetails(gate)
       const haystack = [
         gate.title,
@@ -338,8 +257,9 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         meta.workspace?.name,
         meta.agent.name,
         meta.thread?.title,
-        perm.command,
-        perm.path,
+        perm?.command,
+        perm?.cwd,
+        ...(perm?.resources ?? []),
         ques.question,
       ]
         .filter((part): part is string => typeof part === "string")
@@ -373,8 +293,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     [focused],
   )
   const focusedPermission = useMemo(
-    () =>
-      focused?.kind === "permission" ? extractPermissionDetails(focused) : null,
+    () => focused && permissionDetails(focused),
     [focused],
   )
   const acp = useMemo(
@@ -978,22 +897,39 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                     <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
                       {t.commandLabel}
                     </div>
-                    <code className="block break-all font-mono text-[12.5px] leading-5 text-ink-primary">
+                    <code className="block whitespace-pre-wrap break-all font-mono text-[12.5px] leading-5 text-ink-primary">
                       {focusedPermission.command}
                     </code>
                   </div>
                 ) : null}
-                {focusedPermission.path ? (
+                {focusedPermission.cwd ? (
+                  <div className="rounded-[10px] bg-tray p-3.5 shadow-hairline">
+                    <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
+                      {t.workingDirectoryLabel}
+                    </div>
+                    <code className="block whitespace-pre-wrap break-all font-mono text-[12.5px] leading-5 text-ink-primary">
+                      {focusedPermission.cwd}
+                    </code>
+                  </div>
+                ) : null}
+                {focusedPermission.resources.length ? (
                   <div
                     className="rounded-[10px] bg-tray p-3.5 shadow-hairline"
                     data-testid="needs-you-path"
                   >
                     <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
-                      {t.pathLabel}
+                      {focusedPermission.pluginTool
+                        ? t.approvalResource
+                        : t.pathLabel}
                     </div>
-                    <code className="block break-all font-mono text-[12.5px] leading-5 text-ink-primary">
-                      {focusedPermission.path}
-                    </code>
+                    {focusedPermission.resources.map((path) => (
+                      <code
+                        className="block whitespace-pre-wrap break-all font-mono text-[12.5px] leading-5 text-ink-primary"
+                        key={path}
+                      >
+                        {path}
+                      </code>
+                    ))}
                   </div>
                 ) : null}
                 {focusedPermission.extraFields.length > 0 ? (

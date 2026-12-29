@@ -1,71 +1,29 @@
 import { acpPermissionOptions, type DecisionGate } from "@heph/protocol"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
+import { permissionDetails } from "../lib/permission-details.js"
+import { asRecord, firstNonBlank } from "../lib/record.js"
 import { maskSensitiveConfig } from "../lib/secret-mask.js"
 import { submitGate } from "../lib/submit-gate.js"
 import { Button } from "../primitives/Button.js"
 import { AcpPermissionActions } from "./AcpPermissionActions.js"
 import { QuestionReply } from "./QuestionReply.js"
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
-}
-
-function text(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined
-}
-
 // ask_human_gate accepts { id, label } and the workbench also supports
 // { value, label }. Preserve the original indices, including malformed rows.
 function questionOptions(options: unknown) {
   if (!Array.isArray(options)) return []
   return options.map((option) => {
-    const fields = record(option)
-    const id = text(fields.id)
+    const fields = asRecord(option)
+    const id = firstNonBlank(fields.id)
     return id
       ? {
           ...fields,
-          label: text(fields.label) ?? id,
-          value: text(fields.value) ?? id,
+          label: firstNonBlank(fields.label) ?? id,
+          value: firstNonBlank(fields.value) ?? id,
         }
       : option
   })
-}
-
-function permissionDetails(payload: Record<string, unknown>, title: string) {
-  const request = record(payload.request)
-  const tool = record(record(request.raw).toolCall)
-  const input = record(tool.rawInput)
-  const command = payload.command ?? payload.cmd ?? input.command ?? input.cmd
-  const locations = Array.isArray(tool.locations) ? tool.locations : []
-  const resources = [
-    ...[payload, input].flatMap((source) => [
-      source.path,
-      source.filePath,
-      source.file_path,
-      source.resource,
-      source.url,
-      source.uri,
-    ]),
-    ...locations.map((location) => record(location).path),
-  ]
-    .map(text)
-    .filter((value) => value !== undefined)
-  const requestTitle = text(request.title)
-  return {
-    // Keep argv boundaries and multiline shell syntax intact.
-    command: Array.isArray(command) ? JSON.stringify(command) : text(command),
-    resources: [...new Set(resources)],
-    cwd: text(payload.cwd) ?? text(input.cwd),
-    description:
-      text(payload.description) ??
-      text(payload.reason) ??
-      (requestTitle && !title.endsWith(requestTitle)
-        ? requestTitle
-        : undefined),
-  }
 }
 
 export function ApprovalCard({
@@ -88,32 +46,32 @@ export function ApprovalCard({
   const { client, stores, t } = useApp()
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string>()
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   if (gate.status !== "pending") return null
 
-  const payload = record(gate.payload)
+  const payload = asRecord(gate.payload)
   const question = gate.kind === "question"
   const acp =
     gate.kind === "permission" ? acpPermissionOptions(payload) : undefined
-  const plugin = !question && payload.source === "plugin_tool"
-  const session = plugin && payload.allowSessionOption === true
-  const details =
-    !question && !plugin ? permissionDetails(payload, gate.title) : undefined
-  const resource = plugin
-    ? [text(payload.pluginId), text(payload.toolName)]
-        .filter(Boolean)
-        .join(" · ")
-    : undefined
+  const details = permissionDetails(gate)
+  const plugin = details?.pluginTool
+  const session = details?.allowSessionOption
   const context =
     question && payload.context != null
       ? maskSensitiveConfig(
-          text(payload.context) ?? JSON.stringify(payload.context, null, 2),
+          firstNonBlank(payload.context) ??
+            JSON.stringify(payload.context, null, 2),
         ).masked
       : undefined
   const description = question
-    ? text(payload.question)
-    : plugin
-      ? text(payload.detail)
-      : details?.description
+    ? firstNonBlank(payload.question)
+    : details?.description
   const scope = question
     ? t.approvalQuestion
     : session
@@ -130,12 +88,14 @@ export function ApprovalCard({
     try {
       await submitGate({ client, stores, t }, gate, resolution)
     } catch (cause) {
+      if (!mounted.current) return
       setError(
         cause instanceof Error && cause.message
           ? cause.message
           : t.requestFailed,
       )
-      setSubmitting(false)
+    } finally {
+      if (mounted.current) setSubmitting(false)
     }
   }
 
@@ -186,18 +146,17 @@ export function ApprovalCard({
           )}
           {details?.cwd && (
             <>
-              <dt>cwd</dt>
+              <dt>{t.workingDirectoryLabel}</dt>
               <dd className="whitespace-pre-wrap font-mono">{details.cwd}</dd>
             </>
           )}
-          {resource || details?.resources.length ? (
+          {details?.resources.length ? (
             <>
               <dt>{t.approvalResource}</dt>
               <dd className="whitespace-pre-wrap font-mono">
-                {resource ??
-                  details?.resources.map((path) => (
-                    <div key={path}>{path}</div>
-                  ))}
+                {details.resources.map((path) => (
+                  <div key={path}>{path}</div>
+                ))}
               </dd>
             </>
           ) : null}

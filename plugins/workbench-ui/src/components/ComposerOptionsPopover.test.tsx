@@ -121,8 +121,16 @@ it("shows word label for special effort levels and filters long model lists", ()
   expect(trigger.textContent).toContain("Max")
   fireEvent.click(trigger)
   const search = screen.getByPlaceholderText(en.searchModels)
+  search.focus()
   fireEvent.change(search, { target: { value: "gpt" } })
-  expect(screen.getByTestId("composer-model-option-gpt-5")).toBeTruthy()
+  fireEvent.keyDown(search, { key: "ArrowDown", keyCode: 229 })
+  expect(document.activeElement).toBe(search)
+  fireEvent.keyDown(search, { key: "ArrowDown", isComposing: true })
+  expect(document.activeElement).toBe(search)
+  fireEvent.keyDown(search, { key: "ArrowDown" })
+  expect(document.activeElement).toBe(
+    screen.getByTestId("composer-model-option-gpt-5"),
+  )
   expect(screen.queryByTestId("composer-model-option-opus 4")).toBeNull()
 })
 

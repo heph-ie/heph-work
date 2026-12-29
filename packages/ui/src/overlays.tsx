@@ -24,6 +24,8 @@ export interface DialogProps {
   footer?: ReactNode
   size?: "sm" | "md" | "lg"
   closeLabel?: string
+  /** Controls the close button, Escape and backdrop dismissal. */
+  dismissible?: boolean
   /** Default action when the panel itself has focus. */
   onEnter?: () => void
 }
@@ -43,6 +45,7 @@ function Modal({
   footer,
   size = "md",
   closeLabel = "Close",
+  dismissible = true,
   drawer,
 }: DialogProps & { drawer: boolean }) {
   const titleId = useId()
@@ -68,7 +71,7 @@ function Modal({
       if (panels[panels.length - 1] !== node) return
       if (event.key === "Escape") {
         event.preventDefault()
-        onClose()
+        if (dismissible) onClose()
       } else if (event.key === "Enter" && event.target === node && onEnter) {
         event.preventDefault()
         if (!event.repeat) onEnter()
@@ -97,7 +100,7 @@ function Modal({
     }
     document.addEventListener("keydown", handleKey)
     return () => document.removeEventListener("keydown", handleKey)
-  }, [onClose, onEnter])
+  }, [dismissible, onClose, onEnter])
 
   return createPortal(
     // biome-ignore lint/a11y/noStaticElementInteractions: Backdrop dismissal supplements Escape and the close button.
@@ -106,7 +109,7 @@ function Modal({
       data-testid={drawer ? "drawer-backdrop" : "dialog-backdrop"}
       className={`fixed inset-0 z-50 flex bg-[var(--bg-backdrop)] ${drawer ? "justify-end" : "items-center justify-center p-4"}`}
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose()
+        if (dismissible && event.target === event.currentTarget) onClose()
       }}
     >
       <div
@@ -131,7 +134,12 @@ function Modal({
               </div>
             )}
           </div>
-          <IconButton aria-label={closeLabel} variant="ghost" onClick={onClose}>
+          <IconButton
+            aria-label={closeLabel}
+            variant="ghost"
+            disabled={!dismissible}
+            onClick={onClose}
+          >
             <X size={16} />
           </IconButton>
         </header>

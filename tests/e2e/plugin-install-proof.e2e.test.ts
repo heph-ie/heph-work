@@ -135,6 +135,37 @@ function rpcResponse(page: Page, method: string) {
     .then(async (response) => (await response.json()).result)
 }
 
+test("shipped import map resolves every plugin export to a live host value", async ({
+  page,
+}) => {
+  const invalid = await page.evaluate(async () => {
+    const runtime = Reflect.get(window, "__HEPH_RUNTIME__")
+    const modules = {
+      "@heph/plugin-sdk": "sdk",
+      "@heph/plugin-sdk/client": "sdk",
+      "@heph/ui": "ui",
+      react: "react",
+      "react/jsx-runtime": "jsxRuntime",
+      "react-dom": "reactDOM",
+      "react-dom/client": "reactDOMClient",
+      "lucide-react": "icons",
+    }
+    const missing: string[] = []
+    for (const [id, key] of Object.entries(modules)) {
+      const bridge = await import(id)
+      const host = runtime[key]
+      const names = new Set([...Object.keys(bridge), ...Object.keys(host)])
+      for (const name of names) {
+        if (name.startsWith("__")) continue
+        if (bridge[name] === undefined || bridge[name] !== host[name])
+          missing.push(`${id}.${name}`)
+      }
+    }
+    return missing
+  })
+  expect(invalid).toEqual([])
+})
+
 test("GitHub themes apply and uninstall live", async ({ page }) => {
   const id = "heph.github-vscode-theme"
   const before = pid()

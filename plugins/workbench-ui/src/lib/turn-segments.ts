@@ -1,13 +1,13 @@
 import type { DecisionGate, TurnEvent } from "@heph/protocol"
 import { providerSubagentOf } from "./provider-subagents.js"
 import { providerText } from "./provider-text.js"
+import { asRecord } from "./record.js"
 import {
   approvalToolId,
   classifyToolIcon,
   collectToolCalls,
   describeTool,
   extractThinkingText,
-  record,
   type SummarizedToolCall,
   type ToolTraceSummary,
   toolCardPayload,
@@ -129,7 +129,7 @@ export function projectTurnSegments(
   }
 
   for (const event of ordered) {
-    const p = record(event.payload)
+    const p = asRecord(event.payload)
     const author = p.agentProfileId ?? p.speakerId ?? p.authorId
     const timestamp = Date.parse(event.createdAt)
     if (timestamp >= times[nextCut]) {
@@ -163,7 +163,7 @@ export function projectTurnSegments(
           (isolated.has(previous.id) || isolated.has(event.id)) &&
           (tool ||
             event.kind === "thinking" ||
-            record(previous.payload).toolCallId !== p.toolCallId)
+            asRecord(previous.payload).toolCallId !== p.toolCallId)
         ) {
           flushActivity(false, event.createdAt)
         }
