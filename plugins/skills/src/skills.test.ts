@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -12,6 +13,10 @@ import {
   type HostContext,
   type RpcMethodSpec,
 } from "@heph/kernel"
+import type {
+  AgentToolCallerContext,
+  AgentToolSpec,
+} from "@heph/plugin-sdk/host"
 import { expect, it, vi } from "vitest"
 import manifest from "../heph-plugin.json" with { type: "json" }
 import skills from "./index.js"
@@ -42,7 +47,10 @@ it("lists user and thread skills through the RPC sandbox", async ({
   const dispatch = vi.fn().mockResolvedValue({ rootPath })
   const register = vi.fn<(spec: RpcMethodSpec) => void>()
   const ctx = createSandboxedHostContext(
-    { rpc: { register, dispatch } } as unknown as HostContext,
+    {
+      rpc: { register, dispatch },
+      agentTools: { register: vi.fn() },
+    } as unknown as HostContext,
     { pluginId: manifest.id, permissions: new Set(manifest.permissions) },
   )
   expect(ctx).not.toHaveProperty("store")
@@ -74,4 +82,110 @@ it("keeps the host independent of daemon and store", () => {
       /@heph\/(store|daemon)\b/,
     )
   }
+})
+
+it("scopes agent discovery and bounded reads to registered skills in the calling thread", async ({
+  onTestFinished,
+}) => {
+  const home = mkdtempSync(join(tmpdir(), "skills-tools-"))
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  })
+  vi.stubEnv("HOME", home)
+  const project = join(home, "project")
+  const other = join(home, "project-other")
+  function install(root: string, folder: string, content: string) {
+    const dir = join(root, ".agents", "skills", folder)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "SKILL.md"), content)
+    return dir
+  }
+  const limit = 24 * 1024
+  install(home, "Global", "g".repeat(limit))
+  install(home, "Local", "shadowed")
+  const header = "---\nname: Local\ndescription: Sample\n---\n"
+  const prefix = header.padEnd(limit - 1, "x")
+  install(project, "folder", `${prefix}界`)
+  install(project, "invalid", "---\nname: ../bad\n---\n")
+  const foreign = install(other, "Foreign", "private")
+  symlinkSync(foreign, join(project, ".agents", "skills", "linked"), "junction")
+  const dispatch = vi.fn().mockResolvedValue({ rootPath: project })
+  const tools = new Map<string, AgentToolSpec>()
+  await skills(
+    createSandboxedHostContext(
+      {
+        rpc: { register: vi.fn(), dispatch },
+        agentTools: {
+          register(spec: AgentToolSpec) {
+            tools.set(spec.name, spec)
+          },
+        },
+      } as unknown as HostContext,
+      { pluginId: manifest.id, permissions: new Set(manifest.permissions) },
+    ),
+  )
+  const caller: AgentToolCallerContext = {
+    workspaceId: "w",
+    threadId: "t",
+    channelId: "c",
+    agentProfileId: "a",
+    permissionPolicy: "readonly",
+    isSubagent: true,
+    signal: new AbortController().signal,
+  }
+  const list = tools.get("skills_list")
+  const read = tools.get("skills_read")
+  if (!list || !read) throw new Error("Missing agent tools")
+  for (const tool of [list, read]) {
+    expect(tool).toMatchObject({
+      risk: "read",
+      roleScope: "all",
+      inputJsonSchema: { additionalProperties: false },
+    })
+    expect(() =>
+      tool.parseInput?.({ name: "Local", workspaceId: "other" }),
+    ).toThrow()
+  }
+  const global = { name: "Global", description: "", scope: "global" }
+  const local = { name: "Local", description: "Sample", scope: "workspace" }
+  expect(await list.handler({}, caller)).toEqual({
+    _untrustedData: true,
+    skills: [global, local],
+  })
+  expect(dispatch).toHaveBeenCalledWith("workspace.resolveRoot", {
+    workspaceId: "w",
+    threadId: "t",
+  })
+  const fetch = (name: string) => read.handler({ name }, caller)
+  expect(await fetch("local")).toEqual({
+    _untrustedData: true,
+    ...local,
+    content: prefix,
+    truncated: true,
+  })
+  expect(await fetch("Global")).toEqual({
+    _untrustedData: true,
+    ...global,
+    content: "g".repeat(limit),
+    truncated: false,
+  })
+  for (const invalid of ["Foreign", "linked", "folder"]) {
+    await expect(fetch(invalid)).rejects.toThrow("Skill not found")
+  }
+  for (const name of [
+    "",
+    ".",
+    "..",
+    "../bad",
+    "..\\bad",
+    foreign,
+    "a/b",
+    "a\0b",
+  ]) {
+    expect(() => read.parseInput?.({ name })).toThrow()
+    await expect(fetch(name)).rejects.toThrow()
+  }
+  dispatch.mockRejectedValueOnce(new Error("invalid thread"))
+  await expect(fetch("Local")).rejects.toThrow("invalid thread")
 })

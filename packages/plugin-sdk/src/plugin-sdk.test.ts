@@ -3,6 +3,7 @@ import { z } from "zod"
 import jsonSchema from "../schemas/heph-plugin.v1.schema.json" with {
   type: "json",
 }
+import { bindDesktopControls, type DesktopControlBridge } from "./client.js"
 import {
   type AgentToolSpec,
   ALLOWED_THEME_CSS_TOKENS,
@@ -373,6 +374,13 @@ it("accepts desktop browser permissions and exposes optional client services", (
   expectTypeOf<DesktopBrowserService["mount"]>().returns.toEqualTypeOf<
     Promise<DesktopBrowserView>
   >()
+  expectTypeOf<
+    Parameters<NonNullable<DesktopBrowserView["type"]>>[0]
+  >().toExtend<{
+    generation: string
+    ref: string
+    text: string
+  }>()
   expectTypeOf<DesktopBrowserView["pickElement"]>().returns.toEqualTypeOf<
     Promise<ElementSelection | null>
   >()
@@ -412,4 +420,32 @@ it("accepts desktop browser permissions and exposes optional client services", (
     submit?: boolean
     target?: { workspaceId: string; threadId?: string }
   }>()
+})
+
+it("binds controls only to a browser with explicit control permission", async () => {
+  const bridge = {
+    async click(id, { ref }) {
+      return { ok: id === "view" && ref === "2" }
+    },
+  } as DesktopControlBridge
+  const base = ["desktop.browser", "desktop.browser.inspect"]
+  expect(bindDesktopControls(bridge, "view", base)).toEqual({})
+  expect(
+    bindDesktopControls(bridge, "view", ["desktop.browser.control"]),
+  ).toEqual({})
+  const allowed = bindDesktopControls(bridge, "view", [
+    ...base,
+    "desktop.browser.control",
+  ])
+  expect(Object.keys(allowed)).toEqual([
+    "snapshot",
+    "consoleMessages",
+    "screenshot",
+    "click",
+    "type",
+    "pressKey",
+  ])
+  expect(await allowed.click?.({ ref: "2", generation: "g" })).toEqual({
+    ok: true,
+  })
 })

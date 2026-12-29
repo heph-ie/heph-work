@@ -12,6 +12,7 @@ import {
   type WebContents,
   WebContentsView,
 } from "electron"
+import { browserControl } from "./browser-control.js"
 import { requestProfileMigration } from "./browser-cookie-migration.js"
 
 export interface MountOptions {
@@ -266,6 +267,10 @@ function createView(
   let status: "mounting" | "ready" | "crashed" | "disposed" = "mounting"
   let crashedReason: string | undefined
   let navigationGeneration = 0
+  const control = browserControl(
+    wc,
+    () => status === "ready" && allowed(wc.getURL(), daemonUrl),
+  )
   const publish = () => {
     if (status === "disposed" || win.isDestroyed() || wc.isDestroyed()) return
     win.webContents.send("heph:browser-state", id, {
@@ -285,6 +290,7 @@ function createView(
   wc.on("did-start-navigation", (event) => {
     if (!event.isMainFrame || status === "disposed") return
     navigationGeneration++
+    control.reset()
     pick.cancel()
     status = "mounting"
     crashedReason = undefined
@@ -293,6 +299,7 @@ function createView(
   wc.on("render-process-gone", (_event, details) => {
     if (status === "disposed") return
     navigationGeneration++
+    control.reset()
     status = "crashed"
     crashedReason = details.reason
     pick.rendererGone()
@@ -311,7 +318,13 @@ function createView(
   view.setVisible(false)
   win.contentView.addChildView(view)
   return {
-    navigate(url: string) {
+    control,
+    navigate(url: string, expectedOrigin?: string) {
+      if (
+        expectedOrigin !== undefined &&
+        control.check(expectedOrigin) !== new URL(url).origin
+      )
+        throw new Error("browser_cross_origin_blocked")
       if (!allowed(url, daemonUrl)) throw new Error("Forbidden browser URL")
       return wc.loadURL(new URL(url).href)
     },
@@ -355,6 +368,7 @@ function createView(
       view.setVisible(true)
     },
     dispose() {
+      control.reset()
       status = "disposed"
       pick.cancel()
       if (!win.isDestroyed()) win.contentView.removeChildView(view)
@@ -428,7 +442,19 @@ export function installBrowserService(win: BrowserWindow, origin: string) {
       const view = getView(id)
       switch (action) {
         case "navigate":
-          return view.navigate(arg)
+          return typeof arg === "string"
+            ? view.navigate(arg)
+            : view.navigate(arg.url, arg.expectedOrigin)
+        case "snapshot":
+          return view.control.snapshot(arg)
+        case "consoleMessages":
+          return view.control.consoleMessages(arg)
+        case "screenshot":
+          return view.control.screenshot(arg)
+        case "click":
+        case "type":
+        case "pressKey":
+          return view.control.action({ ...arg, kind: action })
         case "back":
           return view.back()
         case "forward":

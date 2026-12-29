@@ -100,6 +100,45 @@ function setup(origin = "http://localhost:1234") {
 }
 
 describe("browser service", () => {
+  it("enforces the shared origin in the main process and resets on navigation", async () => {
+    const { wc, id, invoke } = setup()
+    const expectedOrigin = wc.getURL()
+    wc.emit("did-navigate")
+    expect(() =>
+      invoke("navigate", id, { url: "https://other.test", expectedOrigin }),
+    ).toThrow("browser_cross_origin_blocked")
+    expect(() =>
+      invoke("navigate", id, {
+        url: "https://other.test",
+        expectedOrigin: "https://other.test",
+      }),
+    ).toThrow("browser_cross_origin_blocked")
+    expect(wc.loadURL).not.toHaveBeenCalled()
+    invoke("navigate", id, { url: `${expectedOrigin}/next`, expectedOrigin })
+    expect(wc.loadURL).toHaveBeenCalledWith(`${expectedOrigin}/next`)
+    wc.emit("console-message", {
+      level: "error",
+      frame: wc.mainFrame,
+      message: "Uncaught error",
+    })
+    expect(
+      invoke("consoleMessages", id, { expectedOrigin }).messages,
+    ).toHaveLength(1)
+    wc.emit("did-start-navigation", { isMainFrame: true })
+    await expect(invoke("screenshot", id, { expectedOrigin })).rejects.toThrow(
+      "browser_unavailable",
+    )
+    wc.emit("did-navigate")
+    expect(invoke("consoleMessages", id, { expectedOrigin }).messages).toEqual(
+      [],
+    )
+    for (const action of ["click", "type", "pressKey"])
+      expect(await invoke(action, id, { generation: "old" })).toEqual({
+        ok: false,
+        error: "browser_stale_ref",
+      })
+  })
+
   it("strips credentials, query and fragment from picked URLs", () => {
     const source = readFileSync(
       new URL("./browser-guest.cts", import.meta.url),

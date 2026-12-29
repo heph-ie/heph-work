@@ -1,6 +1,7 @@
-import { open, readdir, stat } from "node:fs/promises"
+import { constants } from "node:fs"
+import { lstat, open, readdir, realpath } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join, relative, sep } from "node:path"
 import { parse } from "yaml"
 import { z } from "zod/v4"
 
@@ -14,19 +15,53 @@ export interface InstalledSkill {
 export interface ListSkillsOptions {
   workspaceRoot?: string
   homeDir?: string
+  canonicalPaths?: boolean
   /** Optional override list of skill root directories for testing. */
   extraRoots?: Array<{ dir: string; source: "workspace" | "user" }>
 }
 
-async function readHeader(path: string) {
-  const file = await open(path, "r")
+function inside(root: string, path: string) {
+  const rel = relative(root, path)
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)
+}
+
+async function readPrefix(path: string, limit: number) {
+  const file = await open(
+    path,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  )
   try {
-    const buffer = Buffer.allocUnsafe(8192)
-    const { bytesRead } = await file.read(buffer)
-    return buffer.toString("utf8", 0, bytesRead)
+    if (!(await file.stat()).isFile() || (await realpath(path)) !== path)
+      throw new Error("Invalid skill file")
+    const buffer = Buffer.allocUnsafe(limit + 1)
+    let count = 0
+    while (count < buffer.length) {
+      const { bytesRead } = await file.read(
+        buffer,
+        count,
+        buffer.length - count,
+      )
+      if (!bytesRead) break
+      count += bytesRead
+    }
+    const truncated = count > limit
+    // Streaming leaves an incomplete final code point out of a clipped prefix.
+    const content = new TextDecoder("utf-8", { fatal: true }).decode(
+      buffer.subarray(0, Math.min(count, limit)),
+      { stream: truncated },
+    )
+    return { content, truncated }
   } finally {
     await file.close()
   }
+}
+
+export function readSkillContent(skill: InstalledSkill) {
+  return readPrefix(skill.path, 24 * 1024).catch(() => {
+    throw new Error("Unable to read skill")
+  })
 }
 
 const frontmatter = z.object({
@@ -53,7 +88,10 @@ export async function listInstalledSkills(
 ): Promise<InstalledSkill[]> {
   const home = opts.homeDir ?? homedir()
   const roots: NonNullable<ListSkillsOptions["extraRoots"]> = []
-  if (opts.workspaceRoot) {
+  const workspace = opts.workspaceRoot
+    ? await realpath(opts.workspaceRoot).catch(() => undefined)
+    : undefined
+  if (workspace && opts.workspaceRoot) {
     for (const provider of [".agents", ".claude"]) {
       roots.push({
         dir: join(opts.workspaceRoot, provider, "skills"),
@@ -81,9 +119,12 @@ export async function listInstalledSkills(
     for (const folder of children) {
       try {
         const child = join(dir, folder)
-        const path = join(child, "SKILL.md")
-        if (!(await stat(path)).isFile()) continue
-        const fields = metadata(await readHeader(path))
+        const path = join(await realpath(child), "SKILL.md")
+        // Workspace checkouts can contain links to other projects or private files.
+        if (source === "workspace" && workspace && !inside(workspace, path))
+          continue
+        if (!(await lstat(path)).isFile()) continue
+        const fields = metadata((await readPrefix(path, 8192)).content)
         const name = fields.name || folder
         const key = name.toLowerCase()
         if (
@@ -95,7 +136,7 @@ export async function listInstalledSkills(
           name,
           description: Array.from(fields.description).slice(0, 160).join(""),
           source,
-          path,
+          path: opts.canonicalPaths ? path : join(child, "SKILL.md"),
         })
       } catch {
         // Ignore unreadable entries and broken symlinks.

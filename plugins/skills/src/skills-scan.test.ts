@@ -8,7 +8,7 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, expect, it } from "vitest"
-import { listInstalledSkills } from "./skills-scan.js"
+import { listInstalledSkills, readSkillContent } from "./skills-scan.js"
 
 let homeDir: string
 beforeEach(() => {
@@ -82,4 +82,16 @@ it("scans asynchronously and parses bounded YAML blocks and escapes", async () =
     ["c", 'a "quote"'],
     ["d", ""],
   ])
+})
+
+it("rejects a skill replaced by a file symlink after discovery without leaking paths", async () => {
+  const path = install(join(homeDir, ".agents/skills/example"), "name: Example")
+  const [skill] = await listInstalledSkills({ homeDir, canonicalPaths: true })
+  const secret = install(join(homeDir, "other"), "name: Secret")
+  rmSync(path)
+  symlinkSync(secret, path, "file")
+  await expect(readSkillContent(skill)).rejects.toThrow(
+    /^Unable to read skill$/,
+  )
+  expect(await listInstalledSkills({ homeDir })).toEqual([])
 })

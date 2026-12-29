@@ -11,5 +11,5 @@
   "host": "dist/host.js",
   "client": "dist/client.js",
   "styles": ["dist/client.css"],
-  "permissions": ["rpc", "storage", "gates", "ui"]
+  "permissions": ["rpc", "storage", "gates", "ui", "agentTools"]
 }

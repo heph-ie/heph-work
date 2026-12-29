@@ -13,6 +13,7 @@ import {
   type Turn,
 } from "@heph/protocol"
 import { z } from "zod"
+import { registerAutomationTools } from "./agent-tools.js"
 import { launch, workspaceRoot } from "./launch.js"
 import { nextRun, precheck } from "./schedule.js"
 
@@ -54,9 +55,13 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     ctx.storage.writeJson(key, next)
     actions = next
   }
-  async function get(id: string) {
+  async function get(id: string, workspaceId?: string) {
     const item = await call<Automation | null>("automations.store.get", { id })
-    if (!item) throw new Error("Automation not found")
+    if (
+      !item ||
+      (workspaceId !== undefined && item.workspaceId !== workspaceId)
+    )
+      throw new Error("Automation not found")
     return item
   }
   function arm(item: Automation) {
@@ -253,7 +258,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     }
     return { ...arm(item), action: actionFor(item.id) }
   }
-  rpc("automations.create", async (input) => {
+  async function create(input: unknown) {
     const { action, ...fields } = withAction.parse(input)
     const data = AutomationCreateSchema.parse(fields)
     return save(
@@ -263,19 +268,20 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       }),
       action,
     )
-  })
-  rpc("automations.update", (input) =>
+  }
+  rpc("automations.create", create)
+  const edit = (input: unknown, workspaceId?: string) =>
     serial(async () => {
       const { id, patch } = byId.extend({ patch: withAction }).parse(input)
       const { action, ...fields } = patch
       const data = AutomationPatchSchema.parse(fields)
-      const nextRunAt = nextRun({ ...(await get(id)), ...data })
+      const nextRunAt = nextRun({ ...(await get(id, workspaceId)), ...data })
       return save(
         await update(id, { ...data, nextRunAt: nextRunAt ?? null }),
         action,
       )
-    }),
-  )
+    })
+  rpc("automations.update", (input) => edit(input))
   rpc("automations.delete", (input) =>
     serial(async () => {
       const { id } = byId.parse(input)
@@ -285,9 +291,18 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       return deleted
     }),
   )
-  rpc("automations.runNow", async (input) =>
-    run(await get(byId.parse(input).id), "manual"),
-  )
+  const runNow = async (id: string, workspaceId?: string) =>
+    run(await get(id, workspaceId), "manual")
+  rpc("automations.runNow", (input) => runNow(byId.parse(input).id))
+  registerAutomationTools(ctx, {
+    list: (workspaceId) =>
+      call<Automation[]>("automations.store.list", { workspaceId }),
+    get,
+    create,
+    toggle: (id, enabled, workspaceId) =>
+      edit({ id, patch: { enabled } }, workspaceId),
+    runNow,
+  })
   // The current kernel forwards only gate events. Also recover terminal turns
   // after daemon restarts and when an event was missed.
   async function reconcile() {

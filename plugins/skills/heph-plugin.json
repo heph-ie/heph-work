@@ -9,5 +9,5 @@
   "kind": "host",
   "apiVersion": 1,
   "host": "dist/index.js",
-  "permissions": ["rpc"]
+  "permissions": ["rpc", "agentTools"]
 }

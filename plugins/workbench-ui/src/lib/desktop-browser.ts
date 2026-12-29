@@ -5,17 +5,19 @@ import type {
   ElementSelection,
   PickElementOptions,
 } from "@heph/plugin-sdk/client"
+import {
+  bindDesktopControls,
+  type DesktopControlBridge,
+} from "@heph/plugin-sdk/client"
 
 type Bounds = { x: number; y: number; width: number; height: number }
 export interface BrowserBridge
-  extends Pick<
-    DesktopBrowserService,
-    "requestProfileMigration" | "clearProfile"
-  > {
+  extends DesktopControlBridge,
+    Pick<DesktopBrowserService, "requestProfileMigration" | "clearProfile"> {
   mount(
     options?: Parameters<DesktopBrowserService["mount"]>[1],
   ): Promise<string>
-  navigate(id: string, url: string): Promise<void>
+  navigate(id: string, url: string, expectedOrigin?: string): Promise<void>
   back(id: string): Promise<void>
   forward(id: string): Promise<void>
   reload(id: string): Promise<void>
@@ -119,6 +121,7 @@ export function desktopServices(
   bridge: BrowserBridge | undefined,
   canInspect: boolean,
   onDispose: (cleanup: () => void) => void,
+  permissions?: readonly string[],
 ): { readonly browser: DesktopBrowserService } | undefined {
   if (!bridge) return
   const views = new Set<DesktopBrowserView>()
@@ -143,7 +146,8 @@ export function desktopServices(
         )
         const subscriptions = new Set<() => void>()
         const view: DesktopBrowserView = {
-          navigate: (url) => bridge.navigate(id, url),
+          ...bindDesktopControls(bridge, id, permissions),
+          navigate: (...args) => bridge.navigate(id, ...args),
           back: () => bridge.back(id),
           forward: () => bridge.forward(id),
           reload: () => bridge.reload(id),

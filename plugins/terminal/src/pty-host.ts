@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto"
 import { EOL } from "node:os"
+import { stripVTControlCharacters } from "node:util"
 import ptyModule from "@lydell/node-pty"
 
 export interface PtyHandle {
   ptyId: string
   threadId?: string
+  workspaceId?: string
   cwd: string
   pid: number
 }
@@ -19,6 +21,8 @@ interface PtyEntry {
   ringBytes: number
   listeners: Set<(chunk: string, exited?: boolean) => void>
   expiry?: NodeJS.Timeout
+  exitCode?: number
+  ringTrimmed?: boolean
   exited: boolean
 }
 
@@ -29,7 +33,7 @@ export interface PtyProcess {
   kill(): void
   readonly pid: number
   onData(listener: (data: string) => void): void
-  onExit(listener: (code: number) => void): void
+  onExit(listener: (code: number | { exitCode: number }) => void): void
 }
 
 /**
@@ -67,6 +71,7 @@ export class PtyHost {
   openShellPty(opts: {
     shell?: string
     threadId?: string
+    workspaceId?: string
     cwd: string
     cols: number
     rows: number
@@ -85,6 +90,7 @@ export class PtyHost {
     const handle: PtyHandle = {
       ptyId: `pty_${randomUUID().slice(0, 8)}`,
       threadId: opts.threadId,
+      workspaceId: opts.workspaceId,
       cwd: opts.cwd,
       pid: term.pid,
     }
@@ -104,8 +110,9 @@ export class PtyHost {
         listener(data)
       }
     })
-    term.onExit(() => {
+    term.onExit((code) => {
       if (entry.exited) return
+      entry.exitCode = typeof code === "number" ? code : code.exitCode
       // Allow a late attach to replay the final output for 30 seconds.
       entry.expiry = setTimeout(() => {
         if (this.entries.get(handle.ptyId) === entry)
@@ -129,6 +136,7 @@ export class PtyHost {
     entry.ring.push(chunk)
     entry.ringBytes += chunk.length
     while (entry.ringBytes > SCROLLBACK_BYTES) {
+      entry.ringTrimmed = true
       const oldest = entry.ring[0]
       let trim = Math.min(oldest.length, entry.ringBytes - SCROLLBACK_BYTES)
       // Skip continuation bytes if the byte budget cuts through a code point.
@@ -148,6 +156,40 @@ export class PtyHost {
     const entry = this.entries.get(ptyId)
     if (!entry) throw new Error(`unknown pty "${ptyId}"`)
     return Buffer.concat(entry.ring).toString("utf8")
+  }
+
+  listRetained() {
+    return [...this.entries.values()].map(({ handle, exited, exitCode }) => ({
+      ...handle,
+      exited,
+      exitCode,
+    }))
+  }
+
+  readScrollback(
+    ptyId: string,
+    opts: { maxLines?: number; stripAnsi?: boolean } = {},
+  ) {
+    const entry = this.entries.get(ptyId)
+    if (!entry) throw new Error(`unknown pty "${ptyId}"`)
+    const { cwd, threadId } = entry.handle
+    const raw = this.replayScrollback(ptyId)
+    const text = opts.stripAnsi === false ? raw : stripVTControlCharacters(raw)
+    const maxLines = Math.min(400, Math.max(1, opts.maxLines ?? 120))
+    // A final newline terminates the last line without adding an empty one.
+    const lines = text.split(/(?<=\n)/)
+    const bytes = Buffer.from(lines.slice(-maxLines).join(""))
+    let start = Math.max(0, bytes.length - 16 * 1024)
+    while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+    return {
+      ptyId,
+      cwd,
+      threadId,
+      exited: entry.exited,
+      exitCode: entry.exitCode,
+      output: bytes.toString("utf8", start),
+      truncated: !!entry.ringTrimmed || lines.length > maxLines || start > 0,
+    }
   }
 
   /** Replays the scrollback then streams live output. Returns detach. */

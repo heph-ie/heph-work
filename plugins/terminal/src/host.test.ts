@@ -1,7 +1,15 @@
 import { once } from "node:events"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs"
 import { createServer } from "node:http"
 import os from "node:os"
-import type { HephHostContext, RpcMethodSpec } from "@heph/plugin-sdk/host"
+import { join } from "node:path"
+import type {
+  AgentToolCallerContext,
+  AgentToolSpec,
+  HephHostContext,
+  RpcMethodSpec,
+} from "@heph/plugin-sdk/host"
+import ptyModule from "@lydell/node-pty"
 import { expect, it, vi } from "vitest"
 import { WebSocket } from "ws"
 import hostPlugin from "./host.js"
@@ -50,6 +58,7 @@ it("notifies live and late PTY subscribers and expires exited handles", () => {
       late = vi.fn()
     host.attach(ptyId, live)
     exit(0)
+    expect(host.readScrollback(ptyId).exitCode).toBe(0)
     exit(0)
     expect(host.list()).toEqual([])
     host.attach(ptyId, late)
@@ -87,14 +96,23 @@ function mount(permissions: string[]) {
       server.on("upgrade", spec.handler)
     },
   }
-  const dispose = hostPlugin({ rpc, http } as HephHostContext)
-  return { rpc, server, dispose }
+  const tools = new Map<string, AgentToolSpec>()
+  const agentTools = {
+    register(spec: AgentToolSpec) {
+      if (!permissions.includes("agentTools"))
+        throw new Error("missing agentTools")
+      tools.set(spec.name, spec)
+    },
+  }
+  const dispose = hostPlugin({ rpc, http, agentTools } as HephHostContext)
+  return { rpc, server, dispose, tools }
 }
 
-it("requires only rpc and ws to open, reattach and dispose shells", async () => {
+it("requires rpc, ws and agentTools to register the terminal plugin", async () => {
   expect(() => mount(["rpc"])).toThrow("missing ws")
   expect(() => mount(["ws"])).toThrow("missing rpc")
-  const { rpc, server, dispose } = mount(["rpc", "ws"])
+  expect(() => mount(["rpc", "ws"])).toThrow("missing agentTools")
+  const { rpc, server, dispose } = mount(["rpc", "ws", "agentTools"])
   const open = async () =>
     (await rpc.dispatch("pty.open", {
       shell: "/bin/sh",
@@ -185,4 +203,107 @@ it("isolates broken listeners and keeps a valid UTF-8 tail after oversized write
   expect(host.replayScrollback(ptyId)).toBe(tail)
   emit("yz")
   expect(host.replayScrollback(ptyId)).toBe(`${tail.slice(1)}yz`)
+  emit("中".repeat(6000))
+  expect(host.readScrollback(ptyId)).toMatchObject({
+    output: "中".repeat(Math.floor(16384 / 3)),
+    truncated: true,
+  })
+  emit(`\n${"x\n".repeat(401)}`)
+  expect(host.readScrollback(ptyId).output).toBe("x\n".repeat(120))
+  expect(host.readScrollback(ptyId, { maxLines: 500 }).output).toBe(
+    "x\n".repeat(400),
+  )
+})
+
+it("limits terminal reads to explicit ownership or canonical workspace and active worktree paths", async ({
+  onTestFinished,
+}) => {
+  const base = mkdtempSync(join(os.tmpdir(), "terminal-scope-"))
+  onTestFinished(() => rmSync(base, { recursive: true, force: true }))
+  const [root, outside, tree, inactive] = [
+    "project",
+    "project-other",
+    "tree",
+    "inactive",
+  ].map((name) => join(base, name))
+  for (const path of [root, outside, tree, inactive]) mkdirSync(path)
+  const outsideLink = join(root, "link")
+  symlinkSync(outside, outsideLink)
+  const onData = vi.fn(),
+    onExit = vi.fn()
+  const spawn = vi.spyOn(ptyModule, "spawn").mockReturnValue({
+    pid: 1,
+    kill: vi.fn(),
+    onData,
+    onExit,
+  } as unknown as ReturnType<typeof ptyModule.spawn>)
+  onTestFinished(() => spawn.mockRestore())
+  const { tools, rpc, dispose } = mount(["rpc", "ws", "agentTools"])
+  onTestFinished(() => dispose())
+  rpc.register({
+    method: "workspace.resolveRoot",
+    handler: () => ({ rootPath: root }),
+  })
+  rpc.register({
+    method: "worktree.listByWorkspace",
+    handler: () => [
+      { path: tree, status: "active" },
+      { path: inactive, status: "removed" },
+    ],
+  })
+  const open = async (cwd: string, workspaceId?: string) =>
+    (await rpc.dispatch("pty.open", {
+      cwd,
+      workspaceId,
+      cols: 80,
+      rows: 24,
+    })) as PtyHandle
+  const tagged = await open(outside, "ws")
+  onData.mock.calls[0][0]("old\r\n\x1b[31")
+  onData.mock.calls[0][0]("mred\x1b[0m\r\n")
+  onExit.mock.calls[0][0]({ exitCode: 17 })
+  const main = await open(root),
+    active = await open(tree)
+  const foreign = [
+    await open(outside, "other"),
+    await open(outsideLink),
+    await open(inactive),
+  ]
+  expect([...tools.keys()]).toEqual(["terminal_list", "terminal_read"])
+  for (const tool of tools.values())
+    expect(tool).toMatchObject({ risk: "read", roleScope: "all" })
+  const caller = { workspaceId: "ws" } as AgentToolCallerContext
+  const list = tools.get("terminal_list")
+  const read = tools.get("terminal_read")
+  if (!list || !read) throw new Error("missing tools")
+  await expect(
+    list.handler({}, { ...caller, workspaceId: "" }),
+  ).rejects.toThrow(/workspace/)
+  expect(await list.handler({}, caller)).toEqual([
+    expect.objectContaining({
+      ptyId: tagged.ptyId,
+      exitCode: 17,
+      exited: true,
+    }),
+    expect.objectContaining({ ptyId: main.ptyId }),
+    expect.objectContaining({ ptyId: active.ptyId }),
+  ])
+  for (const { ptyId } of foreign)
+    await expect(read.handler({ ptyId }, caller)).rejects.toThrow(/Unknown/)
+  const { ptyId } = tagged
+  expect(read.parseInput?.({ ptyId })).toEqual({
+    ptyId,
+    maxLines: 120,
+    stripAnsi: true,
+  })
+  expect(() => read.parseInput?.({ ptyId, maxLines: 401 })).toThrow()
+  expect(await read.handler({ ptyId, maxLines: 1 }, caller)).toMatchObject({
+    _untrustedData: true,
+    output: "red\r\n",
+    truncated: true,
+    exitCode: 17,
+  })
+  expect(await read.handler({ ptyId, stripAnsi: false }, caller)).toMatchObject(
+    { output: "old\r\n\x1b[31mred\x1b[0m\r\n", truncated: false },
+  )
 })

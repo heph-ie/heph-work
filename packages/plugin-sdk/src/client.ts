@@ -417,8 +417,102 @@ export interface ProfileMigrationResult {
   importedCount?: number
 }
 
-export interface DesktopBrowserView extends BrowserLifecycle {
-  navigate(url: string): Promise<void>
+/** Pin agent requests to the origin at which the user granted consent. */
+interface BrowserControlOptions {
+  expectedOrigin?: string
+}
+
+interface BrowserTarget extends BrowserControlOptions {
+  ref: string
+  generation: string
+}
+
+type BrowserActionResult = { ok: boolean; error?: string }
+
+export interface DesktopBrowserControl {
+  snapshot(options?: BrowserControlOptions & { maxChars?: number }): Promise<{
+    generation: string
+    url: string
+    title: string
+    tree: string
+    truncated: boolean
+  }>
+  consoleMessages(
+    options?: BrowserControlOptions & {
+      limit?: number
+      minLevel?: "debug" | "log" | "info" | "warn" | "error"
+      since?: number
+    },
+  ): Promise<{
+    messages: Array<{
+      seq: number
+      level: string
+      text: string
+      url?: string
+      line?: number
+      timestamp: number
+    }>
+    nextSince: number
+  }>
+  screenshot(options?: BrowserControlOptions & { maxWidth?: number }): Promise<{
+    pngBase64: string
+    width: number
+    height: number
+  }>
+  click(
+    options: BrowserTarget & {
+      button?: "left" | "right"
+      doubleClick?: boolean
+    },
+  ): Promise<BrowserActionResult>
+  type(
+    options: BrowserTarget & {
+      text: string
+      submit?: boolean
+    },
+  ): Promise<BrowserActionResult>
+  pressKey(
+    options: BrowserControlOptions & {
+      generation: string
+      key: string
+      ref?: string
+    },
+  ): Promise<BrowserActionResult>
+}
+
+export type DesktopControlBridge = {
+  [K in keyof DesktopBrowserControl]: (
+    id: string,
+    ...args: Parameters<DesktopBrowserControl[K]>
+  ) => ReturnType<DesktopBrowserControl[K]>
+}
+
+/** Bind the trusted preload bridge to one view without exposing its id. */
+export function bindDesktopControls(
+  bridge: DesktopControlBridge,
+  id: string,
+  permissions: readonly string[] = [],
+): Partial<DesktopBrowserControl> {
+  if (
+    !permissions.includes("desktop.browser") ||
+    !permissions.includes("desktop.browser.control")
+  )
+    return {}
+  return {
+    snapshot: (options) => bridge.snapshot(id, options),
+    consoleMessages: (options) => bridge.consoleMessages(id, options),
+    screenshot: (options) => bridge.screenshot(id, options),
+    click: (options) => bridge.click(id, options),
+    type: (options) => bridge.type(id, options),
+    pressKey: (options) => bridge.pressKey(id, options),
+  }
+}
+
+/** Control methods are available only with desktop.browser.control. */
+export interface DesktopBrowserView
+  extends BrowserLifecycle,
+    Partial<DesktopBrowserControl> {
+  navigate(url: string, expectedOrigin?: string): Promise<void>
   back(): Promise<void>
   forward(): Promise<void>
   reload(): Promise<void>

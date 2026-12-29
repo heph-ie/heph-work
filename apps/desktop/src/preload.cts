@@ -49,7 +49,19 @@ electron.contextBridge.exposeInMainWorld("hephDesktop", {
       migrationSupported: false,
       mount: (options?: import("./browser-service.js").MountOptions) =>
         invoke("mount", "", options),
-      navigate: (id: string, url: string) => invoke("navigate", id, url),
+      navigate: (id: string, url: string, expectedOrigin?: string) =>
+        invoke("navigate", id, { url, expectedOrigin }),
+      snapshot: (id: string, options?: unknown) =>
+        invoke("snapshot", id, options),
+      consoleMessages: (id: string, options?: unknown) =>
+        invoke("consoleMessages", id, options),
+      screenshot: (id: string, options?: unknown) =>
+        invoke("screenshot", id, options),
+      click: (id: string, options?: unknown) => invoke("click", id, options),
+      type: (id: string, options?: unknown) => invoke("type", id, options),
+      pressKey: (id: string, options?: unknown) =>
+        invoke("pressKey", id, options),
+
       back: (id: string) => invoke("back", id),
       forward: (id: string) => invoke("forward", id),
       reload: (id: string) => invoke("reload", id),

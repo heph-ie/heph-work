@@ -11,11 +11,17 @@ it("leaves desktop undefined in web clients", () => {
   expect(desktopServices(undefined, false, vi.fn())).toBeUndefined()
 })
 
-function setup() {
+function setup(permissions?: readonly string[]) {
   const unsubscribe = vi.fn()
   const bridge = {
     mount: vi.fn(async () => "view"),
     navigate: vi.fn(),
+    snapshot: vi.fn(),
+    consoleMessages: vi.fn(),
+    screenshot: vi.fn(),
+    click: vi.fn(),
+    type: vi.fn(),
+    pressKey: vi.fn(),
     back: vi.fn(),
     forward: vi.fn(),
     reload: vi.fn(),
@@ -38,7 +44,7 @@ function setup() {
     })),
   } satisfies BrowserBridge
   const cleanup = vi.fn<(dispose: () => void) => void>()
-  const desktop = desktopServices(bridge, true, cleanup)
+  const desktop = desktopServices(bridge, true, cleanup, permissions)
   if (!desktop) throw Error("expected desktop")
   return {
     bridge,
@@ -85,7 +91,16 @@ it("syncs native bounds, visibility, subscriptions and PNG selections", async ()
   document.body.append(container)
   let rect = new DOMRect(10, 15, 80, 90)
   container.getBoundingClientRect = () => rect
+  const granted = setup(["desktop.browser", "desktop.browser.control"])
+  const controlled = await granted.browser.mount(container)
+  await controlled.snapshot?.({ maxChars: 128 })
+  expect(granted.bridge.snapshot).toHaveBeenCalledWith("view", {
+    maxChars: 128,
+  })
+  granted.dispose()
+  disconnect.mockClear()
   const view = await browser.mount(container, { persistent: false })
+  expect(view.snapshot).toBeUndefined()
   expect(bridge.mount).toHaveBeenCalledWith({ persistent: false })
   await view.clearCookies?.()
   expect(bridge.clearCookies).toHaveBeenCalledWith("view")

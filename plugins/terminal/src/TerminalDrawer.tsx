@@ -31,11 +31,13 @@ export function TerminalDrawer({
   active,
   visible,
   threadId,
+  workspaceId,
   cwd,
 }: {
   ctx: HephClientContext
   snapshot: ReadonlyWorkbenchSnapshot
   active: boolean
+  workspaceId?: string
   visible: boolean
   threadId: string
   cwd: string
@@ -106,6 +108,7 @@ export function TerminalDrawer({
         const { terminalShell } = preferencesRef.current
         const handle = await ctx.rpc.call<{ ptyId: string }>("pty.open", {
           threadId,
+          workspaceId,
           ...(terminalShell ? { shell: terminalShell } : {}),
           cwd,
           cols: Math.max(20, Math.floor(container.clientWidth / 8)),
@@ -183,7 +186,7 @@ export function TerminalDrawer({
       terminalRef.current = null
       fitAddonRef.current = null
     }
-  }, [ctx, cwd, threadId, attempt])
+  }, [ctx, cwd, threadId, workspaceId, attempt])
 
   useEffect(() => {
     if (!(active && visible)) {

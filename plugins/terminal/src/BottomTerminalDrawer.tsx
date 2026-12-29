@@ -27,19 +27,23 @@ export const labels = {
     main: "主线程",
   },
 }
-type Target = { threadId: string; cwd: string; title: string }
+type Target = {
+  workspaceId?: string
+  threadId: string
+  cwd: string
+  title: string
+}
 type Tab = Target & { id: string }
 
 export function terminalTarget(s: ReadonlyWorkbenchSnapshot): Target | null {
   const thread = s.activeThread
   if (!thread) return null
   const channel = s.channels.find((c) => c.id === thread.channelId)
+  const workspaceId = channel?.workspaceId ?? s.activeWorkspaceId ?? undefined
   const cwd =
     s.activeWorktreePath ??
     thread.repoPath ??
-    s.workspaces.find(
-      (w) => w.id === (channel?.workspaceId ?? s.activeWorkspaceId),
-    )?.rootPath
+    s.workspaces.find((w) => w.id === workspaceId)?.rootPath
   if (!cwd) return null
   const main = labels[s.locale].main
   let title = thread.title
@@ -48,7 +52,7 @@ export function terminalTarget(s: ReadonlyWorkbenchSnapshot): Target | null {
       s.agents.find((a) => a.id === channel.leadAgentId)?.name ?? channel.name
   else if (!title || title.toLowerCase() === "main" || title === main)
     title = channel?.name.trim() || main
-  return { threadId: thread.id, cwd, title }
+  return { workspaceId, threadId: thread.id, cwd, title }
 }
 export function formatTerminalPath(cwd: string): string {
   const path = cwd.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")
@@ -180,6 +184,7 @@ export function BottomTerminalDrawer({
           active={tab === active}
           cwd={tab.cwd}
           threadId={tab.threadId}
+          workspaceId={tab.workspaceId}
           visible={visible}
         />
       ))}

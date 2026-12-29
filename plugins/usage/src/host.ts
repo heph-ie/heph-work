@@ -9,17 +9,43 @@ import {
   utcDay,
 } from "./pricing.js"
 
+const ranges = ["7d", "30d", "90d", "all"] as const
 const query = z
   .object({
-    range: z.enum(["7d", "30d", "90d", "all"]).default("30d"),
+    range: z.enum(ranges).default("30d"),
     workspaceId: z.string().min(1).optional(),
   })
   .strict()
+const toolQuery = query.omit({ workspaceId: true })
+
 function descending(a: { totalTokens: number }, b: { totalTokens: number }) {
   return b.totalTokens - a.totalTokens
 }
-async function summary(ctx: HephHostContext, raw: unknown) {
-  const { range, workspaceId } = query.parse(raw)
+
+function rankings(
+  result: UsageAggregateResult,
+  costs: ReturnType<typeof rollUpCosts>,
+) {
+  return {
+    byAgent: result.byAgent
+      .map((row) => ({
+        ...row,
+        estimatedCostUsd: costs.agents.get(row.providerId) ?? 0,
+      }))
+      .sort(descending),
+    byModel: result.byModel
+      .map((row) => ({
+        ...row,
+        estimatedCostUsd: costs.models.get(row.modelId) ?? 0,
+      }))
+      .sort(descending),
+  }
+}
+
+function usageWindow(
+  ctx: HephHostContext,
+  { range, workspaceId }: z.infer<typeof query>,
+) {
   const now = new Date()
   const today = utcDay(now)
   const start =
@@ -32,6 +58,13 @@ async function summary(ctx: HephHostContext, raw: unknown) {
       ...(from === undefined ? {} : { sinceIso: new Date(from).toISOString() }),
     }) as Promise<UsageAggregateResult>
   }
+  return { now, today, start, aggregate }
+}
+
+async function summary(ctx: HephHostContext, raw: unknown) {
+  const args = query.parse(raw)
+  const { range } = args
+  const { now, today, start, aggregate } = usageWindow(ctx, args)
   const result = await aggregate(start)
   const history =
     range === "7d" || range === "30d"
@@ -74,18 +107,7 @@ async function summary(ctx: HephHostContext, raw: unknown) {
         estimatedCostUsd: costs.projects.get(row.workspaceId) ?? 0,
       }))
       .sort(descending),
-    byAgent: result.byAgent
-      .map((row) => ({
-        ...row,
-        estimatedCostUsd: costs.agents.get(row.providerId) ?? 0,
-      }))
-      .sort(descending),
-    byModel: result.byModel
-      .map((row) => ({
-        ...row,
-        estimatedCostUsd: costs.models.get(row.modelId) ?? 0,
-      }))
-      .sort(descending),
+    ...rankings(result, costs),
     topThreads: [...result.topThreads].sort(descending),
   }
 }
@@ -94,5 +116,41 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   ctx.rpc.register({
     method: "usage.summary",
     handler: (raw) => summary(ctx, raw),
+  })
+  ctx.agentTools.register({
+    name: "usage_summary",
+    description:
+      "Summarize this workspace's turns, token usage and estimated USD costs by agent and model over UTC calendar days.",
+    risk: "read",
+    roleScope: "lead",
+    inputJsonSchema: {
+      type: "object",
+      properties: {
+        range: {
+          type: "string",
+          enum: ranges,
+          default: "30d",
+        },
+      },
+      additionalProperties: false,
+    },
+    parseInput: (raw) => toolQuery.parse(raw),
+    async handler(raw, caller) {
+      const { range } = toolQuery.parse(raw)
+      const workspaceId = z.string().min(1).parse(caller.workspaceId)
+      const { start, aggregate } = usageWindow(ctx, { range, workspaceId })
+      const result = await aggregate(start)
+      const costs = rollUpCosts(result.costBuckets)
+      const { turnCount, inputTokens, outputTokens, totalTokens } =
+        result.totals
+      return {
+        turns: turnCount,
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        estimatedCostUsd: costs.total,
+        ...rankings(result, costs),
+      }
+    },
   })
 })

@@ -57,6 +57,7 @@ it("retains tabs through Settings and closes each PTY on removal or unmount", as
     activeThread: thread,
     activeThreadId: thread.id,
     activeChannelId: "room",
+    activeWorkspaceId: "ws",
     activeWorktreePath: "/checkout",
     locale: "en",
     channels: [],
@@ -117,6 +118,7 @@ it("retains tabs through Settings and closes each PTY on removal or unmount", as
       "pty.open",
       expect.objectContaining({
         threadId: "older",
+        workspaceId: "ws",
         cwd: "/checkout",
         shell: "/bin/sh",
       }),
@@ -187,6 +189,7 @@ it("uses the selected DM agent and workspace when a checkout is unavailable", ()
   } as unknown as ReadonlyWorkbenchSnapshot
   expect(terminalTarget(snapshot)).toEqual({
     title: "Reviewer",
+    workspaceId: "ws",
     threadId: "older",
     cwd: "/project",
   })

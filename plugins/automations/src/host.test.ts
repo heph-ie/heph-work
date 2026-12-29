@@ -1,4 +1,6 @@
 import type {
+  AgentToolCallerContext,
+  AgentToolSpec,
   GateHook,
   HephHostContext,
   RpcMethodSpec,
@@ -87,7 +89,11 @@ async function setup(available = true, stored: Record<string, string> = {}) {
       }
     },
   )
+  const tools = new Map<string, AgentToolSpec>()
   const close = await host({
+    agentTools: {
+      register: (spec: AgentToolSpec) => tools.set(spec.name, spec),
+    },
     rpc: {
       dispatch,
       has: (method: string) => available && method === "todos.create",
@@ -108,6 +114,12 @@ async function setup(available = true, stored: Record<string, string> = {}) {
   const emit = (threadId: unknown, type: string, status?: string) =>
     hook({ type, payload: { turn: { threadId, status } } } as StoreDomainEvent)
   return {
+    tools,
+    findTool(name: string) {
+      const tool = tools.get(name)
+      if (!tool) throw new Error(name)
+      return tool
+    },
     createTodo,
     call,
     emit,
@@ -329,4 +341,181 @@ it("disarms an enqueue schedule if its action cannot be saved", async () => {
   await vi.advanceTimersByTimeAsync(1000)
   expect(runs).toHaveLength(0)
   expect(items[0].enabled).toBe(false)
+})
+
+const caller: AgentToolCallerContext = {
+  workspaceId: "w",
+  channelId: "c",
+  threadId: "t",
+  agentProfileId: "a",
+  permissionPolicy: "ask",
+  isSubagent: false,
+  signal: new AbortController().signal,
+}
+const request = {
+  name: "Triage",
+  agentProfileId: "reviewer",
+  prompt: "Find bugs",
+  isolation: "worktree",
+  scheduleKind: "cron",
+  cronExpression: "15 2 * * *",
+  timezone: "UTC",
+  precheckCommand: "echo secret",
+}
+
+it("exposes only lead automation tools and previews a scoped cron creation", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-12-01T01:00:00Z"))
+  const { tools, findTool, items, call } = await setup()
+  expect(
+    [...tools.values()].map(({ name, risk, roleScope }) => [
+      name,
+      risk,
+      roleScope,
+    ]),
+  ).toEqual([
+    ["automation_list", "read", "lead"],
+    ["automation_create", "confirm", "lead"],
+    ["automation_toggle", "confirm", "lead"],
+    ["automation_run_now", "confirm", "lead"],
+  ])
+  for (const tool of tools.values()) {
+    expect(tool.inputJsonSchema.type).toBe("object")
+    expect(() => tool.parseInput?.({ workspaceId: "other" })).toThrow()
+  }
+  const create = findTool("automation_create")
+  expect(() =>
+    create.parseInput?.({ ...request, workspaceId: "other" }),
+  ).toThrow()
+  expect(() =>
+    create.parseInput?.({ ...request, cronExpression: undefined }),
+  ).toThrow()
+  const parsed = create.parseInput?.(request)
+  const preview = await create.confirmSummary?.(parsed, caller)
+  expect(preview?.title).toContain("Triage")
+  for (const field of [
+    "15 2 * * *",
+    "UTC",
+    "2026-12-01T02:15:00.000Z",
+    "reviewer",
+    "worktree",
+    "Find bugs",
+    "echo secret",
+  ])
+    expect(preview?.detail).toContain(field)
+  expect(items).toHaveLength(0)
+  const result = await create.handler(parsed, caller)
+  expect(items[0]).toMatchObject({
+    workspaceId: "w",
+    cronExpr: request.cronExpression,
+    precheckCmd: request.precheckCommand,
+    enabled: true,
+  })
+  await call("automations.create", { ...automation, workspaceId: "other" })
+  const rows = await findTool("automation_list").handler({}, caller)
+  expect(rows).toEqual([result])
+  expect(rows).toEqual([
+    {
+      id: items[0].id,
+      name: "Triage",
+      scheduleKind: "cron",
+      cronExpression: request.cronExpression,
+      intervalMinutes: null,
+      enabled: true,
+      lastStatus: null,
+      nextRunAt: "2026-12-01T02:15:00.000Z",
+      agentProfileId: "reviewer",
+      isolation: "worktree",
+    },
+  ])
+})
+
+it("checks workspace for both confirmation and execution even if approval is skipped", async () => {
+  const { findTool, call, items, runs } = await setup()
+  const { id } = await call("automations.create", {
+    ...automation,
+    workspaceId: "other",
+  })
+  for (const [name, input] of [
+    ["automation_toggle", { id, enabled: false }],
+    ["automation_run_now", { id }],
+  ] as const) {
+    const tool = findTool(name)
+    await expect(tool.confirmSummary?.(input, caller)).rejects.toThrow(
+      "Automation not found",
+    )
+    await expect(tool.handler(input, caller)).rejects.toThrow(
+      "Automation not found",
+    )
+  }
+  expect(items[0].enabled).toBe(true)
+  expect(runs).toHaveLength(0)
+})
+
+it("names the target and state before toggling and running manually", async () => {
+  const { findTool, call, items, runs } = await setup()
+  const { id } = await call("automations.create", automation)
+  const toggle = findTool("automation_toggle")
+  for (const enabled of [false, true]) {
+    const input = { id, enabled }
+    expect(await toggle.confirmSummary?.(input, caller)).toEqual({
+      title: `${enabled ? "Enable" : "Disable"} automation “Triage”`,
+    })
+    expect(items[0].enabled).toBe(!enabled)
+    expect(await toggle.handler(input, caller)).toMatchObject({ id, enabled })
+    expect(items[0].enabled).toBe(enabled)
+  }
+  const run = findTool("automation_run_now")
+  expect(await run.confirmSummary?.({ id }, caller)).toEqual({
+    title: "Run automation “Triage” now",
+  })
+  expect(runs).toHaveLength(0)
+  expect(await run.handler({ id }, caller)).toMatchObject({
+    automationId: id,
+    trigger: "manual",
+    workspaceId: "w",
+  })
+  expect(runs).toHaveLength(1)
+})
+
+it("rejects missing caller scope before reading an automation", async () => {
+  const { findTool, call, dispatch } = await setup()
+  const { id } = await call("automations.create", automation)
+  const run = findTool("automation_run_now")
+  dispatch.mockClear()
+  const invalid = { ...caller, workspaceId: "" }
+  await expect(run.confirmSummary?.({ id }, invalid)).rejects.toThrow()
+  expect(() => run.handler({ id }, invalid)).toThrow()
+  expect(dispatch).not.toHaveBeenCalled()
+})
+
+it("uses exact UTC cron steps for aligned intervals and rejects uneven intervals", async () => {
+  const { findTool } = await setup()
+  const create = findTool("automation_create")
+  const interval = {
+    ...request,
+    cronExpression: undefined,
+    scheduleKind: "interval",
+    timezone: undefined,
+  }
+  for (const minutes of [0, 7, 90, 1500]) {
+    expect(() =>
+      create.parseInput?.({ ...interval, intervalMinutes: minutes }),
+    ).toThrow()
+  }
+  for (const [intervalMinutes, cronExpression] of [
+    [15, "*/15 * * * *"],
+    [120, "0 */2 * * *"],
+    [1440, "0 0 * * *"],
+  ] as const) {
+    const input = { ...interval, intervalMinutes }
+    const preview = await create.confirmSummary?.(input, caller)
+    expect(preview?.detail).toContain(cronExpression)
+    expect(preview?.detail).toContain(`every ${intervalMinutes} minutes`)
+    expect(await create.handler(input, caller)).toMatchObject({
+      intervalMinutes,
+      cronExpression,
+      scheduleKind: "cron",
+    })
+  }
 })

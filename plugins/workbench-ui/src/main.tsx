@@ -212,8 +212,11 @@ export async function loadClientPlugins(
             const context: sdk.HephClientContext = {
               ...services,
               desktop: canBrowse
-                ? desktopServices(browserBridge, canInspect, (cleanup) =>
-                    ctx.effect(() => cleanup),
+                ? desktopServices(
+                    browserBridge,
+                    canInspect,
+                    (cleanup) => ctx.effect(() => cleanup),
+                    entry.permissions,
                   )
                 : undefined,
               inspector: scoped(inspector),
