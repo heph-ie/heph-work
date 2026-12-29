@@ -144,6 +144,23 @@ function drawer() {
 }
 const click = (name: string) =>
   fireEvent.click(screen.getByRole("button", { name }))
+it("shows older daemon diffs with discard disabled when reviews are missing", async () => {
+  const rpc = {
+    call: (method: string, params?: unknown) =>
+      method === "worktree.diff"
+        ? Promise.resolve({ diff })
+        : call(method, params),
+  }
+  Object.assign(ctx, { rpc })
+  drawer()
+  await screen.findByText("topic")
+  expect(
+    screen.getByLabelText("Discard changes a.ts").hasAttribute("disabled"),
+  ).toBe(true)
+  await waitFor(() => expect(renderedDiff()?.textContent).toContain("added"), {
+    timeout: 4000,
+  })
+})
 it("reviews changes with totals, untracked files and a single expand toggle", async () => {
   setup(
     { untracked: ["new.ts", "large.ts"] },

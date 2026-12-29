@@ -1,3 +1,4 @@
+import type { ExplicitDelegationTarget } from "@heph/protocol"
 import { type Editor, Node } from "@tiptap/core"
 import type { Node as DocNode } from "@tiptap/pm/model"
 import {
@@ -20,7 +21,7 @@ import { isImeCompositionKey } from "../lib/ime.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 
 export interface ChipAttrs {
-  kind: "agent" | "file" | "command"
+  kind: "agent" | "engine" | "file" | "command"
   source?: "agent" | "skill" | "mcp" | "plugin"
   id: string
   label: string
@@ -35,6 +36,8 @@ function Chip({ node, selected }: NodeViewProps) {
   return (
     <NodeViewWrapper
       as="span"
+      data-chip-kind={kind}
+      data-chip-id={node.attrs.id}
       className="inline-flex align-baseline mx-0.5 select-none"
       style={{ outline: selected ? "1px solid var(--accent-bg)" : undefined }}
     >
@@ -52,7 +55,7 @@ function Chip({ node, selected }: NodeViewProps) {
           )}
           /{label}
         </span>
-      ) : kind === "agent" ? (
+      ) : kind === "agent" || kind === "engine" ? (
         <span className="inline-flex items-center gap-1 rounded-[5px] bg-accent-soft px-1.5 py-[1px] text-[13px] font-medium text-accent-text shadow-[inset_0_0_0_0.5px_rgba(104,103,137,0.28)]">
           <AgentIcon agentId={providerId ?? label} size="12" />@{label}
         </span>
@@ -151,7 +154,35 @@ function setText(editor: Editor, text: string, append = false) {
     .run()
 }
 
+export interface ComposerMentions {
+  mentionedAgentIds?: string[]
+  delegationTargets?: ExplicitDelegationTarget[]
+}
+
+function readMentions(
+  doc: DocNode,
+  members: readonly string[],
+): ComposerMentions {
+  const ids = new Set<string>()
+  const targets = new Map<string, ExplicitDelegationTarget>()
+  doc.descendants((node) => {
+    if (node.type.name !== "mentionChip") return
+    const { kind, id, label } = node.attrs as ChipAttrs
+    if (kind === "agent") {
+      if (members.includes(id)) ids.add(id)
+      else targets.set(`agent:${id}`, { kind, agentProfileId: id, label })
+    } else if (kind === "engine") {
+      targets.set(`engine:${id}`, { kind, providerId: id, label })
+    }
+  })
+  return {
+    ...(ids.size ? { mentionedAgentIds: [...ids] } : {}),
+    ...(targets.size ? { delegationTargets: [...targets.values()] } : {}),
+  }
+}
+
 export interface RichComposerHandle {
+  getMentions(members: readonly string[]): ComposerMentions
   getText(): string
   setText(text: string): void
   appendText(text: string): void
@@ -170,7 +201,7 @@ interface Props {
   onChange(text: string, before: string): void
   onKeyDown(event: KeyboardEvent): void
   onPaste(files: File[]): void
-  onFilesChange(ids: Set<string>): void
+  onChipsChange(ids: Set<string>, hasMentions: boolean): void
 }
 
 export function RichComposerEditor({ ref, ...props }: Props) {
@@ -214,11 +245,14 @@ export function RichComposerEditor({ ref, ...props }: Props) {
       if (transaction.docChanged) {
         setEmpty(editor.isEmpty)
         const ids = new Set<string>()
+        let hasMentions = false
         doc.descendants((node) => {
-          if (node.type.name === "mentionChip" && node.attrs.artifactId)
-            ids.add(node.attrs.artifactId)
+          if (node.type.name !== "mentionChip") return
+          if (node.attrs.artifactId) ids.add(node.attrs.artifactId)
+          if (node.attrs.kind === "agent" || node.attrs.kind === "engine")
+            hasMentions = true
         })
-        latest.current.onFilesChange(ids)
+        latest.current.onChipsChange(ids, hasMentions)
       }
       latest.current.onChange(
         serializeDoc(doc),
@@ -291,6 +325,8 @@ export function RichComposerEditor({ ref, ...props }: Props) {
       editor.view.focus()
     }
     return {
+      getMentions: (members) =>
+        editor ? readMentions(editor.state.doc, members) : {},
       getText: () => (editor ? serializeDoc(editor.state.doc) : ""),
       getTextBeforeCaret: () =>
         editor

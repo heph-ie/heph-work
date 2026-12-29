@@ -11,15 +11,13 @@ import {
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 /**
  * Pure-Node Electron shell launcher (BF-4: no `electron` import here so
  * root `pnpm test` runs headless). Spawns `heph-workd` as a *detached*
- * background process, reattaches to an already-healthy daemon, and —
- * crucially — never kills the daemon when the Electron window closes
- * or reloads (Red Line #5): teardown happens only via explicit
- * `stopDaemon()` (test cleanup / tray quit).
+ * background process. Minimizing and reloading leave it running. App
+ * quit waits for the verified local daemon to release its home lock.
  */
 
 export interface DaemonLauncherOptions {
@@ -36,6 +34,7 @@ export interface DaemonLauncherOptions {
 }
 
 interface DaemonIdentity {
+  buildFingerprint?: string
   pid: number
   daemonInstanceId: string
 }
@@ -221,6 +220,16 @@ function buildDaemonEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env
 }
 
+// The packaged daemon lives alongside Resources/app, outside its module
+// search path. Load the same dependency-free helper as the server.
+export async function expectedFingerprint(
+  entry = resolveDaemonEntry(),
+): Promise<string> {
+  const helper = path.join(path.dirname(entry), "runtime-fingerprint.js")
+  const { runtimeFingerprint } = await import(pathToFileURL(helper).href)
+  return runtimeFingerprint(entry)
+}
+
 async function delay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -231,6 +240,7 @@ export class DaemonLauncher {
   > &
     Pick<DaemonLauncherOptions, "profilesDir" | "daemonEntry">
   readonly #fetch: typeof fetch
+  #managedBuild?: string
   #state: AttachmentState = "idle"
   #attaching?: Promise<DaemonAttachResult>
   #stopping?: Promise<void>
@@ -295,7 +305,11 @@ export class DaemonLauncher {
       typeof daemonInstanceId === "string" &&
       daemonInstanceId.length > 0
     ) {
-      return { pid, daemonInstanceId }
+      return {
+        pid,
+        daemonInstanceId,
+        buildFingerprint: health.buildFingerprint,
+      }
     }
   }
 
@@ -322,6 +336,16 @@ export class DaemonLauncher {
     this.#transition(mode)
     try {
       const result = await this.#connect(mode)
+      // A build may be replaced during startup. Keep our own child eligible
+      // for cleanup even if we subsequently refuse to show its UI.
+      if (!result.reattached) this.#managedBuild = result.buildFingerprint
+      const expected = await expectedFingerprint(this.#opts.daemonEntry)
+      if (result.buildFingerprint !== expected) {
+        throw new Error(
+          `Daemon version mismatch (PID ${result.pid}). Finish any running tasks, quit the previous Heph Work daemon, then reopen this app.`,
+        )
+      }
+      this.#managedBuild = expected
       const { url, pid, daemonInstanceId } = result
       this.#writeState({ url, port: this.#opts.port, pid, daemonInstanceId })
       this.#transition("attached")
@@ -393,6 +417,7 @@ export class DaemonLauncher {
   async #stopVerified(): Promise<void> {
     const state = this.#readState()
     if (
+      !this.#managedBuild ||
       state?.url !== this.url ||
       state.port !== this.#opts.port ||
       state.pid === process.pid ||
@@ -402,11 +427,26 @@ export class DaemonLauncher {
       return
 
     const token = this.#token()
+    const ownsLock = () => {
+      try {
+        const lock = JSON.parse(
+          readFileSync(path.join(this.#opts.homeDir, "daemon.lock"), "utf8"),
+        )
+        return (
+          lock.pid === state.pid &&
+          lock.daemonInstanceId === state.daemonInstanceId
+        )
+      } catch {
+        return false
+      }
+    }
     const sameOwner = async () => {
       const live = await this.#health(token)
       return (
         live?.daemonInstanceId === state.daemonInstanceId &&
-        live.pid === state.pid
+        live.pid === state.pid &&
+        live.buildFingerprint === this.#managedBuild &&
+        ownsLock()
       )
     }
     if (!(await sameOwner())) return
@@ -418,7 +458,7 @@ export class DaemonLauncher {
     const deadline = Date.now() + 10_000
     while (Date.now() < deadline) {
       await delay(POLL_INTERVAL_MS)
-      if (!(await sameOwner())) {
+      if (!ownsLock()) {
         if (this.#readState()?.daemonInstanceId === state.daemonInstanceId) {
           rmSync(statePath(this.#opts.homeDir), { force: true })
         }

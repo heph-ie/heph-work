@@ -2,6 +2,17 @@ import type { Dictionary } from "./zh-CN.js"
 
 /** English UI copy (v1 bilingual: zh-CN + en only). */
 export const en: Dictionary = {
+  desktopClose: {
+    title: "Close Heph Work?",
+    description:
+      "Minimizing keeps the daemon and tasks running in the background. Quitting stops the local daemon.",
+    active: "Agent tasks are currently running.",
+    remember: "Remember my choice",
+    minimize: "Minimize to background",
+    quit: "Quit app",
+    preference: "When closing window",
+    ask: "Ask every time",
+  },
   gitDelivery: {
     unifiedView: "Unified view",
     splitView: "Split view",
@@ -234,6 +245,9 @@ export const en: Dictionary = {
   themeSystem: "System",
   themeLight: "Light",
   themeDark: "Dark",
+  mentionMembers: "In this conversation",
+  mentionGlobalAgents: "Global Agents",
+  mentionEngines: "CLI Engines",
   composerPlaceholder: "Ask anything · @ to mention, / for commands",
   emptyThread: "Pick a conversation to start",
   emptyChannel: "Pick a channel to collaborate",

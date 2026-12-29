@@ -1,4 +1,5 @@
 import type { ComposerContextInput } from "@heph/plugin-sdk/client"
+import { isAgentAvailable } from "@heph/protocol"
 import {
   ArrowUp,
   Eye,
@@ -29,7 +30,6 @@ import {
   type AccessLevel,
   readDefaultAccessLevel,
 } from "../lib/permissions.js"
-import { isActiveAgent } from "../lib/project-helpers.js"
 import {
   dispatchInsertComposerQuote,
   HEPH_INSERT_COMPOSER_QUOTE_EVENT,
@@ -38,6 +38,7 @@ import { useStopExecution } from "../lib/useStopExecution.js"
 import { useThreadActivity } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 import type { CommandResultMessage } from "../stores.js"
 import { BackgroundStrip } from "./BackgroundStrip.js"
@@ -48,7 +49,10 @@ import {
   ComposerPermissionsChip,
 } from "./ComposerOptionsPopover.js"
 import { QueueStrip } from "./QueueStrip.js"
-import { RichComposerEditor } from "./RichComposerEditor.js"
+import {
+  type ComposerMentions,
+  RichComposerEditor,
+} from "./RichComposerEditor.js"
 import { SlotMount } from "./SlotMount.js"
 
 const menuSurface =
@@ -58,6 +62,7 @@ const menuHeading = "px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-ink-muted"
 import { targetMismatch } from "../lib/resource-registry.js"
 import {
   type MentionCandidate,
+  mentionSection,
   type SlashCandidate,
   useComposerAutocomplete,
 } from "./composer/useComposerAutocomplete.js"
@@ -100,7 +105,7 @@ function revealSelection(node: HTMLButtonElement | null) {
   node?.scrollIntoView?.({ block: "nearest" })
 }
 
-export interface DraftSubmitPayload {
+export interface DraftSubmitPayload extends ComposerMentions {
   requestId: string
   body: string
   files: File[]
@@ -316,7 +321,9 @@ export function ChatComposer({
   const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
   const { stop, stopping, stopTitle, canStop } = useStopExecution(threadId)
   const showStop = !draftMode && !isSubagent && (canStop || stopping)
-  const plainText = !staged && !attachments.length && !fileIds.size
+  const [hasMentions, setHasMentions] = useState(false)
+  const plainText =
+    !hasMentions && !staged && !attachments.length && !fileIds.size
   const note = noteTurn !== undefined
   const noteExpired = note && activeTurn?.id !== noteTurn
   const noteBlocked = note && (noteExpired || !plainText)
@@ -339,7 +346,10 @@ export function ChatComposer({
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
     .map((a) => ({ ...a, uploading: !draftMode && !a.artifactId }))
-  const activeAgents = useMemo(() => agents.filter(isActiveAgent), [agents])
+  const activeAgents = useMemo(
+    () => agents.filter((agent) => isAgentAvailable(agent, workspaceId)),
+    [agents, workspaceId],
+  )
   const activeMemberIds = useMemo(
     () => memberAgentIds.filter((id) => activeAgents.some((a) => a.id === id)),
     [activeAgents, memberAgentIds],
@@ -396,8 +406,6 @@ export function ChatComposer({
     endpoint,
     commandRequest,
     mentionCandidates,
-    agentMentions,
-    fileMentions,
     slashCandidates,
     index: selectedIndex,
     setIndex,
@@ -493,7 +501,19 @@ export function ChatComposer({
     if ((trimmed === "" && !staged) || uploading || noteBlocked) {
       return
     }
-    const { requestId, recover, confirm, resetNote } = captureDraft(rawBody)
+    const mentions = editorRef.current?.getMentions(memberAgentIds) ?? {}
+    // DM and subagent deliveries always address their single lead.
+    if (
+      isSubagent ||
+      (!draftMode &&
+        stores.channel.getSnapshot().find((c) => c.id === channelId)?.kind !==
+          "channel")
+    )
+      delete mentions.mentionedAgentIds
+    const { requestId, recover, confirm, resetNote, unchanged } = captureDraft(
+      rawBody,
+      mentions,
+    )
     const notes = new Set(
       contexts.flatMap(({ note }) =>
         note && !trimmed.includes(note) ? [note] : [],
@@ -548,7 +568,8 @@ export function ChatComposer({
         current.deliveryMode !== deliveryMode ||
         current.deliveryChoice !== deliveryChoice ||
         current.activeTurnId !== activeTurn?.id ||
-        current.text !== rawBody
+        current.text !== rawBody ||
+        (name && !unchanged())
       )
         return
       if (!Array.isArray(commands)) throw commands.cause
@@ -556,6 +577,7 @@ export function ChatComposer({
       if (draftMode && !command) {
         if (!onSubmitDraft) throw new Error(t.requestFailed)
         await onSubmitDraft({
+          ...mentions,
           requestId,
           body: messageBody,
           files: sentAttachments.map((a) => a.file),
@@ -640,6 +662,7 @@ export function ChatComposer({
           outcome: string
           delivery?: { status: string }
         }>("channels.postHumanMessage", {
+          ...mentions,
           threadId,
           requestId,
           body: messageBody,
@@ -1081,91 +1104,78 @@ export function ChatComposer({
               data-testid="mention-menu"
               role="listbox"
             >
-              {agentMentions.length > 0 ? (
-                <>
-                  <div className={menuHeading}>{t.agents}</div>
-                  {agentMentions.map((mention, index) => {
-                    const selected =
-                      index ===
-                      Math.min(selectedIndex, mentionCandidates.length - 1)
-                    return (
-                      <button
-                        aria-selected={selected}
-                        className={`flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
-                          selected
-                            ? "bg-hover text-ink-primary"
-                            : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
-                        }`}
-                        key={`agent:${mention.id}`}
-                        ref={selected ? revealSelection : undefined}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => applyMention(mention)}
-                        onMouseEnter={() => setIndex(index)}
-                        role="option"
-                        type="button"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <AgentAvatar
-                            avatar={mention.avatar}
-                            name={mention.label}
-                            providerId={mention.providerId}
-                            ringBg="var(--bg-surface)"
-                            size="sm"
-                          />
-                          <span className="truncate font-medium text-ink-primary">
-                            {mention.label}
-                          </span>
-                        </span>
-                        <span className="shrink-0 text-[12px] text-ink-secondary">
-                          {mention.permissionPolicy === "readonly"
-                            ? t.accessReadonly
-                            : mention.description || mention.providerId}
-                        </span>
-                      </button>
-                    )
-                  })}
-                </>
-              ) : null}
-              {fileMentions.length > 0 ? (
-                <>
-                  <div className={menuHeading}>{t.files}</div>
-                  {fileMentions.map((mention, offset) => {
-                    const dir = mention.label
-                      .slice(0, -mention.name.length)
-                      .replace(/[\\/]$/, "")
-                    const index = agentMentions.length + offset
-                    const selected =
-                      index ===
-                      Math.min(selectedIndex, mentionCandidates.length - 1)
-                    return (
-                      <button
-                        aria-selected={selected}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
-                          selected
-                            ? "bg-hover text-ink-primary"
-                            : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
-                        }`}
-                        key={`file:${mention.id}`}
-                        ref={selected ? revealSelection : undefined}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => applyMention(mention)}
-                        onMouseEnter={() => setIndex(index)}
-                        role="option"
-                        type="button"
-                      >
+              {mentionCandidates.map((mention, index) => {
+                const selected =
+                  index ===
+                  Math.min(selectedIndex, mentionCandidates.length - 1)
+                const section = mentionSection(mention)
+                const hint =
+                  mention.kind === "file"
+                    ? mention.label
+                        .slice(0, -mention.name.length)
+                        .replace(/[\\/]$/, "")
+                    : mention.kind === "engine"
+                      ? mention.providerId
+                      : [
+                          mention.providerId,
+                          mention.model,
+                          mention.permissionPolicy === "readonly" &&
+                            t.accessReadonly,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                return (
+                  <Fragment key={`${mention.kind}:${mention.id}`}>
+                    {(index === 0 ||
+                      mentionSection(mentionCandidates[index - 1]) !==
+                        section) && (
+                      <div className={menuHeading}>{t[section]}</div>
+                    )}
+                    <button
+                      aria-selected={selected}
+                      className={`flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                        selected
+                          ? "bg-hover text-ink-primary"
+                          : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                      }`}
+                      data-testid={`mention-${mention.kind}-${mention.id}`}
+                      ref={selected ? revealSelection : undefined}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => applyMention(mention)}
+                      onMouseEnter={() => setIndex(index)}
+                      role="option"
+                      type="button"
+                    >
+                      {mention.kind === "agent" && (
+                        <AgentAvatar
+                          avatar={mention.avatar}
+                          name={mention.label}
+                          providerId={mention.providerId}
+                          ringBg="var(--bg-surface)"
+                          size="sm"
+                        />
+                      )}
+                      {mention.kind === "engine" && (
+                        <AgentIcon agentId={mention.providerId} size={18} />
+                      )}
+                      {mention.kind === "file" ? (
                         <span className="truncate font-mono text-ink-primary">
                           {mention.name}
                         </span>
-                        {dir && (
-                          <span className="truncate text-[12px] text-ink-secondary">
-                            {dir}
-                          </span>
-                        )}
-                      </button>
-                    )
-                  })}
-                </>
-              ) : null}
+                      ) : (
+                        <span className="truncate font-medium text-ink-primary">
+                          {mention.label}
+                        </span>
+                      )}
+                      {hint && (
+                        <span className="ml-auto max-w-1/2 truncate text-[12px] text-ink-secondary">
+                          {hint}
+                        </span>
+                      )}
+                    </button>
+                  </Fragment>
+                )
+              })}
             </div>
           ) : slashCandidates.length > 0 ? (
             <div
@@ -1297,7 +1307,10 @@ export function ChatComposer({
             <RichComposerEditor
               ref={editorRef}
               placeholder={placeholder ?? t.composerPlaceholder}
-              onFilesChange={setFileIds}
+              onChipsChange={(ids, hasMentions) => {
+                setFileIds(ids)
+                setHasMentions(hasMentions)
+              }}
               onChange={(text, prefix) => {
                 if (text !== body && !restoreDraft) setComposerError(null)
                 setBody(text)

@@ -665,6 +665,7 @@ export class MessagesRepo {
     rootRequestId?: string
     hopCount?: number
     notice?: Message["notice"]
+    delegationTargets?: Message["delegationTargets"]
     attachments?: Message["attachments"]
     artifactIds?: string[]
   }): Message {

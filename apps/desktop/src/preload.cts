@@ -20,6 +20,22 @@ electron.contextBridge.exposeInMainWorld("__HEPH_DAEMON__", {
 electron.contextBridge.exposeInMainWorld("__HEPH_DESKTOP__", {
   platform: process.platform,
   isDesktop: true,
+  getCloseBehavior: () =>
+    electron.ipcRenderer.invoke("heph:get-close-behavior"),
+  setCloseBehavior: (value: string) =>
+    electron.ipcRenderer.invoke("heph:set-close-behavior", value),
+  acknowledgeClose: (id: string) =>
+    electron.ipcRenderer.invoke("heph:acknowledge-close", id),
+  resolveClose: (id: string, action: string, remember: boolean) =>
+    electron.ipcRenderer.invoke("heph:resolve-close", id, action, remember),
+  onCloseRequested(listener: (id: string | null) => void) {
+    const handle = (_event: Electron.IpcRendererEvent, id: string | null) =>
+      listener(id)
+    electron.ipcRenderer.on("heph:close-requested", handle)
+    return () => {
+      electron.ipcRenderer.off("heph:close-requested", handle)
+    }
+  },
   notify: (payload: unknown) =>
     electron.ipcRenderer.invoke("heph:notify", payload),
   setBadgeCount: (count: number) =>

@@ -12,9 +12,11 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   DaemonLauncher,
   defaultDaemonHomeDir,
+  expectedFingerprint,
   resolveDaemonEntry,
 } from "./daemon-launcher.js"
 
+const buildFingerprint = await expectedFingerprint()
 const tmpDirs: string[] = []
 const launchers: DaemonLauncher[] = []
 
@@ -68,7 +70,9 @@ describe("Electron thin shell DaemonLauncher", () => {
     writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
     const identity = { pid: 421, daemonInstanceId: "live" }
     const probe = vi.fn(async () =>
-      Response.json({ result: { status: "ok", ...identity } }),
+      Response.json({
+        result: { status: "ok", buildFingerprint, ...identity },
+      }),
     )
     const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
     const [first, second] = await Promise.all([
@@ -83,13 +87,53 @@ describe("Electron thin shell DaemonLauncher", () => {
     ).toMatchObject(identity)
   })
 
+  it.each(["other-bundle", undefined])(
+    "flags a stale build (%s) without adopting or stopping it",
+    async (staleBuild) => {
+      const homeDir = tmpHome()
+      writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+      const identity = { pid: 421, daemonInstanceId: "stale" }
+      const launcher = new DaemonLauncher({
+        homeDir,
+        fetchImpl: async () =>
+          Response.json({
+            result: { status: "ok", buildFingerprint: staleBuild, ...identity },
+          }),
+      })
+      writeFileSync(
+        path.join(homeDir, "daemon.json"),
+        JSON.stringify({
+          url: launcher.url,
+          port: 8787,
+          ...identity,
+        }),
+      )
+      writeFileSync(path.join(homeDir, "daemon.lock"), JSON.stringify(identity))
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true)
+      try {
+        await expect(launcher.ensureDaemon()).rejects.toThrow(
+          "Daemon version mismatch",
+        )
+        await launcher.stopDaemon()
+        expect(kill).not.toHaveBeenCalled()
+      } finally {
+        kill.mockRestore()
+      }
+    },
+  )
+
   it("blocks activation while stopping and retries after a failed restart", async () => {
     const homeDir = tmpHome()
     const launcher = new DaemonLauncher({
       homeDir,
       fetchImpl: async () =>
         Response.json({
-          result: { status: "ok", pid: 421, daemonInstanceId: "new" },
+          result: {
+            status: "ok",
+            buildFingerprint,
+            pid: 421,
+            daemonInstanceId: "new",
+          },
         }),
     })
     const stop = launcher.stopDaemon()
@@ -112,22 +156,56 @@ describe("Electron thin shell DaemonLauncher", () => {
     async (identity) => {
       const homeDir = tmpHome()
       writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+      let initial = true
+      const original = { pid: 421, daemonInstanceId: "old" }
       const launcher = new DaemonLauncher({
         homeDir,
         fetchImpl: async () => {
+          if (initial)
+            return Response.json({
+              result: { status: "ok", buildFingerprint, ...original },
+            })
           if (!identity) throw new Error("offline")
-          return Response.json({ result: { status: "ok", ...identity } })
+          return Response.json({
+            result: { status: "ok", buildFingerprint, ...identity },
+          })
         },
       })
-      writeFileSync(
-        path.join(homeDir, "daemon.json"),
-        JSON.stringify({
-          url: launcher.url,
-          port: 8787,
-          pid: 421,
-          daemonInstanceId: "old",
-        }),
-      )
+      await launcher.ensureDaemon()
+      initial = false
+      writeFileSync(path.join(homeDir, "daemon.lock"), JSON.stringify(original))
+      const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+        throw new Error("unexpected signal")
+      })
+      try {
+        await launcher.stopDaemon()
+        expect(kill).not.toHaveBeenCalled()
+      } finally {
+        kill.mockRestore()
+      }
+    },
+  )
+
+  it.each(["remote", "unowned"])(
+    "does not stop a %s daemon even with matching credentials",
+    async (kind) => {
+      const homeDir = tmpHome()
+      writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+      const identity = { pid: 421, daemonInstanceId: "confirmed" }
+      const launcher = new DaemonLauncher({
+        homeDir,
+        host: kind === "remote" ? "remote.invalid" : "127.0.0.1",
+        fetchImpl: async () =>
+          Response.json({
+            result: { status: "ok", buildFingerprint, ...identity },
+          }),
+      })
+      await launcher.ensureDaemon()
+      if (kind === "remote")
+        writeFileSync(
+          path.join(homeDir, "daemon.lock"),
+          JSON.stringify(identity),
+        )
       const kill = vi.spyOn(process, "kill").mockImplementation(() => {
         throw new Error("unexpected signal")
       })
@@ -145,9 +223,9 @@ describe("Electron thin shell DaemonLauncher", () => {
     writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
     const results = [
       { restarting: true, pid: 10, daemonInstanceId: "old" },
-      { status: "ok", pid: 10, daemonInstanceId: "old" },
+      { status: "ok", buildFingerprint, pid: 10, daemonInstanceId: "old" },
       null,
-      { status: "ok", pid: 11, daemonInstanceId: "new" },
+      { status: "ok", buildFingerprint, pid: 11, daemonInstanceId: "new" },
     ]
     const methods: string[] = []
     const launcher = new DaemonLauncher({
@@ -236,7 +314,7 @@ describe("Electron thin shell DaemonLauncher", () => {
     expect(reattached.pid).toBe(spawned.pid)
     expect(await second.probeHealth(spawned.token)).toBe(true)
 
-    // "Window close": nobody stops the daemon — it must stay healthy.
+    // Minimizing to the background keeps the daemon healthy.
     await new Promise((resolve) => setTimeout(resolve, 500))
     const stillAlive = await new DaemonLauncher({
       homeDir,

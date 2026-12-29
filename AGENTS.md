@@ -16,7 +16,7 @@ This file provides guidance to Code Agents working in the **Heph Work** reposito
 - **语言与包管理**：TypeScript（strict，ESM `NodeNext`）+ `pnpm` Monorepo
 - **运行时**：Node.js `>= 22.19.0`（本地持久化直接使用内置 `node:sqlite` `DatabaseSync`，开启 `WAL` 与 `foreign_keys`）
 - **插件微内核**：前后端双端 `cordis` + 分层 `cordis.patch.yml`（内置 `desktop` / `web` / `headless` 三套 Profile）
-- **桌面壳**：Electron 薄壳（拉起/附着后台常驻 Core Daemon，关闭或刷新窗口不断任务；不选 Tauri）
+- **桌面壳**：Electron 薄壳（拉起/附着后台常驻 Core Daemon，隐藏或刷新窗口不断任务，退出应用时停止托管的本地 Daemon；不选 Tauri）
 - **ACP 执行**：基于官方 `@agentclientprotocol/sdk` 的通用 ACP 客户端 + 外部 CLI 预设（Claude Code / Codex / OpenCode / Pi / Antigravity），非 ACP 纯 PTY 仅作辅助终端
 - **前端**：React 19 + Vite + Tailwind CSS v4 + `@xterm/xterm`
 - **国际化**：仅支持 `zh-CN` 与 `en` 双语
@@ -79,7 +79,7 @@ pnpm test:e2e             # Playwright 端到端测试
    - 严格遵循 **90% 纯净黑白灰骨架 + `0.5px` 发丝影 + 18 色莫兰迪语义色板**，Agent 统一使用官方品牌 SVG 图标（`assets/reference/agent-icon.tsx` → `AgentIcon.tsx`）；
    - 字体固定 `Inter` + `JetBrains Mono`，浅/深双主题跟随系统；
    - 所有文本输入框必须拦截 CJK IME 选字回车（`isComposing || keyCode === 229 || key === "Process"`）。
-7. **单人本地优先边界**：v1 严格单人 + Bearer Token 鉴权 + 单窗口单 Daemon 切换 + 可选 URL/Token 直连远程 Daemon；Daemon 托管进程，UI/Electron 重启不断任务；Host 插件增删重启 Daemon 生效。
+7. **单人本地优先边界**：v1 严格单人 + Bearer Token 鉴权 + 单窗口单 Daemon 切换 + 可选 URL/Token 直连远程 Daemon；Daemon 托管进程，UI 刷新或窗口最小化不断任务，关闭窗口默认询问，退出应用时停止托管的本地 Daemon；Host 插件增删重启 Daemon 生效。
 
 ---
 

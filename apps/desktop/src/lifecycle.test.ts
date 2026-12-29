@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { DaemonLauncher, resolveDaemonEntry } from "./daemon-launcher.js"
-import { onWindowAllClosed, quitAndStopDaemon } from "./lifecycle.js"
+import { QuitController } from "./lifecycle.js"
 
 const tmpDirs: string[] = []
 const launchers: DaemonLauncher[] = []
@@ -34,20 +34,40 @@ describe("Electron window/daemon lifecycle policy (BF-5)", () => {
     launchers.push(launcher)
     const daemon = await launcher.ensureDaemon()
 
-    // Window close: the policy quits the app but must NOT stop the
-    // daemon — it stays healthy on every platform.
     const app = { quit: vi.fn() }
-    onWindowAllClosed(app)
-    expect(app.quit).toHaveBeenCalledTimes(1)
+    const controller = new QuitController(launcher, app)
+    const event = { preventDefault: vi.fn() }
+    const stop = vi.spyOn(launcher, "stopDaemon")
     expect(await launcher.probeHealth(daemon.token)).toBe(true)
-
-    // Even after the "app" quits, the detached daemon persists.
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    expect(await launcher.probeHealth(daemon.token)).toBe(true)
-
-    // Explicit "Quit & Stop Daemon" is the only daemon-stopping path.
-    await quitAndStopDaemon(launcher, app)
-    expect(app.quit).toHaveBeenCalledTimes(2)
+    const shutdown = controller.beforeQuit(event)
+    await controller.beforeQuit(event)
+    expect(controller.quitting).toBe(true)
+    expect(app.quit).not.toHaveBeenCalled()
+    await shutdown
+    await controller.beforeQuit(event)
+    expect(event.preventDefault).toHaveBeenCalledTimes(2)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(app.quit).toHaveBeenCalledOnce()
     expect(await launcher.probeHealth(daemon.token)).toBe(false)
+  })
+
+  it("allows Electron to exit if shutdown stalls", async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const app = { quit: vi.fn() }
+      const controller = new QuitController(
+        { stopDaemon: () => new Promise<void>(() => {}) },
+        app,
+      )
+      const done = controller.beforeQuit({ preventDefault: vi.fn() })
+      await vi.advanceTimersByTimeAsync(18_000)
+      await done
+      expect(app.quit).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+      warn.mockRestore()
+    }
   })
 })

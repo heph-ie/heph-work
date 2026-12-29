@@ -247,3 +247,63 @@ test("approval dock retries a failed decision, cycles human gates and handles as
   await page.getByTestId("stop-button").click()
   await expect(page.getByTestId("stop-button")).toHaveCount(0)
 })
+
+test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI turn", async ({
+  page,
+  boot,
+}) => {
+  const { daemon, seed } = await boot({
+    presets: {
+      antigravity: { scenario: "delegate-engine" },
+      "claude-code": {
+        scenario: "default",
+        args: ["--reply-note", "Claude reviewed README"],
+      },
+    },
+    agents: [{ name: "antigravity", providerId: "antigravity" }],
+  })
+  const reviewer = await daemon.rpc<{ id: string }>("agent.create", {
+    name: "claude-reviewer",
+    providerId: "claude-code",
+    permissionPolicy: "ask",
+  })
+  await page.reload()
+  const threadId = seed.dmThreadIds.antigravity
+  await page.getByTestId(`nav-channel-${seed.dmChannelIds.antigravity}`).click()
+  const editor = page.getByTestId("composer-input")
+  await editor.click()
+  await page.keyboard.insertText("让@claude")
+  await expect(page.getByText("Global Agents", { exact: true })).toBeVisible()
+  await expect(page.getByTestId(`mention-agent-${reviewer.id}`)).toBeVisible()
+  await expect(page.getByText("CLI Engines", { exact: true })).toBeVisible()
+  await page.getByTestId("mention-engine-claude-code").click()
+  await expect(
+    editor.locator('[data-chip-kind="engine"][data-chip-id="claude-code"]'),
+  ).toContainText("Claude Code")
+  await page.keyboard.insertText(" review README")
+
+  const post = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/rpc") &&
+      request.postDataJSON()?.method === "channels.postHumanMessage",
+  )
+  await page.getByTestId("composer-send").click()
+  expect((await post).postDataJSON().params).toMatchObject({
+    threadId,
+    delegationTargets: [{ kind: "engine", providerId: "claude-code" }],
+  })
+  const tasks = () =>
+    daemon.rpc<
+      { childThreadId: string; targetAgentProfileId: string; status: string }[]
+    >("delegation.list", { parentThreadId: threadId })
+  await expect.poll(tasks).toMatchObject([{ status: "completed" }])
+  const [child] = await tasks()
+  expect(child.targetAgentProfileId).not.toBe(reviewer.id)
+  await expect(
+    daemon.rpc("turn.listByThread", { threadId: child.childThreadId }),
+  ).resolves.toMatchObject([
+    {
+      completedReply: expect.stringContaining("Claude reviewed README"),
+    },
+  ])
+})

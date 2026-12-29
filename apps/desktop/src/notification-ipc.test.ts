@@ -1,25 +1,44 @@
 import { EventEmitter } from "node:events"
+import { mkdtempSync, rmSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
 const origin = "http://localhost:5050"
 const handlers = new Map<
   string,
-  (event: unknown, payload?: unknown) => unknown
+  (event: unknown, ...payload: unknown[]) => unknown
 >()
+let userData: string
+const stopDaemon = vi.fn(async () => {})
+const showMessageBox = vi.fn(async () => ({
+  response: 2,
+  checkboxChecked: false,
+}))
 const app = Object.assign(new EventEmitter(), {
   setName: vi.fn(),
+  getPath: () => userData,
+  getLocale: () => "en",
+  getFileIcon: async () => ({ isEmpty: () => false }),
+  quit: vi.fn((): void => {
+    app.emit("before-quit", { preventDefault: vi.fn() })
+  }),
   whenReady: async () => {},
 })
 const restartDaemon = vi.fn(async () => ({ url: origin, token: "new+token" }))
 const openExternal = vi.fn(async (_url: string) => {})
 let win: MockWindow
 class MockWindow extends EventEmitter {
-  webContents = {
+  hide = vi.fn()
+  webContents = Object.assign(new EventEmitter(), {
+    isCrashed: vi.fn(() => false),
+    isDestroyed: () => false,
+    isLoadingMainFrame: vi.fn(() => false),
     mainFrame: {},
     send: vi.fn(),
     getURL: vi.fn(() => origin),
     setWindowOpenHandler: vi.fn(),
-  }
+  })
   loadURL = vi.fn(async (_url: string) => {})
   isDestroyed = vi.fn(() => false)
   isMinimized = () => true
@@ -32,9 +51,6 @@ class MockWindow extends EventEmitter {
     super()
     win = this
   }
-  static getAllWindows() {
-    return []
-  }
   get caller() {
     return { sender: this.webContents, senderFrame: this.webContents.mainFrame }
   }
@@ -43,6 +59,11 @@ const show = vi.fn()
 let click: () => void
 vi.mock("electron", () => ({
   app,
+  Tray: class extends EventEmitter {
+    setToolTip = vi.fn()
+    setContextMenu = vi.fn()
+  },
+  dialog: { showMessageBox },
   shell: { openExternal },
   ipcMain: { handle: (name: string, fn: () => void) => handlers.set(name, fn) },
   Menu: { buildFromTemplate: vi.fn(), setApplicationMenu: vi.fn() },
@@ -63,6 +84,7 @@ vi.mock("./daemon-launcher.js", () => ({
   DaemonLauncher: class {
     url = origin
     restartDaemon = restartDaemon
+    stopDaemon = stopDaemon
     async ensureDaemon() {
       return { url: origin, token: "test" }
     }
@@ -70,6 +92,7 @@ vi.mock("./daemon-launcher.js", () => ({
 }))
 
 beforeEach(async () => {
+  userData = mkdtempSync(path.join(os.tmpdir(), "heph-close-"))
   vi.resetModules()
   vi.clearAllMocks()
   app.removeAllListeners()
@@ -81,11 +104,20 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.useRealTimers()
+  rmSync(userData, { recursive: true, force: true })
 })
 
 it("checks the sender, origin and main frame for every alert IPC and restores the trusted window on click", () => {
   const { webContents, caller } = win
-  for (const name of ["heph:notify", "heph:badge", "heph:dock-bounce"]) {
+  for (const name of [
+    "heph:notify",
+    "heph:badge",
+    "heph:dock-bounce",
+    "heph:resolve-close",
+    "heph:acknowledge-close",
+    "heph:get-close-behavior",
+    "heph:set-close-behavior",
+  ]) {
     const handler = handlers.get(name)
     if (!handler) throw Error(name)
     expect(() => handler({ ...caller, senderFrame: {} })).toThrow("Unexpected")
@@ -181,6 +213,7 @@ it.each(["destroyed", "replaced"])(
     const task = restart()
     if (reason === "destroyed") previous.isDestroyed.mockReturnValue(true)
     else {
+      previous.isDestroyed.mockReturnValue(true)
       app.emit("activate")
       await vi.runAllTimersAsync()
       expect(win).not.toBe(previous)
@@ -205,3 +238,98 @@ it("ignores a navigation aborted by window destruction mid-reload", async () => 
   loading.reject(new Error("aborted"))
   await expect(task).resolves.toBeUndefined()
 })
+
+function invoke(name: string, ...args: unknown[]) {
+  const handler = handlers.get(`heph:${name}`)
+  if (!handler) throw new Error(name)
+  return handler(win.caller, ...args)
+}
+
+function requestClose() {
+  const preventDefault = vi.fn()
+  win.emit("close", { preventDefault })
+  expect(preventDefault).toHaveBeenCalledOnce()
+}
+
+it("asks once, honors cancel and remembers minimize across Dock activation", async () => {
+  expect(invoke("get-close-behavior")).toBe("ask")
+  expect(() => invoke("set-close-behavior", "invalid")).toThrow("Invalid")
+  requestClose()
+  requestClose()
+  const { send } = win.webContents
+  expect(send).toHaveBeenCalledOnce()
+  expect(send).toHaveBeenCalledWith("heph:close-requested", expect.any(String))
+  const [, id] = send.mock.calls[0]
+  invoke("acknowledge-close", id)
+  await vi.runAllTimersAsync()
+  expect(showMessageBox).not.toHaveBeenCalled()
+  invoke("resolve-close", id, "cancel", true)
+  expect(invoke("get-close-behavior")).toBe("ask")
+  requestClose()
+  invoke("resolve-close", id, "quit", true)
+  expect(app.quit).not.toHaveBeenCalled()
+  invoke("resolve-close", send.mock.calls[1][1], "minimize", true)
+  expect(invoke("get-close-behavior")).toBe("minimize")
+  expect(win.hide).toHaveBeenCalledOnce()
+  const hidden = win
+  app.emit("activate")
+  await vi.runAllTimersAsync()
+  expect(win).toBe(hidden)
+  expect(win.show).toHaveBeenCalledOnce()
+  expect(win.focus).toHaveBeenCalledOnce()
+  requestClose()
+  expect(win.hide).toHaveBeenCalledTimes(2)
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(stopDaemon).not.toHaveBeenCalled()
+})
+
+it.each(["saved", "dialog"])(
+  "quits through before-quit using the %s choice",
+  async (source) => {
+    if (source === "saved") invoke("set-close-behavior", "quit")
+    requestClose()
+    if (source === "dialog")
+      invoke(
+        "resolve-close",
+        win.webContents.send.mock.calls[0][1],
+        "quit",
+        true,
+      )
+    await vi.runAllTimersAsync()
+    expect(invoke("get-close-behavior")).toBe("quit")
+    expect(stopDaemon).toHaveBeenCalledOnce()
+    expect(app.quit).toHaveBeenCalledTimes(2)
+    const preventDefault = vi.fn()
+    win.emit("close", { preventDefault })
+    expect(preventDefault).not.toHaveBeenCalled()
+  },
+)
+
+it.each(["timeout", "unresponsive", "crash", "loading", "reload", "repeat"])(
+  "falls back to a native dialog on %s",
+  async (reason) => {
+    if (reason === "loading")
+      win.webContents.isLoadingMainFrame.mockReturnValue(true)
+    showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: true })
+    requestClose()
+    if (reason !== "timeout" && reason !== "loading") {
+      invoke("acknowledge-close", win.webContents.send.mock.calls[0][1])
+      if (reason === "repeat") requestClose()
+      if (reason === "unresponsive") win.emit("unresponsive")
+      if (reason === "reload")
+        win.webContents.emit("did-start-navigation", {
+          isMainFrame: true,
+          isSameDocument: false,
+        })
+      if (reason === "crash") {
+        win.webContents.isCrashed.mockReturnValue(true)
+        win.webContents.emit("render-process-gone")
+      }
+    }
+    await vi.runAllTimersAsync()
+    expect(showMessageBox).toHaveBeenCalledOnce()
+    expect(win.hide).toHaveBeenCalledOnce()
+    expect(invoke("get-close-behavior")).toBe("minimize")
+    expect(stopDaemon).not.toHaveBeenCalled()
+  },
+)

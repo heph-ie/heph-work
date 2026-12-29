@@ -260,11 +260,13 @@ async function auditConversation(page: Page) {
   await editor.click()
   await editor.pressSequentially("@")
   const menu = id("mention-menu")
-  const agent = menu.getByRole("option").first()
-  const label = await agent.locator("span.truncate").innerText()
+  const agent = menu.getByTestId(/^mention-agent-/).first()
+  await expect(agent.getByText("claude", { exact: true })).toBeVisible()
   await agent.click()
   await expect(menu).toBeHidden()
-  await expect(editor).toContainText(label)
+  await expect(editor.locator('[data-chip-kind="agent"]')).toContainText(
+    "@claude",
+  )
   await editor.press("ControlOrMeta+a")
   await editor.press("Backspace")
 

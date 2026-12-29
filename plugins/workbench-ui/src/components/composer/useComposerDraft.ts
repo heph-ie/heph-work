@@ -4,7 +4,10 @@ import { useApp } from "../../app-context.js"
 import { useStore } from "../../hooks.js"
 import { generateRequestId } from "../../rpc-client.js"
 import { createStore, type WorkbenchStores } from "../../stores.js"
-import type { RichComposerHandle } from "../RichComposerEditor.js"
+import type {
+  ComposerMentions,
+  RichComposerHandle,
+} from "../RichComposerEditor.js"
 
 export type DraftContext = Pick<
   ComposerContextInput,
@@ -218,9 +221,10 @@ export function useComposerDraft(
     }
   }
 
-  function captureDraft(rawBody: string) {
+  function captureDraft(rawBody: string, mentions: ComposerMentions) {
     const payload = JSON.stringify([
       rawBody,
+      mentions,
       noteTurn,
       ...fileIds,
       attachments.map((attachment) => attachment.id),
@@ -231,6 +235,13 @@ export function useComposerDraft(
         ? draft.retry.requestId
         : generateRequestId()
     const snapshot = editorRef.current?.getSnapshot()
+    // Plain text can be identical after replacing a delegation chip with prose.
+    function unchanged() {
+      return (
+        JSON.stringify(snapshot) ===
+        JSON.stringify(draft.editor?.getSnapshot() ?? draft.snapshot)
+      )
+    }
     // Remember the automatic reset separately from a later explicit choice,
     // including a switch to note and back to queue on the same turn.
     let submittedChoice = deliveryChoice
@@ -262,7 +273,7 @@ export function useComposerDraft(
     function recover(message: string) {
       const text = draft.body.getSnapshot()
       if (
-        (text && text !== rawBody) ||
+        (text && (text !== rawBody || !unchanged())) ||
         draft.deliveryChoice.getSnapshot() !== submittedChoice
       ) {
         draft.error.set(() => ({ message, restore }))
@@ -274,7 +285,7 @@ export function useComposerDraft(
     function confirm() {
       if (draft.retry?.requestId === requestId) draft.retry = null
     }
-    return { requestId, recover, confirm, resetNote }
+    return { requestId, recover, confirm, resetNote, unchanged }
   }
   return {
     visit,

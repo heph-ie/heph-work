@@ -684,6 +684,11 @@ const MIGRATIONS: Migration[] = [
         WHERE archived_at IS NULL AND id NOT GLOB 'engine-*';
     `,
   },
+  {
+    // v14. Deliveries already store their full payload as JSON.
+    sql: `ALTER TABLE messages ADD COLUMN delegation_targets_json TEXT
+          CHECK (delegation_targets_json IS NULL OR json_valid(delegation_targets_json));`,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

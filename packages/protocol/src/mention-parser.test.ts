@@ -49,3 +49,17 @@ it("ignores ambiguous mentions in Markdown code and partial matches", () => {
     ]),
   ).toEqual([reviewer])
 })
+
+it("keeps delegation labels distinct from member mentions with overlapping names", () => {
+  const members = [alex, reviewer]
+  const labels = ["Alex Chen"]
+  expect(
+    resolveMentions("让@Alex Chen", members, [], undefined, labels),
+  ).toEqual([])
+  expect(
+    resolveMentions("@Alex Chen @alex", members, [], undefined, labels),
+  ).toEqual([alex])
+  expect(
+    resolveMentions("@Alex Chen", members, [reviewer.id], undefined, labels),
+  ).toEqual([reviewer])
+})

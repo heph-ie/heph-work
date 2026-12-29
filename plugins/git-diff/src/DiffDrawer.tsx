@@ -360,7 +360,7 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
       client
         .call<WorktreeGitStatus>("worktree.status", { worktreePath })
         .catch(() => null),
-      client.call<{ diff: string; discardReviews: DiscardReview[] }>(
+      client.call<{ diff: string; discardReviews?: DiscardReview[] }>(
         "worktree.diff",
         { worktreePath },
       ),
@@ -369,7 +369,9 @@ function Review({ ctx, worktreePath, embedded = false, onClose }: DrawerProps) {
         if (!cancelled) {
           const parsed = reviewFiles(diff, status)
           setStatus(status)
-          setReviews(new Map(discardReviews.map((file) => [file.path, file])))
+          setReviews(
+            new Map((discardReviews ?? []).map((file) => [file.path, file])),
+          )
           setFiles(parsed)
           const nextKeys = cardKeysForFiles(parsed)
           const defaultExpand = parsed.length <= 8

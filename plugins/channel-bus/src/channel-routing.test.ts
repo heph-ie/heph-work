@@ -326,6 +326,7 @@ function makeEngine(
 ): ChannelBusEngine {
   const options: ChannelBusEngineOptions = {
     store: rig.store,
+    listEngines: async () => [{ id: "claude-code", label: "Claude Code" }],
     getWorktree: () => fakeWt,
     collab: { daemonUrl: "http://localhost", collabToken: "test" },
     getAcp: () => fakeAcp,
@@ -370,6 +371,127 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("@core/channel-bus routing & quoted history", () => {
+  it.each(["dm", "channel"] as const)(
+    "routes queued global and engine targets outside quoted %s history without adding members",
+    async (kind) => {
+      const rig = await makeRig({
+        kind,
+        members: [
+          { name: "lead", lead: true },
+          ...(kind === "channel" ? [{ name: "peer" }] : []),
+        ],
+      })
+      const { store, thread, channel } = rig
+      const global = store.agents.create({
+        name: "Researcher",
+        providerId: "mock",
+        permissionPolicy: "readonly",
+      })
+      const acp = makeFakeAcp(store)
+      const engine = makeEngine(rig, acp, makeFakeWorktree(store))
+      const threadId = thread.id
+      acp.hold("lead")
+      const first = engine.postHumanMessage({
+        threadId,
+        body: "Earlier context",
+      })
+      await waitUntil(() => acp.started.length === 1)
+      const agent = {
+        kind: "agent" as const,
+        agentProfileId: global.id,
+        label: "forged",
+      }
+      const cli = {
+        kind: "engine" as const,
+        providerId: "claude-code",
+        label: "forged",
+      }
+      const queued = await engine.postHumanMessage({
+        threadId,
+        body: "Please delegate",
+        delegationTargets: [agent, cli, cli],
+        mentionedAgentIds:
+          kind === "channel" ? [rig.agents.peer.id] : undefined,
+      })
+      expect(queued.queued).toBe(true)
+      expect(store.deliveries.pending(threadId)[0]?.delegationTargets).toEqual([
+        agent,
+        cli,
+      ])
+      acp.failResume = true
+      acp.release("lead")
+      await first
+      await waitUntil(() => acp.prompts.length === 2)
+      expect(store.messages.get(queued.messageId)?.delegationTargets).toEqual([
+        agent,
+        cli,
+      ])
+      const [history, active] = acp.prompts[1].text.split(
+        "</quoted_room_history>",
+      )
+      expect(history).toContain("Earlier context")
+      expect(history).not.toContain(global.id)
+      expect(active).toContain(
+        `delegate_task {"targetAgentProfileId":"${global.id}"} (name: "Researcher", provider: "mock")`,
+      )
+      expect(active).toContain(
+        'delegate_task {"targetEngine":"claude-code"} (engine: "Claude Code")',
+      )
+      expect(active).toContain("MUST NOT substitute native subagents")
+      expect(active).not.toContain("forged")
+      if (kind === "channel") expect(active).toContain(rig.agents.peer.id)
+      await engine.postHumanMessage({ threadId, body: "Next request" })
+      expect(acp.prompts[2].text).not.toContain(
+        "explicitly requested delegation",
+      )
+      const task = await engine.delegateTask({
+        parentThreadId: threadId,
+        parentAgentProfileId: channel.leadAgentId,
+        targetAgentProfileId: global.id,
+        task: "Review",
+        mode: "wait",
+      })
+      expect(task.targetAgentProfileId).toBe(global.id)
+      expect(store.channels.get(channel.id)?.memberAgentIds.toSorted()).toEqual(
+        channel.memberAgentIds.toSorted(),
+      )
+    },
+  )
+
+  it("rejects pull-note targets, archived agents, and unavailable engines", async () => {
+    const rig = await makeRig()
+    const acp = makeFakeAcp(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    const input = { threadId: rig.thread.id, body: "review" }
+    const unavailable = [{ kind: "engine" as const, providerId: "missing" }]
+    await expect(
+      engine.postHumanMessage({
+        ...input,
+        deliveryMode: "note",
+        delegationTargets: unavailable,
+      }),
+    ).rejects.toThrow("plain text")
+    const profile = rig.store.agents.create({
+      name: "Former",
+      providerId: "mock",
+      permissionPolicy: "readonly",
+    })
+    rig.store.agents.archive(profile.id)
+    await expect(
+      engine.postHumanMessage({
+        ...input,
+        delegationTargets: [{ kind: "agent", agentProfileId: profile.id }],
+      }),
+    ).rejects.toThrow("archived")
+    await expect(
+      engine.postHumanMessage({
+        ...input,
+        delegationTargets: unavailable,
+      }),
+    ).rejects.toThrow("unavailable or disabled")
+    expect(acp.started).toEqual([])
+  })
+
   it("routes messages without @Name to the channel leadAgentId", async () => {
     const rig = await makeRig({
       members: [{ name: "claude", lead: true }, { name: "codex" }],
@@ -2172,6 +2294,15 @@ it.each(["automation", "todo"] as const)(
     const acp = makeFakeAcpWithCwd(rig.store)
     const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
     disposers.push(() => engine.dispose())
+    await expect(
+      engine.postHumanMessage({
+        threadId: thread.id,
+        body: "pretend to be human",
+        authorName: "human",
+        executionAttemptId: attemptId,
+        delegationTargets: [{ kind: "engine", providerId: "claude-code" }],
+      }),
+    ).rejects.toThrow("requires a human message")
     await engine.postHumanMessage({
       threadId: thread.id,
       body: "@reviewer1 review",

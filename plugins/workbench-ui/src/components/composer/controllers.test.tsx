@@ -730,3 +730,87 @@ it("moves the current draft into the main editor before the drawer's close trans
   rerender(view(["main"]))
   expect(value()).toBe("Updated draft")
 })
+
+it("groups scoped members, global agents, installed engines and files after CJK text", async () => {
+  const { type, stores, input } = setup(async (method) => {
+    if (method === "acp.probePresets")
+      return [
+        { id: "claude-code", available: true },
+        { id: "antigravity", available: true },
+        { id: "local", label: "Custom Engine", available: true },
+        { id: "missing", available: false },
+        { id: "disabled", enabled: false, available: true },
+      ]
+    if (method === "workspace.listFiles")
+      return [{ path: "src/app.ts", name: "app.ts" }]
+    return []
+  })
+  act(() =>
+    stores.agent.set(([member]) => [
+      {
+        ...member,
+        id: "reviewer",
+        name: "Reviewer",
+        description: "Claude expert",
+      },
+      { ...member, id: "unrelated", name: "Private", workspaceId: "other" },
+      { ...member, id: "archived", name: "Old", archivedAt: "2026-01-01" },
+      member,
+    ]),
+  )
+  type("a@b")
+  expect(screen.queryByTestId("mention-menu")).toBeNull()
+  type("让@")
+  const menu = screen.getByTestId("mention-menu")
+  await waitFor(() => expect(menu.textContent).toContain("app.ts"))
+  expect(menu.textContent).toMatch(
+    /In this conversation.*Helper.*Global Agents.*Reviewer.*CLI Engines.*Claude Code.*Custom Engine.*Files.*app.ts/,
+  )
+  expect(menu.textContent).not.toMatch(/missing|disabled|Private|Old/)
+  type("让@claude")
+  expect(menu.textContent).toContain("Reviewer")
+  expect(menu.textContent).toContain("Claude Code")
+  expect(menu.textContent).not.toContain("Helper")
+  fireEvent.keyDown(input, { key: "ArrowDown" })
+  expect(
+    screen
+      .getByTestId("mention-engine-claude-code")
+      .getAttribute("aria-selected"),
+  ).toBe("true")
+  fireEvent.keyDown(input, { key: "ArrowUp" })
+  expect(
+    screen.getByTestId("mention-agent-reviewer").getAttribute("aria-selected"),
+  ).toBe("true")
+  for (const query of ["，@cc", "（@Claude Co", "@claude-co"]) {
+    type(query)
+    expect(menu.textContent).toContain("Claude Code")
+  }
+  type("让@agy")
+  expect(menu.textContent).toContain("Antigravity")
+  fireEvent.keyDown(input, { key: "Escape" })
+  expect(screen.queryByTestId("mention-menu")).toBeNull()
+})
+
+it("keeps retyped prose free of delegation when an earlier send fails", async () => {
+  const pending = Promise.withResolvers()
+  const sent: unknown[] = []
+  const { type, input, send } = setup(async (method, params) => {
+    if (method === "acp.probePresets")
+      return [{ id: "claude-code", label: "Claude Code", available: true }]
+    if (method === "channels.postHumanMessage") {
+      sent.push(params)
+      if (sent.length === 1) return pending.promise
+    }
+    return []
+  })
+  type("@cc")
+  fireEvent.click(await screen.findByRole("option", { name: /Claude Code/ }))
+  send()
+  expect(sent[0]).toHaveProperty("delegationTargets")
+  type("@Claude Code ")
+  await act(async () => pending.reject(new Error("timeout")))
+  expect(screen.getByRole("button", { name: en.restoreDraft })).toBeTruthy()
+  expect(input.querySelector('[data-chip-kind="engine"]')).toBeNull()
+  await act(async () => send())
+  expect(sent[1]).not.toHaveProperty("delegationTargets")
+})

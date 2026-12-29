@@ -119,7 +119,7 @@ export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
   list_team_agents:
     "Find available Heph Work teammates before delegating managed work. Excludes yourself and archived agents.",
   delegate_task:
-    "Assign work in a tracked child thread. Specify either targetAgent (name, ID or 'self' for a fresh clone) or targetEngine (provider ID), optionally with model and reasoning configOptions. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
+    "Assign work in a tracked child thread. Specify exactly one of targetAgentProfileId (exact profile ID), targetAgent (name, ID or 'self' for a fresh clone), or targetEngine (provider ID), optionally with model and reasoning configOptions. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
   task_status:
     "Read the status and result summary of a delegated task you started.",
   task_send:
@@ -156,6 +156,7 @@ const inputs = {
   }),
   list_team_agents: z.object({}),
   delegate_task: z.object({
+    targetAgentProfileId: nonblank.optional(),
     targetAgent: nonblank.optional(),
     targetEngine: nonblank.optional(),
     ...ExecutionConfigSchema.shape,
@@ -266,6 +267,7 @@ export interface CollabEnginePort {
     parentThreadId: string
     parentTurnId?: string
     parentAgentProfileId: string
+    targetAgentProfileId?: string
     targetAgent?: string
     targetEngine?: string
     model?: string

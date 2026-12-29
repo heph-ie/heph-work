@@ -158,6 +158,7 @@ export function resolveMentions<T extends NamedAgent>(
   profiles: readonly T[],
   explicitIds: readonly string[] = [],
   previous?: Pick<MessageDelivery, "body" | "mentionedAgentIds">,
+  delegationLabels: string[] = [],
 ): T[] {
   const selected = new Map<string, T>()
   const byId = new Map(profiles.map((agent) => [agent.id, agent]))
@@ -166,6 +167,12 @@ export function resolveMentions<T extends NamedAgent>(
     if (agent) selected.set(id, agent)
   }
   const names = new Set(profiles.flatMap(({ name, id }) => [name, id]))
+  // Longest match first, so an engine chip @Claude Code cannot also
+  // select a member named Claude. Explicit member IDs still take priority.
+  const delegated = new Set(
+    delegationLabels.map((label) => label.toLowerCase()),
+  )
+  for (const label of delegationLabels) names.add(label)
   const priorRefs = previous
     ? new Set(
         extractMentions(previous.body, names, true).map((ref) =>
@@ -174,6 +181,7 @@ export function resolveMentions<T extends NamedAgent>(
       )
     : undefined
   for (const ref of extractMentions(markdown, names, true)) {
+    if (delegated.has(ref.toLowerCase())) continue
     const agent = resolveAgentReference(ref, profiles, explicitIds)
     if (!agent) continue
     // Editing other prose must not assign an unchanged @name to a namesake.

@@ -19,6 +19,8 @@ import {
   delegatedTaskToLifecycleState,
   type ExecutionConfig,
   ExecutionConfigSchema,
+  type ExplicitDelegationTarget,
+  ExplicitDelegationTargetsSchema,
   extractMentions,
   formatAgentPersonaBlock,
   type GateOption,
@@ -148,6 +150,7 @@ export interface PostHumanMessageInput {
   requireApproval?: boolean
   attachmentArtifactIds?: string[]
   mentionedAgentIds?: string[]
+  delegationTargets?: ExplicitDelegationTarget[]
 }
 
 interface ManagedOwner {
@@ -191,6 +194,7 @@ export interface DelegateTaskInput {
   parentTurnId?: string
   parentAgentProfileId: string
   targetAgent?: string
+  targetAgentProfileId?: string
   targetEngine?: string
   model?: string
   configOptions?: Record<string, string>
@@ -551,7 +555,8 @@ export class ChannelBusEngine implements CollabEnginePort {
           (input.executionConfig ||
             input.attachmentArtifactIds?.length ||
             input.requireApproval ||
-            input.mentionedAgentIds?.length)
+            input.mentionedAgentIds?.length ||
+            input.delegationTargets?.length)
         )
           throw new Error("Pull notes support plain text only")
         if (
@@ -562,6 +567,13 @@ export class ChannelBusEngine implements CollabEnginePort {
           throw new Error("No matching active turn")
         if (!note && input.expectedTurnId)
           throw new Error("Expected turn requires a pull note")
+        if (input.delegationTargets?.length) {
+          if (origin.kind !== "human")
+            throw new Error("Explicit delegation requires a human message")
+          for (const target of input.delegationTargets)
+            if (target.kind === "agent")
+              this.explicitAgent(target.agentProfileId, thread.workspaceId)
+        }
         const delivery = this.store.deliveries.enqueue(thread.id, {
           requestId,
           kind: note ? "note" : "queue",
@@ -575,6 +587,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           attachments: input.attachmentArtifactIds,
           requireApproval: input.requireApproval,
           pinnedAgentIds: input.mentionedAgentIds,
+          delegationTargets: input.delegationTargets,
         })
         if (
           note ||
@@ -949,8 +962,16 @@ export class ChannelBusEngine implements CollabEnginePort {
       }
     }
 
-    if (!!input.targetAgent === !!input.targetEngine)
-      throw new Error("Specify exactly one of targetAgent or targetEngine")
+    if (
+      [
+        input.targetAgent,
+        input.targetAgentProfileId,
+        input.targetEngine,
+      ].filter(Boolean).length !== 1
+    )
+      throw new Error(
+        "Specify exactly one of targetAgent, targetAgentProfileId or targetEngine",
+      )
     const config = ExecutionConfigSchema.parse({
       model: input.model,
       configOptions: input.configOptions,
@@ -966,10 +987,11 @@ export class ChannelBusEngine implements CollabEnginePort {
       input.parentAgentProfileId,
       parentThread.workspaceId,
     )
-    const profile =
-      !input.targetAgent ||
-      input.targetAgent === "self" ||
-      input.targetAgent === parentActor.id
+    const profile = input.targetAgentProfileId
+      ? this.explicitAgent(input.targetAgentProfileId, parentThread.workspaceId)
+      : !input.targetAgent ||
+          input.targetAgent === "self" ||
+          input.targetAgent === parentActor.id
         ? parentActor
         : resolveAgentReference(
             input.targetAgent,
@@ -1830,6 +1852,44 @@ export class ChannelBusEngine implements CollabEnginePort {
     )
   }
 
+  private explicitAgent(id: string, workspaceId: string) {
+    if (id.startsWith("engine-"))
+      throw new Error("Engine identities cannot be selected as agents")
+    return this.store.agents.requireAvailable(id, workspaceId)
+  }
+
+  private async explicitDelegationDirective(
+    thread: Thread,
+    targets: ExplicitDelegationTarget[],
+  ): Promise<string> {
+    // Resolve the current registry once, outside the dispatch transaction.
+    // Display labels from the client never confer authority.
+    const engines = targets.some((target) => target.kind === "engine")
+      ? await this.options.listEngines?.()
+      : undefined
+    const lines = targets.map((target) => {
+      if (target.kind === "engine") {
+        const engine = engines?.find(({ id }) => id === target.providerId)
+        if (!engine)
+          throw new Error(
+            `Engine "${target.providerId}" unavailable or disabled`,
+          )
+        return `- delegate_task ${JSON.stringify({ targetEngine: engine.id })} (engine: ${JSON.stringify(engine.label)})`
+      }
+      const agent = this.explicitAgent(
+        target.agentProfileId,
+        thread.workspaceId,
+      )
+      return `- delegate_task ${JSON.stringify({ targetAgentProfileId: agent.id })} (name: ${JSON.stringify(agent.name)}, provider: ${JSON.stringify(agent.providerId)})`
+    })
+    return [
+      "The human explicitly requested delegation. Call heph-collab delegate_task for each target below with the assigned task. You MUST NOT substitute native subagents. Use worktree isolation for concurrent writers.",
+      ...lines,
+    ]
+      .join("\n")
+      .replaceAll("<", "\\u003c")
+  }
+
   private deliveryRecipients(
     thread: Thread,
     delivery: MessageDelivery,
@@ -2249,6 +2309,14 @@ export class ChannelBusEngine implements CollabEnginePort {
         ? this.managedOwnerByTrigger.get(pending)
         : undefined
 
+    const directive =
+      origin?.kind === "human" && delivery?.delegationTargets?.length
+        ? await this.explicitDelegationDirective(
+            opts.thread,
+            delivery.delegationTargets,
+          )
+        : undefined
+
     // Queued dispatches, wakes and initial child launches enter here directly.
     this.acquireBusy(threadId, busyId)
     const start = await this.enqueue(threadId, () =>
@@ -2284,6 +2352,7 @@ export class ChannelBusEngine implements CollabEnginePort {
                 agentProfileId: execution?.createdByAgentId,
                 body: source.body,
                 artifactIds: source.attachments,
+                delegationTargets: source.delegationTargets,
                 executionConfig: source.executionConfig && {
                   ...source.executionConfig,
                   agentProfileId: agent.id,
@@ -2731,6 +2800,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           kind: trigger.authorType === "human" ? "request" : "contract",
           text: bodyPrompt,
         })
+        if (directive) segments.push({ kind: "authority", text: directive })
         if (teammates.length > 0)
           segments.push({
             kind: "authority",
@@ -3282,6 +3352,7 @@ export class ChannelBusService extends Service {
         requireApproval: z.boolean().optional(),
         attachmentArtifactIds: z.array(z.string().min(1)).optional(),
         mentionedAgentIds: z.array(z.string().min(1)).optional(),
+        delegationTargets: ExplicitDelegationTargetsSchema.optional(),
       }),
       handler: (params: unknown) => {
         const input = params as PostHumanMessageInput

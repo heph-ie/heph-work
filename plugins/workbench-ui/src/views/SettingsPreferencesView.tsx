@@ -11,11 +11,11 @@ import {
   SettingsPage as UiSettingsPage,
 } from "@heph/ui"
 import { Monitor, Moon, RotateCcw, Sun, Volume2 } from "lucide-react"
-import { type ReactNode, useState } from "react"
+import { type ReactNode, useEffect, useState } from "react"
 import { STREAM_WIDTH_DEFAULT, useApp } from "../app-context.js"
 import { dictionaryFor } from "../i18n/index.js"
 import { pairId, themeId, themePreview } from "../lib/color-themes.js"
-import { getDesktopBridge } from "../lib/desktop.js"
+import { type CloseBehavior, getDesktopBridge } from "../lib/desktop.js"
 import {
   DEFAULT_PREFERENCES,
   playNotificationChime,
@@ -78,6 +78,64 @@ export function PreferenceRow({
     >
       {children}
     </SettingsRow>
+  )
+}
+
+function CloseBehaviorRow() {
+  const bridge = getDesktopBridge()
+  const { t, toast } = useApp()
+  const labels = t.desktopClose
+  const [behavior, setBehavior] = useState<CloseBehavior>()
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (!bridge?.getCloseBehavior || saving) return
+    let active = true
+    // A remembered choice can change while this page is hidden.
+    function refresh() {
+      bridge?.getCloseBehavior().then(
+        (value) => {
+          if (active) setBehavior(value)
+        },
+        (error) => {
+          if (active) toast.show({ tone: "fail", title: String(error) })
+        },
+      )
+    }
+    refresh()
+    window.addEventListener("focus", refresh)
+    return () => {
+      active = false
+      window.removeEventListener("focus", refresh)
+    }
+  }, [bridge, saving, toast])
+
+  if (!bridge || !behavior) return null
+  return (
+    <PreferenceRow label={labels.preference}>
+      <Select<CloseBehavior>
+        ariaLabel={labels.preference}
+        value={behavior}
+        disabled={saving}
+        options={[
+          { value: "ask", label: labels.ask },
+          { value: "minimize", label: labels.minimize },
+          { value: "quit", label: labels.quit },
+        ]}
+        onChange={async (value) => {
+          setSaving(true)
+          try {
+            await bridge.setCloseBehavior(value)
+            setBehavior(value)
+            showSettingsSaved(toast, t.saved)
+          } catch (error) {
+            toast.show({ tone: "fail", title: String(error) })
+          } finally {
+            setSaving(false)
+          }
+        }}
+      />
+    </PreferenceRow>
   )
 }
 
@@ -218,6 +276,7 @@ export function SettingsPreferencesView() {
           />
         </PreferenceRow>
         <ColorThemeRow />
+        <CloseBehaviorRow />
       </SettingsCard>
       <SettingsCard>
         <PreferenceRow

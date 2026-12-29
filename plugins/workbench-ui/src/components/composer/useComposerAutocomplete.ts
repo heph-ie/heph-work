@@ -6,6 +6,8 @@ import type {
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../../app-context.js"
 import { useStore, useUiSlots } from "../../hooks.js"
+import { PRESET_LABELS } from "../../lib/project-helpers.js"
+import { useEnginePresets } from "../../lib/useEngineIds.js"
 import { RpcCallError } from "../../rpc-client.js"
 
 import type { AcpCommandInfo } from "./useComposerSessionMeta.js"
@@ -17,7 +19,15 @@ interface AgentMention {
   label: string
   avatar?: AgentAvatarModel
   permissionPolicy: PermissionPolicy
-  description?: string
+  isMember: boolean
+  model?: string
+}
+
+interface EngineMention {
+  kind: "engine"
+  id: string
+  providerId: string
+  label: string
 }
 
 interface FileMention {
@@ -27,7 +37,21 @@ interface FileMention {
   name: string
 }
 
-export type MentionCandidate = AgentMention | FileMention
+export type MentionCandidate = AgentMention | EngineMention | FileMention
+
+const engineAliases: Record<string, string> = {
+  "claude-code": "cc",
+  antigravity: "agy",
+}
+
+// Allow adjacent CJK text and punctuation, keeping email addresses intact.
+const mentionPattern = /(?<![\w@])@([\p{L}\p{N}\p{M}_./ -]*)$/u
+
+export function mentionSection(candidate: MentionCandidate) {
+  if (candidate.kind === "file") return "files"
+  if (candidate.kind === "engine") return "mentionEngines"
+  return candidate.isMember ? "mentionMembers" : "mentionGlobalAgents"
+}
 
 export interface SlashCandidate extends AcpCommandInfo {
   source: "agent" | "skill" | "mcp" | "workbench" | "plugin"
@@ -75,29 +99,10 @@ export function useComposerAutocomplete({
   const daemon = useStore(stores.daemon)
   const [fileMentions, setFileMentions] = useState<FileMention[]>([])
   const fileReqRef = useRef(0)
-  const mentionQuery = useMemo(() => {
-    const match = /(?:^|\s)@([\w./-]*)$/.exec(before)
-    return match ? match[1] : null
-  }, [before])
-
-  const agentMentions = useMemo<AgentMention[]>(() => {
-    if (mentionQuery === null || dismissed) {
-      return []
-    }
-    const needle = mentionQuery.toLowerCase()
-    return activeAgents
-      .filter((agent) => activeMemberIds.includes(agent.id))
-      .filter((agent) => agent.name.toLowerCase().includes(needle))
-      .map((agent) => ({
-        kind: "agent",
-        id: agent.id,
-        providerId: agent.providerId,
-        label: agent.name,
-        avatar: agent.avatar,
-        permissionPolicy: agent.permissionPolicy,
-        description: agent.description,
-      }))
-  }, [activeAgents, activeMemberIds, dismissed, mentionQuery])
+  const slashQuery = /(?:^|\s)\/([\w.:/-]*)$/.exec(before)?.[1] ?? null
+  const mentionQuery =
+    slashQuery === null ? (mentionPattern.exec(before)?.[1] ?? null) : null
+  const presets = useEnginePresets(true, mentionQuery !== null && !dismissed)
 
   useEffect(() => {
     if (mentionQuery === null || dismissed) {
@@ -162,8 +167,43 @@ export function useComposerAutocomplete({
     if (mentionQuery === null || dismissed) {
       return []
     }
-    return [...agentMentions, ...fileMentions]
-  }, [agentMentions, dismissed, fileMentions, mentionQuery])
+    const needle = mentionQuery.toLowerCase()
+    function matches(...fields: (string | undefined)[]) {
+      return fields.some((field) => field?.toLowerCase().includes(needle))
+    }
+    const members: AgentMention[] = []
+    const globalAgents: AgentMention[] = []
+    for (const agent of activeAgents) {
+      if (!matches(agent.name, agent.providerId, agent.description)) continue
+      const isMember = activeMemberIds.includes(agent.id)
+      const group = isMember ? members : globalAgents
+      group.push({
+        kind: "agent",
+        id: agent.id,
+        providerId: agent.providerId,
+        label: agent.name,
+        avatar: agent.avatar,
+        permissionPolicy: agent.permissionPolicy,
+        isMember,
+        model: agent.defaultModel,
+      })
+    }
+    const engines: EngineMention[] = []
+    for (const preset of presets) {
+      const id = preset.id
+      const label = preset.label || PRESET_LABELS[id] || id
+      if (matches(label, id) || engineAliases[id] === needle)
+        engines.push({ kind: "engine", id, providerId: id, label })
+    }
+    return [...members, ...globalAgents, ...engines, ...fileMentions]
+  }, [
+    activeAgents,
+    activeMemberIds,
+    dismissed,
+    fileMentions,
+    mentionQuery,
+    presets,
+  ])
 
   const [pluginCommands, setPluginCommands] = useState<AcpCommandInfo[]>([])
   const commandRequest = useRef<Promise<AcpCommandInfo[]> | null>(null)
@@ -235,10 +275,6 @@ export function useComposerAutocomplete({
     }
   }, [client, generation, workspaceId])
 
-  const slashQuery =
-    mentionQuery === null
-      ? (/(?:^|\s)\/([\w.:/-]*)$/.exec(before)?.[1] ?? null)
-      : null
   const slashCandidates = useMemo<SlashCandidate[]>(() => {
     if (slashQuery === null || dismissed) return []
     const needle = slashQuery.toLowerCase()
@@ -324,8 +360,6 @@ export function useComposerAutocomplete({
     endpoint,
     commandRequest,
     mentionCandidates,
-    agentMentions,
-    fileMentions,
     slashCandidates,
     index,
     setIndex,

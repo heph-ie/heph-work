@@ -284,6 +284,48 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
     await expect(byId("restart-daemon-button")).toHaveCount(0)
     await byId("sidebar-back-button").click()
     await expect(byId("sidebar-slot-sample-native")).toBeVisible()
+
+    const desktopApp = app
+    const closeWindow = () =>
+      desktopApp.evaluate(({ BrowserWindow }) => {
+        BrowserWindow.getAllWindows()[0]?.close()
+      })
+    const visible = () =>
+      desktopApp.evaluate(({ BrowserWindow }) =>
+        BrowserWindow.getAllWindows().map((window) => window.isVisible()),
+      )
+    const runningPid = daemonPid()
+    const prompt = page.getByRole("dialog", { name: "关闭 Heph Work？" })
+    await closeWindow()
+    await expect(prompt).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(prompt).toBeHidden()
+    expect(await visible()).toEqual([true])
+    await closeWindow()
+    await prompt.getByText("记住我的选择").click()
+    await prompt.getByRole("button", { name: "最小化到后台" }).click()
+    for (let i = 0; i < 2; i++) {
+      if (i) await closeWindow()
+      await expect.poll(visible).toEqual([false])
+      expect(daemonPid()).toBe(runningPid)
+      await desktopApp.evaluate(({ app }) => {
+        app.emit("activate", {}, false)
+      })
+      await expect.poll(visible).toEqual([true])
+    }
+    await app.close()
+    app = undefined
+    await expect
+      .poll(() => {
+        try {
+          process.kill(runningPid, 0)
+          return true
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return false
+          throw error
+        }
+      })
+      .toBe(false)
   } finally {
     try {
       await app?.close()

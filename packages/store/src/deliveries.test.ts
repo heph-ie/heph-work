@@ -186,3 +186,103 @@ it("recovers pending deliveries after restart without replaying notes or losing 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it("upgrades a populated v13 database copy and retains human delegation through recovery", () => {
+  const dir = mkdtempSync(join(tmpdir(), "heph-migration-"))
+  const path = join(dir, "copy.db")
+  let store = openStore(join(dir, "original.db"))
+  try {
+    const workspaceId = store.workspaces.create({
+      name: "test",
+      rootPath: dir,
+    }).id
+    const leadAgentId = store.agents.create({
+      name: "lead",
+      providerId: "codex",
+    }).id
+    const channelId = store.channels.create({
+      workspaceId,
+      name: "test",
+      kind: "dm",
+      leadAgentId,
+      memberAgentIds: [leadAgentId],
+    }).id
+    const threadId = store.threads.create({ workspaceId, channelId }).id
+    const human = {
+      threadId,
+      authorType: "human" as const,
+      authorLabel: "Me",
+      body: "old",
+    }
+    const old = store.messages.append(human)
+    const request = {
+      requestId: "legacy",
+      kind: "queue" as const,
+      body: "old",
+      origin: { kind: "human" as const },
+    }
+    const queued = store.deliveries.enqueue(threadId, request)
+    store.db.exec(
+      "ALTER TABLE messages DROP COLUMN delegation_targets_json; PRAGMA user_version=13",
+    )
+    store.db.prepare("VACUUM INTO ?").run(path)
+    store.db.close()
+    store = openStore(path)
+    expect(store.messages.listByThread(threadId)).toEqual([old])
+    expect(store.deliveries.apply(threadId, { op: "claim" })[0].id).toBe(
+      queued.id,
+    )
+    store.deliveries.apply(threadId, {
+      op: "failed",
+      id: queued.id,
+      errorMessage: "done",
+    })
+    const engine = {
+      kind: "engine" as const,
+      providerId: "codex",
+      label: "Codex",
+    }
+    const agent = { kind: "agent" as const, agentProfileId: "codex" }
+    const input = {
+      ...request,
+      requestId: "new",
+      delegationTargets: [engine, agent, { ...engine, label: "duplicate" }],
+    }
+    expect(() =>
+      store.deliveries.enqueue(threadId, {
+        ...input,
+        origin: { kind: "todo", sourceId: "1" },
+      }),
+    ).toThrow(/human/)
+    expect(() =>
+      store.deliveries.enqueue(threadId, {
+        ...input,
+        delegationTargets: Array(17).fill(engine),
+      }),
+    ).toThrow()
+    const row = store.deliveries.enqueue(threadId, input)
+    expect(row.delegationTargets).toEqual([engine, agent])
+    store.db.close()
+    store = openStore(path)
+    store.deliveries.recover()
+    store.deliveries.apply(threadId, { op: "resume" })
+    const [claimed] = store.deliveries.apply(threadId, { op: "claim" })
+    expect(claimed.delegationTargets).toEqual([engine, agent])
+    const delegated = {
+      ...human,
+      body: "new",
+      delegationTargets: claimed.delegationTargets,
+    }
+    expect(() =>
+      store.messages.append({ ...delegated, authorType: "agent" }),
+    ).toThrow(/human/)
+    store.messages.append(delegated)
+    expect(store.messages.listByThread(threadId)).toMatchObject([
+      old,
+      delegated,
+    ])
+  } finally {
+    store.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

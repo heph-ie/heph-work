@@ -1907,6 +1907,117 @@ describe("workbench UI regressions & interactions", () => {
     )
   })
 
+  it.each([
+    {
+      query: "claude",
+      label: "claude",
+      target: { kind: "agent", agentProfileId: "ag_1" },
+    },
+    {
+      query: "cc",
+      label: "Claude Code",
+      target: { kind: "engine", providerId: "claude-code" },
+    },
+  ])(
+    "keeps the $label chip across thread changes and failed sends, then removes its target on deletion",
+    async ({ query, label, target }) => {
+      const stores = createWorkbenchStores()
+      seedStores(stores)
+      const client = mockClient()
+      const posts: unknown[] = []
+      client.call.mockImplementation(
+        async (method: string, params: unknown) => {
+          if (method === "acp.probePresets")
+            return [
+              { id: "claude-code", label: "Claude Code", available: true },
+            ]
+          if (method === "channels.postHumanMessage") {
+            posts.push(params)
+            if (posts.length === 1) throw new Error("send failed")
+          }
+          return []
+        },
+      )
+      const mount = (threadId: string) =>
+        renderApp(
+          stores,
+          client,
+          <ChatComposer
+            channelId="ch_1"
+            memberAgentIds={["ag_2"]}
+            threadId={threadId}
+            workspaceId="ws_1"
+          />,
+        )
+      const a = mount("th_1")
+      const input = () => screen.getByTestId("composer-input")
+      fireEvent.change(input(), { target: { value: `让@${query}` } })
+      await screen.findByRole("option", { name: new RegExp(label) })
+      fireEvent.keyDown(input(), { key: "Tab" })
+      const chip = () =>
+        input().querySelector(`[data-chip-kind="${target.kind}"]`)
+      await waitFor(() => expect(chip()?.textContent).toContain(`@${label}`))
+      a.unmount()
+      const b = mount("th_2")
+      expect(chip()).toBeNull()
+      b.unmount()
+      mount("th_1")
+      await waitFor(() => expect(chip()?.textContent).toContain(`@${label}`))
+      fireEvent.click(screen.getByTestId("composer-send"))
+      await screen.findByText("send failed")
+      expect(posts).toEqual([
+        {
+          threadId: "th_1",
+          requestId: expect.any(String),
+          body: `让@${label}`,
+          deliveryMode: "queue",
+          delegationTargets: [{ ...target, label }],
+        },
+      ])
+      await waitFor(() => expect(chip()?.textContent).toContain(`@${label}`))
+      // Even identical pasted prose must not inherit the deleted chip's authority.
+      fireEvent.change(input(), { target: { value: `让@${label}` } })
+      expect(chip()).toBeNull()
+      fireEvent.click(screen.getByTestId("composer-send"))
+      await waitFor(() => expect(posts).toHaveLength(2))
+      expect(posts[1]).not.toHaveProperty("delegationTargets")
+      expect(posts[1]).not.toHaveProperty("mentionedAgentIds")
+      expect(posts[1]).not.toHaveProperty(
+        "requestId",
+        (posts[0] as { requestId: string }).requestId,
+      )
+    },
+  )
+
+  it("pins current member chips in a channel without delegating to a global agent", async () => {
+    const stores = createWorkbenchStores()
+    seedStores(stores, { channelKind: "channel" })
+    const client = mockClient()
+    renderApp(
+      stores,
+      client,
+      <ChatComposer
+        channelId="ch_1"
+        memberAgentIds={["ag_1", "ag_2"]}
+        threadId="th_1"
+        workspaceId="ws_1"
+      />,
+    )
+    const input = screen.getByTestId("composer-input")
+    fireEvent.change(input, { target: { value: "让@codex" } })
+    fireEvent.keyDown(input, { key: "Enter" })
+    fireEvent.click(screen.getByTestId("composer-send"))
+    await waitFor(() =>
+      expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
+        threadId: "th_1",
+        body: "让@codex",
+        deliveryMode: "queue",
+        requestId: expect.any(String),
+        mentionedAgentIds: ["ag_2"],
+      }),
+    )
+  })
+
   it("shows the non-default permissions chip only when access differs from default", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel" })
@@ -5825,6 +5936,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         authorType: "human",
         authorLabel: "human",
         body: "check image",
+        delegationTargets: [{ kind: "engine", providerId: "claude-code" }],
         artifactIds: ["art_img_1"],
         hopCount: 0,
         createdAt: NOW,
@@ -5866,6 +5978,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     expect(turnClient.call).toHaveBeenCalledWith("channels.postHumanMessage", {
       threadId: "th_1",
       body: "check image",
+      delegationTargets: [{ kind: "engine", providerId: "claude-code" }],
       deliveryMode: "auto",
       attachmentArtifactIds: ["art_img_1"],
     })

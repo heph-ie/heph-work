@@ -1,5 +1,16 @@
 /** Simplified Chinese UI copy (v1 bilingual: zh-CN + en only). */
 export const zhCN = {
+  desktopClose: {
+    title: "关闭 Heph Work？",
+    description:
+      "最小化后，守护进程和任务会在后台继续运行。退出应用将停止本地守护进程。",
+    active: "当前有正在运行的 Agent 任务",
+    remember: "记住我的选择",
+    minimize: "最小化到后台",
+    quit: "退出应用",
+    preference: "关闭窗口时",
+    ask: "每次询问",
+  },
   gitDelivery: {
     unifiedView: "统一视图",
     splitView: "并排视图",
@@ -229,6 +240,9 @@ export const zhCN = {
   themeSystem: "跟随系统",
   themeLight: "浅色",
   themeDark: "深色",
+  mentionMembers: "当前对话",
+  mentionGlobalAgents: "全局智能体",
+  mentionEngines: "CLI 引擎",
   composerPlaceholder: "随便问点什么 · @ 提及文件或队友，/ 调出命令",
   emptyThread: "选择左侧会话开始对话",
   emptyChannel: "选择左侧频道开始协作",

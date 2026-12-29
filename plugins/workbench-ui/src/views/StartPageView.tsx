@@ -333,6 +333,12 @@ function ProjectDraft({
         .call("channels.postHumanMessage", {
           threadId: thread.id,
           requestId: payload.requestId,
+          ...(channel.kind === "channel" && payload.mentionedAgentIds
+            ? { mentionedAgentIds: payload.mentionedAgentIds }
+            : {}),
+          ...(payload.delegationTargets
+            ? { delegationTargets: payload.delegationTargets }
+            : {}),
           body: payload.body || payload.files.map((f) => f.name).join(", "),
           deliveryMode: "auto",
           ...(payload.modelId || payload.configOptions

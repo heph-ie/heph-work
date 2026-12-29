@@ -1215,7 +1215,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 13,
+        user_version: 14,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1889,7 +1889,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 13,
+        user_version: 14,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
@@ -3030,6 +3030,7 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
     ALTER TABLE automations DROP COLUMN model;
     ALTER TABLE automations DROP COLUMN config_options_json;
     ALTER TABLE automation_runs DROP COLUMN model;
+    ALTER TABLE messages DROP COLUMN delegation_targets_json;
     ALTER TABLE messages DROP COLUMN execution_config_json;
     PRAGMA user_version = 10;
   `

@@ -335,3 +335,33 @@ it("locks the created thread's permissions and worktree across upload retries", 
     expect(call.mock.calls.filter(([name]) => name === method)).toHaveLength(1)
   }
 })
+
+it("forwards a selected CLI chip to the first DM turn without adding a member", async () => {
+  const { call } = mount((method) => {
+    if (method === "acp.probePresets")
+      return Promise.resolve([
+        { id: "codex", label: "Codex", available: true },
+        { id: "claude-code", label: "Claude Code", available: true },
+      ])
+  })
+  fireEvent.change(screen.getByTestId("composer-input"), {
+    target: { value: "让@cc" },
+  })
+  fireEvent.click(await screen.findByRole("option", { name: /Claude Code/ }))
+  fireEvent.click(screen.getByTestId("composer-send"))
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.objectContaining({
+        body: "让@Claude Code",
+        delegationTargets: [
+          { kind: "engine", providerId: "claude-code", label: "Claude Code" },
+        ],
+      }),
+    ),
+  )
+  expect(call).toHaveBeenCalledWith(
+    "channel.create",
+    expect.objectContaining({ kind: "dm", memberAgentIds: ["lead"] }),
+  )
+})

@@ -224,6 +224,9 @@ export function mapMessage(row: Row): Message {
       row.execution_config_json,
     ),
     notice: jparse<Message["notice"]>(row.notice_json),
+    delegationTargets: jparse<Message["delegationTargets"]>(
+      row.delegation_targets_json,
+    ),
     attachments: jparse<Message["attachments"]>(row.attachments),
     artifactIds: jparse<Message["artifactIds"]>(row.artifact_ids),
     createdAt: String(row.created_at),
@@ -2189,6 +2192,8 @@ export class Orchestrator {
         }
       }
       case "message.append": {
+        if (command.delegationTargets?.length && command.authorType !== "human")
+          throw new Error("Only human messages can request delegation")
         const thread = this.mustThread(command.threadId)
         if (command.agentProfileId) {
           this.mustAgent(command.agentProfileId)
@@ -2212,6 +2217,7 @@ export class Orchestrator {
           rootRequestId: command.rootRequestId,
           hopCount: command.hopCount ?? 0,
           notice: command.notice,
+          delegationTargets: command.delegationTargets,
           attachments: command.attachments,
           artifactIds: command.artifactIds,
           createdAt: now(),
@@ -2228,6 +2234,7 @@ export class Orchestrator {
           hop_count: message.hopCount,
           execution_config_json: jstr(message.executionConfig),
           notice_json: jstr(message.notice),
+          delegation_targets_json: jstr(message.delegationTargets),
           attachments: jstr(message.attachments),
           artifact_ids: jstr(message.artifactIds),
           created_at: message.createdAt,

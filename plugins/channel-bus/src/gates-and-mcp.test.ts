@@ -536,44 +536,47 @@ describe("collab MCP tools", () => {
     expect(link?.artifactIds).toEqual([artifacts[0]?.id])
   })
 
-  it("delegate_task creates a subagent child thread and task_status/task_cancel manage it", async () => {
-    const rig = await makeRig()
-    const acp = makeFakeAcp(rig.store)
-    const worktree = makeFakeWorktree()
-    const engine = makeEngine(rig, acp, worktree)
-    const gates = makeGateService(rig)
-    const handlers = createCollabMcpHandlers(
-      makeCollabDeps(rig, engine, gates, worktree),
-    )
-    const turn = await seedTurn(rig, "claude", { body: "start" })
+  it.each(["targetAgent", "targetAgentProfileId"])(
+    "delegate_task via %s creates a tracked child thread",
+    async (key) => {
+      const rig = await makeRig()
+      const acp = makeFakeAcp(rig.store)
+      const worktree = makeFakeWorktree()
+      const engine = makeEngine(rig, acp, worktree)
+      const gates = makeGateService(rig)
+      const handlers = createCollabMcpHandlers(
+        makeCollabDeps(rig, engine, gates, worktree),
+      )
+      const turn = await seedTurn(rig, "claude", { body: "start" })
 
-    const delegated = (await handlers.delegate_task(collabCtx(rig, turn), {
-      targetAgent: "codex",
-      task: "refactor the parser",
-      mode: "async",
-    })) as {
-      taskId: string
-      childThreadId: string
-      status: string
-      isolation: string
-    }
+      const delegated = (await handlers.delegate_task(collabCtx(rig, turn), {
+        [key]: key === "targetAgent" ? "codex" : rig.agents.codex?.id,
+        task: "refactor the parser",
+        mode: "async",
+      })) as {
+        taskId: string
+        childThreadId: string
+        status: string
+        isolation: string
+      }
 
-    expect(delegated.taskId).toBeTruthy()
-    const child = rig.store.threads.get(delegated.childThreadId)
-    expect(child?.parentThreadId).toBe(rig.thread.id)
-    expect(child?.relationshipToParent).toBe("subagent")
-    await waitUntil(() => acp.started.includes("codex"))
+      expect(delegated.taskId).toBeTruthy()
+      const child = rig.store.threads.get(delegated.childThreadId)
+      expect(child?.parentThreadId).toBe(rig.thread.id)
+      expect(child?.relationshipToParent).toBe("subagent")
+      await waitUntil(() => acp.started.includes("codex"))
 
-    const status = (await handlers.task_status(collabCtx(rig, turn), {
-      taskId: delegated.taskId,
-    })) as { taskId: string; status: string }
-    expect(status.taskId).toBe(delegated.taskId)
+      const status = (await handlers.task_status(collabCtx(rig, turn), {
+        taskId: delegated.taskId,
+      })) as { taskId: string; status: string }
+      expect(status.taskId).toBe(delegated.taskId)
 
-    await waitUntil(() => {
-      const task = rig.store.delegatedTasks.get(delegated.taskId)
-      return task?.status === "completed"
-    })
-  })
+      await waitUntil(() => {
+        const task = rig.store.delegatedTasks.get(delegated.taskId)
+        return task?.status === "completed"
+      })
+    },
+  )
 
   it("delegate_task clones the caller by name and rejects missing targets", async () => {
     const rig = await makeRig()
@@ -1525,7 +1528,10 @@ it("advertises and enforces nonblank MCP parameters", async () => {
     [...COLLAB_TOOLS].sort(),
   )
   expect(COLLAB_TOOL_INPUT_SCHEMAS.delegate_task).toMatchObject({
-    properties: { task: { pattern: "\\S" } },
+    properties: {
+      targetAgentProfileId: { type: "string" },
+      task: { pattern: "\\S" },
+    },
     required: ["task"],
   })
   const handlers = createCollabMcpHandlers({} as CollabMcpDeps)

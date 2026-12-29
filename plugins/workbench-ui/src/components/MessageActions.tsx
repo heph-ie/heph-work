@@ -127,6 +127,9 @@ export function RetryMessage({
         threadId: message.threadId,
         body: message.body,
         deliveryMode: "auto",
+        ...(message.delegationTargets?.length
+          ? { delegationTargets: message.delegationTargets }
+          : {}),
         ...(message.artifactIds?.length
           ? { attachmentArtifactIds: message.artifactIds }
           : {}),

@@ -3996,10 +3996,17 @@ describe("daemon ownership and capabilities", () => {
     expect(daemon.store.turns.get(turn.id)?.status).toBe("running")
     const health = (await fetch(`${daemon.url}/api/health`, {
       headers: { authorization: `Bearer ${daemon.token}` },
-    }).then((r) => r.json())) as { daemonInstanceId: string }
+    }).then((r) => r.json())) as {
+      daemonInstanceId: string
+      buildFingerprint: string
+    }
     expect(health).toMatchObject({
+      buildFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
       pid: process.pid,
       daemonInstanceId: expect.any(String),
+    })
+    expect(await rpc(daemon, "daemon.info")).toMatchObject({
+      buildFingerprint: health.buildFingerprint,
     })
     expect(await rpc(daemon, "system.info")).toMatchObject({
       pid: process.pid,

@@ -5,7 +5,18 @@ export type NotificationRoute = Extract<
   { kind: "channel" | "needs-you" }
 >
 
+export type CloseBehavior = "ask" | "minimize" | "quit"
+
 export interface HephDesktopBridge {
+  onCloseRequested(listener: (requestId: string | null) => void): () => void
+  acknowledgeClose(requestId: string): Promise<void>
+  resolveClose(
+    requestId: string,
+    action: "cancel" | "minimize" | "quit",
+    remember: boolean,
+  ): Promise<void>
+  getCloseBehavior(): Promise<CloseBehavior>
+  setCloseBehavior(value: CloseBehavior): Promise<void>
   notify?: (payload: {
     title: string
     body: string

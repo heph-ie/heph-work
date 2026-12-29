@@ -94,6 +94,7 @@ import {
   resolvePluginTree,
 } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
+import { runtimeFingerprint } from "./runtime-fingerprint.js"
 import {
   DaemonSettingsPatchSchema,
   loadDaemonSettings,
@@ -109,6 +110,10 @@ import { resolveWorkspaceRoot } from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
 
 export { CORE_PLUGIN_IDS } from "./plugin-resolver.js"
+
+const buildFingerprint = runtimeFingerprint(
+  path.join(import.meta.dirname, `cli${path.extname(import.meta.filename)}`),
+)
 
 const corePluginMetadata = new Map([
   [
@@ -949,6 +954,7 @@ async function bootDaemon(
   for (const spec of currentSettings.mcpServers)
     ctx.mcpRegistry.upsert(spec, { layer: "user_override" })
   const health = {
+    buildFingerprint,
     status: "ok",
     profile: opts.profile,
     pid: process.pid,
@@ -1413,6 +1419,7 @@ async function bootDaemon(
       method,
       handler: async () => ({
         homeDir: opts.homeDir,
+        buildFingerprint,
         daemonInstanceId,
         pid: process.pid,
         dbPath: opts.dbPath,

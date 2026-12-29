@@ -1,7 +1,7 @@
 // Deterministic stdio ACP v1 agent used by @core/acp-runtime tests.
 // Scenarios are selected with CLI flags so every test drives the same
 // fixture:
-//   --scenario default|permission|slow|background
+//   --scenario default|permission|slow|background|delegate-engine
 //   --permission-intent edit|execute   (toolCall.kind for `permission`)
 //   --supports-mcp true|false          (advertise mcpCapabilities)
 //   --supports-load true|false         (advertise loadSession)
@@ -15,6 +15,7 @@
 //   --reply-delay <ms>                 (pause after the default first chunk)
 //   --delay <ms>                       (slow-scenario settle delay)
 //   --ignore-cancel true|false         (ignore session/cancel notifications)
+import { spawn } from "node:child_process"
 import {
   appendFileSync,
   closeSync,
@@ -68,6 +69,7 @@ function request(method, params) {
   return new Promise((resolve) => pendingResponses.set(id, resolve))
 }
 
+let collabServer
 let settlePrompt = null
 const sessionId = "mock-session-1"
 let forkCounter = 0
@@ -144,6 +146,10 @@ rl.on("line", (line) => {
       })
       break
     case "session/new":
+      if (scenario === "delegate-engine")
+        collabServer = msg.params.mcpServers.find(
+          (s) => s.name === "heph-collab",
+        )
       if (mcpLog) {
         if ("HEPH_TOKEN" in process.env)
           throw new Error("inherited daemon token")
@@ -294,8 +300,70 @@ function controlledPrompt(msg) {
   })
 }
 
+// Simulate only the model's choice. Use the actual session-scoped stdio MCP
+// bridge and derive the target from the Lead's prompt, never the test input.
+async function delegateEngine(server, targetEngine) {
+  const bridge = spawn(server.command, server.args, {
+    env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
+    stdio: ["pipe", "pipe", "inherit"],
+    timeout: 15000,
+  })
+  const send = (message) =>
+    bridge.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
+  try {
+    send({
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "fixture", version: "1" },
+      },
+    })
+    for await (const line of readline.createInterface({
+      input: bridge.stdout,
+    })) {
+      const { id, result, error } = JSON.parse(line)
+      if (error || result?.isError)
+        throw new Error("Delegation MCP call failed")
+      if (id === 1) {
+        send({ method: "notifications/initialized" })
+        send({
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "delegate_task",
+            arguments: {
+              targetEngine,
+              task: "Review README",
+              isolation: "worktree",
+              mode: "async",
+            },
+          },
+        })
+      }
+      if (id === 2) return
+    }
+    throw new Error("Bridge closed before delegation")
+  } finally {
+    bridge.stdin.end()
+  }
+}
+
 async function runScenario(msg, selected = scenario) {
   switch (selected) {
+    case "delegate-engine": {
+      const prompt = msg.params.prompt.map((block) => block.text).join("\n")
+      const match = /^- delegate_task (\{"targetEngine":"[^"]+"\})/m.exec(
+        prompt,
+      )
+      if (match && collabServer) {
+        const server = collabServer
+        collabServer = undefined
+        await delegateEngine(server, JSON.parse(match[1]).targetEngine)
+      }
+      return runScenario(msg, "default")
+    }
     case "config":
     case "legacy":
       if (arg("hold-config", "false") === "true" && model === "premium") {

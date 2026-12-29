@@ -15,6 +15,7 @@ import {
   resolveBootstrap,
 } from "./bootstrap.js"
 import { type ClientKernel, createClientKernel } from "./client-kernel.js"
+import { DesktopCloseDialog } from "./components/DesktopCloseDialog.js"
 import { hydrateStores, watchSynchronization } from "./hydration.js"
 import { detectLocale } from "./i18n/index.js"
 import {
@@ -437,6 +438,7 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
         ui={kernel.ui}
       >
         <WorkbenchShell />
+        <DesktopCloseDialog />
       </AppProvider>
     </react.StrictMode>,
   )

@@ -1,29 +1,154 @@
+import { randomUUID } from "node:crypto"
+import { readFileSync, writeFileSync } from "node:fs"
 import type { DaemonLauncher } from "./daemon-launcher.js"
 
-/**
- * Window/app lifecycle policy (Red Line #5, design §4.1): the Electron
- * window is disposable. Closing the last window — on ANY platform —
- * must never stop the daemon-hosted turns, PTYs or CLI processes.
- * Only the explicit "Quit & Stop Daemon" user action tears the daemon
- * down.
- */
+type Preventable = { preventDefault(): void }
 
-/**
- * `window-all-closed` handler: quits the app without touching the
- * detached daemon (it keeps running for the next launch).
- */
-export function onWindowAllClosed(app: { quit(): void }): void {
-  app.quit()
+// Electron does not await before-quit listeners. Cancel every request until
+// the single stop attempt settles, then let the second app.quit() through.
+export class QuitController {
+  #phase: "running" | "stopping" | "ready" = "running"
+
+  constructor(
+    private readonly launcher: Pick<DaemonLauncher, "stopDaemon">,
+    private readonly app: { quit(): void },
+  ) {}
+
+  get quitting() {
+    return this.#phase !== "running"
+  }
+
+  async beforeQuit(event: Preventable) {
+    if (this.#phase === "ready") return
+    event.preventDefault()
+    if (this.quitting) return
+    this.#phase = "stopping"
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        this.launcher.stopDaemon(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("Daemon stop timed out")),
+            18_000,
+          )
+        }),
+      ])
+    } catch (error) {
+      console.warn("Unable to confirm daemon shutdown", error)
+    } finally {
+      clearTimeout(timer)
+      this.#phase = "ready"
+      this.app.quit()
+    }
+  }
 }
 
-/**
- * Explicit user-triggered quit (application menu "Quit & Stop Daemon"):
- * the ONLY path that stops the daemon, then quits the shell.
- */
-export async function quitAndStopDaemon(
-  launcher: Pick<DaemonLauncher, "stopDaemon">,
-  app: { quit(): void },
-): Promise<void> {
-  await launcher.stopDaemon()
-  app.quit()
+type Behavior = "ask" | "quit" | "minimize"
+type Choice = Exclude<Behavior, "ask"> | "cancel"
+
+function isBehavior(value: unknown): value is Behavior {
+  return value === "ask" || value === "quit" || value === "minimize"
+}
+
+export class ClosePreference {
+  constructor(private readonly file: string) {}
+
+  get(): Behavior {
+    try {
+      const value = JSON.parse(readFileSync(this.file, "utf8"))
+      if (isBehavior(value)) return value
+    } catch {
+      // First launch, missing or unreadable preferences.
+    }
+    return "ask"
+  }
+
+  set(value: unknown) {
+    if (!isBehavior(value)) throw new TypeError("Invalid close behavior")
+    writeFileSync(this.file, JSON.stringify(value), { mode: 0o600 })
+  }
+}
+
+export class CloseController {
+  #pending?: { id: string; timer?: ReturnType<typeof setTimeout> }
+  #native = false
+
+  constructor(
+    private readonly preference: ClosePreference,
+    private readonly actions: {
+      quitting(): boolean
+      send(id: string | null): boolean
+      askNative(): Promise<{ choice: Choice; remember: boolean }>
+      minimize(): void
+      quit(): void
+    },
+  ) {}
+
+  close(event: Preventable) {
+    if (this.actions.quitting()) return
+    event.preventDefault()
+    if (this.#native) return
+    if (this.#pending) {
+      // An acknowledged dialog can disappear if the workbench unmounts.
+      // A second close after acknowledgement must still offer a way out.
+      if (!this.#pending.timer) void this.fallback()
+      return
+    }
+    const behavior = this.preference.get()
+    if (behavior !== "ask") return this.#apply(behavior, false)
+    const id = randomUUID()
+    this.#pending = { id, timer: setTimeout(() => void this.fallback(), 1200) }
+    if (!this.actions.send(id)) void this.fallback()
+  }
+
+  acknowledge(id: unknown) {
+    if (this.#pending && this.#pending.id === id) {
+      clearTimeout(this.#pending.timer)
+      this.#pending.timer = undefined
+    }
+  }
+
+  resolve(id: unknown, choice: unknown, remember: unknown) {
+    if (!this.#pending || id !== this.#pending.id) return
+    if (
+      (choice !== "cancel" && choice !== "minimize" && choice !== "quit") ||
+      typeof remember !== "boolean"
+    )
+      throw new TypeError("Invalid close decision")
+    this.dispose()
+    this.#apply(choice, remember)
+  }
+
+  dispose() {
+    clearTimeout(this.#pending?.timer)
+    this.#pending = undefined
+  }
+
+  async fallback() {
+    if (!this.#pending || this.actions.quitting()) return
+    this.dispose()
+    this.#native = true
+    try {
+      this.actions.send(null)
+      const { choice, remember } = await this.actions.askNative()
+      this.#apply(choice, remember)
+    } catch (error) {
+      console.warn("Unable to show close dialog", error)
+    } finally {
+      this.#native = false
+    }
+  }
+
+  #apply(choice: Choice, remember: boolean) {
+    if (choice === "cancel" || this.actions.quitting()) return
+    if (remember) {
+      try {
+        this.preference.set(choice)
+      } catch (error) {
+        console.warn("Unable to remember close behavior", error)
+      }
+    }
+    this.actions[choice]()
+  }
 }

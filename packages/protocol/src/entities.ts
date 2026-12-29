@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { ExecutionConfigSchema } from "./automation.js"
+import { ExplicitDelegationTargetsSchema } from "./delivery.js"
 import { PromptBlockSchema } from "./rpc.js"
 
 export const PermissionPolicySchema = z.enum([
@@ -259,6 +260,7 @@ export const MessageNoticeSchema = z.discriminatedUnion("kind", [
 export type MessageNotice = z.infer<typeof MessageNoticeSchema>
 
 export const MessageSchema = z.object({
+  delegationTargets: ExplicitDelegationTargetsSchema.optional(),
   executionConfig: ExecutionConfigSchema.extend({
     agentProfileId: z.string().min(1),
   }).optional(),

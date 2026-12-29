@@ -138,6 +138,7 @@ export function applyDelivery(
   const recipients = (
     body: string,
     pinned?: string[],
+    delegationTargets?: MessageDelivery["delegationTargets"],
     previous?: MessageDelivery,
   ) => {
     if (!pinned?.length && !body.includes("@")) return []
@@ -157,7 +158,12 @@ export function applyDelivery(
       .map((a) => ({ id: String(a.id), name: String(a.name) }))
     if (pinned?.some((id) => !members.some((agent) => agent.id === id)))
       throw new Error("Delivery recipient unavailable")
-    return resolveMentions(body, members, pinned, previous).map((a) => a.id)
+    const labels = delegationTargets?.flatMap((target) =>
+      target.label ? [target.label] : [],
+    )
+    return resolveMentions(body, members, pinned, previous, labels).map(
+      (a) => a.id,
+    )
   }
   const save = (row: MessageDelivery, patch: Partial<MessageDelivery>) => {
     const next = MessageDeliverySchema.parse({
@@ -190,11 +196,20 @@ export function applyDelivery(
           .get(action.turnId ?? null, thread.id, action.agentProfileId ?? null)
       )
         throw new Error("No matching active turn")
+      if (
+        action.delegationTargets?.length &&
+        (action.kind !== "queue" || action.origin?.kind !== "human")
+      )
+        throw new Error("Only queued human messages can request delegation")
       const delivery = MessageDeliverySchema.parse({
         ...action,
         ...(action.kind === "queue"
           ? {
-              mentionedAgentIds: recipients(action.body, action.pinnedAgentIds),
+              mentionedAgentIds: recipients(
+                action.body,
+                action.pinnedAgentIds,
+                action.delegationTargets,
+              ),
             }
           : {}),
         id: randomUUID(),
@@ -227,7 +242,12 @@ export function applyDelivery(
           throw new Error("Stale delivery revision")
         save(row, {
           body: action.body,
-          mentionedAgentIds: recipients(action.body, row.pinnedAgentIds, row),
+          mentionedAgentIds: recipients(
+            action.body,
+            row.pinnedAgentIds,
+            row.delegationTargets,
+            row,
+          ),
           attachments: action.attachments ?? row.attachments,
         })
       }

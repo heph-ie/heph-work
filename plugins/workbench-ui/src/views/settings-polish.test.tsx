@@ -15,6 +15,7 @@ import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, STREAM_WIDTH_STORAGE_KEY } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { CreateEntityModal } from "../components/CreateEntityModal.js"
+import { DesktopCloseDialog } from "../components/DesktopCloseDialog.js"
 import { en } from "../i18n/en.js"
 import {
   readDefaultAccessLevel,
@@ -38,6 +39,7 @@ import { SettingsWorkspacesView } from "./SettingsWorkspacesView.js"
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   localStorage.clear()
 })
 
@@ -803,4 +805,85 @@ it("creates, edits, archives and restores a global agent with native model and e
   fireEvent.click(screen.getByRole("button", { name: en.unarchiveAgent }))
   await screen.findByRole("button", { name: "Archive Scout" })
   expect(call).toHaveBeenCalledWith("agent.unarchive", { agentId: "a" })
+})
+
+it("acknowledges a mounted close dialog, cancels on Escape and defaults to minimizing", async () => {
+  const stores = createWorkbenchStores()
+  let request!: (id: string | null) => void
+  const acknowledgeClose = vi.fn(async () => {
+    expect(
+      screen.getByRole("dialog", { name: en.desktopClose.title }),
+    ).toBeTruthy()
+  })
+  const resolveClose = vi.fn(async () => {})
+  vi.stubGlobal("__HEPH_DESKTOP__", {
+    onCloseRequested: (callback: typeof request) => {
+      request = callback
+      return () => {}
+    },
+    acknowledgeClose,
+    resolveClose,
+  })
+  mount(<DesktopCloseDialog />, stores)
+  act(() => request("1"))
+  expect(acknowledgeClose).toHaveBeenCalledWith("1")
+  expect(screen.queryByText(en.desktopClose.active)).toBeNull()
+  act(() =>
+    stores.turn.set(() => [
+      {
+        id: "turn",
+        threadId: "thread",
+        memberSessionId: "session",
+        agentProfileId: "agent",
+        triggerMessageId: "message",
+        triggerSequence: 1,
+        status: "running",
+        handedOff: false,
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ]),
+  )
+  expect(screen.getByText(en.desktopClose.active)).toBeTruthy()
+  fireEvent.click(screen.getByLabelText(en.desktopClose.remember))
+  fireEvent.keyDown(document, { key: "Escape" })
+  expect(resolveClose).toHaveBeenCalledWith("1", "cancel", false)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  act(() => request("2"))
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Enter" })
+  expect(resolveClose).toHaveBeenCalledWith("2", "minimize", false)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  act(() => request("3"))
+  fireEvent.click(screen.getByLabelText(en.desktopClose.remember))
+  fireEvent.click(screen.getByText(en.desktopClose.quit))
+  expect(resolveClose).toHaveBeenCalledWith("3", "quit", true)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  act(() => request("4"))
+  act(() => request(null))
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(resolveClose).toHaveBeenCalledTimes(3)
+})
+
+it("shows the close preference only on desktop and refreshes it after restore", async () => {
+  const name = en.desktopClose.preference
+  mount(<SettingsPreferencesView />)
+  expect(screen.queryByText(name)).toBeNull()
+  cleanup()
+  let behavior = "ask"
+  const setCloseBehavior = vi.fn(async (value: string) => {
+    behavior = value
+  })
+  vi.stubGlobal("__HEPH_DESKTOP__", {
+    getCloseBehavior: async () => behavior,
+    setCloseBehavior,
+  })
+  mount(<SettingsPreferencesView />)
+  const field = await screen.findByRole("combobox", { name })
+  expect(field.getAttribute("data-value")).toBe("ask")
+  fireEvent.click(field)
+  fireEvent.click(screen.getByRole("option", { name: en.desktopClose.quit }))
+  expect(setCloseBehavior).toHaveBeenCalledWith("quit")
+  await waitFor(() => expect(field.getAttribute("data-value")).toBe("quit"))
+  behavior = "minimize"
+  fireEvent.focus(window)
+  await waitFor(() => expect(field.getAttribute("data-value")).toBe("minimize"))
 })
