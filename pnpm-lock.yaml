@@ -1039,6 +1039,9 @@ importers:
       cordis:
         specifier: 4.0.0-rc.16
         version: 4.0.0-rc.16
+      diff:
+        specifier: 9.0.0
+        version: 9.0.0
       lucide-react:
         specifier: ^1.96.0
         version: 1.96.0(@types/react@19.3.4)(react@19.3.1)

@@ -1,23 +1,30 @@
 import { useResizablePanel } from "@heph/ui"
 import {
-  ChevronDown,
   GitBranch,
   Maximize2,
   Minimize2,
   PanelLeft,
+  Pin,
+  PinOff,
   X,
 } from "lucide-react"
-import { Activity, useEffect, useRef, useState } from "react"
+import {
+  Activity,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useApp, useWorkbenchSnapshot } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { TypedStorage } from "../lib/async-resource.js"
 import { latestThreadId } from "../lib/project-helpers.js"
+import { providerSubagents } from "../lib/provider-subagents.js"
+import { providerText } from "../lib/provider-text.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
-import {
-  DropdownMenu,
-  type DropdownMenuItem,
-} from "../primitives/DropdownMenu.js"
+import { Button } from "../primitives/Button.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
 import { isDelegatedTaskActive } from "./DelegatedTaskRows.js"
@@ -159,23 +166,39 @@ export function ResizableInspector({
 
   const [normalWidth, setNormalWidth] = useState(readStoredInspectorWidth)
   const [expanded, setExpanded] = useState(false)
+  const [pinned, setPinned] = useState(false)
   const [viewport, setViewport] = useState(() => window.innerWidth)
   useEffect(() => {
     const resize = () => setViewport(window.innerWidth)
     window.addEventListener("resize", resize)
     return () => window.removeEventListener("resize", resize)
   }, [])
-  const width = clampInspectorWidth(
-    expanded ? Math.max(normalWidth, viewport * 0.56) : normalWidth,
-    viewport,
-  )
+  const subagent = inspector !== null && !pluginInspector
+  const fullScreen = subagent && viewport < 900
+  const canPin = subagent && viewport >= 1440
+  const split = canPin && pinned
+  const overlay = subagent && !split
+  const pinLabel = split ? t.unpinSubagentSplit : t.pinSubagentSplit
+  const PinIcon = split ? PinOff : Pin
+  const maxWidth = split
+    ? Math.floor(viewport * 0.45)
+    : inspectorMaxWidth(viewport)
+  const width = fullScreen
+    ? viewport
+    : Math.min(
+        maxWidth,
+        clampInspectorWidth(
+          expanded ? Math.max(normalWidth, viewport * 0.56) : normalWidth,
+          viewport,
+        ),
+      )
   const ExpandIcon = expanded ? Minimize2 : Maximize2
   const expandLabel = expanded ? t.inspectorRestore : t.inspectorExpand
   const { dragging, gripProps } = useResizablePanel({
     edge: "left",
     size: width,
     min: INSPECTOR_MIN_WIDTH,
-    max: inspectorMaxWidth(viewport),
+    max: maxWidth,
     onResize(next) {
       setExpanded(false)
       setNormalWidth(Math.round(next))
@@ -187,9 +210,11 @@ export function ResizableInspector({
   const snapshot = useWorkbenchSnapshot()
   const lastSubagentRef = useRef<InspectorState>(inspector)
 
-  useEffect(() => {
-    onWidthChange?.(width)
-  }, [onWidthChange, width])
+  // An overlay must not shrink or reflow the parent's reading column.
+  const reservedWidth = overlay ? 0 : width
+  useLayoutEffect(() => {
+    onWidthChange?.(reservedWidth)
+  }, [onWidthChange, reservedWidth])
 
   useEffect(() => {
     onDraggingChange?.(dragging)
@@ -270,7 +295,9 @@ export function ResizableInspector({
       ? inspector.parentThreadId
       : rootParentThreadId
   const parentDelegatedTasks = delegatedTasks
-    .filter((task) => task.parentThreadId === parentThreadId)
+    .filter(
+      (task) => !task.detachedAt && task.parentThreadId === parentThreadId,
+    )
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   const latestDelegatedTask = parentDelegatedTasks.at(-1)
   const targetSubagentTask =
@@ -279,22 +306,18 @@ export function ResizableInspector({
           (task) => task.childThreadId === resolvedThread.id,
         )
       : undefined) ?? latestDelegatedTask
-  const subagentTask =
-    inspector?.kind === "subagent"
-      ? delegatedTasks.find((task) => task.id === inspector.taskId)
-      : undefined
-  const subagentWorktree = subagentTask?.worktreeId
-    ? worktrees.find((wt) => wt.id === subagentTask.worktreeId)
-    : undefined
-  const subagentWorktreePath =
-    inspector?.kind === "subagent"
-      ? (inspector.worktreePath ?? subagentWorktree?.path)
-      : undefined
+  const events = useStore(stores.turnEvent)
+  const providers = useMemo(
+    () => providerSubagents(events, parentThreadId),
+    [events, parentThreadId],
+  )
   const leadAgent = channel
     ? agents.find((a) => a.id === channel.leadAgentId)
     : undefined
   const title =
-    inspector?.title ||
+    (inspector?.origin === "provider"
+      ? providerText(inspector.title)
+      : inspector?.title) ||
     param("title") ||
     resolvedThread?.title ||
     (channel?.kind === "dm"
@@ -304,6 +327,15 @@ export function ResizableInspector({
         : undefined) ||
     workspace?.name ||
     t.appName
+
+  const remembered = lastSubagentRef.current
+  const canRestore =
+    remembered &&
+    (!parentThreadId || remembered.parentThreadId === parentThreadId) &&
+    (remembered.origin === "provider" ||
+      !delegatedTasks.some(
+        (task) => task.id === remembered.taskId && task.detachedAt,
+      ))
 
   function selectTab(next: string) {
     if (next !== "subagent") {
@@ -316,11 +348,7 @@ export function ResizableInspector({
       })
       return
     }
-    const remembered = lastSubagentRef.current
-    if (
-      remembered &&
-      (!parentThreadId || remembered.parentThreadId === parentThreadId)
-    ) {
+    if (canRestore) {
       setInspector(remembered)
       return
     }
@@ -338,19 +366,30 @@ export function ResizableInspector({
         channelId,
         ...(taskWorktree?.path ? { worktreePath: taskWorktree.path } : {}),
       })
+    } else {
+      const provider = providers.at(-1)
+      if (provider)
+        setInspector({
+          kind: "subagent",
+          origin: "provider",
+          provider,
+          title: providerText(provider.title),
+          parentThreadId,
+          channelId,
+          workspaceId,
+        })
     }
   }
 
   const hasSubagentContext =
     inspector?.kind === "subagent" ||
     parentDelegatedTasks.length > 0 ||
-    (lastSubagentRef.current !== null &&
-      (!parentThreadId ||
-        lastSubagentRef.current.parentThreadId === parentThreadId))
+    providers.length > 0 ||
+    canRestore
 
   const hasRunningSubagent =
     parentDelegatedTasks.some((task) => isDelegatedTaskActive(task.status)) ||
-    (subagentTask ? isDelegatedTaskActive(subagentTask.status) : false)
+    providers.some((task) => task.status === "running")
 
   const visibleTabs = ui?.visibleInspectorTabs() ?? []
   const railTabs: RailTabItem[] = [
@@ -411,61 +450,34 @@ export function ResizableInspector({
     selectTab(next)
   }
 
-  const subagentSwitchItems: DropdownMenuItem[] = parentDelegatedTasks.map(
-    (task) => {
-      const taskWorktree = task.worktreeId
-        ? worktrees.find((wt) => wt.id === task.worktreeId)
-        : undefined
-      const taskAgent = agents.find((a) => a.id === task.targetAgentProfileId)
-      const isCurrent =
-        inspector?.kind === "subagent" && inspector.taskId === task.id
-      return {
-        id: `switch-subagent-${task.id}`,
-        label: task.title,
-        description: taskAgent?.name ?? t.subagent,
-        icon: isCurrent ? (
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 rounded-full bg-accent"
-          />
-        ) : (
-          <TabIcon kind="subagent" size={13} />
-        ),
-        onSelect: () => {
-          setInspector({
-            kind: "subagent",
-            taskId: task.id,
-            childThreadId: task.childThreadId,
-            parentThreadId: task.parentThreadId,
-            title: task.title,
-            workspaceId: task.workspaceId,
-            channelId,
-            ...(taskWorktree?.path ? { worktreePath: taskWorktree.path } : {}),
-          })
-        },
-      }
-    },
-  )
-
+  const placement = fullScreen
+    ? "fixed inset-0 z-40"
+    : overlay
+      ? "fixed inset-y-2 right-2 z-20 shadow-[var(--shadow-popover)] rounded-[var(--r-sheet)]"
+      : "relative h-full"
   return (
     <div
-      className={`relative flex h-full shrink-0 ${dragging ? "select-none" : ""}`}
+      className={`${placement} flex shrink-0 ${dragging ? "select-none" : ""}`}
       data-resizing={dragging || undefined}
       data-testid="resizable-inspector"
       data-width={width}
-      style={{ width }}
+      style={{ width: fullScreen ? "100%" : width }}
     >
       {/* Left-edge drag divider: moving left widens the right inspector. */}
-      <ResizeGrip
-        {...gripProps}
-        aria-label={t.inspectorResize}
-        className="-left-1.5 bottom-2 top-2 z-20"
-        data-testid="inspector-resize-handle"
-      />
+      {!fullScreen && (
+        <ResizeGrip
+          {...gripProps}
+          aria-label={t.inspectorResize}
+          className="-left-1.5 bottom-2 top-2 z-20"
+          data-testid="inspector-resize-handle"
+        />
+      )}
 
-      <aside className="flex h-full min-w-0 flex-1 overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
+      <aside
+        className={`flex h-full min-w-0 flex-1 overflow-hidden bg-surface ${fullScreen ? "" : "rounded-[var(--r-sheet)] shadow-sheet"}`}
+      >
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {!activePluginTab?.customHeader ? (
+          {!subagent && !activePluginTab?.customHeader ? (
             <header className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-hairline bg-tray/35 pl-3.5 pr-2">
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="inline-flex shrink-0 items-center text-ink-secondary">
@@ -478,32 +490,6 @@ export function ResizableInspector({
                 <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink-primary">
                   {activeTabMeta.label}
                 </h2>
-                {currentTabValue === "subagent" &&
-                parentDelegatedTasks.length > 1 ? (
-                  <DropdownMenu
-                    align="left"
-                    ariaLabel={t.delegations}
-                    items={subagentSwitchItems}
-                    trigger={
-                      <span className="inline-flex max-w-[140px] items-center gap-1 rounded-[6px] bg-subtle px-1.5 py-0.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary">
-                        <span className="truncate">
-                          {subagentTask?.title ??
-                            (inspector?.kind === "subagent"
-                              ? inspector.title
-                              : t.subagent)}
-                        </span>
-                        <ChevronDown
-                          aria-hidden
-                          className="shrink-0 opacity-70"
-                          size={12}
-                          strokeWidth={1.75}
-                        />
-                      </span>
-                    }
-                    triggerClassName="shrink-0 rounded-[6px]"
-                    triggerTestId="inspector-subagent-switcher"
-                  />
-                ) : null}
               </div>
               <div
                 aria-hidden="true"
@@ -525,98 +511,109 @@ export function ResizableInspector({
             ))}
             {activePluginTab || !inspector ? null : (
               <SubagentDrawer
+                {...inspector}
+                providers={providers}
                 channelId={inspector.channelId ?? channelId}
-                childThreadId={inspector.childThreadId}
                 embedded
-                hideTitle={parentDelegatedTasks.length > 1}
-                key={inspector.taskId}
+                fullScreen={fullScreen}
                 onClose={onClose}
-                parentThreadId={inspector.parentThreadId}
-                taskId={inspector.taskId}
-                title={inspector.title}
                 workspaceId={inspector.workspaceId ?? workspaceId}
-                worktreePath={subagentWorktreePath}
               />
             )}
           </div>
         </div>
 
-        <div className="flex w-[42px] shrink-0 flex-col">
-          <div
-            aria-hidden="true"
-            className="h-[46px] shrink-0 border-b border-hairline bg-tray/35"
-          />
-          <div className="flex flex-1 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
+        {!fullScreen && (
+          <div className="flex w-[42px] shrink-0 flex-col">
             <div
-              aria-label="Inspector"
-              aria-orientation="vertical"
-              className="flex flex-col items-center gap-1"
-              role="tablist"
-            >
-              {railTabs.map((tab) => {
-                const active = tab.value === currentTabValue
-                return (
-                  <button
-                    aria-label={tab.label}
-                    aria-selected={active}
-                    className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
-                      active
-                        ? "bg-accent-soft text-accent-text shadow-pill"
-                        : "text-ink-muted hover:bg-hover hover:text-ink-primary"
-                    }`}
-                    data-testid={`inspector-rail-${tab.value}`}
-                    key={tab.value}
-                    onClick={() => handleRailTabClick(tab.value)}
-                    role="tab"
-                    title={tab.label}
-                    type="button"
-                  >
-                    {tab.iconMount ? (
-                      <SlotMount inline mount={tab.iconMount} />
-                    ) : (
-                      <TabIcon kind={tab.iconKind} />
-                    )}
-                    {tab.hasRunningDot ? (
-                      <span
-                        aria-hidden="true"
-                        className="absolute right-1.5 top-1.5 h-[5px] w-[5px] rounded-full bg-[var(--status-run-dot)]"
-                        data-testid={`inspector-rail-${tab.value}-running`}
-                      />
-                    ) : null}
-                  </button>
-                )
-              })}
-            </div>
+              aria-hidden="true"
+              className="h-[46px] shrink-0 border-b border-hairline bg-tray/35"
+            />
+            <div className="flex flex-1 flex-col items-center gap-1 border-l border-hairline bg-tray/35 py-2">
+              <div
+                aria-label="Inspector"
+                aria-orientation="vertical"
+                className="flex flex-col items-center gap-1"
+                role="tablist"
+              >
+                {railTabs.map((tab) => {
+                  const active = tab.value === currentTabValue
+                  return (
+                    <button
+                      aria-label={tab.label}
+                      aria-selected={active}
+                      className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+                        active
+                          ? "bg-accent-soft text-accent-text shadow-pill"
+                          : "text-ink-muted hover:bg-hover hover:text-ink-primary"
+                      }`}
+                      data-testid={`inspector-rail-${tab.value}`}
+                      key={tab.value}
+                      onClick={() => handleRailTabClick(tab.value)}
+                      role="tab"
+                      title={tab.label}
+                      type="button"
+                    >
+                      {tab.iconMount ? (
+                        <SlotMount inline mount={tab.iconMount} />
+                      ) : (
+                        <TabIcon kind={tab.iconKind} />
+                      )}
+                      {tab.hasRunningDot ? (
+                        <span
+                          aria-hidden="true"
+                          className="absolute right-1.5 top-1.5 h-[5px] w-[5px] rounded-full bg-[var(--status-run-dot)]"
+                          data-testid={`inspector-rail-${tab.value}-running`}
+                        />
+                      ) : null}
+                    </button>
+                  )
+                })}
+              </div>
 
-            <div aria-hidden className="my-1 h-px w-6 bg-hairline" />
-            <button
-              aria-label={expandLabel}
-              aria-pressed={expanded}
-              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
-              data-testid="inspector-expand-toggle"
-              onClick={() => setExpanded((value) => !value)}
-              title={expandLabel}
-              type="button"
-            >
-              <ExpandIcon aria-hidden size={14} strokeWidth={1.75} />
-            </button>
-            <button
-              aria-label={t.close}
-              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
-              data-testid="inspector-close"
-              onClick={onClose}
-              title={t.close}
-              type="button"
-            >
-              <X
-                aria-hidden
-                className="shrink-0"
-                size={14}
-                strokeWidth={1.75}
-              />
-            </button>
+              <div aria-hidden className="my-1 h-px w-6 bg-hairline" />
+              {canPin && (
+                <Button
+                  aria-label={pinLabel}
+                  title={pinLabel}
+                  aria-pressed={split}
+                  data-testid="subagent-pin-split"
+                  onClick={() => setPinned((previous) => !previous)}
+                  size="icon-sm"
+                  variant={split ? "tonal" : "ghost"}
+                >
+                  <PinIcon aria-hidden size={14} strokeWidth={1.75} />
+                </Button>
+              )}
+              <button
+                aria-label={expandLabel}
+                aria-pressed={expanded}
+                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+                data-testid="inspector-expand-toggle"
+                onClick={() => setExpanded((value) => !value)}
+                title={expandLabel}
+                type="button"
+              >
+                <ExpandIcon aria-hidden size={14} strokeWidth={1.75} />
+              </button>
+              <button
+                aria-label={t.close}
+                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+                data-testid="inspector-close"
+                onClick={onClose}
+                title={t.close}
+                type="button"
+              >
+                <X
+                  aria-hidden
+                  className="shrink-0"
+                  size={14}
+                  strokeWidth={1.75}
+                />
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </aside>
     </div>
   )

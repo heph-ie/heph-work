@@ -1,32 +1,12 @@
 import type { AgentProfile, Worktree } from "@heph/protocol"
 import { DropdownMenu, type DropdownMenuItem } from "@heph/ui"
 import { CircleDashed, Clock, Ellipsis, GitBranch } from "lucide-react"
-import { type Ref, useEffect, useRef, useState } from "react"
+import { type Ref, useRef } from "react"
 import { useApp } from "../app-context.js"
 import { sidebarLabels } from "../i18n/sidebar.js"
 import type { SidebarRow } from "../lib/sidebar-rows.js"
+import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import type { DaemonRpcClient } from "../rpc-client.js"
-
-type Diff = { additions: number; deletions: number }
-const requests = new WeakMap<DaemonRpcClient, Map<string, Promise<Diff>>>()
-function inspect(client: DaemonRpcClient, worktreeId: string) {
-  const queue = requests.get(client) ?? new Map<string, Promise<Diff>>()
-  requests.set(client, queue)
-  const existing = queue.get(worktreeId)
-  if (existing) return existing
-  // Keep inspection slots free for the branch popover and removal review.
-  const previous = Array.from(queue.values()).at(-2)
-  const request = Promise.all([
-    previous,
-    new Promise((resolve) => setTimeout(resolve, 50)),
-  ])
-    .catch(() => undefined)
-    .then(() => client.call<Diff>("worktree.inspect", { worktreeId }))
-    .finally(() => queue.delete(worktreeId))
-  queue.set(worktreeId, request)
-  return request
-}
 
 function TrailingValue({
   age,
@@ -35,41 +15,11 @@ function TrailingValue({
   age: string
   worktreeId?: string
 }) {
-  const { client } = useApp()
   const anchor = useRef<HTMLSpanElement>(null)
-  const [diff, setDiff] = useState<Diff>()
-  useEffect(() => {
-    if (!worktreeId || !anchor.current) return
-    let timeout: ReturnType<typeof setTimeout>
-    let visible = false
-    function schedule(show: boolean) {
-      visible = show
-      clearTimeout(timeout)
-      if (show && worktreeId)
-        timeout = setTimeout(() => {
-          inspect(client, worktreeId).then(
-            (value) => {
-              if (visible) setDiff(value)
-            },
-            () => {
-              if (visible) setDiff(undefined)
-            },
-          )
-        }, 250)
-    }
-    if (typeof IntersectionObserver === "undefined") schedule(true)
-    else {
-      const observer = new IntersectionObserver((entries) =>
-        schedule(entries[0].isIntersecting),
-      )
-      observer.observe(anchor.current)
-      return () => {
-        schedule(false)
-        observer.disconnect()
-      }
-    }
-    return () => schedule(false)
-  }, [client, worktreeId])
+  const diff = useWorktreeInspection(
+    anchor,
+    worktreeId ? { worktreeId } : undefined,
+  )
   return (
     <span ref={anchor}>
       {diff && (diff.additions || diff.deletions) ? (

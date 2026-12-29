@@ -1,5 +1,16 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react"
+import type { ComposerContextInput } from "@heph/plugin-sdk/client"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useApp } from "../../app-context.js"
+import { useStore } from "../../hooks.js"
+import { createStore, type WorkbenchStores } from "../../stores.js"
 import type { RichComposerHandle } from "../RichComposerEditor.js"
+
+export type DraftContext = Pick<
+  ComposerContextInput,
+  "title" | "subtitle" | "kind" | "text" | "note"
+> & {
+  id: string
+}
 
 interface UploadedAttachment {
   contextId?: string
@@ -8,13 +19,80 @@ interface UploadedAttachment {
   artifactId?: string
 }
 
-export function useComposerDraft(workspaceId: string, threadId: string) {
+function emptyDraft() {
+  return {
+    editor: null as RichComposerHandle | null,
+    snapshot: null as ReturnType<RichComposerHandle["getSnapshot"]>,
+    attachments: createStore<UploadedAttachment[]>([]),
+    contexts: createStore<DraftContext[]>([]),
+  }
+}
+
+// Keep private drafts in this app session only. Detached inspectors unmount
+// their editor, but an in-flight upload still belongs to the original draft.
+const drafts = new WeakMap<
+  WorkbenchStores,
+  Map<string, ReturnType<typeof emptyDraft>>
+>()
+
+export function useComposerDraft(
+  workspaceId: string,
+  threadId: string,
+  draftMode: boolean,
+) {
+  const { stores, client } = useApp()
+  const daemon = useStore(stores.daemon)
+  const key =
+    threadId && !draftMode
+      ? JSON.stringify([
+          daemon.endpoint?.url ?? client.url,
+          workspaceId,
+          threadId,
+        ])
+      : ""
+  const draft = useMemo(
+    () => drafts.get(stores)?.get(key) ?? emptyDraft(),
+    [stores, key],
+  )
+  const editorRef = useRef<RichComposerHandle>(null)
+  const getUploadEditor = useCallback(() => draft.editor, [draft])
+  const attachments = useStore(draft.attachments)
+  const contexts = useStore(draft.contexts)
+  const setAttachments = draft.attachments.set
+  const setContexts = draft.contexts.set
   const [restoreDraft, setRestoreDraft] = useState<(() => void) | null>(null)
   const [body, setBody] = useState("")
-  const [attachments, setAttachments] = useState<UploadedAttachment[]>([])
   const [composerError, setError] = useState<string | null>(null)
-  const editorRef = useRef<RichComposerHandle>(null)
   const [fileIds, setFileIds] = useState(new Set<string>())
+
+  useLayoutEffect(() => {
+    if (!key) return
+    const editor = editorRef.current
+    if (!editor) return
+    // On Detach, the main composer can mount while the inspector is still
+    // animating out. Transfer ownership before the old editor unmounts.
+    const saved = drafts.get(stores) ?? new Map()
+    saved.set(key, draft)
+    drafts.set(stores, saved)
+    const snapshot = draft.editor?.getSnapshot() ?? draft.snapshot
+    draft.editor = editor
+    draft.snapshot = null
+    if (snapshot) editor.restoreSnapshot(snapshot)
+    else if (editor.getText()) editor.clear()
+    return () => {
+      if (draft.editor !== editor) return
+      draft.editor = null
+      if (
+        !editor.getText() &&
+        !draft.attachments.getSnapshot().length &&
+        !draft.contexts.getSnapshot().length
+      ) {
+        saved.delete(key)
+        return
+      }
+      draft.snapshot = editor.getSnapshot()
+    }
+  }, [draft, key, stores])
 
   const setComposerError = useCallback((error: string | null) => {
     setRestoreDraft(null)
@@ -52,12 +130,15 @@ export function useComposerDraft(workspaceId: string, threadId: string) {
   }
   return {
     editorRef,
+    getUploadEditor,
     body,
     setBody,
     fileIds,
     setFileIds,
     attachments,
     setAttachments,
+    contexts,
+    setContexts,
     composerError,
     setComposerError,
     captureDraft,

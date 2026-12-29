@@ -69,15 +69,25 @@ function indexBy<T>(
   source: Store<readonly T[]>,
   key: (item: T) => string,
 ): TimelineIndex<T> {
-  let groups: ReadonlyMap<string, readonly T[]> | undefined
-  // Invalidate before React subscribers read the slice, including on reset.
-  source.subscribe(() => {
-    groups = undefined
-  })
+  let previous: readonly T[] | undefined
+  let groups = new Map<string, T[]>()
   return {
     subscribe: source.subscribe,
     getSnapshot() {
-      groups ??= Map.groupBy(source.getSnapshot(), key)
+      const items = source.getSnapshot()
+      if (previous === items) return groups
+      const next = Map.groupBy(items, key)
+      // Keep settled rows referentially stable when a token arrives elsewhere.
+      for (const [id, rows] of next) {
+        const old = groups.get(id)
+        if (
+          old?.length === rows.length &&
+          rows.every((row, i) => row === old[i])
+        )
+          next.set(id, old)
+      }
+      previous = items
+      groups = next
       return groups
     },
   }
@@ -89,7 +99,7 @@ export function readIndexedGroup<T>(
   keyOf: (item: T) => string,
 ): readonly T[] {
   return "get" in value
-    ? (value.get(id) ?? [])
+    ? (value.get(id) ?? EMPTY_ENTITIES)
     : value.filter((item) => keyOf(item) === id)
 }
 
@@ -187,6 +197,8 @@ export interface WorkbenchStores {
   messagesByThreadId: TimelineIndex<Message>
   turnsByThreadId: TimelineIndex<Turn>
   turnEventsByTurnId: TimelineIndex<TurnEvent>
+  /** Explicit segment choices survive row windowing and inspector switches. */
+  workLogDisclosure: Map<string, boolean>
   commandResult: Store<readonly CommandResultMessage[]>
   message: Store<readonly Message[]>
   turn: Store<readonly Turn[]>
@@ -220,6 +232,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   const message = createStore<readonly Message[]>(EMPTY_ENTITIES)
   const turn = createStore<readonly Turn[]>(EMPTY_ENTITIES)
   const turnEvent = createStore<readonly TurnEvent[]>(EMPTY_ENTITIES)
+  const workLogDisclosure = new Map<string, boolean>()
   const gate = createStore<readonly DecisionGate[]>(EMPTY_ENTITIES)
   const worktree = createStore<readonly Worktree[]>(EMPTY_ENTITIES)
   const artifact = createStore<readonly ArtifactRef[]>(EMPTY_ENTITIES)
@@ -567,6 +580,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     commandResult.set(() => EMPTY_ENTITIES)
     message.set(() => EMPTY_ENTITIES)
     turn.set(() => EMPTY_ENTITIES)
+    workLogDisclosure.clear()
     turnEvent.set(() => EMPTY_ENTITIES)
     gate.set(() => EMPTY_ENTITIES)
     worktree.set(() => EMPTY_ENTITIES)
@@ -599,6 +613,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     messagesByThreadId: indexBy(message, (m) => m.threadId),
     turnsByThreadId: indexBy(turn, (t) => t.threadId),
     turnEventsByTurnId: indexBy(turnEvent, (e) => e.turnId),
+    workLogDisclosure,
     commandResult,
     message,
     turn,

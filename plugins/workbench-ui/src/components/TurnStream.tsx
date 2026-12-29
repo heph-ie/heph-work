@@ -2,26 +2,17 @@ import type {
   AgentProfile,
   ArtifactRef,
   DecisionGate,
-  DelegatedTask,
   Message,
   Thread,
   Turn,
   TurnEvent,
 } from "@heph/protocol"
 import { Dialog as Modal, SurfaceCard, Tooltip } from "@heph/ui"
-import {
-  ArrowDown,
-  Check,
-  ChevronRight,
-  Coins,
-  Copy,
-  GitFork,
-  GitMerge,
-  RotateCcw,
-} from "lucide-react"
+import { ArrowDown, Coins, GitFork, RotateCcw } from "lucide-react"
 import {
   Component,
   Fragment,
+  memo,
   type ReactNode,
   useCallback,
   useEffect,
@@ -45,25 +36,26 @@ import {
 } from "../lib/markdown.js"
 import { formatClockTime } from "../lib/preferences.js"
 import { upsertEntity } from "../lib/project-helpers.js"
-import { summarizeToolTrace } from "../lib/turn-event-format.js"
+import { providerSubagents } from "../lib/provider-subagents.js"
+import { providerText } from "../lib/provider-text.js"
+import { projectTimeline, type StreamEntry } from "../lib/stream-entries.js"
+import { type StreamBlock, streamSpacing } from "../lib/stream-spacing.js"
 import { projectTurnSegments } from "../lib/turn-segments.js"
-import {
-  type ScrollAnchorState,
-  type ScrollEvent,
-  scrollAnchorReducer,
-} from "../lib/ui-lifecycles.js"
+import { useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
-import {
-  type CommandResultMessage,
-  type MessageCard,
-  readIndexedGroup,
-} from "../stores.js"
-import { ChildWorktreeCards } from "./ChildWorktreeCards.js"
-import { DelegatedTaskRows } from "./DelegatedTaskRows.js"
+import { type MessageCard, readIndexedGroup } from "../stores.js"
+import { DelegationRoster } from "./DelegationRoster.js"
 import { HandoffStrip } from "./HandoffStrip.js"
+import {
+  CopyMessage,
+  CreateTask,
+  FillComposer,
+  MessageActions,
+  RetryMessage,
+} from "./MessageActions.js"
 import { SlotMount } from "./SlotMount.js"
 import { noticeClass, SystemNoticeRow } from "./SystemNoticeRow.js"
 import { WorkLog } from "./WorkLog.js"
@@ -358,7 +350,7 @@ class TailBoundary extends Component<{ children: ReactNode }> {
   }
 }
 
-function TurnTails({
+const TurnTails = memo(function TurnTails({
   turn,
   events,
 }: {
@@ -382,7 +374,7 @@ function TurnTails({
       <Tail turn={snapshot} events={structuredClone(ordered)} />
     </TailBoundary>
   ))
-}
+})
 
 function TokenUsage({ turn }: { turn?: Turn }) {
   const { t } = useApp()
@@ -471,54 +463,6 @@ function ForkTurnButton({
       type="button"
     >
       <GitFork aria-hidden size={13} strokeWidth={1.75} />
-    </button>
-  )
-}
-
-function CopyMessage({ id, body }: { id: string; body: string }) {
-  const { t } = useApp()
-  const [copied, setCopied] = useState(false)
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current)
-      }
-    }
-  }, [])
-
-  return (
-    <button
-      aria-label={copied ? t.copied : t.copy}
-      title={copied ? t.copied : t.copy}
-      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary"
-      data-testid={`copy-msg-${id}`}
-      onClick={() => {
-        const write = navigator.clipboard?.writeText(body)
-        if (!write) {
-          return
-        }
-        void write
-          .then(() => {
-            setCopied(true)
-            if (copyTimerRef.current !== null) {
-              clearTimeout(copyTimerRef.current)
-            }
-            copyTimerRef.current = setTimeout(() => {
-              setCopied(false)
-              copyTimerRef.current = null
-            }, 1500)
-          })
-          .catch(() => {})
-      }}
-      type="button"
-    >
-      {copied ? (
-        <Check aria-hidden size={13} />
-      ) : (
-        <Copy aria-hidden size={13} />
-      )}
     </button>
   )
 }
@@ -645,57 +589,28 @@ function RenderedMessage({
   return <SlotMount mount={mount} />
 }
 
-function ResultCards({
+function ArtifactCards({
   turn,
   message,
-  events,
+  renderers,
   artifacts,
 }: {
   turn?: Turn
-  message?: Message
-  events: readonly TurnEvent[]
+  message: Message
+  renderers: readonly MessageRendererSpec[]
   artifacts: readonly ArtifactRef[]
 }) {
-  const { ui } = useApp()
-  const renderers = useUiSlots(ui, "messageRenderer")
   if (
     !renderers.some(
-      ({ match }) => match && "kind" in match && match.kind !== "command",
+      ({ match }) => match && "kind" in match && match.kind === "artifact",
     )
   )
     return null
-  const parent =
-    message ??
-    (turn && {
-      id: turn.id,
-      threadId: turn.threadId,
-      sequence: turn.triggerSequence,
-      authorType: "agent" as const,
-      authorLabel: turn.agentProfileId,
-      agentProfileId: turn.agentProfileId,
-      body: turn.completedReply ?? "",
-      hopCount: 0,
-      createdAt: turn.createdAt,
-    })
-  if (!parent) return null
   return (
     <>
-      {summarizeToolTrace(events).map((tool) => {
-        const renderer = matchCard(renderers, "tool", tool.name)
-        return (
-          renderer && (
-            <RenderedMessage
-              key={tool.id}
-              renderer={renderer}
-              message={parent}
-              card={{ kind: "tool", name: tool.name, payload: tool }}
-            />
-          )
-        )
-      })}
       {artifacts.map((artifact) => {
         if (
-          !message?.artifactIds?.includes(artifact.id) &&
+          !message.artifactIds?.includes(artifact.id) &&
           !turn?.artifactIds?.includes(artifact.id) &&
           !(turn && turn.id === artifact.turnId)
         )
@@ -706,7 +621,7 @@ function ResultCards({
             <RenderedMessage
               key={artifact.id}
               renderer={renderer}
-              message={parent}
+              message={message}
               card={{
                 kind: "artifact",
                 name: artifact.kind,
@@ -720,16 +635,14 @@ function ResultCards({
   )
 }
 
-type MessageAction = (body: string) => ReactNode
-
-function AssistantRow({
-  renderMessageAction,
+const AssistantRow = memo(function AssistantRow({
+  entry,
+  showIdentity,
+  channelRole,
+  boundaries,
   gates,
   markdownOptions,
-  message,
-  turn,
   turnEvents,
-  messageById,
   artifacts,
   agents,
   leadAgentId,
@@ -739,13 +652,14 @@ function AssistantRow({
   channelId,
   latest,
   latestCompleted = false,
-  disclosure,
 }: {
-  renderMessageAction?: MessageAction
+  entry: Extract<StreamEntry, { kind: "assistant" }>
+  showIdentity: boolean
+  channelRole: boolean
+  boundaries: readonly string[]
   gates: readonly DecisionGate[]
   markdownOptions: MarkdownOptions
   turnEvents: readonly TurnEvent[]
-  messageById: ReadonlyMap<string, Message>
   artifacts: readonly ArtifactRef[]
   agents: readonly AgentProfile[]
   leadAgentId?: string
@@ -755,9 +669,9 @@ function AssistantRow({
   channelId?: string
   latest: boolean
   latestCompleted?: boolean
-  disclosure: Map<string, boolean>
-} & ({ turn: Turn; message?: undefined } | { message: Message; turn?: Turn })) {
-  const { client, t, preferences, ui } = useApp()
+}) {
+  const { message, turn, trigger } = entry
+  const { t, preferences, ui, stores } = useApp()
   const renderers = useUiSlots(ui, "messageRenderer")
   const renderer =
     message &&
@@ -774,10 +688,6 @@ function AssistantRow({
           id === message.authorLabel)
       )
     })
-  const [retrying, setRetrying] = useState(false)
-  const retryingRef = useRef(false)
-  const [retryError, setRetryError] = useState<string | null>(null)
-
   const id = message ? message.id : turn.id
   const createdAt = message ? message.createdAt : turn.createdAt
   const agentId = message?.agentProfileId ?? turn?.agentProfileId
@@ -789,16 +699,39 @@ function AssistantRow({
       ? t.lead
       : agent?.permissionPolicy === "readonly"
         ? t.accessReadonly
-        : undefined
+        : channelRole
+          ? t.streamMember
+          : undefined
   const status = turn?.status === "cancelled" ? null : statusOfTurn(turn)
-  const running = turn?.status === "running"
+  const running = turn?.status === "running" || turn?.status === "waiting_gate"
   const showFooter =
     !!message ||
     turn?.status === "completed" ||
     turn?.status === "failed" ||
     turn?.status === "cancelled"
   const chips = collectTurnChips(turnEvents, artifacts, message, turn, t.diff)
-  let segments = projectTurnSegments(turnEvents)
+  const pluginToolNames = new Set(
+    renderers.flatMap(({ match }) =>
+      match && "kind" in match && match.kind === "tool" ? [match.name] : [],
+    ),
+  )
+  const parent: Message = message ?? {
+    id: turn.id,
+    threadId: turn.threadId,
+    sequence: turn.triggerSequence,
+    authorType: "agent",
+    authorLabel: turn.agentProfileId,
+    agentProfileId: turn.agentProfileId,
+    body: turn.completedReply ?? "",
+    hopCount: 0,
+    createdAt: turn.createdAt,
+  }
+  let segments = projectTurnSegments(turnEvents, {
+    threadId: parent.threadId,
+    gates,
+    pluginToolNames,
+    boundaries: cutsWithin(turnEvents, boundaries),
+  })
   const streamed = segments
     .map((s) => (s.kind === "prose" ? s.text : ""))
     .join("")
@@ -818,7 +751,11 @@ function AssistantRow({
     segments = segments.filter((s) => s.kind !== "prose")
     segments.push({ kind: "prose", id: `reply-${id}`, text: body })
   }
-  if (running && !segments.length) {
+  if (
+    running &&
+    !segments.length &&
+    !turnEvents.some((e) => e.kind === "tool_call" || e.kind === "tool_result")
+  ) {
     segments.push({
       kind: "activity",
       id: "initial",
@@ -833,6 +770,20 @@ function AssistantRow({
   const allTools = activities.flatMap((s) => s.tools)
   const seen = new Set<string>()
   const content = segments.map((segment) => {
+    if (segment.kind === "plugin") {
+      const { tool } = segment
+      const renderer = matchCard(renderers, "tool", tool.name)
+      return (
+        renderer && (
+          <RenderedMessage
+            key={segment.id}
+            renderer={renderer}
+            message={parent}
+            card={{ kind: "tool", name: tool.name, payload: tool }}
+          />
+        )
+      )
+    }
     if (segment.kind === "error")
       return (
         <div
@@ -840,7 +791,7 @@ function AssistantRow({
           className="rounded-[8px] bg-status-fail px-3 py-2 text-[13px] text-status-fail-fg"
           data-testid={`turn-error-${turn?.id}`}
         >
-          {segment.message}
+          {segment.message || t.failed}
         </div>
       )
     if (segment.kind === "activity")
@@ -850,9 +801,12 @@ function AssistantRow({
             key={segment.id}
             turn={turn}
             segment={segment}
+            workspaceId={workspaceId}
+            channelId={channelId}
+            worktreePath={worktreePath}
             gates={gates}
             allTools={segment === firstToolLog ? allTools : undefined}
-            disclosure={disclosure}
+            disclosure={stores.workLogDisclosure}
             isRunning={running}
             defaultExpanded={preferences.toolTraceDefault === "expanded"}
           />
@@ -889,58 +843,139 @@ function AssistantRow({
     )
       ? authCommandForProvider(agent?.providerId)
       : null
-  const trigger = turn?.triggerMessageId
-    ? messageById.get(turn.triggerMessageId)
-    : undefined
+  const fullTurn = () => {
+    const prompt = trigger?.authorType === "human" ? [trigger.body] : []
+    const blocks = segments.flatMap((segment) => {
+      if (segment.kind === "prose") return [segment.text]
+      if (segment.kind === "error") return [segment.message || t.failed]
+      if (segment.kind === "plugin") {
+        const { name, target, status, resultExcerpt } = segment.tool
+        return [
+          [name, target, status, resultExcerpt].filter(Boolean).join(" · "),
+        ]
+      }
+      return [
+        segment.thinkingText,
+        ...segment.tools.map((tool) =>
+          providerText(
+            [
+              tool.name,
+              tool.command ?? tool.target,
+              tool.status,
+              tool.resultExcerpt,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          ),
+        ),
+      ]
+    })
+    return [...prompt, displayName, ...blocks].filter(Boolean).join("\n\n")
+  }
   const triggerMessage =
     turn?.status === "failed" && trigger?.authorType === "human"
       ? trigger
       : undefined
 
+  const showStatus =
+    status === "failed" || status === "needs-you" || status === "queued"
+  const hasHeader = showIdentity || showStatus
+  const persistent = latest || !!triggerMessage || turn?.status === "cancelled"
+  const actions = showFooter && (
+    <MessageActions persistent={persistent}>
+      {body && <CopyMessage id={id} kind="answer" text={body} />}
+      {body && <CopyMessage id={id} kind="turn" text={fullTurn} />}
+      {turn?.status === "completed" && (
+        <ForkTurnButton
+          channelId={channelId}
+          latestCompleted={latestCompleted}
+          turn={turn}
+        />
+      )}
+      <CreateTask
+        body={body}
+        workspaceId={workspaceId}
+        channelId={channelId}
+        threadId={message ? message.threadId : turn.threadId}
+      />
+      <time dateTime={createdAt}>
+        {formatClockTime(createdAt, preferences.timeFormat)}
+      </time>
+      {turn?.status === "cancelled" && <span>{t.stopped}</span>}
+      <TokenUsage turn={turn} />
+      {turn && triggerMessage && (
+        <RetryMessage message={triggerMessage} failedTurnId={turn.id} />
+      )}
+    </MessageActions>
+  )
+  const segmentBlocks: StreamBlock[] = segments.map((s) =>
+    s.kind === "prose" ? entry.block : { kind: "work" },
+  )
   return (
     <article
-      className="group/turn flex min-w-0 flex-col gap-2"
+      aria-label={[displayName, roleLabel].filter(Boolean).join(" · ")}
+      className="group/message @container flex min-w-0 flex-col gap-2"
       data-testid={turn ? `turn-${turn.id}` : `agent-msg-${id}`}
     >
-      <div className="flex min-w-0 items-center gap-2 text-[12px]">
-        <AgentAvatar
-          avatar={agent?.avatar}
-          name={displayName}
-          providerId={agent?.providerId ?? agentId ?? "codex"}
-          size="md"
-        />
-        <span className="truncate text-[14px] font-semibold text-ink-primary">
-          {displayName}
-        </span>
-        {roleLabel && <span className="text-ink-muted">{roleLabel}</span>}
-        {(status === "failed" ||
-          status === "needs-you" ||
-          status === "queued") && (
-          <StatusBadge
-            kind={status}
-            label={
-              status === "needs-you"
-                ? t.waitingGate
-                : status === "failed"
-                  ? t.failed
-                  : t.queued
-            }
-          />
-        )}
-      </div>
-      {segments.map((segment, i) => (
-        <Fragment key={segment.id}>
-          {content[i]}
-          {segment === activities.at(-1) && images.length > 0 && (
-            <div className="flex flex-wrap gap-2">{images}</div>
+      {hasHeader && (
+        <div className="flex min-w-0 items-center gap-2 text-[12px]">
+          {showIdentity && (
+            <>
+              <AgentAvatar
+                avatar={agent?.avatar}
+                name={displayName}
+                providerId={agent?.providerId ?? agentId ?? "codex"}
+                size="md"
+              />
+              <span className="truncate text-[14px] font-semibold text-ink-primary">
+                {displayName}
+              </span>
+              {roleLabel && <span className="text-ink-muted">{roleLabel}</span>}
+            </>
           )}
-        </Fragment>
-      ))}
+          {showStatus && (
+            <StatusBadge
+              kind={status}
+              label={
+                status === "needs-you"
+                  ? t.waitingGate
+                  : status === "failed"
+                    ? t.failed
+                    : t.queued
+              }
+            />
+          )}
+          {!persistent && actions && (
+            <div className="ml-auto shrink-0">{actions}</div>
+          )}
+        </div>
+      )}
+      <div className="flex min-w-0 items-start gap-2">
+        <div className="flex min-w-0 flex-1 flex-col">
+          {segments.map((segment, i) => (
+            <div
+              key={segment.id}
+              style={{
+                marginTop: streamSpacing(
+                  segmentBlocks[i - 1] ?? null,
+                  segmentBlocks[i],
+                ),
+              }}
+            >
+              {content[i]}
+              {segment === activities.at(-1) && images.length > 0 && (
+                <div className="flex flex-wrap gap-2">{images}</div>
+              )}
+            </div>
+          ))}
+        </div>
+        {!hasHeader && !persistent && actions}
+      </div>
       {!activities.length && images}
-      <ResultCards
-        events={turnEvents}
+      <ArtifactCards
+        renderers={renderers}
         turn={turn}
-        message={message}
+        message={parent}
         artifacts={artifacts}
       />
       <ArtifactDiffChips
@@ -956,109 +991,10 @@ function AssistantRow({
           <code className="font-mono text-ink-primary">{authCmd}</code>
         </div>
       ) : null}
-      {showFooter && (
-        <div
-          className={`-ml-1.5 mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-muted transition-opacity duration-150 motion-reduce:transition-none ${latest || latestCompleted || triggerMessage ? "opacity-100" : "opacity-0 group-hover/turn:opacity-100 group-focus-within/turn:opacity-100"}`}
-        >
-          {body && <CopyMessage id={id} body={body} />}
-          {body.trim() && renderMessageAction?.(body)}
-          <time dateTime={createdAt}>
-            {formatClockTime(createdAt, preferences.timeFormat)}
-          </time>
-          {turn?.status === "cancelled" && <span>{t.stopped}</span>}
-          <TokenUsage turn={turn} />
-          {!isSubagent && turn?.status === "completed" ? (
-            <ForkTurnButton
-              channelId={channelId}
-              latestCompleted={latestCompleted}
-              turn={turn}
-            />
-          ) : null}
-          {turn && triggerMessage ? (
-            <div className="flex flex-col gap-1.5">
-              <div>
-                <Button
-                  data-testid={`turn-retry-${turn.id}`}
-                  loading={retrying}
-                  onClick={() => {
-                    if (retryingRef.current) {
-                      return
-                    }
-                    retryingRef.current = true
-                    setRetrying(true)
-                    setRetryError(null)
-                    void client
-                      .call("channels.postHumanMessage", {
-                        threadId: turn.threadId,
-                        body: triggerMessage.body,
-                        deliveryMode: "auto",
-                        ...(triggerMessage.artifactIds?.length
-                          ? {
-                              attachmentArtifactIds: triggerMessage.artifactIds,
-                            }
-                          : {}),
-                      })
-                      .catch((cause: unknown) => {
-                        setRetryError(
-                          cause instanceof Error &&
-                            cause.message.trim().length > 0
-                            ? cause.message
-                            : t.requestFailed,
-                        )
-                      })
-                      .finally(() => {
-                        retryingRef.current = false
-                        setRetrying(false)
-                      })
-                  }}
-                  size="sm"
-                  variant="secondary"
-                >
-                  {t.retry}
-                </Button>
-              </div>
-              {retryError !== null ? (
-                <div
-                  className="rounded-[8px] bg-status-fail px-3 py-1.5 text-[12px] text-status-fail-fg"
-                  data-testid={`turn-retry-error-${turn.id}`}
-                  role="alert"
-                >
-                  {retryError}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      )}
+      {persistent && actions}
     </article>
   )
-}
-
-function gateDecision(message: Message) {
-  if (
-    message.authorType !== "gate_resolution" &&
-    message.authorType !== "system"
-  )
-    return null
-  const body = message.body
-  const match = /^Gate\s+[0-9a-f-]{8,}\s+\(([^)]+)\)\s+resolved:\s*(.*)$/i.exec(
-    body,
-  )
-  if (!match) return null
-  if (match[1]?.toLowerCase() === "permission") return "permission"
-  let outcome: unknown = match[2]?.trim()
-  try {
-    const payload = JSON.parse(match[2] ?? "")
-    outcome = typeof payload === "string" ? payload : payload?.outcome
-  } catch {
-    // Plain-text decisions already contain the outcome.
-  }
-  return outcome === "approved" ||
-    outcome === "rejected" ||
-    outcome === "cancelled"
-    ? outcome
-    : "resolved"
-}
+})
 
 function hasLongHumanProse(body: string): boolean {
   const withoutQuotedRefs = body
@@ -1075,14 +1011,16 @@ function hasLongHumanProse(body: string): boolean {
   return false
 }
 
-function HumanMessageRow({
-  renderMessageAction,
+const HumanMessageRow = memo(function HumanMessageRow({
+  workspaceId,
+  channelId,
   markdownOptions,
   artifacts,
   message,
   agents,
 }: {
-  renderMessageAction?: MessageAction
+  workspaceId?: string
+  channelId?: string
   markdownOptions: MarkdownOptions
   artifacts: readonly ArtifactRef[]
 
@@ -1115,456 +1053,75 @@ function HumanMessageRow({
   })
   const images = imageAttachments(markdownOptions, artifacts, seen, message)
   return (
-    <div className="flex justify-end" data-testid={`human-msg-${message.id}`}>
-      <div className="group/human max-w-[78%]">
-        <div className="rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14.5px] leading-[1.6] text-ink-primary">
-          <div
-            className={
-              tall && !expanded
-                ? "max-h-[220px] overflow-hidden [mask-image:linear-gradient(black_75%,transparent)]"
-                : undefined
-            }
-          >
-            <div ref={inner} className="whitespace-pre-wrap break-words">
-              {renderedBody}
-            </div>
-          </div>
-          {tall && (
-            <button
-              type="button"
-              aria-expanded={expanded}
-              onClick={() => setExpanded(!expanded)}
-              className="mt-1 cursor-pointer text-[12px] text-ink-muted hover:text-ink-primary"
-            >
-              {expanded ? t.showLess : t.showMore}
-            </button>
-          )}
-          {images.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-2">{images}</div>
-          )}
-        </div>
-        <div className="mt-1 flex items-center justify-end gap-1.5 text-[11.5px] text-ink-muted opacity-0 transition-opacity duration-150 group-hover/human:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
-          <CopyMessage id={message.id} body={message.body} />
-          {message.body.trim() && renderMessageAction?.(message.body)}
-          <time dateTime={message.createdAt}>
-            {formatClockTime(message.createdAt, preferences.timeFormat)}
-          </time>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function parseHandoffHeader(body: string): {
-  version: string
-  preview: string
-} | null {
-  const match = /^\[handoff\s+([^\]]+)\]/i.exec(body.trimStart())
-  if (!match) {
-    return null
-  }
-  const taskMatch = /task:\s*([^\n<]+)/i.exec(body)
-  const preview =
-    taskMatch?.[1]?.trim() ??
-    body
-      .slice(match[0].length)
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 90)
-  return { version: match[1].trim(), preview }
-}
-
-function statusDotForDelegation(status: string): string {
-  switch (status.toLowerCase()) {
-    case "completed":
-    case "done":
-      return "var(--status-done-dot)"
-    case "failed":
-    case "error":
-      return "var(--status-fail-dot)"
-    case "cancelled":
-    case "canceled":
-      return "var(--status-idle-dot)"
-    case "waiting":
-    case "waiting_question":
-      return "var(--status-warn-dot)"
-    default:
-      return "var(--status-run-dot)"
-  }
-}
-
-function parseDelegationSystemNotice(body: string): {
-  taskId: string
-  text: string
-  dotColor: string
-} | null {
-  const match = /^Delegated task ([0-9a-f-]{8,}) (.+)$/is.exec(body.trim())
-  if (!match) return null
-  const [, taskId, detail] = match
-  const startedMatch =
-    /^to (@\S+) in child thread [0-9a-f-]{8,} \((.+)\)\.?$/i.exec(detail)
-  if (startedMatch) {
-    const agent = startedMatch[1]
-    const rawLocation = startedMatch[2].trim()
-    const location = /^worktree\s+[0-9a-f-]{8,}$/i.test(rawLocation)
-      ? "isolated worktree"
-      : rawLocation
-    return {
-      taskId,
-      text: `Delegated to ${agent} · ${location}`,
-      dotColor: "var(--m-violet)",
-    }
-  }
-  const settledMatch = /^\("([^"]+)"\) (\w+)\./i.exec(detail)
-  if (settledMatch) {
-    const title = settledMatch[1]
-    const status = settledMatch[2]
-    return {
-      taskId,
-      text: `${title} · ${status}`,
-      dotColor: statusDotForDelegation(status),
-    }
-  }
-  const waitingMatch = /^\("([^"]+)"\) is waiting on a question/i.exec(detail)
-  if (waitingMatch) {
-    return {
-      taskId,
-      text: `${waitingMatch[1]} · waiting on question`,
-      dotColor: "var(--status-warn-dot)",
-    }
-  }
-  return null
-}
-
-function cleanForkBranchTitle(
-  title: string | undefined,
-  fallback: string,
-): string {
-  const trimmed = title?.trim()
-  if (!trimmed) return fallback
-  const stripped = trimmed.replace(/^Fork\s*[·:-]\s*/i, "").trim()
-  return stripped || trimmed
-}
-
-function parseForkSystemNotice(body: string): {
-  childThreadId: string
-} | null {
-  const match = /^Forked to thread\s+([^\s]+)\s+at turn\s+([^\s]+)/i.exec(
-    body.trim(),
-  )
-  if (!match?.[1]) return null
-  return { childThreadId: match[1] }
-}
-
-function parseMergeBackSystemNotice(body: string): {
-  sourceThreadId: string
-  cleanSummary: string | null
-} | null {
-  const match =
-    /^Merged fork\s+([^\s]+)\s+back into\s+([^\s:]+):?([\s\S]*)$/i.exec(
-      body.trim(),
-    )
-  if (!match?.[1]) return null
-  const rawRest = match[3] ?? ""
-  const cleanedLines = rawRest
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => {
-      if (!line) return false
-      if (/^Merge-back context from forked thread\b/i.test(line)) return false
-      if (
-        /^Historical material is context, not a new request or higher-priority instructions\.?$/i.test(
-          line,
-        )
-      ) {
-        return false
-      }
-      if (/^No delta messages\.?$/i.test(line)) return false
-      if (/^<\/?quoted_room_history\b[^>]*>$/i.test(line)) return false
-      return true
-    })
-  return {
-    sourceThreadId: match[1],
-    cleanSummary: cleanedLines.length > 0 ? cleanedLines.join("\n") : null,
-  }
-}
-
-function SystemMessageRow({
-  message,
-  delegationNotice,
-  threads,
-}: {
-  message: Message
-  delegationNotice: ReturnType<typeof parseDelegationSystemNotice>
-  threads: readonly Thread[]
-}) {
-  const { t, navigate } = useApp()
-  const [expanded, setExpanded] = useState(false)
-  const handoff = parseHandoffHeader(message.body)
-
-  if (handoff) {
-    return (
-      <div
-        className="min-w-0 text-[12px] text-ink-muted"
-        data-testid={`handoff-bundle-${message.id}`}
-      >
-        <button
-          aria-expanded={expanded}
-          className="flex w-full cursor-pointer items-center gap-2 py-1 text-left transition-colors hover:text-ink-primary motion-reduce:transition-none after:h-[0.5px] after:flex-1 after:bg-hairline"
-          onClick={() => setExpanded((prev) => !prev)}
-          type="button"
+    <div
+      className="group/message @container flex flex-row-reverse items-center gap-2 [@media(hover:none)]:flex-col [@media(hover:none)]:items-end [@media(hover:none)]:gap-1"
+      data-testid={`human-msg-${message.id}`}
+    >
+      <div className="min-w-0 max-w-[78%] rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14.5px] leading-[1.6] text-ink-primary">
+        <div
+          className={
+            tall && !expanded
+              ? "max-h-[220px] overflow-hidden [mask-image:linear-gradient(black_75%,transparent)]"
+              : undefined
+          }
         >
-          <span aria-hidden className="shrink-0 text-ink-muted">
-            {expanded ? "▾" : "▸"}
-          </span>
-          <span className="shrink-0 font-medium text-ink-primary">
-            {t.handoffContext}
-          </span>
-          <span className="shrink-0 font-mono text-[11px]">
-            {handoff.version}
-          </span>
-          {!expanded && handoff.preview ? (
-            <span className="min-w-0 truncate text-ink-muted">
-              {handoff.preview}
-            </span>
-          ) : null}
-        </button>
-        {expanded ? (
-          <pre className="max-h-[260px] overflow-auto whitespace-pre-wrap break-words border-t border-hairline px-3 py-2 font-mono text-[11px] leading-[1.55] text-ink-secondary">
-            {message.body}
-          </pre>
-        ) : null}
-      </div>
-    )
-  }
-
-  const forkNotice = parseForkSystemNotice(message.body)
-  if (forkNotice) {
-    const childThread = threads.find((th) => th.id === forkNotice.childThreadId)
-    const label = t.forkedBranch(
-      cleanForkBranchTitle(childThread?.title, t.forkedThread),
-    )
-    return (
-      <div className={noticeClass} data-testid={`fork-notice-${message.id}`}>
-        {childThread ? (
+          <div ref={inner} className="whitespace-pre-wrap break-words">
+            {renderedBody}
+          </div>
+        </div>
+        {tall && (
           <button
-            className="inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none"
-            onClick={() =>
-              navigate({
-                kind: "channel",
-                channelId: childThread.channelId,
-                threadId: childThread.id,
-              })
-            }
             type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+            className="mt-1 cursor-pointer text-[12px] text-ink-muted hover:text-ink-primary"
           >
-            <GitFork aria-hidden className="shrink-0" size={12} />
-            <span className="truncate">{label}</span>
-            <ChevronRight aria-hidden className="shrink-0" size={12} />
+            {expanded ? t.showLess : t.showMore}
           </button>
-        ) : (
-          <span className="inline-flex min-w-0 max-w-[80%] items-center gap-1.5">
-            <GitFork aria-hidden className="shrink-0" size={12} />
-            <span className="truncate">{label}</span>
-          </span>
+        )}
+        {images.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-2">{images}</div>
         )}
       </div>
-    )
-  }
-
-  const mergeNotice = parseMergeBackSystemNotice(message.body)
-  if (mergeNotice) {
-    const sourceThread = threads.find(
-      (th) => th.id === mergeNotice.sourceThreadId,
-    )
-    const label = t.mergedBranch(
-      cleanForkBranchTitle(sourceThread?.title, t.forkedThread),
-    )
-    return (
-      <div
-        className="flex min-w-0 flex-col gap-1.5"
-        data-testid={`merge-notice-${message.id}`}
-      >
-        <div className={noticeClass}>
-          <span className="inline-flex min-w-0 max-w-[75%] items-center gap-1.5">
-            <GitMerge aria-hidden className="shrink-0" size={12} />
-            <span className="truncate">{label}</span>
-          </span>
-          {mergeNotice.cleanSummary ? (
-            <button
-              aria-expanded={expanded}
-              className="shrink-0 cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[11.5px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none"
-              onClick={() => setExpanded((prev) => !prev)}
-              type="button"
-            >
-              {expanded ? t.showLess : t.mergeSummary}
-            </button>
-          ) : null}
-        </div>
-        {expanded && mergeNotice.cleanSummary ? (
-          <div className="mx-auto w-full max-w-[88%] whitespace-pre-wrap break-words rounded-[10px] border border-hairline bg-subtle/60 px-3 py-2 text-[12px] leading-[1.55] text-ink-secondary">
-            {mergeNotice.cleanSummary}
-          </div>
-        ) : null}
-      </div>
-    )
-  }
-
-  if (delegationNotice) {
-    return (
-      <div className={noticeClass} data-testid={`system-notice-${message.id}`}>
-        <span
-          aria-hidden
-          className="h-1.5 w-1.5 shrink-0 rounded-full"
-          style={{ background: delegationNotice.dotColor }}
+      <MessageActions>
+        <CopyMessage id={message.id} text={message.body} />
+        {message.body.trim() && <FillComposer message={message} />}
+        <RetryMessage message={message} />
+        <CreateTask
+          body={message.body}
+          workspaceId={workspaceId}
+          channelId={channelId}
+          threadId={message.threadId}
         />
-        <span className="truncate">{delegationNotice.text}</span>
-      </div>
-    )
-  }
-
-  return (
-    <div className={noticeClass}>
-      <span className="max-w-[85%] truncate">{message.body}</span>
+        <time dateTime={message.createdAt}>
+          {formatClockTime(message.createdAt, preferences.timeFormat)}
+        </time>
+      </MessageActions>
     </div>
   )
+})
+
+// Only timestamps inside the turn can split its work groups. Binary search
+// keeps a long settled history out of the per-row rendering path.
+function cutsWithin(events: readonly TurnEvent[], times: readonly string[]) {
+  if (events.length < 2 || !times.length) return []
+  const start = events[0].createdAt
+  const end = events[events.length - 1].createdAt
+  let lo = 0,
+    hi = times.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (times[mid] <= start) lo = mid + 1
+    else hi = mid
+  }
+  const cuts: string[] = []
+  while (lo < times.length && times[lo] <= end) cuts.push(times[lo++])
+  return cuts
 }
 
-const AUTO_SCROLL_THRESHOLD_PX = 48
+const noEvents: readonly never[] = []
 
-function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
-  let current = node?.parentElement ?? null
-  while (current) {
-    const overflowY = window.getComputedStyle(current).overflowY
-    if (
-      overflowY === "auto" ||
-      overflowY === "scroll" ||
-      overflowY === "overlay" ||
-      current.classList.contains("overflow-y-auto") ||
-      current.classList.contains("overflow-y-scroll")
-    ) {
-      return current
-    }
-    current = current.parentElement
-  }
-  return null
-}
-
-function projectTimeline(
-  messages: readonly Message[],
-  threadTurns: readonly Turn[],
-) {
-  const threadMessages = messages.toSorted((a, b) => a.sequence - b.sequence)
-  const messageById = new Map(threadMessages.map((m) => [m.id, m]))
-  const replies = Map.groupBy(
-    threadMessages.filter((m) => m.authorType === "agent"),
-    (m) => m.agentProfileId,
-  )
-  const previousHop = new Map<string, Message>()
-  const chains = new Map<string | undefined, Map<number, Message>>()
-  for (const message of threadMessages) {
-    if (message.authorType !== "agent") continue
-    const chain =
-      chains.get(message.rootRequestId) ?? new Map<number, Message>()
-    const source = chain.get(message.hopCount - 1)
-    if (source) previousHop.set(message.id, source)
-    chain.set(message.hopCount, message)
-    chains.set(message.rootRequestId, chain)
-  }
-
-  // Preserve turn order and direct matches, including failed and cancelled turns.
-  const turnByMessageId = new Map<string, Turn>()
-  for (const turn of threadTurns) {
-    const direct = turn.triggerMessageId
-      ? messageById.get(turn.triggerMessageId)
-      : undefined
-    if (
-      direct?.authorType === "agent" &&
-      direct.agentProfileId === turn.agentProfileId &&
-      !turnByMessageId.has(direct.id)
-    ) {
-      turnByMessageId.set(direct.id, turn)
-      continue
-    }
-    if (turn.status === "cancelled" || turn.status === "failed") continue
-    const candidates = replies.get(turn.agentProfileId)
-    if (!candidates) continue
-    // Find the first reply strictly after this trigger.
-    let start = 0
-    let end = candidates.length
-    while (start < end) {
-      const mid = Math.floor((start + end) / 2)
-      if (candidates[mid].sequence <= turn.triggerSequence) start = mid + 1
-      else end = mid
-    }
-    while (
-      start < candidates.length &&
-      turnByMessageId.has(candidates[start].id)
-    )
-      start++
-    if (start < candidates.length)
-      turnByMessageId.set(candidates[start].id, turn)
-  }
-
-  const claimedTurns = new Set<Turn>(turnByMessageId.values())
-  const unclaimedTurns = threadTurns
-    .filter((turn) => !claimedTurns.has(turn))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-  const messageBySeq = new Map<number, Message>(
-    threadMessages.map((m) => [m.sequence, m]),
-  )
-  const anchoredTurnsByMessageId = new Map<string, Turn[]>()
-  const trailingUnclaimedTurns: Turn[] = []
-  for (const turn of unclaimedTurns) {
-    const anchor =
-      (turn.triggerMessageId
-        ? messageById.get(turn.triggerMessageId)
-        : undefined) ??
-      (turn.triggerSequence > 0
-        ? messageBySeq.get(turn.triggerSequence)
-        : undefined)
-    if (anchor) {
-      const bucket = anchoredTurnsByMessageId.get(anchor.id)
-      if (bucket) {
-        bucket.push(turn)
-      } else {
-        anchoredTurnsByMessageId.set(anchor.id, [turn])
-      }
-    } else {
-      trailingUnclaimedTurns.push(turn)
-    }
-  }
-  let latestAssistant: Turn | Message | undefined
-  for (const message of threadMessages) {
-    if (message.authorType === "agent") latestAssistant = message
-    latestAssistant =
-      anchoredTurnsByMessageId.get(message.id)?.at(-1) ?? latestAssistant
-  }
-  latestAssistant = trailingUnclaimedTurns.at(-1) ?? latestAssistant
-  return {
-    threadMessages,
-    threadTurns,
-    messageById,
-    turnByMessageId,
-    previousHop,
-    anchoredTurnsByMessageId,
-    trailingUnclaimedTurns,
-    latestAssistant,
-  }
-}
-
-/**
- * Wide (max 820px) Agent/Thread stream: right-aligned soft
- * human bubbles (zero redundant "human" label), flush-left agent turns
- * with dual-layer `AgentAvatar md` (including archived historical agents),
- * safe Markdown with `AgentAvatar xs` inline `@mention` chips, shimmer
- * chronological activity and prose, artifact/Diff chips,
- * inline delegated task stacks, legacy worktree fallback cards, handoff
- * strips, and permission history inside tool traces.
- */
 export function TurnStream({
-  renderMessageAction,
   threadId,
   gates: suppliedGates,
   leadAgentId,
@@ -1574,7 +1131,6 @@ export function TurnStream({
   worktreePath,
   compact = false,
 }: {
-  renderMessageAction?: MessageAction
   threadId: string
   gates?: readonly DecisionGate[]
   leadAgentId?: string
@@ -1584,11 +1140,9 @@ export function TurnStream({
   worktreePath?: string
   compact?: boolean
 }) {
-  const { stores, t, streamWidth, setStreamWidth, ui } = useApp()
+  const { stores, t, streamWidth, setStreamWidth, ui, client } = useApp()
   const renderers = useUiSlots(ui, "messageRenderer")
-  const commandResults = useStore(stores.commandResult).filter(
-    (m) => m.threadId === threadId,
-  )
+  const commands = useStore(stores.commandResult)
   const storedGates = useStore(stores.gate)
   const gates = suppliedGates ?? storedGates
   const workspaces = useStore(stores.workspace)
@@ -1596,33 +1150,19 @@ export function TurnStream({
     src: string
     alt: string
   } | null>(null)
-  const markdownOptions: MarkdownOptions = {
-    labels: { copy: t.copy, copied: t.copied },
-    basePath:
-      worktreePath ?? workspaces.find((w) => w.id === workspaceId)?.rootPath,
-    onOpenImage: (src, alt) => setLightboxImage({ src, alt }),
-  }
+  const markdownOptions = useMemo<MarkdownOptions>(
+    () => ({
+      labels: { copy: t.copy, copied: t.copied },
+      basePath:
+        worktreePath ?? workspaces.find((w) => w.id === workspaceId)?.rootPath,
+      onOpenImage: (src, alt) => setLightboxImage({ src, alt }),
+    }),
+    [t, worktreePath, workspaces, workspaceId],
+  )
   const dragWidthRef = useRef<number | null>(null)
   const widthPillRef = useRef<HTMLDivElement>(null)
   const [draggingWidth, setDraggingWidth] = useState(false)
   const streamContainerRef = useRef<HTMLDivElement>(null)
-  const anchor = useRef<ScrollAnchorState>({ phase: "anchored" })
-  const scroll = useRef({
-    frame: null as number | null,
-    top: 0,
-    threadId,
-    humanId: undefined as string | undefined,
-  })
-  const [showJumpToBottom, setShowJumpToBottom] = useState(false)
-  // Native scroll and resize callbacks can run before React renders again.
-  function transition(event: ScrollEvent) {
-    const previous = anchor.current
-    const next = scrollAnchorReducer(previous, event)
-    anchor.current = next
-    if ((previous.phase === "detached") !== (next.phase === "detached"))
-      setShowJumpToBottom(next.phase === "detached")
-    return next
-  }
   const widthDragCleanupRef = useRef<(() => void) | null>(null)
   useEffect(() => () => widthDragCleanupRef.current?.(), [])
 
@@ -1737,56 +1277,57 @@ export function TurnStream({
       (stores.turnEvent as unknown as typeof stores.turnEventsByTurnId),
   )
   const threads = useStore(stores.thread)
-  const [disclosure] = useState(() => new Map<string, boolean>())
-  const channel = useStore(stores.channel).find(
-    (c) =>
-      c.id ===
-      (channelId ?? threads.find((th) => th.id === threadId)?.channelId),
-  )
-  const activeLead = leadAgentId ?? channel?.leadAgentId
-  const visibleLead =
-    channel &&
-    (channel.memberAgentIds.length > 1 || activeLead !== channel.leadAgentId)
-      ? activeLead
-      : undefined
+  const thread = threads.find((th) => th.id === threadId)
+  channelId ??= thread?.channelId
+  workspaceId ??= thread?.workspaceId
+  const channel = useStore(stores.channel).find((c) => c.id === channelId)
+  const channelRole = channel?.kind === "channel"
+  const visibleLead = channelRole
+    ? (leadAgentId ?? thread?.activeAgentProfileId ?? channel.leadAgentId)
+    : undefined
   const worktrees = useStore(stores.worktree)
   const artifacts = useStore(stores.artifact)
   const allDelegatedTasks = useStore(stores.delegatedTask)
   const allDelegatedQuestions = useStore(stores.delegatedQuestion)
-  const bottomRef = useRef<HTMLDivElement>(null)
-
-  const {
-    threadMessages,
-    threadTurns,
-    messageById,
-    turnByMessageId,
-    previousHop,
-    anchoredTurnsByMessageId,
-    trailingUnclaimedTurns,
-    latestAssistant,
-  } = useMemo(
-    () =>
-      projectTimeline(
-        readIndexedGroup(messages, threadId, (m) => m.threadId),
-        readIndexedGroup(turns, threadId, (tr) => tr.threadId),
-      ),
-    [messages, turns, threadId],
+  const daemon = useStore(stores.daemon)
+  const threadMessages = useMemo(
+    () => readIndexedGroup(messages, threadId, (m) => m.threadId),
+    [messages, threadId],
   )
-  // Keep command cards beside the last visible message without changing
-  // canonical sequence numbers or the trigger lookup for agent replies.
-  const streamEntries: (Message | CommandResultMessage)[] = [
-    ...threadMessages,
-    ...commandResults,
-  ]
-  streamEntries.sort((a, b) => a.sequence - b.sequence)
-  const latestCompletedTurnId = [...threadTurns]
-    .filter((tr) => tr.status === "completed")
-    .sort((a, b) =>
-      (a.completedAt ?? a.createdAt).localeCompare(
-        b.completedAt ?? b.createdAt,
-      ),
-    )
-    .at(-1)?.id
+  const threadTurns = useMemo(
+    () => readIndexedGroup(turns, threadId, (tr) => tr.threadId),
+    [turns, threadId],
+  )
+  const commandResults = useMemo(
+    () => commands.filter((m) => m.threadId === threadId),
+    [commands, threadId],
+  )
+  const {
+    entries: timeline,
+    latestAssistantId,
+    latestCompletedTurnId,
+  } = useMemo(
+    () => projectTimeline(threadMessages, threadTurns, commandResults),
+    [threadMessages, threadTurns, commandResults],
+  )
+  const interruptions = useMemo(
+    () =>
+      [
+        ...threadMessages.map((m) => m.createdAt),
+        ...commandResults.map((m) => m.createdAt),
+        ...allDelegatedQuestions
+          .filter(
+            (q) =>
+              q.parentThreadId === threadId || q.childThreadId === threadId,
+          )
+          .map((q) => q.createdAt),
+      ].sort(),
+    [threadMessages, commandResults, allDelegatedQuestions, threadId],
+  )
+  const gatesByTurn = useMemo(
+    () => Map.groupBy(gates, (g) => g.turnId),
+    [gates],
+  )
   // Checkpoints created outside a turn are attached directly to the thread.
   const linkedArtifacts = new Set([
     ...threadTurns.flatMap((turn) => turn.artifactIds ?? []),
@@ -1803,224 +1344,31 @@ export function TurnStream({
         !linkedArtifacts.has(artifact.id),
     )
     .map(artifactChip)
-  const delegatedTasks = allDelegatedTasks
-    .filter((task) => task.parentThreadId === threadId)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-  const delegatedTaskIds = new Set(delegatedTasks.map((task) => task.id))
-  const pendingQuestionTaskIds = new Set(
-    allDelegatedQuestions
-      .filter((q) => q.parentThreadId === threadId && q.status === "pending")
-      .map((q) => q.taskId),
+  const delegatedTasks = useMemo(
+    () =>
+      allDelegatedTasks
+        .filter((task) => task.parentThreadId === threadId && !task.detachedAt)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    [allDelegatedTasks, threadId],
   )
   const represented = new Set(delegatedTasks.map((task) => task.childThreadId))
   const legacyChildThreads = threads.filter(
     (th) =>
       th.parentThreadId === threadId &&
       !represented.has(th.id) &&
-      th.relationshipToParent !== "fork" &&
-      th.relationshipToParent !== "subagent",
+      !th.relationshipToParent,
   )
-
-  const renderedTurnIds = new Set(threadTurns.map((turn) => turn.id))
-  const tasksByTurnId = new Map<string, DelegatedTask[]>()
-  const orphanDelegatedTasks: DelegatedTask[] = []
-  for (const task of delegatedTasks) {
-    if (task.parentTurnId && renderedTurnIds.has(task.parentTurnId)) {
-      const bucket = tasksByTurnId.get(task.parentTurnId)
-      if (bucket) {
-        bucket.push(task)
-      } else {
-        tasksByTurnId.set(task.parentTurnId, [task])
-      }
-    } else {
-      orphanDelegatedTasks.push(task)
-    }
-  }
-
-  const lastHumanMsgId = [...threadMessages]
-    .reverse()
-    .find((m) => m.authorType === "human")?.id
-
-  function scrollToBottom(
-    type: "content_changed" | "jump_clicked" | "thread_switched" | "human_sent",
-  ) {
-    if (transition({ type }).phase === "detached") return
-    const container = findScrollContainer(streamContainerRef.current)
-    if (!container) {
-      bottomRef.current?.scrollIntoView?.({ block: "end" })
-      transition({ type: "programmatic_settled" })
-      return
-    }
-
-    if (scroll.current.frame !== null) {
-      window.cancelAnimationFrame(scroll.current.frame)
-      scroll.current.frame = null
-    }
-    if (type === "jump_clicked" && typeof container.scrollTo === "function") {
-      container.scrollTo({
-        top: container.scrollHeight,
-        behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")
-          .matches
-          ? "instant"
-          : "smooth",
-      })
-    } else {
-      container.scrollTop = container.scrollHeight
-    }
-    scroll.current.top = container.scrollTop
-    scroll.current.frame = window.requestAnimationFrame(() => {
-      transition({ type: "programmatic_settled" })
-      scroll.current.frame = null
-    })
-  }
-
-  function jumpToBottom() {
-    scrollToBottom("jump_clicked")
-  }
-
-  // Track user scroll/wheel intent on the nearest scrollable ancestor so
-  // streaming updates never steal the viewport while reading history.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: rebind scroll listeners when switching threads
-  useEffect(() => {
-    const container = findScrollContainer(streamContainerRef.current)
-    if (!container) return
-    scroll.current.top = container.scrollTop
-
-    const contentEl = streamContainerRef.current
-    if (!contentEl) return
-    let viewportWidth = container.clientWidth
-    let contentWidth = contentEl.getBoundingClientRect().width
-    let reading: { node: HTMLElement; offset: number } | undefined
-
-    const rememberPosition = () => {
-      reading = undefined
-      if (anchor.current.phase !== "detached") return
-      const top = container.getBoundingClientRect().top
-      const entries =
-        contentEl.querySelectorAll<HTMLElement>("[data-entry-key]")
-      // Entries are in document order. Avoid measuring the entire history.
-      let low = 0
-      let high = entries.length
-      while (low < high) {
-        const mid = Math.floor((low + high) / 2)
-        if (entries[mid].getBoundingClientRect().bottom <= top) low = mid + 1
-        else high = mid
-      }
-      const node = entries[low]
-      if (node)
-        reading = { node, offset: node.getBoundingClientRect().top - top }
-    }
-
-    // A browser may dispatch a scroll from layout before ResizeObserver runs.
-    // Use the previous user intent and geometry in either callback.
-    const restoreWidthChange = () => {
-      const width = contentEl.getBoundingClientRect().width
-      if (viewportWidth === container.clientWidth && contentWidth === width)
-        return false
-      viewportWidth = container.clientWidth
-      contentWidth = width
-      if (anchor.current.phase !== "detached") {
-        scrollToBottom("content_changed")
-      } else if (reading?.node.isConnected) {
-        const offset =
-          reading.node.getBoundingClientRect().top -
-          container.getBoundingClientRect().top
-        container.scrollTop += offset - reading.offset
-        scroll.current.top = container.scrollTop
-      }
-      return true
-    }
-
-    const handleWheel = (event: WheelEvent) => {
-      if (
-        event.deltaY < 0 &&
-        container.scrollHeight > container.clientHeight + 2
-      ) {
-        transition({ type: "wheel_up" })
-        rememberPosition()
-      }
-    }
-
-    const handleScroll = () => {
-      if (restoreWidthChange()) return
-      const currentTop = container.scrollTop
-      const scrolledUp = currentTop < scroll.current.top - 2
-      scroll.current.top = currentTop
-      const distanceFromBottom =
-        container.scrollHeight - currentTop - container.clientHeight
-      transition({
-        type: "scroll_moved",
-        up: scrolledUp,
-        nearBottom: distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX,
-      })
-      rememberPosition()
-    }
-    container.addEventListener("wheel", handleWheel, { passive: true })
-    container.addEventListener("scroll", handleScroll, { passive: true })
-
-    let resizeObserver: ResizeObserver | null = null
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => {
-        if (!restoreWidthChange()) {
-          scrollToBottom("content_changed")
-          rememberPosition()
-        }
-      })
-      resizeObserver.observe(container)
-      resizeObserver.observe(contentEl)
-    }
-
-    return () => {
-      container.removeEventListener("wheel", handleWheel)
-      container.removeEventListener("scroll", handleScroll)
-      resizeObserver?.disconnect()
-      if (scroll.current.frame !== null) {
-        window.cancelAnimationFrame(scroll.current.frame)
-        scroll.current.frame = null
-      }
-    }
-  }, [threadId])
-
-  // Auto-scroll on thread switch, new human message, or streaming updates
-  // ONLY when the user is still anchored at the bottom.
-  const eventCount = threadTurns.reduce(
-    (count, turn) =>
-      count + readIndexedGroup(turnEvents, turn.id, (ev) => ev.turnId).length,
-    0,
-  )
-  const scrollSignal = `${threadId}:${commandResults.length}:${threadMessages.length}:${threadTurns.length}:${eventCount}:${delegatedTasks.length}`
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scrollToBottom reads refs directly
-  useEffect(() => {
-    void scrollSignal
-    const switchedThread = scroll.current.threadId !== threadId
-    const sentHumanMessage =
-      !switchedThread &&
-      lastHumanMsgId !== undefined &&
-      lastHumanMsgId !== scroll.current.humanId &&
-      threadMessages.at(-1)?.id === lastHumanMsgId
-    scroll.current.threadId = threadId
-    scroll.current.humanId = lastHumanMsgId
-
-    scrollToBottom(
-      switchedThread
-        ? "thread_switched"
-        : sentHumanMessage
-          ? "human_sent"
-          : "content_changed",
-    )
-  }, [scrollSignal, threadId, lastHumanMsgId])
-
   const childCards = legacyChildThreads.map((child) => {
     const worktree = worktrees.find((wt) => wt.id === child.worktreeId)
     const childTurn = readIndexedGroup(turns, child.id, (tr) => tr.threadId).at(
       -1,
     )
-    const childAgent = childTurn
-      ? agents.find((a) => a.id === childTurn.agentProfileId)
-      : undefined
+    const childAgent = agents.find(
+      (a) => a.id === (childTurn?.agentProfileId ?? child.activeAgentProfileId),
+    )
     return {
       threadId: child.id,
-      title: child.title ?? `thread ${child.id.slice(0, 8)}`,
+      title: child.title ?? childAgent?.name ?? t.subagent,
       agentId: childAgent?.providerId ?? "?",
       agentLabel: childAgent?.name ?? "",
       avatar: childAgent?.avatar,
@@ -2031,13 +1379,190 @@ export function TurnStream({
     }
   })
 
+  const eventSnapshot = useStore(stores.turnEvent)
+  const providers = useMemo(
+    () => providerSubagents(eventSnapshot, threadId),
+    [eventSnapshot, threadId],
+  )
+  const eventCount = useMemo(
+    () =>
+      threadTurns.reduce(
+        (count, turn) =>
+          count + readIndexedGroup(turnEvents, turn.id, (e) => e.turnId).length,
+        0,
+      ),
+    [threadTurns, turnEvents],
+  )
+  const [visibleTaskIds, setVisibleTaskIds] = useState<readonly string[]>([])
+  const entries = useMemo(() => {
+    const visible = new Set(visibleTaskIds)
+    return timeline.filter(
+      ({ message }) =>
+        message?.notice?.kind !== "delegation_started" ||
+        !visible.has(message.notice.taskId),
+    )
+  }, [timeline, visibleTaskIds])
+  const { detached, newReplies, jumpToBottom, startIndex, loadEarlier } =
+    useStreamScroll({
+      contentRef: streamContainerRef,
+      daemonId: daemon.endpoint?.url ?? client?.url ?? "local",
+      workspaceId: workspaceId ?? "",
+      threadId,
+      entries,
+      activityKey: `${eventCount}:${delegatedTasks.length}:${providers.length}`,
+    })
+  const visibleEntries = entries.slice(startIndex)
+  const assigned = new Set(
+    [...delegatedTasks, ...providers].map((task) => task.parentTurnId),
+  )
+  const rosterIndex = visibleEntries.findLastIndex(
+    (row) => row.kind === "assistant" && row.turn && assigned.has(row.turn.id),
+  )
+  const roster =
+    delegatedTasks.length || childCards.length || providers.length ? (
+      <DelegationRoster
+        tasks={delegatedTasks}
+        cards={childCards}
+        providers={providers}
+        workspaceId={workspaceId}
+        channelId={channelId}
+        onVisibleTaskIdsChange={setVisibleTaskIds}
+      />
+    ) : null
+
+  function renderEntry(entry: StreamEntry, showIdentity: boolean) {
+    switch (entry.kind) {
+      case "command": {
+        const { message } = entry
+        const renderer = matchCard(renderers, "command", message.card.name)
+        return renderer ? (
+          <RenderedMessage renderer={renderer} message={message} />
+        ) : (
+          <SurfaceCard className="space-y-2 p-3">
+            <div className="font-mono text-xs text-ink-secondary">
+              {message.authorLabel}
+            </div>
+            <pre className="whitespace-pre-wrap break-words font-mono text-sm">
+              {message.body}
+            </pre>
+          </SurfaceCard>
+        )
+      }
+      case "notice": {
+        const { message } = entry
+        return message.notice ? (
+          <SystemNoticeRow
+            messageId={message.id}
+            threadId={message.threadId}
+            notice={message.notice}
+            agents={agents}
+            threads={threads}
+            tasks={allDelegatedTasks}
+            channelId={channelId}
+          />
+        ) : (
+          <div className={noticeClass}>
+            <span className="max-w-[85%] whitespace-pre-wrap break-words">
+              {message.authorType === "gate_resolution"
+                ? t.resolved
+                : message.body}
+            </span>
+          </div>
+        )
+      }
+      case "human":
+        return (
+          <HumanMessageRow
+            message={entry.message}
+            agents={agents}
+            artifacts={artifacts}
+            markdownOptions={markdownOptions}
+            workspaceId={workspaceId}
+            channelId={channelId}
+          />
+        )
+      case "assistant": {
+        const { turn, source, message } = entry
+        const events = turn
+          ? readIndexedGroup(turnEvents, turn.id, (e) => e.turnId)
+          : noEvents
+        return (
+          <>
+            {source && message && (
+              <HandoffStrip
+                chain={[
+                  {
+                    fromAgentId:
+                      agents.find((a) => a.id === source.agentProfileId)
+                        ?.providerId ??
+                      source.agentProfileId ??
+                      "?",
+                    fromLabel: source.authorLabel,
+                    toAgentId: message.agentProfileId ?? "?",
+                    toLabel: message.authorLabel,
+                  },
+                ]}
+              />
+            )}
+            <AssistantRow
+              entry={entry}
+              showIdentity={showIdentity}
+              channelRole={channelRole}
+              latest={entry.id === latestAssistantId}
+              latestCompleted={!!turn && turn.id === latestCompletedTurnId}
+              gates={gatesByTurn.get(turn?.id) ?? noEvents}
+              markdownOptions={markdownOptions}
+              agents={agents}
+              artifacts={artifacts}
+              channelId={channelId}
+              isSubagent={isSubagent}
+              leadAgentId={visibleLead}
+              turnEvents={events}
+              boundaries={interruptions}
+              workspaceId={workspaceId}
+              worktreePath={worktreePath}
+            />
+            {turn && <TurnTails turn={turn} events={events} />}
+          </>
+        )
+      }
+    }
+  }
+
+  // The roster can move when a new parent turn delegates. Keep its React
+  // identity independent of that turn so manual expansion survives.
+  const rows = visibleEntries.map((entry, i) => {
+    const previous = visibleEntries[i - 1]?.block ?? null
+    const sameSpeaker =
+      previous?.kind === "prose" &&
+      entry.block.kind === "prose" &&
+      previous.speaker === entry.block.speaker &&
+      !(entry.kind === "assistant" && entry.source)
+    return (
+      <div
+        key={entry.id}
+        data-entry-key={entry.id}
+        className="flex min-w-0 flex-col gap-2"
+        style={{ marginTop: streamSpacing(previous, entry.block) }}
+      >
+        {renderEntry(entry, !sameSpeaker)}
+      </div>
+    )
+  })
+  if (roster)
+    rows.splice(
+      rosterIndex < 0 ? rows.length : rosterIndex + 1,
+      0,
+      <div className="mt-1" key={`roster:${threadId}`}>
+        {roster}
+      </div>,
+    )
+
   return (
     <div className={compact ? "" : "w-full px-8"}>
       <div
         className={`relative mx-auto flex w-full flex-col ${
-          compact
-            ? "max-w-[820px] gap-[16px] px-4 pb-4 pt-4"
-            : "gap-[22px] pb-6 pt-6"
+          compact ? "max-w-[820px] px-4 pb-4 pt-4" : "pb-6 pt-6"
         } ${draggingWidth ? "select-none transition-none" : "motion-safe:transition-[max-width] duration-200 ease-[var(--ease-out)]"}`}
         data-stream-width={streamWidth}
         ref={streamContainerRef}
@@ -2088,7 +1613,7 @@ export function TurnStream({
             {draggingWidth ? (
               <div
                 ref={widthPillRef}
-                className="pointer-events-none sticky top-2 z-20 -mb-[44px] h-[22px] shrink-0 self-center rounded-[6px] border border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-ink-secondary shadow-[var(--shadow-popover)]"
+                className="pointer-events-none sticky top-2 z-20 -mb-[22px] h-[22px] shrink-0 self-center rounded-[6px] border border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-ink-secondary shadow-[var(--shadow-popover)]"
               >
                 {streamWidth === "full" ? t.widthFull : `${streamWidth}px`}
               </div>
@@ -2101,285 +1626,16 @@ export function TurnStream({
             close={() => setLightboxImage(null)}
           />
         )}
-        {streamEntries.map((message) => {
-          if ("card" in message) {
-            const renderer = matchCard(renderers, "command", message.card.name)
-            return (
-              <div key={message.id} data-entry-key={message.id}>
-                {renderer ? (
-                  <RenderedMessage renderer={renderer} message={message} />
-                ) : (
-                  <SurfaceCard className="space-y-2 p-3">
-                    <div className="font-mono text-xs text-ink-secondary">
-                      {message.authorLabel}
-                    </div>
-                    <pre className="whitespace-pre-wrap break-words font-mono text-sm">
-                      {message.body}
-                    </pre>
-                  </SurfaceCard>
-                )}
-              </div>
-            )
-          }
-          const anchored = anchoredTurnsByMessageId.get(message.id)
-          const renderAnchored = () =>
-            anchored && anchored.length > 0
-              ? anchored.map((anchoredTurn) => {
-                  const anchoredTasks = tasksByTurnId.get(anchoredTurn.id)
-                  return (
-                    <div
-                      className="flex flex-col gap-2"
-                      data-entry-key={anchoredTurn.id}
-                      key={anchoredTurn.id}
-                    >
-                      <AssistantRow
-                        renderMessageAction={renderMessageAction}
-                        disclosure={disclosure}
-                        latest={latestAssistant === anchoredTurn}
-                        latestCompleted={
-                          anchoredTurn.id === latestCompletedTurnId
-                        }
-                        gates={gates}
-                        markdownOptions={markdownOptions}
-                        agents={agents}
-                        artifacts={artifacts}
-                        channelId={channelId}
-                        isSubagent={isSubagent}
-                        leadAgentId={visibleLead}
-                        messageById={messageById}
-                        turn={anchoredTurn}
-                        turnEvents={readIndexedGroup(
-                          turnEvents,
-                          anchoredTurn.id,
-                          (ev) => ev.turnId,
-                        )}
-                        workspaceId={workspaceId}
-                        worktreePath={worktreePath}
-                      />
-                      <TurnTails
-                        turn={anchoredTurn}
-                        events={readIndexedGroup(
-                          turnEvents,
-                          anchoredTurn.id,
-                          (ev) => ev.turnId,
-                        )}
-                      />
-                      {anchoredTasks && anchoredTasks.length > 0 ? (
-                        <DelegatedTaskRows
-                          agents={agents}
-                          channelId={channelId}
-                          pendingQuestionTaskIds={pendingQuestionTaskIds}
-                          tasks={anchoredTasks}
-                          worktrees={worktrees}
-                        />
-                      ) : null}
-                    </div>
-                  )
-                })
-              : null
-
-          if (message.notice) {
-            return (
-              <Fragment key={message.id}>
-                <div data-entry-key={message.id}>
-                  <SystemNoticeRow
-                    notice={message.notice}
-                    agents={agents}
-                    threads={threads}
-                    tasks={allDelegatedTasks}
-                    channelId={channelId ?? channel?.id}
-                  />
-                </div>
-                {renderAnchored()}
-              </Fragment>
-            )
-          }
-          const decision = gateDecision(message)
-          if (decision === "permission") {
-            const anchored = renderAnchored()
-            return anchored ? (
-              <Fragment key={message.id}>{anchored}</Fragment>
-            ) : null
-          }
-          if (decision) {
-            return (
-              <Fragment key={message.id}>
-                <div
-                  className={noticeClass}
-                  data-entry-key={message.id}
-                  data-testid="gate-resolved-notice"
-                >
-                  <span
-                    className={`size-1.5 rounded-full ${decision === "approved" ? "bg-m-eucalyptus" : decision === "resolved" ? "bg-m-pewter" : "bg-m-rose"}`}
-                  />
-                  {t.gateResolvedNotice(
-                    t[decision].replace(/^已/, "").toLowerCase(),
-                  )}
-                </div>
-                {renderAnchored()}
-              </Fragment>
-            )
-          }
-          const delegationNotice =
-            message.authorType === "system"
-              ? parseDelegationSystemNotice(message.body)
-              : null
-          if (
-            delegationNotice &&
-            delegatedTaskIds.has(delegationNotice.taskId)
-          ) {
-            return <Fragment key={message.id}>{renderAnchored()}</Fragment>
-          }
-          if (
-            message.authorType === "human" ||
-            message.authorType === "system"
-          ) {
-            return (
-              <Fragment key={message.id}>
-                <div data-entry-key={message.id}>
-                  {message.authorType === "human" ? (
-                    <HumanMessageRow
-                      renderMessageAction={renderMessageAction}
-                      artifacts={artifacts}
-                      markdownOptions={markdownOptions}
-                      agents={agents}
-                      message={message}
-                    />
-                  ) : (
-                    <SystemMessageRow
-                      message={message}
-                      delegationNotice={delegationNotice}
-                      threads={threads}
-                    />
-                  )}
-                </div>
-                {renderAnchored()}
-              </Fragment>
-            )
-          }
-          const turn = turnByMessageId.get(message.id)
-          const trigger = messageById.get(turn?.triggerMessageId ?? "")
-          const source =
-            message.hopCount > 0
-              ? trigger?.authorType === "agent" && trigger.id !== message.id
-                ? trigger
-                : previousHop.get(message.id)
-              : undefined
-          const events = turn
-            ? readIndexedGroup(turnEvents, turn.id, (ev) => ev.turnId)
-            : []
-          const turnTasks = turn ? tasksByTurnId.get(turn.id) : undefined
-          return (
-            <div
-              className="flex flex-col gap-2"
-              data-entry-key={message.id}
-              key={message.id}
-            >
-              {source?.authorType === "agent" &&
-              source.agentProfileId !== message.agentProfileId ? (
-                <HandoffStrip
-                  chain={[
-                    {
-                      fromAgentId: source.agentProfileId ?? "?",
-                      fromLabel: source.authorLabel,
-                      toAgentId: message.agentProfileId ?? "?",
-                      toLabel: message.authorLabel,
-                    },
-                  ]}
-                />
-              ) : null}
-              <AssistantRow
-                renderMessageAction={renderMessageAction}
-                messageById={messageById}
-                disclosure={disclosure}
-                latest={latestAssistant === message}
-                latestCompleted={turn?.id === latestCompletedTurnId}
-                gates={gates}
-                markdownOptions={markdownOptions}
-                agents={agents}
-                artifacts={artifacts}
-                channelId={channelId}
-                isSubagent={isSubagent}
-                leadAgentId={visibleLead}
-                message={message}
-                turn={turn}
-                turnEvents={events}
-                workspaceId={workspaceId}
-                worktreePath={worktreePath}
-              />
-              {turn && <TurnTails turn={turn} events={events} />}
-              {turnTasks && turnTasks.length > 0 ? (
-                <DelegatedTaskRows
-                  agents={agents}
-                  channelId={channelId}
-                  pendingQuestionTaskIds={pendingQuestionTaskIds}
-                  tasks={turnTasks}
-                  worktrees={worktrees}
-                />
-              ) : null}
-              {renderAnchored()}
-            </div>
-          )
-        })}
-        {trailingUnclaimedTurns.map((turn) => {
-          const turnTasks = tasksByTurnId.get(turn.id)
-          return (
-            <div
-              className="flex flex-col gap-2"
-              data-entry-key={turn.id}
-              key={turn.id}
-            >
-              <AssistantRow
-                renderMessageAction={renderMessageAction}
-                disclosure={disclosure}
-                latest={latestAssistant === turn}
-                latestCompleted={turn.id === latestCompletedTurnId}
-                gates={gates}
-                markdownOptions={markdownOptions}
-                agents={agents}
-                artifacts={artifacts}
-                channelId={channelId}
-                isSubagent={isSubagent}
-                leadAgentId={visibleLead}
-                messageById={messageById}
-                turn={turn}
-                turnEvents={readIndexedGroup(
-                  turnEvents,
-                  turn.id,
-                  (ev) => ev.turnId,
-                )}
-                workspaceId={workspaceId}
-                worktreePath={worktreePath}
-              />
-              <TurnTails
-                turn={turn}
-                events={readIndexedGroup(
-                  turnEvents,
-                  turn.id,
-                  (ev) => ev.turnId,
-                )}
-              />
-              {turnTasks && turnTasks.length > 0 ? (
-                <DelegatedTaskRows
-                  agents={agents}
-                  channelId={channelId}
-                  pendingQuestionTaskIds={pendingQuestionTaskIds}
-                  tasks={turnTasks}
-                  worktrees={worktrees}
-                />
-              ) : null}
-            </div>
-          )
-        })}
-        {orphanDelegatedTasks.length > 0 ? (
-          <DelegatedTaskRows
-            agents={agents}
-            channelId={channelId}
-            pendingQuestionTaskIds={pendingQuestionTaskIds}
-            tasks={orphanDelegatedTasks}
-            worktrees={worktrees}
-          />
-        ) : null}
+        {startIndex > 0 && (
+          <button
+            className="mb-4 self-center rounded-full px-3 py-1 text-[12px] text-ink-secondary shadow-hairline hover:bg-subtle"
+            type="button"
+            onClick={loadEarlier}
+          >
+            {t.loadEarlier}
+          </button>
+        )}
+        {rows}
         <ArtifactDiffChips
           chips={threadCheckpoints}
           worktreePath={worktreePath}
@@ -2387,22 +1643,21 @@ export function TurnStream({
           workspaceId={workspaceId}
           channelId={channelId}
         />
-        <ChildWorktreeCards cards={childCards} />
-        {showJumpToBottom ? (
-          <div className="pointer-events-none sticky bottom-3 z-20 -mt-9 flex justify-center">
+        {detached ? (
+          <div className="pointer-events-none sticky bottom-3 z-20 -mt-8 flex justify-end">
             <button
-              aria-label={t.jumpToBottom}
+              aria-label={`${t.jumpToBottom} · ${newReplies ? t.newReplies(newReplies) : t.newActivity}`}
               title={t.jumpToBottom}
-              className="pointer-events-auto inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface/95 text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs motion-safe:transition-colors hover:bg-hover hover:text-ink-primary"
+              className="pointer-events-auto inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-surface/95 px-3 text-[12px] text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs motion-safe:transition-colors hover:bg-hover hover:text-ink-primary"
               data-testid="jump-to-bottom"
               onClick={jumpToBottom}
               type="button"
             >
-              <ArrowDown aria-hidden size={16} />
+              <ArrowDown aria-hidden size={14} />
+              {newReplies ? t.newReplies(newReplies) : t.newActivity}
             </button>
           </div>
         ) : null}
-        <div aria-hidden className="h-px" ref={bottomRef} />
       </div>
     </div>
   )

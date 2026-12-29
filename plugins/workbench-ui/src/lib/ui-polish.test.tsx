@@ -128,6 +128,7 @@ it("preserves the first visible message offset during reflow", () => {
   let position = 150
   message.getBoundingClientRect = () =>
     new DOMRect(0, position - host.scrollTop, 300, 120)
+  fireEvent.wheel(host, { deltaY: -120 })
   host.scrollTop = 200
   fireEvent.scroll(host)
   expect(screen.getByTestId("jump-to-bottom")).toBeTruthy()

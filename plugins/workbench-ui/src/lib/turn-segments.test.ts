@@ -1,4 +1,4 @@
-import type { TurnEvent } from "@heph/protocol"
+import type { DecisionGate, TurnEvent } from "@heph/protocol"
 import { expect, it } from "vitest"
 import { summarizeToolTrace } from "./turn-event-format.js"
 import {
@@ -120,4 +120,155 @@ it("groups adjacent completed reads or searches and preserves each other call", 
     "single",
   ])
   expect(groups.flatMap((group) => group.tools)).toEqual(tools)
+})
+
+function read(id: number, payload: object = {}) {
+  return {
+    ...event(id, "tool_call", {
+      toolCallId: String(id),
+      title: "Read",
+      status: "completed",
+      ...payload,
+    }),
+    createdAt: `2026-12-28T00:00:0${id}Z`,
+  }
+}
+
+function toolIds(
+  events: TurnEvent[],
+  options?: Parameters<typeof projectTurnSegments>[1],
+) {
+  return projectTurnSegments(events, options)
+    .filter((s) => s.kind === "activity")
+    .map((s) => s.tools.map((tool) => tool.id))
+}
+
+it.each([
+  { title: "Write" },
+  { title: "Read", kind: "delete" },
+  { status: "failed" },
+  { status: "blocked" },
+  { status: "cancelled" },
+  { kind: "execute", rawOutput: { exitCode: 1 } },
+  { _meta: { toolName: "AskUserQuestion" } },
+  { title: "ask_human_gate" },
+  { title: "mcp__heph-collab__ask_parent" },
+  { title: "heph-collab · context_handoff" },
+  { title: "fork_thread" },
+])("isolates mutations, questions and failed calls %o", (payload) => {
+  expect(toolIds([read(1), read(2, payload), read(3)])).toEqual([
+    ["1"],
+    ["2"],
+    ["3"],
+  ])
+})
+
+it("keeps provider subagents, plugin cards, and compaction out of read groups", () => {
+  const provider = {
+    origin: "provider",
+    id: "turn:2",
+    parentThreadId: "thread",
+    parentTurnId: "turn",
+    toolCallId: "2",
+    title: "Review",
+    status: "running",
+    startedAt: read(2).createdAt,
+    updatedAt: read(2).createdAt,
+  }
+  const events = [
+    read(1),
+    read(2, { providerSubagent: provider }),
+    read(3),
+    read(4, { title: "ReadCustom" }),
+    read(5),
+    event(6, "plan_step", { notice: { kind: "context_handoff" } }),
+    read(7),
+    event(8, "tool_result", { toolCallId: "2" }),
+    read(9),
+  ]
+  expect(toolIds(events, { pluginToolNames: new Set(["ReadCustom"]) })).toEqual(
+    [["1"], ["3"], ["5"], ["7"], ["9"]],
+  )
+})
+
+it("keeps ordinary tool evidence when provider metadata is malformed", () => {
+  const events = [read(1, { providerSubagent: { id: "unrelated" } })]
+  expect(toolIds(events)).toEqual([["1"]])
+  expect(summarizeToolTrace(events)).toMatchObject([{ id: "1" }])
+})
+
+it("masks secrets split across thinking chunks and in the final error", () => {
+  const segments = projectTurnSegments([
+    event(1, "thinking", { text: "Inspect API_" }),
+    event(2, "thinking", { text: "TOKEN=hidden" }),
+    event(3, "error", { message: "Failed --token secret" }),
+  ])
+  expect(
+    JSON.stringify(
+      segments.map((s) => (s.kind === "activity" ? s.thinkingText : s)),
+    ),
+  ).not.toMatch(/hidden|secret/)
+})
+
+it("keeps real handoff, fork and speaker boundaries even for adjacent reads", () => {
+  expect(
+    toolIds(
+      [
+        read(1),
+        read(2),
+        read(3),
+        read(4, { agentProfileId: "codex" }),
+        read(5, { agentProfileId: "claude" }),
+      ],
+      { boundaries: [read(2).createdAt, read(3).createdAt] },
+    ),
+  ).toEqual([["1"], ["2"], ["3", "4"], ["5"]])
+})
+
+it.each(["permission", "question"] as const)(
+  "cuts across a %s gate and merges late ACP updates once",
+  (kind) => {
+    const gate: DecisionGate = {
+      id: "gate",
+      kind,
+      status: "resolved",
+      title: "Review",
+      workspaceId: "ws",
+      threadId: "th",
+      turnId: "turn",
+      createdAt: read(3).createdAt,
+      resolvedAt: read(5).createdAt,
+      payload: { request: { raw: { toolCall: { toolCallId: "2" } } } },
+    }
+    const segments = projectTurnSegments(
+      [
+        read(1),
+        read(2, { status: "pending" }),
+        read(3),
+        read(4, { toolCallId: "2", status: "completed" }),
+        read(5),
+      ],
+      { gates: [gate] },
+    )
+    expect(segments).toMatchObject([
+      { tools: [{ id: "1" }] },
+      { tools: [{ id: "2", status: "completed" }] },
+      { tools: [{ id: "3" }] },
+      { tools: [{ id: "5" }], isTail: true },
+    ])
+  },
+)
+
+it("groups adjacent completed fetches but leaves running and blocked ones visible", () => {
+  const segments = projectTurnSegments([
+    read(1, { kind: "fetch", title: "Open docs" }),
+    read(2, { title: "web_fetch" }),
+    read(3, { title: "web_fetch", status: "in_progress" }),
+  ])
+  const segment = segments[0]
+  if (segment.kind !== "activity") throw new Error("Expected activity")
+  expect(groupConsecutiveTools(segment.tools).map((g) => g.kind)).toEqual([
+    "web",
+    "single",
+  ])
 })

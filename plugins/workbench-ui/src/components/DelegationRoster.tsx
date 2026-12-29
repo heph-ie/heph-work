@@ -1,0 +1,465 @@
+import type {
+  AgentProfile,
+  DelegatedTask,
+  ProviderSubagent,
+  Worktree,
+} from "@heph/protocol"
+import {
+  ChevronDown,
+  FileDiff,
+  GitBranch,
+  PanelRightOpen,
+  Square,
+  Unlink,
+} from "lucide-react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useApp } from "../app-context.js"
+import { useStore } from "../hooks.js"
+import {
+  type ChildWorktreeCardData,
+  isDelegatedTaskActive,
+  isLive,
+  latestStep,
+  oneLine,
+  type RosterEntry,
+  rosterRows,
+  rosterSummary,
+} from "../lib/delegation-roster.js"
+import { formatDurationMs } from "../lib/format.js"
+import { useDetachSubagent } from "../lib/useDetachSubagent.js"
+import { useStopExecution } from "../lib/useStopExecution.js"
+import { useActivityInput } from "../lib/useThreadActivity.js"
+import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
+import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { Button } from "../primitives/Button.js"
+import { StatusBadge } from "../primitives/StatusBadge.js"
+
+export type { ChildWorktreeCardData }
+export interface DelegationRosterProps {
+  tasks?: readonly DelegatedTask[]
+  cards?: readonly ChildWorktreeCardData[]
+  providers?: readonly ProviderSubagent[]
+  channelId?: string
+  workspaceId?: string
+  agents?: readonly AgentProfile[]
+  worktrees?: readonly Worktree[]
+  pendingQuestionTaskIds?: ReadonlySet<string>
+  onVisibleTaskIdsChange?: (ids: readonly string[]) => void
+}
+
+const empty: readonly never[] = []
+export function DelegationRoster({
+  tasks = empty,
+  cards = empty,
+  providers = empty,
+  channelId,
+  workspaceId,
+  agents,
+  worktrees,
+  pendingQuestionTaskIds,
+  onVisibleTaskIdsChange,
+}: DelegationRosterProps) {
+  const { stores, t } = useApp()
+  const input = useActivityInput()
+  const profiles = useStore(stores.agent)
+  const trees = useStore(stores.worktree)
+  const [expanded, setExpanded] = useState(false)
+  const rows = useMemo(
+    () => rosterRows(tasks, cards, providers, pendingQuestionTaskIds, input, t),
+    [tasks, cards, providers, pendingQuestionTaskIds, input, t],
+  )
+  const grouped = rows.length > 3
+  const visible =
+    grouped && !expanded ? rows.slice(0, rows.some(isLive) ? 3 : 0) : rows
+  const ids = JSON.stringify(
+    visible.flatMap(({ task }) => (task ? [task.id] : [])),
+  )
+  useLayoutEffect(() => {
+    if (!onVisibleTaskIdsChange) return
+    onVisibleTaskIdsChange(JSON.parse(ids))
+    return () => onVisibleTaskIdsChange([])
+  }, [ids, onVisibleTaskIdsChange])
+  const ticking = visible.some((row) => isLive(row) && row.startedAt)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!ticking) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [ticking])
+  if (!rows.length) return null
+  return (
+    <div
+      className="@container my-1 min-w-0 overflow-hidden rounded-[10px] bg-surface shadow-hairline"
+      data-testid="delegated-task-stack"
+    >
+      {grouped && (
+        <button
+          type="button"
+          data-testid="delegation-roster-summary"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+          className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-xs font-medium text-ink-secondary tabular-nums hover:bg-subtle"
+        >
+          <ChevronDown
+            aria-hidden
+            size={14}
+            className={expanded ? "shrink-0 rotate-180" : "shrink-0"}
+          />
+          {rosterSummary(rows, t)}
+        </button>
+      )}
+      {visible.length > 0 && (
+        <ul aria-label={t.delegations}>
+          {visible.map((row) => (
+            <RosterRow
+              key={row.key}
+              row={row}
+              now={now}
+              agents={agents ?? profiles}
+              worktrees={worktrees ?? trees}
+              workspaceId={workspaceId}
+              channelId={channelId}
+            />
+          ))}
+        </ul>
+      )}
+      {grouped && !expanded && visible.length > 0 && (
+        <button
+          type="button"
+          className="w-full border-t-[0.5px] border-hairline px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle"
+          onClick={() => setExpanded(true)}
+        >
+          {t.rosterExpand(rows.length)}
+        </button>
+      )}
+    </div>
+  )
+}
+
+function RosterRow({
+  row,
+  now,
+  agents,
+  worktrees,
+  workspaceId: workspace,
+  channelId: channel,
+}: {
+  row: RosterEntry
+  now: number
+  agents: readonly AgentProfile[]
+  worktrees: readonly Worktree[]
+  workspaceId?: string
+  channelId?: string
+}) {
+  const { t, stores, setInspector, openDiff, navigate } = useApp()
+  const input = useActivityInput()
+  const { task, card, provider, kind, label, waitReason } = row
+  const live = isLive(row)
+  const threadId = task?.childThreadId ?? card?.threadId
+  const thread = threadId ? input.threads.get(threadId) : undefined
+  const parentId = provider?.parentThreadId ?? task?.parentThreadId
+  const parent = parentId ? input.threads.get(parentId) : undefined
+  const channelId =
+    card?.channelId ?? thread?.channelId ?? channel ?? parent?.channelId
+  const workspaceId =
+    task?.workspaceId ??
+    card?.workspaceId ??
+    thread?.workspaceId ??
+    workspace ??
+    parent?.workspaceId
+  const turn = threadId ? input.turns.get(threadId)?.at(-1) : undefined
+  const parentTurn = provider
+    ? input.turns
+        .get(provider.parentThreadId)
+        ?.find((t) => t.id === provider.parentTurnId)
+    : undefined
+  const profile =
+    task?.targetAgentProfileId ??
+    turn?.agentProfileId ??
+    parentTurn?.agentProfileId ??
+    thread?.activeAgentProfileId
+  const agent = agents.find((a) => a.id === profile)
+  const name = agent?.name || card?.agentLabel || profile || t.subagent
+  const worktreeId = task?.worktreeId ?? thread?.worktreeId
+  const tree = worktrees.find((w) =>
+    worktreeId ? w.id === worktreeId : w.path === card?.worktreePath,
+  )
+  const worktreePath =
+    tree?.status === "removed" ? undefined : (tree?.path ?? card?.worktreePath)
+  const byTurn = useStore(stores.turnEventsByTurnId)
+  const events = turn ? (byTurn.get(turn.id) ?? empty) : empty
+  const session = turn ? input.sessions.get(turn.memberSessionId) : undefined
+  const revision = events.findLast(
+    (e) => e.kind === "tool_result" || e.kind === "diff",
+  )
+  const anchor = useRef<HTMLLIElement>(null)
+  const inspection = useWorktreeInspection(
+    anchor,
+    tree?.status === "active"
+      ? { worktreeId: tree.id }
+      : live && turn && threadId && workspaceId && !worktreeId
+        ? { workspaceId, threadId }
+        : undefined,
+    [
+      turn?.id,
+      turn?.status,
+      session?.status,
+      kind,
+      revision?.id,
+      task?.updatedAt,
+    ].join(":"),
+  )
+  const branch =
+    inspection?.isGit === false || inspection?.branch === null
+      ? undefined
+      : (inspection?.branch ??
+        (tree?.status === "active" ? tree.branch : undefined))
+  const { additions = 0, deletions = 0 } = inspection ?? {}
+  const owner = inspection?.activeWriterThreadId
+  // Channel bus creates the turn before acquiring the lock. A foreign
+  // owner can be known before the session snapshot reaches the client.
+  const locked =
+    kind === "running" &&
+    turn?.status === "running" &&
+    session?.status !== "running" &&
+    session?.status !== "waiting_gate" &&
+    task?.permissionPolicy !== "readonly" &&
+    agent?.permissionPolicy !== "readonly" &&
+    thread?.permissionPolicyCeiling !== "readonly" &&
+    owner &&
+    owner !== threadId
+  const title = oneLine(task?.title ?? card?.title ?? provider?.title) || name
+  const end = live ? now : Date.parse(row.endedAt ?? "")
+  const elapsed =
+    turn?.durationMs !== undefined && card && !live
+      ? turn.durationMs
+      : end - Date.parse(row.startedAt ?? "")
+  const duration = formatDurationMs(
+    live ? Math.max(0, Math.floor(elapsed / 1000) * 1000) : elapsed,
+  )
+  const detail = useMemo(() => {
+    if (!live)
+      return (
+        oneLine(row.outcome || provider?.summary || turn?.completedReply) ||
+        (kind === "failed" ? latestStep(events, true) : "")
+      )
+    if (waitReason) return waitReason
+    if (locked) return t.waitingForLock
+    if (provider) return oneLine(provider.description || provider.summary)
+    return latestStep(events, false)
+  }, [row.outcome, turn, provider, events, kind, waitReason, t, live, locked])
+  function inspect() {
+    if (provider)
+      setInspector({
+        kind: "subagent",
+        origin: "provider",
+        provider,
+        parentThreadId: provider.parentThreadId,
+        title: provider.title,
+        workspaceId,
+        channelId,
+      })
+    else if (task)
+      setInspector({
+        kind: "subagent",
+        taskId: task.id,
+        childThreadId: task.childThreadId,
+        parentThreadId: task.parentThreadId,
+        title: task.title,
+        workspaceId,
+        channelId,
+        worktreePath,
+      })
+    else if (card && channelId) {
+      setInspector(null)
+      navigate({ kind: "channel", channelId, threadId: card.threadId })
+    }
+  }
+  const inspectLabel = card ? t.openInMain : t.openSubagent
+  const status = locked
+    ? { kind: "queued" as const, label: t.activityWaiting }
+    : { kind, label }
+  return (
+    <li
+      ref={anchor}
+      data-testid={
+        task
+          ? `delegated-task-row-${task.id}`
+          : provider
+            ? `provider-subagent-row-${provider.id}`
+            : `child-worktree-card-${threadId}`
+      }
+      className="min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-[12.5px] last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
+    >
+      <div className="flex min-w-0 items-center gap-1.5 @max-[340px]:gap-1">
+        <AgentAvatar
+          name={name}
+          avatar={agent?.avatar ?? card?.avatar}
+          providerId={agent?.providerId ?? card?.agentId ?? profile ?? ""}
+          size="sm"
+        />
+        <span
+          className="min-w-0 flex-1 truncate font-medium text-ink-primary"
+          title={title}
+        >
+          {title}
+        </span>
+        <span
+          role="img"
+          className="inline-flex shrink-0 @max-[420px]:[&>span]:gap-0 @max-[420px]:[&>span]:text-[0px]"
+          title={status.label}
+          aria-label={status.label}
+          data-testid={
+            task && kind === "needs-you"
+              ? `delegated-task-awaiting-approval-${task.id}`
+              : undefined
+          }
+        >
+          <StatusBadge {...status} />
+        </span>
+        {duration && (
+          <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+            {duration}
+          </span>
+        )}
+        <div className="flex shrink-0 items-center @max-[340px]:[&>button]:size-6">
+          {(!card || channelId) && (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title={inspectLabel}
+              aria-label={inspectLabel}
+              onClick={inspect}
+              data-testid={
+                task
+                  ? `delegated-task-open-${task.id}`
+                  : provider
+                    ? `provider-subagent-open-${provider.id}`
+                    : undefined
+              }
+            >
+              <PanelRightOpen size={14} aria-hidden />
+            </Button>
+          )}
+          {task && <ManagedActions task={task} active={live} />}
+        </div>
+      </div>
+      <div className="ml-7 flex min-w-0 items-center gap-2 text-[11.5px] text-ink-muted">
+        {detail && (
+          <span
+            className={
+              kind === "failed"
+                ? "min-w-0 truncate text-status-fail-fg"
+                : "min-w-0 truncate text-ink-secondary"
+            }
+          >
+            {detail}
+          </span>
+        )}
+        {provider ? (
+          <span className="shrink-0" title={t.providerSubagentReadOnly}>
+            <span className="@max-[420px]:hidden">
+              {t.providerSubagentReadOnly}
+            </span>
+            <span className="hidden @max-[420px]:inline">
+              {t.accessReadonly}
+            </span>
+          </span>
+        ) : branch ? (
+          <span
+            className="inline-flex min-w-0 max-w-[50%] items-center gap-1 font-mono @max-[420px]:max-w-[35%]"
+            title={branch}
+          >
+            <GitBranch size={12} className="shrink-0" aria-hidden />
+            <span className="truncate">{branch}</span>
+          </span>
+        ) : !worktreeId && !worktreePath ? (
+          <span>{t.sharedCheckout}</span>
+        ) : null}
+        {worktreePath && threadId && (
+          <button
+            type="button"
+            aria-label={t.diff}
+            title={t.diff}
+            data-testid={task ? `delegated-task-diff-${task.id}` : undefined}
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-mono hover:bg-hover"
+            onClick={() =>
+              openDiff({
+                worktreePath,
+                title,
+                workspaceId,
+                channelId,
+                threadId,
+              })
+            }
+          >
+            {additions || deletions ? (
+              <>
+                <span className="text-status-done-fg">+{additions}</span>{" "}
+                <span className="text-status-fail-fg">-{deletions}</span>
+              </>
+            ) : (
+              <FileDiff aria-hidden size={14} />
+            )}
+          </button>
+        )}
+      </div>
+    </li>
+  )
+}
+
+function ManagedActions({
+  task,
+  active,
+}: {
+  task: DelegatedTask
+  active: boolean
+}) {
+  const { t } = useApp()
+  const activeTask = isDelegatedTaskActive(task.status)
+  const { stop, stopping, stopTitle, canStop } = useStopExecution(
+    task.childThreadId,
+    activeTask ? task.id : undefined,
+  )
+  const { detach, detaching } = useDetachSubagent(task.childThreadId)
+  const scope = stopping
+    ? t.stopping
+    : !activeTask
+      ? stopTitle
+      : stopTitle === t.stop
+        ? t.cancelTask
+        : `${t.cancelTask} ${stopTitle}`
+  return (
+    <>
+      {task.status !== "queued" && task.status !== "starting" && (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          disabled={stopping}
+          loading={detaching}
+          title={t.detachSubagent}
+          aria-label={t.detachSubagent}
+          onClick={detach}
+          data-testid={`delegated-task-detach-${task.id}`}
+        >
+          <Unlink size={14} aria-hidden />
+        </Button>
+      )}
+      {active && (activeTask || canStop) && (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          disabled={detaching}
+          loading={stopping}
+          title={scope}
+          aria-label={scope}
+          onClick={stop}
+          data-testid={`delegated-task-cancel-${task.id}`}
+        >
+          <Square size={13} aria-hidden />
+        </Button>
+      )}
+    </>
+  )
+}

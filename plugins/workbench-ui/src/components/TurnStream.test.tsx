@@ -1,0 +1,569 @@
+/** @vitest-environment jsdom */
+import type { DelegatedTask, Message, Turn } from "@heph/protocol"
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react"
+import { afterEach, expect, it, vi } from "vitest"
+import { AppProvider } from "../app-context.js"
+import { createClientKernel } from "../client-kernel.js"
+import { DaemonRpcClient } from "../rpc-client.js"
+import { createWorkbenchStores } from "../stores.js"
+import { ChatComposer } from "./ChatComposer.js"
+import { TurnStream } from "./TurnStream.js"
+
+const createdAt = "2026-12-29T12:00:00Z"
+function message(sequence: number, author: string, body: string): Message {
+  const person = author === "human" || author === "system"
+  return {
+    id: `m${sequence}`,
+    sequence,
+    threadId: "parent",
+    createdAt,
+    authorType: person ? author : "agent",
+    authorLabel: author,
+    agentProfileId: person ? undefined : author,
+    body,
+    hopCount: 0,
+  }
+}
+const turn: Turn = {
+  id: "turn",
+  threadId: "parent",
+  memberSessionId: "session",
+  agentProfileId: "Ada",
+  triggerMessageId: "m1",
+  triggerSequence: 1,
+  status: "completed",
+  handedOff: false,
+  createdAt,
+}
+function setup(kind: "channel" | "dm" = "channel") {
+  const stores = createWorkbenchStores()
+  const client = new DaemonRpcClient({
+    endpoint: { url: "http://localhost", token: "test" },
+  })
+  const call = vi.spyOn(client, "call").mockResolvedValue([])
+  stores.agent.set(() =>
+    ["Ada", "Bo"].map((name) => ({
+      id: name,
+      name,
+      providerId: "codex",
+      createdAt,
+      permissionPolicy: "ask",
+    })),
+  )
+  stores.channel.set(() => [
+    {
+      id: "room",
+      kind,
+      workspaceId: "ws",
+      leadAgentId: "Ada",
+      name: "Lab",
+      memberAgentIds: kind === "dm" ? ["Ada"] : ["Ada", "Bo"],
+      maxAutoHops: 5,
+    },
+  ])
+  stores.thread.set(() => [
+    { id: "parent", channelId: "room", workspaceId: "ws", createdAt },
+  ])
+  const show = (
+    composer = false,
+    ui?: ReturnType<typeof createClientKernel>["ui"],
+  ) =>
+    render(
+      <AppProvider client={client} stores={stores} initialLocale="en" ui={ui}>
+        <TurnStream
+          compact
+          threadId="parent"
+          channelId="room"
+          workspaceId="ws"
+          worktreePath="/repo"
+        />
+        {composer && (
+          <ChatComposer
+            threadId="parent"
+            workspaceId="ws"
+            memberAgentIds={["Ada"]}
+          />
+        )}
+        {composer && (
+          <ChatComposer
+            threadId="other"
+            workspaceId="ws"
+            memberAgentIds={["Bo"]}
+            isSubagent
+          />
+        )}
+      </AppProvider>,
+    )
+  return { stores, show, call }
+}
+afterEach(() => {
+  cleanup()
+  localStorage.clear()
+  vi.restoreAllMocks()
+})
+
+it.each(["channel", "dm"] as const)(
+  "deduplicates %s identity but keeps each article accessible across interruptions",
+  (kind) => {
+    const { stores, show } = setup(kind)
+    stores.message.set(() => [
+      message(1, "Ada", "One"),
+      message(2, "Ada", "Two"),
+      message(3, "system", "Intervention"),
+      message(4, "Ada", "Three"),
+      message(5, "human", "Again"),
+      message(6, "Ada", "Four"),
+    ])
+    show()
+    expect(screen.getAllByTestId("agent-avatar-badge")).toHaveLength(3)
+    expect(screen.getAllByRole("article", { name: /Ada/ })).toHaveLength(4)
+    const second = screen.getByTestId("agent-msg-m2")
+    expect(within(second).queryByTestId("agent-avatar")).toBeNull()
+    expect(
+      second.closest<HTMLElement>("[data-entry-key]")?.style.marginTop,
+    ).toBe("6px")
+    expect(
+      screen
+        .getByTestId("agent-msg-m4")
+        .closest<HTMLElement>("[data-entry-key]")?.style.marginTop,
+    ).toBe("22px")
+    if (kind === "channel")
+      expect(second.getAttribute("aria-label")).toContain("Lead")
+  },
+)
+
+it("keeps a full channel role and handoff for a new speaker and a subsequent live turn", () => {
+  const { stores, show } = setup()
+  stores.message.set(() => [
+    message(1, "Ada", "Pass"),
+    { ...message(2, "Bo", "Ready"), hopCount: 1 },
+  ])
+  stores.turn.set(() => [
+    {
+      ...turn,
+      agentProfileId: "Bo",
+      status: "running",
+      triggerMessageId: undefined,
+      triggerSequence: 2,
+    },
+  ])
+  show()
+  expect(screen.getByTestId("handoff-strip").textContent).toContain("Bo")
+  expect(screen.getAllByRole("article", { name: /Bo.*Member/ })).toHaveLength(2)
+  expect(screen.getAllByTestId("agent-avatar-badge")).toHaveLength(2)
+})
+
+it("treats ordinary system prose as text even when it looks like a fork or delegation", () => {
+  const { stores, show } = setup()
+  const plain = "Forked to thread example at turn sample"
+  stores.message.set(() => [message(1, "system", plain)])
+  show()
+  expect(screen.getByText(plain)).toBeTruthy()
+  expect(screen.queryByRole("button")).toBeNull()
+})
+
+it("places a plugin-owned card once at the original call between reads, including a late result", async () => {
+  const { stores, show } = setup()
+  const kernel = createClientKernel(stores)
+  kernel.ctx.plugin((ctx) => {
+    ctx.ui.register("messageRenderer", {
+      id: "custom-read",
+      match: { kind: "tool", name: "ReadCustom" },
+      render(node, message) {
+        const payload = message.card?.payload as {
+          status: string
+          resultDetail: string
+        }
+        node.textContent = `Custom ${payload.status} ${payload.resultDetail}`
+        return () => node.replaceChildren()
+      },
+    })
+  })
+  await kernel.start()
+  try {
+    stores.turn.set(() => [turn])
+    stores.turnEvent.set(() =>
+      [
+        { title: "Read", rawInput: { path: "first.ts" }, status: "completed" },
+        { title: "ReadCustom", toolCallId: "custom" },
+        { title: "Read", rawInput: { path: "last.ts" }, status: "completed" },
+        { toolCallId: "custom", summary: "done" },
+      ].map((payload, i) => ({
+        id: String(i),
+        sequence: i + 1,
+        turnId: turn.id,
+        createdAt,
+        kind: i === 3 ? ("tool_result" as const) : ("tool_call" as const),
+        payload,
+      })),
+    )
+    const view = show(false, kernel.ui)
+    expect(screen.getAllByText("Custom completed done")).toHaveLength(1)
+    expect(screen.getByTestId("turn-turn").textContent).toMatch(
+      /first\.ts.*Custom completed done.*last\.ts/,
+    )
+    view.unmount()
+  } finally {
+    await kernel.dispose()
+  }
+})
+
+it("fills only the target composer without posting or losing unsent work and retries as a new turn with the attachments", async () => {
+  const { stores, show, call } = setup()
+  const original = {
+    ...message(1, "human", "First line\nSecond line"),
+    artifactIds: ["image"],
+  }
+  stores.message.set(() => [original])
+  show(true)
+  const [parent, child] = screen.getAllByTestId(
+    "composer-input",
+  ) as HTMLInputElement[]
+  fireEvent.change(parent, { target: { value: "Draft" } })
+  fireEvent.change(child, { target: { value: "Other child" } })
+  const row = within(screen.getByTestId("human-msg-m1"))
+  fireEvent.click(row.getByRole("button", { name: "Fill composer" }))
+  expect(parent.value).toBe("Draft\nFirst line\nSecond line")
+  expect(child.value).toBe("Other child")
+  expect(stores.message.getSnapshot()).toEqual([original])
+  expect(
+    call.mock.calls.some(([name]) => name === "channels.postHumanMessage"),
+  ).toBe(false)
+  await act(async () =>
+    fireEvent.click(row.getByRole("button", { name: /Retry/ })),
+  )
+  expect(call).toHaveBeenCalledWith("channels.postHumanMessage", {
+    threadId: "parent",
+    body: original.body,
+    deliveryMode: "auto",
+    attachmentArtifactIds: ["image"],
+  })
+  expect(parent.value).toBe("Draft\nFirst line\nSecond line")
+})
+
+it("separates copying an answer from copying the prompt, sanitized work and final answer", async () => {
+  const { stores, show } = setup()
+  const copy = vi.fn(async (_text: string) => {})
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: copy },
+    configurable: true,
+  })
+  try {
+    stores.message.set(() => [
+      message(1, "human", "Investigate"),
+      message(2, "Ada", "Fixed it"),
+    ])
+    stores.turn.set(() => [turn])
+    stores.turnEvent.set(() => [
+      {
+        id: "tool",
+        turnId: "turn",
+        kind: "tool_call",
+        sequence: 1,
+        createdAt,
+        payload: {
+          title: "Bash",
+          toolCallId: "tc",
+          rawInput: { command: "pnpm test", token: "private-token" },
+        },
+      },
+      {
+        id: "result",
+        turnId: "turn",
+        kind: "tool_result",
+        sequence: 2,
+        createdAt,
+        payload: { toolCallId: "tc", status: "completed", rawOutput: "ok" },
+      },
+    ])
+    show()
+    const row = within(screen.getByTestId("turn-turn"))
+    await act(async () =>
+      fireEvent.click(row.getByRole("button", { name: "Copy answer" })),
+    )
+    expect(copy.mock.calls[0][0]).toBe("Fixed it")
+    await act(async () =>
+      fireEvent.click(row.getByRole("button", { name: "Copy full turn" })),
+    )
+    expect(copy.mock.calls[1][0]).toMatch(
+      /Investigate[\s\S]*pnpm test[\s\S]*Fixed it/,
+    )
+    expect(copy.mock.calls[1][0]).not.toContain("private-token")
+    expect(row.getByRole("button", { name: "Fork" })).toBeTruthy()
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original)
+    else Reflect.deleteProperty(navigator, "clipboard")
+  }
+})
+
+it("names the checkpoint exclusions before any restore can run", () => {
+  const { stores, show, call } = setup()
+  stores.turn.set(() => [turn])
+  stores.artifact.set(() => [
+    {
+      id: "artifact",
+      threadId: "parent",
+      workspaceId: "ws",
+      turnId: "turn",
+      kind: "git-checkpoint",
+      uri: "git:commit:sha",
+      label: "cp",
+      createdAt,
+    },
+  ])
+  show()
+  fireEvent.click(
+    within(screen.getByTestId("turn-turn")).getByTestId(
+      "checkpoint-revert-button",
+    ),
+  )
+  const dialog = screen.getByRole("dialog")
+  expect(dialog.textContent).toContain(".gitignore")
+  expect(dialog.textContent).toMatch(/5\s?MB/)
+  expect(call).not.toHaveBeenCalledWith(
+    "worktree.revertCheckpoint",
+    expect.anything(),
+  )
+})
+
+function task(id: string): DelegatedTask {
+  return {
+    id,
+    workspaceId: "ws",
+    parentThreadId: "parent",
+    parentTurnId: "turn",
+    childThreadId: `child-${id}`,
+    title: `Review ${id}`,
+    targetAgentProfileId: "Bo",
+    prompt: "Check",
+    status: "running",
+    permissionPolicy: "ask",
+    isolation: "shared",
+    mode: "async",
+    completionWake: "always",
+    handoffVersion: 1,
+    createdAt,
+    updatedAt: createdAt,
+  }
+}
+
+function started(sequence: number, taskId: string): Message {
+  return {
+    ...message(sequence, "system", "Raw notice"),
+    notice: {
+      kind: "delegation_started",
+      taskId,
+      childThreadId: `child-${taskId}`,
+      title: `Started ${taskId}`,
+      targetAgentProfileId: "Bo",
+      targetAgentName: "Bo",
+      isolation: "shared",
+    },
+  }
+}
+
+it("shows a single mixed roster, hides only its exact started notice and keeps a reply triggered by that notice", () => {
+  const { stores, show } = setup()
+  const managed = task("test")
+  stores.thread.set((prev) => [
+    ...prev,
+    {
+      id: "legacy",
+      title: "Existing checkout",
+      channelId: "room",
+      parentThreadId: "parent",
+      workspaceId: "ws",
+      createdAt,
+    },
+    {
+      id: managed.childThreadId,
+      relationshipToParent: "subagent",
+      channelId: "room",
+      parentThreadId: "parent",
+      workspaceId: "ws",
+      createdAt,
+    },
+  ])
+  stores.delegatedTask.set(() => [managed])
+  stores.message.set(() => [
+    message(1, "human", "Run tests"),
+    message(2, "Ada", "Delegating"),
+    started(3, "test"),
+    started(4, "test-elsewhere"),
+    {
+      ...message(5, "system", "Raw question"),
+      notice: {
+        kind: "delegation_question",
+        taskId: "test",
+        childThreadId: managed.childThreadId,
+        questionId: "question",
+        title: "Review question",
+      },
+    },
+    {
+      ...message(6, "system", "Raw summary"),
+      notice: {
+        kind: "delegation_settled",
+        taskId: "test",
+        childThreadId: managed.childThreadId,
+        title: "Settled",
+        status: "completed",
+        summary: "Tests passed",
+      },
+    },
+  ])
+  stores.turn.set(() => [
+    turn,
+    {
+      ...turn,
+      id: "after",
+      status: "running",
+      triggerSequence: 3,
+      triggerMessageId: "m3",
+    },
+  ])
+  stores.turnEvent.set(() => [
+    {
+      turnId: turn.id,
+      sequence: 1,
+      kind: "tool_call",
+      id: "provider",
+      createdAt,
+      payload: {
+        title: "Agent",
+        toolCallId: "tool",
+        providerSubagent: {
+          id: "turn:tool",
+          parentThreadId: "parent",
+          parentTurnId: turn.id,
+          origin: "provider",
+          status: "running",
+          title: "Native search",
+          startedAt: createdAt,
+          updatedAt: createdAt,
+        },
+      },
+    },
+  ])
+  show()
+  const roster = screen.getByTestId("delegated-task-stack")
+  expect(within(roster).getAllByRole("listitem")).toHaveLength(3)
+  expect(within(roster).getByText("Review test")).toBeTruthy()
+  expect(within(roster).getByText("Existing checkout")).toBeTruthy()
+  expect(within(roster).getByText("Native search")).toBeTruthy()
+  expect(screen.queryByTestId("tool-trace-turn")).toBeNull()
+  expect(document.querySelector('[data-entry-key="m3"]')).toBeNull()
+  expect(screen.getByTestId("turn-after")).toBeTruthy()
+  expect(screen.getByText(/Started test-elsewhere/)).toBeTruthy()
+  expect(screen.getByText(/Review question/)).toBeTruthy()
+  expect(screen.getByText("Tests passed")).toBeTruthy()
+  act(() =>
+    stores.delegatedTask.set(() => [{ ...managed, detachedAt: createdAt }]),
+  )
+  expect(
+    document.querySelector('[data-entry-key="m3"]')?.textContent,
+  ).toContain("Started test")
+})
+
+it("preserves explicit roster expansion as work moves to the newest parent turn and restores hidden notices on collapse", () => {
+  const { stores, show } = setup()
+  const tasks = ["a", "b", "c", "d"].map(task)
+  stores.delegatedTask.set(() => tasks)
+  stores.message.set(() => [
+    message(1, "human", "Go"),
+    message(2, "Ada", "On it"),
+    ...tasks.map((task, i) => started(i + 3, task.id)),
+  ])
+  stores.turn.set(() => [turn])
+  show()
+  expect(screen.getByText(/Started d/)).toBeTruthy()
+  expect(screen.queryByText(/Started a/)).toBeNull()
+  fireEvent.click(screen.getByRole("button", { name: "Show all 4" }))
+  expect(screen.queryByText(/Started d/)).toBeNull()
+  act(() => {
+    stores.turn.set((previous) => [
+      ...previous,
+      { ...turn, id: "later", triggerMessageId: "m6", triggerSequence: 6 },
+    ])
+    stores.delegatedTask.set((previous) => [
+      ...previous,
+      { ...task("e"), parentTurnId: "later" },
+    ])
+  })
+  const header = screen.getByTestId("delegation-roster-summary")
+  expect(header.getAttribute("aria-expanded")).toBe("true")
+  expect(screen.queryByText(/Started d/)).toBeNull()
+  act(() =>
+    stores.delegatedTask.set((previous) =>
+      previous.map((task) => ({ ...task, status: "completed" })),
+    ),
+  )
+  expect(
+    within(screen.getByTestId("delegated-task-stack")).getAllByRole("listitem"),
+  ).toHaveLength(5)
+  fireEvent.click(header)
+  expect(screen.getByText(/Started d/)).toBeTruthy()
+  expect(screen.getByText(/Started a/)).toBeTruthy()
+})
+
+it("keeps only the recent history and preserves a live reply's identity through streaming and canonical settlement", () => {
+  const { stores, show } = setup()
+  stores.message.set(() =>
+    Array.from({ length: 1000 }, (_, i) =>
+      message(i + 1, i % 2 ? "Ada" : "human", `Entry ${i + 1}`),
+    ),
+  )
+  const { container } = show()
+  const count = () => container.querySelectorAll("[data-entry-key]").length
+  expect(count()).toBe(80)
+  expect(screen.queryByText("Entry 920")).toBeNull()
+  expect(screen.getByText("Entry 921")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier" }))
+  expect(count()).toBe(160)
+  expect(screen.getByText("Entry 920")).toBeTruthy()
+  act(() => {
+    stores.message.set((prev) => [
+      ...prev,
+      message(1001, "human", "Another question"),
+    ])
+    stores.turn.set(() => [
+      {
+        ...turn,
+        status: "running",
+        triggerSequence: 1001,
+        triggerMessageId: "m1001",
+      },
+    ])
+  })
+  const pill = screen.getByTestId("jump-to-bottom")
+  expect(pill.textContent).toBe("1 new reply")
+  act(() =>
+    stores.turnEvent.set(() =>
+      Array.from({ length: 20 }, (_, i) => ({
+        id: `chunk-${i}`,
+        turnId: "turn",
+        sequence: i,
+        kind: "text_delta",
+        payload: { text: "." },
+        createdAt,
+      })),
+    ),
+  )
+  expect(pill.textContent).toBe("1 new reply")
+  act(() => {
+    stores.message.set((prev) => [...prev, message(1002, "Ada", "Done")])
+    stores.turn.set((prev) => prev.map((t) => ({ ...t, status: "completed" })))
+  })
+  expect(pill.textContent).toBe("1 new reply")
+  fireEvent.click(pill)
+  expect(count()).toBe(80)
+  expect(screen.getByText("Done")).toBeTruthy()
+})

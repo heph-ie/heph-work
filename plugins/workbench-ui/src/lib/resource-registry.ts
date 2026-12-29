@@ -63,7 +63,7 @@ export function targetMismatch() {
 
 type Handler = Parameters<ActionBus["register"]>[1]
 
-export function createActionBus(): ActionBus {
+export function createActionBus(onAvailabilityChange?: () => void): ActionBus {
   const actions = new Map<string, { handler: Handler }[]>()
   return {
     register(name, handler) {
@@ -71,11 +71,15 @@ export function createActionBus(): ActionBus {
       const entry = { handler }
       handlers.push(entry)
       actions.set(name, handlers)
+      if (handlers.length === 1) onAvailabilityChange?.()
       return () => {
         const index = handlers.indexOf(entry)
         if (index < 0) return
         handlers.splice(index, 1)
-        if (!handlers.length) actions.delete(name)
+        if (!handlers.length) {
+          actions.delete(name)
+          onAvailabilityChange?.()
+        }
       }
     },
     hasAction: (name) => actions.has(name),

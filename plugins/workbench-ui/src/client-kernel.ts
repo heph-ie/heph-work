@@ -273,7 +273,7 @@ export class UiService extends Service {
   private readonly snapshots = new Map<UiSlotKind, readonly unknown[]>()
   private readonly listeners = new Set<() => void>()
 
-  readonly actions = createActionBus()
+  readonly actions = createActionBus(() => this.notify())
   readonly pluginActions = pluginActions(this.actions)
   readonly toast = createToastController()
   readonly bottomPanel = createBottomPanelController()

@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import type { DecisionGate, Turn } from "@heph/protocol"
+import type { DecisionGate, Turn, TurnEvent } from "@heph/protocol"
 import {
   act,
   cleanup,
@@ -10,18 +10,32 @@ import {
 } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { en } from "../i18n/en.js"
-import type { ActivitySegment, ToolTraceSummary } from "../lib/turn-segments.js"
+import {
+  type ActivitySegment,
+  projectTurnSegments,
+  type ToolTraceSummary,
+} from "../lib/turn-segments.js"
 import { createWorkbenchStores } from "../stores.js"
 import { TurnStream } from "./TurnStream.js"
 import { WorkLog } from "./WorkLog.js"
 
 let stores = createWorkbenchStores()
+const openDiff = vi.fn()
+const openFiles = vi.fn()
 vi.mock("../app-context.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../app-context.js")>()),
-  useApp: () => ({ stores, t: en, preferences: { timeFormat: "24h" } }),
+  useApp: () => ({
+    stores,
+    openDiff,
+    openFiles,
+    t: en,
+    preferences: { timeFormat: "24h" },
+  }),
 }))
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
+  vi.clearAllMocks()
   vi.restoreAllMocks()
   stores = createWorkbenchStores()
 })
@@ -47,7 +61,24 @@ const tool: ToolTraceSummary = {
 const segment: ActivitySegment = {
   kind: "activity",
   id: "segment",
-  events: [],
+  events: [
+    {
+      id: "segment",
+      kind: "thinking",
+      turnId: "turn",
+      sequence: 2,
+      payload: { text: "Checking tests" },
+      createdAt: "2026-12-28T12:01:00Z",
+    },
+    {
+      id: "tool",
+      kind: "tool_call",
+      turnId: "turn",
+      sequence: 3,
+      payload: {},
+      createdAt: "2026-12-28T12:01:14Z",
+    },
+  ],
   thinkingText: "Checking tests",
   tools: [tool],
   isTail: true,
@@ -61,11 +92,13 @@ const props = {
 }
 
 it("shows elapsed time and a local tool only at the live frontier", () => {
+  vi.useFakeTimers()
+  vi.setSystemTime("2026-12-28T12:01:16Z")
   const view = render(<WorkLog {...props} />)
   const live = screen.getByTestId("thinking-state")
   expect(live.querySelector(".lucide-terminal")).toBeTruthy()
   expect(live.querySelector(".lucide-globe")).toBeNull()
-  expect(screen.getByTestId("thinking-elapsed").textContent).toMatch(/^\d+s$/)
+  expect(screen.getByTestId("thinking-elapsed").textContent).toBe("16s")
   view.rerender(<WorkLog {...props} segment={{ ...segment, isTail: false }} />)
   expect(screen.queryByTestId("thinking-state")).toBeNull()
   expect(screen.getByRole("button").getAttribute("aria-expanded")).toBe("false")
@@ -80,11 +113,12 @@ it("retains manual expansion on completion and remount", () => {
       {...props}
       disclosure={disclosure}
       isRunning={false}
-      turn={{ ...turn, status: "completed", durationMs: 14000 }}
+      turn={{ ...turn, status: "completed", durationMs: 74000 }}
     />
   )
   view.rerender(settled)
-  expect(screen.getByText("Worked 14s · 2 steps")).toBeTruthy()
+  expect(screen.getByText(/Worked 14s/)).toBeTruthy()
+  expect(disclosure.get("thread:turn:segment")).toBe(true)
   expect(screen.getByTestId("thinking-block-turn")).toBeTruthy()
   view.unmount()
   render(settled)
@@ -97,6 +131,7 @@ it("groups completed reads and exposes failure details with matching approval", 
     name: "Read",
     status: "completed" as const,
     id: "read",
+    path: "a.ts",
   }
   const failed = {
     ...tool,
@@ -121,24 +156,29 @@ it("groups completed reads and exposes failure details with matching approval", 
       isRunning={false}
       defaultExpanded
       gates={[gate]}
-      segment={{ ...segment, tools: [read, { ...read, id: "read2" }, failed] }}
+      segment={{
+        ...segment,
+        tools: [read, { ...read, id: "read2", path: "b.ts" }, failed],
+      }}
     />,
   )
-  expect(screen.getByText("Read 2 files")).toBeTruthy()
+  expect(screen.getByText("Read 2 files", { selector: "summary" })).toBeTruthy()
   const row = screen.getByTestId("tool-trace-item-tc")
   expect(row.querySelector(".text-status-fail-fg")).toBeTruthy()
   expect(
     within(row).getByTestId("tool-approval-chip-gate").textContent,
   ).toContain(en.approved)
   fireEvent.click(within(row).getByRole("button"))
-  expect(screen.getByText("failure details")).toBeTruthy()
+  expect(
+    within(row).getByText("failure details", { selector: "pre" }),
+  ).toBeTruthy()
   expect(screen.getByText('{"cmd":"pnpm test"}')).toBeTruthy()
 })
 
 it("keeps activity between prose blocks and replaces corrected text exactly once", () => {
   stores.turn.set(() => [turn])
   const { container } = render(<TurnStream compact threadId={turn.threadId} />)
-  expect(screen.getAllByTestId("thinking-state")).toHaveLength(1)
+  expect(screen.queryByTestId("thinking-state")).toBeNull()
   act(() =>
     stores.turnEvent.set(() => [
       {
@@ -267,4 +307,288 @@ it("folds a tall human prompt without losing its copy action", () => {
   fireEvent.click(less)
   expect(screen.getByTestId("copy-msg-human")).toBeTruthy()
   expect(more.getAttribute("aria-expanded")).toBe("false")
+})
+
+function activity(...tools: object[]): ActivitySegment {
+  const events: TurnEvent[] = tools.map((tool, i) => ({
+    id: `e${i}`,
+    turnId: turn.id,
+    kind: "tool_call",
+    sequence: i,
+    payload: { toolCallId: `t${i}`, status: "completed", ...tool },
+    createdAt: `2026-12-28T12:01:0${i}Z`,
+  }))
+  const entry = projectTurnSegments(events)[0]
+  if (entry.kind !== "activity") throw new Error("Expected activity")
+  return entry
+}
+const context = { workspaceId: "ws", channelId: "ch", worktreePath: "/repo" }
+const settled = {
+  ...props,
+  ...context,
+  isRunning: false,
+  defaultExpanded: true,
+}
+
+it("keeps disclosure independent across segment and thread changes", () => {
+  const disclosure = new Map<string, boolean>()
+  const view = render(<WorkLog {...props} disclosure={disclosure} />)
+  fireEvent.click(screen.getByRole("button"))
+  for (const updates of [
+    { turn: { ...turn, threadId: "other" } },
+    { segment: { ...segment, id: "next" } },
+  ]) {
+    view.rerender(<WorkLog {...props} {...updates} disclosure={disclosure} />)
+    expect(screen.queryByTestId("thinking-block-turn")).toBeNull()
+  }
+  view.rerender(<WorkLog {...props} disclosure={disclosure} />)
+  expect(screen.getByTestId("thinking-block-turn")).toBeTruthy()
+})
+
+it("pauses waiting turns including their expanded running tool indicators", () => {
+  const view = render(
+    <WorkLog {...settled} turn={{ ...turn, status: "waiting_gate" }} />,
+  )
+  expect(screen.getByTestId("thinking-state").textContent).toContain(
+    en.waitingForInput,
+  )
+  expect(
+    view.container.querySelector('[class*="animate-pulse"], .thinking-shimmer'),
+  ).toBeNull()
+})
+
+it("deduplicates full read paths, keeps repeats and navigates inside the correct worktree", () => {
+  const reads = [
+    "/repo/a/src/index.ts",
+    "/repo/b/src/index.ts",
+    "/repo/a/src/index.ts",
+  ].map((path) => ({
+    title: "Read",
+    locations: [{ path }],
+    rawOutput: "private file body",
+  }))
+  const view = render(
+    <WorkLog
+      {...settled}
+      defaultExpanded={false}
+      segment={activity(...reads)}
+    />,
+  )
+  fireEvent.click(screen.getByRole("button", { expanded: false }))
+  expect(view.container.textContent).not.toContain("private file body")
+  expect(screen.getByText("×2")).toBeTruthy()
+  const files = screen.getAllByRole("button", { name: /src\/index.ts/ })
+  expect(files).toHaveLength(2)
+  fireEvent.click(files[0])
+  expect(openFiles).toHaveBeenCalledWith({
+    ...context,
+    threadId: "thread",
+    filePath: "a/src/index.ts",
+  })
+})
+
+it("keeps distinct search terms and avoids adding repeated hits twice", () => {
+  const searches = ["needle", "needle", "thread"].map((pattern, i) => ({
+    title: "Grep",
+    rawInput: { pattern },
+    rawOutput: { matchCount: i < 2 ? 6 : 1 },
+  }))
+  render(<WorkLog {...settled} segment={activity(...searches)} />)
+  const header = screen.getByRole("button", { expanded: true })
+  expect(header.textContent).toContain(en.searchedCount(2))
+  expect(header.textContent).toContain(en.hitCount(7))
+  expect(screen.getAllByText("needle")).toHaveLength(1)
+})
+
+it("shows at most eight changed lines and opens the scoped Diff drawer", () => {
+  const edit = activity({
+    title: "Edit",
+    content: [
+      {
+        type: "diff",
+        path: "/repo/src/a.ts",
+        oldText: "keep\nold\n",
+        newText: `keep\n${"new\n".repeat(13)}`,
+      },
+    ],
+  })
+  render(<WorkLog {...settled} defaultExpanded={false} segment={edit} />)
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toMatch(/\+13.*−1/)
+  fireEvent.click(within(row).getByRole("button", { expanded: false }))
+  expect(row.querySelector("pre")?.textContent?.split("\n")).toHaveLength(8)
+  fireEvent.click(within(row).getByRole("button", { name: en.openDiff }))
+  expect(openDiff).toHaveBeenCalledWith({ ...context, threadId: "thread" })
+  fireEvent.click(within(row).getByRole("button", { name: en.openFile }))
+  expect(openFiles).toHaveBeenCalledWith({
+    ...context,
+    threadId: "thread",
+    filePath: "src/a.ts",
+  })
+})
+
+it("never offers to open deleted files or invents missing counts", () => {
+  const edit = activity({ title: "Delete", rawInput: { path: "/repo/old.ts" } })
+  render(<WorkLog {...settled} segment={edit} />)
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toContain("old.ts")
+  expect(row.textContent).not.toMatch(/[+−]\d/)
+  expect(within(row).queryByRole("button", { name: en.openFile })).toBeNull()
+  expect(within(row).getByRole("button", { name: en.openDiff })).toBeTruthy()
+})
+
+it("shows the command stem, exit code and real duration then bounded, masked shell output", () => {
+  const bash = activity({
+    title: "Bash",
+    rawInput: { command: "pnpm test --filter core", cwd: "/repo/dir" },
+    durationMs: 1500,
+    rawOutput: { exitCode: 0, stdout: `TOKEN=private\n${"x\n".repeat(5000)}` },
+  })
+  render(<WorkLog {...settled} defaultExpanded={false} segment={bash} />)
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toContain("pnpm test")
+  expect(row.textContent).not.toContain("--filter")
+  expect(row.textContent).toContain(en.exitCode(0))
+  expect(row.textContent).toContain("1.5s")
+  fireEvent.click(within(row).getByRole("button"))
+  expect(row.textContent).toContain("pnpm test --filter core")
+  expect(row.textContent).toContain("/repo/dir")
+  expect(row.textContent).toContain(en.outputSize(5001, 10015))
+  expect(row.textContent).not.toContain("private")
+  expect(row.textContent?.length).toBeLessThan(4300)
+})
+
+it("renders a redacted MCP invocation and its matching receipt", () => {
+  const mcp = activity({
+    title: "mcp__heph-collab__automation_update",
+    rawInput: { id: "nightly", token: "supersecret" },
+    rawOutput: { status: "scheduled", password: "secretpw" },
+    durationMs: 340,
+  })
+  const gate: DecisionGate = {
+    id: "gate",
+    kind: "permission",
+    title: "Review",
+    status: "resolved",
+    turnId: turn.id,
+    threadId: turn.threadId,
+    workspaceId: "ws",
+    payload: { toolCallId: "t0" },
+    resolution: { outcome: "approved" },
+    createdAt: turn.createdAt,
+  }
+  render(
+    <WorkLog
+      {...settled}
+      defaultExpanded={false}
+      gates={[gate]}
+      segment={mcp}
+    />,
+  )
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toMatch(/heph-collab · automation_update.*nightly/)
+  expect(row.textContent).toContain("340ms")
+  expect(row.textContent).toContain(en.approved)
+  fireEvent.click(within(row).getByRole("button"))
+  expect(row.textContent).toContain("scheduled")
+  expect(row.textContent).not.toMatch(/supersecret|secretpw/)
+})
+
+it("exposes the failure target and reason even under a collapsed parent log", () => {
+  const failure = activity({
+    title: "exec_command",
+    status: "failed",
+    rawInput: { cmd: "pnpm test --run" },
+    rawOutput: { stderr: "Cannot find config\nDetailed error", exitCode: 2 },
+  })
+  const combined = { ...segment, tools: [...failure.tools, tool] }
+  render(<WorkLog {...settled} defaultExpanded={false} segment={combined} />)
+  const trace = screen.getByTestId("tool-trace-turn")
+  expect(screen.queryByTestId("tool-trace-item-tc")).toBeNull()
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toContain("pnpm test")
+  expect(row.textContent?.match(/pnpm test/g)).toHaveLength(1)
+  expect(row.textContent).toContain("Cannot find config")
+  expect(row.textContent).not.toContain("Detailed error")
+  fireEvent.click(within(row).getByRole("button"))
+  expect(row.textContent).toContain("Detailed error")
+  fireEvent.click(within(trace).getByRole("button", { expanded: false }))
+  expect(screen.getAllByTestId("tool-trace-item-t0")).toHaveLength(1)
+})
+
+it("keeps an unknown provider label and status, escaping bounded content and preserving the call ID", () => {
+  const unknown = activity({
+    title: "Vendor operation",
+    toolCallId: "opaque-42",
+    rawOutput: `<img src=x onerror=alert(1)>${"a".repeat(50000)}`,
+  })
+  render(<WorkLog {...settled} defaultExpanded={false} segment={unknown} />)
+  const row = screen.getByTestId("tool-trace-item-opaque-42")
+  expect(row.textContent).toContain("Vendor operation")
+  expect(row.textContent).toContain(en.done)
+  fireEvent.click(within(row).getByRole("button"))
+  expect(row.textContent).toContain("opaque-42")
+  expect(row.textContent).toContain("<img")
+  expect(row.querySelector("img")).toBeNull()
+  expect(row.textContent?.length).toBeLessThan(4200)
+})
+
+it("pins a permission-blocked tool even when no ACP failure update arrives", () => {
+  const gate: DecisionGate = {
+    id: "blocked",
+    kind: "permission",
+    title: "Request",
+    status: "resolved",
+    turnId: turn.id,
+    threadId: turn.threadId,
+    workspaceId: "ws",
+    payload: { toolCallId: "t0" },
+    resolution: { outcome: "reject_once", reason: "No write access" },
+    createdAt: turn.createdAt,
+  }
+  const pending = activity({
+    title: "Bash",
+    status: "pending",
+    rawInput: { command: "pnpm test" },
+  })
+  render(
+    <WorkLog
+      {...settled}
+      gates={[gate]}
+      defaultExpanded={false}
+      segment={pending}
+    />,
+  )
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toContain("No write access")
+  expect(row.textContent).toContain("pnpm test")
+  expect(row.textContent).toContain(en.denied)
+})
+
+it("only needs one disclosure to reach the files in a standalone exploration", () => {
+  const read = (path: string) => ({ title: "Read", rawInput: { path } })
+  render(
+    <WorkLog
+      {...settled}
+      defaultExpanded={false}
+      segment={activity(read("src/a.ts"), read("src/b.ts"))}
+    />,
+  )
+  fireEvent.click(screen.getByRole("button", { name: /Read 2 files/ }))
+  expect(
+    screen
+      .getByRole("button", { name: "src/a.ts" })
+      .closest("details:not([open])"),
+  ).toBeNull()
+})
+
+it("rejects file previews for paths outside the selected workspace", () => {
+  const unsafe = activity({
+    title: "Read",
+    rawInput: { path: "/repo-other/key" },
+  })
+  render(<WorkLog {...settled} segment={unsafe} />)
+  const row = screen.getByTestId("tool-trace-item-t0")
+  expect(row.textContent).toContain("/repo-other/key")
+  expect(within(row).queryByRole("button")).toBeNull()
 })

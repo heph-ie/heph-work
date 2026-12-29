@@ -1,3 +1,5 @@
+import type { ProviderSubagent } from "@heph/protocol"
+
 /**
  * Main-area route state, deliberately defined in a React-free module so
  * both the React shell and framework-agnostic client plugins
@@ -20,13 +22,20 @@ export type MainRoute =
   | { kind: "settings-agents" }
   | { kind: "settings-acp-agents" }
 
-export type InspectorState = {
+export type SubagentInspector = {
   kind: "subagent"
-  taskId: string
-  childThreadId: string
   parentThreadId: string
   title: string
   workspaceId?: string
   channelId?: string
-  worktreePath?: string
-} | null
+} & (
+  | {
+      origin?: "heph"
+      taskId: string
+      childThreadId: string
+      worktreePath?: string
+    }
+  | { origin: "provider"; provider: ProviderSubagent }
+)
+
+export type InspectorState = SubagentInspector | null

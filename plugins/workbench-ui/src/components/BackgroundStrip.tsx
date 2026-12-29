@@ -19,8 +19,9 @@ export function BackgroundStrip({
   onToggle: () => void
 }) {
   const { t, client } = useApp()
-  const { activeTasks, holds, threadIds, backgroundCount } =
-    useThreadActivity(threadId)
+  const { holds, threadIds } = useThreadActivity(threadId)
+  // Managed children already have the composer's interactive roster shortcut.
+  const backgroundCount = holds.reduce((n, h) => n + h.backgroundTaskCount, 0)
   const [now, setNow] = useState(Date.now)
   const [sessions, setSessions] = useState<Terminal[]>([])
   useEffect(() => {
@@ -53,11 +54,7 @@ export function BackgroundStrip({
     (s) => s.threadId && threadIds.has(s.threadId),
   )
   if (!backgroundCount && !terminals.length) return null
-  const start = Math.min(
-    ...(holds.length
-      ? holds.map((h) => Date.parse(h.heldSince))
-      : activeTasks.map((task) => Date.parse(task.createdAt))),
-  )
+  const start = Math.min(...holds.map((h) => Date.parse(h.heldSince)))
   const seconds = Number.isFinite(start)
     ? Math.max(0, Math.floor((now - start) / 1000))
     : undefined
@@ -83,11 +80,6 @@ export function BackgroundStrip({
         </Button>
         {expanded && (
           <div className="max-h-32 overflow-y-auto px-3 pb-2">
-            {activeTasks.map((task) => (
-              <div key={task.id}>
-                {t.delegatedWriters} · {task.title}
-              </div>
-            ))}
             {holds.map((h) => (
               <div key={h.handleId}>
                 {t.providerBackground} · {h.agentProfileId} ×{" "}

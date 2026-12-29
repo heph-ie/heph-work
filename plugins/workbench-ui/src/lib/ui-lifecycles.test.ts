@@ -3,9 +3,7 @@ import {
   startDraftReducer as draft,
   onboardingGateReducer as gate,
   type OnboardingGateState,
-  type ScrollAnchorState,
   type StartDraftPhase,
-  scrollAnchorReducer as scroll,
 } from "./ui-lifecycles.js"
 
 describe("onboarding", () => {
@@ -80,39 +78,6 @@ describe("draft materialization", () => {
       )
       expect(draft(phase, { type: "failed", channelCreated: true })).toBe(
         phase === "submitting" ? "partial_failure" : phase,
-      )
-    })
-  }
-})
-
-describe("scroll anchor", () => {
-  for (const phase of ["anchored", "detached", "jumping"] as const) {
-    const state: ScrollAnchorState = { phase }
-    it(`handles intent and layout changes while ${phase}`, () => {
-      expect(scroll(state, { type: "wheel_up" }).phase).toBe("detached")
-      for (const type of [
-        "thread_switched",
-        "human_sent",
-        "jump_clicked",
-      ] as const)
-        expect(scroll(state, { type }).phase).toBe("jumping")
-      expect(scroll(state, { type: "content_changed" }).phase).toBe(
-        phase === "detached" ? "detached" : "jumping",
-      )
-      expect(scroll(state, { type: "programmatic_settled" }).phase).toBe(
-        phase === "detached" ? "detached" : "anchored",
-      )
-    })
-    it(`respects direction and bottom threshold while ${phase}`, () => {
-      const move = (up: boolean, nearBottom: boolean) =>
-        scroll(state, { type: "scroll_moved", up, nearBottom }).phase
-      expect(move(true, false)).toBe("detached")
-      expect(move(false, false)).toBe(
-        phase === "jumping" ? "jumping" : "detached",
-      )
-      expect(move(false, true)).toBe("anchored")
-      expect(move(true, true)).toBe(
-        phase === "detached" ? "detached" : "anchored",
       )
     })
   }

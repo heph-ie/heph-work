@@ -3,7 +3,7 @@ import type { AgentProfile } from "@heph/protocol"
 import {
   ArrowUp,
   Eye,
-  Folder,
+  GitBranch,
   Pencil,
   Plus,
   ShieldAlert,
@@ -33,6 +33,7 @@ import {
 } from "../lib/ui-events.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useThreadActivity } from "../lib/useThreadActivity.js"
+import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 import type { CommandResultMessage } from "../stores.js"
@@ -57,7 +58,10 @@ import {
   type SlashCandidate,
   useComposerAutocomplete,
 } from "./composer/useComposerAutocomplete.js"
-import { useComposerDraft } from "./composer/useComposerDraft.js"
+import {
+  type DraftContext,
+  useComposerDraft,
+} from "./composer/useComposerDraft.js"
 import { useComposerSessionMeta } from "./composer/useComposerSessionMeta.js"
 
 function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
@@ -194,6 +198,7 @@ function extractMentionedAgentIds(
 }
 
 let commandResultId = 0
+let nextContextId = 0
 
 export interface DraftSubmitPayload {
   body: string
@@ -202,13 +207,6 @@ export interface DraftSubmitPayload {
   accessLevel: AccessLevel
   modelId?: string
   configOptions?: Record<string, string>
-}
-
-type DraftContext = Pick<
-  ComposerContextInput,
-  "title" | "subtitle" | "kind" | "text" | "note"
-> & {
-  id: string
 }
 
 const workspaceFileType = "application/x-heph-workspace-file"
@@ -348,55 +346,53 @@ export function ChatComposer({
 
   const {
     editorRef,
+    getUploadEditor,
     body,
     setBody,
     fileIds,
     setFileIds,
     attachments,
     setAttachments,
+    contexts,
+    setContexts,
     composerError,
     setComposerError,
     captureDraft,
     restoreDraft,
-  } = useComposerDraft(workspaceId, threadId)
+  } = useComposerDraft(workspaceId, threadId, draftMode)
   const dragDepth = useRef(0)
   const [readingFiles, setReadingFiles] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [sending, setSending] = useState(false)
-  const nextContext = useRef(0)
-  const [contexts, setContexts] = useState<DraftContext[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
-    if (isSubagent) return
     function appendQuote({
-      detail: { text },
+      detail: { text, threadId: target },
     }: WindowEventMap[typeof HEPH_INSERT_COMPOSER_QUOTE_EVENT]) {
       const editor = editorRef.current
       if (!editor || !text) return
-      const draft = editor.getText()
-      editor.setText(
-        draft + (draft && !draft.endsWith("\n") ? "\n" : "") + text,
-      )
+      if (target ? target !== threadId : isSubagent) return
+      editor.appendText(text)
+      if (target) setNoteTurn(undefined)
       editor.focus()
     }
     window.addEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
-    const unregister = ui?.actions.register(
-      "composer.insertText",
-      (payload) => {
-        const text =
-          payload && typeof payload === "object" && "text" in payload
-            ? payload.text
-            : payload
-        if (typeof text !== "string" || !text || !editorRef.current) return
-        dispatchInsertComposerQuote(text)
-        return { inserted: true }
-      },
-    )
+    const unregister = !isSubagent
+      ? ui?.actions.register("composer.insertText", (payload) => {
+          const text =
+            payload && typeof payload === "object" && "text" in payload
+              ? payload.text
+              : payload
+          if (typeof text !== "string" || !text || !editorRef.current) return
+          dispatchInsertComposerQuote(text)
+          return { inserted: true }
+        })
+      : undefined
     return () => {
       unregister?.()
       window.removeEventListener(HEPH_INSERT_COMPOSER_QUOTE_EVENT, appendQuote)
     }
-  }, [isSubagent, ui, editorRef])
+  }, [isSubagent, ui, editorRef, threadId])
 
   const uploading =
     sending ||
@@ -444,15 +440,6 @@ export function ChatComposer({
   const images = attachments
     .filter((a) => a.file.type.startsWith("image/"))
     .map((a) => ({ ...a, uploading: !draftMode && !a.artifactId }))
-  const mountedRef = useRef(true)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-
   const activeAgents = useMemo(() => agents.filter(isActiveAgent), [agents])
   const activeMemberIds = useMemo(
     () => memberAgentIds.filter((id) => activeAgents.some((a) => a.id === id)),
@@ -584,8 +571,8 @@ export function ChatComposer({
       })
     } else if (cmd.name === "clear") {
       editor?.clear()
-      setAttachments([])
-      setContexts([])
+      setAttachments(() => [])
+      setContexts(() => [])
       setComposerError(null)
     }
     editorRef.current?.focus()
@@ -821,10 +808,11 @@ export function ChatComposer({
           label: file.name,
           filename: file.name,
         })
-        if (!mountedRef.current) return
+        const editor = getUploadEditor()
+        const asChip = editor && !contextId && !file.type.startsWith("image/")
         const complete = () =>
           setAttachments((prev) =>
-            contextId || file.type.startsWith("image/")
+            !asChip
               ? prev.map((a) =>
                   a.id === id ? { ...a, artifactId: artifact.id } : a,
                 )
@@ -832,10 +820,10 @@ export function ChatComposer({
           )
         if (direct) flushSync(complete)
         else complete()
-        if (!contextId && !file.type.startsWith("image/")) {
+        if (asChip) {
           const path =
             (file as File & { path?: string }).path || artifact.uri || file.name
-          editorRef.current?.insertChip({
+          editor.insertChip({
             kind: "file",
             id,
             label: file.name,
@@ -860,7 +848,7 @@ export function ChatComposer({
       t.requestFailed,
       threadId,
       workspaceId,
-      editorRef,
+      getUploadEditor,
       setAttachments,
       setComposerError,
     ],
@@ -902,7 +890,7 @@ export function ChatComposer({
         }
         if (sending || sendInFlight.current) return { attached: false }
         const initial = direct ? currentDraft.current?.() : undefined
-        const id = String(++nextContext.current)
+        const id = String(++nextContextId)
         const stage = () => {
           setComposerError(null)
           setContexts((current) => [...current, draftContext(id, payload)])
@@ -958,6 +946,7 @@ export function ChatComposer({
     threadId,
     editorRef,
     setAttachments,
+    setContexts,
     setComposerError,
   ])
 
@@ -966,7 +955,7 @@ export function ChatComposer({
     for (const file of files) void uploadFile(file)
   }
   function attachPath(path: string, content?: string) {
-    const id = String(++nextContext.current)
+    const id = String(++nextContextId)
     const title = path.split(/[\\/]/).pop() || path
     const text = content ?? `@${path}`
     const context = draftContext(id, {
@@ -1054,14 +1043,30 @@ export function ChatComposer({
       onAccessChange={handleAccessLevelChange}
     />
   )
-  const locationLabel = worktreePath
-    ? `wt/${worktreePath.split("/").pop()}`
-    : workspacePath
-      ? (workspacePath.split("/").pop() ?? workspacePath)
-      : null
+  const composerRef = useRef<HTMLDivElement>(null)
+  const tree = worktreePath
+    ? worktrees.find(
+        (item) =>
+          item.workspaceId === workspaceId &&
+          item.path === worktreePath &&
+          item.status === "active",
+      )
+    : undefined
+  const inspection = useWorktreeInspection(
+    composerRef,
+    tree ? { worktreeId: tree.id } : undefined,
+    activity.latestAt,
+  )
+  const branch =
+    inspection?.branch === undefined ? tree?.branch : inspection.branch
+  const locationLabel =
+    inspection?.isGit === false
+      ? undefined
+      : branch?.replace(/^refs\/heads\//, "")
 
   return (
     <div
+      ref={composerRef}
       inert={draftMode && sending}
       className={`relative shrink-0 ${
         draftMode ? "w-full" : compact ? "px-3 pb-3" : "px-5 pb-4"
@@ -1089,15 +1094,11 @@ export function ChatComposer({
             onRestore={restoreQueueEdit}
           />
         )}
-        {!draftMode && activity.backgroundCount > 0 ? (
+        {!draftMode && latestActiveTask ? (
           <button
             className="relative z-0 mx-3 -mb-2.5 flex cursor-pointer items-center gap-1.5 rounded-t-[12px] border border-b-0 border-hairline bg-tray px-3 pt-1.5 pb-3.5 text-[12px] text-ink-secondary transition-colors hover:text-ink-primary motion-reduce:transition-none"
             data-testid="running-subagents-pill"
             onClick={() => {
-              if (!latestActiveTask) {
-                setBackgroundOpen((value) => !value)
-                return
-              }
               const taskWorktree = latestActiveTask.worktreeId
                 ? worktrees.find((wt) => wt.id === latestActiveTask.worktreeId)
                 : undefined
@@ -1123,9 +1124,7 @@ export function ChatComposer({
                   ? t.needsYou
                   : activity.askParentCount
                     ? t.waitingQuestion
-                    : activity.holds.length
-                      ? t.backgroundWork
-                      : t.running
+                    : t.running
               }
               className="h-1.5 w-1.5 shrink-0 motion-safe:animate-[heph-pulse_1.6s_ease-in-out_infinite] rounded-full"
               style={{
@@ -1135,11 +1134,7 @@ export function ChatComposer({
                     : "var(--status-run-dot)",
               }}
             />
-            <span>
-              {activity.holds.length
-                ? t.queueBackground(activity.backgroundCount)
-                : t.subagentsRunning(activity.backgroundCount)}
-            </span>
+            <span>{t.subagentsRunning(activity.activeTasks.length)}</span>
           </button>
         ) : null}
 
@@ -1347,7 +1342,7 @@ export function ChatComposer({
             {attachments
               .filter(
                 (a) =>
-                  (draftMode || a.contextId) &&
+                  (draftMode || a.contextId || a.artifactId) &&
                   !a.file.type.startsWith("image/"),
               )
               .map(({ file, id }) => (
@@ -1517,6 +1512,7 @@ export function ChatComposer({
           <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 text-[12px] text-ink-muted">
             {!draftMode && worktreePath && locationLabel ? (
               <button
+                data-testid="composer-branch"
                 title={worktreePath}
                 className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 transition-colors hover:text-ink-primary"
                 onClick={() =>
@@ -1530,7 +1526,7 @@ export function ChatComposer({
                 }
                 type="button"
               >
-                <Folder
+                <GitBranch
                   aria-hidden
                   className="shrink-0"
                   size={15}

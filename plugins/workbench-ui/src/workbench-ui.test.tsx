@@ -895,11 +895,13 @@ describe("DM view", () => {
         <ChannelThreadView channelId="ch_1" threadId="th_1" />
       </AppProvider>
     )
-    const { rerender } = render(view())
+    render(view())
     expect(screen.queryByLabelText(en.createTask)).toBeNull()
     const open = vi.fn()
-    ui.actions.register("todos.openCreateModal", open)
-    rerender(view())
+    let unregister: () => void
+    act(() => {
+      unregister = ui.actions.register("todos.openCreateModal", open)
+    })
     const buttons = screen.getAllByLabelText(en.createTask)
     expect(buttons).toHaveLength(2)
     fireEvent.click(
@@ -914,6 +916,8 @@ describe("DM view", () => {
       sourceChannelId: "ch_1",
       sourceThreadId: "th_1",
     })
+    act(() => unregister())
+    expect(screen.queryByLabelText(en.createTask)).toBeNull()
   })
 
   it("renders tool traces, the inspector toggle and the stop button", () => {
@@ -3177,6 +3181,12 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
           sequence: 3,
           authorType: "gate_resolution",
           authorLabel: "System",
+          notice: {
+            kind: "gate_resolved",
+            gateId: uuid,
+            gateKind: "permission",
+            outcome: "approved",
+          },
           body: `Gate ${uuid} (permission) resolved: {"outcome":"approved"}`,
           hopCount: 0,
           createdAt: NOW,
@@ -3185,7 +3195,9 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
     renderApp(stores, mockClient(), <WorkbenchShell />)
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
-    expect(screen.queryByTestId("gate-resolved-notice")).toBeNull()
+    const permission = screen.getByTestId("gate-resolved-notice")
+    expect(permission.textContent).toContain(en.permissionNotice)
+    expect(permission.textContent).toContain(en.approved)
     act(() =>
       stores.applyEnvelope(
         envelope("message.appended", {
@@ -3195,6 +3207,12 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
             sequence: 4,
             authorType: "gate_resolution",
             authorLabel: "System",
+            notice: {
+              kind: "gate_resolved",
+              gateId: uuid,
+              gateKind: "question",
+              outcome: "answered",
+            },
             body: `Gate ${uuid} (question) resolved: {"outcome":"answered","answer":"private"}`,
             hopCount: 0,
             createdAt: NOW,
@@ -3202,9 +3220,10 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
         }),
       ),
     )
-    expect(screen.getByTestId("gate-resolved-notice").textContent?.trim()).toBe(
-      "Question resolved",
-    )
+    const notices = screen.getAllByTestId("gate-resolved-notice")
+    expect(notices).toHaveLength(2)
+    expect(notices[1].textContent).toContain(en.questionNotice)
+    expect(notices[1].textContent).toContain(en.answered)
     expect(document.body.textContent).not.toContain("private")
     expect(document.body.textContent).not.toContain(uuid)
     expect(document.body.textContent).not.toContain('"outcome"')
@@ -3411,7 +3430,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
   })
 
-  it("formats Ran N tools · Xs with real timestamps, keeps Stopped on cancelled turns, and opens Diff from artifact chips", async () => {
+  it("separates read duration from edits, keeps Stopped on cancelled turns, and opens Diff from artifact chips", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withWorktree: true })
     stores.turn.set(() => [
@@ -3498,9 +3517,13 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
 
-    const trace = screen.getByTestId("tool-trace-turn_done")
-    expect(within(trace).getByRole("button", { expanded: false })).toBeTruthy()
-    expect(trace.textContent).toContain("Ran 2 tools · 1.8s")
+    const traces = screen.getAllByTestId("tool-trace-turn_done")
+    expect(traces).toHaveLength(2)
+    expect(
+      within(traces[0]).getByRole("button", { expanded: false }),
+    ).toBeTruthy()
+    expect(traces[0].textContent).toContain("Ran 1 tool · 900ms")
+    expect(traces[1].textContent).toContain("b.ts")
 
     // Cancelled turn must stay unclaimed and show Stopped (not fuzzy-claimed).
     expect(screen.getByTestId("turn-turn_cancelled").textContent).toContain(
@@ -4643,7 +4666,9 @@ describe("Batch 2 UI & functional fixes", () => {
       <TurnStream gates={[]} threadId="th_1" />,
     )
     const trace = screen.getByTestId("tool-trace-turn_acp")
-    expect(trace.textContent).toContain(en.workedSteps(2))
+    expect(trace.textContent).toContain(
+      `${en.thought} · ${en.readFilesCount(1)}`,
+    )
     fireEvent.click(trace.querySelector("button") as HTMLButtonElement)
     const row = screen.getByTestId("tool-trace-item-tc_1")
     const thinking = within(trace).getByText("Checking repository layout")
@@ -5112,7 +5137,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
       expect(traceItem.textContent).toContain("PASS 10 tests")
 
       // Copy message button copies message body and updates label after resolve.
-      fireEvent.click(expectIconButton("copy-msg-msg_2", en.copy))
+      fireEvent.click(expectIconButton("copy-msg-msg_2", en.copyAnswer))
       expect(writeText).toHaveBeenCalledWith("on it — tracing the bug now")
       await waitFor(() => {
         expectIconButton("copy-msg-msg_2", en.copied)
@@ -5142,7 +5167,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         expect(
           within(traceRoot).getByRole("button", {
             expanded: true,
-            name: /2 steps/,
+            name: /Ran 1 command/,
           }),
         ).toBeTruthy()
         expect(
@@ -5915,7 +5940,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     ])
   }
 
-  it("renders DelegatedTaskRows with avatar, wt/ vs shared chips, status badges, Open inspector action, and Cancel RPC", async () => {
+  it("renders DelegatedTaskRows with avatar, branch and shared checkout, status badges, Open inspector action, and Cancel RPC", async () => {
     const stores = createWorkbenchStores()
     seedSubagentStores(stores)
     const client = mockClient()
@@ -5935,7 +5960,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
 
     const wtRow = screen.getByTestId("delegated-task-row-dt_wt")
     expect(wtRow.textContent).toContain("Fix flaky test")
-    expect(wtRow.textContent).toContain("wt/wt-child")
+    expect(wtRow.textContent).toContain("heph/child")
     expect(within(wtRow).getByRole("img", { name: en.running }).title).toBe(
       en.running,
     )
@@ -6376,6 +6401,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
 
     const pill = screen.getByTestId("running-subagents-pill")
     expect(pill.textContent).toContain(en.subagentsRunning(2))
+    expect(screen.queryByText(new RegExp(en.queueBackground(2)))).toBeNull()
     fireEvent.click(pill)
     expect(screen.getByTestId("inspector-probe").textContent).toContain(
       '"taskId":"dt_shared"',
@@ -6732,14 +6758,37 @@ describe("Subagent delegation UI (Wave 3B)", () => {
   it("labels SubagentDrawer turns and composer as Subagent and collapses [handoff v1] bundles", () => {
     const stores = createWorkbenchStores()
     seedSubagentStores(stores)
+    stores.contextHandoff.set(() => [
+      {
+        id: "context_1",
+        workspaceId: "ws_1",
+        threadId: "th_sub_1",
+        targetAgentProfileId: "ag_2",
+        strategy: "delegation_bundle",
+        version: 1,
+        coveredFromSeq: 0,
+        coveredToSeq: 0,
+        omittedMessageIds: [],
+        renderedText:
+          "<owner_request>Check tests</owner_request>\n<task_contract>Run flaky spec</task_contract>",
+        deliveryStatus: "delivered",
+        createdAt: NOW,
+      },
+    ])
     stores.message.set(() => [
       {
         id: "m_handoff",
+        notice: {
+          kind: "context_handoff",
+          handoffId: "context_1",
+          toVersion: 1,
+          preview: "Run flaky spec",
+        },
         threadId: "th_sub_1",
         sequence: 1,
         authorType: "system",
         authorLabel: "Lead",
-        body: "[handoff v1]\n\n<owner_request>Check tests</owner_request>\n<task_contract>\ntask: Run flaky spec\n</task_contract>",
+        body: "[handoff v1] Raw fallback",
         hopCount: 0,
         createdAt: "2026-12-26T00:00:01.000Z",
       },
@@ -6783,6 +6832,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     expect(handoffCard.textContent).not.toContain("<owner_request>")
     fireEvent.click(handoffCard.querySelector("button") as HTMLButtonElement)
     expect(handoffCard.textContent).toContain("<owner_request>")
+    expect(handoffCard.textContent).not.toContain("Raw fallback")
 
     // Agent turn & embedded composer show Subagent, not Lead.
     const replyEl = screen.getByTestId("agent-msg-m_sub_reply")
@@ -7202,6 +7252,12 @@ describe("TurnStream fork, merge-back, token usage, and human attachment layout"
       },
       {
         id: "msg_fork",
+        notice: {
+          kind: "fork_created",
+          childThreadId: "28cc2a0f-6999-4e37-b3d5-5b6aee8f37d0",
+          sourceTurnId: "turn_2",
+          inheritedEventCount: 446,
+        },
         threadId: "th_1",
         sequence: 3,
         authorType: "system",
@@ -7212,6 +7268,12 @@ describe("TurnStream fork, merge-back, token usage, and human attachment layout"
       },
       {
         id: "msg_merge_empty",
+        notice: {
+          kind: "fork_merged",
+          sourceThreadId: "28cc2a0f-6999-4e37-b3d5-5b6aee8f37d0",
+          targetThreadId: "th_1",
+          hasDelta: false,
+        },
         threadId: "th_1",
         sequence: 4,
         authorType: "system",
@@ -7222,6 +7284,13 @@ describe("TurnStream fork, merge-back, token usage, and human attachment layout"
       },
       {
         id: "msg_merge_delta",
+        notice: {
+          kind: "fork_merged",
+          sourceThreadId: "28cc2a0f-6999-4e37-b3d5-5b6aee8f37d0",
+          targetThreadId: "th_1",
+          hasDelta: true,
+          summary: "user: fix logo sizing\nagent: Done",
+        },
         threadId: "th_1",
         sequence: 5,
         authorType: "system",
@@ -7310,15 +7379,20 @@ describe("TurnStream fork, merge-back, token usage, and human attachment layout"
 
     // Empty merge-back notice strips raw prompt boilerplate and omits summary toggle.
     const emptyMerge = screen.getByTestId("merge-notice-msg_merge_empty")
-    expect(emptyMerge.textContent).toBe("Merged · Inspect SVG")
+    expect(emptyMerge.textContent).toContain("Merged · Inspect SVG")
+    expect(emptyMerge.textContent).toContain(en.mergeBackNoDelta)
     expect(emptyMerge.textContent).not.toContain("No delta messages")
     expect(emptyMerge.textContent).not.toContain("Historical material")
-    expect(within(emptyMerge).queryByRole("button")).toBeNull()
+    expect(
+      within(emptyMerge).queryByRole("button", { name: en.mergeSummary }),
+    ).toBeNull()
 
     // Non-empty merge-back keeps summary collapsed until expanded and strips fences.
     const deltaMerge = screen.getByTestId("merge-notice-msg_merge_delta")
     expect(deltaMerge.textContent).not.toContain("fix logo sizing")
-    fireEvent.click(within(deltaMerge).getByRole("button"))
+    fireEvent.click(
+      within(deltaMerge).getByRole("button", { name: en.mergeSummary }),
+    )
     expect(deltaMerge.textContent).toContain("fix logo sizing")
     expect(deltaMerge.textContent).not.toContain("quoted_room_history")
     expect(deltaMerge.textContent).not.toContain("Historical material")

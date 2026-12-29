@@ -19,7 +19,7 @@ import {
  * - 1v1 DM (reply, tool card, permission gate in Needs you)
  * - Single-Lead Channel routing (bare and @mentioned messages hit Lead only)
  * - Lead delegation (`delegate_task`) spawning concurrent isolated writer
- *   worktrees, inline `DelegatedTaskRows`, `running-subagents-pill`, clean
+ *   worktrees, inline `DelegationRoster`, `running-subagents-pill`, clean
  *   Sidebar (subagents hidden), bubbled child permission gate, interactive
  *   `SubagentDrawer` (direct message, Diff drawer, Shell PTY)
  * - Mid-thread Lead switching (`lead-switcher`) + Fork `merge-back`
@@ -209,6 +209,26 @@ test("DM: mock reply renders and the work log reveals its tool", async () => {
   await sendComposer("say hello")
   await expect(page.getByTestId("composer-input")).toHaveText("")
   await expect(page.getByText("hello from mock")).toBeVisible()
+  const prompt = page
+    .getByTestId(/^human-msg-/)
+    .filter({ hasText: "say hello" })
+  const exchangeGap = () =>
+    prompt.evaluate((row) => {
+      const reply = row.closest("[data-entry-key]")?.nextElementSibling
+      const bubble = row.querySelector(".bg-bubble")
+      if (!reply || !bubble) throw new Error("Missing DM exchange")
+      return (
+        reply.getBoundingClientRect().top -
+        bubble.getBoundingClientRect().bottom
+      )
+    })
+  expect(await exchangeGap()).toBeCloseTo(22, 0)
+  await prompt.hover()
+  await prompt.getByRole("button", { name: "Fill composer" }).click()
+  await expect(page.getByTestId("composer-input")).toHaveText("say hello")
+  await expect(prompt).toHaveCount(1)
+  expect(await exchangeGap()).toBeCloseTo(22, 0)
+  await page.getByTestId("composer-input").fill("")
 
   await openDm("reviewer")
   await sendComposer("watch the background")
@@ -391,6 +411,10 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   )
 
   // Open the interactive SubagentDrawer, inspect child reply, steer directly.
+  const rosterSummary = page.getByTestId("delegation-roster-summary")
+  await expect(rosterSummary).toHaveAttribute("aria-expanded", "false")
+  await rosterSummary.click()
+  await expect(rosterSummary).toHaveAttribute("aria-expanded", "true")
   await page.getByTestId(`delegated-task-open-${codexTask.taskId}`).click()
   const drawer = page.getByTestId("subagent-drawer")
   await expect(drawer).toBeVisible()
@@ -402,6 +426,18 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   await expect(drawer.getByText("permission:allow")).toBeVisible({
     timeout: 30_000,
   })
+
+  // Switching siblings replaces the inspector content and retains each draft.
+  await drawer.getByTestId("composer-input").fill("Check the guarded patch")
+  await drawer.getByTestId("inspector-subagent-switcher").click()
+  await page.getByRole("menuitem", { name: /Slow Runner Audit/ }).click()
+  await expect(drawer).toHaveCount(1)
+  await expect(drawer.getByTestId("composer-input")).toHaveText("")
+  await drawer.getByTestId("inspector-subagent-switcher").click()
+  await page.getByRole("menuitem", { name: /Guarded Codex Patch/ }).click()
+  await expect(drawer.getByTestId("composer-input")).toHaveText(
+    "Check the guarded patch",
+  )
 
   // Write a file into the codex child worktree and verify Diff tab inside inspector.
   const worktrees = await rpcCall<Array<{ id: string; path: string }>>(
@@ -437,7 +473,18 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     30_000,
     "direct child follow-up turn",
   )
+  // The original assignment is finished. A new child turn has its own gate.
+  const followUp = page.getByTestId(`delegated-task-row-${codexTask.taskId}`)
+  await expect(followUp).toContainText("Perform edit")
+  await expect(page.getByTestId("nav-needs-you")).toContainText("1")
+  await drawer.getByTestId("approval-approve").click()
+  await waitForThreadQuiet(codexTask.childThreadId)
+  await expect(followUp).not.toContainText("Perform edit")
+  await expect(
+    drawer.getByRole("article").getByText("permission:allow", { exact: true }),
+  ).toHaveCount(2)
   await page.getByTestId("inspector-close").click()
+  await expect(drawer).toHaveCount(0)
 
   await expect(page.getByTestId("channel-view-toggle")).toHaveCount(0)
   for (const task of [codexTask, runnerTask]) {
@@ -457,6 +504,7 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     30_000,
     "runner child completed",
   )
+  await expect(rosterSummary).toHaveAttribute("aria-expanded", "true")
   await rpcCall(daemon.url, "channels.stopThread", {
     threadId: seed.channel.threadId,
   })
@@ -616,14 +664,20 @@ test("Channel: parent Stop cascades to cancel active delegated child without wak
 })
 
 test("Reload: delegated tasks, turns, and terminal drawer survive reload", async () => {
-  const beforeCount = (await listDelegations()).length
+  const before = await listDelegations()
   await page.reload()
   await expect(page.getByTestId("sidebar-settings-button")).toBeVisible()
   await openRootChannelThread()
 
-  await expect(
-    page.locator('[data-testid^="delegated-task-row-"]'),
-  ).toHaveCount(beforeCount, { timeout: 15_000 })
+  const rows = page.locator('[data-testid^="delegated-task-row-"]')
+  const summary = page.getByTestId("delegation-roster-summary")
+  await expect(summary).toHaveAttribute("aria-expanded", "false")
+  await expect(summary).toContainText(`${before.length} concurrent subagents`)
+  await expect(rows).toHaveCount(0)
+  await summary.click()
+  await expect(rows).toHaveCount(before.length)
+  for (const { id } of before)
+    await expect(page.getByTestId(`delegated-task-row-${id}`)).toBeVisible()
 
   // Bottom terminal drawer attaches cleanly to daemon-owned PTY on the parent thread.
   await page.getByTestId("inspector-terminal-button").click()
@@ -653,4 +707,34 @@ test("Reload: delegated tasks, turns, and terminal drawer survive reload", async
 
   await page.locator('[data-testid^="terminal-tab-close-"]').first().click()
   await expect(page.getByTestId("bottom-terminal-drawer")).toHaveCount(0)
+})
+
+test("Detach promotes the selected child in the sidebar and removes it from the roster", async () => {
+  const tasks = await listDelegations()
+  const child = tasks.find((task) => task.status === "completed")
+  if (!child) throw new Error("Expected a completed child")
+  const sidebar = page.getByTestId(`nav-thread-${child.childThreadId}`)
+  await expect(sidebar).toHaveCount(0)
+  await page.getByTestId(`delegated-task-open-${child.id}`).click()
+  const drawer = page.getByTestId("subagent-drawer")
+  await drawer.getByTestId("composer-input").fill("Draft for the new thread")
+  await drawer.getByTestId("subagent-detach").click()
+  await expect(drawer).toHaveCount(0)
+  await expect(sidebar).toBeVisible()
+  await expect(page.getByTestId("composer-input")).toHaveText(
+    "Draft for the new thread",
+  )
+  await expect
+    .poll(async () => (await listDelegations()).map((t) => t.id))
+    .toEqual(tasks.filter((t) => t.id !== child.id).map((t) => t.id))
+  await openRootChannelThread()
+  const summary = page.getByTestId("delegation-roster-summary")
+  await expect(summary).toHaveAttribute("aria-expanded", "false")
+  await summary.click()
+  await expect(
+    page.locator('[data-testid^="delegated-task-row-"]'),
+  ).toHaveCount(tasks.length - 1)
+  await expect(page.getByTestId(`delegated-task-row-${child.id}`)).toHaveCount(
+    0,
+  )
 })

@@ -1,11 +1,23 @@
-import type { TurnEvent } from "@heph/protocol"
+import type { DecisionGate, TurnEvent } from "@heph/protocol"
+import { providerSubagentOf } from "./provider-subagents.js"
+import { providerText } from "./provider-text.js"
 import {
+  approvalToolId,
+  classifyToolIcon,
+  collectToolCalls,
+  describeTool,
   extractThinkingText,
+  record,
   type SummarizedToolCall,
-  summarizeToolTrace,
+  type ToolTraceSummary,
+  toolCardPayload,
 } from "./turn-event-format.js"
 
-export type ToolTraceSummary = SummarizedToolCall
+export {
+  classifyToolIcon,
+  type ToolIconKind,
+  type ToolTraceSummary,
+} from "./turn-event-format.js"
 
 export interface ActivitySegment {
   kind: "activity"
@@ -14,71 +26,162 @@ export interface ActivitySegment {
   thinkingText: string
   tools: ToolTraceSummary[]
   isTail: boolean
+  endedAt?: string
 }
 
 export type TurnSegment =
   | ActivitySegment
+  | { kind: "plugin"; id: string; tool: SummarizedToolCall }
   | { kind: "prose"; id: string; text: string }
   | { kind: "error"; id: string; message: string }
 
+interface SegmentOptions {
+  threadId?: string
+  gates?: readonly DecisionGate[]
+  pluginToolNames?: ReadonlySet<string>
+  boundaries?: readonly string[]
+}
+
+function isolate(tool: ToolTraceSummary, gates: Set<string>) {
+  return (
+    tool.icon === "edit" ||
+    tool.status === "failed" ||
+    gates.has(tool.id) ||
+    /^(ask_?(user_?question|parent|human_?gate)|request_?user_?input|handoff|fork(_?thread)?|compact|context_?(handoff|compaction))(?:$|[: (])/i.test(
+      tool.action ?? tool.name,
+    )
+  )
+}
+
 export function projectTurnSegments(
   events: readonly TurnEvent[],
+  {
+    threadId,
+    gates = [],
+    pluginToolNames,
+    boundaries = [],
+  }: SegmentOptions = {},
 ): TurnSegment[] {
+  const ordered = [...events].sort((a, b) => a.sequence - b.sequence)
+  const gateTools = new Set<string>()
+  const cuts = boundaries.map((s) => Date.parse(s))
+  for (const gate of gates) {
+    if (gate.turnId !== ordered[0]?.turnId) continue
+    const id = approvalToolId(gate)
+    if (id) gateTools.add(id)
+    cuts.push(Date.parse(gate.createdAt))
+    if (gate.resolvedAt) cuts.push(Date.parse(gate.resolvedAt))
+  }
+  const times = cuts.filter(Number.isFinite).sort((a, b) => a - b)
+  let nextCut = 0
+
+  const starts = new Map<string, ToolTraceSummary>()
+  const hidden = new Set<string>()
+  const plugins = new Map<string, SummarizedToolCall>()
+  const isolated = new Set<string>()
+  for (const call of collectToolCalls(ordered)) {
+    if (providerSubagentOf(call.payload, threadId)) {
+      for (const e of call.events) hidden.add(e.id)
+      continue
+    }
+    const tool = describeTool(call)
+    if (pluginToolNames?.has(tool.name)) {
+      plugins.set(call.events[0].id, toolCardPayload(tool))
+      for (const e of call.events) hidden.add(e.id)
+      continue
+    }
+    starts.set(call.events[0].id, tool)
+    if (isolate(tool, gateTools))
+      for (const e of call.events) isolated.add(e.id)
+  }
+
   const segments: TurnSegment[] = []
   let activity: TurnEvent[] = []
+  let tools: ToolTraceSummary[] = []
   let prose = ""
   let proseId = ""
+  let speaker: unknown
 
-  function flushActivity(isTail: boolean) {
+  function flushActivity(isTail: boolean, endedAt?: string) {
     const first = activity[0]
     if (!first) return
     segments.push({
       kind: "activity",
       id: first.id,
       events: activity,
-      thinkingText: extractThinkingText(activity),
-      tools: summarizeToolTrace(activity),
+      thinkingText: providerText(extractThinkingText(activity)),
+      tools,
       isTail,
+      endedAt,
     })
     activity = []
+    tools = []
   }
 
   function flushProse() {
-    if (prose.trim()) {
-      flushActivity(false)
-      segments.push({ kind: "prose", id: proseId, text: prose })
-    }
+    if (prose.trim()) segments.push({ kind: "prose", id: proseId, text: prose })
     prose = ""
   }
 
-  for (const event of [...events].sort((a, b) => a.sequence - b.sequence)) {
-    const payload = event.payload as {
-      text?: unknown
-      message?: unknown
-    } | null
+  function boundary(endedAt: string) {
+    flushProse()
+    flushActivity(false, endedAt)
+  }
+
+  for (const event of ordered) {
+    const p = record(event.payload)
+    const author = p.agentProfileId ?? p.speakerId ?? p.authorId
+    const timestamp = Date.parse(event.createdAt)
+    if (timestamp >= times[nextCut]) {
+      boundary(new Date(times[nextCut]).toISOString())
+      while (timestamp >= times[nextCut]) nextCut++
+    }
+    if (author && speaker && author !== speaker) boundary(event.createdAt)
+    speaker = author ?? speaker
+    if (hidden.has(event.id) || p.notice || event.kind === "diff") {
+      boundary(event.createdAt)
+      const tool = plugins.get(event.id)
+      if (tool) segments.push({ kind: "plugin", id: event.id, tool })
+      continue
+    }
     switch (event.kind) {
       case "text_delta":
-        if (typeof payload?.text === "string") {
+        if (typeof p.text === "string") {
           if (!prose) proseId = event.id
-          prose += payload.text
+          prose += p.text
+          if (prose.trim()) flushActivity(false, event.createdAt)
         }
         break
       case "thinking":
       case "tool_call":
-      case "tool_result":
+      case "tool_result": {
         flushProse()
-        activity.push(event)
+        const tool = starts.get(event.id)
+        const previous = activity.at(-1)
+        if (
+          previous &&
+          (isolated.has(previous.id) || isolated.has(event.id)) &&
+          (tool ||
+            event.kind === "thinking" ||
+            record(previous.payload).toolCallId !== p.toolCallId)
+        ) {
+          flushActivity(false, event.createdAt)
+        }
+        if (tool) tools.push(tool)
+        if (
+          tool ||
+          event.kind === "thinking" ||
+          (activity.length && tools.some((t) => t.id === p.toolCallId))
+        )
+          activity.push(event)
         break
+      }
       case "error":
-        flushProse()
-        flushActivity(false)
+        boundary(event.createdAt)
         segments.push({
           kind: "error",
           id: event.id,
-          message:
-            typeof payload?.message === "string"
-              ? payload.message
-              : "Turn failed",
+          message: typeof p.message === "string" ? providerText(p.message) : "",
         })
         break
     }
@@ -88,41 +191,8 @@ export function projectTurnSegments(
   return segments
 }
 
-export type ToolIconKind =
-  "file" | "edit" | "terminal" | "search" | "web" | "mcp" | "tool"
-
-export function classifyToolIcon(toolName: string): ToolIconKind {
-  const name = toolName
-    .trim()
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-  if (/^mcp\b/.test(name)) return "mcp"
-  if (/^(web|fetch|browser|browse|url|http|open url)\b/.test(name)) return "web"
-  if (
-    /^(bash|shell|terminal|exec|execute|run|command|cmd|power ?shell|zsh|sh|write stdin)\b/.test(
-      name,
-    )
-  )
-    return "terminal"
-  if (
-    /^(edit|file edit|file write|write|multi ?edit|patch|apply patch|replace|create|delete|move|rename|update|notebook edit)\b/.test(
-      name,
-    )
-  )
-    return "edit"
-  if (
-    /^(grep|glob|search|find|rg|ripgrep|list|ls|explore|file search|code ?base search)\b/.test(
-      name,
-    )
-  )
-    return "search"
-  if (/^(file|read|cat|view|open|show)\b/.test(name)) return "file"
-  return "tool"
-}
-
 export interface ToolGroup {
-  kind: "single" | "file" | "search"
+  kind: "single" | "file" | "search" | "web"
   tools: ToolTraceSummary[]
 }
 
@@ -133,15 +203,15 @@ export function groupConsecutiveTools(
   let i = 0
   while (i < tools.length) {
     const first = tools[i]
-    const kind = classifyToolIcon(first.name)
+    const kind = first.icon ?? classifyToolIcon(first.name)
     const start = i++
     if (
       first.status === "completed" &&
-      (kind === "file" || kind === "search")
+      (kind === "file" || kind === "search" || kind === "web")
     ) {
       while (
         tools[i]?.status === "completed" &&
-        classifyToolIcon(tools[i].name) === kind
+        (tools[i].icon ?? classifyToolIcon(tools[i].name)) === kind
       )
         i++
       if (i - start > 1) {

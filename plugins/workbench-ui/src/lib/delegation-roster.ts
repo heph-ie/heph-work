@@ -1,0 +1,265 @@
+import type {
+  AgentAvatar as AgentAvatarModel,
+  DelegatedTask,
+  DelegatedTaskStatus,
+  ProviderSubagent,
+  Turn,
+  TurnEvent,
+} from "@heph/protocol"
+import type { Dictionary } from "../i18n/index.js"
+import type { StatusKind } from "../primitives/StatusBadge.js"
+import { providerKey } from "./provider-subagents.js"
+import { providerText } from "./provider-text.js"
+import { type indexActivity, selectThreadActivity } from "./thread-activity.js"
+import { record, shellCommand, shortenPath } from "./turn-event-format.js"
+
+export interface ChildWorktreeCardData {
+  threadId: string
+  title: string
+  agentId: string
+  agentLabel: string
+  avatar?: AgentAvatarModel
+  workspaceId?: string
+  channelId?: string
+  status: StatusKind
+  /** Bound worktree directory; undefined when read-only. */
+  worktreePath?: string
+}
+
+export function isDelegatedTaskActive(status: DelegatedTaskStatus): boolean {
+  return (
+    status === "queued" ||
+    status === "starting" ||
+    status === "running" ||
+    status === "waiting_question"
+  )
+}
+
+// A human can continue the conversation after the original assignment ends.
+// The turn then owns its own clock and outcome, while the task stays settled.
+export function managedActivity(task: DelegatedTask, turn?: Turn) {
+  const end = task.completedAt ?? task.updatedAt
+  if (
+    turn &&
+    !isDelegatedTaskActive(task.status) &&
+    Date.parse(turn.createdAt) > Date.parse(end)
+  ) {
+    return {
+      status:
+        turn.status === "waiting_gate" ? ("queued" as const) : turn.status,
+      startedAt: turn.createdAt,
+      endedAt: turn.completedAt,
+      outcome: turn.completedReply,
+    }
+  }
+  return {
+    status: task.status,
+    startedAt: task.createdAt,
+    endedAt: end,
+    outcome: task.errorMessage || task.resultSummary || turn?.completedReply,
+  }
+}
+
+export function delegatedTaskStatusMeta(
+  status: DelegatedTaskStatus,
+  t: Dictionary,
+): { kind: StatusKind; label: string } {
+  switch (status) {
+    case "queued":
+    case "starting":
+      return { kind: "queued", label: t.queued }
+    case "running":
+      return { kind: "running", label: t.running }
+    case "waiting_question":
+      return { kind: "queued", label: t.waitingQuestion }
+    case "completed":
+      return { kind: "done", label: t.done }
+    case "failed":
+      return { kind: "failed", label: t.failed }
+    case "cancelled":
+      return { kind: "idle", label: t.taskCancelled }
+  }
+}
+
+type Activity = ReturnType<typeof indexActivity>
+export interface RosterEntry {
+  key: string
+  task?: DelegatedTask
+  provider?: ProviderSubagent
+  card?: ChildWorktreeCardData
+  kind: StatusKind
+  label: string
+  waitReason?: string
+  startedAt?: string
+  endedAt?: string
+  outcome?: string
+}
+
+export function isLive(row: RosterEntry) {
+  return (
+    row.kind === "running" || row.kind === "queued" || row.kind === "needs-you"
+  )
+}
+
+const order: StatusKind[] = [
+  "needs-you",
+  "failed",
+  "running",
+  "queued",
+  "done",
+  "idle",
+]
+
+export function rosterRows(
+  tasks: readonly DelegatedTask[],
+  cards: readonly ChildWorktreeCardData[],
+  providers: readonly ProviderSubagent[],
+  pending: ReadonlySet<string> | undefined,
+  input: Activity,
+  t: Dictionary,
+) {
+  const rows: RosterEntry[] = []
+  const managed = new Set(tasks.map((task) => task.childThreadId))
+  function approval(threadId: string) {
+    return input.gates.size
+      ? selectThreadActivity(input, threadId).humanGates[0]
+      : undefined
+  }
+  for (const task of tasks) {
+    if (task.detachedAt) continue
+    const { status, startedAt, endedAt, outcome } = managedActivity(
+      task,
+      input.turns.get(task.childThreadId)?.at(-1),
+    )
+    const question =
+      status === "waiting_question" ||
+      pending?.has(task.id) ||
+      input.questions.get(task.childThreadId)?.some((q) => q.taskId === task.id)
+    const gate = approval(task.childThreadId)
+    const badge = gate
+      ? { kind: "needs-you" as const, label: t.awaitingApproval }
+      : delegatedTaskStatusMeta(question ? "waiting_question" : status, t)
+    rows.push({
+      task,
+      key: `task:${task.id}`,
+      ...badge,
+      waitReason: gate
+        ? oneLine(gate.title)
+        : question
+          ? t.waitingForLead
+          : undefined,
+      startedAt,
+      endedAt,
+      outcome,
+    })
+  }
+  for (const card of cards) {
+    if (managed.has(card.threadId)) continue
+    const turn = input.turns.get(card.threadId)?.at(-1)
+    // A waiting turn alone is not proof of a pending human decision.
+    const gate = approval(card.threadId)
+    const kind = gate
+      ? "needs-you"
+      : card.status === "needs-you"
+        ? "queued"
+        : card.status
+    const label =
+      kind === "needs-you"
+        ? t.awaitingApproval
+        : kind === "idle" && turn?.status === "cancelled"
+          ? t.taskCancelled
+          : t[kind]
+    rows.push({
+      card,
+      key: `card:${card.threadId}`,
+      kind,
+      label,
+      waitReason: gate ? oneLine(gate.title) : undefined,
+      startedAt: turn?.createdAt ?? input.threads.get(card.threadId)?.createdAt,
+      endedAt: turn?.completedAt,
+    })
+  }
+  for (const provider of providers) {
+    rows.push({
+      provider,
+      key: providerKey(provider),
+      ...delegatedTaskStatusMeta(provider.status, t),
+      startedAt: provider.startedAt,
+      endedAt: provider.updatedAt,
+    })
+  }
+  if (rows.length > 3)
+    rows.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))
+  return rows
+}
+
+export function rosterSummary(rows: RosterEntry[], t: Dictionary) {
+  const labels = {
+    "needs-you": t.rosterApprovals,
+    failed: t.rosterFailed,
+    running: t.rosterRunning,
+    queued: t.rosterWaiting,
+    done: t.rosterCompleted,
+    idle: t.rosterCancelled,
+  }
+  const counts = Map.groupBy(rows, (row) => row.kind)
+  return [
+    t.rosterTotal(rows.length),
+    ...order.flatMap((kind) => {
+      const n = counts.get(kind)?.length
+      return n ? [labels[kind](n)] : []
+    }),
+  ].join(" · ")
+}
+
+export function oneLine(value?: string) {
+  const line = providerText(value)
+    .trim()
+    .split(/[\r\n]/, 1)[0]
+    .replace(/\s+/g, " ")
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line
+}
+
+export function latestStep(events: readonly TurnEvent[], failed: boolean) {
+  let latest = "",
+    sequence = -1
+  for (const { kind, payload, sequence: seq } of events) {
+    if (seq <= sequence || !payload || typeof payload !== "object") continue
+    const p = record(payload)
+    let values: unknown[]
+    if (failed && kind === "error") values = [p.message, p.summary]
+    else if (!failed && (kind === "tool_call" || kind === "tool_result")) {
+      const input = record(p.rawInput)
+      const command = shellCommand(
+        input.command ?? input.cmd ?? input.CommandLine ?? p.command,
+      )
+      const name = [p.title, p.tool, p.name].find(
+        (v): v is string => typeof v === "string" && !!v.trim(),
+      )
+      const path = input.file_path ?? input.filePath ?? input.path ?? p.path
+      const target =
+        input.query ??
+        input.pattern ??
+        input.url ??
+        (typeof path === "string" ? shortenPath(providerText(path)) : undefined)
+      const step =
+        name && typeof target === "string" && !name.includes(target)
+          ? `${name} · ${target}`
+          : name
+      values = [command, step, kind === "tool_call" && p.summary]
+    } else if (!failed && kind === "plan_step")
+      values = [
+        Array.isArray(p.entries)
+          ? p.entries.find((entry) => entry?.status === "in_progress")?.content
+          : undefined,
+        p.title,
+      ]
+    else continue
+    const value = values.find((v) => typeof v === "string" && v.trim())
+    if (typeof value === "string") {
+      latest = value
+      sequence = seq
+    }
+  }
+  return oneLine(latest)
+}

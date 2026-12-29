@@ -29,6 +29,7 @@ export interface ThinkingSource {
 }
 
 export interface ThinkingStateProps {
+  paused?: boolean
   label?: string
   startedAt?: string
   activeStep?: string
@@ -57,6 +58,7 @@ function computeElapsedSeconds(startedAt: string): number {
  * reasoning text, and optional inline active step with hairline source pills.
  */
 export function ThinkingState({
+  paused = false,
   label,
   startedAt,
   activeStep,
@@ -69,12 +71,26 @@ export function ThinkingState({
 }: ThinkingStateProps) {
   const { t } = useApp()
   const [thoughtOpen, setThoughtOpen] = useState(true)
+  const [delayed, setDelayed] = useState(false)
+  const empty = !(
+    paused ||
+    activeStep?.trim() ||
+    thoughtText?.trim() ||
+    sources?.length ||
+    onToggle
+  )
+  useEffect(() => {
+    setDelayed(false)
+    if (!empty) return
+    const timer = setTimeout(() => setDelayed(true), 200)
+    return () => clearTimeout(timer)
+  }, [empty])
   const [elapsedSec, setElapsedSec] = useState<number | null>(() =>
     startedAt ? computeElapsedSeconds(startedAt) : null,
   )
 
   useEffect(() => {
-    if (!startedAt) {
+    if (!startedAt || paused) {
       setElapsedSec(null)
       return
     }
@@ -83,7 +99,9 @@ export function ThinkingState({
       setElapsedSec(computeElapsedSeconds(startedAt))
     }, 1000)
     return () => clearInterval(timer)
-  }, [startedAt])
+  }, [startedAt, paused])
+
+  if (empty && !delayed) return null
 
   const trimmedStep = activeStep?.trim() ?? ""
   const trimmedThought = thoughtText?.trim() ?? ""
@@ -107,10 +125,10 @@ export function ThinkingState({
           const diag = (idx % 3) + Math.floor(idx / 3)
           return (
             <span
-              className="h-[2.5px] w-[2.5px] motion-safe:animate-pulse rounded-[0.5px]"
+              className={`h-[2.5px] w-[2.5px] rounded-[0.5px] ${paused ? "" : "motion-safe:animate-pulse"}`}
               key={idx}
               style={{
-                background: "var(--m-teal)",
+                background: paused ? "var(--ink-muted)" : "var(--m-teal)",
                 animationDelay: `${diag * 140}ms`,
                 animationDuration: "1.4s",
               }}
@@ -118,10 +136,12 @@ export function ThinkingState({
           )
         })}
       </span>
-      <span className="thinking-shimmer shrink-0 motion-reduce:animate-none! text-[12.5px]">
-        {label ?? t.thinking}
+      <span
+        className={`shrink-0 text-[12.5px] ${paused ? "text-ink-secondary" : "thinking-shimmer motion-reduce:animate-none!"}`}
+      >
+        {paused ? t.waitingForInput : (label ?? t.thinking)}
       </span>
-      {elapsedSec !== null ? (
+      {!paused && elapsedSec !== null ? (
         <span
           className="shrink-0 text-[12px] tabular-nums text-ink-muted"
           data-testid="thinking-elapsed"
@@ -133,7 +153,7 @@ export function ThinkingState({
         <>
           <Icon
             aria-hidden
-            className="shrink-0 text-ink-muted motion-safe:animate-pulse"
+            className={`shrink-0 text-ink-muted ${paused ? "" : "motion-safe:animate-pulse"}`}
             size={13}
           />
           <span className="truncate text-[12.5px] text-ink-secondary">

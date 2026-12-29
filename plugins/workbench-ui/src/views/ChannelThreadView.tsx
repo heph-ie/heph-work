@@ -1,12 +1,5 @@
 import type { ContextHandoff, Message, Thread } from "@heph/protocol"
-import {
-  FileDiff,
-  GitMerge,
-  ListPlus,
-  MoreHorizontal,
-  Plus,
-  Square,
-} from "lucide-react"
+import { FileDiff, GitMerge, MoreHorizontal, Plus, Square } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
@@ -92,7 +85,7 @@ export function ChannelThreadView({
   threadId: string
   onOpenCreateThread?: (workspaceId: string) => void
 }) {
-  const { ui, client, stores, t, openDiff, navigate, toast, sidebarCollapsed } =
+  const { client, stores, t, openDiff, navigate, toast, sidebarCollapsed } =
     useApp()
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
@@ -432,35 +425,6 @@ export function ChannelThreadView({
         <>
           <div className="min-h-0 flex-1 overflow-y-auto">
             <TurnStream
-              renderMessageAction={
-                ui?.actions.hasAction("todos.openCreateModal")
-                  ? (body) => (
-                      <button
-                        type="button"
-                        aria-label={t.createTask}
-                        title={t.createTask}
-                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary"
-                        onClick={() => {
-                          const excerpt = body.trim().slice(0, 2000)
-                          void ui.actions
-                            .invoke("todos.openCreateModal", {
-                              title: excerpt
-                                .split("\n", 1)[0]
-                                ?.trim()
-                                .slice(0, 80),
-                              prompt: excerpt,
-                              workspaceId: channel.workspaceId,
-                              sourceChannelId: channel.id,
-                              sourceThreadId: thread.id,
-                            })
-                            .catch((error) => setActionError(String(error)))
-                        }}
-                      >
-                        <ListPlus aria-hidden size={13} />
-                      </button>
-                    )
-                  : undefined
-              }
               channelId={channel.id}
               gates={gates}
               leadAgentId={activeLeadId}

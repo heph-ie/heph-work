@@ -148,3 +148,37 @@ it("does not restore a failed post into another thread", async () => {
   expect(input.textContent).toBe("")
   expect(screen.queryByTestId("composer-error")).toBeNull()
 })
+
+it("moves the current draft into the main editor before the drawer's close transition ends", () => {
+  const stores = createWorkbenchStores()
+  const client = { call: async () => [] } as unknown as DaemonRpcClient
+  const view = (panes: string[]) => (
+    <AppProvider stores={stores} client={client}>
+      {panes.map((pane) => (
+        <ChatComposer
+          key={pane}
+          workspaceId="ws"
+          threadId="child"
+          memberAgentIds={[]}
+          isSubagent={pane === "drawer"}
+        />
+      ))}
+    </AppProvider>
+  )
+  const { rerender } = render(view(["drawer"]))
+  const value = () =>
+    screen.getAllByTestId<HTMLInputElement>("composer-input")[0].value
+  fireEvent.change(screen.getByTestId("composer-input"), {
+    target: { value: "Before detach" },
+  })
+  rerender(view(["main", "drawer"]))
+  expect(value()).toBe("Before detach")
+  fireEvent.change(screen.getAllByTestId("composer-input")[0], {
+    target: { value: "Updated draft" },
+  })
+  rerender(view(["main"]))
+  expect(value()).toBe("Updated draft")
+  rerender(view([]))
+  rerender(view(["main"]))
+  expect(value()).toBe("Updated draft")
+})
