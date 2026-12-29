@@ -1,0 +1,15 @@
+{
+  "$schema": "../../packages/plugin-sdk/schemas/heph-plugin.v1.schema.json",
+  "id": "heph.usage",
+  "name": "Token Usage & Activity",
+  "nameZh": "用量与活跃度统计",
+  "description": "Token trends, cache hit rate, activity heatmap, and estimated API value across projects and agents.",
+  "descriptionZh": "汇总跨项目与 Agent 的 Token 趋势、缓存命中率、活跃度热力图与 API 折算费用。",
+  "version": "0.1.0",
+  "kind": "hybrid",
+  "apiVersion": 1,
+  "host": "dist/host.js",
+  "client": "dist/client.js",
+  "styles": ["dist/client.css"],
+  "permissions": ["rpc", "storage", "ui"]
+}

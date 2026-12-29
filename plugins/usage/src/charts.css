@@ -1,0 +1,99 @@
+.usage-chart,
+.usage-no-turns {
+  height: 180px;
+  min-width: 0;
+  position: relative;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.usage-no-turns {
+  display: grid;
+  place-items: center;
+}
+.usage-legend {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  margin-bottom: 3px;
+}
+.usage-legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--swatch);
+}
+.usage-calendar,
+.usage-chart-scroll {
+  padding: 4px 0 0 42px;
+}
+.usage-chart-scroll {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.usage-chart svg {
+  display: block;
+  overflow: visible;
+}
+.usage-chart text,
+.usage-detail span,
+.usage-detail strong {
+  font:
+    10px "JetBrains Mono",
+    monospace;
+  font-variant-numeric: tabular-nums;
+  fill: var(--ink-muted);
+}
+.usage-chart rect:is([data-level], .usage-in, .usage-out) {
+  fill: var(--swatch);
+}
+.usage-in {
+  --swatch: var(--ink-secondary);
+}
+.usage-out {
+  --swatch: var(--m-teal);
+}
+.usage-legend .usage-out {
+  margin-left: 8px;
+}
+.usage-chart [data-level="0"] {
+  --swatch: var(--bg-active);
+}
+.usage-chart [data-level="1"] {
+  --swatch: color-mix(in srgb, var(--status-run-fg) 24%, var(--bg-surface));
+}
+.usage-chart [data-level="2"] {
+  --swatch: color-mix(in srgb, var(--status-run-fg) 48%, var(--bg-surface));
+}
+.usage-chart [data-level="3"] {
+  --swatch: color-mix(in srgb, var(--status-run-fg) 72%, var(--bg-surface));
+}
+.usage-chart [data-level="4"] {
+  --swatch: var(--status-run-fg);
+}
+.usage-calendar rect:hover {
+  stroke: var(--ink-primary);
+}
+.usage-detail {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-popover);
+  pointer-events: none;
+  line-height: 17px;
+}
+.usage-detail div {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+}
+.usage-detail strong,
+.usage-detail span {
+  color: var(--ink-primary);
+  font-size: 11px;
+}

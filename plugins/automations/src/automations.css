@@ -1,0 +1,159 @@
+.ha-page {
+  height: 100%;
+  overflow: auto;
+  padding: 20px clamp(16px, 4%, 56px);
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+.ha-toolbar,
+.ha-row,
+.ha-run,
+.ha-pills,
+.ha-end,
+.ha-meta,
+.ha-actions,
+.ha-schedule span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ha-toolbar,
+.ha-row,
+.ha-meta,
+.ha-run {
+  flex-wrap: wrap;
+}
+.ha-toolbar {
+  padding-bottom: 16px;
+  gap: 12px;
+}
+.ha-toolbar > :where(div:first-child) {
+  max-width: 200px;
+}
+.ha-end {
+  margin-inline-start: auto;
+}
+.ha-pills,
+.ha-actions {
+  gap: 2px;
+}
+.ha-pills {
+  overflow-x: auto;
+}
+.ha-pills button {
+  border-radius: 999px;
+}
+.ha-row {
+  border-top: 0.5px solid var(--border-hairline);
+  padding: 14px 0;
+  gap: 14px;
+}
+.ha-main {
+  min-width: 0;
+  flex: 1 1 172px;
+}
+.ha-main h3,
+.ha-meta span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ha-main h3 {
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.5;
+}
+.ha-meta,
+.ha-schedule,
+.ha-history,
+.ha-empty,
+.ha-grid {
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.ha-meta {
+  gap: 5px;
+  margin-top: 5px;
+}
+.ha-meta span,
+.ha-schedule span {
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+}
+.ha-schedule {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ha-schedule span {
+  min-width: 0;
+}
+.ha-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+}
+.ha-dot[data-priority="high"] {
+  background: var(--status-warn-dot);
+}
+.ha-dot[data-priority="low"] {
+  background: var(--border-strong);
+}
+.ha-actions [role="switch"] {
+  margin-inline: 5px;
+}
+.ha-actions [aria-expanded="true"] {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+.ha-history {
+  background: var(--bg-tray);
+  box-shadow: var(--shadow-hairline);
+  border-radius: var(--r-sm);
+  padding: 6px 12px;
+  margin-bottom: 14px;
+}
+.ha-run {
+  padding: 6px 0;
+  gap: 12px;
+}
+.ha-run + .ha-run {
+  border-top: 0.5px solid var(--border-hairline);
+}
+.ha-run button {
+  margin-inline-start: auto;
+}
+.ha-run p {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+  font:
+    12px "JetBrains Mono",
+    monospace;
+}
+.ha-empty {
+  text-align: center;
+  padding: 64px 0;
+}
+.ha-editor,
+.ha-grid,
+.ha-grid > div {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.ha-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.ha-grid > div {
+  gap: 6px;
+  color: var(--ink-primary);
+}
+.ha-page [role="alert"],
+.ha-editor [role="alert"] {
+  overflow-wrap: anywhere;
+  color: var(--status-fail-fg);
+}

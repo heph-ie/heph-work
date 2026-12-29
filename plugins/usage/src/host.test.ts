@@ -1,0 +1,113 @@
+import type { HephHostContext, RpcMethodSpec } from "@heph/plugin-sdk/host"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import register, { type UsageSummary } from "./host.js"
+
+const zero = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  turnCount: 0,
+}
+const empty = {
+  totals: { ...zero, totalTokens: 0, durationMs: 0 },
+  byDay: [],
+  byWorkspace: [],
+  byAgent: [],
+  topThreads: [],
+}
+function setup() {
+  const dispatch = vi.fn().mockResolvedValue(empty)
+  let run!: RpcMethodSpec["handler"]
+  register({
+    rpc: {
+      dispatch,
+      register({ handler, method }: RpcMethodSpec) {
+        expect(method).toBe("usage.summary")
+        run = handler
+      },
+    },
+  } as unknown as HephHostContext)
+  return {
+    dispatch,
+    summary: (input: unknown) => run(input) as Promise<UsageSummary>,
+  }
+}
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-12-28T23:59:59Z"))
+})
+afterEach(() => {
+  vi.useRealTimers()
+})
+it.each([
+  ["7d", 7, "2026-12-22"],
+  ["30d", 30, "2026-11-29"],
+  ["90d", 90, "2026-09-30"],
+  ["all", 0, ""],
+])("filters %s and fills an empty calendar", async (range, length, start) => {
+  const { dispatch, summary } = setup()
+  const result = await summary({ workspaceId: "w", range })
+  expect(dispatch).toHaveBeenNthCalledWith(1, "usage.aggregate", {
+    workspaceId: "w",
+    ...(start ? { sinceIso: `${start}T00:00:00.000Z` } : {}),
+  })
+  expect(dispatch).toHaveBeenCalledTimes(length === 7 || length === 30 ? 2 : 1)
+  for (const [, args] of dispatch.mock.calls) expect(args.workspaceId).toBe("w")
+  expect(result.daily).toHaveLength(length)
+  expect(result.heatmap).toHaveLength(84)
+  expect(result.totals).toMatchObject({ cacheHitRate: 0, estimatedCostUsd: 0 })
+})
+it("keeps historical heatmap activity outside the selected range", async () => {
+  const { dispatch, summary } = setup()
+  dispatch.mockResolvedValueOnce(empty).mockResolvedValueOnce({
+    ...empty,
+    byDay: [{ ...zero, date: "2026-11-01", turnCount: 3, inputTokens: 30 }],
+  })
+  const result = await summary({})
+  expect(result.daily).toHaveLength(30)
+  expect(result.heatmap.find((d) => d.date === "2026-11-01")?.turnCount).toBe(3)
+  expect(result.totals.turnCount).toBe(0)
+})
+it("prices each project by its own model mix and sorts all rankings", async () => {
+  const { dispatch, summary } = setup()
+  const agents = ["claude-code", "codex"].map((providerId, i) => ({
+    ...zero,
+    providerId,
+    inputTokens: (i + 1) * 1e6,
+    turnCount: 1,
+    agentName: providerId,
+    agentProfileId: providerId,
+  }))
+  dispatch
+    .mockResolvedValueOnce({
+      ...empty,
+      totals: { ...empty.totals, inputTokens: 3e6, cacheReadTokens: 1e6 },
+      byAgent: agents.map((a, i) => ({ ...a, cacheReadTokens: i * 1e6 })),
+      byWorkspace: agents.map((a) => ({ ...a, workspaceId: a.providerId })),
+      byDay: [{ ...zero, date: "2026-12-26", turnCount: 1 }],
+      topThreads: [{ totalTokens: 1 }, { totalTokens: 4 }],
+    })
+    .mockResolvedValueOnce({ ...empty, byAgent: [agents[0]] })
+    .mockResolvedValueOnce({
+      ...empty,
+      byAgent: [{ ...agents[1], cacheReadTokens: 1e6 }],
+    })
+  const result = await summary({ range: "all" })
+  expect(result.daily.map((d) => d.turnCount)).toEqual([1, 0, 0])
+  expect(result.byWorkspace.map((w) => w.estimatedCostUsd)).toEqual([2.625, 3])
+  expect(result.byAgent[0].providerId).toBe("codex")
+  expect(result.totals).toMatchObject({
+    estimatedCostUsd: 5.625,
+    cacheHitRate: 0.25,
+  })
+  expect(result.topThreads[0].totalTokens).toBe(4)
+  expect(
+    dispatch.mock.calls.slice(1).map(([, args]) => args.workspaceId),
+  ).toEqual(["claude-code", "codex"])
+})
+it("rejects invalid ranges before dispatch", async () => {
+  const { summary, dispatch } = setup()
+  await expect(summary({ range: "1d" })).rejects.toThrow()
+  expect(dispatch).not.toHaveBeenCalled()
+})

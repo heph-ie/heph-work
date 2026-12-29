@@ -586,12 +586,7 @@ const CommandSchemas = [
   cmd("turn.complete", {
     turnId: z.string().min(1),
     completedReply: z.string().optional(),
-    tokenUsage: z
-      .object({
-        inputTokens: z.number().int().min(0),
-        outputTokens: z.number().int().min(0),
-      })
-      .optional(),
+    tokenUsage: TurnSchema.shape.tokenUsage,
     durationMs: z.number().int().min(0).optional(),
     artifactIds: z.array(z.string().min(1)).optional(),
   }),
@@ -1005,7 +1000,12 @@ export class Orchestrator {
         this.deleteThreads(rows.map((row) => String(row.id)))
         this.sql(`DELETE FROM channel_members WHERE channel_id IN
           (SELECT id FROM channels WHERE workspace_id = ?)`).run(workspaceId)
-        for (const table of ["channels", "worktrees", "agent_profiles"]) {
+        for (const table of [
+          "automations",
+          "channels",
+          "worktrees",
+          "agent_profiles",
+        ]) {
           this.sql(`DELETE FROM ${table} WHERE workspace_id = ?`).run(
             workspaceId,
           )
@@ -1407,6 +1407,12 @@ export class Orchestrator {
           ).n,
         )
         if (sessionCount > 0) refs.push("member_sessions")
+        if (
+          this.sql(
+            "SELECT 1 FROM automations WHERE agent_profile_id = ? LIMIT 1",
+          ).get(agent.id)
+        )
+          refs.push("automations")
         if (refs.length > 0) {
           throw new Error(
             `cannot remove agent ${agent.name} because it is referenced by ${refs.join(", ")} — use archive instead`,

@@ -329,10 +329,12 @@ export function createSandboxedHostContext(
   {
     pluginId,
     permissions,
+    additionalRpcMethods,
     hasClient,
   }: {
     pluginId: string
     permissions: ReadonlySet<string>
+    additionalRpcMethods?: ReadonlySet<string>
     hasClient?: boolean
   },
 ): HephHostContext {
@@ -372,6 +374,7 @@ export function createSandboxedHostContext(
           check("import")
         } else if (
           !readOnlyCoreMethods.has(method) &&
+          !additionalRpcMethods?.has(method) &&
           !registeredMethods.has(method)
         ) {
           throw new Error(

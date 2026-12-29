@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
 import type {
   AgentProfile,
@@ -15,6 +16,26 @@ import type {
   TurnEvent,
   Workspace,
   Worktree,
+} from "@heph/protocol"
+import {
+  type Automation,
+  type AutomationCreate,
+  AutomationCreateSchema,
+  type AutomationPatch,
+  AutomationPatchSchema,
+  type AutomationRun,
+  type AutomationRunCreate,
+  AutomationRunCreateSchema,
+  type AutomationRunPatch,
+  AutomationRunPatchSchema,
+  AutomationRunSchema,
+  AutomationSchema,
+  type WorkTodo,
+  type WorkTodoCreate,
+  WorkTodoCreateSchema,
+  type WorkTodoPatch,
+  WorkTodoPatchSchema,
+  WorkTodoSchema,
 } from "@heph/protocol"
 import type { EffectLane, EffectWorkerPool } from "./effect-worker.js"
 import {
@@ -39,6 +60,7 @@ import {
   Orchestrator,
   StatementCache,
 } from "./orchestrator.js"
+import { UsageRepo } from "./usage.js"
 
 type ReadRow = Record<string, unknown>
 
@@ -734,7 +756,7 @@ export class TurnsRepo {
   complete(input: {
     turnId: string
     completedReply?: string
-    tokenUsage?: { inputTokens: number; outputTokens: number }
+    tokenUsage?: Turn["tokenUsage"]
     durationMs?: number
     artifactIds?: string[]
   }): Turn {
@@ -1291,7 +1313,225 @@ export class ContextHandoffsRepo {
   }
 }
 
+// The three flat protocol schemas supply a fixed column list. Requests only
+// supply bound values, and every patch uses the same cached UPDATE statement.
+abstract class AutomationTable<
+  T extends Automation | AutomationRun | WorkTodo,
+> {
+  private readonly fields: [keyof T, string][]
+
+  constructor(
+    protected readonly store: HephStore,
+    private readonly table: "automations" | "automation_runs" | "work_todos",
+    private readonly schema: { shape: object; parse(value: unknown): T },
+  ) {
+    this.fields = (Object.keys(schema.shape) as (keyof T & string)[]).map(
+      (key) => [
+        key,
+        key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
+      ],
+    )
+  }
+
+  protected select(clause: string, ...params: (string | number)[]): T[] {
+    return this.store
+      .sql(`SELECT * FROM ${this.table} ${clause}`)
+      .all(...params)
+      .map((row) => {
+        const value: ReadRow = {}
+        for (const [key, column] of this.fields) {
+          if (row[column] !== null)
+            value[String(key)] =
+              column === "enabled" ? row[column] === 1 : row[column]
+        }
+        return this.schema.parse(value)
+      })
+  }
+
+  get(id: string): T | undefined {
+    return this.select("WHERE id = ?", id)[0]
+  }
+
+  protected remove(id: string): boolean {
+    return (
+      this.store.sql(`DELETE FROM ${this.table} WHERE id = ?`).run(id)
+        .changes === 1
+    )
+  }
+
+  protected save(values: object, id?: string): T {
+    const write = () => {
+      const previous = id === undefined ? undefined : this.get(id)
+      if (id !== undefined && !previous)
+        throw new Error(`${this.table} not found: ${id}`)
+      const data: ReadRow = { ...previous, id: id ?? randomUUID() }
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null) delete data[key]
+        else if (value !== undefined) data[key] = value
+      }
+      const now = new Date().toISOString()
+      if (this.table === "automation_runs") data.startedAt ??= now
+      else {
+        data.createdAt ??= now
+        data.updatedAt = now
+      }
+      const entity = this.schema.parse(data)
+      this.checkReferences(entity)
+      const columns = this.fields.map(([, column]) => column)
+      const params = this.fields.map(([key]) => {
+        const value: unknown = entity[key]
+        if (value === undefined) return null
+        return typeof value === "boolean" ? Number(value) : String(value)
+      })
+      if (previous) {
+        const set = columns.map((column) => `${column} = ?`).join(", ")
+        this.store
+          .sql(`UPDATE ${this.table} SET ${set} WHERE id = ?`)
+          .run(...params, previous.id)
+      } else {
+        const slots = columns.map(() => "?").join(", ")
+        this.store
+          .sql(
+            `INSERT INTO ${this.table} (${columns.join(", ")}) VALUES (${slots})`,
+          )
+          .run(...params)
+      }
+      return entity
+    }
+    return this.store.db.isTransaction
+      ? write()
+      : this.store.orchestrator.transaction(() => ({ entity: write() })).entity
+  }
+
+  private checkReferences(entity: Automation | AutomationRun | WorkTodo) {
+    const { workspaceId } = entity
+    const refs = [
+      ["agent_profiles", "agentProfileId" in entity && entity.agentProfileId],
+      ["channels", "channelId" in entity && entity.channelId],
+      ["worktrees", "worktreeId" in entity && entity.worktreeId],
+    ] as const
+    for (const [table, id] of refs) {
+      if (
+        id &&
+        !this.store
+          .sql(`SELECT 1 FROM ${table} WHERE id = ? AND workspace_id = ?`)
+          .get(id, workspaceId)
+      )
+        throw new Error(`Invalid foreign key: ${table} outside workspace`)
+    }
+    if ("threadId" in entity && entity.threadId) {
+      const row = this.store
+        .sql("SELECT channel_id FROM threads WHERE id = ? AND workspace_id = ?")
+        .get(entity.threadId, workspaceId)
+      if (!row || (entity.channelId && entity.channelId !== row.channel_id))
+        throw new Error(
+          "Invalid foreign key: thread outside workspace or channel",
+        )
+    }
+  }
+}
+
+export class AutomationsRepo extends AutomationTable<Automation> {
+  constructor(store: HephStore) {
+    super(store, "automations", AutomationSchema)
+  }
+  list(workspaceId?: string) {
+    return workspaceId === undefined
+      ? this.select("ORDER BY created_at, rowid")
+      : this.select(
+          "WHERE workspace_id = ? ORDER BY created_at, rowid",
+          workspaceId,
+        )
+  }
+  create(input: AutomationCreate) {
+    return this.save(AutomationCreateSchema.parse(input))
+  }
+  update(id: string, patch: AutomationPatch) {
+    return this.save(AutomationPatchSchema.parse(patch), id)
+  }
+  delete(id: string) {
+    return this.remove(id)
+  }
+}
+
+export class AutomationRunsRepo extends AutomationTable<AutomationRun> {
+  constructor(store: HephStore) {
+    super(store, "automation_runs", AutomationRunSchema)
+  }
+  listByAutomation(automationId: string, limit?: number) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+      throw new Error("Expected a positive integer limit")
+    return this.select(
+      "WHERE automation_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?",
+      automationId,
+      limit ?? -1,
+    )
+  }
+  listActive() {
+    return this.select(
+      "WHERE status IN ('queued', 'running') ORDER BY started_at, rowid",
+    )
+  }
+  create(input: AutomationRunCreate) {
+    return this.save(AutomationRunCreateSchema.parse(input))
+  }
+  update(id: string, patch: AutomationRunPatch) {
+    return this.save(AutomationRunPatchSchema.parse(patch), id)
+  }
+  findRunningByThread(threadId: string): AutomationRun | undefined {
+    return this.select(
+      "WHERE thread_id = ? AND status = 'running' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+      threadId,
+    )[0]
+  }
+}
+
+export class TodosRepo extends AutomationTable<WorkTodo> {
+  constructor(store: HephStore) {
+    super(store, "work_todos", WorkTodoSchema)
+  }
+  list({
+    workspaceId,
+    status,
+  }: {
+    workspaceId?: string
+    status?: WorkTodo["status"]
+  } = {}) {
+    const conditions: string[] = []
+    const params: string[] = []
+    if (workspaceId !== undefined) {
+      conditions.push("workspace_id = ?")
+      params.push(workspaceId)
+    }
+    if (status !== undefined) {
+      conditions.push("status = ?")
+      params.push(status)
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""
+    return this.select(`${where} ORDER BY created_at, rowid`, ...params)
+  }
+  create(input: WorkTodoCreate) {
+    return this.save(WorkTodoCreateSchema.parse(input))
+  }
+  update(id: string, patch: WorkTodoPatch) {
+    return this.save(WorkTodoPatchSchema.parse(patch), id)
+  }
+  delete(id: string) {
+    return this.remove(id)
+  }
+  findRunningByThread(threadId: string): WorkTodo | undefined {
+    return this.select(
+      "WHERE thread_id = ? AND status = 'running' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+      threadId,
+    )[0]
+  }
+}
+
 export class HephStore {
+  readonly automations: AutomationsRepo
+  readonly automationRuns: AutomationRunsRepo
+  readonly todos: TodosRepo
+  readonly usage: UsageRepo
   readonly db: DatabaseSync
   readonly events: EventHub
   readonly orchestrator: Orchestrator
@@ -1326,6 +1566,10 @@ export class HephStore {
     this.events = new EventHub()
     this.orchestrator = new Orchestrator(db, this.events, options)
     this.outbox = new OutboxRepo(this.orchestrator)
+    this.automations = new AutomationsRepo(this)
+    this.automationRuns = new AutomationRunsRepo(this)
+    this.todos = new TodosRepo(this)
+    this.usage = new UsageRepo(this)
     this.workspaces = new WorkspacesRepo(this)
     this.agentTemplates = new AgentTemplatesRepo(this)
     this.agents = new AgentsRepo(this)

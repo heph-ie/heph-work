@@ -1331,7 +1331,7 @@ bin="$3/node_modules/.bin"
         '            content: { type: "text", text: "first-turn" },',
         "          },",
         "        })",
-        '        respond(msg.id, { stopReason: "end_turn", usage: { inputTokens: 12.4, outputTokens: 34.6 } })',
+        '        respond(msg.id, { stopReason: "end_turn", usage: { inputTokens: 12.4, outputTokens: 34.6, cachedReadTokens: 5, cachedWriteTokens: 0, totalTokens: 47 } })',
         "      } else {",
         '        notify("session/update", {',
         "          sessionId,",
@@ -1340,7 +1340,7 @@ bin="$3/node_modules/.bin"
         '            content: { type: "text", text: "second-turn" },',
         "          },",
         "        })",
-        '        respond(msg.id, { stopReason: "end_turn", usage: { input_tokens: 56, output_tokens: 78 } })',
+        '        respond(msg.id, { stopReason: "end_turn", usage: { input_tokens: 56, output_tokens: 78, cache_read_tokens: 12, cache_write_tokens: 3, model_id: "reported-model" } })',
         "      }",
         "      break",
         "    }",
@@ -1445,7 +1445,14 @@ bin="$3/node_modules/.bin"
       onEvent: (ev) => events1.push(ev),
     })
     expect(result1.text).toBe("first-turn")
-    expect(result1.tokenUsage).toEqual({ inputTokens: 12, outputTokens: 35 })
+    expect(result1.tokenUsage).toEqual({
+      inputTokens: 12,
+      outputTokens: 35,
+      cacheReadTokens: 5,
+      cacheWriteTokens: 0,
+      totalTokens: 47,
+      modelId: "claude-haiku",
+    })
     expect(events1.every((ev) => ev.kind === "text_delta")).toBe(true)
 
     const afterTurn1 = await svc.getSessionMeta({
@@ -1465,7 +1472,13 @@ bin="$3/node_modules/.bin"
       blocks: [{ type: "text", text: "two" }],
     })
     expect(result2.text).toBe("second-turn")
-    expect(result2.tokenUsage).toEqual({ inputTokens: 56, outputTokens: 78 })
+    expect(result2.tokenUsage).toEqual({
+      inputTokens: 56,
+      outputTokens: 78,
+      cacheReadTokens: 12,
+      cacheWriteTokens: 3,
+      modelId: "reported-model",
+    })
     await svc.dispose()
   })
 

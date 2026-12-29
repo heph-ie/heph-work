@@ -699,21 +699,74 @@ function cloneSessionMeta(meta: AcpSessionMeta): AcpSessionMeta {
 }
 
 function extractTokenUsage(
-  raw: unknown,
-): { inputTokens: number; outputTokens: number } | undefined {
+  response: unknown,
+  session: AcpSessionMeta,
+): PromptResult["tokenUsage"] {
+  if (!isRecord(response)) return undefined
+  const responseMeta = isRecord(response._meta) ? response._meta : undefined
+  const raw = response.usage ?? responseMeta?.usage
   if (!isRecord(raw)) return undefined
-  const rawIn =
-    typeof raw.inputTokens === "number" ? raw.inputTokens : raw.input_tokens
-  const rawOut =
-    typeof raw.outputTokens === "number" ? raw.outputTokens : raw.output_tokens
-  const hasIn =
-    typeof rawIn === "number" && Number.isFinite(rawIn) && rawIn >= 0
-  const hasOut =
-    typeof rawOut === "number" && Number.isFinite(rawOut) && rawOut >= 0
-  if (!hasIn && !hasOut) return undefined
+  function count(...values: unknown[]) {
+    for (const value of values) {
+      if (
+        typeof value === "number" &&
+        value >= 0 &&
+        Number.isSafeInteger(Math.round(value))
+      )
+        return Math.round(value)
+    }
+    return undefined
+  }
+  const inputTokens = count(raw.inputTokens, raw.input_tokens)
+  const outputTokens = count(raw.outputTokens, raw.output_tokens)
+  const totalTokens = count(raw.totalTokens, raw.total_tokens)
+  const metadata = isRecord(raw._meta) ? raw._meta : undefined
+  const cacheReadTokens = count(
+    raw.cachedReadTokens,
+    raw.cacheReadTokens,
+    raw.cache_read_tokens,
+    raw.cache_read_input_tokens,
+    metadata?.cacheReadTokens,
+  )
+  const cacheWriteTokens = count(
+    raw.cachedWriteTokens,
+    raw.cacheWriteTokens,
+    raw.cache_write_tokens,
+    raw.cache_creation_input_tokens,
+    metadata?.cacheWriteTokens,
+  )
+  if (
+    [
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+    ].every((value) => value === undefined)
+  )
+    return undefined
+  const modelId = [
+    raw.modelId,
+    raw.model_id,
+    raw.model,
+    metadata?.modelId,
+    response.modelId,
+    responseMeta?.modelId,
+    session.models?.currentModelId,
+    session.configOptions.find(
+      (opt) => opt.category === "model" || opt.id === "model",
+    )?.currentValue,
+  ].find(
+    (value): value is string =>
+      typeof value === "string" && value.trim().length > 0,
+  )
   return {
-    inputTokens: hasIn ? Math.max(0, Math.round(rawIn)) : 0,
-    outputTokens: hasOut ? Math.max(0, Math.round(rawOut)) : 0,
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(modelId ? { modelId } : {}),
   }
 }
 
@@ -1260,7 +1313,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     // surfaces the error to the caller.
     promptPromise.catch(() => {})
     let stopReason = "end_turn"
-    let tokenUsage: { inputTokens: number; outputTokens: number } | undefined
+    let tokenUsage: PromptResult["tokenUsage"]
     try {
       let rejectForceCancel: ((err: Error) => void) | undefined
       const forceCancelled = new Promise<never>((_resolve, reject) => {
@@ -1299,9 +1352,9 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       const response = (await Promise.race([
         promptPromise,
         forceCancelled,
-      ])) as { stopReason?: string; usage?: unknown }
+      ])) as { stopReason?: string }
       if (response?.stopReason) stopReason = response.stopReason
-      tokenUsage = extractTokenUsage(response?.usage)
+      tokenUsage = extractTokenUsage(response, this.sessionMeta)
     } catch (error) {
       // Mark the session dead so the sweeper reaps it immediately: the
       // SDK aborts the connection signal on wire death (its own

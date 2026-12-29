@@ -15,3 +15,7 @@ plugins:
     enabled: true
   heph.session-import:
     enabled: true
+  heph.automations:
+    enabled: true
+  heph.usage:
+    enabled: true

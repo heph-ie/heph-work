@@ -1025,7 +1025,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 6,
+        user_version: 7,
       })
       expect(store.db.prepare("PRAGMA foreign_keys").get()).toEqual({
         foreign_keys: 1,
@@ -1730,7 +1730,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 6,
+        user_version: 7,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agentTemplates.get("tpl_v2")?.permissionPolicy).toBe(
@@ -2533,4 +2533,327 @@ it("validates and pages structured notices with committed event sequences", () =
     store.db.prepare("SELECT MAX(seq) AS seq FROM domain_events").get()?.seq,
   ).toBe(events.at(-1)?.seq)
   store.db.close()
+})
+
+describe("usage.aggregate", () => {
+  it("preserves reported totals and cache counters, grouping by model and UTC day", () => {
+    const { store, ws, ag, ch } = setup()
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const session = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+    })
+    const metadata = {
+      inputTokens: 10,
+      outputTokens: 3,
+      totalTokens: 17,
+      cacheReadTokens: 5,
+      cacheWriteTokens: 4,
+      modelId: "alpha",
+    }
+    const dates = ["2026-01-01T23:59:59.000Z", "2026-01-02T00:00:00.000Z"]
+    for (const [index, createdAt] of dates.entries()) {
+      const turn = store.turns.start({
+        threadId: thread.id,
+        memberSessionId: session.id,
+      })
+      const tokenUsage =
+        index === 0 ? metadata : { inputTokens: 4, outputTokens: 1 }
+      expect(
+        store.turns.complete({ turnId: turn.id, tokenUsage, durationMs: 42 })
+          .tokenUsage,
+      ).toEqual(tokenUsage)
+      store.db
+        .prepare("UPDATE turns SET created_at = ? WHERE id = ?")
+        .run(createdAt, turn.id)
+    }
+    const counts = {
+      inputTokens: 14,
+      outputTokens: 4,
+      cacheReadTokens: 5,
+      cacheWriteTokens: 4,
+      turnCount: 2,
+    }
+    const result = store.usage.aggregate({})
+    expect(result.totals).toEqual({
+      ...counts,
+      totalTokens: 22,
+      durationMs: 84,
+    })
+    expect(result.byDay).toMatchObject([
+      { date: "2026-01-01", inputTokens: 10, cacheReadTokens: 5 },
+      { date: "2026-01-02", inputTokens: 4, cacheReadTokens: 0 },
+    ])
+    expect(result.byWorkspace).toEqual([
+      { ...counts, workspaceId: ws.id, workspaceName: ws.name },
+    ])
+    expect(result.byAgent).toMatchObject([
+      { agentProfileId: ag.id, inputTokens: 4 },
+      {
+        agentName: ag.name,
+        providerId: ag.providerId,
+        modelId: "alpha",
+        inputTokens: 10,
+      },
+    ])
+    expect(result.topThreads).toEqual([
+      {
+        threadId: thread.id,
+        channelId: ch.id,
+        workspaceId: ws.id,
+        workspaceName: ws.name,
+        title: ch.name,
+        lastActivityAt: dates[1],
+        turnCount: 2,
+        inputTokens: 14,
+        outputTokens: 4,
+        totalTokens: 22,
+      },
+    ])
+    expect(
+      store.usage.aggregate({
+        workspaceId: ws.id,
+        sinceIso: "2026-01-02T01:00:00+01:00",
+      }).totals,
+    ).toMatchObject({ turnCount: 1, totalTokens: 5 })
+    expect(store.usage.aggregate({ workspaceId: "other" })).toEqual({
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        turnCount: 0,
+        durationMs: 0,
+      },
+      byDay: [],
+      byWorkspace: [],
+      byAgent: [],
+      topThreads: [],
+    })
+    store.db.close()
+  })
+
+  it("counts activity despite invalid metadata and ranks only the 20 busiest threads", () => {
+    const { store, ws, ag, ch } = setup()
+    const invalid = [
+      null,
+      "{",
+      "null",
+      '{"inputTokens":"7","outputTokens":-1,"modelId":42}',
+    ]
+    for (let i = 0; i < 25; i++) {
+      const thread = store.threads.create({
+        workspaceId: ws.id,
+        channelId: ch.id,
+        title: String(i),
+      })
+      const session = store.memberSessions.upsert({
+        threadId: thread.id,
+        agentProfileId: ag.id,
+      })
+      const turn = store.turns.start({
+        threadId: thread.id,
+        memberSessionId: session.id,
+      })
+      store.db
+        .prepare("UPDATE turns SET token_usage = ? WHERE id = ?")
+        .run(
+          i < invalid.length
+            ? invalid[i]
+            : JSON.stringify({ inputTokens: i, outputTokens: 0 }),
+          turn.id,
+        )
+    }
+    const result = store.usage.aggregate({})
+    expect(result.totals).toMatchObject({
+      turnCount: 25,
+      totalTokens: 294,
+      durationMs: 0,
+    })
+    expect(result.topThreads.map((row) => row.title)).toEqual(
+      Array.from({ length: 20 }, (_, i) => String(24 - i)),
+    )
+    store.db.close()
+  })
+})
+
+describe("v7 automation persistence", () => {
+  function fixture() {
+    const { store, ws, ag, ch } = setup()
+    const common = {
+      workspaceId: ws.id,
+      agentProfileId: ag.id,
+      prompt: "review",
+      isolation: "worktree",
+    } as const
+    const input = {
+      ...common,
+      name: "nightly",
+      enabled: true,
+      scheduleKind: "cron",
+      cronExpr: "0 0 * * *",
+      timezone: "UTC",
+      precheckCmd: "test -f README.md",
+    } as const
+    const automation = store.automations.create(input)
+    const run = {
+      automationId: automation.id,
+      workspaceId: ws.id,
+      status: "queued",
+      trigger: "schedule",
+    } as const
+    const todo = {
+      ...common,
+      title: "check docs",
+      priority: "high",
+      status: "backlog",
+      sourceRef: "issue/1",
+    } as const
+    return { store, ws, ch, input, automation, run, todo }
+  }
+
+  it("round trips schedules, clears optional fields and cascades run history", () => {
+    const { store, ws, ch, automation, run } = fixture()
+    expect(store.automations.list()).toEqual([automation])
+    expect(store.automations.list("other")).toEqual([])
+    const edited = store.automations.update(automation.id, {
+      enabled: false,
+      precheckCmd: null,
+    })
+    expect(edited.enabled).toBe(false)
+    expect(edited.precheckCmd).toBeUndefined()
+    expect(store.automations.get(automation.id)).toEqual(edited)
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const queued = store.automationRuns.create(run)
+    expect(store.automationRuns.listActive()).toEqual([queued])
+    const running = store.automationRuns.update(queued.id, {
+      status: "running",
+      channelId: ch.id,
+      threadId: thread.id,
+    })
+    expect(store.automationRuns.findRunningByThread(thread.id)).toEqual(running)
+    const finished = store.automationRuns.update(queued.id, {
+      status: "failed",
+      error: "aborted",
+      finishedAt: new Date().toISOString(),
+    })
+    expect(store.automationRuns.findRunningByThread(thread.id)).toBeUndefined()
+    expect(store.automationRuns.listActive()).toEqual([])
+    const next = store.automationRuns.create({ ...run, trigger: "manual" })
+    expect(store.automationRuns.listByAutomation(automation.id)).toEqual([
+      next,
+      finished,
+    ])
+    expect(store.automationRuns.listByAutomation(automation.id, 1)).toEqual([
+      next,
+    ])
+    expect(store.automations.delete(automation.id)).toBe(true)
+    expect(store.automations.get(automation.id)).toBeUndefined()
+    expect(store.automationRuns.get(next.id)).toBeUndefined()
+    expect(store.automationRuns.listByAutomation(automation.id)).toEqual([])
+  })
+
+  it("filters to-dos and detaches deleted threads before workspace deletion", () => {
+    const { store, ws, ch, automation, run, todo } = fixture()
+    const backlog = store.todos.create(todo)
+    expect(store.todos.list({ workspaceId: ws.id, status: "backlog" })).toEqual(
+      [backlog],
+    )
+    expect(store.todos.list({ workspaceId: "other" })).toEqual([])
+    expect(store.todos.delete(backlog.id)).toBe(true)
+    expect(store.todos.get(backlog.id)).toBeUndefined()
+    store.threads.create({ workspaceId: ws.id, channelId: ch.id })
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const links = {
+      threadId: thread.id,
+      channelId: ch.id,
+      status: "running",
+    } as const
+    const active = store.automationRuns.create({ ...run, ...links })
+    const task = store.todos.create({ ...todo, ...links })
+    expect(store.todos.findRunningByThread(thread.id)).toEqual(task)
+    const done = store.todos.update(task.id, {
+      status: "done",
+      completedAt: new Date().toISOString(),
+      sourceRef: null,
+    })
+    expect(store.todos.list({ status: "done" })).toEqual([done])
+    expect(store.todos.findRunningByThread(thread.id)).toBeUndefined()
+    store.threads.delete(thread.id)
+    expect(store.todos.get(task.id)?.threadId).toBeUndefined()
+    expect(store.automationRuns.get(active.id)?.threadId).toBeUndefined()
+    store.workspaces.delete(ws.id)
+    expect(store.automations.get(automation.id)).toBeUndefined()
+    expect(store.automationRuns.get(active.id)).toBeUndefined()
+    expect(store.todos.list()).toEqual([])
+    expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
+  })
+
+  it("protects required agents but clears optional todo assignments", () => {
+    const { store, ws, automation, todo } = fixture()
+    const agent = store.agents.create({
+      workspaceId: ws.id,
+      name: "runner",
+      providerId: "codex",
+    })
+    store.automations.update(automation.id, { agentProfileId: agent.id })
+    const task = store.todos.create({ ...todo, agentProfileId: agent.id })
+    expect(() => store.agents.remove(agent.id)).toThrow(
+      /referenced by automations/,
+    )
+    store.automations.delete(automation.id)
+    store.agents.remove(agent.id)
+    expect(store.todos.get(task.id)).toEqual({
+      ...task,
+      agentProfileId: undefined,
+    })
+  })
+
+  it("rejects broken and cross-workspace references and rolls back batches", () => {
+    const { store, input, run, todo, automation } = fixture()
+    const other = store.workspaces.create({
+      name: "other",
+      rootPath: "/tmp/other",
+    })
+    expect(() =>
+      store.automations.create({ ...input, workspaceId: other.id }),
+    ).toThrow(/foreign key/i)
+    expect(() =>
+      store.automationRuns.create({ ...run, workspaceId: other.id }),
+    ).toThrow(/foreign key/i)
+    expect(() =>
+      store.automationRuns.create({ ...run, automationId: "missing" }),
+    ).toThrow(/foreign key/i)
+    for (const field of [
+      "channelId",
+      "threadId",
+      "agentProfileId",
+      "worktreeId",
+    ]) {
+      expect(() => store.todos.create({ ...todo, [field]: "missing" })).toThrow(
+        /foreign key/i,
+      )
+    }
+    expect(() =>
+      store.orchestrator.transaction(() => {
+        store.automations.update(automation.id, { enabled: false })
+        store.automationRuns.create(run)
+        store.todos.create(todo)
+        throw new Error("rollback")
+      }),
+    ).toThrow("rollback")
+    expect(store.automations.get(automation.id)).toEqual(automation)
+    expect(store.automationRuns.listActive()).toEqual([])
+    expect(store.todos.list()).toEqual([])
+  })
 })

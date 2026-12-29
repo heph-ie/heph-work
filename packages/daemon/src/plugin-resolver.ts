@@ -202,6 +202,45 @@ function withClient(
   }
 }
 
+// A manifest ID alone cannot grant access to another plugin's persistence.
+function persistenceMethods(
+  manifest: HephPluginManifest,
+  root: string,
+  workspaceDir: string,
+): ReadonlySet<string> | undefined {
+  if (!manifest.permissions?.includes("rpc")) return
+  if (manifest.id !== "heph.automations" && manifest.id !== "heph.usage") return
+  if (
+    !existsSync(workspaceDir) ||
+    root !==
+      path.join(realpathSync(workspaceDir), manifest.id.slice("heph.".length))
+  )
+    return
+  if (manifest.id === "heph.usage") return new Set(["usage.aggregate"])
+  return new Set([
+    "channel.create",
+    "thread.create",
+    "worktree.create",
+    "channels.postHumanMessage",
+    "turn.listByThread",
+    "automations.store.list",
+    "automations.store.get",
+    "automations.store.create",
+    "automations.store.update",
+    "automations.store.delete",
+    "automations.store.listRuns",
+    "automations.store.createRun",
+    "automations.store.updateRun",
+    "automations.store.findRunningByThread",
+    "todos.store.list",
+    "todos.store.get",
+    "todos.store.create",
+    "todos.store.update",
+    "todos.store.delete",
+    "todos.store.findRunningByThread",
+  ])
+}
+
 export async function resolvePluginComponent(
   pluginId: string,
   opts: PluginResolverOptions,
@@ -251,6 +290,11 @@ export async function resolvePluginComponent(
   const options = {
     pluginId,
     permissions: new Set(manifest.permissions ?? []),
+    additionalRpcMethods: persistenceMethods(
+      manifest,
+      root,
+      opts.workspaceDir ?? workspacePluginsDir(),
+    ),
     hasClient: Boolean(client),
   }
   const plugin = host as HephHostPlugin | undefined

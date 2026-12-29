@@ -44,10 +44,18 @@ import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
   type AgentAvatar,
   AgentAvatarSchema,
+  AutomationCreateSchema,
+  AutomationPatchSchema,
+  AutomationRunCreateSchema,
+  AutomationRunPatchSchema,
   type HostToolsPolicy,
   HostToolsPolicySchema,
   type PermissionPolicy,
   PermissionPolicySchema,
+  UsageAggregateInputSchema,
+  WorkTodoCreateSchema,
+  WorkTodoPatchSchema,
+  WorkTodoStatusSchema,
 } from "@heph/protocol"
 import {
   type EffectHandler,
@@ -132,6 +140,103 @@ const corePluginMetadata = new Map([
     },
   ],
 ])
+
+function registerPersistenceRpc(ctx: HostContext, store: HephStore) {
+  function register<T>(
+    method: string,
+    inputSchema: z.ZodType<T>,
+    handle: (input: T) => unknown,
+  ) {
+    // RpcRegistryService dispatches the parsed output of inputSchema.
+    ctx.rpc.register({
+      method,
+      inputSchema,
+      handler: (input) => handle(input as T),
+    })
+  }
+
+  const id = z.string().trim().min(1)
+  const byId = z.strictObject({ id })
+  const byThread = z.strictObject({ threadId: id })
+  const byWorkspace = z.strictObject({ workspaceId: id.optional() })
+
+  register("usage.aggregate", UsageAggregateInputSchema.default({}), (input) =>
+    store.usage.aggregate(input),
+  )
+  register(
+    "automations.store.list",
+    byWorkspace.default({}),
+    ({ workspaceId }) => store.automations.list(workspaceId),
+  )
+  register(
+    "automations.store.get",
+    byId,
+    ({ id }) => store.automations.get(id) ?? null,
+  )
+  register("automations.store.create", AutomationCreateSchema, (input) =>
+    store.automations.create(input),
+  )
+  register(
+    "automations.store.update",
+    byId.extend({ patch: AutomationPatchSchema }),
+    ({ id, patch }) => store.automations.update(id, patch),
+  )
+  register("automations.store.delete", byId, ({ id }) =>
+    store.automations.delete(id),
+  )
+  register(
+    "automations.store.listRuns",
+    z.union([
+      z.strictObject({
+        automationId: id,
+        limit: z.int().positive().optional(),
+      }),
+      z.strictObject({ active: z.literal(true) }),
+    ]),
+    (input) =>
+      "active" in input
+        ? store.automationRuns.listActive()
+        : store.automationRuns.listByAutomation(
+            input.automationId,
+            input.limit,
+          ),
+  )
+  register("automations.store.createRun", AutomationRunCreateSchema, (input) =>
+    store.automationRuns.create(input),
+  )
+  register(
+    "automations.store.updateRun",
+    byId.extend({ patch: AutomationRunPatchSchema }),
+    ({ id, patch }) => store.automationRuns.update(id, patch),
+  )
+  register(
+    "automations.store.findRunningByThread",
+    byThread,
+    ({ threadId }) =>
+      store.automationRuns.findRunningByThread(threadId) ?? null,
+  )
+
+  register(
+    "todos.store.list",
+    byWorkspace.extend({ status: WorkTodoStatusSchema.optional() }).default({}),
+    (input) => store.todos.list(input),
+  )
+  register("todos.store.get", byId, ({ id }) => store.todos.get(id) ?? null)
+  register("todos.store.create", WorkTodoCreateSchema, (input) =>
+    store.todos.create(input),
+  )
+  register(
+    "todos.store.update",
+    byId.extend({ patch: WorkTodoPatchSchema }),
+    ({ id, patch }) => store.todos.update(id, patch),
+  )
+  register("todos.store.delete", byId, ({ id }) => store.todos.delete(id))
+  register(
+    "todos.store.findRunningByThread",
+    byThread,
+    ({ threadId }) => store.todos.findRunningByThread(threadId) ?? null,
+  )
+}
 
 function registerPluginManagement(
   ctx: HostContext,
@@ -1317,6 +1422,7 @@ async function bootDaemon(
     handler: async () => ctx.clientPlugins.list(),
   })
   const hub = new WsHub(logger)
+  registerPersistenceRpc(ctx, store)
   registerPluginManagement(ctx, opts, logger, hub, daemonInstanceId)
   ctx.rpc.register({
     method: "commands.list",

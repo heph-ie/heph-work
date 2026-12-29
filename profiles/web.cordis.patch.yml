@@ -11,3 +11,7 @@ plugins:
     enabled: true
   heph.files:
     enabled: true
+  heph.automations:
+    enabled: true
+  heph.usage:
+    enabled: true

@@ -249,6 +249,10 @@ export const TurnSchema = z.object({
     .object({
       inputTokens: z.number().int().min(0),
       outputTokens: z.number().int().min(0),
+      totalTokens: z.int().nonnegative().optional(),
+      cacheReadTokens: z.int().nonnegative().optional(),
+      cacheWriteTokens: z.int().nonnegative().optional(),
+      modelId: z.string().min(1).optional(),
     })
     .optional(),
   durationMs: z.number().int().min(0).optional(),

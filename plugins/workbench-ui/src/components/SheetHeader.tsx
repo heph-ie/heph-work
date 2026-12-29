@@ -45,7 +45,19 @@ export function SheetHeader({
 
   const pendingGates = gates.filter((gate) => gate.status === "pending")
   const topbarPills = useUiSlots(ui, "topbarPill")
-  const mainViews = useUiSlots(ui, "mainView")
+  const sidebarItems = useUiSlots(ui, "sidebarItem")
+  const sidebarMainViewIds = useMemo(
+    () =>
+      new Set(
+        sidebarItems
+          .map((item) => item.mainViewId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    [sidebarItems],
+  )
+  const mainViews = useUiSlots(ui, "mainView").filter(
+    (view) => !sidebarMainViewIds.has(view.id),
+  )
   const unconfigured = daemon.endpoint === null || daemon.state === "idle"
   const offline = daemon.state === "auth_failed" || daemon.state === "offline"
   const isThreadRoute = route?.kind === "channel"

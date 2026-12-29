@@ -5,6 +5,10 @@ import {
   AgentProfileSchema,
   AgentTemplateSchema,
   ArtifactRefSchema,
+  AutomationPatchSchema,
+  AutomationRunPatchSchema,
+  AutomationRunSchema,
+  AutomationSchema,
   ChannelSchema,
   ContextHandoffDeliveryStatusSchema,
   ContextHandoffSchema,
@@ -35,6 +39,10 @@ import {
   ThreadSchema,
   TurnEventSchema,
   TurnSchema,
+  UsageAggregateInputSchema,
+  UsageAggregateResultSchema,
+  WorkTodoPatchSchema,
+  WorkTodoSchema,
   WorktreeSchema,
 } from "./index.js"
 
@@ -1210,4 +1218,159 @@ it("bounds project actions and validates hook policy and icons", () => {
     { worktree: { setup: "  " } },
   ])
     expect(ProjectConfigSchema.safeParse(config).success).toBe(false)
+})
+
+describe("automation and unattended work contracts", () => {
+  const base = {
+    id: "a",
+    workspaceId: agent.workspaceId,
+    agentProfileId: agent.id,
+    createdAt: now,
+    updatedAt: now,
+    prompt: "Review changes",
+    isolation: "worktree",
+  }
+  it("requires a valid schedule kind, isolation and agent for automations", () => {
+    const automation = {
+      ...base,
+      name: "Review",
+      scheduleKind: "cron",
+      cronExpr: "0 0 * * *",
+      timezone: "UTC",
+      enabled: true,
+      lastStatus: "skipped_precheck",
+      nextRunAt: now,
+    }
+    expect(AutomationSchema.parse(automation)).toEqual(automation)
+    for (const patch of [
+      { scheduleKind: "hourly" },
+      { isolation: "branch" },
+      { agentProfileId: undefined },
+      { nextRunAt: "today" },
+    ]) {
+      expect(
+        AutomationSchema.safeParse({ ...automation, ...patch }).success,
+      ).toBe(false)
+    }
+  })
+  it("validates run triggers and separates run and todo states", () => {
+    const run = {
+      id: "r",
+      workspaceId: base.workspaceId,
+      automationId: base.id,
+      status: "skipped_precheck",
+      trigger: "schedule",
+      startedAt: now,
+    }
+    expect(AutomationRunSchema.parse(run)).toEqual(run)
+    expect(
+      AutomationRunSchema.safeParse({ ...run, trigger: "cron" }).success,
+    ).toBe(false)
+    expect(
+      AutomationRunSchema.safeParse({ ...run, status: "review" }).success,
+    ).toBe(false)
+    const todo = {
+      ...base,
+      title: "Review",
+      status: "review",
+      priority: "normal",
+    }
+    expect(WorkTodoSchema.parse(todo)).toEqual(todo)
+    expect(
+      WorkTodoSchema.safeParse({ ...todo, status: "skipped_precheck" }).success,
+    ).toBe(false)
+    expect(
+      WorkTodoSchema.safeParse({ ...todo, priority: "urgent" }).success,
+    ).toBe(false)
+  })
+  it("allows clearing optional references and rejects changes to identity", () => {
+    expect(AutomationPatchSchema.parse({ cronExpr: null })).toEqual({
+      cronExpr: null,
+    })
+    expect(AutomationRunPatchSchema.parse({ error: null })).toEqual({
+      error: null,
+    })
+    expect(WorkTodoPatchSchema.parse({ threadId: null })).toEqual({
+      threadId: null,
+    })
+    for (const schema of [
+      AutomationPatchSchema,
+      AutomationRunPatchSchema,
+      WorkTodoPatchSchema,
+    ]) {
+      expect(schema.safeParse({ workspaceId: "other" }).success).toBe(false)
+      expect(schema.safeParse({ id: "other" }).success).toBe(false)
+    }
+  })
+})
+
+describe("token accounting", () => {
+  it("preserves optional model, total and cache counters and rejects invalid counts", () => {
+    const usage = {
+      inputTokens: 20,
+      outputTokens: 10,
+      totalTokens: 30,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 2,
+      modelId: "model",
+    }
+    const schema = TurnSchema.shape.tokenUsage
+    expect(schema.parse(usage)).toEqual(usage)
+    for (const patch of [
+      { cacheReadTokens: -1 },
+      { cacheWriteTokens: 1.1 },
+      { modelId: "" },
+    ]) {
+      expect(schema.safeParse({ ...usage, ...patch }).success).toBe(false)
+    }
+  })
+  it("validates filters, day keys, totals and thread limit", () => {
+    expect(
+      UsageAggregateInputSchema.safeParse({ sinceIso: "yesterday" }).success,
+    ).toBe(false)
+    const row = {
+      inputTokens: 20,
+      outputTokens: 10,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 2,
+      turnCount: 1,
+    }
+    const thread = {
+      threadId: "t",
+      channelId: "c",
+      workspaceId: "w",
+      workspaceName: "project",
+      title: "thread",
+      inputTokens: 20,
+      outputTokens: 10,
+      totalTokens: 30,
+      turnCount: 1,
+      lastActivityAt: now,
+    }
+    const result = {
+      totals: { ...row, totalTokens: 30, durationMs: 50 },
+      byDay: [{ ...row, date: "2026-12-24" }],
+      byWorkspace: [{ ...row, workspaceId: "w", workspaceName: "project" }],
+      byAgent: [
+        {
+          ...row,
+          agentProfileId: agent.id,
+          agentName: agent.name,
+          providerId: agent.providerId,
+          modelId: "model",
+        },
+      ],
+      topThreads: [thread],
+    }
+    expect(UsageAggregateResultSchema.parse(result)).toEqual(result)
+    for (const patch of [
+      { totals: { ...result.totals, durationMs: -1 } },
+      { byDay: [{ ...row, date: "2026-14-32" }] },
+      { topThreads: Array(21).fill(thread) },
+    ]) {
+      expect(
+        UsageAggregateResultSchema.safeParse({ ...result, ...patch }).success,
+      ).toBe(false)
+    }
+  })
 })

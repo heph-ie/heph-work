@@ -19,9 +19,12 @@ import { PassThrough, Readable } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { defaultProfilesDir, type HostContext, rootContext } from "@heph/kernel"
 import {
+  AutomationRunSchema,
+  AutomationSchema,
   DaemonEventEnvelopeSchema,
   DecisionGateSchema,
   type PluginRuntimeHealth,
+  WorkTodoSchema,
 } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
 import type { Context } from "cordis"
@@ -1077,6 +1080,200 @@ async function rpc(
   return payload.result
 }
 
+describe("automation, to-do and usage persistence RPCs", () => {
+  it.each(["automations", "usage"])(
+    "grants only the bundled %s plugin its persistence methods",
+    async (name) => {
+      const pluginsDir = tmpDir("bundled-")
+      const id = `heph.${name}`
+      const profilesDir = writeProfilesDir(
+        "headless",
+        `plugins:\n  "${id}":\n    enabled: true\n`,
+      )
+      for (const bundled of [true, false]) {
+        const dir = path.join(bundled ? pluginsDir : tmpDir("external-"), name)
+        mkdirSync(dir)
+        writeFileSync(
+          path.join(dir, "heph-plugin.json"),
+          JSON.stringify({
+            id,
+            name,
+            version: "1.0.0",
+            kind: "host",
+            apiVersion: 1,
+            host: "index.mjs",
+            permissions: ["rpc"],
+          }),
+        )
+        writeFileSync(
+          path.join(dir, "index.mjs"),
+          `
+        export default function (ctx) {
+          ctx.rpc.register({
+            method: "fixture.probe",
+            handler: method => ctx.rpc.dispatch(method, {}),
+          })
+        }
+      `,
+        )
+        const daemon = await startTestDaemon({
+          pluginsDir,
+          profilesDir: bundled
+            ? profilesDir
+            : writeProfilesDir(
+                "headless",
+                `plugins:\n  "${id}":\n    dir: "${dir}"\n    enabled: true\n`,
+              ),
+        })
+        for (const method of [
+          "automations.store.list",
+          "todos.store.list",
+          "usage.aggregate",
+        ]) {
+          const result = daemon.ctx.rpc.dispatch("fixture.probe", method)
+          const owner = method === "usage.aggregate" ? "usage" : "automations"
+          if (bundled && name === owner) {
+            await expect(result).resolves.toBeDefined()
+          } else {
+            await expect(result).rejects.toThrow("not permitted")
+          }
+        }
+      }
+    },
+  )
+
+  it("shares automation and run history across host dispatch and authenticated HTTP", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId, threadId } = createGraph(daemon.store)
+    const agentProfileId =
+      daemon.store.agents.listByWorkspace(workspaceId)[0].id
+    const automation = AutomationSchema.parse(
+      await daemon.ctx.rpc.dispatch("automations.store.create", {
+        workspaceId,
+        agentProfileId,
+        name: "Review",
+        prompt: "Inspect changes",
+        isolation: "worktree",
+        enabled: true,
+        scheduleKind: "manual",
+      }),
+    )
+    const { id } = automation
+    expect(await rpc(daemon, "automations.store.get", { id })).toEqual(
+      automation,
+    )
+    expect(
+      await rpc(daemon, "automations.store.list", { workspaceId }),
+    ).toEqual([automation])
+    expect(
+      await rpc(daemon, "automations.store.update", {
+        id,
+        patch: { enabled: false },
+      }),
+    ).toMatchObject({ id, enabled: false })
+
+    const run = AutomationRunSchema.parse(
+      await rpc(daemon, "automations.store.createRun", {
+        automationId: id,
+        workspaceId,
+        threadId,
+        trigger: "manual",
+        status: "running",
+      }),
+    )
+    expect(
+      await rpc(daemon, "automations.store.listRuns", {
+        automationId: id,
+        limit: 1,
+      }),
+    ).toEqual([run])
+    expect(
+      await rpc(daemon, "automations.store.listRuns", { active: true }),
+    ).toEqual([run])
+    expect(
+      await rpc(daemon, "automations.store.findRunningByThread", { threadId }),
+    ).toEqual(run)
+    expect(
+      await rpc(daemon, "automations.store.updateRun", {
+        id: run.id,
+        patch: { status: "failed", error: "missing context" },
+      }),
+    ).toMatchObject({ id: run.id, status: "failed", error: "missing context" })
+    expect(
+      await rpc(daemon, "automations.store.findRunningByThread", { threadId }),
+    ).toBeNull()
+    expect(await rpc(daemon, "automations.store.delete", { id })).toBe(true)
+    expect(await rpc(daemon, "automations.store.get", { id })).toBeNull()
+    expect(
+      await rpc(daemon, "automations.store.listRuns", { automationId: id }),
+    ).toEqual([])
+  })
+
+  it("filters to-dos and looks up a running to-do by thread", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId, threadId } = createGraph(daemon.store)
+    const todo = WorkTodoSchema.parse(
+      await rpc(daemon, "todos.store.create", {
+        workspaceId,
+        title: "Review",
+        prompt: "Inspect changes",
+        isolation: "shared",
+        status: "backlog",
+        priority: "normal",
+      }),
+    )
+    const { id } = todo
+    expect(await rpc(daemon, "todos.store.get", { id })).toEqual(todo)
+    expect(
+      await rpc(daemon, "todos.store.list", { workspaceId, status: "backlog" }),
+    ).toEqual([todo])
+    const updated = await rpc(daemon, "todos.store.update", {
+      id,
+      patch: { status: "running", threadId },
+    })
+    expect(updated).toMatchObject({ id, status: "running", threadId })
+    expect(
+      await rpc(daemon, "todos.store.list", { status: "backlog" }),
+    ).toEqual([])
+    expect(
+      await rpc(daemon, "todos.store.findRunningByThread", { threadId }),
+    ).toEqual(updated)
+    expect(await rpc(daemon, "todos.store.delete", { id })).toBe(true)
+    expect(await rpc(daemon, "todos.store.get", { id })).toBeNull()
+  })
+
+  it("passes usage filters to the store and rejects malformed RPC inputs", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId } = createGraph(daemon.store)
+    const filter = { workspaceId, sinceIso: "2026-01-01T00:00:00Z" }
+    const aggregate = vi.spyOn(daemon.store.usage, "aggregate")
+    expect(await rpc(daemon, "usage.aggregate", filter)).toMatchObject({
+      totals: { turnCount: 0 },
+      byDay: [],
+      byWorkspace: [],
+      byAgent: [],
+      topThreads: [],
+    })
+    expect(aggregate).toHaveBeenCalledWith(filter)
+    for (const [method, params] of [
+      ["usage.aggregate", { sinceIso: "yesterday" }],
+      ["automations.store.create", {}],
+      ["automations.store.update", { id: "a", patch: { workspaceId } }],
+      ["automations.store.listRuns", { automationId: "a", limit: 0 }],
+      ["automations.store.updateRun", { id: "r", patch: { status: "done" } }],
+      ["todos.store.update", { id: "t", patch: { priority: "urgent" } }],
+      ["todos.store.list", { status: "queued" }],
+      ["todos.store.findRunningByThread", { threadId: "" }],
+    ] as const) {
+      expect(
+        (await rpcCall(daemon, method, params)).error,
+        method,
+      ).toMatchObject({ code: -32602 })
+    }
+    expect(aggregate).toHaveBeenCalledTimes(1)
+  })
+})
+
 function pluginFixture(
   dir: string,
   name: string,
@@ -1194,6 +1391,7 @@ describe("bundled profile assembly", () => {
         : []
       if (profile === "desktop")
         clients.push("heph.open-in", "heph.session-import")
+      if (withUi) clients.push("heph.automations", "heph.usage")
       for (const method of [
         "sessionImport.scanProject",
         "sessionImport.importSelected",

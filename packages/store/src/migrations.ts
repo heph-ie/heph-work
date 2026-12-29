@@ -488,6 +488,67 @@ const MIGRATIONS: Migration[] = [
   );
   `,
   },
+  {
+    sql: `
+  CREATE TABLE automations (
+    id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
+    isolation TEXT NOT NULL CHECK (isolation IN ('shared', 'worktree')),
+    schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('manual', 'cron')),
+    cron_expr TEXT,
+    timezone TEXT,
+    precheck_cmd TEXT,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    next_run_at TEXT,
+    last_run_at TEXT,
+    last_status TEXT CHECK (last_status IN ('queued', 'running', 'completed', 'failed', 'skipped_precheck', 'cancelled')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (workspace_id, id)
+  );
+  CREATE INDEX idx_automations_workspace ON automations(workspace_id, created_at);
+
+  CREATE TABLE automation_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    automation_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL,
+    thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'skipped_precheck', 'cancelled')),
+    trigger TEXT NOT NULL CHECK (trigger IN ('schedule', 'manual')),
+    error TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY (workspace_id, automation_id)
+      REFERENCES automations(workspace_id, id) ON DELETE CASCADE
+  );
+  CREATE INDEX idx_automation_runs_automation ON automation_runs(automation_id, started_at DESC);
+  CREATE INDEX idx_automation_runs_thread ON automation_runs(thread_id);
+
+  CREATE TABLE work_todos (
+    id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    agent_profile_id TEXT REFERENCES agent_profiles(id) ON DELETE SET NULL,
+    isolation TEXT NOT NULL CHECK (isolation IN ('shared', 'worktree')),
+    status TEXT NOT NULL CHECK (status IN ('backlog', 'running', 'review', 'done', 'failed', 'cancelled')),
+    priority TEXT NOT NULL CHECK (priority IN ('low', 'normal', 'high')),
+    channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL,
+    thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    worktree_id TEXT REFERENCES worktrees(id) ON DELETE SET NULL,
+    source_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  );
+  CREATE INDEX idx_work_todos_workspace_status ON work_todos(workspace_id, status, created_at);
+  CREATE INDEX idx_work_todos_thread ON work_todos(thread_id);
+  `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

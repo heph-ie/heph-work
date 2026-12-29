@@ -2,6 +2,7 @@ import type {
   AcpCapabilities,
   PermissionPolicy,
   PromptBlock,
+  Turn,
 } from "@heph/protocol"
 
 /**
@@ -70,7 +71,7 @@ export interface PromptResult {
   stopReason: string
   turnId?: string
   text: string
-  tokenUsage?: { inputTokens: number; outputTokens: number }
+  tokenUsage?: Turn["tokenUsage"]
   durationMs: number
 }
 
