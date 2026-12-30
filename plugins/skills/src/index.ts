@@ -2,7 +2,7 @@ import {
   type AgentToolCallerContext,
   defineAgentTool,
   defineHostPlugin,
-  type RpcMethodSpec,
+  registerTypedRpc,
 } from "@heph/plugin-sdk/host"
 import { z } from "zod/v4"
 
@@ -40,11 +40,14 @@ function describe({ name, description, source }: InstalledSkill) {
 }
 
 export default defineHostPlugin((ctx) => {
-  async function registry({
-    workspaceId,
-    threadId,
-    threadWorkspaceId,
-  }: AgentToolCallerContext) {
+  // Preload shares a single immutable caller across its reads. Never reuse a
+  // snapshot for another invocation or cache file contents.
+  const snapshots = new WeakMap<
+    AgentToolCallerContext,
+    { rootPath: string; inventory: Promise<InstalledSkill[]> }
+  >()
+  async function registry(caller: AgentToolCallerContext) {
+    const { workspaceId, threadId, threadWorkspaceId } = caller
     const { rootPath } = z.object({ rootPath: z.string().min(1) }).parse(
       await ctx.rpc.dispatch("workspace.resolveRoot", {
         workspaceId,
@@ -54,6 +57,14 @@ export default defineHostPlugin((ctx) => {
             : threadId,
       }),
     )
+    const cached = snapshots.get(caller)
+    if (cached?.rootPath === rootPath) return cached.inventory
+    const inventory = scan(rootPath)
+    if (caller.turnId) snapshots.set(caller, { rootPath, inventory })
+    return inventory
+  }
+
+  async function scan(rootPath: string) {
     return (
       await listInstalledSkills({
         workspaceRoot: rootPath,
@@ -103,42 +114,34 @@ export default defineHostPlugin((ctx) => {
     }),
   )
 
-  ctx.rpc.register({
-    method: "skills.list",
-    // The SDK types target a newer Zod 4. RPC dispatch only calls parse.
-    inputSchema: inputSchema as unknown as RpcMethodSpec["inputSchema"],
-    async handler(params) {
-      const { workspaceId, threadId } =
-        (params as z.infer<typeof inputSchema>) ?? {}
-      if (!workspaceId) return listInstalledSkills()
-      let workspaceRoot: string
-      try {
-        const result = await ctx.rpc.dispatch("workspace.resolveRoot", {
-          workspaceId,
-          threadId,
-        })
-        workspaceRoot = z
-          .object({ rootPath: z.string() })
-          .parse(result).rootPath
-      } catch (error) {
-        if (typeof error === "object" && error && "code" in error) {
-          if (error.code === "WORKSPACE_NOT_FOUND") return listInstalledSkills()
-          throw error
-        }
-        // Older hosts return plain errors for both missing workspaces and invalid threads.
-        const workspaces = z
-          .array(z.object({ id: z.string() }))
-          .safeParse(
-            await ctx.rpc.dispatch("workspace.list", {}).catch(() => undefined),
-          )
-        if (
-          workspaces.success &&
-          !workspaces.data.some((w) => w.id === workspaceId)
-        )
-          return listInstalledSkills()
+  registerTypedRpc(ctx, "skills.list", inputSchema, async (params) => {
+    const { workspaceId, threadId } = params ?? {}
+    if (!workspaceId) return listInstalledSkills()
+    let workspaceRoot: string
+    try {
+      const result = await ctx.rpc.dispatch("workspace.resolveRoot", {
+        workspaceId,
+        threadId,
+      })
+      workspaceRoot = z.object({ rootPath: z.string() }).parse(result).rootPath
+    } catch (error) {
+      if (typeof error === "object" && error && "code" in error) {
+        if (error.code === "WORKSPACE_NOT_FOUND") return listInstalledSkills()
         throw error
       }
-      return listInstalledSkills({ workspaceRoot })
-    },
+      // Older hosts return plain errors for both missing workspaces and invalid threads.
+      const workspaces = z
+        .array(z.object({ id: z.string() }))
+        .safeParse(
+          await ctx.rpc.dispatch("workspace.list", {}).catch(() => undefined),
+        )
+      if (
+        workspaces.success &&
+        !workspaces.data.some((w) => w.id === workspaceId)
+      )
+        return listInstalledSkills()
+      throw error
+    }
+    return listInstalledSkills({ workspaceRoot })
   })
 })

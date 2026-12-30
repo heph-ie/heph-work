@@ -906,11 +906,18 @@ describe("Single-Lead routing & delegation engine", () => {
       isolation: "worktree",
     })
     await enteredCreatePromise
+    const [reserved] = rig.store.delegatedTasks.listByParent(rig.thread.id)
+    expect(
+      engine.getDelegatedTaskView(rig.thread.id, reserved.id),
+    ).toMatchObject({
+      blockingReason: "provisioning_worktree",
+    })
     await engine.stopThread(rig.thread.id)
     releaseCreate()
 
     const view = await delegatePromise
     expect(view.status).toBe("cancelled")
+    expect(view.blockingReason).toBeNull()
     expect(view.completionWake).toBe("none")
     expect(rig.store.delegatedTasks.listActive(rig.workspaceId)).toEqual([])
     await wait(30)
@@ -1965,6 +1972,9 @@ describe("Bot Home delegation", () => {
     expect(prompt).toContain(
       `Default project: ${JSON.stringify({ targetWorkspaceId: workspaceId, name: "demo", rootPath })}`,
     )
+    expect(prompt).toContain('Loaded skills: ["plan"]')
+    expect(prompt).toContain('Truncated skills: ["large"]')
+    expect(prompt).toContain('Omitted skills: ["extra"]')
     expect(prompt).toContain('Unavailable skills: ["missing"]')
     expect(prompt).not.toContain("private details")
     expect(prompt).toContain(
@@ -2021,7 +2031,7 @@ describe("Bot Home delegation", () => {
       threadId: home.thread.id,
       body: "coordinate",
     })
-    expect(acp.prompts[0].text).toContain('Pre-attached skills: ["plan"]')
+    expect(acp.prompts[0].text).toContain('Unavailable skills: ["plan"]')
     expect(acp.prompts[0].text).not.toContain("<preloaded_skills>")
     expect(acp.prompts[0].text).not.toContain("Default project:")
     const result = await engine.delegateTask({
@@ -3231,7 +3241,7 @@ describe("retiring a delegated assignment", () => {
       return open(options)
     }
     const wt = makeFakeWorktree(rig.store)
-    const { engine } = new ChannelBusService(rig.ctx, {
+    const { engine, collab } = new ChannelBusService(rig.ctx, {
       getAcp: () => acp,
       getWorktree: () => wt,
       collab: { daemonUrl: "http://localhost", collabToken: "scoped" },
@@ -3242,8 +3252,119 @@ describe("retiring a delegated assignment", () => {
       targetAgent: "reviewer",
       task: "first review",
     }
-    return { ...rig, engine, acp, opened, assignment }
+    return { ...rig, engine, acp, opened, assignment, collab }
   }
+
+  it("resolves task_send by taskId and validates mutually exclusive selectors", async () => {
+    const { acp, engine, assignment, collab } = await setup()
+    const identity = {
+      threadId: assignment.parentThreadId,
+      agentProfileId: assignment.parentAgentProfileId,
+    }
+    acp.hold("lead")
+    acp.hold("reviewer")
+    const parent = engine.postHumanMessage({
+      threadId: identity.threadId,
+      body: "review",
+    })
+    try {
+      await waitUntil(() => acp.started.includes("lead"))
+      const { taskId, childThreadId } = await engine.delegateTask(assignment)
+      await waitUntil(() => acp.started.includes("reviewer"))
+      await expect(
+        collab.invokeTool("delegate_task", identity, {
+          targetAgent: "reviewer",
+          targetEngine: "mock",
+          task: "review",
+        }),
+      ).rejects.toThrow(/exactly one/i)
+      await expect(
+        collab.invokeTool("task_send", identity, {
+          taskId,
+          childThreadId,
+          message: "ambiguous",
+        }),
+      ).rejects.toThrow(/exactly one/i)
+      await expect(
+        collab.invokeTool("task_send", identity, {
+          taskId,
+          message: "check imports",
+          mode: "queue",
+        }),
+      ).resolves.toMatchObject({ childThreadId, status: "queued" })
+      for (const params of [
+        { taskIds: [] },
+        { taskIds: Array(21).fill(taskId) },
+        { taskId, taskIds: [taskId] },
+      ])
+        await expect(
+          collab.invokeTool("task_status", identity, params),
+        ).rejects.toThrow()
+    } finally {
+      acp.release("reviewer")
+      acp.release("lead")
+      await parent
+    }
+  })
+
+  it("returns ordered task_status entries with live hold and gate details", async () => {
+    const { engine, assignment, acp, collab, store, workspaceId } =
+      await setup()
+    const identity = {
+      threadId: assignment.parentThreadId,
+      agentProfileId: assignment.parentAgentProfileId,
+    }
+    acp.hold("reviewer")
+    const first = await engine.delegateTask(assignment)
+    const second = await engine.delegateTask({
+      ...assignment,
+      task: "second review",
+    })
+    try {
+      await waitUntil(
+        () => acp.started.filter((name) => name === "reviewer").length === 2,
+      )
+      const hold = {
+        threadId: first.childThreadId,
+        agentProfileId: first.targetAgentProfileId,
+        handleId: "held",
+        heldSince: new Date().toISOString(),
+        backgroundTaskCount: 1,
+      }
+      store.orchestrator.dispatch({ type: "acp.hold_changed", hold })
+      const gate = store.gates.raise({
+        workspaceId,
+        threadId: second.childThreadId,
+        kind: "question",
+        title: "approve?",
+        payload: {},
+      })
+      await expect(
+        collab.invokeTool("task_status", identity, {
+          taskIds: [second.taskId, first.taskId],
+        }),
+      ).resolves.toMatchObject({
+        tasks: [
+          {
+            taskId: second.taskId,
+            blockingReason: "waiting_human_gate",
+            pendingGateId: gate.id,
+          },
+          { taskId: first.taskId, blockingReason: "holding_background" },
+        ],
+      })
+      store.gates.resolve(gate.id, {}, "human")
+      store.orchestrator.dispatch({
+        type: "acp.hold_changed",
+        hold: { ...hold, backgroundTaskCount: 0 },
+      })
+      await expect(
+        collab.invokeTool("task_status", identity, { taskId: first.taskId }),
+      ).resolves.toMatchObject({ blockingReason: null })
+    } finally {
+      acp.release("reviewer")
+    }
+  })
 
   it("drops only old Lead work while keeping the active turn and human deliveries", async () => {
     const { acp, engine, store, assignment } = await setup()
@@ -3389,7 +3510,7 @@ describe("retiring a delegated assignment", () => {
       body: "coordinate",
     })
     await waitUntil(() => acp.started.includes("lead"))
-    const { childThreadId } = await engine.delegateTask(assignment)
+    const { childThreadId, taskId } = await engine.delegateTask(assignment)
     await waitUntil(() => acp.started.includes("reviewer"))
     const question = engine.askParentQuestion({
       childThreadId,
@@ -3399,6 +3520,13 @@ describe("retiring a delegated assignment", () => {
       () =>
         store.delegatedQuestions.listPendingByChild(childThreadId).length === 1,
     )
+    expect(
+      engine.getDelegatedTaskView(assignment.parentThreadId, taskId),
+    ).toMatchObject({
+      blockingReason: "waiting_parent_answer",
+      pendingQuestionId:
+        store.delegatedQuestions.listPendingByChild(childThreadId)[0].id,
+    })
     await engine.detachSubagent(childThreadId)
     await expect(question).resolves.toMatchObject({ status: "detached" })
     acp.release("lead")
@@ -3431,6 +3559,7 @@ describe("retiring a delegated assignment", () => {
     expect(status).toMatchObject({
       status: "completed",
       detachedAt: expect.any(String),
+      blockingReason: null,
       resultSummary: "reviewer reply",
     })
     expect(status).not.toHaveProperty("pendingGateId")

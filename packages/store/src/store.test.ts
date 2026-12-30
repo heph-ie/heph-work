@@ -594,6 +594,119 @@ describe("@heph/store", () => {
     expect(rowidAfter?.rowid).toBe(rowidBefore?.rowid)
   })
 
+  it("projects permission waits across all turns of a member", () => {
+    const { store, ws, ag, ch } = setup()
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const key = { threadId: thread.id, agentProfileId: ag.id }
+    const session = store.memberSessions.upsert(key)
+    const status = () =>
+      store.memberSessions.getByThreadAgent(thread.id, ag.id)?.status
+    const start = () =>
+      store.turns.start({ ...key, memberSessionId: session.id })
+    const raise = (turnId: string) =>
+      store.gates.raise({
+        workspaceId: ws.id,
+        threadId: thread.id,
+        turnId,
+        kind: "permission",
+        title: "Approval",
+        payload: { source: "plugin_tool" },
+      })
+    const first = start()
+    expect(status()).toBe("running")
+    const a = raise(first.id)
+    const second = start()
+    expect(status()).toBe("waiting_gate")
+    const b = raise(second.id)
+    store.gates.resolve(a.id, { outcome: "approved" }, "human")
+    expect(status()).toBe("waiting_gate")
+    store.gates.resolve(b.id, { outcome: "approved" }, "human")
+    expect(status()).toBe("running")
+    store.gates.cancel(raise(second.id).id)
+    expect(status()).toBe("running")
+    store.turns.complete({ turnId: first.id })
+    expect(status()).toBe("running")
+    store.turns.complete({ turnId: second.id })
+    expect(status()).toBe("idle")
+    store.close()
+  })
+
+  it("waits on a question without changing the permission state of its turn", () => {
+    const { store, ws, ag, ch } = setup()
+    const { id: threadId } = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const key = { threadId, agentProfileId: ag.id }
+    const session = store.memberSessions.upsert(key)
+    const turn = store.turns.start({ threadId, memberSessionId: session.id })
+    const gate = store.gates.raise({
+      threadId,
+      turnId: turn.id,
+      workspaceId: ws.id,
+      kind: "question",
+      title: "Which file?",
+      payload: {},
+    })
+    expect(store.turns.get(turn.id)?.status).toBe("running")
+    expect(store.memberSessions.getByThreadAgent(threadId, ag.id)?.status).toBe(
+      "waiting_gate",
+    )
+    expect(store.memberSessions.upsert({ ...key, status: "idle" }).status).toBe(
+      "waiting_gate",
+    )
+    store.gates.resolve(gate.id, { answer: "README" }, "human")
+    expect(store.memberSessions.getByThreadAgent(threadId, ag.id)?.status).toBe(
+      "running",
+    )
+    store.close()
+  })
+
+  it.each(["stopped", "error"] as const)(
+    "keeps explicit %s while no turn is active",
+    (status) => {
+      const { store, ws, ag, ch } = setup()
+      const { id: threadId } = store.threads.create({
+        workspaceId: ws.id,
+        channelId: ch.id,
+      })
+      const key = { threadId, agentProfileId: ag.id }
+      const session = store.memberSessions.upsert(key)
+      const turn = store.turns.start({ threadId, memberSessionId: session.id })
+      store.turns.cancel(turn.id)
+      store.memberSessions.upsert({ ...key, status })
+      expect(
+        store.memberSessions.upsert({ ...key, lastSeenSequence: 2 }).status,
+      ).toBe(status)
+      store.close()
+    },
+  )
+
+  it("rejects a turn whose session belongs to another agent or thread", () => {
+    const { store, ws, ag, ag2, ch } = setup()
+    const thread = () =>
+      store.threads.create({ workspaceId: ws.id, channelId: ch.id })
+    const threadId = thread().id
+    const session = store.memberSessions.upsert({
+      threadId,
+      agentProfileId: ag.id,
+    })
+    const memberSessionId = session.id
+    expect(() =>
+      store.turns.start({ threadId, memberSessionId, agentProfileId: ag2.id }),
+    ).toThrow(/agent/)
+    expect(() =>
+      store.turns.start({ threadId: thread().id, memberSessionId }),
+    ).toThrow(/thread/)
+    expect(store.memberSessions.getByThreadAgent(threadId, ag.id)?.status).toBe(
+      "idle",
+    )
+    store.close()
+  })
+
   it("waits for all concurrent permission gates and broadcasts each transition once", () => {
     const { store, ws, ch, ag } = setup()
     const thread = store.threads.create({

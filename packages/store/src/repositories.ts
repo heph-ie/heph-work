@@ -873,6 +873,7 @@ export class TurnsRepo {
   constructor(private readonly store: HephStore) {}
 
   start(input: {
+    awaitingWriteLock?: boolean
     threadId: string
     memberSessionId: string
     agentProfileId?: string

@@ -8,6 +8,7 @@ import {
   type HephHostContext,
   inspectExecution,
   postExecutionMessage,
+  registerTypedRpc,
   requireExecutionAgent,
 } from "@heph/plugin-sdk/host"
 import {
@@ -52,8 +53,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   const report = (err: unknown) => ctx.logger("Tasks", err)
   const call = <T>(method: string, input: unknown = {}) =>
     ctx.rpc.dispatch(method, input) as Promise<T>
-  const rpc = (method: string, handler: (input: unknown) => unknown) =>
-    ctx.rpc.register({ method, handler })
   const updateTask = (id: string, patch: WorkTodoPatch) =>
     call<WorkTodo>("todos.store.update", { id, patch })
   // Launch claims share a global concurrency limit across cards.
@@ -216,24 +215,30 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     return updateTask(task.id, { executionPhase: "running" })
   }
 
-  async function create(input: unknown) {
-    const fields = z.record(z.string(), z.unknown()).parse(input)
-    const assignment = normalizeWorkTodoAssignee(fields)
-    const status =
-      fields.status === "review" ||
-      fields.status === "done" ||
-      (fields.status === "running" && assignment.assigneeKind !== "agent")
-        ? fields.status
-        : "backlog"
-    const data = createInput.parse({
-      priority: "normal",
-      isolation: "worktree",
-      ...fields,
-      title: text.parse(fields.title),
-      ...assignment,
-      status,
-      completedAt: status === "done" ? now() : undefined,
+  const createParams = z
+    .looseObject({
+      assigneeKind: WorkTodoAssigneeKindSchema.nullish(),
+      agentProfileId: z.unknown().optional(),
     })
+    .transform<unknown>((fields) => {
+      const assignment = normalizeWorkTodoAssignee(fields)
+      const status =
+        fields.status === "review" ||
+        fields.status === "done" ||
+        (fields.status === "running" && assignment.assigneeKind !== "agent")
+          ? fields.status
+          : "backlog"
+      return {
+        priority: "normal",
+        isolation: "worktree",
+        ...fields,
+        ...assignment,
+        status,
+        completedAt: status === "done" ? now() : undefined,
+      }
+    })
+    .pipe(createInput)
+  async function create(data: z.output<typeof createInput>) {
     if (data.assigneeKind === "agent")
       await agent(data.workspaceId, data.agentProfileId)
     return call<WorkTodo>("todos.store.create", data)
@@ -252,7 +257,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         (caller || !pending.has(id) || task.threadId || !data.status)
       )
         throw new Error("Stop the running agent before changing the task")
-      if (data.title !== undefined) data.title = text.parse(data.title)
       Object.assign(data, normalizeWorkTodoAssignee(data, "patch"))
       if (data.assigneeKind === "agent") {
         await agent(
@@ -287,32 +291,42 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   }
   const notes = (todoId: string) =>
     call<WorkTodoNote[]>("todos.store.listNotes", { todoId })
-  rpc("todos.list", (input) => call("todos.store.list", input))
-  rpc("todos.create", create)
-  rpc("todos.listNotes", (input) => notes(byTodo.parse(input).todoId))
-  rpc("todos.addNote", (input) =>
+  registerTypedRpc(
+    ctx,
+    "todos.list",
+    z
+      .strictObject({
+        workspaceId: text.optional(),
+        status: WorkTodoStatusSchema.optional(),
+        assigneeKind: WorkTodoAssigneeKindSchema.optional(),
+      })
+      .default({}),
+    (input) => call("todos.store.list", input),
+  )
+  registerTypedRpc(ctx, "todos.create", createParams, create)
+  registerTypedRpc(ctx, "todos.listNotes", byTodo, ({ todoId }) =>
+    notes(todoId),
+  )
+  registerTypedRpc(ctx, "todos.addNote", note, (input) =>
     call("todos.store.addNote", {
-      ...note.parse(input),
+      ...input,
       authorKind: "human",
       authorLabel: "Me",
     }),
   )
-  rpc("todos.start", (input) => {
-    const { id, permissionPolicyCeiling } = byId
-      .extend({
-        permissionPolicyCeiling: z
-          .enum(PermissionPolicySchema.options)
-          .optional(),
-      })
-      .parse(input)
-    return start(id, permissionPolicyCeiling)
-  })
-  rpc("todos.update", (input) => {
-    const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
-    return update(id, patchInput.parse(patch))
-  })
-  rpc("todos.delete", (input) => {
-    const { id } = byId.parse(input)
+  registerTypedRpc(
+    ctx,
+    "todos.start",
+    byId.extend({ permissionPolicyCeiling: PermissionPolicySchema.optional() }),
+    ({ id, permissionPolicyCeiling }) => start(id, permissionPolicyCeiling),
+  )
+  registerTypedRpc(
+    ctx,
+    "todos.update",
+    byId.extend({ patch: patchInput }),
+    ({ id, patch }) => update(id, patch),
+  )
+  registerTypedRpc(ctx, "todos.delete", byId, ({ id }) => {
     return mutations.run("tasks", async () => {
       const task = await getTask(id)
       if (task.assigneeKind === "agent" && task.status === "running")
@@ -322,40 +336,44 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       return deleted
     })
   })
-  rpc("todos.requestChanges", (input) => {
-    const { id, body } = byId.extend({ body: text }).parse(input)
-    return mutations.run("tasks", async () => {
-      const task = await getTask(id)
-      if (
-        task.assigneeKind !== "agent" ||
-        task.status === "running" ||
-        !task.threadId ||
-        !task.agentProfileId ||
-        task.executionAgentId !== task.agentProfileId
-      )
-        throw new Error("An idle agent execution thread is required")
-      await agent(task.workspaceId, task.agentProfileId)
-      const attemptId = crypto.randomUUID()
-      const updated = await updateTask(id, {
-        status: "running",
-        completedAt: null,
-        executionAttemptId: attemptId,
-        executionMessageId: attemptId,
-        executionTurnId: null,
-        executionPhase: "dispatching",
+  registerTypedRpc(
+    ctx,
+    "todos.requestChanges",
+    byId.extend({ body: text }),
+    ({ id, body }) => {
+      return mutations.run("tasks", async () => {
+        const task = await getTask(id)
+        if (
+          task.assigneeKind !== "agent" ||
+          task.status === "running" ||
+          !task.threadId ||
+          !task.agentProfileId ||
+          task.executionAgentId !== task.agentProfileId
+        )
+          throw new Error("An idle agent execution thread is required")
+        await agent(task.workspaceId, task.agentProfileId)
+        const attemptId = crypto.randomUUID()
+        const updated = await updateTask(id, {
+          status: "running",
+          completedAt: null,
+          executionAttemptId: attemptId,
+          executionMessageId: attemptId,
+          executionTurnId: null,
+          executionPhase: "dispatching",
+        })
+        return submitted(
+          updated,
+          postExecutionMessage(ctx, {
+            threadId: task.threadId,
+            body,
+            agentProfileId: task.agentProfileId,
+            signal,
+            attemptId,
+          }),
+        )
       })
-      return submitted(
-        updated,
-        postExecutionMessage(ctx, {
-          threadId: task.threadId,
-          body,
-          agentProfileId: task.agentProfileId,
-          signal,
-          attemptId,
-        }),
-      )
-    })
-  })
+    },
+  )
 
   function tool<T extends z.ZodObject>(
     name: string,
@@ -427,14 +445,16 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       status: z.enum(["backlog", "review", "done"]).optional(),
     }),
     (input, caller) =>
-      create({
-        ...input,
-        workspaceId: caller.workspaceId,
-        createdByKind: "agent",
-        createdByAgentId: caller.agentProfileId,
-        sourceChannelId: caller.channelId,
-        sourceThreadId: caller.threadId,
-      }),
+      create(
+        createParams.parse({
+          ...input,
+          workspaceId: caller.workspaceId,
+          createdByKind: "agent",
+          createdByAgentId: caller.agentProfileId,
+          sourceChannelId: caller.channelId,
+          sourceThreadId: caller.threadId,
+        }),
+      ),
   )
   tool(
     "todo_start",

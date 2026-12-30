@@ -4,7 +4,6 @@ import type {
   PluginRuntimeHealth,
   StoreDomainEvent,
 } from "@heph/protocol"
-import type { ZodType } from "zod"
 
 export interface PluginStorage {
   readonly dataDir: string
@@ -34,12 +33,35 @@ export interface HttpRouteResponse {
   /** Transfers ownership to the daemon. Takes precedence over filePath. */
   fileHandle?: StreamableFileHandle
 }
+// Only depend on the Zod methods used by hosts across plugin versions.
+interface RpcInputSchema<T> {
+  parse(params: unknown): T
+  safeParse(
+    params: unknown,
+  ): { success: true; data: T } | { success: false; error: Error }
+}
+
 export interface RpcMethodSpec {
   method: string
   /** Optional zod schema validated against `params` at dispatch time. */
-  inputSchema?: ZodType
+  inputSchema?: RpcInputSchema<unknown>
   handler: (params: unknown) => unknown | Promise<unknown>
 }
+
+/** Dispatch validates once and reports invalid params before invoking the handler. */
+export function registerTypedRpc<T>(
+  ctx: { rpc: Registry<RpcMethodSpec> },
+  method: string,
+  inputSchema: RpcInputSchema<T>,
+  handler: (params: T) => unknown,
+): void {
+  ctx.rpc.register({
+    method,
+    inputSchema,
+    handler: (params) => handler(params as T),
+  })
+}
+
 export interface CommandExecutionInput {
   args: string
   channelId?: string

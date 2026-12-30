@@ -115,8 +115,13 @@ async function setup(
     logger: vi.fn(),
   } as unknown as HephHostContext)
   cleanups.add(close)
-  const call = async (method: string, input: unknown = {}) =>
-    (await methods.get(method)?.handler(input)) as Row
+  const call = async (method: string, input: unknown = {}) => {
+    const spec = methods.get(method)
+    if (!spec) throw new Error(method)
+    return (await spec.handler(
+      spec.inputSchema ? spec.inputSchema.parse(input) : input,
+    )) as Row
+  }
   async function pollTurn(run: Row, status: string) {
     turns.push(turn(run.threadId, run.executionAttemptId, status))
     await vi.advanceTimersByTimeAsync(3000)

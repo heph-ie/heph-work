@@ -1,6 +1,5 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import {
-  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -10,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs"
-import { mkdir, open, rm } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import {
   createServer,
   type Server as HttpServer,
@@ -18,15 +17,9 @@ import {
   type ServerResponse,
 } from "node:http"
 import path from "node:path"
-import { Readable } from "node:stream"
-import { pipeline } from "node:stream/promises"
-import { fileURLToPath, pathToFileURL } from "node:url"
-import { isDeepStrictEqual, MIMEType } from "node:util"
 import type {
   CreateHostContextOptions,
   HostContext,
-  HostPluginInfo,
-  HttpRouteResponse,
   Logger,
   PatchHelpers,
   PluginEntry,
@@ -35,41 +28,21 @@ import {
   createHostContext,
   defaultLogger,
   defaultProfilesDir,
-  initialPluginHealth,
   loadPatchTree,
-  PluginManager,
-  readNativeManifest,
 } from "@heph/kernel"
 import { readVerifiedRegularFile, writeFileAtomic } from "@heph/node-kit/fs"
-import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
   AgentCreateSchema,
   AgentPatchSchema,
   AgentSetPinnedInputSchema,
-  AutomationCreateSchema,
-  AutomationPatchSchema,
-  AutomationRunCreateSchema,
-  AutomationRunPatchSchema,
   type BotHomeResult,
   BotNewChatInputSchema,
   BotOpenHomeInputSchema,
-  BotSuggestionActionInputSchema,
-  type BotSuggestionStartResult,
-  BotSuggestionsListInputSchema,
   EngineProbeSchema,
-  isProjectAllowedForBot,
-  MemoryListInputSchema,
-  MemorySaveInputSchema,
   PermissionPolicySchema,
   ThreadOriginSchema,
   type TurnEventsInput,
   TurnEventsInputSchema,
-  UsageAggregateInputSchema,
-  WorkTodoAssigneeKindSchema,
-  WorkTodoCreateSchema,
-  WorkTodoNoteCreateSchema,
-  WorkTodoPatchSchema,
-  WorkTodoStatusSchema,
 } from "@heph/protocol"
 import {
   compactHistoricalTurns,
@@ -82,7 +55,6 @@ import {
 } from "@heph/store"
 import type { Component } from "cordis"
 import mime from "mime-types"
-import parseRange from "range-parser"
 import { WebSocketServer } from "ws"
 import { z } from "zod"
 import {
@@ -93,14 +65,6 @@ import {
   rejectUnauthorizedUpgrade,
   verifyUpgradeAuth,
 } from "./auth.js"
-import {
-  AVATAR_MAX_BYTES,
-  AVATAR_SECURITY_HEADERS,
-  AvatarError,
-  loadAvatar,
-  normalizeMimeType,
-  saveAvatar,
-} from "./avatars.js"
 import { BotCheckIns } from "./bot-check-ins.js"
 import { createBotFiles } from "./bot-files.js"
 import {
@@ -109,14 +73,17 @@ import {
   DAEMON_PROTOCOL_VERSION,
   type DaemonOwner,
 } from "./daemon-lock.js"
-import { PluginDiscovery } from "./discover.js"
 import { listDirectories } from "./fs-browse.js"
+import { PayloadTooLargeError, readBody, sendJson } from "./http-io.js"
 import { LogRing } from "./log-ring.js"
 import {
-  CORE_PLUGIN_IDS,
-  packageDirs,
-  resolvePluginTree,
-} from "./plugin-resolver.js"
+  createMediaRoutes,
+  localPath,
+  sendPluginResponse,
+} from "./media-routes.js"
+import { registerPersistenceRpc } from "./persistence-rpc.js"
+import { registerPluginManagement } from "./plugin-admin-rpc.js"
+import { resolvePluginTree } from "./plugin-resolver.js"
 import { RpcBadRequestError, RpcRouter } from "./rpc-router.js"
 import { runtimeFingerprint } from "./runtime-fingerprint.js"
 import {
@@ -128,7 +95,6 @@ import {
   StoredMcpServerSchema,
   saveDaemonSettings,
 } from "./settings-store.js"
-import { loadPluginMetadataAndThemes } from "./theme-loader.js"
 import { historyPage, historyParams } from "./thread-history.js"
 import { resolveWorkspaceRoot } from "./workspace-files.js"
 import { toEnvelope, WsHub } from "./ws-hub.js"
@@ -138,474 +104,6 @@ export { CORE_PLUGIN_IDS } from "./plugin-resolver.js"
 const buildFingerprint = runtimeFingerprint(
   path.join(import.meta.dirname, `cli${path.extname(import.meta.filename)}`),
 )
-
-const corePluginMetadata = new Map([
-  [
-    "@core/worktree",
-    {
-      name: "Git Worktree",
-      nameZh: "Git Worktree",
-      description:
-        "Manages isolated Git worktrees, write locks, and checkpoints.",
-      descriptionZh: "管理独立 Git Worktree 写隔离、路径写锁与检查点。",
-    },
-  ],
-  [
-    "@core/acp-runtime",
-    {
-      name: "ACP Runtime",
-      nameZh: "ACP 运行时",
-      description: "Runs and pools ACP agent connections and CLI presets.",
-      descriptionZh: "托管 ACP Agent 连接池、外部 CLI 预设与权限策略。",
-    },
-  ],
-  [
-    "@core/channel-bus",
-    {
-      name: "Channel Bus",
-      nameZh: "协作总线",
-      description:
-        "Routes DM and channel threads, @handoffs, and decision gates.",
-      descriptionZh: "路由单聊与频道消息、@接力协作与人工决策门。",
-    },
-  ],
-])
-
-function registerPersistenceRpc(
-  ctx: HostContext,
-  store: HephStore,
-  openBotHome: (agentId: string) => BotHomeResult,
-  botCheckIns: BotCheckIns,
-) {
-  function register<T>(
-    method: string,
-    inputSchema: z.ZodType<T>,
-    handle: (input: T) => unknown,
-  ) {
-    // RpcRegistryService dispatches the parsed output of inputSchema.
-    ctx.rpc.register({
-      method,
-      inputSchema,
-      handler: (input) => handle(input as T),
-    })
-  }
-
-  const id = z.string().trim().min(1)
-  const byId = z.strictObject({ id })
-  const byThread = z.strictObject({ threadId: id })
-  const byWorkspace = z.strictObject({ workspaceId: id.optional() })
-
-  register("memory.list", MemoryListInputSchema, (input) =>
-    store.memories.list(input),
-  )
-  register("memory.save", MemorySaveInputSchema, (input) =>
-    store.memories.save({ ...input, createdBy: "human" }),
-  )
-  register("memory.forget", byId, ({ id }) => store.memories.forget(id))
-  register("memory.restore", byId, ({ id }) => store.memories.restore(id))
-  register("memory.delete", byId, ({ id }) => store.memories.delete(id))
-
-  register(
-    "bot.suggestions.list",
-    BotSuggestionsListInputSchema.default({}),
-    (input) => {
-      store.botSuggestions.expire()
-      return store.botSuggestions.list(input)
-    },
-  )
-  register(
-    "bot.suggestions.dismiss",
-    BotSuggestionActionInputSchema,
-    ({ suggestionId }) =>
-      store.botSuggestions.resolve(suggestionId, "dismissed"),
-  )
-  register(
-    "bot.suggestions.start",
-    BotSuggestionActionInputSchema,
-    async ({ suggestionId }): Promise<BotSuggestionStartResult> => {
-      const item = store.botSuggestions.get(suggestionId)
-      if (item?.status !== "open") throw new Error("Suggestion is not open")
-      const { agentProfileId, targetWorkspaceId } = item
-      if (
-        targetWorkspaceId &&
-        !isProjectAllowedForBot(
-          store.agents.get(agentProfileId),
-          targetWorkspaceId,
-        )
-      ) {
-        throw new Error("Bot does not have access to project")
-      }
-      const { channel, thread } = openBotHome(agentProfileId)
-      // Channel admission resolves the suggestion in the same transaction
-      // as delivery enqueue, so a failed admission leaves it open.
-      await ctx.rpc.dispatch("channels.postHumanMessage", {
-        threadId: thread.id,
-        expectedAgentId: agentProfileId,
-        body: item.ask,
-        requestId: `bot-suggestion:${suggestionId}`,
-        suggestionId,
-        targetWorkspaceId,
-      })
-      const suggestion = store.botSuggestions.get(suggestionId)
-      if (suggestion?.status !== "started") {
-        throw new Error("Suggestion was not started")
-      }
-      return { suggestion, channelId: channel.id, threadId: thread.id }
-    },
-  )
-  register("bot.checkIn.status", BotOpenHomeInputSchema, ({ agentId }) => {
-    const agent = store.agents.get(agentId)
-    if (agent?.kind !== "role" || agent.archivedAt) {
-      throw new Error("Check-in requires an active Bot")
-    }
-    return (
-      store.botCheckIns.get(agentId) ?? {
-        agentProfileId: agentId,
-        lastStatus: "idle",
-        updatedAt: agent.createdAt,
-      }
-    )
-  })
-  register("bot.checkIn.runNow", BotOpenHomeInputSchema, ({ agentId }) =>
-    botCheckIns.runNow(agentId),
-  )
-
-  register("usage.aggregate", UsageAggregateInputSchema.default({}), (input) =>
-    store.usage.aggregate(input),
-  )
-  register(
-    "automations.store.list",
-    byWorkspace.default({}),
-    ({ workspaceId }) => store.automations.list(workspaceId),
-  )
-  register(
-    "automations.store.get",
-    byId,
-    ({ id }) => store.automations.get(id) ?? null,
-  )
-  register("automations.store.create", AutomationCreateSchema, (input) =>
-    store.automations.create(input),
-  )
-  register(
-    "automations.store.update",
-    byId.extend({ patch: AutomationPatchSchema }),
-    ({ id, patch }) => store.automations.update(id, patch),
-  )
-  register("automations.store.delete", byId, ({ id }) =>
-    store.automations.delete(id),
-  )
-  register(
-    "automations.store.listRuns",
-    z.union([
-      z.strictObject({
-        automationId: id,
-        limit: z.int().positive().optional(),
-      }),
-      z.strictObject({ active: z.literal(true) }),
-    ]),
-    (input) =>
-      "active" in input
-        ? store.automationRuns.listActive()
-        : store.automationRuns.listByAutomation(
-            input.automationId,
-            input.limit,
-          ),
-  )
-  register(
-    "automations.store.claimScheduledRun",
-    z.strictObject({
-      automationId: id,
-      scheduledFor: z.iso.datetime({ offset: true }),
-      nextRunAt: z.iso.datetime({ offset: true }),
-    }),
-    ({ automationId, scheduledFor, nextRunAt }) =>
-      store.automationRuns.claimScheduledRun(
-        automationId,
-        scheduledFor,
-        nextRunAt,
-      ),
-  )
-  register("automations.store.createRun", AutomationRunCreateSchema, (input) =>
-    store.automationRuns.create(input),
-  )
-  register(
-    "automations.store.updateRun",
-    byId.extend({ patch: AutomationRunPatchSchema }),
-    ({ id, patch }) => store.automationRuns.update(id, patch),
-  )
-  register(
-    "automations.store.findRunningByThread",
-    byThread,
-    ({ threadId }) =>
-      store.automationRuns.findRunningByThread(threadId) ?? null,
-  )
-
-  register(
-    "todos.store.list",
-    byWorkspace
-      .extend({
-        status: WorkTodoStatusSchema.optional(),
-        assigneeKind: WorkTodoAssigneeKindSchema.optional(),
-      })
-      .default({}),
-    (input) => store.todos.list(input),
-  )
-  register("todos.store.get", byId, ({ id }) => store.todos.get(id) ?? null)
-  register(
-    "todos.store.create",
-    WorkTodoCreateSchema.extend({
-      assigneeKind: WorkTodoAssigneeKindSchema.optional(),
-    }),
-    (input) => store.todos.create(input),
-  )
-  register(
-    "todos.store.update",
-    byId.extend({ patch: WorkTodoPatchSchema }),
-    ({ id, patch }) => store.todos.update(id, patch),
-  )
-  register(
-    "todos.store.listNotes",
-    z.strictObject({ todoId: id }),
-    ({ todoId }) => store.todos.listNotes(todoId),
-  )
-  register("todos.store.addNote", WorkTodoNoteCreateSchema, (input) =>
-    store.todos.addNote(input),
-  )
-  register("todos.store.delete", byId, ({ id }) => store.todos.delete(id))
-  register(
-    "todos.store.findRunningByThread",
-    byThread,
-    ({ threadId }) => store.todos.findRunningByThread(threadId) ?? null,
-  )
-}
-
-function registerPluginManagement(
-  ctx: HostContext,
-  opts: StartDaemonOptions,
-  logger: Logger,
-  hub: WsHub,
-  daemonInstanceId: string,
-) {
-  const { profile, homeDir, onRestart } = opts
-  const manager = new PluginManager({
-    homeDir,
-    profilesDir: opts.profilesDir ?? defaultProfilesDir(),
-    protectedIds: [...CORE_PLUGIN_IDS],
-  })
-  // Keep the original overlay separate from the effective tree, which also
-  // includes bundled defaults and extra patches.
-  const initial = manager.listOverlay(profile)
-  const boot = new Map(ctx.plugins?.map((info) => [info.id, info]))
-  const managed = path.join(homeDir, "plugins")
-  const known = new Set(
-    [...boot.values(), ...Object.values(initial)].flatMap(({ dir }) =>
-      typeof dir === "string"
-        ? [path.relative(managed, dir).split(path.sep)[0]]
-        : [],
-    ),
-  )
-  for (const dir of packageDirs(managed)) {
-    const id = path.basename(dir)
-    if (known.has(id) || boot.has(id)) continue
-    try {
-      readNativeManifest(dir)
-    } catch (cause) {
-      const error = `Invalid native plugin manifest: ${cause}`
-      boot.set(id, {
-        id,
-        dir,
-        enabled: false,
-        status: "error",
-        error,
-        health: { ...initialPluginHealth(), host: "failed", error },
-      })
-    }
-  }
-  function listPlugins(
-    current = manager.listOverlay(profile),
-    themes: ResolvedPluginTheme[] = [],
-  ) {
-    const ids = new Set([...boot.keys(), ...Object.keys(current)])
-    const clients = new Set(ctx.clientPlugins.list().map((entry) => entry.id))
-    return Array.from(ids, (id) => {
-      const running = boot.get(id)
-      const entry = Object.hasOwn(current, id) ? current[id] : undefined
-      const before = Object.hasOwn(initial, id) ? initial[id] : undefined
-      // Toggling back to a profile default may leave an explicit
-      // enabled flag where there was previously no overlay.
-      const changed = entry
-        ? !isDeepStrictEqual(
-            { enabled: running?.enabled, ...before },
-            { enabled: true, ...entry },
-          )
-        : before !== undefined
-      const info: HostPluginInfo = running
-        ? { ...running }
-        : {
-            id,
-            enabled: false,
-            status: "disabled",
-            health: initialPluginHealth(),
-          }
-      if (info.health.hostOnly === undefined && info.enabled) {
-        const client =
-          clients.has(id) && info.health.client === "absent"
-            ? "pending"
-            : info.health.client
-        info.health = { ...info.health, client, hostOnly: client === "absent" }
-      }
-      if (changed || !running) {
-        info.enabled = entry !== undefined && entry.enabled !== false
-        for (const key of ["dir", "version", "source"] as const) {
-          if (typeof entry?.[key] === "string") info[key] = entry[key]
-        }
-      }
-      const core = corePluginMetadata.get(id)
-      if (core) {
-        Object.assign(info, core)
-        info.kind = "host"
-        info.version ??= "2.0.0"
-      }
-      const pendingRestart = loadPluginMetadataAndThemes(
-        info,
-        !running || changed,
-        themes,
-      )
-      return { ...info, pendingRestart }
-    })
-  }
-  ctx.rpc.register({
-    method: "plugin.list",
-    handler: async () => listPlugins(),
-  })
-  ctx.rpc.register({
-    method: "theme.list",
-    handler: async () => {
-      const themes: ResolvedPluginTheme[] = []
-      listPlugins(manager.listOverlay(profile), themes)
-      return { themes }
-    },
-  })
-  const discovery = new PluginDiscovery({
-    homeDir,
-    fetchImpl: opts.fetchImpl,
-    listInstalled: () => {
-      const current = manager.listOverlay(profile)
-      // A removed plugin can still be running until the next restart.
-      return listPlugins(current).filter(
-        ({ id, bundled }) =>
-          bundled || !Object.hasOwn(initial, id) || Object.hasOwn(current, id),
-      )
-    },
-  })
-  const id = z.string().trim().min(1)
-  const refresh = z.boolean().optional()
-  ctx.rpc.register({
-    method: "plugin.sources.list",
-    handler: async () => discovery.listSources(),
-  })
-  ctx.rpc.register({
-    method: "plugin.sources.add",
-    handler: async (params) =>
-      discovery.addSource(z.object({ name: id, url: id }).parse(params)),
-  })
-  ctx.rpc.register({
-    method: "plugin.sources.remove",
-    handler: async (params) =>
-      discovery.removeSource(z.object({ id }).parse(params).id),
-  })
-  ctx.rpc.register({
-    method: "plugin.discover",
-    handler: async (params) =>
-      discovery.discover(
-        z
-          .object({
-            refresh,
-            query: z.string().optional(),
-            category: z.string().optional(),
-          })
-          .parse(params ?? {}),
-      ),
-  })
-  ctx.rpc.register({
-    method: "plugin.inspectRemote",
-    handler: async (params) =>
-      discovery.inspectRemote(
-        z
-          .object({
-            id: id.optional(),
-            npm: id.optional(),
-            repo: id.optional(),
-            ref: id.optional(),
-            path: id.optional(),
-            refresh,
-          })
-          .parse(params),
-      ),
-  })
-  const install = z.object({
-    spec: id.optional(),
-    repo: id.optional(),
-    ref: id.optional(),
-    path: id.optional(),
-    config: z.record(z.string(), z.unknown()).optional(),
-    noEnable: z.boolean().optional(),
-  })
-  function changed<T extends { id: string; requiresRestart: boolean }>(
-    result: T,
-  ) {
-    if (!result.requiresRestart) {
-      if ("removed" in result) boot.delete(result.id)
-      hub.publish({ type: "plugins.themesChanged" })
-    }
-    return result
-  }
-  ctx.rpc.register({
-    method: "plugin.install",
-    handler: async (params) => {
-      const { spec, ...options } = install.parse(params)
-      return changed(
-        await manager.install(id.parse(spec ?? options.repo), profile, options),
-      )
-    },
-  })
-  ctx.rpc.register({
-    method: "plugin.setEnabled",
-    handler: async (params) => {
-      const input = z.object({ id, enabled: z.boolean() }).parse(params)
-      return changed(manager.setEnabled(input.id, input.enabled, profile))
-    },
-  })
-  ctx.rpc.register({
-    method: "plugin.remove",
-    handler: async (params) =>
-      changed(manager.remove(z.object({ id }).parse(params).id, profile)),
-  })
-  let restarting = false
-  ctx.rpc.register({
-    method: "daemon.restart",
-    handler: async () => {
-      if (!onRestart)
-        return {
-          ok: false,
-          restarting: false,
-          reason: "manual_restart_required",
-        }
-      if (!restarting) {
-        restarting = true
-        setTimeout(() => {
-          void Promise.resolve()
-            .then(onRestart)
-            .catch((error) => {
-              restarting = false
-              logger("Daemon restart failed", error)
-            })
-        }, 50)
-      }
-      return { ok: true, restarting: true, pid: process.pid, daemonInstanceId }
-    },
-  })
-}
 
 export interface StartDaemonOptions {
   /** Defaults to `127.0.0.1` (single-user local-first, Red Line #7). */
@@ -653,266 +151,7 @@ export interface DaemonHandle {
 }
 
 const RPC_BODY_LIMIT = 1024 * 1024
-const DEFAULT_ATTACHMENT_LIMIT = 25 * 1024 * 1024
-const MULTIPART_OVERHEAD_LIMIT = 64 * 1024
-const rasterTypes = new Map<string, string | false>(
-  ["png", "jpg", "jpeg", "webp", "gif", "avif"].map(
-    (ext) => [`.${ext}`, mime.lookup(ext)] as const,
-  ),
-)
-
-function localPath(uri: string) {
-  try {
-    const file = uri.startsWith("file://") ? fileURLToPath(uri) : uri
-    if (path.isAbsolute(file) && !file.includes("\0")) return file
-  } catch {
-    return undefined
-  }
-}
-
-function artifactType(file: string, metadata: unknown) {
-  const ext = path.extname(file).toLowerCase()
-  if (ext === ".svg") return "image/svg+xml"
-  const raster = rasterTypes.get(ext)
-  if (raster) return raster
-  if (metadata && typeof metadata === "object" && "mimeType" in metadata) {
-    for (const type of rasterTypes.values()) {
-      if (type && metadata.mimeType === type) return type
-    }
-  }
-  return "application/octet-stream"
-}
-
-function byteRange(header: string, size: number) {
-  if (!/^bytes=\d*-\d*$/i.test(header)) return
-  // range-parser rejects oversized suffixes. HTTP serves the full file.
-  const ranges = parseRange(
-    size,
-    header[6] === "-" && Number(header.slice(7)) > size ? "bytes=0-" : header,
-  )
-  if (Array.isArray(ranges) && ranges.length === 1) return ranges[0]
-}
-
-async function sendPluginResponse(
-  req: IncomingMessage,
-  res: ServerResponse,
-  response: HttpRouteResponse,
-) {
-  const { status, headers, body, stream, filePath } = response
-  let file = response.fileHandle
-  if (!file) {
-    if (filePath === undefined) {
-      res.writeHead(status, headers)
-      if (stream) {
-        const source =
-          stream instanceof Readable ? stream : Readable.from(stream)
-        await pipeline(source, res)
-      } else {
-        res.end(body)
-      }
-      return
-    }
-
-    try {
-      file = await open(
-        filePath,
-        constants.O_RDONLY |
-          (constants.O_NOFOLLOW ?? 0) |
-          (constants.O_NONBLOCK ?? 0),
-      )
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === "ELOOP") return sendJson(res, 403, { error: "forbidden" })
-      if (code === "ENOENT" || code === "ENOTDIR")
-        return sendJson(res, 404, { error: "file not found" })
-      throw error
-    }
-  }
-  try {
-    const info = await file.stat()
-    if (!info.isFile()) return sendJson(res, 404, { error: "not a file" })
-    const { size } = info
-    for (const [name, value] of Object.entries(headers ?? {})) {
-      res.setHeader(name, value)
-    }
-    res.setHeader("Accept-Ranges", "bytes")
-    const header =
-      status === 200 && req.method === "GET" ? req.headers.range : undefined
-    const range = header === undefined ? undefined : byteRange(header, size)
-    if (header !== undefined && !range) {
-      res.setHeader("Content-Range", `bytes */${size}`)
-      res.setHeader("Content-Length", 0)
-      res.writeHead(416)
-      res.end()
-      return
-    }
-    const source =
-      size === 0 || req.method === "HEAD"
-        ? undefined
-        : file.createReadStream(range ?? { start: 0, end: size - 1 })
-    if (range) {
-      res.setHeader(
-        "Content-Range",
-        `bytes ${range.start}-${range.end}/${size}`,
-      )
-    }
-    res.setHeader("Content-Length", range ? range.end - range.start + 1 : size)
-    res.statusCode = range ? 206 : status
-    if (!source) {
-      res.end()
-      return
-    }
-    await pipeline(source, res)
-  } finally {
-    await file.close()
-  }
-}
-
-async function serveMedia(
-  res: ServerResponse,
-  file: string,
-  type: string,
-  limit: number,
-  maxAge: number,
-) {
-  let data: Buffer
-  try {
-    data = await readVerifiedRegularFile(
-      path.dirname(file),
-      path.basename(file),
-      limit,
-      "attachment_file",
-    )
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EFBIG")
-      return sendJson(res, 413, { error: "file too large" })
-    return sendJson(res, 404, { error: "file not found" })
-  }
-  if (type === "image/svg+xml")
-    res.setHeader("content-security-policy", "sandbox")
-  if (type === "application/octet-stream")
-    res.setHeader("content-disposition", "attachment")
-  res.writeHead(200, {
-    "content-type": type,
-    "content-length": data.length,
-    "x-content-type-options": "nosniff",
-    "cache-control": `private, max-age=${maxAge}`,
-  })
-  res.end(data)
-}
-
-const AVATAR_PATH_PREFIX = "/api/avatars/"
 const STOP_IDLE_TIMEOUT_MS = 5_000
-
-class PayloadTooLargeError extends Error {
-  constructor(limit: number) {
-    super(`request body exceeds ${limit} bytes`)
-    this.name = "PayloadTooLargeError"
-  }
-}
-
-async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
-  return await new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let total = 0
-    let overflowed = false
-    req.on("data", (chunk: Buffer) => {
-      total += chunk.length
-      if (total > limit) {
-        // Reject once and keep draining; destroying the socket here
-        // would kill the connection before the 413 can be delivered.
-        if (!overflowed) {
-          overflowed = true
-          reject(new PayloadTooLargeError(limit))
-        }
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on("error", reject)
-    req.on("end", () => {
-      if (!overflowed) {
-        resolve(Buffer.concat(chunks))
-      }
-    })
-  })
-}
-
-// Undici scans for the delimiter anywhere in the payload. If a token
-// occurs inside binary data, give only the delimiter lines a fresh name.
-function multipartResponse(body: Buffer, contentType: string) {
-  const type = new MIMEType(contentType)
-  const boundary = type.params.get("boundary")
-  if (!boundary || /[\r\n]/.test(boundary))
-    throw new TypeError("Invalid boundary")
-  const token = Buffer.from(`--${boundary}`)
-  const positions: number[] = []
-  let collision = false
-  for (
-    let i = body.indexOf(token);
-    i >= 0;
-    i = body.indexOf(token, i + token.length)
-  ) {
-    const end = i + token.length
-    if (
-      (i === 0 || (body[i - 2] === 13 && body[i - 1] === 10)) &&
-      ((body[end] === 13 && body[end + 1] === 10) ||
-        (body[end] === 45 && body[end + 1] === 45))
-    )
-      positions.push(i)
-    else collision = true
-  }
-  if (collision) {
-    const next = randomBytes(24).toString("hex")
-    type.params.set("boundary", next)
-    const replacement = Buffer.from(`--${next}`)
-    const chunks: Buffer[] = []
-    let start = 0
-    for (const i of positions) {
-      chunks.push(body.subarray(start, i), replacement)
-      start = i + token.length
-    }
-    body = Buffer.concat([...chunks, body.subarray(start)])
-    contentType = type.toString()
-  }
-  return new Response(new Uint8Array(body), {
-    headers: { "content-type": contentType },
-  })
-}
-
-async function uploadForm(body: Buffer, contentType: string) {
-  try {
-    const form = await multipartResponse(body, contentType).formData()
-    const fields: Record<string, string> = Object.create(null)
-    let file: File | undefined
-    form.forEach((value, key) => {
-      if (typeof value === "string") fields[key] = value
-      else file = value
-    })
-    if (file)
-      return {
-        fields,
-        filename: file.name || null,
-        contentType: file.type,
-        data: Buffer.from(await file.arrayBuffer()),
-      }
-  } catch {
-    return undefined
-  }
-}
-
-function safeExtension(filename: string | null): string {
-  if (filename === null) {
-    return ".bin"
-  }
-  const ext = path.extname(filename).toLowerCase()
-  return /^[.a-z0-9]{1,13}$/.test(ext) ? ext : ".bin"
-}
-
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, { "content-type": "application/json" })
-  res.end(JSON.stringify(payload))
-}
 
 async function resolveToken(opts: StartDaemonOptions): Promise<string> {
   if (opts.token !== undefined) {
@@ -1011,7 +250,6 @@ async function bootDaemon(
   const logger = logRing.wrapLogger(baseLogger)
   let currentSettings = loadDaemonSettings(opts.homeDir)
   const host = opts.host ?? "127.0.0.1"
-  const attachmentLimit = opts.attachmentSizeLimit ?? DEFAULT_ATTACHMENT_LIMIT
   const allowedOrigins = new Set(
     (opts.allowOrigins ?? []).filter((origin) => origin !== "*"),
   )
@@ -2103,6 +1341,7 @@ async function bootDaemon(
   const upgradedSockets = new Set<import("node:stream").Duplex>()
 
   const router = new RpcRouter(ctx.rpc, logger)
+  const handleMedia = createMediaRoutes(ctx, store, opts)
   const server: HttpServer = createServer((req, res) => {
     if (stopping) return sendJson(res, 503, { error: "Daemon stopping" })
     const upload = req.method !== "GET" && req.url?.split("?")[0] !== "/api/rpc"
@@ -2231,51 +1470,8 @@ async function bootDaemon(
       }
       return
     }
-    if (url.pathname === "/api/attachments" && req.method === "POST") {
-      await handleAttachment(req, res, url)
-      return
-    }
-    if (url.pathname === "/api/avatars" && req.method === "POST") {
-      await handleAvatarUpload(req, res)
-      return
-    }
-    if (url.pathname.startsWith(AVATAR_PATH_PREFIX) && req.method === "GET") {
-      await handleAvatarGet(res, url)
-      return
-    }
-    if (req.method === "GET") {
-      const match = /^\/api\/artifacts\/([^/]+)\/content$/.exec(url.pathname)
-      if (match) {
-        let id: string
-        try {
-          id = decodeURIComponent(match[1])
-        } catch {
-          return sendJson(res, 400, { error: "invalid artifact id" })
-        }
-        const artifact = store.artifacts.get(id)
-        if (!artifact)
-          return sendJson(res, 404, { error: "artifact not found" })
-        const file = localPath(artifact.uri)
-        if (!file)
-          return sendJson(res, 404, { error: "artifact has no local file" })
-        return serveMedia(
-          res,
-          file,
-          artifactType(file, artifact.metadata),
-          attachmentLimit,
-          3600,
-        )
-      }
-      if (url.pathname === "/api/local-image") {
-        const rawPath = url.searchParams.get("path")?.trim()
-        const file = rawPath && !rawPath.includes("\0") && localPath(rawPath)
-        if (!file) return sendJson(res, 400, { error: "invalid image path" })
-        const type = rasterTypes.get(path.extname(file).toLowerCase())
-        if (!type)
-          return sendJson(res, 403, { error: "unsupported image type" })
-        return serveMedia(res, file, type, attachmentLimit, 300)
-      }
-    }
+    const media = handleMedia(req, res, url)
+    if (media) return media
     if (url.pathname === "/api/events" || url.pathname === "/ws") {
       sendJson(res, 426, { error: "websocket upgrade required" })
       return
@@ -2362,141 +1558,6 @@ async function bootDaemon(
       })
     }
   }
-  async function handleAttachment(
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-  ): Promise<void> {
-    const contentType = req.headers["content-type"] ?? ""
-    let body: Buffer
-    try {
-      body = await readBody(req, attachmentLimit)
-    } catch (error) {
-      if (error instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: error.message })
-        return
-      }
-      throw error
-    }
-    let filename: string | null = null
-    let mimeType = normalizeMimeType(contentType)
-    let data = body
-    const fields: Record<string, string> = Object.create(null)
-    for (const key of ["workspaceId", "threadId", "kind", "label"]) {
-      const value = url.searchParams.get(key)
-      if (value !== null) {
-        fields[key] = value
-      }
-    }
-    if (contentType.toLowerCase().startsWith("multipart/form-data")) {
-      const parsed = await uploadForm(body, contentType)
-      if (!parsed)
-        return sendJson(res, 400, { error: "invalid multipart upload" })
-      Object.assign(fields, parsed.fields)
-      filename = parsed.filename
-      mimeType = normalizeMimeType(parsed.contentType)
-      data = parsed.data
-    }
-    for (const key of ["workspaceId", "threadId", "kind", "label"]) {
-      if (!fields[key]) {
-        sendJson(res, 400, { error: `missing "${key}"` })
-        return
-      }
-    }
-    const dir = path.join(opts.homeDir, "attachments")
-    const name = `${randomBytes(16).toString("hex")}${safeExtension(filename)}`
-    const filePath = path.join(dir, name)
-    await writeFileAtomic(filePath, data)
-    let artifact: ReturnType<typeof ctx.artifacts.attach>
-    try {
-      artifact = ctx.artifacts.attach({
-        workspaceId: fields.workspaceId,
-        threadId: fields.threadId,
-        kind: fields.kind,
-        label: fields.label,
-        uri: pathToFileURL(filePath).href,
-        metadata: {
-          size: data.length,
-          filename,
-          ...(fields.kind === "image" && mimeType?.startsWith("image/")
-            ? { mimeType }
-            : {}),
-        },
-      })
-    } catch (error) {
-      await rm(filePath, { force: true })
-      throw error
-    }
-    sendJson(res, 201, artifact)
-  }
-
-  async function handleAvatarUpload(
-    req: IncomingMessage,
-    res: ServerResponse,
-  ): Promise<void> {
-    const rawContentType = req.headers["content-type"] ?? ""
-    const isMultipart = rawContentType
-      .toLowerCase()
-      .startsWith("multipart/form-data")
-    const readLimit = isMultipart
-      ? AVATAR_MAX_BYTES + MULTIPART_OVERHEAD_LIMIT
-      : AVATAR_MAX_BYTES
-    let body: Buffer
-    try {
-      body = await readBody(req, readLimit)
-    } catch (error) {
-      if (error instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: error.message })
-        return
-      }
-      throw error
-    }
-    let mimeType: string | null
-    let data: Buffer
-    if (isMultipart) {
-      const parsed = await uploadForm(body, rawContentType)
-      if (!parsed) return sendJson(res, 400, { error: "missing avatar file" })
-      mimeType = normalizeMimeType(parsed.contentType)
-      data = parsed.data
-    } else {
-      mimeType = normalizeMimeType(rawContentType)
-      data = body
-    }
-    try {
-      const stored = await saveAvatar(opts.homeDir, mimeType, data)
-      sendJson(res, 201, stored)
-    } catch (error) {
-      if (error instanceof AvatarError) {
-        sendJson(res, error.status, { error: error.message })
-        return
-      }
-      throw error
-    }
-  }
-
-  async function handleAvatarGet(res: ServerResponse, url: URL): Promise<void> {
-    const rawId = url.pathname.slice(AVATAR_PATH_PREFIX.length)
-    try {
-      const avatar = await loadAvatar(opts.homeDir, rawId)
-      if (avatar === null) {
-        sendJson(res, 404, { error: "avatar not found" })
-        return
-      }
-      res.writeHead(200, {
-        "content-type": avatar.mimeType,
-        "content-length": String(avatar.data.length),
-        ...AVATAR_SECURITY_HEADERS,
-      })
-      res.end(avatar.data)
-    } catch (error) {
-      if (error instanceof AvatarError) {
-        sendJson(res, error.status, { error: error.message })
-        return
-      }
-      throw error
-    }
-  }
-
   async function serveStatic(pathname: string, res: ServerResponse) {
     if (opts.staticDir === undefined) {
       return false

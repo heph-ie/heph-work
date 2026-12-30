@@ -20,6 +20,7 @@ import type {
 import { expect, it, vi } from "vitest"
 import manifest from "../heph-plugin.json" with { type: "json" }
 import skills from "./index.js"
+import * as scanner from "./skills-scan.js"
 
 it("lists user and thread skills through the RPC sandbox", async ({
   onTestFinished,
@@ -165,7 +166,9 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
     workspaceId: "w",
     threadId: undefined,
   })
-  const fetch = (name: string) => read.handler({ name }, caller)
+  const scan = vi.spyOn(scanner, "listInstalledSkills")
+  const turn = { ...caller, turnId: "turn" }
+  const fetch = (name: string) => read.handler({ name }, turn)
   expect(await fetch("local")).toEqual({
     _untrustedData: true,
     ...local,
@@ -181,6 +184,11 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
   for (const invalid of ["Foreign", "linked", "folder"]) {
     await expect(fetch(invalid)).rejects.toThrow("Skill not found")
   }
+  expect(scan).toHaveBeenCalledTimes(1)
+  await read.handler({ name: "Global" }, { ...turn, workspaceId: "other" })
+  await read.handler({ name: "Global" }, { ...turn, turnId: "next" })
+  expect(scan).toHaveBeenCalledTimes(3)
+  scan.mockRestore()
   const properties = read.inputJsonSchema.properties as {
     name: { type?: string; minLength?: number; pattern?: string }
   }

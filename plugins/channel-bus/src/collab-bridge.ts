@@ -75,6 +75,74 @@ export async function callCollabTool(
   }
 }
 
+// The daemon transports errors as strings. Return only known guidance, never
+// raw exception text, which may include plugin secrets or a stack trace.
+function collabToolError(name: string, error: unknown) {
+  const text = error instanceof Error ? error.message : ""
+  const fail = (code: string, message: string, ...nextActions: string[]) => ({
+    code,
+    message,
+    retryable: false,
+    ...(nextActions.length ? { nextActions } : {}),
+  })
+  if (text.includes("request_conflict"))
+    return fail(
+      "request_conflict",
+      "The clientRequestId belongs to a different request.",
+      "Retry with identical arguments or use a fresh clientRequestId for new work.",
+    )
+  if (
+    /waiting on a question|pending delegated question|task_waiting_for_answer/i.test(
+      text,
+    )
+  ) {
+    return fail(
+      "task_waiting_for_answer",
+      "Nothing was sent. The child is waiting for an answer.",
+      "Use task_status to find pendingQuestionId and childThreadId.",
+      "Read the question with pending_request. Respond only if the user's instructions establish the answer, otherwise ask the user.",
+    )
+  }
+  if (
+    /not allowed|permission denied|does not belong|not accessible|not a delegated task owned|identity mismatch|does not own|requires? an active|not the active Lead|depth limit|permission_denied/i.test(
+      text,
+    )
+  )
+    return fail(
+      "permission_denied",
+      "This session cannot perform the requested action.",
+    )
+  if (
+    /Engine identities cannot|exactly one of target|target agent|targetAgent|targetWorkspaceId|targetEngine|unavailable or disabled|invalid_target/i.test(
+      text,
+    )
+  )
+    return fail(
+      "invalid_target",
+      "Specify exactly one of targetAgent, targetAgentProfileId or targetEngine.",
+      "Use list_team_agents to select an available target and project.",
+    )
+  if (/not found|unknown collab tool|not_found/i.test(text))
+    return fail("not_found", "The requested tool or resource was not found.")
+  if (/exactly one of taskId|✖|tool param|expected plain object/i.test(text))
+    return fail(
+      "invalid_input",
+      "Check the tool's required fields and argument limits.",
+      name === "task_status"
+        ? "Use taskId or 1–20 taskIds."
+        : name === "task_send"
+          ? "Use taskId or childThreadId and a nonblank message."
+          : "Review the input schema in tools/list.",
+    )
+  if (/fetch failed|ECONNREFUSED|service unavailable/i.test(text))
+    return {
+      code: "unavailable",
+      message: "The collaboration service is unavailable.",
+      retryable: true,
+    }
+  return fail("tool_error", "The tool could not complete the request.")
+}
+
 /**
  * Builds the bridge's MCP server. Returns the plain handler functions
  * alongside the SDK server so unit tests can drive role discovery and
@@ -122,10 +190,6 @@ export async function createCollabBridgeServer(
   }))
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const name = request.params.name
-    const toolError = (message: string): CallToolResult => ({
-      content: [{ type: "text", text: message }],
-      isError: true,
-    })
     try {
       const result = await callCollabTool(
         name,
@@ -139,7 +203,15 @@ export async function createCollabBridgeServer(
       }
       return toolResult
     } catch (error) {
-      return toolError(error instanceof Error ? error.message : String(error))
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ error: collabToolError(name, error) }),
+          },
+        ],
+        isError: true,
+      }
     }
   })
   return {

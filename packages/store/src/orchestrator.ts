@@ -19,7 +19,6 @@ import {
   ContextHandoffStrategySchema,
   ContextUsageSchema,
   type DecisionGate,
-  DecisionGateSchema,
   type DelegatedQuestion,
   DelegatedQuestionAnsweredBySchema,
   DelegatedQuestionSchema,
@@ -39,10 +38,7 @@ import {
   isProjectAllowedForBot,
   isProjectWorkspace,
   isTerminalDelegatedTaskStatus,
-  isTurnExecuting,
-  isTurnTerminal,
   type MemberSession,
-  MemberSessionSchema,
   MemoryEntrySchema,
   MemorySaveInputSchema,
   type Message,
@@ -51,7 +47,6 @@ import {
   PermissionPolicySchema,
   personaConfigHash,
   reduceDelegatedTask,
-  resolveAcpPermission,
   type StoreDomainEvent,
   StoreDomainEventSchema,
   type Thread,
@@ -61,7 +56,6 @@ import {
   ThreadSchema,
   type Turn,
   type TurnEvent,
-  TurnEventSchema,
   TurnSchema,
   transitionOutbox,
   type Workspace,
@@ -77,7 +71,7 @@ import {
   type EffectLane,
   type EffectWorkerPool,
 } from "./effect-worker.js"
-import { compactSettledEvents } from "./maintenance.js"
+import { applyGateCommand } from "./gate-commands.js"
 import {
   applyMemoryChange,
   createSuggestion,
@@ -86,6 +80,8 @@ import {
   resolveSuggestion,
 } from "./memory-commands.js"
 import { assertReplay, fingerprint } from "./request-fingerprint.js"
+import { applySessionCommand } from "./session-commands.js"
+import { applyTurnCommand } from "./turn-commands.js"
 
 export function now(): string {
   return new Date().toISOString()
@@ -685,6 +681,7 @@ const CommandSchemas = [
     hopCount: MessageSchema.shape.hopCount.optional(),
   }),
   cmd("turn.start", {
+    awaitingWriteLock: z.boolean().optional(),
     threadId: z.string().min(1),
     memberSessionId: z.string().min(1),
     agentProfileId: z.string().min(1).optional(),
@@ -1270,6 +1267,17 @@ export class Orchestrator {
   // parses the resulting entity snapshot through @heph/protocol, writes rows,
   // and records post-commit events. No external I/O ever runs here.
   // -------------------------------------------------------------------------
+
+  private readonly sessionContext = {
+    db: this,
+    mustWorkspace: this.mustWorkspace.bind(this),
+    mustAgent: this.mustAgent.bind(this),
+    mustThread: this.mustThread.bind(this),
+    mustTurn: this.mustTurn.bind(this),
+    insert: this.insert.bind(this),
+    event: this.event.bind(this),
+    effectsOf: this.effectsOf.bind(this),
+  }
 
   private apply(command: StoreCommand): ApplyOutcome {
     switch (command.type) {
@@ -2372,243 +2380,14 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
-      case "member_session.upsert": {
-        const thread = this.mustThread(command.threadId)
-        this.mustAgent(command.agentProfileId)
-        const existingRow = this.sql(
-          "SELECT * FROM member_sessions WHERE thread_id = ? AND agent_profile_id = ?",
-        ).get(thread.id, command.agentProfileId)
-        let session: MemberSession
-        if (existingRow) {
-          const current = mapMemberSession(existingRow as Row)
-          session = MemberSessionSchema.parse({
-            ...current,
-            contextUsage:
-              command.acpSessionId !== undefined &&
-              command.acpSessionId !== current.acpSessionId
-                ? undefined
-                : current.contextUsage,
-            ...(command.acpSessionId !== undefined
-              ? { acpSessionId: command.acpSessionId }
-              : {}),
-            // ACP may finish its own request while a plugin gate is still open.
-            status:
-              command.status === "running" &&
-              current.status === "waiting_gate" &&
-              this.sql(
-                "SELECT 1 FROM turns WHERE member_session_id = ? AND status = 'waiting_gate' LIMIT 1",
-              ).get(current.id)
-                ? "waiting_gate"
-                : (command.status ?? current.status),
-            lastSeenSequence: Math.max(
-              current.lastSeenSequence,
-              command.lastSeenSequence ?? current.lastSeenSequence,
-            ),
-            stoppedThroughSequence: Math.max(
-              current.stoppedThroughSequence,
-              command.stoppedThroughSequence ?? current.stoppedThroughSequence,
-            ),
-            ...(command.pendingForkPrefix !== undefined
-              ? { pendingForkPrefix: command.pendingForkPrefix }
-              : {}),
-            needsSessionReset: current.needsSessionReset ?? false,
-            updatedAt: now(),
-          })
-          // In-place update: an INSERT OR REPLACE would implicitly delete the
-          // parent row that turns.member_session_id references.
-          this.sql(
-            `UPDATE member_sessions
-               SET acp_session_id = ?, status = ?, last_seen_sequence = ?,
-                   stopped_through_sequence = ?, pending_fork_prefix = ?, context_usage = ?,
-                   updated_at = ?
-             WHERE id = ?`,
-          ).run(
-            session.acpSessionId ?? null,
-            session.status,
-            session.lastSeenSequence,
-            session.stoppedThroughSequence,
-            session.pendingForkPrefix ?? null,
-            jstr(session.contextUsage),
-            session.updatedAt,
-            session.id,
-          )
-        } else {
-          session = MemberSessionSchema.parse({
-            id: randomUUID(),
-            threadId: thread.id,
-            agentProfileId: command.agentProfileId,
-            acpSessionId: command.acpSessionId,
-            status: command.status ?? "idle",
-            lastSeenSequence: command.lastSeenSequence ?? 0,
-            stoppedThroughSequence: command.stoppedThroughSequence ?? 0,
-            pendingForkPrefix: command.pendingForkPrefix,
-            needsSessionReset: false,
-            createdAt: now(),
-            updatedAt: now(),
-          })
-          this.insert("member_sessions", {
-            id: session.id,
-            thread_id: session.threadId,
-            agent_profile_id: session.agentProfileId,
-            acp_session_id: session.acpSessionId ?? null,
-            status: session.status,
-            last_seen_sequence: session.lastSeenSequence,
-            stopped_through_sequence: session.stoppedThroughSequence,
-            pending_fork_prefix: session.pendingForkPrefix ?? null,
-            needs_session_reset: 0,
-            created_at: session.createdAt,
-            updated_at: session.updatedAt,
-          })
-        }
-        return {
-          value: session,
-          events: [
-            this.event("member_session.upserted", thread.workspaceId, {
-              memberSession: session,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "member_session.update_context_usage": {
-        const current = this.mustMemberSession(command.memberSessionId)
-        const { used, size } = command.contextUsage
-        if (
-          current.contextUsage?.used === used &&
-          current.contextUsage.size === size
-        )
-          return {
-            value: current,
-            events: [],
-            effects: this.effectsOf(command),
-          }
-        const thread = this.mustThread(current.threadId)
-        const updatedAt = now()
-        const contextUsage = { ...command.contextUsage, updatedAt }
-        this.sql(
-          "UPDATE member_sessions SET context_usage = ?, updated_at = ? WHERE id = ?",
-        ).run(jstr(contextUsage), updatedAt, current.id)
-        const memberSession = { ...current, contextUsage, updatedAt }
-        return {
-          value: memberSession,
-          events: [
-            this.event("member_session.upserted", thread.workspaceId, {
-              memberSession,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "member_session.remove": {
-        const session = this.mustMemberSession(command.id)
-        this.sql("DELETE FROM member_sessions WHERE id = ?").run(session.id)
-        return {
-          value: session.id,
-          events: [
-            this.event("member_session.removed", session.threadId, {
-              memberSessionId: session.id,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "member_session.markPendingForkPrefix": {
-        const rows = this.sql(
-          "SELECT * FROM member_sessions WHERE thread_id = ? AND agent_profile_id = ?",
-        ).all(command.threadId, command.agentProfileId)
-        if (rows.length === 0) {
-          throw new Error("member session not found")
-        }
-        const current = mapMemberSession(rows[0] as Row)
-        this.sql(
-          "UPDATE member_sessions SET pending_fork_prefix = ?, updated_at = ? WHERE id = ?",
-        ).run(command.prefix, now(), current.id)
-        const session = this.mustMemberSession(current.id)
-        return {
-          value: session,
-          events: [
-            this.event("member_session.upserted", session.threadId, {
-              memberSession: session,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "member_session.advanceStoppedThrough": {
-        const thread = this.mustThread(command.threadId)
-        const targets = this.sql(
-          "SELECT id FROM member_sessions WHERE thread_id = ? AND stopped_through_sequence < ?",
-        ).all(thread.id, command.sequence)
-        for (const row of targets) {
-          this.sql(
-            "UPDATE member_sessions SET stopped_through_sequence = ?, updated_at = ? WHERE id = ?",
-          ).run(command.sequence, now(), String((row as Row).id))
-        }
-        const events = targets.map((row) =>
-          this.event("member_session.upserted", thread.workspaceId, {
-            memberSession: this.mustMemberSession(String((row as Row).id)),
-          }),
-        )
-        return {
-          value: targets.length,
-          events,
-          effects: this.effectsOf(command),
-        }
-      }
-      case "member_session.clearAppliedPersona": {
-        const current = this.mustMemberSession(command.id)
-        const thread = this.mustThread(current.threadId)
-        // Preserve any independent reset requested while the prompt was running.
-        this.sql(
-          `UPDATE member_sessions SET applied_persona_hash = NULL,
-             context_usage = CASE WHEN ? AND needs_session_reset THEN NULL ELSE context_usage END,
-             needs_session_reset = CASE WHEN ? THEN 0 ELSE needs_session_reset END,
-             updated_at = ? WHERE id = ?`,
-        ).run(
-          Number(command.resetFulfilled),
-          Number(command.resetFulfilled),
-          now(),
-          current.id,
-        )
-        const session = this.mustMemberSession(current.id)
-        return {
-          value: session,
-          events: [
-            this.event("member_session.upserted", thread.workspaceId, {
-              memberSession: session,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "member_session.markPersonaApplied": {
-        const thread = this.mustThread(command.threadId)
-        const row = this.sql(
-          "SELECT * FROM member_sessions WHERE thread_id = ? AND agent_profile_id = ?",
-        ).get(command.threadId, command.agentProfileId)
-        if (!row) {
-          throw new Error("member session not found")
-        }
-        const current = mapMemberSession(row as Row)
-        this.sql(
-          `UPDATE member_sessions
-             SET needs_session_reset = 0,
-                 context_usage = CASE WHEN needs_session_reset THEN NULL ELSE context_usage END,
-                 applied_persona_hash = ?,
-                 updated_at = ?
-           WHERE id = ?`,
-        ).run(command.personaHash, now(), current.id)
-        const session = this.mustMemberSession(current.id)
-        return {
-          value: session,
-          events: [
-            this.event("member_session.upserted", thread.workspaceId, {
-              memberSession: session,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
+      case "member_session.upsert":
+      case "member_session.update_context_usage":
+      case "member_session.remove":
+      case "member_session.markPendingForkPrefix":
+      case "member_session.advanceStoppedThrough":
+      case "member_session.clearAppliedPersona":
+      case "member_session.markPersonaApplied":
+        return applySessionCommand(this.sessionContext, command)
       case "delivery.apply": {
         if (["enqueue", "resume", "promote"].includes(command.action.op))
           this.assertThreadAcceptingWork(command.threadId)
@@ -2688,262 +2467,17 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
-      case "turn.start": {
-        this.assertThreadAcceptingWork(command.threadId)
-        const thread = this.mustThread(command.threadId)
-        const session = this.mustMemberSession(command.memberSessionId)
-        if (session.threadId !== thread.id) {
-          throw new Error("member session does not belong to the thread")
-        }
-        this.requireAvailableAgent(
-          command.agentProfileId ?? session.agentProfileId,
-          thread.workspaceId,
-        )
-        const turn = TurnSchema.parse({
-          id: randomUUID(),
-          threadId: thread.id,
-          memberSessionId: session.id,
-          agentProfileId: command.agentProfileId ?? session.agentProfileId,
-          triggerMessageId: command.triggerMessageId,
-          triggerSequence: command.triggerSequence ?? 0,
-          status: "running",
-          handedOff: false,
-          createdAt: now(),
-        })
-        this.insert("turns", {
-          id: turn.id,
-          thread_id: turn.threadId,
-          member_session_id: turn.memberSessionId,
-          agent_profile_id: turn.agentProfileId,
-          trigger_message_id: turn.triggerMessageId ?? null,
-          trigger_sequence: turn.triggerSequence,
-          status: turn.status,
-          completed_reply: turn.completedReply ?? null,
-          handed_off: turn.handedOff ? 1 : 0,
-          token_usage: jstr(turn.tokenUsage),
-          duration_ms: turn.durationMs ?? null,
-          artifact_ids: jstr(turn.artifactIds),
-          created_at: turn.createdAt,
-          completed_at: turn.completedAt ?? null,
-        })
-        return {
-          value: turn,
-          events: [this.event("turn.started", thread.workspaceId, { turn })],
-          effects: this.effectsOf(command),
-        }
-      }
+      case "turn.start":
       case "turn.complete":
       case "turn.fail":
-      case "turn.cancel": {
-        const turn = this.mustTurn(command.turnId)
-        this.mustNotFinished(turn)
-        const thread = this.mustThread(turn.threadId)
-        const events: StoreDomainEvent[] = []
-        const timestamp = now()
-        this.dispatch({
-          type: "delivery.apply",
-          threadId: thread.id,
-          action: { op: "expired", turnId: turn.id },
-        })
-        if (command.type !== "turn.complete") {
-          this.dispatch({
-            type: "delivery.apply",
-            threadId: thread.id,
-            action: { op: "pause" },
-          })
-        }
-        const completion =
-          command.type === "turn.complete" ? command : undefined
-        const status = completion
-          ? "completed"
-          : command.type === "turn.fail"
-            ? "failed"
-            : "cancelled"
-        if (completion) {
-          this.sql(
-            `UPDATE turns SET completed_reply = ?, token_usage = ?,
-                 duration_ms = ?, artifact_ids = ? WHERE id = ?`,
-          ).run(
-            completion.completedReply ?? null,
-            jstr(completion.tokenUsage),
-            completion.durationMs ?? null,
-            jstr(completion.artifactIds),
-            turn.id,
-          )
-        }
-        if (command.type === "turn.fail" && command.message !== undefined) {
-          const failed = this.appendTurnEvent(turn.id, {
-            kind: "error",
-            payload: { message: command.message },
-          })
-          events.push(
-            this.event("turn_event.appended", thread.workspaceId, {
-              turnEvent: failed,
-            }),
-          )
-        }
-        this.sql(
-          `UPDATE turns SET status = ?, completed_at = ?, compaction_cursor = ''
-           WHERE id = ?`,
-        ).run(status, timestamp, turn.id)
-        compactSettledEvents(this, turn.id)
-        // Settle every owner at once. Individual gate resolutions would
-        // transiently resume the member while cancelling the last gate.
-        const gates = this.sql(
-          `UPDATE decision_gates SET status = 'cancelled', resolved_at = ?
-           WHERE turn_id = ? AND status = 'pending' RETURNING id`,
-        ).all(timestamp, turn.id)
-        for (const gate of gates) {
-          events.push(
-            this.event("gate.cancelled", thread.workspaceId, {
-              gateId: gate.id,
-            }),
-          )
-        }
-        this.sql(
-          `UPDATE member_sessions SET
-             status = COALESCE((
-               SELECT status FROM turns WHERE member_session_id = ?
-               AND status IN ('running', 'waiting_gate')
-               ORDER BY status DESC LIMIT 1
-             ), ?),
-             last_seen_sequence = MAX(last_seen_sequence, ?),
-             pending_fork_prefix = CASE WHEN pending_fork_prefix = ?
-               THEN '' ELSE pending_fork_prefix END,
-             updated_at = ? WHERE id = ?`,
-        ).run(
-          turn.memberSessionId,
-          status === "failed" ? "error" : "idle",
-          completion?.lastSeenSequence ?? 0,
-          completion?.clearPendingForkPrefix ?? null,
-          timestamp,
-          turn.memberSessionId,
-        )
-        const finished = this.mustTurn(turn.id)
-        events.push(
-          this.event("member_session.upserted", thread.workspaceId, {
-            memberSession: this.mustMemberSession(turn.memberSessionId),
-          }),
-          this.event("turn.completed", thread.workspaceId, {
-            turn: finished,
-            ...(command.type === "turn.fail" ? { error: command.message } : {}),
-          }),
-        )
-        return { value: finished, events, effects: this.effectsOf(command) }
-      }
-      case "turn.claimHandoff": {
-        const turn = this.mustTurn(command.turnId)
-        const result = this.sql(
-          "UPDATE turns SET handed_off = 1 WHERE id = ? AND handed_off = 0",
-        ).run(turn.id)
-        return {
-          value: Number(result.changes) === 1,
-          events: [],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "turn_event.append": {
-        const turn = this.mustTurn(command.turnId)
-        const event = this.appendTurnEvent(turn.id, command)
-        const thread = this.mustThread(turn.threadId)
-        return {
-          value: event,
-          events: [
-            this.event("turn_event.appended", thread.workspaceId, {
-              turnEvent: event,
-            }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "gate.raise": {
-        this.mustWorkspace(command.workspaceId)
-        const thread = this.mustThread(command.threadId)
-        if (thread.workspaceId !== command.workspaceId) {
-          throw new Error("thread does not belong to the workspace")
-        }
-        if (command.turnId) {
-          const owner = this.mustTurn(command.turnId)
-          if (owner.threadId !== thread.id)
-            throw new Error("gate turn belongs to a different thread")
-          this.mustNotFinished(owner)
-        }
-        const gate = DecisionGateSchema.parse({
-          id: randomUUID(),
-          workspaceId: command.workspaceId,
-          threadId: thread.id,
-          turnId: command.turnId,
-          kind: command.kind,
-          status: "pending",
-          title: command.title,
-          payload: command.payload,
-          createdAt: now(),
-        })
-        this.insert("decision_gates", {
-          id: gate.id,
-          workspace_id: gate.workspaceId,
-          thread_id: gate.threadId,
-          turn_id: gate.turnId ?? null,
-          kind: gate.kind,
-          status: gate.status,
-          title: gate.title,
-          payload: jstr(gate.payload) ?? "null",
-          resolution: null,
-          resolved_by: null,
-          created_at: gate.createdAt,
-          resolved_at: gate.resolvedAt ?? null,
-        })
-        return {
-          value: gate,
-          events: [
-            ...this.syncPermissionWait(gate),
-            this.event("gate.raised", gate.workspaceId, { gate }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "gate.resolve": {
-        const gate = this.mustGate(command.gateId)
-        if (command.actor !== "human") {
-          throw new Error("only a human actor may resolve a decision gate")
-        }
-        if (gate.status !== "pending") {
-          throw new Error(`gate is not pending (status: ${gate.status})`)
-        }
-        const resolution = resolveAcpPermission(gate, command.resolution)
-        this.sql(
-          `UPDATE decision_gates
-             SET status = 'resolved', resolution = ?, resolved_by = 'human',
-                 resolved_at = ?
-           WHERE id = ?`,
-        ).run(jstr(resolution) ?? "null", now(), gate.id)
-        const resolved = this.mustGate(gate.id)
-        return {
-          value: resolved,
-          events: [
-            ...this.syncPermissionWait(gate),
-            this.event("gate.resolved", gate.workspaceId, { gate: resolved }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
-      case "gate.cancel": {
-        const gate = this.mustGate(command.gateId)
-        if (gate.status !== "pending") {
-          throw new Error(`gate is not pending (status: ${gate.status})`)
-        }
-        this.sql(
-          "UPDATE decision_gates SET status = 'cancelled' WHERE id = ?",
-        ).run(gate.id)
-        return {
-          value: true,
-          events: [
-            ...this.syncPermissionWait(gate),
-            this.event("gate.cancelled", gate.workspaceId, { gateId: gate.id }),
-          ],
-          effects: this.effectsOf(command),
-        }
-      }
+      case "turn.cancel":
+      case "turn.claimHandoff":
+      case "turn_event.append":
+        return applyTurnCommand(this.sessionContext, command)
+      case "gate.raise":
+      case "gate.resolve":
+      case "gate.cancel":
+        return applyGateCommand(this.sessionContext, command)
       case "worktree.create": {
         this.mustWorkspace(command.workspaceId)
         const worktree = WorktreeSchema.parse({
@@ -3514,31 +3048,6 @@ export class Orchestrator {
 
   // A turn may have several parallel permission requests. Commit the
   // projection with the gate so observers never resume on a partial approval.
-  private syncPermissionWait(gate: DecisionGate): StoreDomainEvent[] {
-    if (gate.kind !== "permission" || !gate.turnId) return []
-    const turn = this.mustTurn(gate.turnId)
-    if (turn.threadId !== gate.threadId)
-      throw new Error("gate turn belongs to a different thread")
-    if (!isTurnExecuting(turn.status)) return []
-    const pending = this.sql(
-      "SELECT 1 FROM decision_gates WHERE turn_id = ? AND kind = 'permission' AND status = 'pending' LIMIT 1",
-    ).get(turn.id)
-    const status = pending ? "waiting_gate" : "running"
-    if (turn.status === status) return []
-    this.sql("UPDATE turns SET status = ? WHERE id = ?").run(status, turn.id)
-    this.sql(
-      "UPDATE member_sessions SET status = ?, updated_at = ? WHERE id = ?",
-    ).run(status, now(), turn.memberSessionId)
-    return [
-      this.event("turn.updated", gate.workspaceId, {
-        turn: { ...turn, status },
-      }),
-      this.event("member_session.upserted", gate.workspaceId, {
-        memberSession: this.mustMemberSession(turn.memberSessionId),
-      }),
-    ]
-  }
-
   private effectsOf(command: StoreCommand): OutboxRecord[] {
     return (command.effects ?? []).map((effect) => ({
       id: randomUUID(),
@@ -3708,44 +3217,6 @@ export class Orchestrator {
     return this.mustThread(threadId)
   }
 
-  private appendTurnEvent(
-    turnId: string,
-    input: { parentId?: string; kind: TurnEvent["kind"]; payload?: unknown },
-  ): TurnEvent {
-    const sequence = Number(
-      (
-        this.sql(
-          "SELECT COALESCE(MAX(sequence), -1) + 1 AS next FROM turn_events WHERE turn_id = ?",
-        ).get(turnId) as Row
-      ).next,
-    )
-    const event = TurnEventSchema.parse({
-      id: randomUUID(),
-      turnId,
-      parentId: input.parentId,
-      sequence,
-      kind: input.kind,
-      payload: input.payload,
-      createdAt: now(),
-    })
-    this.insert("turn_events", {
-      id: event.id,
-      turn_id: event.turnId,
-      parent_id: event.parentId ?? null,
-      sequence: event.sequence,
-      kind: event.kind,
-      payload: jstr(event.payload) ?? "null",
-      created_at: event.createdAt,
-    })
-    return event
-  }
-
-  private mustNotFinished(turn: Turn): void {
-    if (isTurnTerminal(turn.status)) {
-      throw new Error(`turn already finished (${turn.status})`)
-    }
-  }
-
   private validateBotConfig(botConfig: AgentProfile["botConfig"]) {
     if (!botConfig) return
     for (const id of botConfig.allowedWorkspaceIds ?? [])
@@ -3824,28 +3295,12 @@ export class Orchestrator {
     return mapThread(row as Row)
   }
 
-  private mustMemberSession(id: string): MemberSession {
-    const row = this.sql("SELECT * FROM member_sessions WHERE id = ?").get(id)
-    if (!row) {
-      throw new Error(`member session ${id} not found`)
-    }
-    return mapMemberSession(row as Row)
-  }
-
   private mustTurn(id: string): Turn {
     const row = this.sql("SELECT * FROM turns WHERE id = ?").get(id)
     if (!row) {
       throw new Error(`turn ${id} not found`)
     }
     return mapTurn(row as Row)
-  }
-
-  private mustGate(id: string): DecisionGate {
-    const row = this.sql("SELECT * FROM decision_gates WHERE id = ?").get(id)
-    if (!row) {
-      throw new Error(`gate ${id} not found`)
-    }
-    return mapGate(row as Row)
   }
 
   private mustWorktree(id: string): Worktree {

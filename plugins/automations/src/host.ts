@@ -6,6 +6,7 @@ import {
   type ExecutionPost,
   type HephHostContext,
   inspectExecution,
+  registerTypedRpc,
   requireExecutionAgent,
   workspaceRoot,
 } from "@heph/plugin-sdk/host"
@@ -41,8 +42,6 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   const report = (err: unknown) => ctx.logger("Automations", err)
   const call = <T>(method: string, input: unknown = {}) =>
     ctx.rpc.dispatch(method, input) as Promise<T>
-  const rpc = (method: string, handler: (input: unknown) => unknown) =>
-    ctx.rpc.register({ method, handler })
   const update = (id: string, patch: AutomationPatch) =>
     call<Automation>("automations.store.update", { id, patch })
   const updateRun = (id: string, patch: AutomationRunPatch) =>
@@ -275,11 +274,10 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       .catch(report)
   }
 
-  rpc("automations.capabilities", () => ({
+  registerTypedRpc(ctx, "automations.capabilities", z.unknown(), () => ({
     canEnqueueTodo: hasTodos() ?? false,
   }))
-  rpc("automations.previewNextRun", (input) => {
-    const data = preview.parse(input)
+  registerTypedRpc(ctx, "automations.previewNextRun", preview, (data) => {
     try {
       return {
         valid: true,
@@ -289,21 +287,24 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       return { valid: false, error: reason(error) }
     }
   })
-  rpc("automations.list", (input) => call("automations.store.list", input))
-  rpc("automations.listRuns", (input) =>
-    call(
-      "automations.store.listRuns",
-      z
-        .object({
-          automationId: z.string().min(1),
-          limit: z.number().int().positive().optional(),
-        })
-        .strict()
-        .parse(input),
-    ),
+  registerTypedRpc(
+    ctx,
+    "automations.list",
+    z
+      .strictObject({ workspaceId: z.string().trim().min(1).optional() })
+      .default({}),
+    (input) => call("automations.store.list", input),
   )
-  async function create(input: unknown) {
-    const data = AutomationCreateSchema.parse(input)
+  registerTypedRpc(
+    ctx,
+    "automations.listRuns",
+    z.strictObject({
+      automationId: z.string().min(1),
+      limit: z.number().int().positive().optional(),
+    }),
+    (input) => call("automations.store.listRuns", input),
+  )
+  async function create(data: z.output<typeof AutomationCreateSchema>) {
     assertAutomationExecution(data)
     await requireExecutionAgent(ctx, data.workspaceId, data.agentProfileId)
     return arm(
@@ -313,7 +314,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       }),
     )
   }
-  rpc("automations.create", create)
+  registerTypedRpc(ctx, "automations.create", AutomationCreateSchema, create)
 
   // Compare every reviewed field, even across same-millisecond edits.
   async function verify(expected: Automation) {
@@ -324,10 +325,12 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       )
   }
 
-  const edit = (input: unknown, expected?: Automation) =>
+  const editInput = byId.extend({ patch: AutomationPatchSchema })
+  const edit = (
+    { id, patch: data }: z.output<typeof editInput>,
+    expected?: Automation,
+  ) =>
     serial(async () => {
-      const { id, patch } = byId.extend({ patch: z.unknown() }).parse(input)
-      const data = AutomationPatchSchema.parse(patch)
       if (expected) await verify(expected)
       const item = expected ?? (await get(id))
       const merged = { ...item, ...data }
@@ -351,10 +354,9 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
           : nextRun(merged)
       return arm(await update(id, { ...data, nextRunAt: nextRunAt ?? null }))
     })
-  rpc("automations.update", (input) => edit(input))
-  rpc("automations.delete", (input) =>
+  registerTypedRpc(ctx, "automations.update", editInput, (input) => edit(input))
+  registerTypedRpc(ctx, "automations.delete", byId, ({ id }) =>
     serial(async () => {
-      const { id } = byId.parse(input)
       const deleted = await call("automations.store.delete", { id })
       schedules.delete(id)
       for (const pending of launching.values())
@@ -364,13 +366,14 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   )
   const runNow = async (id: string, workspaceId?: string) =>
     run(await get(id, workspaceId))
-  rpc("automations.runNow", (input) => runNow(byId.parse(input).id))
+  registerTypedRpc(ctx, "automations.runNow", byId, ({ id }) => runNow(id))
   registerAutomationTools(ctx, {
     list: (workspaceId) =>
       call<Automation[]>("automations.store.list", { workspaceId }),
     get: (id, workspaceId) => serial(() => get(id, workspaceId)),
-    create,
-    update: (item, patch) => edit({ id: item.id, patch }, item),
+    create: (data) => create(AutomationCreateSchema.parse(data)),
+    update: (item, patch) =>
+      edit(editInput.parse({ id: item.id, patch }), item),
     async runNow(item) {
       // Admit against the reviewed revision under the edit lock. Launch outside it.
       await serial(() => verify(item))
