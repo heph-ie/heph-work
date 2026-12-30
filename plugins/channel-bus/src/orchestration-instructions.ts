@@ -37,7 +37,11 @@ export function renderOrchestrationInstructions(
     const names = new Set(ctx.tools.map((tool) => tool.name))
     if (!ctx.isSubagent && ctx.hasTeammates && names.has("delegate_task")) {
       lines.push(
-        'Use delegate_task for managed teammate assignments instead of native subagents. Discover targets with list_team_agents. Specify targetEngine for a CLI engine, targetAgentProfileId for a Bot, or targetAgent: "self" for a fresh clone. Use isolation "worktree" for concurrent writers. Completion wakes you automatically.',
+        "Use delegate_task for managed teammate assignments instead of native subagents. Discover targets with list_team_agents.",
+        coordinator
+          ? "Review each Bot's description, skills and defaultWorkspaceId in list_team_agents. Prefer a matching specialist Bot via targetAgentProfileId. Fall back to targetEngine when a bare CLI engine fits better. Use targetEngine even for your own Brain's engine so the worker runs without your Bot persona."
+          : 'Specify targetEngine for a CLI engine, targetAgentProfileId for a Bot, or targetAgent: "self" for a fresh clone.',
+        'Use isolation "worktree" for concurrent writers. Completion wakes you automatically.',
       )
       if (ctx.isBotHome)
         lines.push(
@@ -45,7 +49,6 @@ export function renderOrchestrationInstructions(
         )
       if (coordinator) {
         lines.push(
-          "Review each Bot's description, skills and defaultWorkspaceId in list_team_agents. Prefer a matching specialist Bot via targetAgentProfileId. Fall back to targetEngine when a bare CLI engine fits better.",
           'Use heph-collab delegate_task with isolation: "worktree" for concurrent writers. Respect your permission ceiling.',
         )
         const worker = ctx.botConfig?.worker

@@ -92,6 +92,8 @@ it("keeps optional Work Agent guidance scoped to the coordinating Lead", () => {
   expect(policy).toMatch(
     /Prefer a matching specialist Bot via targetAgentProfileId/,
   )
+  expect(policy).not.toContain('targetAgent: "self"')
+  expect(policy).toContain("Use targetEngine even for your own Brain's engine")
   expect(policy).toContain("Fall back to targetEngine")
   expect(policy).toContain("targetWorkspaceId")
   expect(policy).toContain('isolation: "worktree"')
@@ -103,6 +105,8 @@ it("keeps optional Work Agent guidance scoped to the coordinating Lead", () => {
   expect(child).not.toMatch(/Coordinator mode|Bot Home|delegate_task/)
   expect(child).toContain("Use native Read")
   const direct = render({ ...home, botConfig: { codeWork: "self" } })
+  expect(direct).toContain('targetAgent: "self"')
+  expect(render({ ...dm, hasTeammates: true })).toContain('targetAgent: "self"')
   expect(direct).toContain("targetWorkspaceId")
   expect(direct).not.toMatch(/Coordinator mode|specialist Bot/)
 })

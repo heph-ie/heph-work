@@ -1355,6 +1355,71 @@ async function bareEngineRig() {
 }
 
 describe("Bot Home delegation", () => {
+  it.each(["self", "id", "name", "profileId"])(
+    "runs Coordinator self-delegation by %s as a bare engine in the default project",
+    async (selector) => {
+      const { store, engine, acp, workspaceId, rootPath } =
+        await bareEngineRig()
+      const bot = store.agents.create({
+        name: "Planner",
+        providerId: "codex",
+        systemPrompt: "Private coordinator instructions",
+        botConfig: { codeWork: "workers", defaultWorkspaceId: workspaceId },
+      })
+      const home = store.agents.openHome(bot.id, tmpDir("heph-bot-home-"))
+      const result = await engine.delegateTask({
+        parentThreadId: home.thread.id,
+        parentAgentProfileId: bot.id,
+        ...(selector === "profileId"
+          ? { targetAgentProfileId: bot.id }
+          : {
+              targetAgent:
+                selector === "id"
+                  ? bot.id
+                  : selector === "name"
+                    ? bot.name
+                    : "self",
+            }),
+        task: "review",
+        mode: "wait",
+      })
+      expect(result.targetAgentProfileId).not.toBe(bot.id)
+      expect(store.agents.get(result.targetAgentProfileId)).toMatchObject({
+        kind: "engine",
+        providerId: bot.providerId,
+      })
+      expect(store.delegatedTasks.get(result.taskId)).toMatchObject({
+        targetWorkspaceId: workspaceId,
+        targetAgentProfileId: result.targetAgentProfileId,
+      })
+      expect(acp.prompts[0].cwd).toBe(rootPath)
+      expect(acp.prompts[0].text).not.toContain(
+        "Private coordinator instructions",
+      )
+      expect(acp.prompts[0].text).not.toContain("<agent_persona")
+    },
+  )
+
+  it("keeps a Specialist's persona when cloning itself", async () => {
+    const { store, engine, acp } = await bareEngineRig()
+    const bot = store.agents.create({
+      name: "Designer",
+      providerId: "codex",
+      systemPrompt: "Specialist instructions",
+      botConfig: { codeWork: "self" },
+    })
+    const home = store.agents.openHome(bot.id, tmpDir("heph-bot-home-"))
+    const result = await engine.delegateTask({
+      parentThreadId: home.thread.id,
+      parentAgentProfileId: bot.id,
+      targetAgent: "self",
+      task: "design",
+      mode: "wait",
+    })
+    expect(result.targetAgentProfileId).toBe(bot.id)
+    expect(acp.prompts[0].text).toContain("Specialist instructions")
+  })
+
   it("preloads untrusted skills once per persona with a shared UTF-8 budget", async () => {
     const { ctx, store, engine, acp, workspaceId, rootPath } =
       await bareEngineRig()
@@ -1448,7 +1513,7 @@ describe("Bot Home delegation", () => {
     })
     const bot = store.agents.create({
       name: "Planner",
-      providerId: "mock",
+      providerId: "codex",
       botConfig: {
         codeWork: "workers",
         defaultWorkspaceId: project.id,

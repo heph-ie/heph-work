@@ -1127,9 +1127,6 @@ export class ChannelBusEngine implements CollabEnginePort {
       model: input.model,
       configOptions: input.configOptions,
     })
-    const engine = input.targetEngine
-      ? requireEngine(await this.listEngines(), input.targetEngine)
-      : undefined
     const parentActor = this.store.agents.requireAvailable(
       input.parentAgentProfileId,
       parentThread.workspaceId,
@@ -1151,6 +1148,18 @@ export class ChannelBusEngine implements CollabEnginePort {
         `target agent "${input.targetAgent}" not found in workspace`,
       )
 
+    const coordinatorSelf =
+      !input.targetEngine &&
+      profile.id === parentActor.id &&
+      isBotProfile(parentActor) &&
+      parentActor.botConfig?.codeWork === "workers"
+    const providerId = coordinatorSelf
+      ? parentActor.providerId
+      : input.targetEngine
+    const engine = providerId
+      ? requireEngine(await this.listEngines(), providerId)
+      : undefined
+
     // Apply the engine default as a cap before persisting a child identity.
     const permissionPolicy = this.delegationCeiling(
       parentThread,
@@ -1169,10 +1178,11 @@ export class ChannelBusEngine implements CollabEnginePort {
       : profile
 
     // Keep the child in its parent channel for history, ownership and wakes.
+    const projectOwner = coordinatorSelf ? parentActor : targetAgent
     const target =
       explicitTarget ??
-      (workspace.kind === "bot_home" && isBotProfile(targetAgent)
-        ? this.project(targetAgent.botConfig?.defaultWorkspaceId)
+      (workspace.kind === "bot_home" && isBotProfile(projectOwner)
+        ? this.project(projectOwner.botConfig?.defaultWorkspaceId)
         : undefined)
     const executionRoot =
       target?.rootPath ?? this.writableRoot(parentThread, workspace)
