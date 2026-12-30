@@ -118,10 +118,21 @@ export async function loadClientPlugins(
       openSettings(page) {
         if (!isCurrent()) return
         nav.closeMainView()
+        const panel = page
+          ? kernel.ui
+              .get("settingsPanel")
+              .find(
+                (item) =>
+                  item.id === page ||
+                  item.pluginId === page ||
+                  item.namespace === page,
+              )
+          : undefined
         nav.setRoute(
-          settingsRoute(page ?? "preferences") ?? {
-            kind: "settings-preferences",
-          },
+          settingsRoute(page ?? "preferences") ??
+            (panel
+              ? { kind: "settings-plugin-panel", panelId: panel.id }
+              : { kind: "settings-preferences" }),
         )
       },
     },

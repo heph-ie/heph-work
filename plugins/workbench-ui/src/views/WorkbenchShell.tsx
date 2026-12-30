@@ -709,7 +709,6 @@ function ShellContent() {
               />
             ) : settingsPanel ? (
               <SettingsPage
-                layout="wide"
                 id={`settings-plugin-panel-${settingsPanel.id}`}
                 title={
                   <span className="flex min-w-0 items-center gap-2">
