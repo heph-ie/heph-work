@@ -18,7 +18,10 @@ import {
 export { expect }
 
 export type Boot = (
-  options?: Pick<DaemonOptions, "presets" | "acpConcurrency"> & {
+  options?: Pick<
+    DaemonOptions,
+    "presets" | "acpConcurrency" | "env" | "extraOverlayPlugins"
+  > & {
     agents?: SeedInput["agents"]
   },
 ) => Promise<{ daemon: DaemonProcess; seed: SeedOutput; repo: string }>
@@ -46,6 +49,8 @@ export const test = base.extend<{ root: string; boot: Boot }>({
       agents = [{ name: "claude", providerId: "claude-code" }],
       presets = { "claude-code": { scenario: "default" } },
       acpConcurrency,
+      env,
+      extraOverlayPlugins,
     } = {}) => {
       const repo = join(root, "repo")
       await initGitRepo(repo)
@@ -54,6 +59,8 @@ export const test = base.extend<{ root: string; boot: Boot }>({
         port: await freePort(),
         presets,
         acpConcurrency,
+        env,
+        extraOverlayPlugins,
       })
       const seed = await seedWorkbench({
         daemonUrl: daemon.url,

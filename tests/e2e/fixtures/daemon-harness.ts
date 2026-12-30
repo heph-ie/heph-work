@@ -82,6 +82,7 @@ export interface PresetOverride {
 export interface DaemonOptions {
   profile?: "web" | "desktop" | "headless"
   preload?: string
+  env?: NodeJS.ProcessEnv
   homeDir: string
   port: number
   /** Provider id → mock agent scenario flags (written into the overlay). */
@@ -183,6 +184,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<DaemonProcess> {
     {
       env: {
         ...process.env,
+        ...opts.env,
         ...(opts.preload
           ? {
               NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${opts.preload}`,
