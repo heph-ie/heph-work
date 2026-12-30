@@ -186,7 +186,9 @@ test("lead and delegated child discover role-specific orchestration instructions
   ).toMatch(/^Request a recorded human decision before proceeding\./)
   expect(child.tools.map((t) => t.name)).toContain("ask_parent")
   expect(
-    child.tools.some((t) => /^(automation_|delegate_task)/.test(t.name)),
+    child.tools.some((t) =>
+      /^(automation_|delegate_task|thread_delete)/.test(t.name),
+    ),
   ).toBe(false)
 })
 
@@ -210,6 +212,7 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
     "workspace_search_messages",
   ]
   const mutations = [
+    "thread_delete",
     "memory_save",
     "memory_forget",
     "todo_create",
@@ -231,7 +234,7 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
     /automation_\*|todo_\*/,
   )
   await startTurn("reader")
-  for (const name of ["memory_save", "memory_forget"]) {
+  for (const name of ["memory_save", "memory_forget", "thread_delete"]) {
     await expect(invoke(name, {}, "reader")).rejects.toThrow(/not allowed/)
   }
   expect(await invoke("todo_list", {}, "reader")).toEqual([])

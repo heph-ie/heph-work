@@ -98,6 +98,7 @@ import {
 } from "./prompt-planner.js"
 import { formatQuotedRoomHistory } from "./quoted-history.js"
 import { ResolutionWaiter } from "./resolution-waiter.js"
+import { registerThreadDelete } from "./thread-delete.js"
 import { TurnStreamBuffer } from "./turn-stream-buffer.js"
 
 const switchAgentSchema = z.union([
@@ -3697,6 +3698,7 @@ export class ChannelBusService extends Service {
       recoverStaleDelegations(host.store)
     }
     registerInspectAgent(host)
+    registerThreadDelete(host)
     registerMemoryTools(host, this.engine)
     const collabDeps: CollabMcpDeps = {
       agentTools: host.agentTools,

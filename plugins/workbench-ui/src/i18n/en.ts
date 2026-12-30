@@ -506,6 +506,10 @@ export const en: Dictionary = {
   noDefaultProject: "None",
   botSkills: "Pre-attached skills",
   noSkillsAvailable: "No skills available",
+  clearFinishedRuns: (count: number) => `Clear finished (${count})`,
+  confirmDeleteFinished: (count: number) => `Delete ${count} finished threads?`,
+  deleteFinishedDescription:
+    "This permanently deletes the selected threads, their messages and all child threads.",
   projectBotRuns: "Bot runs",
   showAllRuns: (count: number) => `Show all (${count})`,
   noProject: "No project",

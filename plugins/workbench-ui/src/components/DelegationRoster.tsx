@@ -5,6 +5,7 @@ import {
   GitBranch,
   PanelRightOpen,
   Square,
+  Trash2,
   Unlink,
 } from "lucide-react"
 import { useMemo, useRef, useState } from "react"
@@ -25,6 +26,7 @@ import { formatDurationMs } from "../lib/format.js"
 import type { StreamEntry } from "../lib/stream-entries.js"
 import { isDelegatedTaskActive } from "../lib/thread-activity.js"
 import { useAgentLabels } from "../lib/useAgentLabels.js"
+import { useDeleteSubagentThread } from "../lib/useDeleteSubagentThread.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useNow } from "../lib/useNow.js"
 import { useTurnHistory } from "../lib/useProviderSubagents.js"
@@ -485,6 +487,7 @@ function ManagedActions({
     task.childThreadId,
     isDelegatedTaskActive(task.status) ? task.id : undefined,
   )
+  const { canDelete, deleteMany } = useDeleteSubagentThread()
   const { detach, detaching } = useDetachSubagent(task.childThreadId)
   return (
     <>
@@ -500,6 +503,19 @@ function ManagedActions({
           data-testid={`delegated-task-detach-${task.id}`}
         >
           <Unlink size={14} aria-hidden />
+        </Button>
+      )}
+      {!active && canDelete(task) && (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          disabled={stopping || detaching}
+          title={t.deleteThread}
+          aria-label={t.deleteThread}
+          onClick={() => void deleteMany([task.childThreadId])}
+          data-testid={`delegated-task-delete-${task.id}`}
+        >
+          <Trash2 size={14} aria-hidden />
         </Button>
       )}
       {active && (canStop || stopping) && (

@@ -324,6 +324,44 @@ it("detaches only a started managed child, handles errors and uses the authorita
   expect(rows()).toHaveLength(0)
 })
 
+it("confirms a cancelled child deletion and links retained worktrees for review", async () => {
+  const tasks = [task("a", "cancelled"), task("b")]
+  const stores = createWorkbenchStores()
+  stores.delegatedTask.set(() => tasks)
+  stores.thread.set(() => [
+    { id: "child-a", parentThreadId, workspaceId, channelId, createdAt },
+  ])
+  const call = vi.fn().mockResolvedValue({
+    deletedThreadId: "child-a",
+    deletedChildThreadIds: [],
+    worktreeIds: ["dirty"],
+    retainedWorktreeIds: ["dirty"],
+  })
+  mount(tasks, {}, stores, call)
+  expect(screen.queryByTestId("delegated-task-delete-b")).toBeNull()
+  fireEvent.click(
+    within(row("a")).getByRole("button", { name: en.openSubagent }),
+  )
+  const remove = screen.getByTestId("delegated-task-delete-a")
+  fireEvent.click(remove)
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: en.cancel }),
+  )
+  expect(call).not.toHaveBeenCalledWith("thread.delete", expect.anything())
+  fireEvent.click(remove)
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", {
+      name: en.deleteThread,
+    }),
+  )
+  expect(await screen.findByText(`${en.worktreesKept} · 1`)).toBeTruthy()
+  expect(call).toHaveBeenCalledWith("thread.delete", { threadId: "child-a" })
+  expect(state("inspector")).toBeNull()
+  expect(stores.delegatedTask.getSnapshot()).toEqual([tasks[1]])
+  fireEvent.click(screen.getByRole("button", { name: en.workspaces }))
+  expect(state("route")).toEqual({ kind: "settings-workspaces" })
+})
+
 it("deduplicates scoped stop, surfaces a failed request and retries only this assignment", async () => {
   const call = vi
     .fn()
@@ -366,6 +404,7 @@ it("surfaces a follow-up gate in a settled group and stops only the new child th
   expect(rows()).toHaveLength(0)
   const followUp = { ...turn, createdAt: "2026-12-25T13:00:10Z" }
   act(() => stores.turn.set(() => [followUp]))
+  expect(screen.queryByTestId("delegated-task-delete-a")).toBeNull()
   expect(row("a").textContent).toContain(en.running)
   expect(row("a").textContent).not.toContain("Initial review")
   act(() =>

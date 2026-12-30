@@ -1,6 +1,13 @@
 import type { ProviderSubagent } from "@heph/protocol"
 import { EmptyState, InspectorTabs, Tooltip } from "@heph/ui"
-import { ArrowUpRight, FileDiff, GitBranch, Square, Unlink } from "lucide-react"
+import {
+  ArrowUpRight,
+  FileDiff,
+  GitBranch,
+  Square,
+  Trash2,
+  Unlink,
+} from "lucide-react"
 import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -24,6 +31,7 @@ import {
   selectThreadActivity,
 } from "../lib/thread-activity.js"
 import { useAgentLabels } from "../lib/useAgentLabels.js"
+import { useDeleteSubagentThread } from "../lib/useDeleteSubagentThread.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useNow } from "../lib/useNow.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
@@ -381,6 +389,7 @@ function ManagedSubagent({
       ? delegatedTaskStatusMeta(managedActivity(task, latestTurn).status, t)
       : { kind: "idle" as const, label: t.idle })
   const isActive = task ? isDelegatedTaskActive(task.status) : false
+  const { canDelete, deleteMany } = useDeleteSubagentThread()
   const { detach, detaching } = useDetachSubagent(childThreadId)
   const canDetach =
     task &&
@@ -470,6 +479,19 @@ function ManagedSubagent({
               variant="ghost"
             >
               <Unlink size={14} />
+            </Button>
+          )}
+          {task && !isActive && canDelete(task) && (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              disabled={stopping || detaching}
+              title={t.deleteThread}
+              aria-label={t.deleteThread}
+              onClick={() => void deleteMany([task.childThreadId])}
+              data-testid="subagent-delete"
+            >
+              <Trash2 size={14} aria-hidden />
             </Button>
           )}
         </div>

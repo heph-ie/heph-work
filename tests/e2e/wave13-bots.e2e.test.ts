@@ -208,11 +208,11 @@ test("a Bot saves its default project and workspace skills, with a clearable com
   expect(prompt).toContain("# Check the setup steps")
 })
 
-test("a targeted Bot Home run opens from the project sidebar and detaches into that repo", async ({
-  page,
-  daemon,
-  root,
-}) => {
+async function startTargetedRun(
+  page: Page,
+  daemon: DaemonProcess,
+  root: string,
+) {
   const workspace = await project(daemon, root)
   const bot = await daemon.rpc<{ id: string }>("agent.create", {
     name: "Coordinator",
@@ -226,6 +226,49 @@ test("a targeted Bot Home run opens from the project sidebar and detaches into t
   await expect(page.getByRole("option")).toHaveCount(2)
   await page.getByRole("option", { name: /Sample repo/ }).click()
   await send(page, "Review README")
+  return workspace
+}
+
+test("deleting a finished Bot run removes it from the sidebar and roster across reload", async ({
+  page,
+  daemon,
+  root,
+}) => {
+  const workspace = await startTargetedRun(page, daemon, root)
+  const toggle = page.getByTestId(`project-bot-runs-toggle-${workspace.id}`)
+  const roster = page.getByTestId("delegated-task-stack")
+  await expect(roster.getByTestId(/^delegated-task-delete-/)).toBeVisible()
+  const projectToggle = page.getByTestId(`project-toggle-${workspace.id}`)
+  await expect(projectToggle).toHaveAttribute("aria-expanded", "true")
+  await toggle.click()
+  const list = page.getByTestId(`project-bot-runs-list-${workspace.id}`)
+  await list.getByTestId(/^project-bot-run-(?!delete-)/).hover()
+  await list.getByTestId(/^project-bot-run-delete-/).click()
+  await page.getByRole("dialog").getByRole("button", { name: "Delete" }).click()
+
+  async function expectRunRemoved() {
+    await expect(page.getByTestId("bot-home-header")).toContainText(
+      "Coordinator",
+    )
+    await expect(page.getByTestId(/^human-msg-/)).toContainText("Review README")
+    await expect(projectToggle).toHaveAttribute("aria-expanded", "true")
+    await expect(toggle).toHaveCount(0)
+    await expect(roster).toHaveCount(0)
+  }
+  await expectRunRemoved()
+  await page.reload()
+  await expectRunRemoved()
+  expect(await daemon.rpc("workbench.snapshot")).toMatchObject({
+    delegatedTasks: [],
+  })
+})
+
+test("a targeted Bot Home run opens from the project sidebar and detaches into that repo", async ({
+  page,
+  daemon,
+  root,
+}) => {
+  const workspace = await startTargetedRun(page, daemon, root)
   const bubble = page
     .getByTestId(/^human-msg-/)
     .locator(":scope > div")

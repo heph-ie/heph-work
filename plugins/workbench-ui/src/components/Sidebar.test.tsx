@@ -486,7 +486,7 @@ function Selection() {
   )
 }
 
-it("shows only attached cross-project runs, prioritizes live runs and opens the parent with the child inspector", () => {
+function setupBotRuns() {
   const stores = createWorkbenchStores()
   const client = new DaemonRpcClient({
     endpoint: { url: "https://daemon.test", token: "test" },
@@ -570,6 +570,104 @@ it("shows only attached cross-project runs, prioritizes live runs and opens the 
       <Selection />
     </AppProvider>,
   )
+  return { stores, client, task }
+}
+
+it("deletes a single run and clears only idle finished runs with one confirmation", async () => {
+  const { stores, client, task } = setupBotRuns()
+  const call = vi
+    .spyOn(client, "call")
+    .mockImplementation(async (_, params) => ({
+      deletedThreadId: (params as { threadId: string }).threadId,
+      deletedChildThreadIds: [],
+      retainedWorktreeIds: [],
+      worktreeIds: [],
+    }))
+  const runs = (
+    ["cancelled", "completed", "failed", "completed", "cancelled"] as const
+  ).map((status, i) => ({
+    ...task,
+    id: String(i),
+    childThreadId: `child${i}`,
+    title: `Run ${i}`,
+    status,
+  }))
+  act(() => {
+    stores.thread.set((threads) => [
+      ...threads,
+      ...runs.map((run) => ({
+        id: run.childThreadId,
+        parentThreadId: "parent",
+        workspaceId: "home",
+        channelId: "room",
+        createdAt,
+      })),
+    ])
+    stores.delegatedTask.set(() => [task, ...runs])
+    stores.gate.set(() => [
+      {
+        id: "edit",
+        threadId: "child3",
+        workspaceId: "home",
+        kind: "permission",
+        status: "pending",
+        title: "Edit?",
+        payload: {},
+        createdAt,
+      },
+    ])
+    stores.turn.set(() => [
+      {
+        id: "follow-up",
+        threadId: "child4",
+        memberSessionId: "session",
+        agentProfileId: "engine",
+        triggerSequence: 1,
+        handedOff: false,
+        status: "running",
+        createdAt,
+      },
+    ])
+  })
+  fireEvent.click(screen.getByTestId("project-bot-runs-toggle-w"))
+  for (const id of ["live", "3", "4"])
+    expect(screen.queryByTestId(`project-bot-run-delete-${id}`)).toBeNull()
+  const clear = "project-bot-runs-clear-w"
+  expect(screen.getByTestId(clear).textContent).toContain("Clear finished (3)")
+  fireEvent.click(screen.getByTestId("project-bot-run-delete-0"))
+  expect(call).not.toHaveBeenCalled()
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", {
+      name: "Delete thread",
+    }),
+  )
+  await waitFor(() =>
+    expect(screen.queryByTestId("project-bot-run-0")).toBeNull(),
+  )
+  expect(call).toHaveBeenCalledExactlyOnceWith("thread.delete", {
+    threadId: "child0",
+  })
+  fireEvent.click(screen.getByTestId(clear))
+  expect(call).toHaveBeenCalledTimes(1)
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", {
+      name: "Clear finished (2)",
+    }),
+  )
+  await waitFor(() => expect(screen.queryByTestId(clear)).toBeNull())
+  expect(call).toHaveBeenCalledTimes(3)
+  for (const threadId of ["child1", "child2"])
+    expect(call).toHaveBeenCalledWith("thread.delete", { threadId })
+  expect(stores.delegatedTask.getSnapshot().map((t) => t.id)).toEqual([
+    "live",
+    "3",
+    "4",
+  ])
+  expect(screen.queryByRole("dialog")).toBeNull()
+})
+
+it("shows only attached cross-project runs, prioritizes live runs and opens the parent with the child inspector", () => {
+  const { stores, task } = setupBotRuns()
   const header = screen.getByTestId("project-toggle-w")
   expect(screen.queryByText("Bot runs")).toBeNull()
   act(() =>
@@ -620,7 +718,7 @@ it("shows only attached cross-project runs, prioritizes live runs and opens the 
   expect(within(header).getByTitle("Needs you").textContent).toBe("1")
   fireEvent.click(header)
   const list = within(screen.getByTestId("project-bot-runs-list-w"))
-  const runs = () => list.getAllByTestId(/^project-bot-run-/)
+  const runs = () => list.getAllByTestId(/^project-bot-run-(?!delete-)/)
   expect(runs().map((r) => r.title)).toEqual([
     "Inspect",
     "Run 7",

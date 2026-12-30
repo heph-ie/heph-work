@@ -38,6 +38,7 @@ import {
   permissionRank,
   resolveChildPermissionPolicy,
 } from "./permission-ceiling.js"
+import { registerThreadDelete } from "./thread-delete.js"
 
 const tmpDirs: string[] = []
 const disposers: Array<() => Promise<void> | void> = []
@@ -1723,6 +1724,190 @@ describe("managed memory and suggestions", () => {
       await expect(suggest("Roadmap")).resolves.toMatchObject({
         title: "Roadmap",
       })
+    },
+  )
+})
+
+describe("managed thread_delete", () => {
+  function setup(policy: PermissionPolicy = "full_access") {
+    const rig = makeRig()
+    const { store, ctx, lead, leadThread, runtime } = rig
+    registerThreadDelete(ctx)
+    store.agents.update(lead.id, { permissionPolicy: policy })
+    const remove = vi.fn((params: unknown) => {
+      const { threadId } = params as { threadId: string }
+      return { ...store.threads.delete(threadId), retainedWorktreeIds: [] }
+    })
+    ctx.rpc.register({ method: "thread.delete", handler: remove })
+    const fork = (parent = leadThread) =>
+      store.threads.create({
+        workspaceId: parent.workspaceId,
+        channelId: parent.channelId,
+        parentThreadId: parent.id,
+        relationshipToParent: "fork",
+        title: "Review fork",
+      })
+    const caller = (thread = leadThread, agent = lead) => {
+      startTurn(store, thread, agent)
+      const identity = { threadId: thread.id, agentProfileId: agent.id }
+      return {
+        visible: runtime
+          .listTools(identity)
+          .tools.some((t) => t.name === "thread_delete"),
+        invoke: (...threadIds: string[]) =>
+          runtime.invokeTool("thread_delete", identity, { threadIds }),
+      }
+    }
+    return { ...rig, caller, remove, fork }
+  }
+
+  it.each(["full_access", "ask", "accept_edits"] as const)(
+    "deletes a cancelled delegation and fork once under %s",
+    async (policy) => {
+      const rig = setup(policy)
+      const { store, subagentThread: child, fork, caller, remove } = rig
+      const task = linkDelegatedTask(rig)
+      store.delegatedTasks.update(task.id, { status: "cancelled" })
+      const sibling = fork()
+      const nested = fork(child)
+      const { visible, invoke } = caller()
+      expect(visible).toBe(true)
+      const result = invoke(nested.id, child.id, sibling.id, child.id)
+      if (policy !== "full_access") {
+        await vi.waitFor(() =>
+          expect(store.gates.listPending()).toHaveLength(1),
+        )
+        const [gate] = store.gates.listPending()
+        expect(remove).not.toHaveBeenCalled()
+        expect(gate.title).toContain("3")
+        expect(gate.payload).toMatchObject({
+          toolName: "thread_delete",
+          allowSessionOption: false,
+        })
+        for (const thread of [child, sibling, nested]) {
+          expect(JSON.stringify(gate.payload)).toContain(thread.title)
+          expect(JSON.stringify(gate.payload)).toContain(thread.id)
+        }
+        rig.gates.resolveGate(gate.id, { outcome: "approved" }, "human")
+      }
+      await expect(result).resolves.toEqual({
+        deletedThreadIds: expect.arrayContaining([
+          child.id,
+          nested.id,
+          sibling.id,
+        ]),
+        retainedWorktreeIds: [],
+      })
+      expect(remove).toHaveBeenCalledTimes(2)
+      expect(store.delegatedTasks.get(task.id)).toBeUndefined()
+      for (const thread of [child, nested, sibling])
+        expect(store.threads.get(thread.id)).toBeUndefined()
+      expect(store.gates.listPending()).toHaveLength(0)
+    },
+  )
+
+  it.each(["readonly", "subagent"])(
+    "hides and denies cleanup to %s",
+    async (role) => {
+      const rig = setup(role === "readonly" ? "readonly" : "full_access")
+      linkDelegatedTask(rig)
+      const { visible, invoke } =
+        role === "readonly"
+          ? rig.caller()
+          : rig.caller(rig.subagentThread, rig.worker)
+      expect(visible).toBe(false)
+      await expect(invoke(rig.fork().id)).rejects.toThrow(/not allowed/)
+      expect(rig.remove).not.toHaveBeenCalled()
+    },
+  )
+
+  it("validates the whole batch before asking, including caller ancestry, workspace and bounds", async () => {
+    const rig = setup("ask")
+    const parent = rig.fork()
+    const self = rig.fork(parent)
+    const { invoke } = rig.caller(self)
+    const valid = rig.fork().id
+    for (const [id, reason] of [
+      [parent.id, /ancestor/i],
+      [self.id, /caller/i],
+      [rig.leadThread.id, /root/i],
+      [rig.unrelatedThread.id, /root/i],
+      [rig.fork(rig.otherWorkspaceThread).id, /workspace/i],
+      ["missing", /not found/i],
+    ] as const) {
+      await expect(invoke(valid, id)).rejects.toThrow(reason)
+    }
+    await expect(invoke(valid, "")).rejects.toThrow()
+    await expect(invoke()).rejects.toThrow()
+    await expect(invoke(...Array(21).fill(valid))).rejects.toThrow()
+    expect(rig.store.gates.listPending()).toHaveLength(0)
+    expect(rig.remove).not.toHaveBeenCalled()
+  })
+
+  it.each(["task", "turn", "gate", "question", "hold"])(
+    "rejects a subtree with a live %s",
+    async (blocker) => {
+      const rig = setup()
+      const { store, workspaceId, subagentThread: child, worker } = rig
+      const task = linkDelegatedTask(rig)
+      if (blocker !== "task")
+        store.delegatedTasks.update(task.id, { status: "completed" })
+      const nested = rig.fork(child)
+      if (blocker === "turn") startTurn(store, nested, worker)
+      if (blocker === "gate")
+        store.gates.raise({
+          workspaceId,
+          threadId: nested.id,
+          kind: "permission",
+          title: "Allow?",
+          payload: {},
+        })
+      if (blocker === "question")
+        store.delegatedQuestions.raise({
+          workspaceId,
+          taskId: task.id,
+          parentThreadId: task.parentThreadId,
+          childThreadId: child.id,
+          question: "Continue?",
+        })
+      if (blocker === "hold")
+        store.orchestrator.dispatch({
+          type: "acp.hold_changed",
+          hold: {
+            threadId: nested.id,
+            agentProfileId: worker.id,
+            handleId: "held",
+            heldSince: new Date().toISOString(),
+            backgroundTaskCount: 1,
+          },
+        })
+      await expect(
+        rig.caller().invoke(rig.fork().id, child.id),
+      ).rejects.toThrow(/active|pending/i)
+      expect(rig.remove).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(["active", "expanded"])(
+    "rejects a newly %s subtree after approval before deleting any thread",
+    async (change) => {
+      const rig = setup("ask")
+      const target = rig.fork()
+      const result = rig.caller().invoke(rig.fork().id, target.id)
+      await vi.waitFor(() =>
+        expect(rig.store.gates.listPending()).toHaveLength(1),
+      )
+      if (change === "active") startTurn(rig.store, target, rig.lead)
+      else rig.fork(target)
+      rig.gates.resolveGate(
+        rig.store.gates.listPending()[0].id,
+        { outcome: "approved" },
+        "human",
+      )
+      await expect(result).rejects.toThrow(
+        change === "active" ? /active/i : /changed/i,
+      )
+      expect(rig.remove).not.toHaveBeenCalled()
     },
   )
 })

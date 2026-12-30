@@ -647,6 +647,25 @@ describe("delegation & thread.updated store projection", () => {
     expect(stores.delegatedQuestion.getSnapshot()[0]?.status).toBe("cancelled")
   })
 
+  it.each([TASK.parentThreadId, TASK.childThreadId])(
+    "thread.deleted purges tasks and questions linked to %s only",
+    (threadId) => {
+      const stores = createWorkbenchStores()
+      const other = { parentThreadId: "other", childThreadId: "other_child" }
+      const task = { ...TASK, ...other, id: "dt_2" }
+      const question = { ...QUESTION, ...other, id: "dq_2", taskId: task.id }
+      stores.delegatedTask.set(() => [TASK, task])
+      stores.delegatedQuestion.set(() => [QUESTION, question])
+
+      stores.applyEnvelope(
+        envelope("thread.deleted", { threadId, channelId: THREAD.channelId }),
+      )
+
+      expect(stores.delegatedTask.getSnapshot()).toEqual([task])
+      expect(stores.delegatedQuestion.getSnapshot()).toEqual([question])
+    },
+  )
+
   it("resetEphemeral clears delegatedTask and delegatedQuestion", () => {
     const stores = createWorkbenchStores()
     stores.applyEnvelope(

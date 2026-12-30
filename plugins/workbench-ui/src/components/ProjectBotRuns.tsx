@@ -1,5 +1,5 @@
 import type { DelegatedTask } from "@heph/protocol"
-import { ChevronRight } from "lucide-react"
+import { ChevronRight, Trash2 } from "lucide-react"
 import { type ReactNode, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -8,6 +8,7 @@ import {
   resolveSubagentWorktree,
 } from "../lib/delegation-roster.js"
 import { isDelegatedTaskActive } from "../lib/thread-activity.js"
+import { useDeleteSubagentThread } from "../lib/useDeleteSubagentThread.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 
@@ -62,7 +63,11 @@ export function ProjectBotRuns({
   const { t } = useApp()
   const [open, setOpen] = useState(false)
   const [all, setAll] = useState(false)
+  const { canDelete, deleteMany } = useDeleteSubagentThread()
   if (!visible) return null
+  const finished = new Set(
+    open ? tasks.filter(canDelete).map((task) => task.childThreadId) : [],
+  )
   return (
     <div className="flex flex-col gap-0.5 pl-2.5">
       <button
@@ -89,7 +94,24 @@ export function ProjectBotRuns({
           data-testid={`project-bot-runs-list-${projectId}`}
         >
           {(all ? tasks : tasks.slice(0, limit)).map((task) => (
-            <RunRow key={task.id} task={task} projectName={projectName} />
+            <div
+              key={task.id}
+              className="group relative flex items-center rounded-lg hover:bg-hover focus-within:bg-hover"
+            >
+              <RunRow task={task} projectName={projectName} />
+              {finished.has(task.childThreadId) && (
+                <button
+                  type="button"
+                  aria-label={t.deleteThread}
+                  title={t.deleteThread}
+                  data-testid={`project-bot-run-delete-${task.id}`}
+                  className="absolute right-1 inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-hover text-ink-muted opacity-0 hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+                  onClick={() => void deleteMany([task.childThreadId])}
+                >
+                  <Trash2 size={13} aria-hidden />
+                </button>
+              )}
+            </div>
           ))}
           {tasks.length > limit && (
             <button
@@ -98,6 +120,16 @@ export function ProjectBotRuns({
               onClick={() => setAll(!all)}
             >
               {all ? t.showLess : t.showAllRuns(tasks.length)}
+            </button>
+          )}
+          {finished.size > 0 && (
+            <button
+              type="button"
+              className="cursor-pointer rounded-lg px-2 py-1 text-left text-xs text-ink-muted hover:bg-hover hover:text-ink-primary"
+              data-testid={`project-bot-runs-clear-${projectId}`}
+              onClick={() => void deleteMany([...finished])}
+            >
+              {t.clearFinishedRuns(finished.size)}
             </button>
           )}
         </div>
@@ -158,7 +190,7 @@ function RunRow({
   return (
     <button
       type="button"
-      className="flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-left text-xs text-ink-primary hover:bg-hover"
+      className="flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-left text-xs text-ink-primary"
       data-testid={`project-bot-run-${task.id}`}
       disabled={!parent}
       onClick={open}

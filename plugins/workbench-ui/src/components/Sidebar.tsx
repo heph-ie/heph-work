@@ -54,6 +54,7 @@ import {
 } from "../lib/sidebar-rows.js"
 import { isHumanGate } from "../lib/thread-activity.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
+import { useWorktreesKept } from "../lib/useDeleteSubagentThread.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import {
@@ -85,6 +86,7 @@ export function Sidebar({
   onBackToApp?: () => void
 }) {
   const confirm = useDangerConfirm()
+  const worktreesKept = useWorktreesKept()
   const {
     sidebarWidth,
     setSidebarWidth,
@@ -309,15 +311,7 @@ export function Sidebar({
       const { retainedWorktreeIds } = await client.call<{
         retainedWorktreeIds: string[]
       }>("thread.delete", { threadId: thread.id })
-      if (retainedWorktreeIds?.length)
-        toast.show({
-          tone: "warn",
-          title: `${t.worktreesKept} · ${retainedWorktreeIds.length}`,
-          action: {
-            label: t.workspaces,
-            onClick: () => navigate({ kind: "settings-workspaces" }),
-          },
-        })
+      worktreesKept(retainedWorktreeIds?.length ?? 0)
     } catch (error) {
       stores.thread.set((prev) => upsertEntity(prev, thread))
       report(error)

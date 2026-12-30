@@ -1064,7 +1064,22 @@ export class Orchestrator {
       throw new Error("Thread deletion in progress")
   }
 
-  private threadDeletionPlan(threadId: string) {
+  hasLiveThreadWork(ids: string[]): boolean {
+    return !!this.sql(`WITH selected AS (SELECT value FROM json_each(?))
+      SELECT 1 FROM delegated_tasks
+        WHERE status IN ('queued','starting','running','waiting_question')
+          AND (child_thread_id IN selected OR parent_thread_id IN selected)
+      UNION ALL SELECT 1 FROM turns WHERE thread_id IN selected
+        AND status IN ('queued','running','waiting_gate')
+      UNION ALL SELECT 1 FROM decision_gates
+        WHERE thread_id IN selected AND status='pending'
+      UNION ALL SELECT 1 FROM delegated_questions WHERE status='pending'
+        AND (child_thread_id IN selected OR parent_thread_id IN selected)
+      UNION ALL SELECT 1 FROM runtime_holds WHERE thread_id IN selected
+      LIMIT 1`).get(JSON.stringify(ids))
+  }
+
+  threadDeletionPlan(threadId: string) {
     const thread = this.mustThread(threadId)
     if (
       !thread.parentThreadId &&

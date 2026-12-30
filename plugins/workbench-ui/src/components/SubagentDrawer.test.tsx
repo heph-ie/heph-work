@@ -321,6 +321,47 @@ it("explains the scope of Stop and prevents detaching during cancellation", asyn
   expect(detach.disabled).toBe(false)
 })
 
+it("deletes only the selected settled sibling after its pending gate clears", async () => {
+  const { stores, call } = setup()
+  expect(screen.queryByTestId("subagent-delete")).toBeNull()
+  act(() => {
+    stores.delegatedTask.set(() => [first, { ...second, status: "failed" }])
+    stores.gate.set(() => [
+      {
+        id: "approval",
+        threadId: second.childThreadId,
+        workspaceId: "ws",
+        kind: "permission",
+        status: "pending",
+        title: "Edit?",
+        payload: {},
+        createdAt,
+      },
+    ])
+  })
+  select(/Write/)
+  expect(screen.queryByTestId("subagent-delete")).toBeNull()
+  act(() => stores.gate.set(() => []))
+  call.mockResolvedValue({
+    deletedThreadId: "b",
+    deletedChildThreadIds: [],
+    retainedWorktreeIds: [],
+    worktreeIds: [],
+  })
+  fireEvent.click(screen.getByTestId("subagent-delete"))
+  expect(call).not.toHaveBeenCalledWith("thread.delete", expect.anything())
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: en.deleteThread,
+      }),
+    ),
+  )
+  expect(call).toHaveBeenCalledWith("thread.delete", { threadId: "b" })
+  expect(stores.delegatedTask.getSnapshot()).toEqual([first])
+  expect(activeTab()?.title).not.toBe(second.title)
+})
+
 it("detaches the selected managed thread and follows the returned channel", async () => {
   const { call, nav, stores } = setup()
   act(() =>
@@ -408,6 +449,7 @@ it("keeps provider history read-only, masks secrets, and refreshes the selected 
   for (const control of [
     "composer-input",
     "subagent-stop",
+    "subagent-delete",
     "subagent-open-main",
     "subagent-detach",
     "pending-approval-dock",

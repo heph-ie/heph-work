@@ -429,3 +429,36 @@ it("preserves the subtree and blocks new admissions when ACP teardown fails", as
   await call("thread.delete", target)
   expect(store.threads.get(target)).toBeUndefined()
 })
+
+it("reports a dirty checkout retained by the managed thread_delete tool", async () => {
+  const { store, ctx, root, lead, create, checkout } = await setup()
+  const target = create(root)
+  const tree = await checkout(target)
+  const draft = join(tree.path, "draft")
+  writeFileSync(draft, "keep")
+  store.agents.update(lead, { permissionPolicy: "full_access" })
+  const session = store.memberSessions.upsert({
+    threadId: root,
+    agentProfileId: lead,
+  })
+  const turn = store.turns.start({
+    threadId: root,
+    memberSessionId: session.id,
+    agentProfileId: lead,
+  })
+  await expect(
+    ctx.rpc.dispatch("collab.invoke", {
+      tool: "thread_delete",
+      threadId: root,
+      agentProfileId: lead,
+      params: { threadIds: [target] },
+    }),
+  ).resolves.toEqual({
+    deletedThreadIds: [target],
+    retainedWorktreeIds: [tree.id],
+  })
+  store.turns.complete({ turnId: turn.id })
+  expect(store.threads.get(target)).toBeUndefined()
+  expect(store.worktrees.get(tree.id)?.status).toBe("active")
+  expect(readFileSync(draft, "utf8")).toBe("keep")
+}, 20000)

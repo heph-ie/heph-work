@@ -294,6 +294,7 @@ export interface WorkbenchStores {
     finish(seq?: number): void
   }
   applyEnvelope(envelope: WorkbenchEvent): void
+  removeThreads(ids: Set<string>, workspaceId: string): void
   resetEphemeral(): void
 }
 
@@ -811,6 +812,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     botCheckIns,
     beginHydration,
     applyEnvelope,
+    removeThreads,
     resetEphemeral,
   }
 }
