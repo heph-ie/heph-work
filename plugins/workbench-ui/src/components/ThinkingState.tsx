@@ -82,7 +82,7 @@ function ThinkingHeader({
           const diag = (idx % 3) + Math.floor(idx / 3)
           return (
             <span
-              className={`h-[2.5px] w-[2.5px] rounded-[0.5px] ${paused ? "" : "motion-safe:animate-pulse"}`}
+              className={`thinking-dot ${paused ? "" : "motion-safe:animate-pulse"}`}
               key={idx}
               style={{
                 background: paused ? "var(--ink-muted)" : "var(--m-teal)",
@@ -94,13 +94,13 @@ function ThinkingHeader({
         })}
       </span>
       <span
-        className={`shrink-0 text-[12.5px] ${paused ? "text-ink-secondary" : "thinking-shimmer motion-reduce:animate-none!"}`}
+        className={`shrink-0 text-control ${paused ? "text-ink-secondary" : "thinking-shimmer motion-reduce:animate-none!"}`}
       >
         {paused ? t.waitingForInput : (label ?? t.thinking)}
       </span>
       {seconds !== null ? (
         <span
-          className="shrink-0 text-[12px] tabular-nums text-ink-muted"
+          className="shrink-0 text-label tabular-nums text-ink-muted"
           data-testid="thinking-elapsed"
         >
           {t.elapsedSeconds(seconds)}
@@ -113,7 +113,7 @@ function ThinkingHeader({
             className={`shrink-0 text-ink-muted ${paused ? "" : "motion-safe:animate-pulse"}`}
             size={13}
           />
-          <span className="truncate text-[12.5px] text-ink-secondary">
+          <span className="truncate text-control text-ink-secondary">
             {trimmedStep}
           </span>
         </>

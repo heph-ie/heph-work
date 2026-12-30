@@ -187,7 +187,7 @@ function CreateChannelDialog({
       >
         {!activeWorkspace ? (
           <div className="mb-3 space-y-2 border-b border-hairline pb-3">
-            <div className="text-[11px] font-medium uppercase tracking-wide text-ink-muted">
+            <div className="text-caption font-medium uppercase tracking-wide text-ink-muted">
               {t.newWorkspace}
             </div>
             <Field label={t.workspaceName}>
@@ -216,14 +216,14 @@ function CreateChannelDialog({
               value={channelName}
             />
           </Field>
-          <div className="text-[12px] text-ink-secondary">
+          <div className="text-label text-ink-secondary">
             <div className="pb-1.5">{t.selectMembers}</div>
             <div className="flex flex-wrap gap-1.5">
               {agents.map((agent) => {
                 const checked = memberIds.includes(agent.id)
                 return (
                   <button
-                    className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-[12px] transition-all ${
+                    className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-label transition-all ${
                       checked
                         ? "bg-accent-soft font-medium text-accent-text shadow-[inset_0_0_0_1px_var(--accent-bg)]"
                         : "bg-canvas text-ink-secondary hover:bg-hover"
@@ -258,7 +258,7 @@ function CreateChannelDialog({
         {error ? (
           <div
             role="alert"
-            className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg"
+            className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-label text-status-fail-fg"
           >
             {error}
           </div>

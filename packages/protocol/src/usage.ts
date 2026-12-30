@@ -4,6 +4,8 @@ const count = z.int().nonnegative()
 const id = z.string().min(1)
 export const UsageAggregateInputSchema = z.strictObject({
   workspaceId: id.optional(),
+  // Optionally extend byDay history without widening totals or rankings.
+  dailySinceIso: z.iso.datetime({ offset: true }).optional(),
   sinceIso: z.iso.datetime({ offset: true }).optional(),
 })
 export type UsageAggregateInput = z.infer<typeof UsageAggregateInputSchema>

@@ -154,6 +154,45 @@ it("drags folders and files with scoped paths and plain text fallbacks", async (
   }
 })
 
+it("moves a single tab stop through visible rows and opens the focused file", async () => {
+  const { call } = mount()
+  const folder = await screen.findByRole("treeitem", { name: "src" })
+  const press = (key: string) =>
+    fireEvent.keyDown(document.activeElement ?? document.body, { key })
+  expect(folder.tabIndex).toBe(0)
+  act(() => folder.focus())
+  press("ArrowRight")
+  const file = await screen.findByRole("treeitem", { name: "src/a.ts" })
+  expect(folder.ariaExpanded).toBe("true")
+  expect(file.tabIndex).toBe(-1)
+  press("ArrowDown")
+  expect(document.activeElement).toBe(file)
+  expect(file.tabIndex).toBe(0)
+  expect(folder.tabIndex).toBe(-1)
+  press("ArrowUp")
+  expect(document.activeElement).toBe(folder)
+  press("End")
+  expect(document.activeElement).toBe(file)
+  press("Home")
+  expect(document.activeElement).toBe(folder)
+  press("ArrowRight")
+  expect(document.activeElement).toBe(file)
+  press("ArrowLeft")
+  expect(document.activeElement).toBe(folder)
+  press("ArrowLeft")
+  expect(folder.ariaExpanded).toBe("false")
+  expect(file.isConnected).toBe(false)
+  press("ArrowRight")
+  press("ArrowDown")
+  press("Enter")
+  await screen.findByText("second")
+  expect(call).toHaveBeenCalledWith("workspace.readFile", {
+    workspaceId: "w",
+    threadId: "t",
+    path: "src/a.ts",
+  })
+})
+
 it("loads folders lazily and filters only after IME composition", async () => {
   const { call } = mount()
   const folder = await screen.findByText("src")

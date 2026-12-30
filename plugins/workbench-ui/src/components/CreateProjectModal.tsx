@@ -161,7 +161,7 @@ export function CreateProjectModal({ onClose }: { onClose: () => void }) {
           />
         </Field>
         {error ? (
-          <div className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg">
+          <div className="mt-3 rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-label text-status-fail-fg">
             {error}
           </div>
         ) : null}

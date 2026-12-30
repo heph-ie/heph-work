@@ -179,7 +179,7 @@ function ActivityLog({
   if (!live && !thinking && !tools.length && !unmatched.length) return null
   return (
     <div
-      className="flex min-w-0 flex-col gap-0.5 text-[12.5px] leading-[1.55] text-ink-secondary"
+      className="flex min-w-0 flex-col gap-0.5 text-control leading-[1.55] text-ink-secondary"
       data-testid={tools.length ? `tool-trace-${turn.id}` : undefined}
     >
       {live ? (

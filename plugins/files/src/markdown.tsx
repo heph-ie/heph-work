@@ -58,7 +58,7 @@ function MarkdownImage({
         alt={alt}
         loading="lazy"
         onError={() => setFailed(true)}
-        className="block max-h-[420px] max-w-full rounded-[10px] border border-hairline bg-tray object-contain"
+        className="block max-h-[420px] max-w-full rounded-card border border-hairline bg-tray object-contain"
       />
       {alt && (
         <span className="block truncate px-3 py-1 text-xs text-ink-muted">

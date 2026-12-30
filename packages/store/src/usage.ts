@@ -32,8 +32,9 @@ WITH source AS (
   FROM turns t JOIN threads th ON th.id = t.thread_id
   JOIN agent_profiles a ON a.id = t.agent_profile_id
   WHERE ($workspace IS NULL OR th.workspace_id = $workspace)
-    AND ($since IS NULL OR julianday(t.created_at) >= julianday($since))
-), usage AS MATERIALIZED (
+    AND ($since IS NULL OR julianday(t.created_at) >= julianday($since)
+      OR julianday(t.created_at) >= julianday($dailySince))
+), history AS MATERIALIZED (
   SELECT thread_id, workspace_id, provider_id, created_at, duration_ms,
     COALESCE(${counter("inputTokens")}, 0) AS input,
     COALESCE(${counter("outputTokens")}, 0) AS output,
@@ -43,13 +44,15 @@ WITH source AS (
     COALESCE(CASE WHEN json_type(metadata, '$.modelId') = 'text'
       THEN NULLIF(trim(json_extract(metadata, '$.modelId'), $whitespace), '') END, 'unknown') AS model
   FROM source
+), usage AS (
+  SELECT * FROM history WHERE $since IS NULL OR julianday(created_at) >= julianday($since)
 ), summary AS (
   SELECT 'totals' AS kind, NULL AS key, NULL AS providerId, NULL AS modelId, ${counts},
     COALESCE(SUM(duration_ms), 0) AS durationMs, NULL AS lastActivityAt
   FROM usage
   UNION ALL
   SELECT 'byDay', date(created_at), NULL, NULL, ${counts}, NULL, NULL
-  FROM usage GROUP BY date(created_at)
+  FROM history GROUP BY date(created_at)
   UNION ALL
   SELECT 'byWorkspace', workspace_id, NULL, NULL, ${counts}, NULL, NULL
   FROM usage GROUP BY workspace_id
@@ -84,10 +87,12 @@ export class UsageRepo {
   constructor(private readonly store: HephStore) {}
 
   aggregate(input: UsageAggregateInput = {}): UsageAggregateResult {
-    const { workspaceId, sinceIso } = UsageAggregateInputSchema.parse(input)
+    const { workspaceId, sinceIso, dailySinceIso } =
+      UsageAggregateInputSchema.parse(input)
     const rows = this.store.sql(query).all({
       $whitespace: " \t\n\r\v\f\u00a0\u3000",
       $workspace: workspaceId ?? null,
+      $dailySince: dailySinceIso ?? null,
       $since: sinceIso ?? null,
     })
     const groups = Object.groupBy(rows, (row) => String(row.kind))

@@ -469,7 +469,7 @@ export function ResizableInspector({
                     <TabIcon kind={activeTabMeta.iconKind} size={14} />
                   )}
                 </span>
-                <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink-primary">
+                <h2 className="truncate text-ui font-semibold tracking-[-0.015em] text-ink-primary">
                   {activeTabMeta.label}
                 </h2>
               </div>
@@ -527,7 +527,7 @@ export function ResizableInspector({
                   <button
                     aria-label={tab.label}
                     aria-selected={active}
-                    className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+                    className={`relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md transition-all duration-[var(--t-fast)] ${
                       active
                         ? "bg-accent-soft text-accent-text shadow-pill"
                         : "text-ink-muted hover:bg-hover hover:text-ink-primary"
@@ -560,7 +560,7 @@ export function ResizableInspector({
             <button
               aria-label={expandLabel}
               aria-pressed={expanded}
-              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-option text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
               data-testid="inspector-expand-toggle"
               onClick={() => setExpanded((value) => !value)}
               title={expandLabel}
@@ -570,7 +570,7 @@ export function ResizableInspector({
             </button>
             <button
               aria-label={t.close}
-              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-option text-ink-muted transition-colors duration-[var(--t-fast)] hover:bg-hover hover:text-ink-primary"
               data-testid="inspector-close"
               onClick={onClose}
               title={t.close}

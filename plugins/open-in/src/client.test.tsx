@@ -11,8 +11,8 @@ import * as reactDOMClient from "react-dom/client"
 import { expect, it, vi } from "vitest"
 import register from "./client.js"
 
-async function fixture(terminalAvailable = false) {
-  const call = vi.fn().mockResolvedValueOnce([
+async function fixture(terminalAvailable = false, call = vi.fn()) {
+  call.mockResolvedValueOnce([
     { id: "finder", label: "Finder", available: true },
     { id: "terminal", label: "Terminal", available: terminalAvailable },
     { id: "zed", label: "Zed", available: true },
@@ -136,3 +136,33 @@ it.each(["throw", "reject"])(
     expect(slots.projectMenuItem.getItems(scope)[0].label).toBe("Open in Zed")
   },
 )
+
+it("retries failed discovery once when reopening after backoff and retains cached apps", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(0)
+  try {
+    const { call, projectMenuItem } = await fixture(
+      false,
+      vi.fn().mockRejectedValueOnce(Error("offline")),
+    )
+    const firstLabel = () => projectMenuItem.getItems(scope)[0].label
+    now.mockReturnValue(4999)
+    expect(firstLabel()).toBe("Refresh external apps")
+    expect(call).toHaveBeenCalledTimes(1)
+    now.mockReturnValue(5000)
+    await act(async () => {
+      firstLabel()
+      firstLabel()
+    })
+    expect(call).toHaveBeenCalledTimes(2)
+    expect(firstLabel()).toBe("Open in Finder")
+    call.mockRejectedValueOnce(Error("offline"))
+    now.mockReturnValue(65000)
+    await act(async () => {
+      expect(firstLabel()).toBe("Open in Finder")
+    })
+    expect(firstLabel()).toBe("Open in Finder")
+    expect(call).toHaveBeenCalledTimes(3)
+  } finally {
+    now.mockRestore()
+  }
+})

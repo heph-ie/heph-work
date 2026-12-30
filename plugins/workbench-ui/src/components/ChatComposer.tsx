@@ -71,8 +71,8 @@ import {
 import { SlotMount } from "./SlotMount.js"
 
 const menuSurface =
-  "absolute bottom-full left-0 right-0 z-30 mb-2 rounded-[10px] border border-hairline bg-surface p-1 shadow-popover max-h-[260px] overflow-y-auto"
-const menuHeading = "px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-ink-muted"
+  "absolute bottom-full left-0 right-0 z-30 mb-2 rounded-card border border-hairline bg-surface p-1 shadow-popover max-h-[260px] overflow-y-auto"
+const menuHeading = "px-2.5 pb-0.5 pt-1 text-caption font-medium text-ink-muted"
 
 import { targetMismatch } from "../lib/resource-registry.js"
 import {
@@ -939,7 +939,7 @@ export function ChatComposer({
         )}
         {!draftMode && latestActiveTask ? (
           <button
-            className="relative z-0 mx-3 -mb-2.5 flex cursor-pointer items-center gap-1.5 rounded-t-[12px] border border-b-0 border-hairline bg-tray px-3 pt-1.5 pb-3.5 text-[12px] text-ink-secondary transition-colors hover:text-ink-primary motion-reduce:transition-none"
+            className="relative z-0 mx-3 -mb-2.5 flex cursor-pointer items-center gap-1.5 rounded-t-lg border border-b-0 border-hairline bg-tray px-3 pt-1.5 pb-3.5 text-label text-ink-secondary transition-colors hover:text-ink-primary motion-reduce:transition-none"
             data-testid="running-subagents-pill"
             onClick={() => {
               const taskWorktree = latestActiveTask.worktreeId
@@ -1012,10 +1012,10 @@ export function ChatComposer({
             }
             for (const file of Array.from(data.files)) void dropFile(file)
           }}
-          className="relative z-10 min-w-0 rounded-[18px] border border-hairline bg-surface shadow-[0_1px_2px_light-dark(rgba(0,0,0,0.04),rgba(0,0,0,0.28)),0_10px_28px_-12px_light-dark(rgba(0,0,0,0.12),rgba(0,0,0,0.55)),inset_0_1px_0_light-dark(rgba(255,255,255,0.85),rgba(255,255,255,0.06))] transition-[box-shadow,border-color] duration-[var(--t-fast)] focus-within:border-border-strong focus-within:shadow-[0_0_0_1px_var(--focus-ring),0_12px_30px_-12px_light-dark(rgba(0,0,0,0.14),rgba(0,0,0,0.6)),inset_0_1px_0_light-dark(rgba(255,255,255,0.9),rgba(255,255,255,0.08))] motion-reduce:transition-none"
+          className="relative z-10 min-w-0 rounded-composer-outer border border-hairline bg-surface shadow-[0_1px_2px_light-dark(rgba(0,0,0,0.04),rgba(0,0,0,0.28)),0_10px_28px_-12px_light-dark(rgba(0,0,0,0.12),rgba(0,0,0,0.55)),inset_0_1px_0_light-dark(rgba(255,255,255,0.85),rgba(255,255,255,0.06))] transition-[box-shadow,border-color] duration-[var(--t-fast)] focus-within:border-border-strong focus-within:shadow-[0_0_0_1px_var(--focus-ring),0_12px_30px_-12px_light-dark(rgba(0,0,0,0.14),rgba(0,0,0,0.6)),inset_0_1px_0_light-dark(rgba(255,255,255,0.9),rgba(255,255,255,0.08))] motion-reduce:transition-none"
         >
           {dragging && (
-            <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-[inherit] bg-surface/90 text-[13px] font-medium text-ink-secondary ring-1 ring-inset ring-accent/60">
+            <div className="pointer-events-none absolute inset-0 z-40 grid place-items-center rounded-[inherit] bg-surface/90 text-compact font-medium text-ink-secondary ring-1 ring-inset ring-accent/60">
               {t.dropFilesHint}
             </div>
           )}
@@ -1086,7 +1086,7 @@ export function ChatComposer({
                         </span>
                       )}
                       {hint && (
-                        <span className="ml-auto max-w-1/2 truncate text-[12px] text-ink-secondary">
+                        <span className="ml-auto max-w-1/2 truncate text-label text-ink-secondary">
                           {hint}
                         </span>
                       )}
@@ -1122,7 +1122,7 @@ export function ChatComposer({
                         </span>
                       ) : null}
                       {cmd.description ? (
-                        <span className="truncate text-[12px] text-ink-secondary">
+                        <span className="truncate text-label text-ink-secondary">
                           {cmd.description}
                         </span>
                       ) : null}
@@ -1213,7 +1213,7 @@ export function ChatComposer({
 
             {composerError !== null ? (
               <div
-                className="rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-[12px] text-status-fail-fg"
+                className="rounded-[var(--r-sm)] bg-status-fail px-2.5 py-1.5 text-label text-status-fail-fg"
                 data-testid="composer-error"
                 role="alert"
               >
@@ -1263,7 +1263,7 @@ export function ChatComposer({
               <div className="flex min-w-0 items-center gap-1">
                 <button
                   aria-label={t.attachFile}
-                  className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-primary/75 transition-colors hover:bg-hover hover:text-ink-primary"
+                  className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-option text-ink-primary/75 transition-colors hover:bg-hover hover:text-ink-primary"
                   onClick={() => fileInputRef.current?.click()}
                   title={t.attachFile}
                   type="button"
@@ -1276,7 +1276,7 @@ export function ChatComposer({
                   />
                 </button>
                 {uploading ? (
-                  <span className="px-1 text-[11px] text-ink-muted">…</span>
+                  <span className="px-1 text-caption text-ink-muted">…</span>
                 ) : null}
                 {noteBlocked && (
                   <button
@@ -1415,7 +1415,7 @@ export function ChatComposer({
             />
           </div>
         ) : draftMode || (worktreePath && locationLabel) ? (
-          <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 text-[12px] text-ink-muted">
+          <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 text-label text-ink-muted">
             {!draftMode && worktreePath && locationLabel ? (
               <button
                 data-testid="composer-branch"

@@ -98,6 +98,12 @@ body {
 }
 
 /* 3x3 pixel matrix loader pulse. */
+.thinking-dot {
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 20%;
+}
+
 @keyframes heph-pixel-pulse {
   0%,
   100% {

@@ -71,7 +71,17 @@
 .usage-chart [data-level="4"] {
   --swatch: var(--status-run-fg);
 }
-.usage-calendar rect:hover {
+.usage-day-slider {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+.usage-chart:focus-within {
+  outline: 1px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+.usage-calendar rect[data-selected] {
   stroke: var(--ink-primary);
 }
 .usage-detail {

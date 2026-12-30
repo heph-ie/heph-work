@@ -351,7 +351,7 @@ export function ConversationTeamStack({
         aria-label={t.addAgentToThread}
         title={t.addAgentToThread}
         aria-expanded={open === "add"}
-        className="inline-flex h-[26px] w-[26px] -ml-1.5 first:ml-0 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface text-[14px] font-medium text-accent-text shadow-[var(--shadow-button)] ring-2 ring-surface transition-colors hover:border-border-strong hover:bg-hover hover:text-ink-primary"
+        className="inline-flex h-[26px] w-[26px] -ml-1.5 first:ml-0 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface text-heading font-medium text-accent-text shadow-[var(--shadow-button)] ring-2 ring-surface transition-colors hover:border-border-strong hover:bg-hover hover:text-ink-primary"
         onClick={() => setOpen(open === "add" ? null : "add")}
       >
         +

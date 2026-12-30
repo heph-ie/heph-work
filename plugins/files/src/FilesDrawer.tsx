@@ -242,6 +242,53 @@ function useDirectoryTree(
   }
 }
 
+function navigateTree(event: React.KeyboardEvent<HTMLButtonElement>) {
+  if (isImeCompositionKey(event)) return
+  const row = event.currentTarget
+  const tree = row.closest('[role="tree"]')
+  if (!tree) return
+  const rows = Array.from(
+    tree.querySelectorAll<HTMLButtonElement>('[role="treeitem"]'),
+  )
+  const index = rows.indexOf(row)
+  const level = Number(row.ariaLevel)
+  let target: HTMLButtonElement | undefined
+  switch (event.key) {
+    case "Home":
+      target = rows[0]
+      break
+    case "End":
+      target = rows.at(-1)
+      break
+    case "ArrowDown":
+      target = rows[index + 1]
+      break
+    case "ArrowUp":
+      target = rows[index - 1]
+      break
+    case "ArrowRight":
+      if (row.ariaExpanded === "false") row.click()
+      else if (Number(rows[index + 1]?.ariaLevel) > level)
+        target = rows[index + 1]
+      break
+    case "ArrowLeft":
+      if (row.ariaExpanded === "true") row.click()
+      else
+        target = rows
+          .slice(0, index)
+          .findLast((item) => Number(item.ariaLevel) < level)
+      break
+    case "Enter":
+      row.click()
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  target?.focus()
+}
+
 function BrowserPane({
   workspaceId,
   threadId,
@@ -293,6 +340,8 @@ function BrowserPane({
   }, [selection, consumed, params, openFile, workspaceId, threadId])
 
   const tree = useDirectoryTree(client, workspaceId, threadId)
+  const [focusedPath, setFocusedPath] = useState<string>()
+  const tabStop = focusedPath ?? tree.directories.get("")?.entries?.[0]?.path
 
   function renderDirectory(path: string, depth: number): React.ReactNode {
     const { entries, error, phase } = tree.directories.get(path) ?? {}
@@ -330,6 +379,9 @@ function BrowserPane({
           <button
             type="button"
             role="treeitem"
+            tabIndex={entry.path === tabStop ? 0 : -1}
+            onFocus={() => setFocusedPath(entry.path)}
+            onKeyDown={navigateTree}
             aria-level={depth + 1}
             aria-expanded={dir ? expanded : undefined}
             aria-label={entry.path}
@@ -350,9 +402,11 @@ function BrowserPane({
             }}
             className="flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left hover:bg-hover"
             style={{ paddingLeft: depth * 14 + 8 }}
-            onClick={() =>
-              dir ? tree.toggle(entry.path) : openFile(entry.path)
-            }
+            onClick={() => {
+              setFocusedPath(entry.path)
+              if (dir) tree.toggle(entry.path)
+              else openFile(entry.path)
+            }}
           >
             {dir ? (
               <>
@@ -427,7 +481,7 @@ function BrowserPane({
   return (
     <div
       data-testid="inspector-files-panel"
-      className="flex min-h-0 flex-1 flex-col text-[13px] text-ink-secondary"
+      className="flex min-h-0 flex-1 flex-col text-compact text-ink-secondary"
     >
       <InspectorTabs
         overviewIcon={
@@ -468,7 +522,7 @@ function BrowserPane({
       ) : (
         <>
           <div className="flex shrink-0 items-center gap-1.5 px-3 pb-2 pt-3">
-            <label className="flex min-w-0 flex-1 items-center gap-2 rounded-[9px] bg-surface px-2.5 shadow-hairline transition-shadow focus-within:shadow-[0_0_0_1.5px_var(--focus-ring)]">
+            <label className="flex min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-2.5 shadow-hairline transition-shadow focus-within:shadow-[0_0_0_1.5px_var(--focus-ring)]">
               <Search
                 aria-hidden
                 size={14}
@@ -480,7 +534,7 @@ function BrowserPane({
                 data-bare-input=""
                 aria-label={labels.filterPlaceholder}
                 placeholder={labels.filterPlaceholder}
-                className="h-[34px] min-w-0 flex-1 bg-transparent text-[13px] text-ink-primary outline-none placeholder:text-ink-placeholder"
+                className="h-[34px] min-w-0 flex-1 bg-transparent text-compact text-ink-primary outline-none placeholder:text-ink-placeholder"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onCompositionStart={() => setComposing(true)}
@@ -500,7 +554,10 @@ function BrowserPane({
               aria-label={labels.refresh}
               title={labels.refresh}
               className={actionStyle}
-              onClick={tree.refresh}
+              onClick={() => {
+                setFocusedPath(undefined)
+                tree.refresh()
+              }}
               hidden={!!query.trim()}
             >
               <RefreshCw aria-hidden size={14} />

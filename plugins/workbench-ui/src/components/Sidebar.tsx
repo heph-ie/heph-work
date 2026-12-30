@@ -256,7 +256,7 @@ export function Sidebar({
         triggerTestId={id}
         align="right"
         ariaLabel={t.moreActions}
-        triggerClassName="inline-flex h-5 w-5 items-center justify-center rounded-[5px] text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 aria-expanded:bg-active aria-expanded:text-ink-primary aria-expanded:opacity-100"
+        triggerClassName="inline-flex h-5 w-5 items-center justify-center rounded-chip text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 aria-expanded:bg-active aria-expanded:text-ink-primary aria-expanded:opacity-100"
         items={items}
       />
     )
@@ -535,7 +535,7 @@ export function Sidebar({
                       route?.kind === "settings-plugin-panel")
                   return (
                     <button
-                      className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
+                      className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-heading transition-colors ${
                         active
                           ? "bg-active font-medium text-ink-primary"
                           : "text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
@@ -564,7 +564,7 @@ export function Sidebar({
           <>
             <nav className="flex flex-col gap-0.5">
               <button
-                className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
+                className={`flex h-[34px] cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-heading transition-colors ${
                   route?.kind === "start"
                     ? "bg-active font-medium text-ink-primary"
                     : "font-normal text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
@@ -586,7 +586,7 @@ export function Sidebar({
               </button>
 
               <button
-                className={`flex h-[34px] cursor-pointer items-center justify-between rounded-[8px] px-2.5 text-left text-[14px] transition-colors ${
+                className={`flex h-[34px] cursor-pointer items-center justify-between rounded-md px-2.5 text-left text-heading transition-colors ${
                   route?.kind === "needs-you"
                     ? "bg-active font-medium text-ink-primary"
                     : "font-normal text-ink-primary/80 hover:bg-hover hover:text-ink-primary"
@@ -606,7 +606,7 @@ export function Sidebar({
                   <span className="truncate">{t.needsYou}</span>
                 </span>
                 {pendingGates.length > 0 ? (
-                  <span className="inline-flex h-5 shrink-0 items-center rounded-[5px] bg-status-warn px-[7px] text-[12px] font-medium leading-none text-status-warn-fg tabular-nums">
+                  <span className="inline-flex h-5 shrink-0 items-center rounded-chip bg-status-warn px-[7px] text-label font-medium leading-none text-status-warn-fg tabular-nums">
                     {pendingGates.length}
                   </span>
                 ) : null}
@@ -635,7 +635,7 @@ export function Sidebar({
 
             <SidebarBots />
             <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between px-2.5 pb-[2px] pt-2 text-[12.5px] font-medium text-ink-muted">
+              <div className="flex items-center justify-between px-2.5 pb-[2px] pt-2 text-control font-medium text-ink-muted">
                 <span>{t.projects}</span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <DropdownMenu
@@ -648,7 +648,7 @@ export function Sidebar({
                         <SlidersHorizontal size={12} aria-hidden />
                       </span>
                     }
-                    triggerClassName="h-6 rounded px-1 text-[11px] hover:bg-hover"
+                    triggerClassName="h-6 rounded px-1 text-caption hover:bg-hover"
                     items={[
                       ...(
                         [
@@ -676,7 +676,7 @@ export function Sidebar({
                   {onOpenCreateProject ? (
                     <button
                       aria-label={t.newProject}
-                      className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[4px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
+                      className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-xs text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
                       data-testid="add-project-button"
                       onClick={onOpenCreateProject}
                       title={t.newProject}
@@ -710,12 +710,12 @@ export function Sidebar({
                 )
                 return (
                   <div className="flex flex-col gap-0.5" key={ws.id}>
-                    <div className="group relative flex h-[32px] items-center rounded-[8px] pl-1.5 pr-2 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
+                    <div className="group relative flex h-[32px] items-center rounded-md pl-1.5 pr-2 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
                       {renaming === ws.id ? (
                         <InlineRenameInput
                           title={ws.name}
                           label={t.renameProject}
-                          className="min-w-0 flex-1 rounded bg-surface px-1 text-[13.5px] text-ink-primary shadow-hairline"
+                          className="min-w-0 flex-1 rounded bg-surface px-1 text-ui text-ink-primary shadow-hairline"
                           onFinish={(name) => {
                             setRenaming(null)
                             if (name)
@@ -735,7 +735,7 @@ export function Sidebar({
                       ) : (
                         <button
                           aria-expanded={expanded}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[13.5px] font-medium text-ink-primary"
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-ui font-medium text-ink-primary"
                           data-testid={`project-toggle-${ws.id}`}
                           onClick={() => toggleProject(ws.id)}
                           title={ws.name}
@@ -762,7 +762,7 @@ export function Sidebar({
                         <div className="absolute right-1 flex items-center gap-0.5 rounded-md pl-1 group-hover:bg-hover group-focus-within:bg-hover group-has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
                           <button
                             aria-label={t.newThread}
-                            className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+                            className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-chip text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
                             data-testid={`add-thread-${ws.id}`}
                             onClick={() =>
                               navigate({ kind: "start", workspaceId: ws.id })
@@ -1010,7 +1010,7 @@ export function Sidebar({
                                 <InlineRenameInput
                                   title={title}
                                   label={t.renameConversation}
-                                  className="min-w-0 flex-1 rounded bg-surface px-1 text-[14px] shadow-hairline"
+                                  className="min-w-0 flex-1 rounded bg-surface px-1 text-heading shadow-hairline"
                                   onFinish={(name) => {
                                     setEditing(null)
                                     if (name)

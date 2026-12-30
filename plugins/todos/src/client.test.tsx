@@ -155,7 +155,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
 }
 
 it("refreshes the board and matching notes immediately and converges on reconnect", async () => {
-  const { subscriptions, responses, call } = await fixture()
+  const { subscriptions, responses, call, actions } = await fixture()
   await act(async () => {
     fireEvent.click(screen.getByText(task.title))
   })
@@ -171,6 +171,9 @@ it("refreshes the board and matching notes immediately and converges on reconnec
           payload: { entityId },
         })
     })
+  const input = screen.getByRole("textbox", { name: "Add a note" })
+  input.focus()
+  fireEvent.change(input, { target: { value: "Draft" } })
   call.mockClear()
   await notify("another")
   expect(call).toHaveBeenCalledWith("todos.list", {})
@@ -185,6 +188,11 @@ it("refreshes the board and matching notes immediately and converges on reconnec
   ]
   await notify(task.id)
   screen.getByText("Remote note")
+  await act(async () => {
+    actions.get("todos.openDetail")?.(task.id)
+  })
+  expect(screen.getByDisplayValue("Draft")).toBe(input)
+  expect(document.activeElement).toBe(input)
   responses["todos.list"] = [
     task,
     { ...task, id: "offline", title: "Added offline" },
@@ -195,6 +203,31 @@ it("refreshes the board and matching notes immediately and converges on reconnec
   })
   screen.getByText("Added offline")
   expect(screen.queryByText("Remote note")).toBeNull()
+  expect(screen.getByDisplayValue("Draft")).toBe(input)
+  expect(document.activeElement).toBe(input)
+})
+
+it("locks only the task being mutated and releases each task independently", async () => {
+  const other = { ...task, id: "second", title: "Second" }
+  const { call, responses } = await fixture([task, other])
+  const first = Promise.withResolvers<void>()
+  const second = Promise.withResolvers<void>()
+  const [runA, runB] = screen.getAllByRole<HTMLButtonElement>("button", {
+    name: "Run",
+  })
+  responses["todos.start"] = first.promise
+  fireEvent.click(runA)
+  expect(runA.disabled).toBe(true)
+  expect(runB.disabled).toBe(false)
+  responses["todos.start"] = second.promise
+  fireEvent.click(runB)
+  expect(call).toHaveBeenCalledWith("todos.start", { id: other.id })
+  expect(runB.disabled).toBe(true)
+  await act(async () => second.resolve())
+  expect(runB.disabled).toBe(false)
+  expect(runA.disabled).toBe(true)
+  await act(async () => first.resolve())
+  expect(runA.disabled).toBe(false)
 })
 
 function select(name: string, choice: string) {

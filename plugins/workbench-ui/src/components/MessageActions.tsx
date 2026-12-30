@@ -20,7 +20,7 @@ import { useApp } from "../app-context.js"
 import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
 
 const actionClass =
-  "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary disabled:cursor-default disabled:opacity-50"
+  "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-sm text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary disabled:cursor-default disabled:opacity-50"
 
 export function MessageActions({
   persistent,
@@ -36,7 +36,7 @@ export function MessageActions({
     : "shrink-0 opacity-0 transition-opacity duration-150 group-hover/message:opacity-100 focus-within:opacity-100 motion-reduce:transition-none [@media(hover:none)]:opacity-100 @max-md:gap-0 @max-md:[&_time]:sr-only"
   return (
     <div
-      className={`flex max-w-full items-center gap-1.5 text-[11.5px] text-ink-muted ${placement}`}
+      className={`flex max-w-full items-center gap-1.5 text-detail text-ink-muted ${placement}`}
     >
       {children}
     </div>

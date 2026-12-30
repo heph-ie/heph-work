@@ -1393,3 +1393,45 @@ it("shows a deferred upgrade and enables offline recovery only for the desktop e
   expect(button.disabled).toBe(true)
   expect(daemonUpdatePending).toHaveBeenCalledOnce()
 })
+
+it("edits argv by position without splitting paths or submitting IME input", async () => {
+  const call = vi.fn(
+    async (method: string): Promise<unknown> =>
+      method === "acp.listAgentsConfig"
+        ? [
+            {
+              id: "custom-test",
+              label: "Test",
+              isCustom: true,
+              command: "test",
+              enabled: true,
+              available: false,
+              overrideArgs: ["--remove", "/some path/file"],
+            },
+          ]
+        : {},
+  )
+  mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
+  fireEvent.click(await screen.findByTestId("acp-agent-toggle-custom-test"))
+  fireEvent.click(screen.getByText(en.launchAndEnv))
+  expect(screen.getByDisplayValue("/some path/file")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "Remove argument 1" }))
+  fireEvent.click(screen.getByRole("button", { name: "Add argument" }))
+  const input = screen.getByRole("textbox", { name: "Arguments 2" })
+  expect(document.activeElement).toBe(input)
+  fireEvent.change(input, { target: { value: "  参数 with spaces  " } })
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true })
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })
+  fireEvent.keyDown(input, { key: "Process" })
+  expect(call).not.toHaveBeenCalledWith(
+    "acp.updateAgentConfig",
+    expect.anything(),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Save" }))
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("acp.updateAgentConfig", {
+      id: "custom-test",
+      args: ["/some path/file", "  参数 with spaces  "],
+    }),
+  )
+})

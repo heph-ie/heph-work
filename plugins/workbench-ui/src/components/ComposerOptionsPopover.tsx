@@ -112,12 +112,12 @@ export function ComposerPermissionsSection({
 
   return (
     <div className="grid w-72 gap-2 p-2.5" data-composer-permissions="true">
-      <div className="text-[11.5px] font-medium text-ink-secondary">
+      <div className="text-detail font-medium text-ink-secondary">
         {t.accessLevel}
       </div>
       <fieldset
         aria-label={t.accessLevel}
-        className="flex rounded-[8px] bg-subtle p-0.5"
+        className="flex rounded-md bg-subtle p-0.5"
       >
         {accessSelect.options.map((option) => {
           const active = option.value === accessSelect.currentValue
@@ -126,7 +126,7 @@ export function ComposerPermissionsSection({
               aria-describedby={`${descId}-${option.value}`}
               aria-label={option.label}
               aria-pressed={active}
-              className={`flex h-7 flex-1 cursor-pointer items-center justify-center rounded-[6px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none ${
+              className={`flex h-7 flex-1 cursor-pointer items-center justify-center rounded-sm transition-colors disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none ${
                 active
                   ? "bg-surface text-ink-primary shadow-pill"
                   : "text-ink-muted hover:bg-hover hover:text-ink-primary"
@@ -167,7 +167,7 @@ export function ComposerPermissionsSection({
               type="button"
             >
               {option.icon ?? (
-                <span className="truncate px-1 text-[11px]">
+                <span className="truncate px-1 text-caption">
                   {option.label}
                 </span>
               )}
@@ -191,7 +191,7 @@ export function ComposerPermissionsSection({
           data-testid="composer-permissions-preview"
         >
           <span
-            className={`text-[13px] font-medium ${
+            className={`text-compact font-medium ${
               shown.value === accessSelect.currentValue
                 ? "text-ink-primary"
                 : "text-ink-secondary"
@@ -199,7 +199,7 @@ export function ComposerPermissionsSection({
           >
             {shown.label}
           </span>
-          <span className="min-h-8 text-[11.5px] leading-4 text-ink-muted">
+          <span className="min-h-8 text-detail leading-4 text-ink-muted">
             {shown.description ?? ""}
           </span>
         </div>
@@ -242,7 +242,7 @@ export function ComposerPermissionsChip({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={`${t.accessLevel}: ${current.label}`}
-        className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 font-medium ${strip ? "text-[12px] text-ink-secondary" : "text-[12.5px] text-ink-primary/80"} transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none ${open ? "bg-hover text-ink-primary" : ""}`}
+        className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 font-medium ${strip ? "text-label text-ink-secondary" : "text-control text-ink-primary/80"} transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none ${open ? "bg-hover text-ink-primary" : ""}`}
         data-access-value={accessSelect.currentValue}
         data-testid="composer-permissions-chip"
         disabled={accessSelect.disabled}
@@ -259,7 +259,7 @@ export function ComposerPermissionsChip({
       {open ? (
         <dialog
           aria-label={t.accessLevel}
-          className="fixed inset-auto z-50 m-0 rounded-[12px] border border-hairline bg-surface p-0 text-ink-primary shadow-popover"
+          className="fixed inset-auto z-50 m-0 rounded-lg border border-hairline bg-surface p-0 text-ink-primary shadow-popover"
           open
           ref={panel}
         >
@@ -389,7 +389,7 @@ export function ComposerOptionsPopover({
     <>
       {hasEffort && thoughtLevelSelect ? (
         <fieldset className="min-w-0">
-          <legend className="px-2 pt-1.5 pb-1 text-[11.5px] font-medium text-ink-secondary">
+          <legend className="px-2 pt-1.5 pb-1 text-detail font-medium text-ink-secondary">
             {thoughtLevelSelect.label}
           </legend>
           <div className="flex flex-col gap-0.5">
@@ -398,7 +398,7 @@ export function ComposerOptionsPopover({
               return (
                 <button
                   aria-pressed={active}
-                  className={`flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 text-left text-[12.5px] transition-colors enabled:hover:bg-hover motion-reduce:transition-none ${
+                  className={`flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 text-left text-control transition-colors enabled:hover:bg-hover motion-reduce:transition-none ${
                     active
                       ? "bg-active font-medium text-ink-primary"
                       : "text-ink-primary/85 hover:text-ink-primary"
@@ -421,7 +421,7 @@ export function ComposerOptionsPopover({
 
       {hasMode && modeSelect ? (
         <fieldset className="min-w-0">
-          <legend className="px-2 pt-2 pb-1 text-[11.5px] font-medium text-ink-secondary">
+          <legend className="px-2 pt-2 pb-1 text-detail font-medium text-ink-secondary">
             {t.mode}
           </legend>
           <div className="flex flex-col gap-0.5">
@@ -431,7 +431,7 @@ export function ComposerOptionsPopover({
               return (
                 <button
                   aria-pressed={active}
-                  className={`flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 text-left text-[12.5px] transition-colors enabled:hover:bg-hover disabled:cursor-default disabled:opacity-60 motion-reduce:transition-none ${
+                  className={`flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 text-left text-control transition-colors enabled:hover:bg-hover disabled:cursor-default disabled:opacity-60 motion-reduce:transition-none ${
                     active
                       ? "bg-active font-medium text-ink-primary"
                       : "text-ink-primary/85 hover:text-ink-primary"
@@ -454,7 +454,7 @@ export function ComposerOptionsPopover({
       ) : null}
 
       {!hasEffort && !hasMode ? (
-        <div className="px-2.5 py-3 text-[12px] text-ink-muted">
+        <div className="px-2.5 py-3 text-label text-ink-muted">
           {t.noExtraOptions}
         </div>
       ) : null}
@@ -467,7 +467,7 @@ export function ComposerOptionsPopover({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={t.composerOptions}
-        className={`group/model-trigger flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[13px] font-medium text-ink-primary/85 transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none ${
+        className={`group/model-trigger flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-compact font-medium text-ink-primary/85 transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none ${
           open ? "bg-hover text-ink-primary" : ""
         }`}
         data-access-value={accessSelect?.currentValue}
@@ -489,7 +489,7 @@ export function ComposerOptionsPopover({
         <span className="max-w-[200px] truncate">{primaryLabel}</span>
         {effortGlyph ? (
           effortGlyph.special ? (
-            <span className="shrink-0 text-[12px] font-normal text-ink-secondary group-hover/model-trigger:text-ink-primary">
+            <span className="shrink-0 text-label font-normal text-ink-secondary group-hover/model-trigger:text-ink-primary">
               {effortGlyph.special}
             </span>
           ) : (
@@ -502,7 +502,7 @@ export function ComposerOptionsPopover({
             </span>
           )
         ) : effortLabel ? (
-          <span className="shrink-0 text-[12px] font-normal text-ink-secondary group-hover/model-trigger:text-ink-primary">
+          <span className="shrink-0 text-label font-normal text-ink-secondary group-hover/model-trigger:text-ink-primary">
             {effortLabel}
           </span>
         ) : null}
@@ -511,7 +511,7 @@ export function ComposerOptionsPopover({
       {open ? (
         <dialog
           aria-label={t.composerOptions}
-          className={`fixed inset-auto z-50 m-0 overflow-visible rounded-[12px] border border-hairline bg-surface p-0 text-[12.5px] text-ink-primary shadow-popover ${
+          className={`fixed inset-auto z-50 m-0 overflow-visible rounded-lg border border-hairline bg-surface p-0 text-control text-ink-primary shadow-popover ${
             docked ? "w-[min(436px,92vw)]" : "w-auto min-w-[240px]"
           }`}
           onKeyDown={(event) => {
@@ -567,7 +567,7 @@ export function ComposerOptionsPopover({
               <div
                 className={
                   docked
-                    ? "flex h-[276px] min-h-0 overflow-hidden rounded-t-[11px]"
+                    ? "flex h-[276px] min-h-0 overflow-hidden rounded-t-panel-inner"
                     : "flex max-h-[276px] min-h-0 flex-col overflow-y-auto p-1.5"
                 }
               >
@@ -586,7 +586,7 @@ export function ComposerOptionsPopover({
                           />
                           <input
                             aria-label={t.searchModels}
-                            className="w-full min-w-0 bg-transparent text-[12.5px] text-ink-primary outline-none placeholder:text-ink-muted"
+                            className="w-full min-w-0 bg-transparent text-control text-ink-primary outline-none placeholder:text-ink-muted"
                             onChange={(event) => setQuery(event.target.value)}
                             placeholder={t.searchModels}
                             type="text"
@@ -594,7 +594,7 @@ export function ComposerOptionsPopover({
                           />
                         </div>
                       ) : (
-                        <div className="border-b border-hairline px-3 py-2 text-[11.5px] font-medium text-ink-secondary">
+                        <div className="border-b border-hairline px-3 py-2 text-detail font-medium text-ink-secondary">
                           {t.model}
                         </div>
                       )}
@@ -605,7 +605,7 @@ export function ComposerOptionsPopover({
                           return (
                             <button
                               aria-pressed={active}
-                              className={`flex h-8 w-full shrink-0 cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 text-left text-[12.5px] transition-colors hover:bg-hover motion-reduce:transition-none ${
+                              className={`flex h-8 w-full shrink-0 cursor-pointer items-center justify-between gap-2 rounded-sm px-2 text-left text-control transition-colors hover:bg-hover motion-reduce:transition-none ${
                                 active
                                   ? "bg-active font-medium text-ink-primary"
                                   : "text-ink-primary/85 hover:text-ink-primary"
@@ -634,7 +634,7 @@ export function ComposerOptionsPopover({
                           )
                         })}
                         {filteredModels.length === 0 ? (
-                          <div className="px-2 py-3 text-[12px] text-ink-muted">
+                          <div className="px-2 py-3 text-label text-ink-muted">
                             {t.noMatches}
                           </div>
                         ) : null}
@@ -645,7 +645,7 @@ export function ComposerOptionsPopover({
                       data-model-picker-effort="true"
                       ref={effortCol}
                     >
-                      <div className="truncate border-b border-hairline px-3 py-2 text-[11.5px] font-medium text-ink-secondary">
+                      <div className="truncate border-b border-hairline px-3 py-2 text-detail font-medium text-ink-secondary">
                         {primaryLabel}
                       </div>
                       <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-1.5">
@@ -661,13 +661,13 @@ export function ComposerOptionsPopover({
               </div>
 
               {hasAccess && accessSelect && accessOpt ? (
-                <div className="flex items-center justify-end border-t border-hairline bg-subtle/45 px-2.5 py-1.5 rounded-b-[11px]">
+                <div className="flex items-center justify-end border-t border-hairline bg-subtle/45 px-2.5 py-1.5 rounded-b-panel-inner">
                   <div className="relative">
                     <button
                       aria-expanded={permissionsOpen}
                       aria-haspopup="menu"
                       aria-label={`${t.accessLevel}: ${accessOpt.label}`}
-                      className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none ${
+                      className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-label font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary motion-reduce:transition-none ${
                         permissionsOpen ? "bg-hover text-ink-primary" : ""
                       }`}
                       data-testid="composer-permissions-trigger"
@@ -682,7 +682,7 @@ export function ComposerOptionsPopover({
                     </button>
                     {permissionsOpen ? (
                       <div
-                        className="fixed inset-auto z-50 rounded-[12px] border border-hairline bg-surface shadow-popover"
+                        className="fixed inset-auto z-50 rounded-lg border border-hairline bg-surface shadow-popover"
                         ref={permPanel}
                       >
                         <ComposerPermissionsSection

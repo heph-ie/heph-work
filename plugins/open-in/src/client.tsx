@@ -3,26 +3,39 @@ import {
   type HephClientContext,
 } from "@heph/plugin-sdk/client"
 import { mountReactSlot } from "@heph/plugin-sdk/react-slot"
-import { type ExternalApp, OpenInMenu, openItems } from "./OpenInMenu.js"
+import {
+  type DiscoveryState,
+  type ExternalApp,
+  OpenInMenu,
+  openItems,
+} from "./OpenInMenu.js"
 import "./open-in.css"
+
+const retryDelay = 5_000
+const inventoryLifetime = 60_000
 
 export default defineClientPlugin((ctx: HephClientContext) => {
   const listeners = new Set<() => void>()
-  let apps: ExternalApp[] = []
+  let state: DiscoveryState = { status: "loading", apps: [] }
   let pending: Promise<void> | undefined
-  let lastSuccess = 0
+  let lastAttempt = 0
+  function publish(next: DiscoveryState) {
+    state = next
+    for (const notify of listeners) notify()
+  }
   async function probe() {
+    lastAttempt = Date.now()
+    publish({ status: "loading", apps: state.apps })
     try {
       const inventory = await ctx.rpc.call<ExternalApp[]>(
         "workspace.listExternalApps",
         {},
       )
-      apps = inventory.filter((app) => app.available)
-      lastSuccess = Date.now()
+      const apps = inventory.filter((app) => app.available)
+      publish({ status: apps.length ? "available" : "empty", apps })
     } catch {
       // Keep the last successful inventory available during a daemon outage.
-    } finally {
-      for (const notify of listeners) notify()
+      publish({ status: "failed", apps: state.apps })
     }
   }
   function refresh() {
@@ -32,10 +45,12 @@ export default defineClientPlugin((ctx: HephClientContext) => {
     return pending
   }
   function refreshIfStale() {
-    if (lastSuccess && Date.now() - lastSuccess > 60_000) void refresh()
+    if (state.status === "loading") return
+    const delay = state.status === "failed" ? retryDelay : inventoryLifetime
+    if (Date.now() - lastAttempt >= delay) void refresh()
   }
   const inventory = {
-    getSnapshot: () => apps,
+    getSnapshot: () => state,
     subscribe(listener: () => void) {
       listeners.add(listener)
       return () => {
@@ -49,7 +64,7 @@ export default defineClientPlugin((ctx: HephClientContext) => {
     order: 20,
     getItems(target) {
       refreshIfStale()
-      if (!apps.length)
+      if (!state.apps.length)
         return [
           {
             id: "refresh",
@@ -60,7 +75,7 @@ export default defineClientPlugin((ctx: HephClientContext) => {
             onSelect: refresh,
           },
         ]
-      return openItems(ctx, apps, target, true)
+      return openItems(ctx, state.apps, target, true)
     },
   })
   ctx.ui.register("fileAction", {

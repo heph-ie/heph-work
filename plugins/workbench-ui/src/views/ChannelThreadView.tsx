@@ -147,12 +147,12 @@ export function ChannelThreadView({
       <>
         <SheetHeader
           left={
-            <span className="text-[14px] font-semibold text-ink-primary">
+            <span className="text-heading font-semibold text-ink-primary">
               {t.channels}
             </span>
           }
         />
-        <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">
+        <div className="flex flex-1 items-center justify-center text-compact text-ink-muted">
           {t.emptyChannel}
         </div>
       </>
@@ -367,7 +367,7 @@ export function ChannelThreadView({
                   ← {parentThread?.title ?? t.mainThread}
                 </Button>
               ) : null}
-              <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] tracking-[-0.015em]">
+              <div className="flex min-w-0 items-center gap-1.5 text-ui tracking-[-0.015em]">
                 {workspace ? (
                   <>
                     <span className="max-w-[clamp(140px,25vw,320px)] truncate text-ink-secondary">
@@ -405,7 +405,7 @@ export function ChannelThreadView({
       />
       {actionError !== null ? (
         <div
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline bg-status-fail px-5 py-1.5 text-[12px] text-status-fail-fg"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline bg-status-fail px-5 py-1.5 text-label text-status-fail-fg"
           role="alert"
         >
           <span className="truncate">{actionError}</span>
@@ -432,7 +432,7 @@ export function ChannelThreadView({
             const active = thread?.id === candidate.id
             return (
               <button
-                className={`relative inline-flex h-6 shrink-0 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-[12px] transition-colors ${
+                className={`relative inline-flex h-6 shrink-0 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-label transition-colors ${
                   active
                     ? "bg-active font-medium text-ink-primary"
                     : "text-ink-muted hover:bg-hover hover:text-ink-primary"
@@ -487,7 +487,7 @@ export function ChannelThreadView({
           </div>
         </>
       ) : (
-        <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">
+        <div className="flex flex-1 items-center justify-center text-compact text-ink-muted">
           {t.emptyThread}
         </div>
       )}

@@ -159,7 +159,7 @@ export function OnboardingView({
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-sheet)] bg-surface shadow-sheet">
         {/* Subtle inset breadcrumb bar for Onboarding */}
         <header
-          className={`flex h-[46px] shrink-0 items-center justify-between border-b border-hairline pr-5 text-[12px] ${
+          className={`flex h-[46px] shrink-0 items-center justify-between border-b border-hairline pr-5 text-label ${
             macDesktop ? "app-drag pl-[84px]" : "pl-5"
           }`}
         >
@@ -177,7 +177,7 @@ export function OnboardingView({
               {t.gettingStarted}
             </span>
           </div>
-          <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+          <span className="font-mono text-caption text-ink-muted tabular-nums">
             {t.onboardingStep(step)}
           </span>
         </header>
@@ -185,15 +185,15 @@ export function OnboardingView({
         <div className="flex flex-1 min-h-0 overflow-y-auto px-6 py-10">
           <div className="m-auto w-full max-w-[480px]">
             <section className="flex flex-col gap-5">
-              <h1 className="text-[22px] font-semibold tracking-[-0.025em] text-ink-primary">
+              <h1 className="text-hero font-semibold tracking-[-0.025em] text-ink-primary">
                 {step === 1 ? t.onboardingTitleProject : t.defaultAgentLabel}
               </h1>
               {step === 1 ? (
-                <div className="flex flex-col gap-4 rounded-[12px] bg-surface p-5 shadow-hairline">
-                  <div className="block text-[12px] font-medium text-ink-secondary">
+                <div className="flex flex-col gap-4 rounded-lg bg-surface p-5 shadow-hairline">
+                  <div className="block text-label font-medium text-ink-secondary">
                     <div>{t.workspacePath}</div>
                     <DirectoryPicker
-                      inputClassName="h-9 min-w-0 flex-1 rounded-[var(--r-sm)] bg-canvas px-3 font-mono text-[12px] text-ink-primary outline-none shadow-hairline disabled:opacity-60"
+                      inputClassName="h-9 min-w-0 flex-1 rounded-[var(--r-sm)] bg-canvas px-3 font-mono text-label text-ink-primary outline-none shadow-hairline disabled:opacity-60"
                       inputTestId="onboarding-project-path"
                       onChange={(next) => {
                         if (!name.trim() || name === basename(rootPath))
@@ -206,10 +206,10 @@ export function OnboardingView({
                       value={rootPath}
                     />
                   </div>
-                  <label className="block text-[12px] font-medium text-ink-secondary">
+                  <label className="block text-label font-medium text-ink-secondary">
                     {t.projectName}
                     <input
-                      className="mt-1.5 h-9 w-full rounded-[var(--r-sm)] bg-canvas px-3 text-[13px] text-ink-primary outline-none shadow-hairline"
+                      className="mt-1.5 h-9 w-full rounded-[var(--r-sm)] bg-canvas px-3 text-compact text-ink-primary outline-none shadow-hairline"
                       data-testid="onboarding-project-name"
                       onChange={(event) => {
                         setName(event.target.value)
@@ -237,7 +237,7 @@ export function OnboardingView({
               ) : (
                 <fieldset className="flex flex-col gap-3" disabled={submitting}>
                   <legend className="sr-only">{t.defaultAgentDesc}</legend>
-                  <div className="divide-y divide-hairline overflow-hidden rounded-[12px] shadow-hairline">
+                  <div className="divide-y divide-hairline overflow-hidden rounded-lg shadow-hairline">
                     {presetIds.map((id) => {
                       const badge = cliBadge(id)
                       return (
@@ -259,7 +259,7 @@ export function OnboardingView({
                             className="accent-[var(--accent-bg)]"
                           />
                           <AgentIcon agentId={id} size="16" />
-                          <span className="flex-1 text-[13px] font-medium text-ink-primary">
+                          <span className="flex-1 text-compact font-medium text-ink-primary">
                             {engineLabel(probes?.[id] ?? { id })}
                           </span>
                           <StatusBadge kind={badge.kind} label={badge.label} />
@@ -271,7 +271,7 @@ export function OnboardingView({
               )}
               {error ? (
                 <div
-                  className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+                  className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-label text-status-fail-fg"
                   data-testid="onboarding-error"
                 >
                   {error}

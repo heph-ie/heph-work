@@ -24,6 +24,7 @@ import { DiscardDialog } from "./DiscardDialog.js"
 import { labels } from "./diff-labels.js"
 import type { DiscardReview } from "./git-actions.js"
 import { ImageDiff } from "./ImageDiff.js"
+import type { WorktreeGitStatus } from "./parsed-diff.js"
 import { ReviewActions } from "./ReviewActions.js"
 import type { GitDocument } from "./useGitDocuments.js"
 import { useReviewSnapshot } from "./useReviewSnapshot.js"
@@ -36,6 +37,7 @@ const RichDiff = lazy(() => import("./RichDiff.js"))
 interface DrawerProps {
   document?: GitDocument
   refreshKey?: number
+  readStatus?: () => Promise<WorktreeGitStatus | null>
   onRefresh?: () => void
   worktreePath: string
   ctx: HephClientContext
@@ -55,6 +57,7 @@ export function DiffDocument(props: DrawerProps) {
 function Review({
   document: target,
   refreshKey = 0,
+  readStatus,
   onRefresh,
   ctx,
   worktreePath,
@@ -92,11 +95,19 @@ function Review({
     reviews,
     revisions,
     images,
-    refresh,
+    refresh: refreshReview,
     fileKeys,
     expandedKeys,
     setExpandedKeys,
-  } = useReviewSnapshot(client, store, worktreePath, target, refreshKey)
+  } = useReviewSnapshot(
+    client,
+    store,
+    worktreePath,
+    target,
+    refreshKey,
+    readStatus,
+  )
+  const refresh = readStatus && onRefresh ? onRefresh : refreshReview
   const discardMutation = useKeyedMutation()
   const busy = loading || discardMutation.isPending("discard")
   const untracked = useMemo(

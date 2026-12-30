@@ -50,7 +50,7 @@ export function InspectorTabs({
         title={overviewLabel}
         aria-pressed={!selected}
         onClick={() => onSelect()}
-        className={`inline-flex h-[30px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[8px] text-[12.5px] leading-none transition-all duration-[var(--t-fast)] ${
+        className={`inline-flex h-[30px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md text-control leading-none transition-all duration-[var(--t-fast)] ${
           !selected
             ? "bg-surface px-2.5 font-medium text-ink-primary shadow-pill"
             : "w-[30px] text-ink-muted hover:bg-hover hover:text-ink-primary"
@@ -66,7 +66,7 @@ export function InspectorTabs({
             <div
               key={key}
               ref={active ? activeRef : null}
-              className={`group flex h-[30px] shrink-0 items-center rounded-[8px] transition-all duration-[var(--t-fast)] ${
+              className={`group flex h-[30px] shrink-0 items-center rounded-md transition-all duration-[var(--t-fast)] ${
                 active
                   ? "bg-surface text-ink-primary shadow-pill"
                   : "text-ink-muted hover:bg-hover hover:text-ink-primary"
@@ -78,7 +78,7 @@ export function InspectorTabs({
                 title={title}
                 aria-pressed={active}
                 onClick={() => onSelect(key)}
-                className={`flex h-full max-w-[152px] cursor-pointer items-center gap-1.5 pl-2.5 pr-1 text-[12.5px] leading-none ${
+                className={`flex h-full max-w-[152px] cursor-pointer items-center gap-1.5 pl-2.5 pr-1 text-control leading-none ${
                   active ? "font-medium text-ink-primary" : "text-inherit"
                 }`}
               >
@@ -90,7 +90,7 @@ export function InspectorTabs({
                 type="button"
                 aria-label={`${closeLabel} ${title}`}
                 title={closeLabel}
-                className={`mr-1 grid size-5 shrink-0 cursor-pointer place-items-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary ${
+                className={`mr-1 grid size-5 shrink-0 cursor-pointer place-items-center rounded-chip text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary ${
                   active
                     ? "opacity-75 hover:opacity-100"
                     : "opacity-55 group-hover:opacity-100"

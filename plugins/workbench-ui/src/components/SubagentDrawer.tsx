@@ -164,7 +164,7 @@ function ParentDrawer(props: SubagentDrawerProps) {
       run,
       label: (
         <span className="block text-left">
-          <span className="block overflow-hidden text-ellipsis text-[10px] leading-3 text-ink-muted">
+          <span className="block overflow-hidden text-ellipsis text-micro leading-3 text-ink-muted">
             {run.label}
           </span>
           <span className="sr-only"> — </span>
@@ -329,8 +329,8 @@ function ProviderHistory({
   const { t } = useApp()
   const status = delegatedTaskStatusMeta(provider.status, t)
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 text-[13px] text-ink-primary">
-      <div className="mb-3 flex items-center justify-between gap-2 text-[12px] text-ink-secondary">
+    <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 text-compact text-ink-primary">
+      <div className="mb-3 flex items-center justify-between gap-2 text-label text-ink-secondary">
         {run.agent && <AgentAvatar {...run.agent} size="sm" />}
         <span className="min-w-0 flex-1 truncate">{run.label}</span>
         <span>{t.accessReadonly}</span>
@@ -342,7 +342,7 @@ function ProviderHistory({
       {provider.summary && (
         <p
           aria-live="polite"
-          className="mt-3 whitespace-pre-wrap break-words rounded-[8px] bg-subtle p-3 shadow-hairline"
+          className="mt-3 whitespace-pre-wrap break-words rounded-md bg-subtle p-3 shadow-hairline"
         >
           {providerText(provider.summary)}
         </p>
@@ -438,7 +438,7 @@ function ManagedSubagent({
               className="flex min-w-0 flex-wrap items-center gap-1.5"
               data-testid="subagent-status"
             >
-              <span className="truncate text-[12.5px] font-medium text-ink-primary">
+              <span className="truncate text-control font-medium text-ink-primary">
                 {run.label}
               </span>
               <StatusBadge kind={statusMeta.kind} label={statusMeta.label} />
@@ -447,7 +447,7 @@ function ManagedSubagent({
               <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
                 <span
                   title={resolvedWorktreePath}
-                  className="truncate rounded-[5px] bg-subtle px-1.5 py-[1px] font-mono text-[11px] text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+                  className="truncate rounded-chip bg-subtle px-1.5 py-[1px] font-mono text-caption text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
                 >
                   {locationLabel}
                 </span>
@@ -531,7 +531,7 @@ function ManagedSubagent({
             !hasChildTurns ? (
               <div className="px-4 pt-4">
                 <div
-                  className="rounded-[8px] bg-status-fail px-3 py-2 text-[12.5px] text-status-fail-fg"
+                  className="rounded-md bg-status-fail px-3 py-2 text-control text-status-fail-fg"
                   data-testid="subagent-error"
                 >
                   {task.errorMessage}

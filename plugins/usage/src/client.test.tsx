@@ -197,3 +197,30 @@ it("retains metrics on refresh and drops them when the range changes", async () 
   screen.getByText("Total Tokens")
   expect(screen.queryByRole("alert")).toBeNull()
 })
+
+it("exposes chart summaries and per-day values through native keyboard sliders", async () => {
+  await mount(
+    "en",
+    vi.fn().mockResolvedValue({
+      ...summary,
+      daily: [{ ...usage, date: "2026-12-26" }, ...daily],
+    }),
+  )
+  for (const [name, total, last] of [
+    ["Daily token trend", "2,480,000", "1"],
+    ["12-week activity", "1,240,000", "83"],
+  ]) {
+    const chart = screen.getByRole("img", { name })
+    expect(chart.getAttribute("aria-description")).toContain(total)
+    const slider = screen.getByRole("slider", { name })
+    fireEvent.focus(slider)
+    expect(slider.getAttribute("aria-valuetext")).toContain("UTC")
+    fireEvent.change(slider, { target: { value: last } })
+    const value = slider.getAttribute("aria-valuetext")
+    expect(value).toContain("2026-12-27 UTC, Tokens 1,240,000, Turns 12")
+    if (last === "1") expect(value).toContain("Input 1,000,000")
+    within(screen.getByRole("tooltip")).getByText("2026-12-27 UTC")
+    fireEvent.blur(slider)
+    expect(screen.queryByRole("tooltip")).toBeNull()
+  }
+})

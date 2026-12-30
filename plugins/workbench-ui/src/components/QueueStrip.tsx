@@ -181,7 +181,7 @@ export function QueueStrip({
   return (
     <section
       aria-label={t.queueMessage}
-      className="mx-2 mb-2 max-h-[25vh] overflow-y-auto rounded-[10px] bg-tray px-2 text-[12px] text-ink-secondary shadow-hairline"
+      className="mx-2 mb-2 max-h-[25vh] overflow-y-auto rounded-card bg-tray px-2 text-label text-ink-secondary shadow-hairline"
     >
       {queue.some((item) => item.status === "paused") && (
         <div className="flex items-center gap-1 py-1 shadow-hairline">
@@ -214,7 +214,7 @@ export function QueueStrip({
         return (
           <div key={id} className="flex min-w-0 items-center gap-1 py-1.5">
             <div className="min-w-0 flex-1 px-1">
-              <div className="flex items-center gap-1 text-[11px] text-ink-muted">
+              <div className="flex items-center gap-1 text-caption text-ink-muted">
                 {isNote ? (
                   <span>
                     {status === "expired"

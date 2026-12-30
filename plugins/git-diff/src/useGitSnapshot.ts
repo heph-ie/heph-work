@@ -28,8 +28,17 @@ export function useGitSnapshot(
   turns: string,
 ) {
   const { worktreePath, workspaceId, threadId } = scope
+  // Review all can start before a refresh settles. Share the request so
+  // the new diff is never paired with the previous overview's status.
+  const latest = useRef<Promise<GitStatus | null>>(Promise.resolve(null))
   const status = useAsyncResource(
-    () => ctx.rpc.call<GitStatus>("worktree.status", { worktreePath }),
+    () => {
+      const request = ctx.rpc.call<GitStatus>("worktree.status", {
+        worktreePath,
+      })
+      latest.current = request
+      return request
+    },
     { key: worktreePath },
   )
   const [refreshKey, setKey] = useState(0)
@@ -120,6 +129,7 @@ export function useGitSnapshot(
   }, [ctx, workspaceId, threadId, refresh])
   return {
     status: status.data,
+    readStatus: () => latest.current,
     error:
       status.status === "failed" ? formatErrorMessage(status.error) : undefined,
     refreshKey,

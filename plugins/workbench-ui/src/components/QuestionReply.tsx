@@ -64,7 +64,7 @@ export function QuestionReply({
         )}
         <input
           aria-label={placeholder}
-          className="h-8 min-w-0 flex-1 rounded-[7px] bg-subtle px-2.5 text-[13px] text-ink-primary shadow-[inset_0_0_0_0.5px_var(--border-hairline)] outline-none placeholder:text-ink-placeholder focus:shadow-[inset_0_0_0_1px_var(--accent-bg)]"
+          className="h-8 min-w-0 flex-1 rounded-option bg-subtle px-2.5 text-compact text-ink-primary shadow-[inset_0_0_0_0.5px_var(--border-hairline)] outline-none placeholder:text-ink-placeholder focus:shadow-[inset_0_0_0_1px_var(--accent-bg)]"
           data-testid={`${prefix}-input-${id}`}
           disabled={submitting}
           onChange={(event) => setDraft(event.target.value)}

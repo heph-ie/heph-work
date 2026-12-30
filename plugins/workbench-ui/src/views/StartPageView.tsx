@@ -46,7 +46,7 @@ interface Progress {
 const pill =
   "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-subtle px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary disabled:cursor-not-allowed disabled:opacity-50"
 const menu =
-  "absolute z-50 max-h-[36vh] w-64 overflow-auto rounded-xl border border-hairline bg-surface p-1.5 text-[13px] text-ink-primary shadow-[var(--shadow-popover)]"
+  "absolute z-50 max-h-[36vh] w-64 overflow-auto rounded-xl border border-hairline bg-surface p-1.5 text-compact text-ink-primary shadow-[var(--shadow-popover)]"
 const row =
   "flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover"
 const chevron = <ChevronDown aria-hidden size={12} strokeWidth={1.75} />
@@ -358,7 +358,7 @@ function ProjectDraft({
     if (!items.length) return null
     return (
       <>
-        <div className="px-2 pb-1 pt-2 text-[11px] font-medium text-ink-muted">
+        <div className="px-2 pb-1 pt-2 text-caption font-medium text-ink-muted">
           {label}
         </div>
         {items.map((c) => {
@@ -508,7 +508,7 @@ function ProjectDraft({
         {projectSwitcher(phase === "submitting")}
         {picker}
       </div>
-      <h1 className="mb-6 text-center text-[26px] font-semibold tracking-[-0.025em] text-ink-primary">
+      <h1 className="mb-6 text-center text-display font-semibold tracking-[-0.025em] text-ink-primary">
         {t.startPageHeadline}
       </h1>
       <ChatComposer

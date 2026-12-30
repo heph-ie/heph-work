@@ -167,7 +167,7 @@ export function CliOptionsProbeSection({
     >
       {status === "loading" && !hasControls ? (
         <div
-          className="flex items-center gap-1.5 text-[11.5px] text-ink-muted"
+          className="flex items-center gap-1.5 text-detail text-ink-muted"
           data-testid={`${testIdPrefix}-cli-options-loading`}
         >
           <span
@@ -181,7 +181,7 @@ export function CliOptionsProbeSection({
       {hasControls ? (
         <div className="space-y-2.5">
           {modelOptions.length > 0 ? (
-            <div className="text-[11.5px] text-ink-secondary">
+            <div className="text-detail text-ink-secondary">
               <div className="pb-1">{t.defaultModel}</div>
               <Select
                 ariaLabel={t.defaultModel}
@@ -197,7 +197,7 @@ export function CliOptionsProbeSection({
           ) : null}
 
           {thoughtConfig ? (
-            <div className="text-[11.5px] text-ink-secondary">
+            <div className="text-detail text-ink-secondary">
               <div className="pb-1">{t.defaultEffort}</div>
               <Select
                 ariaLabel={t.defaultEffort}

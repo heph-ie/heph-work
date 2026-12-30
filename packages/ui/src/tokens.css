@@ -165,14 +165,20 @@
 }
 
 @theme static {
+  --text-micro: 10px;
+  --text-fine: 10.5px;
   --text-caption: 11px;
+  --text-detail: 11.5px;
   --text-label: 12px;
+  --text-control: 12.5px;
   --text-compact: 13px;
   --text-ui: 13.5px;
   --text-heading: 14px;
   --text-body: 14.5px;
   --text-subtitle: 16px;
+  --text-section: 18px;
   --text-title: 20px;
+  --text-hero: 22px;
   --text-display: 26px;
   --text-mono: var(--font-mono-size);
 }
@@ -238,6 +244,11 @@
   --shadow-popover: var(--shadow-popover);
 
   --radius-sm: var(--r-sm);
+  --radius-chip: 5px;
+  --radius-control: 9px;
+  --radius-card: 10px;
+  --radius-panel-inner: 11px;
+  --radius-composer-outer: 18px;
   --radius-option: 7px;
   --radius-md: var(--r-md);
   --radius-sheet: var(--r-sheet);

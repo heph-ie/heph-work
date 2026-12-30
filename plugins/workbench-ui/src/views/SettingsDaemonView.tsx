@@ -111,7 +111,7 @@ export function SettingsDaemonView() {
         )}
         <SettingsRow label={t.endpointUrl}>
           <span
-            className="max-w-[26rem] break-all font-mono text-[12px] text-ink-primary"
+            className="max-w-[26rem] break-all font-mono text-label text-ink-primary"
             data-testid="daemon-endpoint-url"
           >
             {daemon.endpoint?.url ?? t.noEndpointConfigured}
@@ -402,7 +402,7 @@ function LogBox() {
           </Button>
         </div>
       ) : (
-        <div className="max-h-[280px] overflow-auto rounded-lg bg-canvas p-3 font-mono text-[11px]">
+        <div className="max-h-[280px] overflow-auto rounded-lg bg-canvas p-3 font-mono text-caption">
           {!logs.data
             ? t.loading
             : logs.data.length === 0

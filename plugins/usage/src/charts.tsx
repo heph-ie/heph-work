@@ -1,10 +1,10 @@
-import { useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import type { UsageSummary } from "./host.js"
 import "./charts.css"
 
 type Day = UsageSummary["daily"][number] | UsageSummary["heatmap"][number]
 
-function Detail({ day, left, zh }: { day: Day; left: boolean; zh: boolean }) {
+function details(day: Day, zh: boolean) {
   const rows: [string, number][] = [
     [zh ? "Token 总数" : "Tokens", day.totalTokens],
     [zh ? "轮次" : "Turns", day.turnCount],
@@ -17,6 +17,45 @@ function Detail({ day, left, zh }: { day: Day; left: boolean; zh: boolean }) {
       [zh ? "缓存写入" : "Cache write", day.cacheWriteTokens],
     )
   }
+  return rows
+}
+
+function useDaySlider(data: Day[], label: string, zh: boolean) {
+  const [position, setPosition] = useState(0)
+  const [focused, setFocused] = useState(false)
+  const index = Math.min(position, data.length - 1)
+  const day = data[index]
+  const total = data
+    .reduce((sum, row) => sum + row.totalTokens, 0)
+    .toLocaleString("en-US")
+  const summary =
+    day &&
+    `${data[0].date} – ${data[data.length - 1].date} UTC, ${total} ${zh ? "个 Token" : "tokens"}`
+  const slider = day && (
+    <input
+      className="usage-day-slider"
+      type="range"
+      min={0}
+      max={data.length - 1}
+      value={index}
+      aria-label={label}
+      aria-description={summary}
+      aria-valuetext={[
+        `${day.date} UTC`,
+        ...details(day, zh).map(
+          ([name, value]) => `${name} ${value.toLocaleString("en-US")}`,
+        ),
+      ].join(", ")}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+      onChange={(event) => setPosition(event.currentTarget.valueAsNumber)}
+    />
+  )
+  return { slider, summary, selected: focused ? index : -1 }
+}
+
+function Detail({ day, left, zh }: { day: Day; left: boolean; zh: boolean }) {
+  const rows = details(day, zh)
   return (
     <div
       role="tooltip"
@@ -50,6 +89,17 @@ export function DailyChart({
   const [hover, setHover] = useState<{ index: number; left: boolean } | null>(
     null,
   )
+  const label = zh ? "每日 Token 趋势" : "Daily token trend"
+  const { slider, summary, selected } = useDaySlider(data, label, zh)
+  const selectedBar = useRef<SVGRectElement>(null)
+  useLayoutEffect(() => {
+    if (selected < 0) return
+    selectedBar.current?.scrollIntoView?.({
+      inline: "nearest",
+      block: "nearest",
+    })
+    setHover(null)
+  }, [selected])
   if (!data.some((day) => day.turnCount)) {
     return (
       <div className="usage-no-turns">
@@ -64,11 +114,12 @@ export function DailyChart({
   const scale = plotHeight / Math.max(peak, 1)
   const step = 100 / data.length
   const width = step * (data.length <= 7 ? 0.56 : 0.8)
-  const label = zh ? "每日 Token 趋势" : "Daily token trend"
-  const current = hover && data[hover.index]
+  const active = hover?.index ?? selected
+  const current = data[active]
   const stride = Math.ceil(data.length / 4)
   return (
     <div className="usage-chart">
+      {slider}
       <div className="usage-legend">
         <i className="usage-in" />
         {zh ? "输入" : "Input"}
@@ -79,6 +130,7 @@ export function DailyChart({
         <svg
           role="img"
           aria-label={label}
+          aria-description={summary}
           height={plotHeight + 20}
           width="100%"
           style={{ minWidth: Math.max(210, data.length * 2) }}
@@ -141,10 +193,11 @@ export function DailyChart({
                   width={`${width}%`}
                 />
                 <rect
+                  ref={selected === i ? selectedBar : undefined}
                   x={`${i * step}%`}
                   width={`${step}%`}
                   height={plotHeight}
-                  fill={hover?.index === i ? "var(--bg-active)" : "transparent"}
+                  fill={active === i ? "var(--bg-active)" : "transparent"}
                 />
                 {tick && (
                   <text
@@ -160,7 +213,13 @@ export function DailyChart({
           })}
         </svg>
       </div>
-      {current && <Detail day={current} left={hover.left} zh={zh} />}
+      {current && (
+        <Detail
+          day={current}
+          left={hover?.left ?? active >= data.length / 2}
+          zh={zh}
+        />
+      )}
     </div>
   )
 }
@@ -177,9 +236,12 @@ export function Heatmap({
   const weekdays = zh
     ? ["周一", "周三", "周五", "周日"]
     : ["Mon", "Wed", "Fri", "Sun"]
-  const current = data[hover]
+  const { slider, summary, selected } = useDaySlider(data, label, zh)
+  const active = hover < 0 ? selected : hover
+  const current = data[active]
   return (
     <div className="usage-chart">
+      {slider}
       <div className="usage-legend">
         {zh ? "少" : "Less"}
         {[0, 1, 2, 3, 4].map((level) => (
@@ -191,6 +253,7 @@ export function Heatmap({
         <svg
           role="img"
           aria-label={label}
+          aria-description={summary}
           width="100%"
           height={plotHeight + 20}
         >
@@ -206,6 +269,7 @@ export function Heatmap({
               <g key={day.date}>
                 <rect
                   data-level={day.level}
+                  data-selected={active === i || undefined}
                   x={x}
                   y={(i % 7) * 18}
                   height={15}
@@ -224,7 +288,7 @@ export function Heatmap({
           })}
         </svg>
       </div>
-      {current && <Detail day={current} left={hover >= 42} zh={zh} />}
+      {current && <Detail day={current} left={active >= 42} zh={zh} />}
     </div>
   )
 }

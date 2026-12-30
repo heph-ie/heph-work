@@ -40,6 +40,17 @@ function scan(dir, shared) {
   })) {
     const source = readFileSync(file, "utf8")
     const test = /(?:^|[/\\])__tests__[/\\]|\.(?:test|spec)\./.test(file)
+    if (!test) {
+      for (const [metric, pattern] of [
+        ["pixelText", /text-\[(?:\d*\.)?\d+px\]/g],
+        ["pixelRadius", /rounded(?:-[a-z]{1,2})?-\[(?:\d*\.)?\d+px\]/g],
+      ]) {
+        for (const match of source.matchAll(pattern)) {
+          metrics[metric]++
+          violations.push(`${file}: use a design token for ${match[0]}`)
+        }
+      }
+    }
     if (file.endsWith(".css")) {
       if (shared)
         for (const match of source.matchAll(
@@ -76,15 +87,11 @@ function scan(dir, shared) {
       metrics.rawSelect += source.match(/<select\b/g)?.length ?? 0
       metrics.modalBackdrop +=
         source.match(/fixed\s+inset-0[^"'\n]*bg-black\//g)?.length ?? 0
-      metrics.pixelText +=
-        source.match(/text-\[\d+(?:\.\d+)?px\]/g)?.length ?? 0
-      metrics.pixelRadius +=
-        source.match(/rounded-\[\d+(?:\.\d+)?px\]/g)?.length ?? 0
     }
   }
 }
 scan(ui, true)
-scan("plugins/workbench-ui/src", false)
+scan("plugins", false)
 console.log("Workbench UI drift", metrics)
 if (violations.length) {
   console.error(violations.join("\n"))

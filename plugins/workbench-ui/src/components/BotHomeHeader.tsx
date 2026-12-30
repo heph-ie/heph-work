@@ -67,12 +67,12 @@ export function BotHomeHeader({
         avatar
       )}
       <span
-        className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.015em] text-ink-primary"
+        className="min-w-0 truncate text-heading font-semibold tracking-[-0.015em] text-ink-primary"
         title={bot.name}
       >
         {bot.name}
       </span>
-      <span className="inline-flex shrink-0 items-center gap-1 rounded-[var(--r-sm)] bg-hover px-1.5 py-0.5 text-[11px] text-ink-secondary">
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-[var(--r-sm)] bg-hover px-1.5 py-0.5 text-caption text-ink-secondary">
         {coordinating && t.coordinator}
         {coordinating && engine && " · "}
         {engine && (
@@ -84,7 +84,7 @@ export function BotHomeHeader({
       </span>
       <DropdownMenu
         triggerTestId="bot-chat-switcher"
-        triggerClassName="inline-flex h-7 min-w-0 items-center gap-1 rounded-[var(--r-sm)] px-2 text-[12px] text-ink-secondary hover:bg-hover hover:text-ink-primary"
+        triggerClassName="inline-flex h-7 min-w-0 items-center gap-1 rounded-[var(--r-sm)] px-2 text-label text-ink-secondary hover:bg-hover hover:text-ink-primary"
         trigger={
           <>
             <span className="max-w-40 truncate">{title}</span>

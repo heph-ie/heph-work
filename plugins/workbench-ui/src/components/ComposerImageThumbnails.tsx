@@ -46,7 +46,7 @@ function Thumbnail({
         type="button"
         aria-label={t.imagePreview}
         title={file.name}
-        className="relative block size-14 cursor-pointer overflow-hidden rounded-[8px] bg-subtle after:pointer-events-none after:absolute after:inset-0 after:rounded-[8px] after:shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+        className="relative block size-14 cursor-pointer overflow-hidden rounded-md bg-subtle after:pointer-events-none after:absolute after:inset-0 after:rounded-md after:shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
         onClick={() => {
           const el = dialog.current
           if (el?.showModal) el.showModal()
@@ -81,7 +81,7 @@ function Thumbnail({
           if (event.key === "Escape") close()
         }}
         aria-label={t.imagePreview}
-        className="fixed m-auto rounded-[12px] bg-surface p-2 text-ink-primary shadow-sheet backdrop:bg-black/50"
+        className="fixed m-auto rounded-lg bg-surface p-2 text-ink-primary shadow-sheet backdrop:bg-black/50"
         onClick={(event) => {
           if (event.target === event.currentTarget) close()
         }}
@@ -90,7 +90,7 @@ function Thumbnail({
           <img
             src={previewUrl}
             alt={file.name}
-            className="max-h-[80vh] max-w-[85vw] rounded-[8px] object-contain"
+            className="max-h-[80vh] max-w-[85vw] rounded-md object-contain"
           />
         )}
         <div className="flex items-center justify-between gap-3 px-1 pt-2 text-xs">

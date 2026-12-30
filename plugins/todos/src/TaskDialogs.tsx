@@ -439,7 +439,9 @@ export function TaskDialog({
   deleting,
   close,
 }: TaskProps & { deleting: boolean; close: () => void }) {
-  const { ctx, pending, t, snapshot, error, mutate } = view
+  const { ctx, t, snapshot, failure, mutate } = view
+  const pending = view.isPending(item.id)
+  const error = failure?.taskId === item.id ? failure.message : undefined
   const choices = useAssignees(ctx, item.workspaceId, !deleting)
   const active = item.assigneeKind === "agent" && item.status === "running"
   const common = { open: true, onClose: close, closeLabel: t("Close", "关闭") }
@@ -518,7 +520,7 @@ export function TaskDialog({
             value={assigneeValue(item)}
             disabled={pending || active}
             onChange={(value) =>
-              void mutate("todos.update", async () => {
+              void mutate(item.id, "todos.update", async () => {
                 const { assigneeKind, agentProfileId } = assignment(value)
                 return {
                   id: item.id,
@@ -592,7 +594,7 @@ export function TaskDialog({
                 label={t("Request changes", "请求修改")}
                 pending={pending}
                 send={(body) =>
-                  mutate("todos.requestChanges", { id: item.id, body })
+                  mutate(item.id, "todos.requestChanges", { id: item.id, body })
                 }
               />
             )}
@@ -652,7 +654,8 @@ function Activity({
   view,
   todoId,
 }: Pick<TaskProps, "view"> & { todoId: string }) {
-  const { t, ctx, snapshot, pending, mutate } = view
+  const { t, ctx, snapshot, mutate } = view
+  const pending = view.isPending(todoId)
   const notes = useAsyncResource(
     () => ctx.rpc.call<WorkTodoNote[]>("todos.listNotes", { todoId }),
     { key: todoId },
@@ -697,7 +700,7 @@ function Activity({
         submitLabel={t("Post", "发送")}
         pending={pending}
         send={async (body) => {
-          const saved = await mutate("todos.addNote", { todoId, body })
+          const saved = await mutate(todoId, "todos.addNote", { todoId, body })
           if (saved) notes.refresh()
           return saved
         }}
@@ -731,7 +734,7 @@ interface DiffSnapshot {
 
 function Delivery({
   item,
-  view: { ctx, t, pending },
+  view: { ctx, t, isPending },
   worktreeId,
   close,
 }: Pick<TaskProps, "item" | "view"> & {
@@ -805,7 +808,7 @@ function Delivery({
     "仓库已变更。请重新查看刷新后的差异再合并。",
   )
   const blocked =
-    pending ||
+    isPending(item.id) ||
     merging ||
     !review.mergeParams.expectedSourceSha ||
     !review.mergeParams.expectedTargetSha ||

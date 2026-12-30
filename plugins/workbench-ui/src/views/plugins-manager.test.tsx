@@ -29,6 +29,7 @@ const user = { id: "sample", enabled: true }
 async function mount(
   entries: (typeof user & Record<string, unknown>)[] = [core],
   stores = createWorkbenchStores(),
+  endpoint = { endpointGeneration: 0 },
 ) {
   let plugins = entries
   const call = vi.fn(async (method: string, params?: { enabled: boolean }) => {
@@ -59,7 +60,10 @@ async function mount(
   render(
     <AppProvider
       client={
-        { call, pauseForRestart: () => vi.fn() } as unknown as DaemonRpcClient
+        Object.assign(endpoint, {
+          call,
+          pauseForRestart: () => vi.fn(),
+        }) as unknown as DaemonRpcClient
       }
       stores={stores}
       toast={createToastController()}
@@ -324,6 +328,10 @@ it("keeps the post-save MCP list when the initial request resolves last", async 
       target: { value },
     })
   }
+  fireEvent.click(screen.getByRole("button", { name: "Add argument" }))
+  const input = screen.getByRole("textbox", { name: "Args 1" })
+  fireEvent.change(input, { target: { value: "/my scripts/server.js" } })
+  expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })).toBe(false)
   act(() => {
     fireEvent.submit(form)
     fireEvent.submit(form)
@@ -331,6 +339,10 @@ it("keeps the post-save MCP list when the initial request resolves last", async 
   expect(
     call.mock.calls.filter(([method]) => method === "mcp.upsert"),
   ).toHaveLength(1)
+  expect(call).toHaveBeenCalledWith(
+    "mcp.upsert",
+    expect.objectContaining({ args: ["/my scripts/server.js"] }),
+  )
   await act(async () => save.resolve())
   await screen.findByTestId("mcp-row-new")
   await act(async () => initial.resolve([{ id: "old", command: "node" }]))
@@ -386,9 +398,21 @@ it("offers localized recovery when a desktop restart fails", async () => {
         ),
       ),
   })
-  const call = await mount([{ ...core, pendingRestart: true }])
+  const stores = createWorkbenchStores()
+  const endpoint = { endpointGeneration: 0 }
+  const call = await mount(
+    [{ ...core, pendingRestart: true }],
+    stores,
+    endpoint,
+  )
   click("restart-daemon-button")
   expect(await screen.findByText(/restart heph-workd manually/)).toBeTruthy()
   expect(screen.queryByText(/TimeoutError/)).toBeNull()
+  act(() => {
+    endpoint.endpointGeneration++
+    stores.daemon.set((current) => ({ ...current }))
+  })
+  await screen.findByTestId("plugin-row-core")
+  expect(screen.queryByText(/restart heph-workd manually/)).toBeNull()
   expect(call).not.toHaveBeenCalledWith("daemon.restart", {})
 })

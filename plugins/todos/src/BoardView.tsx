@@ -53,7 +53,8 @@ export function BoardView({
     [ctx, live.refresh],
   )
   const view = useView(ctx, live.refresh)
-  const { t, snapshot, mutate, error } = view
+  const { t, snapshot, mutate, failure } = view
+  const error = failure?.message
   const [tab, setTab] = useState("all")
   const [owner, setOwner] = useState("all")
   const [mode, setMode] = useState("board")
@@ -122,8 +123,8 @@ export function BoardView({
   ] as const
   function move({ id, assigneeKind }: WorkTodo, status: WorkTodoStatus) {
     return status === "running" && assigneeKind === "agent"
-      ? mutate("todos.start", { id })
-      : mutate("todos.update", { id, patch: { status } })
+      ? mutate(id, "todos.start", { id })
+      : mutate(id, "todos.update", { id, patch: { status } })
   }
   async function act(item: WorkTodo, action: TaskAction) {
     const { id } = item
@@ -138,7 +139,7 @@ export function BoardView({
       return
     }
     if (action === "delete" && modal?.mode === "delete") {
-      if (await mutate("todos.delete", { id })) close()
+      if (await mutate(id, "todos.delete", { id })) close()
     } else if (action === "run" || action === "done") {
       if (await move(item, action === "run" ? "running" : "done")) close()
     } else setModal({ mode: action, id })
@@ -391,7 +392,7 @@ export function BoardView({
       )}
       {selected && (modal?.mode === "detail" || modal?.mode === "delete") && (
         <TaskDialog
-          key={generation}
+          key={selected.id}
           item={selected}
           view={view}
           deleting={modal.mode === "delete"}

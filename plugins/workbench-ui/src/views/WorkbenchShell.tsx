@@ -116,14 +116,14 @@ function SlotMainView({
         left={
           <div className="flex items-center gap-2">
             <button
-              className="inline-flex h-6 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-[12px] text-ink-muted hover:bg-hover hover:text-ink-primary"
+              className="inline-flex h-6 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-label text-ink-muted hover:bg-hover hover:text-ink-primary"
               onClick={onBack}
               type="button"
             >
               ←
             </button>
             <span
-              className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary"
+              className="text-heading font-semibold tracking-[-0.015em] text-ink-primary"
               data-testid="slot-main-view-title"
             >
               {title}
@@ -792,12 +792,12 @@ function ShellContent() {
                 <SheetHeader
                   hideConnectBanner={gate.phase === "unconfigured"}
                   left={
-                    <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
+                    <span className="text-heading font-semibold tracking-[-0.015em] text-ink-primary">
                       {t.appName}
                     </span>
                   }
                 />
-                <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">
+                <div className="flex flex-1 items-center justify-center text-compact text-ink-muted">
                   {gate.phase === "unconfigured" ? (
                     <DaemonConnectionForm />
                   ) : (

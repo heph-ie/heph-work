@@ -1,3 +1,5 @@
+import type { ReactNode } from "react"
+
 export type StatusKind =
   "running" | "needs-you" | "done" | "failed" | "queued" | "idle"
 
@@ -29,7 +31,7 @@ export function StatusBadge({
   count,
 }: {
   kind: StatusKind
-  label: string
+  label: ReactNode
   /** Optional numeric counter (e.g. pending gate totals). */
   count?: number
 }) {

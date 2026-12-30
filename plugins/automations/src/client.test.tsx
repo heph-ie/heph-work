@@ -283,6 +283,36 @@ it("filters paused rules and confirms deletion in a dialog", async () => {
   )
 })
 
+it("keeps deletion pending, reports failure in the dialog and closes on retry success", async () => {
+  const { mount, responses, call } = await fixture()
+  responses["automations.list"] = [automation]
+  const deletion = Promise.withResolvers<void>()
+  responses["automations.delete"] = deletion.promise
+  await mount()
+  click("Delete")
+  const dialog = screen.getByRole("dialog")
+  const confirm = within(dialog).getByRole("button", { name: "Delete" })
+  fireEvent.click(confirm)
+  expect(screen.getByRole("dialog")).toBe(dialog)
+  expect(confirm.hasAttribute("disabled")).toBe(true)
+  expect(
+    within(dialog)
+      .getByRole("button", { name: "Cancel" })
+      .hasAttribute("disabled"),
+  ).toBe(true)
+  await act(async () => deletion.reject(new Error("Unavailable")))
+  expect(within(dialog).getByRole("alert").textContent).toContain("Unavailable")
+  expect(confirm.hasAttribute("disabled")).toBe(false)
+  responses["automations.delete"] = undefined
+  responses["automations.list"] = []
+  fireEvent.click(confirm)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(screen.queryByText(automation.name)).toBeNull()
+  expect(
+    call.mock.calls.filter(([method]) => method === "automations.delete"),
+  ).toHaveLength(2)
+})
+
 it("creates a manual automation, disables it and runs it on demand", async () => {
   const { mount, call, responses } = await fixture()
   await mount()

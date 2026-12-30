@@ -20,8 +20,9 @@ import { SettingsPage } from "../components/SettingsPage.js"
 import { engineLabel, resolveDefaultPresetId } from "../lib/project-helpers.js"
 import type { EnginePreset } from "../lib/useEngineIds.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import { AgentLaunchSettings, argsOf, Policy } from "./AgentLaunchSettings.js"
+import { AgentLaunchSettings, Policy } from "./AgentLaunchSettings.js"
 import { AgentNativeConfig } from "./AgentNativeConfig.js"
+import { ArgvEditor } from "./ArgvEditor.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
 export interface Agent extends EnginePreset {
@@ -193,7 +194,7 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
   const { client, t, toast } = useApp()
   const [label, setLabel] = useState("")
   const [command, setCommand] = useState("")
-  const [args, setArgs] = useState("")
+  const [args, setArgs] = useState<string[]>([])
   const [path, setPath] = useState("")
   const [policy, setPolicy] = useState<HostToolsPolicy>("agent")
   const { busy, error, run } = useAction()
@@ -202,7 +203,7 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
       const added = await client.call<Agent>("acp.addCustomAgent", {
         label: label.trim(),
         command: command.trim(),
-        args: argsOf(args),
+        args,
         nativeConfigPath: path.trim() || undefined,
         hostToolsPolicy: policy,
       })
@@ -225,8 +226,6 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
           [
             [t.customAgentLabel, label, setLabel],
             [t.customAgentCommand, command, setCommand],
-            [t.customAgentArgs, args, setArgs],
-            [t.customAgentNativeConfig, path, setPath],
           ] as const
         ).map(([name, value, set]) => (
           <Field key={name} label={name}>
@@ -237,6 +236,14 @@ function AddAgent({ close, refresh }: { close: () => void; refresh: Refresh }) {
             />
           </Field>
         ))}
+        <ArgvEditor label={t.customAgentArgs} value={args} onChange={setArgs} />
+        <Field label={t.customAgentNativeConfig}>
+          <Input
+            className="font-mono"
+            value={path}
+            onChange={(e) => setPath(e.target.value)}
+          />
+        </Field>
         <Policy value={policy} onChange={setPolicy} />
         {error && (
           <p role="alert" className="text-status-fail-fg">
@@ -332,7 +339,7 @@ function AgentRow({
           </span>
           <span className="flex min-w-0 flex-1 flex-col gap-1 @min-[32rem]/settings:flex-row @min-[32rem]/settings:items-center @min-[32rem]/settings:justify-between">
             <span className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-medium text-[13.5px]">
+              <span className="truncate font-medium text-ui">
                 {engineLabel(a)}
               </span>
               {isDefault && (

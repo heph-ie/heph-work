@@ -24,6 +24,7 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
   const t = createTranslator(snapshot.locale)
   const [workspace, setWorkspace] = useState("")
   const [deleting, setDeleting] = useState<Automation>()
+  const [deleteError, setDeleteError] = useState<string>()
   const { run, isPending, error } = useKeyedMutation()
   async function mutate(
     method: string,
@@ -34,6 +35,22 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
       return true
     }).catch(() => false)
     if (changed) refresh()
+  }
+  async function confirmDelete(id: string) {
+    const deleted = await run(id, async () => {
+      setDeleteError(undefined)
+      try {
+        await ctx.rpc.call("automations.delete", { id })
+        return true
+      } catch (reason) {
+        setDeleteError(String(reason))
+        return false
+      }
+    })
+    if (deleted) {
+      setDeleting(undefined)
+      refresh()
+    }
   }
   const filter = (
     <Select
@@ -55,16 +72,25 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
       open
       tone="danger"
       title={t("Delete automation?", "删除自动化？")}
-      description={deleting.name}
+      description={
+        <>
+          {deleting.name}
+          {deleteError !== undefined && (
+            <div role="alert" className="text-status-fail-fg">
+              {deleteError}
+            </div>
+          )}
+        </>
+      }
       closeLabel={t("Close", "关闭")}
       cancelLabel={t("Cancel", "取消")}
       confirmLabel={t("Delete", "删除")}
       pending={isPending(deleting.id)}
-      onCancel={() => setDeleting(undefined)}
-      onConfirm={() => {
-        void mutate("automations.delete", { id: deleting.id })
+      onCancel={() => {
         setDeleting(undefined)
+        setDeleteError(undefined)
       }}
+      onConfirm={() => void confirmDelete(deleting.id)}
     />
   )
   return {

@@ -24,7 +24,7 @@ export function ComposerContextChip({
   const open = hover || focus
   return (
     <fieldset
-      className="relative inline-flex max-w-full items-center gap-1.5 rounded-[8px] bg-subtle py-1 pl-1.5 pr-1 text-[12px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+      className="relative inline-flex max-w-full items-center gap-1.5 rounded-md bg-subtle py-1 pl-1.5 pr-1 text-label shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >
@@ -47,7 +47,7 @@ export function ComposerContextChip({
           <img
             src={preview}
             alt={image?.name ?? ""}
-            className="size-5 shrink-0 rounded-[4px] border border-hairline object-cover"
+            className="size-5 shrink-0 rounded-xs border border-hairline object-cover"
           />
         ) : (
           <Icon size={13} className="shrink-0 text-ink-secondary" />
@@ -56,7 +56,7 @@ export function ComposerContextChip({
           {title}
         </span>
         {subtitle && (
-          <span className="max-w-[140px] truncate font-mono text-[11px] text-ink-muted">
+          <span className="max-w-[140px] truncate font-mono text-caption text-ink-muted">
             {subtitle}
           </span>
         )}
@@ -75,7 +75,7 @@ export function ComposerContextChip({
           <span
             id={id}
             role="tooltip"
-            className="block overflow-hidden rounded-[10px] border border-hairline bg-surface shadow-sheet"
+            className="block overflow-hidden rounded-card border border-hairline bg-surface shadow-sheet"
           >
             {preview && (
               <img
@@ -86,19 +86,19 @@ export function ComposerContextChip({
             )}
             <span className="block p-3">
               {note && (
-                <span className="mb-2 block max-h-[120px] overflow-auto whitespace-pre-wrap break-words font-sans text-[12.5px] text-ink-primary">
+                <span className="mb-2 block max-h-[120px] overflow-auto whitespace-pre-wrap break-words font-sans text-control text-ink-primary">
                   {note}
                 </span>
               )}
-              <span className="block truncate font-mono text-[11px] text-ink-secondary">
+              <span className="block truncate font-mono text-caption text-ink-secondary">
                 {title}
               </span>
               {subtitle && (
-                <span className="block truncate font-mono text-[11px] text-ink-muted">
+                <span className="block truncate font-mono text-caption text-ink-muted">
                   {subtitle}
                 </span>
               )}
-              <span className="mt-2 block max-h-[120px] overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-ink-secondary">
+              <span className="mt-2 block max-h-[120px] overflow-auto whitespace-pre-wrap break-words font-mono text-caption leading-relaxed text-ink-secondary">
                 {text}
               </span>
             </span>

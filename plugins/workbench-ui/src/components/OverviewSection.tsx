@@ -19,7 +19,7 @@ export function Section({
       open
       className="group py-3 shadow-[inset_0_0.5px_var(--border-hairline)]"
     >
-      <summary className="flex cursor-pointer items-center gap-1 py-1 text-[13px] font-medium text-ink-primary">
+      <summary className="flex cursor-pointer items-center gap-1 py-1 text-compact font-medium text-ink-primary">
         <ChevronDown
           aria-hidden
           size={14}

@@ -50,6 +50,8 @@ export function useReviewSnapshot(
   worktreePath: string,
   target: GitDocument | undefined,
   refreshKey: number,
+  readStatus: () => Promise<WorktreeGitStatus | null> = () =>
+    client.call<WorktreeGitStatus>("worktree.status", { worktreePath }),
 ) {
   const { kind, path, sha } = target ?? {}
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
@@ -68,11 +70,7 @@ export function useReviewSnapshot(
         ? { worktreePath, kind, path, ...(sha ? { sha } : {}) }
         : { worktreePath }
       const [status, result] = await Promise.all([
-        path
-          ? null
-          : client
-              .call<WorktreeGitStatus>("worktree.status", { worktreePath })
-              .catch(() => null),
+        path ? null : readStatus().catch(() => null),
         client.call<ReviewResult>(
           kind === "commit" ? "worktree.commitDiff" : "worktree.diff",
           input,

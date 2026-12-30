@@ -13,12 +13,9 @@ import { type ReactNode, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { CliOptionsProbeSection } from "../components/CliOptionsProbeSection.js"
 import { ACCESS_LEVELS, accessLevelLabel } from "../lib/permissions.js"
+import { ArgvEditor } from "./ArgvEditor.js"
 import type { Agent, Refresh } from "./SettingsAcpAgentsView.js"
 import { showSettingsSaved } from "./settings-saved.js"
-
-export function argsOf(value: string) {
-  return value.trim().split(/\s+/).filter(Boolean)
-}
 
 export function Policy({
   value,
@@ -67,7 +64,7 @@ export function AgentLaunchSettings({
   const initial = {
     command:
       agent.overrideCommand ?? (agent.isCustom ? (agent.command ?? "") : ""),
-    args: agent.overrideArgs?.join(" ") ?? "",
+    args: agent.overrideArgs ?? [],
     policy: agent.hostToolsPolicy,
     modelId: agent.defaultModel ?? undefined,
     configOptions: agent.defaultConfigOptions ?? {},
@@ -104,7 +101,9 @@ export function AgentLaunchSettings({
         ...(form.command !== initial.command && {
           command: form.command.trim(),
         }),
-        ...(form.args !== initial.args && { args: argsOf(form.args) }),
+        ...(JSON.stringify(form.args) !== JSON.stringify(initial.args) && {
+          args: form.args,
+        }),
         ...(JSON.stringify(form.env) !== JSON.stringify(initial.env) && {
           env: Object.fromEntries(
             form.env.map(({ key, value }) => [key.trim(), value]),
@@ -172,13 +171,11 @@ export function AgentLaunchSettings({
               onChange={(e) => setDraft({ ...form, command: e.target.value })}
             />
           </Field>
-          <Field label={t.argsOverride}>
-            <Input
-              className="font-mono"
-              value={form.args}
-              onChange={(e) => setDraft({ ...form, args: e.target.value })}
-            />
-          </Field>
+          <ArgvEditor
+            label={t.argsOverride}
+            value={form.args}
+            onChange={(args) => setDraft({ ...form, args })}
+          />
         </div>
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">

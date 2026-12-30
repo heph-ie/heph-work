@@ -80,7 +80,7 @@ function Inspector({
   zh: boolean
   onClose?: () => void
 }) {
-  const { status, error, refresh, refreshKey } = useGitSnapshot(
+  const { status, readStatus, error, refresh, refreshKey } = useGitSnapshot(
     ctx,
     scope,
     turns,
@@ -149,6 +149,7 @@ function Inspector({
           ctx={ctx}
           worktreePath={scope.worktreePath}
           document={active}
+          readStatus={active.kind === "review_all" ? readStatus : undefined}
           refreshKey={active.sha ? 0 : refreshKey}
           onRefresh={refresh}
         />

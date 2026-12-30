@@ -56,7 +56,7 @@ function Chip({ node, selected }: NodeViewProps) {
       {kind === "command" ? (
         <SlashCommandPill name={label} source={source} />
       ) : kind === "agent" || kind === "engine" ? (
-        <span className="inline-flex items-center gap-1 rounded-[5px] bg-accent-soft px-1.5 py-[1px] text-[13px] font-medium text-accent-text shadow-hairline">
+        <span className="inline-flex items-center gap-1 rounded-chip bg-accent-soft px-1.5 py-[1px] text-compact font-medium text-accent-text shadow-hairline">
           {kind === "agent" ? (
             <AgentAvatar
               kind="role"
@@ -73,7 +73,7 @@ function Chip({ node, selected }: NodeViewProps) {
       ) : (
         <span
           title={path || label}
-          className="inline-flex items-center gap-1 rounded-[5px] bg-status-run px-1.5 py-[1px] font-mono text-[12px] font-medium text-status-run-fg shadow-hairline"
+          className="inline-flex items-center gap-1 rounded-chip bg-status-run px-1.5 py-[1px] font-mono text-label font-medium text-status-run-fg shadow-hairline"
         >
           <FileText
             aria-hidden
@@ -240,7 +240,7 @@ export function RichComposerEditor({ ref, ...props }: Props) {
             }
           : {}),
         class:
-          "max-h-[160px] min-h-[40px] w-full overflow-y-auto whitespace-pre-wrap text-[14.5px] leading-[1.55] text-ink-primary outline-none",
+          "max-h-[160px] min-h-[40px] w-full overflow-y-auto whitespace-pre-wrap text-body leading-[1.55] text-ink-primary outline-none",
       },
       handleDOMEvents: {
         keydown(_, event) {
@@ -390,7 +390,7 @@ export function RichComposerEditor({ ref, ...props }: Props) {
   return (
     <div className="relative">
       {empty && (
-        <span className="pointer-events-none absolute inset-x-0 top-0 text-[14px] leading-[1.5] text-ink-placeholder">
+        <span className="pointer-events-none absolute inset-x-0 top-0 text-heading leading-[1.5] text-ink-placeholder">
           {props.placeholder}
         </span>
       )}

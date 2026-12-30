@@ -67,19 +67,20 @@ it.each([
 ])("filters %s and fills an empty calendar", async (range, length, start) => {
   const { dispatch, summary } = setup()
   const result = await summary({ workspaceId: "w", range })
-  expect(dispatch).toHaveBeenNthCalledWith(1, "usage.aggregate", {
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith("usage.aggregate", {
     workspaceId: "w",
     ...(start ? { sinceIso: `${start}T00:00:00.000Z` } : {}),
+    ...(length === 7 || length === 30
+      ? { dailySinceIso: "2026-10-06T00:00:00.000Z" }
+      : {}),
   })
-  expect(dispatch).toHaveBeenCalledTimes(length === 7 || length === 30 ? 2 : 1)
-  for (const [, args] of dispatch.mock.calls) expect(args.workspaceId).toBe("w")
   expect(result.daily).toHaveLength(length)
   expect(result.heatmap).toHaveLength(84)
   expect(result.totals).toMatchObject({ cacheHitRate: 0, estimatedCostUsd: 0 })
 })
 it("keeps historical heatmap activity outside the selected range", async () => {
   const { dispatch, summary } = setup()
-  dispatch.mockResolvedValueOnce(empty).mockResolvedValueOnce({
+  dispatch.mockResolvedValueOnce({
     ...empty,
     byDay: [{ ...zero, date: "2026-11-01", turnCount: 3, inputTokens: 30 }],
   })

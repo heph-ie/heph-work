@@ -94,7 +94,7 @@ function GateCategoryIcon({ kind }: { kind: DecisionGate["kind"] }) {
     return (
       <span
         aria-hidden
-        className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-status-warn text-status-warn-fg"
+        className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-status-warn text-status-warn-fg"
         data-gate-kind={kind}
       >
         <ShieldAlert
@@ -109,7 +109,7 @@ function GateCategoryIcon({ kind }: { kind: DecisionGate["kind"] }) {
   return (
     <span
       aria-hidden
-      className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent-text"
+      className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-accent-soft text-accent-text"
       data-gate-kind={kind}
     >
       <MessageSquare
@@ -637,7 +637,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 <SearchIcon />
                 <input
                   aria-label={t.search}
-                  className="min-w-0 flex-1 bg-transparent text-[12px] text-ink-primary outline-none placeholder:text-ink-placeholder"
+                  className="min-w-0 flex-1 bg-transparent text-label text-ink-primary outline-none placeholder:text-ink-placeholder"
                   data-bare-input=""
                   data-testid="needs-you-search"
                   onChange={(event) => setSearchQuery(event.target.value)}
@@ -665,11 +665,11 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
           left={
             <div className="flex items-center gap-4">
               <div className="flex items-baseline gap-1.5">
-                <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
+                <span className="text-heading font-semibold tracking-[-0.015em] text-ink-primary">
                   {t.needsYou}
                 </span>
                 {pendingGates.length > 0 ? (
-                  <span className="text-[12.5px] font-normal tabular-nums text-ink-muted">
+                  <span className="text-control font-normal tabular-nums text-ink-muted">
                     {pendingGates.length}
                   </span>
                 ) : null}
@@ -733,11 +733,11 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
               </button>
             ) : null}
             <div className="flex items-baseline gap-1.5">
-              <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink-primary">
+              <span className="text-heading font-semibold tracking-[-0.015em] text-ink-primary">
                 {t.needsYou}
               </span>
               {pendingGates.length > 0 ? (
-                <span className="text-[12.5px] font-normal tabular-nums text-ink-muted">
+                <span className="text-control font-normal tabular-nums text-ink-muted">
                   {pendingGates.length}
                 </span>
               ) : null}
@@ -760,7 +760,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             <SearchIcon />
             <input
               aria-label={t.search}
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink-primary outline-none placeholder:text-ink-placeholder"
+              className="min-w-0 flex-1 bg-transparent text-label text-ink-primary outline-none placeholder:text-ink-placeholder"
               data-bare-input=""
               data-testid="needs-you-search"
               onChange={(event) => setSearchQuery(event.target.value)}
@@ -788,7 +788,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             )
             return (
               <button
-                className={`flex cursor-pointer items-start gap-2.5 rounded-[9px] px-2.5 py-2.5 text-left transition-colors ${
+                className={`flex cursor-pointer items-start gap-2.5 rounded-control px-2.5 py-2.5 text-left transition-colors ${
                   active
                     ? "bg-subtle shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
                     : "hover:bg-hover"
@@ -801,7 +801,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 <GateCategoryIcon kind={gate.kind} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[13px] font-medium leading-snug text-ink-primary">
+                    <span className="truncate text-compact font-medium leading-snug text-ink-primary">
                       {gate.title}
                     </span>
                     {gate.status === "pending" ? (
@@ -812,7 +812,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                       />
                     ) : null}
                   </div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-ink-muted">
+                  <div className="mt-0.5 flex items-center gap-1.5 text-detail text-ink-muted">
                     <span className="truncate">{meta.agent.name}</span>
                     {age ? (
                       <>
@@ -831,7 +831,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       {/* Center decision detail & pinned action bar */}
       <div className="flex min-h-0 flex-col bg-surface">
         <div className="flex h-[46px] shrink-0 items-center justify-between gap-3 border-b border-hairline px-7">
-          <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-muted">
+          <div className="flex min-w-0 items-center gap-2 text-label text-ink-muted">
             <AgentAvatar
               kind={focusedMeta?.agent.kind}
               avatar={focusedMeta?.agent.avatar}
@@ -857,7 +857,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             className="flex shrink-0 items-center gap-1"
             data-testid="needs-you-pager"
           >
-            <span className="px-1 text-[12px] tabular-nums text-ink-muted">
+            <span className="px-1 text-label tabular-nums text-ink-muted">
               {focusedIndex + 1} / {filteredGates.length}
             </span>
             <Button
@@ -907,53 +907,53 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
         <div className="min-h-0 flex-1 overflow-y-auto px-9 py-7">
           <div className="mx-auto flex w-full max-w-[640px] flex-col gap-5">
-            <h2 className="text-[18px] font-semibold leading-snug tracking-[-0.02em] text-ink-primary">
+            <h2 className="text-section font-semibold leading-snug tracking-[-0.02em] text-ink-primary">
               {focused.title}
             </h2>
 
             {focused.kind === "permission" && focusedPermission ? (
               <div className="flex flex-col gap-3">
                 {focusedPermission.description ? (
-                  <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink-secondary">
+                  <p className="whitespace-pre-wrap break-words text-ui leading-relaxed text-ink-secondary">
                     {focusedPermission.description}
                   </p>
                 ) : null}
                 {focusedPermission.command ? (
                   <div
-                    className="rounded-[10px] bg-tray p-3.5 shadow-hairline"
+                    className="rounded-card bg-tray p-3.5 shadow-hairline"
                     data-testid="needs-you-command"
                   >
-                    <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
+                    <div className="mb-1 text-caption font-medium uppercase tracking-[0.04em] text-ink-muted">
                       {t.commandLabel}
                     </div>
-                    <code className="block whitespace-pre-wrap break-all font-mono text-[12.5px] leading-5 text-ink-primary">
+                    <code className="block whitespace-pre-wrap break-all font-mono text-control leading-5 text-ink-primary">
                       {focusedPermission.command}
                     </code>
                   </div>
                 ) : null}
                 {focusedPermission.cwd ? (
-                  <div className="rounded-[10px] bg-tray p-3.5 shadow-hairline">
-                    <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
+                  <div className="rounded-card bg-tray p-3.5 shadow-hairline">
+                    <div className="mb-1 text-caption font-medium uppercase tracking-[0.04em] text-ink-muted">
                       {t.workingDirectoryLabel}
                     </div>
-                    <code className="block whitespace-pre-wrap break-all font-mono text-[12.5px] leading-5 text-ink-primary">
+                    <code className="block whitespace-pre-wrap break-all font-mono text-control leading-5 text-ink-primary">
                       {focusedPermission.cwd}
                     </code>
                   </div>
                 ) : null}
                 {focusedPermission.resources.length ? (
                   <div
-                    className="rounded-[10px] bg-tray p-3.5 shadow-hairline"
+                    className="rounded-card bg-tray p-3.5 shadow-hairline"
                     data-testid="needs-you-path"
                   >
-                    <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
+                    <div className="mb-1 text-caption font-medium uppercase tracking-[0.04em] text-ink-muted">
                       {focusedPermission.pluginTool
                         ? t.approvalResource
                         : t.pathLabel}
                     </div>
                     {focusedPermission.resources.map((path) => (
                       <code
-                        className="block whitespace-pre-wrap break-all font-mono text-[12.5px] leading-5 text-ink-primary"
+                        className="block whitespace-pre-wrap break-all font-mono text-control leading-5 text-ink-primary"
                         key={path}
                       >
                         {path}
@@ -962,10 +962,10 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                   </div>
                 ) : null}
                 {focusedPermission.extraFields.length > 0 ? (
-                  <div className="rounded-[10px] bg-surface p-3.5 shadow-hairline">
+                  <div className="rounded-card bg-surface p-3.5 shadow-hairline">
                     {focusedPermission.extraFields.map((field) => (
                       <div
-                        className="grid grid-cols-[96px_1fr] gap-2 py-0.5 text-[12px] leading-5"
+                        className="grid grid-cols-[96px_1fr] gap-2 py-0.5 text-label leading-5"
                         key={field.key}
                       >
                         <span className="text-ink-muted">{field.key}</span>
@@ -994,17 +994,17 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             {focused.kind === "question" && focusedQuestion ? (
               <div className="flex flex-col gap-3.5">
                 {focusedQuestion.question ? (
-                  <p className="text-[13.5px] leading-relaxed text-ink-secondary">
+                  <p className="text-ui leading-relaxed text-ink-secondary">
                     {focusedQuestion.question}
                   </p>
                 ) : null}
                 {focusedQuestion.context ? (
-                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-[10px] bg-tray p-3 font-mono text-[12px] text-ink-secondary shadow-hairline">
+                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-card bg-tray p-3 font-mono text-label text-ink-secondary shadow-hairline">
                     {focusedQuestion.context}
                   </pre>
                 ) : null}
                 {focusedQuestion.options.length > 0 ? (
-                  <div className="overflow-hidden rounded-[12px] bg-surface shadow-hairline">
+                  <div className="overflow-hidden rounded-lg bg-surface shadow-hairline">
                     {focusedQuestion.options.map((option, index) => {
                       const selected = selectedOptionIndex === index
                       return (
@@ -1019,7 +1019,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                           type="button"
                         >
                           <span
-                            className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] font-mono text-[11px] font-semibold transition-colors ${
+                            className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-chip font-mono text-caption font-semibold transition-colors ${
                               selected
                                 ? "bg-ink-primary text-surface"
                                 : "bg-subtle text-ink-muted shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
@@ -1029,12 +1029,12 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                           </span>
                           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                             <span className="flex items-center gap-2">
-                              <span className="text-[13.5px] font-medium text-ink-primary">
+                              <span className="text-ui font-medium text-ink-primary">
                                 {option.label}
                               </span>
                             </span>
                             {option.description ? (
-                              <span className="text-[12.5px] leading-snug text-ink-secondary">
+                              <span className="text-control leading-snug text-ink-secondary">
                                 {option.description}
                               </span>
                             ) : null}
@@ -1049,11 +1049,11 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
             {focused.status !== "pending" ? (
               <div
-                className="flex flex-col gap-2 rounded-[10px] bg-tray p-4 shadow-hairline"
+                className="flex flex-col gap-2 rounded-card bg-tray p-4 shadow-hairline"
                 data-testid="needs-you-resolution"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-[0.04em] text-ink-muted">
+                  <span className="text-caption font-medium uppercase tracking-[0.04em] text-ink-muted">
                     {t.resolutionLabel}
                   </span>
                   <StatusBadge
@@ -1063,13 +1063,13 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 </div>
                 {isRecord(focused.resolution) &&
                 typeof focused.resolution.value === "string" ? (
-                  <div className="font-mono text-[12.5px] text-ink-primary">
+                  <div className="font-mono text-control text-ink-primary">
                     {focused.resolution.value}
                   </div>
                 ) : null}
                 {isRecord(focused.resolution) &&
                 typeof focused.resolution.note === "string" ? (
-                  <div className="text-[12.5px] text-ink-secondary">
+                  <div className="text-control text-ink-secondary">
                     {focused.resolution.note}
                   </div>
                 ) : null}
@@ -1083,7 +1083,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
             <div className="mx-auto flex w-full max-w-[640px] flex-col gap-2.5">
               {resolveError !== null ? (
                 <div
-                  className="flex items-center gap-2 rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+                  className="flex items-center gap-2 rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-label text-status-fail-fg"
                   data-testid="needs-you-error"
                   role="alert"
                 >
@@ -1094,7 +1094,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 {!acp && (
                   <input
                     aria-label={t.decisionNotePlaceholder}
-                    className="h-9 min-w-[120px] flex-1 rounded-[var(--r-md)] bg-canvas px-3 text-[13px] text-ink-primary shadow-hairline outline-none placeholder:text-ink-placeholder focus:shadow-[0_0_0_1px_var(--accent-bg)]"
+                    className="h-9 min-w-[120px] flex-1 rounded-[var(--r-md)] bg-canvas px-3 text-compact text-ink-primary shadow-hairline outline-none placeholder:text-ink-placeholder focus:shadow-[0_0_0_1px_var(--accent-bg)]"
                     data-testid="needs-you-note-input"
                     onChange={(event) => setNote(event.target.value)}
                     onKeyDown={(event) => {
@@ -1184,7 +1184,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       </div>
 
       {/* Right tabbed context / artifacts tray */}
-      <aside className="flex min-h-0 flex-col border-l border-hairline bg-tray text-[12px]">
+      <aside className="flex min-h-0 flex-col border-l border-hairline bg-tray text-label">
         <div className="flex h-[46px] shrink-0 items-center border-b border-hairline px-4">
           <SegmentedControl
             ariaLabel={t.threadContext}
@@ -1258,7 +1258,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
               <span className="text-ink-muted">{t.worktreeLabel}</span>
               {focusedMeta?.worktree ? (
-                <span className="inline-flex max-w-full items-center gap-1 rounded-[var(--r-sm)] bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary shadow-hairline">
+                <span className="inline-flex max-w-full items-center gap-1 rounded-[var(--r-sm)] bg-surface px-1.5 py-0.5 font-mono text-caption text-ink-secondary shadow-hairline">
                   <span className="truncate">
                     wt/
                     {focusedMeta.worktree.path.split("/").pop() ??
@@ -1267,7 +1267,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                 </span>
               ) : (focusedMeta?.thread?.originCwd ??
                 focusedMeta?.thread?.repoPath) ? (
-                <span className="break-all font-mono text-[11px] text-ink-muted">
+                <span className="break-all font-mono text-caption text-ink-muted">
                   {focusedMeta?.thread?.originCwd ??
                     focusedMeta?.thread?.repoPath}
                 </span>
@@ -1282,7 +1282,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
               ) : (
                 focusedArtifacts.map((artifact) => (
                   <button
-                    className="flex cursor-pointer flex-col gap-0.5 rounded-[8px] bg-surface px-2.5 py-2 text-left shadow-hairline transition-colors hover:bg-hover"
+                    className="flex cursor-pointer flex-col gap-0.5 rounded-md bg-surface px-2.5 py-2 text-left shadow-hairline transition-colors hover:bg-hover"
                     data-testid={`needs-you-artifact-${artifact.id}`}
                     key={artifact.id}
                     onClick={() => handleArtifactClick(artifact)}
@@ -1290,14 +1290,14 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
                     type="button"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-[11.5px] font-medium text-ink-primary">
+                      <span className="truncate font-mono text-detail font-medium text-ink-primary">
                         {artifact.label}
                       </span>
-                      <span className="shrink-0 rounded-[4px] bg-subtle px-1.5 py-0.5 text-[10px] text-ink-muted">
+                      <span className="shrink-0 rounded-xs bg-subtle px-1.5 py-0.5 text-micro text-ink-muted">
                         {artifact.kind}
                       </span>
                     </div>
-                    <span className="truncate font-mono text-[10.5px] text-ink-muted">
+                    <span className="truncate font-mono text-fine text-ink-muted">
                       {artifact.uri}
                     </span>
                   </button>

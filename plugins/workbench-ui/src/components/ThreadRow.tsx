@@ -78,7 +78,7 @@ export function ThreadRow({
   const stamp = summary.latestAt ?? thread?.createdAt
   return (
     <div
-      className={`group relative flex items-center gap-1.5 rounded-[8px] pr-1.5 hover:bg-hover hover:text-ink-primary has-[[aria-expanded=true]]:bg-hover ${nested ? "h-[30px] pl-5 text-[13px]" : "h-[32px] pl-2.5 text-[13.5px]"} ${active ? "bg-active text-ink-primary" : ""}`}
+      className={`group relative flex items-center gap-1.5 rounded-md pr-1.5 hover:bg-hover hover:text-ink-primary has-[[aria-expanded=true]]:bg-hover ${nested ? "h-[30px] pl-5 text-compact" : "h-[32px] pl-2.5 text-ui"} ${active ? "bg-active text-ink-primary" : ""}`}
     >
       <button
         type="button"
@@ -138,7 +138,7 @@ export function ThreadRow({
           </span>
         )}
       </button>
-      <span className="min-w-5 shrink-0 text-right text-[11px] text-ink-muted tabular-nums group-hover:invisible group-focus-within:invisible group-has-[[aria-expanded=true]]:invisible [@media(hover:none)]:mr-6 [@media(hover:none)]:visible!">
+      <span className="min-w-5 shrink-0 text-right text-caption text-ink-muted tabular-nums group-hover:invisible group-focus-within:invisible group-has-[[aria-expanded=true]]:invisible [@media(hover:none)]:mr-6 [@media(hover:none)]:visible!">
         {humanGateCount || (
           <TrailingValue
             age={formatRelativeTime(stamp, locale, now)}
@@ -158,7 +158,7 @@ export function ThreadRow({
               : `${entity}-more-${target.id}`
           }
           ariaLabel={t.moreActions}
-          triggerClassName="size-6 rounded-[5px] text-ink-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 hover:bg-active [@media(hover:none)]:opacity-100"
+          triggerClassName="size-6 rounded-chip text-ink-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 hover:bg-active [@media(hover:none)]:opacity-100"
           items={items}
         />
       </div>

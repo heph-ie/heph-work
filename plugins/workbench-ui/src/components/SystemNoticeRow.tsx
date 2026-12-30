@@ -24,11 +24,11 @@ export const noticeClass =
 
 const boundaryClass = `${noticeClass} border-t-[0.5px] border-hairline pt-2`
 
-const chip = "shrink-0 rounded-full bg-hover px-2 py-0.5 text-[11px]"
+const chip = "shrink-0 rounded-full bg-hover px-2 py-0.5 text-caption"
 
 function NoticeDetails({ text }: { text: string }) {
   return (
-    <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-subtle p-3 font-mono text-[12px] text-ink-secondary">
+    <pre className="mt-2 max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-subtle p-3 font-mono text-label text-ink-secondary">
       {providerText(text)}
     </pre>
   )
@@ -116,7 +116,7 @@ function HandoffNotice({
 }
 
 const noticeAction =
-  "inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-[6px] py-0.5 hover:bg-hover hover:text-ink-primary"
+  "inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-sm py-0.5 hover:bg-hover hover:text-ink-primary"
 
 function forkTitle(title: string) {
   const prefix = "Fork · "

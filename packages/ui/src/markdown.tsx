@@ -64,7 +64,7 @@ export function MarkdownFileLink({
 }) {
   return (
     <button
-      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-[5px] bg-subtle px-1.5 py-[0.5px] align-baseline font-mono text-[12px] text-accent-text shadow-[inset_0_0_0_0.5px_var(--border-hairline)] transition-colors hover:bg-hover"
+      className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-chip bg-subtle px-1.5 py-[0.5px] align-baseline font-mono text-label text-accent-text shadow-[inset_0_0_0_0.5px_var(--border-hairline)] transition-colors hover:bg-hover"
       data-testid="md-file-link"
       onClick={(event) => {
         event.preventDefault()
@@ -123,11 +123,11 @@ function CodeBlock({
   }, [])
 
   return (
-    <div className="my-2 overflow-hidden rounded-[8px] bg-tray shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
+    <div className="my-2 overflow-hidden rounded-md bg-tray shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
       <div className="flex items-center justify-between border-b border-hairline px-3 py-1">
-        <span className="font-mono text-[11px] text-ink-muted">{lang}</span>
+        <span className="font-mono text-caption text-ink-muted">{lang}</span>
         <button
-          className="cursor-pointer rounded-[4px] px-1.5 py-0.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
+          className="cursor-pointer rounded-xs px-1.5 py-0.5 text-caption text-ink-muted transition-colors hover:bg-hover hover:text-ink-primary"
           data-testid="code-copy-btn"
           onClick={() => {
             const request = ++revision.current
@@ -154,7 +154,7 @@ function CodeBlock({
           {copied ? (labels?.copied ?? "Copied") : (labels?.copy ?? "Copy")}
         </button>
       </div>
-      <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] text-ink-primary">
+      <pre className="overflow-x-auto px-3 py-2.5 font-mono text-control leading-[1.55] text-ink-primary">
         <code>{code}</code>
       </pre>
     </div>
@@ -205,7 +205,7 @@ function renderInline(
     if (token.startsWith("`") && token.endsWith("`") && token.length >= 2) {
       nodes.push(
         <code
-          className="rounded-[4px] bg-surface px-[5px] py-[1px] font-mono text-[12.5px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+          className="rounded-xs bg-surface px-[5px] py-[1px] font-mono text-control shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
           key={key}
         >
           {token.slice(1, -1)}
@@ -425,10 +425,10 @@ export function renderMarkdown(
       }
       blocks.push(
         <div
-          className="my-2 overflow-x-auto rounded-[8px] shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
+          className="my-2 overflow-x-auto rounded-md shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
           key={`${keyPrefix}-tbl-${blockIdx}`}
         >
-          <table className="w-full border-collapse text-left text-[13px]">
+          <table className="w-full border-collapse text-left text-compact">
             <thead className="bg-tray">
               <tr>
                 {headers.map((cell, cIdx) => (
@@ -484,7 +484,7 @@ export function renderMarkdown(
       }
       blocks.push(
         <blockquote
-          className="my-1.5 border-l-2 border-border-strong pl-3 text-[13.5px] text-ink-secondary"
+          className="my-1.5 border-l-2 border-border-strong pl-3 text-ui text-ink-secondary"
           key={`${keyPrefix}-bq-${blockIdx}`}
         >
           <div className="whitespace-pre-wrap">
@@ -518,8 +518,8 @@ export function renderMarkdown(
         <div
           className={
             level === 1
-              ? "mt-3 mb-1 text-[16px] font-semibold tracking-[-0.015em] text-ink-primary"
-              : "mt-2.5 mb-0.5 text-[14px] font-semibold text-ink-primary"
+              ? "mt-3 mb-1 text-subtitle font-semibold tracking-[-0.015em] text-ink-primary"
+              : "mt-2.5 mb-0.5 text-heading font-semibold text-ink-primary"
           }
           key={`${keyPrefix}-h-${blockIdx}`}
         >
@@ -543,7 +543,7 @@ export function renderMarkdown(
       }
       blocks.push(
         <ul
-          className="my-1.5 list-disc space-y-1 pl-5 text-[14px] leading-[1.6]"
+          className="my-1.5 list-disc space-y-1 pl-5 text-heading leading-[1.6]"
           key={`${keyPrefix}-ul-${blockIdx}`}
         >
           {items.map((item, idx) => (
@@ -587,7 +587,7 @@ export function renderMarkdown(
       blocks.push(
         <ol
           start={firstNumber > 1 ? firstNumber : undefined}
-          className="my-1.5 list-decimal space-y-1 pl-5 text-[14px] leading-[1.6]"
+          className="my-1.5 list-decimal space-y-1 pl-5 text-heading leading-[1.6]"
           key={`${keyPrefix}-ol-${blockIdx}`}
         >
           {items.map((item, idx) => (
@@ -646,7 +646,7 @@ export function renderMarkdown(
     }
     blocks.push(
       <div
-        className="whitespace-pre-wrap break-words text-[14px] leading-[1.62]"
+        className="whitespace-pre-wrap break-words text-heading leading-[1.62]"
         key={`${keyPrefix}-p-${blockIdx}`}
       >
         {token?.node}

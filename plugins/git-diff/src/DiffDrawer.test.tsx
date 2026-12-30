@@ -759,6 +759,29 @@ it("deduplicates file tabs, keeps a draft and returns to Git after closing the l
   )
 })
 
+it("shares the overview status with Review all, including an in-flight refresh", async () => {
+  render(<DiffDrawer ctx={ctx} worktreePath={worktreePath} embedded />)
+  fireEvent.click(await screen.findByTestId("git-review-all"))
+  const review = within(await screen.findByTestId("diff-drawer"))
+  await review.findByText("topic")
+  const reads = (method: string) =>
+    call.mock.calls.filter(([name]) => name === method).length
+  expect(reads("worktree.status")).toBe(1)
+
+  const pending = Promise.withResolvers<typeof status>()
+  const rpc = call.getMockImplementation()
+  call.mockImplementation(async (method, params) =>
+    method === "worktree.status" ? pending.promise : rpc?.(method, params),
+  )
+  fireEvent.click(review.getByTestId("diff-refresh"))
+  await waitFor(() => expect(reads("worktree.diff")).toBe(2))
+  expect(reads("worktree.status")).toBe(2)
+  await act(async () => pending.resolve({ ...status, branch: "updated" }))
+  expect(await review.findByText("updated")).toBeTruthy()
+  fireEvent.click(screen.getByTestId("git-overview"))
+  expect(screen.getByText("updated")).toBeTruthy()
+})
+
 it("refreshes only the subscribed tree and releases sockets on scope changes and unmount", async () => {
   const sockets: {
     close: ReturnType<typeof vi.fn>

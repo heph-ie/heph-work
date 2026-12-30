@@ -3088,6 +3088,18 @@ describe("usage.aggregate", () => {
         sinceIso: "2026-01-02T01:00:00+01:00",
       }).totals,
     ).toMatchObject({ turnCount: 1, totalTokens: 5 })
+    const extended = store.usage.aggregate({
+      workspaceId: ws.id,
+      sinceIso: "2026-01-02T00:00:00Z",
+      dailySinceIso: "2026-01-01T00:00:00Z",
+    })
+    expect(extended).toEqual({
+      ...store.usage.aggregate({
+        workspaceId: ws.id,
+        sinceIso: "2026-01-02T00:00:00Z",
+      }),
+      byDay: result.byDay,
+    })
     expect(store.usage.aggregate({ workspaceId: "other" })).toEqual({
       totals: {
         inputTokens: 0,

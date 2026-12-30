@@ -185,7 +185,7 @@ export function AvatarPicker({
 
       {error ? (
         <div
-          className="mt-2 rounded-[var(--r-sm)] bg-status-fail px-2 py-1 text-[11px] text-status-fail-fg"
+          className="mt-2 rounded-[var(--r-sm)] bg-status-fail px-2 py-1 text-caption text-status-fail-fg"
           data-testid="avatar-upload-error"
         >
           {error}

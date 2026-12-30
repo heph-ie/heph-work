@@ -205,7 +205,7 @@ function Discover(props: DiscoverProps) {
   }
   return (
     <>
-      <div className="flex flex-wrap items-center gap-3 text-[13px]">
+      <div className="flex flex-wrap items-center gap-3 text-compact">
         <Input
           type="search"
           className="min-w-40 flex-1"
@@ -444,7 +444,7 @@ function PluginCard({
       .catch(() => {}) // Render the mutation error in this card.
   }
   return (
-    <SurfaceCard className="grid min-w-0 gap-3 p-4 text-[13px]">
+    <SurfaceCard className="grid min-w-0 gap-3 p-4 text-compact">
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-0 flex-[1_1_14rem]">
           <div className="flex items-center gap-2">
@@ -642,7 +642,7 @@ function SourcesDialog({
       closeLabel={t.close}
       onClose={onClose}
     >
-      <div className="grid gap-3 text-[13px]">
+      <div className="grid gap-3 text-compact">
         {sources.map((source) => (
           <div key={source.id} className="flex items-center gap-3">
             <div className="min-w-0 flex-1">

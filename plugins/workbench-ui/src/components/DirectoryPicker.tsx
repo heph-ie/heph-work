@@ -33,7 +33,7 @@ export interface DirectoryPickerProps {
 }
 
 const DEFAULT_INPUT_CLASS =
-  "h-8 min-w-0 flex-1 rounded-[var(--r-sm)] bg-canvas px-2.5 font-mono text-[12px] text-ink-primary outline-none shadow-hairline disabled:opacity-60"
+  "h-8 min-w-0 flex-1 rounded-[var(--r-sm)] bg-canvas px-2.5 font-mono text-label text-ink-primary outline-none shadow-hairline disabled:opacity-60"
 
 /**
  * Path input paired with an inline daemon-backed directory browser
@@ -133,7 +133,7 @@ export function DirectoryPicker({
           <div className="flex items-center justify-between gap-2 border-b border-hairline bg-tray px-2.5 py-1.5">
             {(listing?.currentPath ?? browsePath) !== value.trim() ? (
               <span
-                className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-secondary"
+                className="min-w-0 flex-1 truncate font-mono text-caption text-ink-secondary"
                 title={listing?.currentPath ?? browsePath}
               >
                 {listing?.currentPath || browsePath || "…"}
@@ -162,7 +162,7 @@ export function DirectoryPicker({
 
           <div className="max-h-[180px] overflow-y-auto p-1">
             {error ? (
-              <div className="flex items-center justify-between gap-2 px-2 py-2 text-[11.5px] text-status-fail-fg">
+              <div className="flex items-center justify-between gap-2 px-2 py-2 text-detail text-status-fail-fg">
                 <span className="min-w-0 break-words">{error}</span>
                 <Button
                   className="shrink-0"
@@ -178,17 +178,17 @@ export function DirectoryPicker({
                 </Button>
               </div>
             ) : loading && !listing ? (
-              <div className="px-2 py-2 text-[11.5px] text-ink-muted">
+              <div className="px-2 py-2 text-detail text-ink-muted">
                 {t.loading}
               </div>
             ) : listing && listing.dirs.length === 0 ? (
-              <div className="px-2 py-2 text-[11.5px] text-ink-muted">
+              <div className="px-2 py-2 text-detail text-ink-muted">
                 {t.noSubdirs}
               </div>
             ) : (
               listing?.dirs.map((dir) => (
                 <button
-                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left text-[12px] text-ink-primary transition-colors hover:bg-hover"
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-chip px-2 py-1 text-left text-label text-ink-primary transition-colors hover:bg-hover"
                   data-testid={`dir-entry-${dir.name}`}
                   disabled={loading}
                   key={dir.path}
@@ -205,7 +205,7 @@ export function DirectoryPicker({
                     <span className="truncate font-mono">{dir.name}</span>
                   </span>
                   {dir.isGit ? (
-                    <span className="shrink-0 rounded-[4px] bg-accent-soft px-1.5 py-[1px] text-[10px] font-medium text-accent-text">
+                    <span className="shrink-0 rounded-xs bg-accent-soft px-1.5 py-[1px] text-micro font-medium text-accent-text">
                       {t.gitRepo}
                     </span>
                   ) : null}

@@ -329,7 +329,7 @@ export function SettingsPreferencesView() {
           }
         >
           {widthPreset === "" && (
-            <span className="font-mono text-[12px] text-ink-secondary">
+            <span className="font-mono text-label text-ink-secondary">
               {streamWidth}px
             </span>
           )}

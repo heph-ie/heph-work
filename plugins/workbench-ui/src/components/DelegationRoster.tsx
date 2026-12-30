@@ -135,7 +135,7 @@ export function DelegationRoster({
   if (!rows.length) return null
   return (
     <div
-      className="@container my-1 min-w-0 overflow-hidden rounded-[10px] bg-surface shadow-hairline"
+      className="@container my-1 min-w-0 overflow-hidden rounded-card bg-surface shadow-hairline"
       data-testid="delegated-task-stack"
       data-parent-turn-id={parentTurnId}
     >
@@ -366,7 +366,7 @@ export function RosterRow({
               ? `provider-subagent-row-${provider.id}`
               : `child-worktree-card-${threadId}`
       }
-      className="relative min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-[12.5px] last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
+      className="relative min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-control last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
     >
       <div className="flex min-w-0 items-center gap-1.5 @max-[340px]:gap-1">
         <button
@@ -400,7 +400,7 @@ export function RosterRow({
         </button>
         <span
           role="img"
-          className="inline-flex shrink-0 @max-[420px]:[&>span]:gap-0 @max-[420px]:[&>span]:text-[0px]"
+          className="inline-flex shrink-0"
           title={status.label}
           aria-label={status.label}
           data-testid={
@@ -409,10 +409,13 @@ export function RosterRow({
               : undefined
           }
         >
-          <StatusBadge {...status} />
+          <StatusBadge
+            {...status}
+            label={<span className="@max-[420px]:sr-only">{status.label}</span>}
+          />
         </span>
         {duration && (
-          <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+          <span className="shrink-0 font-mono text-caption text-ink-muted tabular-nums">
             {duration}
           </span>
         )}
@@ -438,7 +441,7 @@ export function RosterRow({
           {task && <ManagedActions task={task} active={live} />}
         </div>
       </div>
-      <div className="ml-7 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-muted">
+      <div className="ml-7 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-detail text-ink-muted">
         {row.run && (
           <span
             className="shrink-0 max-w-[60%] truncate rounded bg-subtle px-1.5 py-px text-ink-secondary shadow-hairline"

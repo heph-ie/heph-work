@@ -101,14 +101,14 @@ export function ApprovalCard({
 
   return (
     <div
-      className="overflow-hidden rounded-[10px] bg-surface shadow-hairline"
+      className="overflow-hidden rounded-card bg-surface shadow-hairline"
       data-testid={`approval-card-${gate.id}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b-[0.5px] border-hairline px-3 py-2">
-        <div className="min-w-0 flex-1 basis-36 text-[13px] font-semibold text-ink-primary [overflow-wrap:anywhere]">
+        <div className="min-w-0 flex-1 basis-36 text-compact font-semibold text-ink-primary [overflow-wrap:anywhere]">
           {gate.title}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1 text-[11.5px] tabular-nums text-ink-muted">
+        <div className="ml-auto flex shrink-0 items-center gap-1 text-detail tabular-nums text-ink-muted">
           <span aria-live="polite">{t.approvalRemaining(remaining)}</span>
           {remaining > 1 && (
             <>
@@ -126,12 +126,12 @@ export function ApprovalCard({
           )}
         </div>
       </div>
-      <div className="flex flex-col gap-1.5 px-3 py-2 text-[12px] text-ink-secondary [overflow-wrap:anywhere]">
+      <div className="flex flex-col gap-1.5 px-3 py-2 text-label text-ink-secondary [overflow-wrap:anywhere]">
         {description && description !== gate.title && (
           <p className="whitespace-pre-wrap">{description}</p>
         )}
         {context && (
-          <pre className="max-h-28 overflow-auto whitespace-pre-wrap font-mono text-[11.5px]">
+          <pre className="max-h-28 overflow-auto whitespace-pre-wrap font-mono text-detail">
             {context}
           </pre>
         )}

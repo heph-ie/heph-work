@@ -33,6 +33,7 @@ import type {
   PluginChangeResult,
   PluginInstallTarget,
 } from "../rpc-client.js"
+import { ArgvEditor } from "./ArgvEditor.js"
 import { requestDaemonRestart } from "./SettingsDaemonView.js"
 import { PluginKindBadge, SettingsDiscoverTab } from "./SettingsDiscoverTab.js"
 
@@ -129,7 +130,9 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
     setSelectedId(restart?.selectedPluginId ?? null)
   }, [initialTab, restart])
 
-  const [dirty, setDirty] = useState(false)
+  const [fieldsDirty, setFieldsDirty] = useState(false)
+  const [args, setArgs] = useState<string[]>([])
+  const dirty = fieldsDirty || args.length > 0
   const [adding, setAdding] = useState(false)
   const mutation = useKeyedMutation()
   const busy = mutation.isPending("mcp")
@@ -170,7 +173,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
     void mutate("mcp.upsert", {
       id: read("id"),
       command: read("command"),
-      args: read("args").split(/\s+/).filter(Boolean),
+      args,
       env,
     })
   }
@@ -234,6 +237,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
         })
         if ((await requestDaemonRestart(client, endpoint?.url)) !== false)
           return
+        if (key !== client.endpointGeneration) return
         clearRestart()
         setPluginError(t.manualRestart)
       } catch (error) {
@@ -407,7 +411,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
           value={tab}
         />
         {tab === "mcp" ? (
-          <span className="text-[12px] text-ink-muted">{t.restartToApply}</span>
+          <span className="text-label text-ink-muted">{t.restartToApply}</span>
         ) : null}
       </div>
 
@@ -438,7 +442,8 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                 data-testid="add-mcp-server-button"
                 disabled={busy}
                 onClick={() => {
-                  setDirty(false)
+                  setFieldsDirty(false)
+                  setArgs([])
                   setMcpError("")
                   setAdding(!adding)
                 }}
@@ -452,13 +457,13 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
             <form
               autoComplete="off"
               onChange={(event) =>
-                setDirty(
+                setFieldsDirty(
                   Array.from(new FormData(event.currentTarget).values()).some(
                     (value) => String(value).trim(),
                   ),
                 )
               }
-              className="grid gap-3 rounded-xl bg-surface p-4 text-[13px] shadow-hairline"
+              className="grid gap-3 rounded-xl bg-surface p-4 text-compact shadow-hairline"
               onKeyDownCapture={(e) => {
                 if (isImeCompositionKey(e)) {
                   e.stopPropagation()
@@ -473,17 +478,22 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
               {[
                 ["id", t.mcpServerId],
                 ["command", t.mcpServerCommand],
-                ["args", t.mcpServerArgs],
               ].map(([name, label]) => (
                 <Field key={name} label={label}>
                   <Input
                     className="mt-1 font-mono"
                     disabled={busy}
                     name={name}
-                    required={name !== "args"}
+                    required
                   />
                 </Field>
               ))}
+              <ArgvEditor
+                label={t.mcpServerArgs}
+                value={args}
+                onChange={setArgs}
+                disabled={busy}
+              />
               <Field label={t.mcpServerEnv}>
                 <Textarea
                   className="mt-1 font-mono"
@@ -604,7 +614,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
       {(tab === "plugins" || tab === "discover") &&
         (pendingRestartBanner ||
           hostPlugins?.some((plugin) => plugin.pendingRestart)) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-[13px] text-status-warn-fg">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-status-warn px-3 py-2 text-compact text-status-warn-fg">
             {t.pluginRestartBanner}
             <Button
               size="sm"
@@ -633,7 +643,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
         )}
       {activeError ? (
         <div
-          className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-[12px] text-status-fail-fg"
+          className="rounded-[var(--r-sm)] bg-status-fail px-3 py-2 text-label text-status-fail-fg"
           role="alert"
           data-testid="plugins-tab-error"
         >
@@ -663,7 +673,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
             >
               {tab === "plugins" ? (
                 hostPlugins === null ? (
-                  <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
+                  <div className="px-4 py-6 text-center text-compact text-ink-muted">
                     {t.loading}
                   </div>
                 ) : hostPlugins.length === 0 ? (
@@ -688,11 +698,11 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                         onClick={() => setSelectedId(plugin.id)}
                         type="button"
                       >
-                        <span className="min-w-24 flex-1 truncate text-[13px] font-medium text-ink-primary">
+                        <span className="min-w-24 flex-1 truncate text-compact font-medium text-ink-primary">
                           {pluginName(plugin)}
                         </span>
                         {plugin.version && (
-                          <span className="mx-2 mr-auto shrink-0 text-[11.5px] text-ink-muted">
+                          <span className="mx-2 mr-auto shrink-0 text-detail text-ink-muted">
                             {plugin.version}
                           </span>
                         )}
@@ -712,7 +722,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                 )
               ) : tab === "mcp" ? (
                 mcpServers === null ? (
-                  <div className="px-4 py-6 text-center text-[13px] text-ink-muted">
+                  <div className="px-4 py-6 text-center text-compact text-ink-muted">
                     {t.loading}
                   </div>
                 ) : mcpServers.length === 0 ? (
@@ -740,11 +750,11 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                           type="button"
                         >
                           <div className="min-w-0">
-                            <div className="truncate text-[13px] font-medium text-ink-primary">
+                            <div className="truncate text-compact font-medium text-ink-primary">
                               {server.id}
                             </div>
                           </div>
-                          <span className="shrink-0 font-mono text-[11px] text-ink-muted">
+                          <span className="shrink-0 font-mono text-caption text-ink-muted">
                             {server.workspaceId ?? "*"}
                           </span>
                         </button>
@@ -783,21 +793,21 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
               {tab === "plugins" && selectedPlugin ? (
                 <div className="flex flex-col gap-3">
                   <div className="break-words">
-                    <h3 className="text-[14px] font-semibold text-ink-primary">
+                    <h3 className="text-heading font-semibold text-ink-primary">
                       {selectedName}
                     </h3>
                     {selectedName !== selectedPlugin.id && (
-                      <div className="font-mono text-[11.5px] text-ink-muted">
+                      <div className="font-mono text-detail text-ink-muted">
                         {selectedPlugin.id}
                       </div>
                     )}
                   </div>
                   {description && (
-                    <p className="break-words text-[12.5px] leading-relaxed text-ink-secondary">
+                    <p className="break-words text-control leading-relaxed text-ink-secondary">
                       {description}
                     </p>
                   )}
-                  <dl className="space-y-2 border-t-[0.5px] border-hairline pt-3 text-[12px]">
+                  <dl className="space-y-2 border-t-[0.5px] border-hairline pt-3 text-label">
                     {[
                       [t.pluginVersionLabel, selectedPlugin.version],
                       [t.pluginSourceLabel, pluginSource(selectedPlugin)],
@@ -823,7 +833,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                     <div
                       data-testid="plugin-error-detail"
                       role="alert"
-                      className="space-y-1 whitespace-pre-wrap break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-[12px] text-status-fail-fg"
+                      className="space-y-1 whitespace-pre-wrap break-words rounded-[var(--r-sm)] bg-status-fail p-3 text-label text-status-fail-fg"
                     >
                       {selectedError && <div>{diagnostic(selectedError)}</div>}
                       {selectedClientError != null && (
@@ -887,7 +897,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                   {!selectedPlugin.bundled &&
                     !selectedPlugin.id.startsWith("@core/") && (
                       <>
-                        <div className="flex items-center justify-between text-[13px]">
+                        <div className="flex items-center justify-between text-compact">
                           {t.enabled}
                           <Switch
                             testId={`plugin-toggle-${selectedPlugin.id}`}
@@ -921,23 +931,23 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                 </div>
               ) : tab === "mcp" && selectedMcp ? (
                 <div className="flex flex-col gap-3">
-                  <div className="text-[13px] font-semibold text-ink-primary">
+                  <div className="text-compact font-semibold text-ink-primary">
                     {selectedMcp.id}
                   </div>
                   <div className="flex flex-col gap-1">
-                    <span className="text-[11px] text-ink-muted">
+                    <span className="text-caption text-ink-muted">
                       {t.commandLabel}
                     </span>
-                    <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-primary">
+                    <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-caption text-ink-primary">
                       {selectedMcp.command}
                     </code>
                   </div>
                   {selectedMcp.args && selectedMcp.args.length > 0 ? (
                     <div className="flex flex-col gap-1">
-                      <span className="text-[11px] text-ink-muted">
+                      <span className="text-caption text-ink-muted">
                         {t.commandArgsLabel}
                       </span>
-                      <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-[11px] text-ink-secondary">
+                      <code className="break-all rounded-[var(--r-sm)] bg-canvas px-2 py-1 font-mono text-caption text-ink-secondary">
                         {selectedMcp.args.join(" ")}
                       </code>
                     </div>
@@ -946,7 +956,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                     <div className="flex flex-wrap gap-1">
                       {selectedMcp.envKeys.map((key) => (
                         <code
-                          className="rounded bg-subtle px-1 text-[11px]"
+                          className="rounded bg-subtle px-1 text-caption"
                           key={key}
                         >
                           {key}
@@ -954,9 +964,9 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                       ))}
                     </div>
                   )}{" "}
-                  <div className="flex items-center justify-between text-[12px]">
+                  <div className="flex items-center justify-between text-label">
                     <span className="text-ink-muted">{t.scopeLabel}</span>
-                    <span className="font-mono text-[11px] text-ink-primary">
+                    <span className="font-mono text-caption text-ink-primary">
                       {selectedMcp.workspaceId ?? "*"}
                     </span>
                   </div>

@@ -89,7 +89,7 @@ export function MarkdownImage({
         type="button"
         aria-label={label}
         onClick={() => onOpenImage?.(src, alt)}
-        className="group block max-w-full cursor-zoom-in overflow-hidden rounded-[10px] border border-hairline bg-tray text-left transition-colors hover:border-border-strong"
+        className="group block max-w-full cursor-zoom-in overflow-hidden rounded-card border border-hairline bg-tray text-left transition-colors hover:border-border-strong"
       >
         <img
           src={src}
@@ -147,12 +147,12 @@ function workspaceLink(url: string) {
 function QuotedReferenceCard({ lines }: { lines: string[] }) {
   const [expanded, setExpanded] = useState(false)
   return (
-    <div className="my-2 overflow-hidden rounded-[10px] border border-hairline bg-subtle/70">
+    <div className="my-2 overflow-hidden rounded-card border border-hairline bg-subtle/70">
       <button
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((open) => !open)}
-        className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[12.5px] text-ink-secondary transition-colors hover:bg-hover"
+        className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-control text-ink-secondary transition-colors hover:bg-hover"
       >
         <FileText aria-hidden size={14} className="shrink-0 text-ink-muted" />
         <span className="min-w-0 flex-1 truncate font-medium">
@@ -165,7 +165,7 @@ function QuotedReferenceCard({ lines }: { lines: string[] }) {
         />
       </button>
       {expanded && (
-        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-hairline px-3 py-2.5 font-mono text-[12px] text-ink-secondary">
+        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-hairline px-3 py-2.5 font-mono text-label text-ink-secondary">
           {lines.slice(1).join("\n")}
         </div>
       )}
@@ -248,7 +248,7 @@ export function renderMarkdown(
         const tone = toneForAgent(matched.providerId)
         return (
           <span
-            className="inline-flex items-center gap-1 rounded-[5px] py-[1px] pl-1 pr-1.5 align-[-2px] text-[12px] font-medium"
+            className="inline-flex items-center gap-1 rounded-chip py-[1px] pl-1 pr-1.5 align-[-2px] text-label font-medium"
             data-mention-kind={matched.kind}
             data-provider-id={matched.providerId}
             key={key}

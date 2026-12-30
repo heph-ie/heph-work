@@ -56,10 +56,15 @@ function usageWindow(
     range === "all"
       ? undefined
       : today - (Number.parseInt(range, 10) - 1) * dayMs
-  function aggregate(from: number | undefined) {
+  function aggregate(dailySince?: number) {
     return ctx.rpc.dispatch("usage.aggregate", {
       ...(workspaceId ? { workspaceId } : {}),
-      ...(from === undefined ? {} : { sinceIso: new Date(from).toISOString() }),
+      ...(start === undefined
+        ? {}
+        : { sinceIso: new Date(start).toISOString() }),
+      ...(dailySince === undefined
+        ? {}
+        : { dailySinceIso: new Date(dailySince).toISOString() }),
     }) as Promise<UsageAggregateResult>
   }
   return { now, today, start, aggregate }
@@ -69,11 +74,9 @@ async function summary(ctx: HephHostContext, raw: unknown) {
   const args = query.parse(raw)
   const { range } = args
   const { now, today, start, aggregate } = usageWindow(ctx, args)
-  const result = await aggregate(start)
-  const history =
-    range === "7d" || range === "30d"
-      ? await aggregate(today - 83 * dayMs)
-      : result
+  const result = await aggregate(
+    range === "7d" || range === "30d" ? today - 83 * dayMs : undefined,
+  )
   const days = new Map(result.byDay.map((row) => [row.date, row]))
   const daily = []
   const first =
@@ -104,7 +107,7 @@ async function summary(ctx: HephHostContext, raw: unknown) {
       cacheHitRate: cacheHitRate(result.totals),
     },
     daily,
-    heatmap: buildHeatmapDays(history.byDay, 12, now),
+    heatmap: buildHeatmapDays(result.byDay, 12, now),
     byWorkspace: result.byWorkspace
       .map((row) => ({
         ...row,
@@ -132,8 +135,8 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       parseInput: toolQuery.parse,
       async handler({ range }, caller) {
         const workspaceId = z.string().min(1).parse(caller.workspaceId)
-        const { start, aggregate } = usageWindow(ctx, { range, workspaceId })
-        const result = await aggregate(start)
+        const { aggregate } = usageWindow(ctx, { range, workspaceId })
+        const result = await aggregate()
         const costs = rollUpCosts(result.costBuckets)
         const { turnCount, inputTokens, outputTokens, totalTokens } =
           result.totals

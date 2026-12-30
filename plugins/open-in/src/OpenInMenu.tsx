@@ -12,6 +12,11 @@ export interface ExternalApp {
   available: boolean
 }
 
+export interface DiscoveryState {
+  status: "loading" | "available" | "empty" | "failed"
+  apps: ExternalApp[]
+}
+
 export function openItems(
   ctx: HephClientContext,
   apps: ExternalApp[],
@@ -63,13 +68,16 @@ export function OpenInMenu({
 }: {
   ctx: HephClientContext
   inventory: {
-    getSnapshot: () => ExternalApp[]
+    getSnapshot: () => DiscoveryState
     subscribe: (listener: () => void) => () => void
     refresh: () => Promise<void>
   }
   target: FileActionTarget
 }) {
-  const apps = useSyncExternalStore(inventory.subscribe, inventory.getSnapshot)
+  const { apps, status } = useSyncExternalStore(
+    inventory.subscribe,
+    inventory.getSnapshot,
+  )
   const locale = useSyncExternalStore(
     ctx.workbench.subscribe,
     () => ctx.workbench.getSnapshot().locale,
@@ -86,6 +94,7 @@ export function OpenInMenu({
       <button
         type="button"
         onClick={inventory.refresh}
+        aria-busy={status === "loading"}
         className="heph-open-in"
         data-testid={target.testId}
         aria-label={label}

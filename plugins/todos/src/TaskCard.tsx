@@ -46,12 +46,13 @@ export function PriorityIcon({ priority }: { priority: WorkTodo["priority"] }) {
 }
 export function TaskCard({
   item,
-  view: { ctx, snapshot, t, pending },
+  view: { ctx, snapshot, t, isPending },
   act,
   list,
   onDragEnd,
   onDrag,
 }: TaskProps & { list: boolean; onDrag: () => void; onDragEnd: () => void }) {
+  const pending = isPending(item.id)
   const workspace =
     snapshot.workspaces.find((w) => w.id === item.workspaceId)?.name ??
     item.workspaceId

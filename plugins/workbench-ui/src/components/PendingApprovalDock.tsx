@@ -50,11 +50,11 @@ function DelegatedQuestionCard({ question }: { question: DelegatedQuestion }) {
       className="flex flex-col gap-1.5"
       data-testid={`delegated-question-card-${question.id}`}
     >
-      <div className="text-[12.5px] text-ink-primary [overflow-wrap:anywhere]">
+      <div className="text-control text-ink-primary [overflow-wrap:anywhere]">
         {question.question}
       </div>
       {error && (
-        <div className="text-[12px] text-status-fail-fg" role="alert">
+        <div className="text-label text-status-fail-fg" role="alert">
           {error}
         </div>
       )}
@@ -96,7 +96,7 @@ function DecisionSource({
   const { label: name, brandId } =
     agent?.identity ?? resolveAgentIdentity({ id: sourceId })
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-secondary">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-detail text-ink-secondary">
       {kind === "gate" && (
         <span className="font-medium text-status-warn-fg">{t.needsYou}</span>
       )}
@@ -283,7 +283,7 @@ export function PendingApprovalDock({
             : `${streamWidth === "full" ? 720 : Math.min(streamWidth, 720)}px`,
         }}
       >
-        <div className="mx-3 mb-1.5 flex max-h-[42vh] flex-col gap-2 overflow-y-auto rounded-[14px] bg-tray px-3 py-2.5 shadow-hairline [&>*]:shrink-0">
+        <div className="mx-3 mb-1.5 flex max-h-[42vh] flex-col gap-2 overflow-y-auto rounded-sheet bg-tray px-3 py-2.5 shadow-hairline [&>*]:shrink-0">
           {humanGates.length > 0 && (
             <FocusedApproval
               key={threadId}
@@ -298,7 +298,7 @@ export function PendingApprovalDock({
               aria-label={t.approvalQuestions}
               className="flex flex-col gap-1.5"
             >
-              <div className="flex flex-wrap items-baseline gap-x-2 text-[11.5px]">
+              <div className="flex flex-wrap items-baseline gap-x-2 text-detail">
                 <h3 className="font-medium text-ink-primary">
                   {t.approvalQuestions}
                 </h3>
@@ -314,7 +314,7 @@ export function PendingApprovalDock({
                 return (
                   <div
                     key={question.id}
-                    className="flex flex-col gap-1 rounded-[8px] bg-surface px-3 py-2 shadow-hairline"
+                    className="flex flex-col gap-1 rounded-md bg-surface px-3 py-2 shadow-hairline"
                   >
                     {task && (
                       <DecisionSource

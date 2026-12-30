@@ -47,7 +47,7 @@ function FileLink({
     <button
       type="button"
       title={tool.path}
-      className={`truncate cursor-pointer text-ink-secondary hover:text-ink-primary hover:underline ${label ? "font-mono" : "text-[11.5px]"}`}
+      className={`truncate cursor-pointer text-ink-secondary hover:text-ink-primary hover:underline ${label ? "font-mono" : "text-detail"}`}
       onClick={() => openFiles({ ...scope, workspaceId, filePath })}
     >
       {label ?? t.openFile}
@@ -83,7 +83,7 @@ export function ApprovalChip({
   )
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-1 text-[11px] ${receipt ? "rounded-full bg-subtle px-1.5" : "ml-auto"} ${color}`}
+      className={`inline-flex shrink-0 items-center gap-1 text-caption ${receipt ? "rounded-full bg-subtle px-1.5" : "ml-auto"} ${color}`}
       data-testid={`tool-approval-chip-${gate.id}`}
       title={`${providerText(gate.title)} · ${time}`}
     >
@@ -229,7 +229,7 @@ function ToolDetails({ tool }: { tool: ToolTraceSummary }) {
   const shell = tool.command && tool.icon === "terminal"
   if (!failed && tool.icon === "edit") {
     return tool.diff?.lines.length ? (
-      <pre className="ml-5 overflow-x-auto font-mono text-[11.5px]">
+      <pre className="ml-5 overflow-x-auto font-mono text-detail">
         {Array.from(tool.diff.lines.entries(), ([lineNumber, line]) => (
           <span
             key={lineNumber}
@@ -248,7 +248,7 @@ function ToolDetails({ tool }: { tool: ToolTraceSummary }) {
   const output =
     tool.resultDetail ?? (failed ? (tool.reason ?? tool.resultExcerpt) : null)
   return (
-    <div className="my-1 flex min-w-0 flex-col gap-1 text-[11.5px]">
+    <div className="my-1 flex min-w-0 flex-col gap-1 text-detail">
       {input && (
         <>
           <span className="text-ink-muted">
@@ -271,12 +271,12 @@ function ToolDetails({ tool }: { tool: ToolTraceSummary }) {
             {shell &&
               tool.outputLines !== undefined &&
               tool.outputChars !== undefined && (
-                <span className="rounded-[4px] bg-tray px-1 tabular-nums">
+                <span className="rounded-xs bg-tray px-1 tabular-nums">
                   {t.outputSize(tool.outputLines, tool.outputChars)}
                 </span>
               )}
           </span>
-          <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap break-all rounded-[6px] bg-tray p-2 font-mono shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
+          <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap break-all rounded-sm bg-tray p-2 font-mono shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
             {output}
           </pre>
         </>
@@ -396,7 +396,7 @@ export function ToolRow(props: RowProps) {
         {editing && worktreePath && (
           <button
             type="button"
-            className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-[11.5px] text-ink-muted hover:text-ink-primary"
+            className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-detail text-ink-muted hover:text-ink-primary"
             onClick={() => openDiff({ ...scope, worktreePath })}
           >
             {t.openDiff}

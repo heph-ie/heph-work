@@ -110,7 +110,7 @@ export function SheetHeader({
             {left}
             {!hideConnectBanner && unconfigured ? (
               <button
-                className="shrink-0 cursor-pointer rounded-[var(--r-sm)] bg-status-warn px-2 py-1 text-[12px] font-medium text-status-warn-fg"
+                className="shrink-0 cursor-pointer rounded-[var(--r-sm)] bg-status-warn px-2 py-1 text-label font-medium text-status-warn-fg"
                 data-testid="connect-banner"
                 onClick={() => navigate({ kind: "settings-daemon" })}
                 type="button"
@@ -119,7 +119,7 @@ export function SheetHeader({
               </button>
             ) : offline ? (
               <button
-                className="shrink-0 cursor-pointer rounded-[var(--r-sm)] bg-status-fail px-2 py-1 text-[12px] font-medium text-status-fail-fg"
+                className="shrink-0 cursor-pointer rounded-[var(--r-sm)] bg-status-fail px-2 py-1 text-label font-medium text-status-fail-fg"
                 data-testid="auth-retry"
                 onClick={() => client.retry()}
                 type="button"
@@ -129,7 +129,7 @@ export function SheetHeader({
             ) : null}
             <DaemonUpdateNotice />
             {daemon.missedEvents ? (
-              <span className="shrink-0 text-[11px] text-status-warn-fg">
+              <span className="shrink-0 text-caption text-status-warn-fg">
                 {t.missedEvents}
               </span>
             ) : null}
@@ -141,7 +141,7 @@ export function SheetHeader({
           <div className="flex shrink-0 items-center gap-2">
             {topbarPills.map((pill) => (
               <button
-                className={`inline-flex h-6 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-[12px] font-medium transition-colors ${
+                className={`inline-flex h-6 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-label font-medium transition-colors ${
                   pill.active
                     ? "bg-accent-soft text-accent-text"
                     : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
@@ -156,7 +156,7 @@ export function SheetHeader({
             ))}
             {mainViews.map((view) => (
               <button
-                className="inline-flex h-6 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-[12px] font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
+                className="inline-flex h-6 cursor-pointer items-center rounded-[var(--r-sm)] px-2 text-label font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink-primary"
                 data-testid={`main-view-${view.id}`}
                 key={view.id}
                 onClick={() => mainViewStore.set(() => view.id)}
@@ -177,7 +177,7 @@ export function SheetHeader({
                 <Clock aria-hidden size={16} />
                 <span
                   aria-hidden
-                  className="absolute -right-1 top-0 rounded-full bg-status-warn px-1 text-[10px] font-medium text-status-warn-fg tabular-nums"
+                  className="absolute -right-1 top-0 rounded-full bg-status-warn px-1 text-micro font-medium text-status-warn-fg tabular-nums"
                 >
                   {pendingGates.length}
                 </span>

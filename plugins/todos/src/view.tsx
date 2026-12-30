@@ -9,6 +9,15 @@ import {
 import { useSyncExternalStore } from "react"
 
 type Translate = ReturnType<typeof createTranslator>
+class TaskMutationError extends Error {
+  constructor(
+    readonly taskId: string,
+    cause: unknown,
+  ) {
+    super(String(cause), { cause })
+  }
+}
+
 export function useView(ctx: HephClientContext, refresh: () => void) {
   const snapshot = useSyncExternalStore(
     ctx.workbench.subscribe,
@@ -16,25 +25,30 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
   )
   const t = createTranslator(snapshot.locale)
   const mutation = useKeyedMutation()
-  const pending = mutation.isPending("board")
-  const error = mutation.error === undefined ? "" : String(mutation.error)
+  const failure =
+    mutation.error instanceof TaskMutationError ? mutation.error : undefined
   async function mutate(
+    taskId: string,
     method: string,
     params: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
   ) {
     const saved = await mutation
-      .run("board", async () => {
-        await ctx.rpc.call(
-          method,
-          typeof params === "function" ? await params() : params,
-        )
-        return true
+      .run(taskId, async () => {
+        try {
+          await ctx.rpc.call(
+            method,
+            typeof params === "function" ? await params() : params,
+          )
+          return true
+        } catch (cause) {
+          throw new TaskMutationError(taskId, cause)
+        }
       })
       .catch(() => false)
     if (saved) refresh()
     return saved
   }
-  return { ctx, snapshot, t, pending, mutate, error }
+  return { ctx, snapshot, t, isPending: mutation.isPending, mutate, failure }
 }
 
 export type CreateDraft = Partial<
