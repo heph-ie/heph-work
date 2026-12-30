@@ -1,5 +1,6 @@
 import { diffLines, parsePatch } from "diff"
 import { providerText } from "./provider-text.js"
+import { secretMask } from "./secret-mask.js"
 
 export interface ToolDiff {
   added: number
@@ -90,4 +91,14 @@ export function editDiff(
   ) {
     return { added: additions, removed: deletions, lines: [] }
   }
+}
+
+export function relativePath(value: string | undefined, root?: string) {
+  if (!value || value.includes(secretMask)) return
+  let path = value.replaceAll("\\", "/")
+  const base = root?.replaceAll("\\", "/").replace(/\/+$/, "")
+  if (base && path.startsWith(`${base}/`)) path = path.slice(base.length + 1)
+  if (/^(?:\/|[a-z][\w+.-]*:)/i.test(path) || path.split("/").includes(".."))
+    return
+  return path.replace(/^\.\//, "")
 }

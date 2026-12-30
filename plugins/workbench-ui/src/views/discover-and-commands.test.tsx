@@ -1050,7 +1050,7 @@ const builtinDiff = {
   },
 }
 
-it("restores a custom inspector and falls back by order then registration after disposal", async () => {
+it("restores a custom inspector and falls back to Overview after disposal", async () => {
   const { ctx } = renderShell()
   await act(async () => {
     ctx.ui.register("inspectorTab", builtinDiff)
@@ -1080,6 +1080,7 @@ it("restores a custom inspector and falls back by order then registration after 
   })
   const toggle = screen.getByTestId("inspector-toggle-button")
   fireEvent.click(toggle)
+  fireEvent.click(screen.getByTestId("inspector-rail-alpha"))
   expect(ctx.inspector.getState()?.tabId).toBe("ext/a")
   act(() => ctx.inspector.openTab("gamma"))
   fireEvent.click(toggle)
@@ -1091,16 +1092,25 @@ it("restores a custom inspector and falls back by order then registration after 
     await fiber.dispose()
   })
   fireEvent.click(toggle)
-  expect(ctx.inspector.getState()?.tabId).toBe("ext/a")
+  expect(
+    screen.getByTestId("inspector-rail-overview").getAttribute("aria-selected"),
+  ).toBe("true")
 })
 
-it("opens Changes before Files from the toggle and passes thread context on rail clicks", async () => {
+it("opens Overview before Changes and Files and passes thread context on rail clicks", async () => {
   const { ctx } = renderShell()
   await act(async () => {
     ctx.ui.register("inspectorTab", builtinDiff)
     ctx.ui.register("inspectorTab", builtinFiles)
   })
   fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+  const overview = screen.getByTestId("inspector-rail-overview")
+  expect(overview.getAttribute("aria-selected")).toBe("true")
+  expect(overview.previousElementSibling).toBeNull()
+  expect(overview.nextElementSibling).toBe(
+    screen.getByTestId("inspector-rail-diff"),
+  )
+  fireEvent.click(screen.getByTestId("inspector-rail-diff"))
   expect(ctx.inspector.getState()?.tabId).toBe(builtinDiff.id)
   const diff = screen.getByTestId("inspector-rail-diff")
   const files = screen.getByTestId("inspector-rail-files")
@@ -1143,6 +1153,7 @@ it("shows one Changes tab and restores the builtin with the same params on exten
     ctx.ui.register("inspectorTab", builtinFiles)
   })
   fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+  fireEvent.click(screen.getByTestId("inspector-rail-diff"))
   const fiber = ctx.plugin((sub) => {
     sub.ui.register("inspectorTab", {
       kind: "diff",
@@ -1194,11 +1205,12 @@ it("shows one Changes tab and restores the builtin with the same params on exten
 
 it("opens Files without a registered Changes tab", () => {
   const { ctx } = renderShell()
-  expect(screen.queryByTestId("inspector-toggle-button")).toBeNull()
+  expect(screen.getByTestId("inspector-toggle-button")).toBeTruthy()
   act(() => {
     ctx.ui.register("inspectorTab", builtinFiles)
   })
   fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+  fireEvent.click(screen.getByTestId("inspector-rail-files"))
   screen.getByText("Files plugin: root")
   expect(
     within(screen.getByTestId("resizable-inspector")).queryByRole("heading", {

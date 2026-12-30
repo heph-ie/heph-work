@@ -55,24 +55,7 @@ function useElapsedSeconds(startedAt: string | undefined, paused: boolean) {
 }
 
 export function ThinkingState(props: ThinkingStateProps) {
-  const immediate = Boolean(
-    props.paused || props.activeStep?.trim() || props.onToggle,
-  )
-  // Delay only the initial empty frame. Gaps between steps stay visible.
-  const [visible, setVisible] = useState(immediate)
-  useEffect(() => {
-    if (visible) return
-    if (immediate) {
-      setVisible(true)
-      return
-    }
-    const timer = setTimeout(() => setVisible(true), 200)
-    return () => clearTimeout(timer)
-  }, [immediate, visible])
-
-  return visible || immediate ? (
-    <ThinkingHeader key={props.startedAt} {...props} />
-  ) : null
+  return <ThinkingHeader key={props.startedAt} {...props} />
 }
 
 function ThinkingHeader({
@@ -143,7 +126,7 @@ function ThinkingHeader({
 
   return (
     <div
-      className="flex min-h-6 flex-col gap-1 py-0.5"
+      className="flex min-h-6 flex-col gap-1 py-0.5 motion-safe:transition-opacity motion-safe:duration-150 motion-safe:starting:opacity-0"
       data-testid="thinking-state"
     >
       {onToggle ? (

@@ -113,6 +113,15 @@ function indexBy<T>(
 function createTurnEventStore() {
   const source = createStore<readonly TurnEvent[]>(EMPTY_ENTITIES)
   const turnEventsByTurnId = indexBy(source, (event) => event.turnId)
+  // Text and thinking deltas don't change the inspector outline.
+  const overviewEventsByTurnId = indexBy(source, (event) =>
+    event.kind === "tool_call" ||
+    event.kind === "tool_result" ||
+    event.kind === "plan_step" ||
+    event.kind === "diff"
+      ? event.turnId
+      : undefined,
+  )
   const providerEventsByThreadId = indexBy(
     source,
     (event) => providerForEvent(event)?.parentThreadId,
@@ -141,6 +150,7 @@ function createTurnEventStore() {
       const next = Object.freeze([...previous, event])
       positions.set(event.id, previous.length)
       turnEventsByTurnId.append(previous, next, event)
+      overviewEventsByTurnId.append(previous, next, event)
       providerEventsByThreadId.append(previous, next, event)
       return next
     })
@@ -148,6 +158,7 @@ function createTurnEventStore() {
   return {
     turnEvent,
     turnEventsByTurnId,
+    overviewEventsByTurnId,
     providerEventsByThreadId,
     appendTurnEvent,
   }
@@ -257,6 +268,7 @@ export interface WorkbenchStores {
   messagesByThreadId: TimelineIndex<Message>
   turnsByThreadId: TimelineIndex<Turn>
   turnEventsByTurnId: TimelineIndex<TurnEvent>
+  overviewEventsByTurnId: TimelineIndex<TurnEvent>
   providerEventsByThreadId: TimelineIndex<TurnEvent>
   /** Explicit segment choices survive row windowing and inspector switches. */
   workLogDisclosure: Map<string, boolean>
@@ -300,6 +312,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   const {
     turnEvent,
     turnEventsByTurnId,
+    overviewEventsByTurnId,
     providerEventsByThreadId,
     appendTurnEvent,
   } = createTurnEventStore()
@@ -713,6 +726,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     messagesByThreadId: indexBy(message, (m) => m.threadId),
     turnsByThreadId: indexBy(turn, (t) => t.threadId),
     turnEventsByTurnId,
+    overviewEventsByTurnId,
     providerEventsByThreadId,
     workLogDisclosure,
     commandResult,

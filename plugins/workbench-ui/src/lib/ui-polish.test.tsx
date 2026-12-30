@@ -122,7 +122,7 @@ it.each([true, false])(
   },
 )
 
-it("preserves the first visible message offset during reflow", () => {
+it("leaves reflow compensation to native scroll anchoring while detached", () => {
   const { host, resize, reflow } = renderStream()
   const message = host.querySelector('[data-entry-key="msg"]') as HTMLElement
   let position = 150
@@ -131,10 +131,10 @@ it("preserves the first visible message offset during reflow", () => {
   fireEvent.wheel(host, { deltaY: -120 })
   host.scrollTop = 200
   fireEvent.scroll(host)
-  expect(screen.getByTestId("jump-to-bottom")).toBeTruthy()
+  expect(host.scrollTop).toBe(200)
   reflow()
   position += 100
   resize()
-  expect(host.scrollTop).toBe(300)
-  expect(message.getBoundingClientRect().top).toBe(-50)
+  expect(host.scrollTop).toBe(200)
+  expect(message.getBoundingClientRect().top).toBe(50)
 })

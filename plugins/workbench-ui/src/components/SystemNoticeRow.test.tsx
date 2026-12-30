@@ -86,7 +86,6 @@ it.each(["en", "zh-CN"] as const)(
       t.forkedBranch("Review"),
       t.mergedBranch("Review"),
       "Tests passed",
-      t.approved,
       t.handoffContext,
       "v3",
       "Findings",
@@ -95,6 +94,12 @@ it.each(["en", "zh-CN"] as const)(
       t.done,
     ])
       expect(container.textContent).toContain(value)
+    expect(container.textContent).not.toContain(t.approved)
+    expect(screen.queryByTestId("gate-resolved-notice")).toBeNull()
+    expect(
+      container.querySelector('[class*="before:"], [class*="after:"]'),
+    ).toBeNull()
+    expect(container.querySelectorAll('[class*="border-t-"]')).toHaveLength(3)
     const buttons = screen.getAllByRole("button")
     expect(buttons).toHaveLength(5)
     for (const button of buttons) {

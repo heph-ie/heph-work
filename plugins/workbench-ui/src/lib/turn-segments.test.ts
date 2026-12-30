@@ -1,4 +1,4 @@
-import type { DecisionGate, TurnEvent } from "@heph/protocol"
+import type { TurnEvent } from "@heph/protocol"
 import { expect, it } from "vitest"
 import { summarizeToolTrace } from "./turn-event-format.js"
 import {
@@ -155,13 +155,14 @@ it.each([
   { title: "mcp__heph-collab__ask_parent" },
   { title: "heph-collab · context_handoff" },
   { title: "fork_thread" },
-])("isolates mutations, questions and failed calls %o", (payload) => {
-  expect(toolIds([read(1), read(2, payload), read(3)])).toEqual([
-    ["1"],
-    ["2"],
-    ["3"],
-  ])
-})
+])(
+  "keeps one activity for mutations, questions and failed calls %o",
+  (payload) => {
+    expect(toolIds([read(1), read(2, payload), read(3)])).toEqual([
+      ["1", "2", "3"],
+    ])
+  },
+)
 
 it("keeps provider subagents, plugin cards, and compaction out of read groups", () => {
   const provider = {
@@ -225,39 +226,21 @@ it("keeps real handoff, fork and speaker boundaries even for adjacent reads", ()
   ).toEqual([["1"], ["2"], ["3", "4"], ["5"]])
 })
 
-it.each(["permission", "question"] as const)(
-  "cuts across a %s gate and merges late ACP updates once",
-  (kind) => {
-    const gate: DecisionGate = {
-      id: "gate",
-      kind,
-      status: "resolved",
-      title: "Review",
-      workspaceId: "ws",
-      threadId: "th",
-      turnId: "turn",
-      createdAt: read(3).createdAt,
-      resolvedAt: read(5).createdAt,
-      payload: { request: { raw: { toolCall: { toolCallId: "2" } } } },
-    }
-    const segments = projectTurnSegments(
-      [
-        read(1),
-        read(2, { status: "pending" }),
-        read(3),
-        read(4, { toolCallId: "2", status: "completed" }),
-        read(5),
-      ],
-      { gates: [gate] },
-    )
-    expect(segments).toMatchObject([
-      { tools: [{ id: "1" }] },
-      { tools: [{ id: "2", status: "completed" }] },
-      { tools: [{ id: "3" }] },
-      { tools: [{ id: "5" }], isTail: true },
-    ])
-  },
-)
+it("keeps late ACP updates in their original activity across diff events", () => {
+  const segments = projectTurnSegments([
+    read(1),
+    read(2, { status: "pending" }),
+    event(3, "diff", { path: "a.ts" }),
+    read(4, { toolCallId: "2", status: "completed" }),
+    read(5),
+  ])
+  expect(segments).toMatchObject([
+    {
+      tools: [{ id: "1" }, { id: "2", status: "completed" }, { id: "5" }],
+      isTail: true,
+    },
+  ])
+})
 
 it("groups adjacent completed fetches but leaves running and blocked ones visible", () => {
   const segments = projectTurnSegments([

@@ -210,6 +210,7 @@ export function ChatComposer({
   draftMode = false,
   draftAccessLocked,
   onSubmitDraft,
+  onSend,
   draftFooterSlot,
   draftProviderId,
   draftCandidateKey,
@@ -226,6 +227,7 @@ export function ChatComposer({
   workspacePath?: string
   draftMode?: boolean
   draftAccessLocked?: AccessLevel
+  onSend?: () => void
   onSubmitDraft?: (payload: DraftSubmitPayload) => Promise<void>
   draftFooterSlot?: ReactNode
   draftProviderId?: string
@@ -661,6 +663,7 @@ export function ChatComposer({
       if (contexts.length)
         setContexts((current) => current.filter((c) => !contexts.includes(c)))
       if (!draftMode) {
+        onSend?.()
         resetNote()
         const receipt = await client.call<{
           outcome: string

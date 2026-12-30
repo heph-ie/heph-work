@@ -102,6 +102,22 @@ function sortedChannelThreads(
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 }
 
+export function channelThreadSelection(
+  threads: readonly Thread[],
+  channelId: string,
+  threadId: string,
+) {
+  const channelThreads = sortedChannelThreads(threads, channelId)
+  const visibleChannelThreads = channelThreads.filter(
+    (candidate) => !isSubagentThread(candidate),
+  )
+  const thread =
+    channelThreads.find((candidate) => candidate.id === threadId) ??
+    visibleChannelThreads.at(-1) ??
+    channelThreads.at(-1)
+  return { channelThreads, visibleChannelThreads, thread }
+}
+
 export function latestThreadId(
   threads: readonly Thread[],
   channelId: string,

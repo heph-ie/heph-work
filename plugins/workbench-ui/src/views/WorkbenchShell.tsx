@@ -192,6 +192,7 @@ function ShellContent() {
   const [renderedInspector, setRenderedInspector] = useState(currentInspector)
   const inspectorOpen = currentInspector !== null
   const [inspectorSettled, setInspectorSettled] = useState(inspectorOpen)
+  const scrollRef = useRef<{ scrollToEntry(id: string): void }>(null)
   const inspectorSlotRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (currentInspector) setRenderedInspector(currentInspector)
@@ -749,6 +750,7 @@ function ShellContent() {
               />
             ) : route?.kind === "channel" ? (
               <ChannelThreadView
+                scrollRef={scrollRef}
                 channelId={route.channelId}
                 onOpenCreateThread={(workspaceId) =>
                   navigate({ kind: "start", workspaceId })
@@ -814,6 +816,7 @@ function ShellContent() {
         >
           {activeInspector !== null ? (
             <ResizableInspector
+              onJump={(id) => scrollRef.current?.scrollToEntry(id)}
               inspector={activeInspector.inspector}
               pluginInspector={activeInspector.pluginInspector}
               onClose={() => setInspector(null)}

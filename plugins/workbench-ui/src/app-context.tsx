@@ -484,6 +484,7 @@ export function AppProvider({
   const setInspector = useCallback(
     (next: InspectorState) => {
       ui?.inspector.close()
+      if (next) setLastInspectorKind(next.kind)
       setInspectorState(next)
     },
     [ui],

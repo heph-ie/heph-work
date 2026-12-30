@@ -32,6 +32,7 @@ import {
   ResizableInspector,
 } from "./components/ResizableInspector.js"
 import { RightEdgeChrome } from "./components/RightEdgeChrome.js"
+import { StreamViewport } from "./components/StreamViewport.js"
 import { TurnStream } from "./components/TurnStream.js"
 import { hydrateStores } from "./hydration.js"
 import { en } from "./i18n/en.js"
@@ -2116,6 +2117,7 @@ describe("workbench UI regressions & interactions", () => {
     expect(shell.container.textContent).not.toContain("dm-codex")
     expect(shell.container.textContent).toContain("codex")
     fireEvent.click(screen.getByTestId("inspector-toggle-button"))
+    fireEvent.click(screen.getByTestId("inspector-rail-diff"))
     expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
     expect(screen.getByTestId("diff-drawer")).toBeTruthy()
     fireEvent.click(screen.getByTestId("inspector-close"))
@@ -3298,7 +3300,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
   afterEach(() => {
     window.localStorage.clear()
   })
-  it("summarizes gate resolutions", () => {
+  it("keeps gate resolutions in the ledger without stream notices", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withWorktree: true })
     const uuid = "01234567-89ab-cdef-0123-456789abcdef"
@@ -3324,9 +3326,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
     renderApp(stores, mockClient(), <WorkbenchShell />)
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
-    const permission = screen.getByTestId("gate-resolved-notice")
-    expect(permission.textContent).toContain(en.permissionNotice)
-    expect(permission.textContent).toContain(en.approved)
+    expect(screen.queryByTestId("gate-resolved-notice")).toBeNull()
     act(() =>
       stores.applyEnvelope(
         envelope("message.appended", {
@@ -3349,10 +3349,12 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
         }),
       ),
     )
-    const notices = screen.getAllByTestId("gate-resolved-notice")
-    expect(notices).toHaveLength(2)
-    expect(notices[1].textContent).toContain(en.questionNotice)
-    expect(notices[1].textContent).toContain(en.answered)
+    expect(screen.queryByTestId("gate-resolved-notice")).toBeNull()
+    expect(
+      stores.message
+        .getSnapshot()
+        .filter((m) => m.authorType === "gate_resolution"),
+    ).toHaveLength(2)
     expect(document.body.textContent).not.toContain("private")
     expect(document.body.textContent).not.toContain(uuid)
     expect(document.body.textContent).not.toContain('"outcome"')
@@ -3408,6 +3410,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
     fireEvent.click(screen.getByTestId("inspector-toggle-button"))
 
+    fireEvent.click(screen.getByTestId("inspector-rail-diff"))
     // Single unified close button and vertical icon rail; Terminal lives in bottom drawer.
     expect(screen.getAllByTestId("inspector-close")).toHaveLength(1)
     expect(screen.queryByRole("tab", { name: "Terminal" })).toBeNull()
@@ -3559,7 +3562,7 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
   })
 
-  it("separates read duration from edits, keeps Stopped on cancelled turns, and opens Diff from artifact chips", async () => {
+  it("keeps edits visible alongside collapsed reads, shows Stopped, and removes inline diff chips", async () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel", withWorktree: true })
     stores.turn.set(() => [
@@ -3646,27 +3649,79 @@ describe("Task 7: ResizableInspector, and upgraded TurnStream", () => {
     )
     fireEvent.click(screen.getByTestId("nav-channel-ch_1"))
 
-    const traces = screen.getAllByTestId("tool-trace-turn_done")
-    expect(traces).toHaveLength(2)
-    expect(
-      within(traces[0]).getByRole("button", { expanded: false }),
-    ).toBeTruthy()
-    expect(traces[0].textContent).toContain("Ran 1 tool · 900ms")
-    expect(traces[1].textContent).toContain("b.ts")
+    const trace = screen.getByTestId("tool-trace-turn_done")
+    expect(within(trace).getByRole("button", { expanded: false })).toBeTruthy()
+    expect(trace.textContent).toContain("Ran 1 tool")
+    expect(trace.textContent).toContain("b.ts")
 
     // Cancelled turn must stay unclaimed and show Stopped (not fuzzy-claimed).
     expect(screen.getByTestId("turn-turn_cancelled").textContent).toContain(
       "Stopped",
     )
 
-    // Clicking diff artifact chip opens ResizableInspector on Diff tab.
-    fireEvent.click(screen.getByTestId("artifact-chip-diff-t_d1"))
-    expect(screen.getByTestId("diff-drawer")).toBeTruthy()
-    expect(screen.getByTestId("resizable-inspector")).toBeTruthy()
-    expect(ui.inspector.getState()?.params).toMatchObject({
-      worktreePath: "/tmp/home/worktrees/demo-0123456789ab/wt_1",
-      threadId: "th_1",
+    expect(screen.queryByTestId("artifact-chip-diff-t_d1")).toBeNull()
+  })
+
+  it("isolates the ChannelThreadView viewport and jump commands across switches", () => {
+    const stores = createWorkbenchStores()
+    seedStores(stores, { channelKind: "dm" })
+    stores.thread.set((rows) => [
+      ...rows,
+      { id: "other", workspaceId: "ws_1", channelId: "ch_1", createdAt: NOW },
+    ])
+    stores.message.set(() =>
+      ["th_1", "other"].map((threadId) => ({
+        threadId,
+        id: `query-${threadId}`,
+        sequence: 1,
+        authorType: "human",
+        authorLabel: "User",
+        body: threadId,
+        hopCount: 0,
+        createdAt: NOW,
+      })),
+    )
+    const client = mockClient()
+    const scrollRef: { current: { scrollToEntry(id: string): void } | null } = {
+      current: null,
+    }
+    const view = (id: string) => (
+      <AppProvider client={client} stores={stores}>
+        <ChannelThreadView
+          channelId="ch_1"
+          threadId={id}
+          scrollRef={scrollRef}
+        />
+      </AppProvider>
+    )
+    const { rerender } = render(view("th_1"))
+    const first = screen.getByTestId("stream-viewport")
+    const scrollBy = vi.fn()
+    first.scrollBy = scrollBy
+    Object.defineProperties(first, {
+      clientHeight: { value: 300 },
+      scrollHeight: { value: 600 },
     })
+    first.scrollTop = 300
+    fireEvent.keyDown(screen.getByTestId("thread-more-menu"), { key: "PageUp" })
+    expect(scrollBy).toHaveBeenCalledWith({ top: -300 })
+    act(() => scrollRef.current?.scrollToEntry("query-th_1"))
+    expect(
+      first
+        .querySelector('[data-highlighted="true"]')
+        ?.getAttribute("data-entry-key"),
+    ).toBe("query-th_1")
+    rerender(view("other"))
+    const second = screen.getByTestId("stream-viewport")
+    expect(second).not.toBe(first)
+    expect(second.scrollTop).toBe(0)
+    expect(second.querySelector('[data-highlighted="true"]')).toBeNull()
+    act(() => scrollRef.current?.scrollToEntry("query-other"))
+    expect(
+      second
+        .querySelector('[data-highlighted="true"]')
+        ?.getAttribute("data-entry-key"),
+    ).toBe("query-other")
   })
 
   it("honors explicit threadId prop in ChannelThreadView and wires context fields to Inspector", () => {
@@ -6272,7 +6327,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
     ["allow_once", "reject_once"],
     ["allow_always", "reject_always"],
   ])(
-    "keeps matched and unmatched permission decisions inside the expanded tool trace (%s, %s)",
+    "shows matched and unmatched permission decisions without opening a disclosure (%s, %s)",
     (allow, reject) => {
       const stores = createWorkbenchStores()
       seedStores(stores, { channelKind: "channel", withToolTrace: true })
@@ -6317,7 +6372,6 @@ describe("Subagent delegation UI (Wave 3B)", () => {
         />,
       )
       const trace = within(screen.getByTestId("tool-trace-turn_1"))
-      fireEvent.click(trace.getByRole("button"))
       const row = within(trace.getByTestId("tool-trace-item-tc_read"))
       expect(
         row.getByTestId("tool-approval-chip-g_main").textContent,
@@ -7038,7 +7092,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
 
   it.each([false, true])(
     "does not hijack scroll on streaming updates after user scrolls up (compact=%s)",
-    (compact) => {
+    async (compact) => {
       const stores = createWorkbenchStores()
       seedStores(stores, { channelKind: "channel" })
       stores.turn.set(() => [
@@ -7057,15 +7111,19 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       const { container } = renderApp(
         stores,
         mockClient(),
-        <div
-          className="min-h-0 flex-1 overflow-y-auto"
-          data-testid="scroll-host"
-        >
-          <TurnStream compact={compact} gates={[]} threadId="th_1" />
-        </div>,
+        <StreamViewport>
+          {(overlay) => (
+            <TurnStream
+              jumpTarget={overlay}
+              compact={compact}
+              gates={[]}
+              threadId="th_1"
+            />
+          )}
+        </StreamViewport>,
       )
       const host = container.querySelector(
-        '[data-testid="scroll-host"]',
+        '[data-testid="stream-viewport"]',
       ) as HTMLDivElement
       let currentScrollTop = 1000
       Object.defineProperty(host, "scrollHeight", {
@@ -7092,7 +7150,8 @@ describe("Subagent delegation UI (Wave 3B)", () => {
       currentScrollTop = 200
       fireEvent.scroll(host)
 
-      expect(screen.getByTestId("jump-to-bottom")).toBeTruthy()
+      const jump = await screen.findByTestId("jump-to-bottom")
+      expect(host.contains(jump)).toBe(false)
 
       // Streaming turn events arrive: viewport must NOT be yanked back to bottom.
       act(() => {
@@ -7113,11 +7172,11 @@ describe("Subagent delegation UI (Wave 3B)", () => {
 
       // Clicking "Jump to bottom" re-attaches and scrolls down.
       fireEvent.click(screen.getByTestId("jump-to-bottom"))
-      expect(currentScrollTop).toBe(1500)
+      expect(currentScrollTop).toBe(1000)
       expect(screen.queryByTestId("jump-to-bottom")).toBeNull()
 
       // Subsequent streaming update follows bottom again.
-      currentScrollTop = 1480
+      currentScrollTop = 998
       act(() => {
         stores.applyEnvelope(
           envelope("turn_event.appended", {
@@ -7132,7 +7191,7 @@ describe("Subagent delegation UI (Wave 3B)", () => {
           }),
         )
       })
-      expect(currentScrollTop).toBe(1500)
+      expect(currentScrollTop).toBe(1000)
     },
   )
 

@@ -7,24 +7,22 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
-import {
-  formatErrorMessage,
-  Dialog as Modal,
-  SurfaceCard,
-  Tooltip,
-} from "@heph/ui"
-import { ArrowDown, Coins, GitFork, RotateCcw } from "lucide-react"
+import { SurfaceCard, Tooltip } from "@heph/ui"
+import { ArrowDown, Coins, GitFork, Info } from "lucide-react"
 import {
   Component,
-  Fragment,
   memo,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react"
+import { createPortal } from "react-dom"
 import {
   STREAM_WIDTH_DEFAULT,
   STREAM_WIDTH_MAX,
@@ -42,15 +40,13 @@ import {
 import { formatClockTime } from "../lib/preferences.js"
 import { upsertEntity } from "../lib/project-helpers.js"
 import { providerText } from "../lib/provider-text.js"
-import { asRecord, firstNonEmpty } from "../lib/record.js"
 import { projectTimeline, type StreamEntry } from "../lib/stream-entries.js"
 import { type StreamBlock, streamSpacing } from "../lib/stream-spacing.js"
 import { projectTurnSegments } from "../lib/turn-segments.js"
 import { type AgentLabel, useAgentLabels } from "../lib/useAgentLabels.js"
 import { useProviderSubagents } from "../lib/useProviderSubagents.js"
-import { useStreamScroll } from "../lib/useStreamScroll.js"
+import { type StreamCommands, useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
 import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { type MessageCard, readIndexedGroup } from "../stores.js"
@@ -87,240 +83,6 @@ function statusOfTurn(turn: Turn | undefined): StatusKind | null {
     default:
       return "idle"
   }
-}
-
-interface DiffChipItem {
-  id: string
-  label: string
-  isDiff: boolean
-  checkpointId?: string
-}
-
-function artifactChip(artifact: ArtifactRef): DiffChipItem {
-  const lowerKind = artifact.kind.toLowerCase()
-  return {
-    id: `artifact-${artifact.id}`,
-    label: artifact.label,
-    isDiff: lowerKind.includes("diff") || lowerKind.includes("patch"),
-    // The worktree plugin stores the checkpoint ID in the label and the SHA in the URI.
-    checkpointId:
-      artifact.kind === "git-checkpoint"
-        ? firstNonEmpty(
-            asRecord(artifact.metadata).checkpointId,
-            artifact.label,
-          )
-        : undefined,
-  }
-}
-
-function collectTurnChips(
-  events: readonly TurnEvent[],
-  artifacts: readonly ArtifactRef[],
-  message: Message | undefined,
-  turn: Turn | undefined,
-  fallbackDiffLabel: string,
-): DiffChipItem[] {
-  const chips: DiffChipItem[] = []
-  const seen = new Set<string>()
-  const referencedIds = new Set<string>([
-    ...(message?.artifactIds ?? []),
-    ...(turn?.artifactIds ?? []),
-  ])
-
-  for (const artifact of artifacts) {
-    const matches =
-      referencedIds.has(artifact.id) ||
-      (turn !== undefined && artifact.turnId === turn.id)
-    if (!matches || seen.has(`artifact:${artifact.id}`)) {
-      continue
-    }
-    seen.add(`artifact:${artifact.id}`)
-    chips.push(artifactChip(artifact))
-  }
-
-  for (const event of events) {
-    if (event.kind !== "diff") {
-      continue
-    }
-    const payload =
-      event.payload && typeof event.payload === "object"
-        ? (event.payload as { path?: unknown; file?: unknown })
-        : undefined
-    const label =
-      typeof payload?.path === "string"
-        ? payload.path
-        : typeof payload?.file === "string"
-          ? payload.file
-          : fallbackDiffLabel
-    const dedupeKey = `diff:${label}`
-    if (seen.has(dedupeKey)) {
-      continue
-    }
-    seen.add(dedupeKey)
-    chips.push({
-      id: `diff-${event.id}`,
-      label,
-      isDiff: true,
-    })
-  }
-
-  return chips
-}
-
-function CheckpointRevert({
-  worktreePath,
-  checkpointId,
-}: {
-  worktreePath: string
-  checkpointId: string
-}) {
-  const { client, toast, t } = useApp()
-  const git = t.gitDelivery
-  const [open, setOpen] = useState(false)
-  const [pending, setPending] = useState(false)
-
-  async function revert() {
-    setPending(true)
-    try {
-      const { safetyCheckpointId } = await client.worktreeRevertCheckpoint({
-        worktreePath,
-        checkpointId,
-      })
-      toast.show({
-        tone: "done",
-        title: git.revertedWithSafety(safetyCheckpointId),
-      })
-      setOpen(false)
-    } catch (error) {
-      toast.show({
-        tone: "fail",
-        title: git.revertCheckpoint,
-        description: formatErrorMessage(error),
-      })
-    } finally {
-      setPending(false)
-    }
-  }
-
-  return (
-    <>
-      <Button
-        aria-label={git.revertCheckpoint}
-        title={git.revertCheckpoint}
-        data-testid="checkpoint-revert-button"
-        disabled={pending}
-        onClick={() => setOpen(true)}
-        size="icon-sm"
-        variant="ghost"
-      >
-        <RotateCcw aria-hidden size={13} />
-      </Button>
-      {open && (
-        <Modal
-          closeLabel={t.cancel}
-          description={git.revertConfirmBody}
-          footer={
-            <>
-              <Button
-                onClick={() => setOpen(false)}
-                variant="secondary"
-                disabled={pending}
-              >
-                {t.cancel}
-              </Button>
-              <Button
-                data-testid="checkpoint-revert-confirm"
-                disabled={pending}
-                onClick={revert}
-                variant="destructive"
-              >
-                {git.revertCheckpoint}
-              </Button>
-            </>
-          }
-          onClose={() => {
-            if (!pending) setOpen(false)
-          }}
-          open
-          size="sm"
-          title={git.revertConfirmTitle}
-        >
-          <code className="break-all text-xs">{checkpointId}</code>
-        </Modal>
-      )}
-    </>
-  )
-}
-
-function ArtifactDiffChips({
-  chips,
-  worktreePath,
-  threadId,
-  workspaceId,
-  channelId,
-}: {
-  chips: readonly DiffChipItem[]
-  worktreePath?: string
-  threadId: string
-  workspaceId?: string
-  channelId?: string
-}) {
-  const { t, openDiff } = useApp()
-  if (chips.length === 0) {
-    return null
-  }
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-      {chips.map((chip) => {
-        const baseClass =
-          "inline-flex h-6 items-center gap-1.5 rounded-[6px] bg-subtle px-2 font-mono text-[11.5px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]"
-        if (!worktreePath || chip.checkpointId) {
-          return (
-            <Fragment key={chip.id}>
-              <span
-                className={baseClass}
-                data-testid={`artifact-chip-${chip.id}`}
-              >
-                <span aria-hidden className="text-accent-text">
-                  {chip.isDiff ? "±" : "◇"}
-                </span>
-                <span className="max-w-[220px] truncate">{chip.label}</span>
-              </span>
-              {worktreePath && chip.checkpointId && (
-                <CheckpointRevert
-                  key={worktreePath}
-                  worktreePath={worktreePath}
-                  checkpointId={chip.checkpointId}
-                />
-              )}
-            </Fragment>
-          )
-        }
-        return (
-          <button
-            className={`${baseClass} cursor-pointer motion-safe:transition-colors hover:bg-hover hover:text-ink-primary`}
-            data-testid={`artifact-chip-${chip.id}`}
-            key={chip.id}
-            onClick={() =>
-              openDiff({
-                worktreePath,
-                title: chip.label || t.diff,
-                threadId,
-                workspaceId,
-                channelId,
-              })
-            }
-            type="button"
-          >
-            <span aria-hidden className="text-accent-text">
-              {chip.isDiff ? "±" : "◇"}
-            </span>
-            <span className="max-w-[220px] truncate">{chip.label}</span>
-          </button>
-        )
-      })}
-    </div>
-  )
 }
 
 function authCommandForProvider(providerId: string | undefined): string | null {
@@ -632,6 +394,7 @@ const AssistantRow = memo(function AssistantRow({
   showIdentity,
   channelRole,
   boundaries,
+  hasPendingGate,
   gates,
   markdownOptions,
   turnEvents,
@@ -649,6 +412,7 @@ const AssistantRow = memo(function AssistantRow({
   entry: Extract<StreamEntry, { kind: "assistant" }>
   showIdentity: boolean
   channelRole: boolean
+  hasPendingGate: boolean
   boundaries: readonly string[]
   gates: readonly DecisionGate[]
   markdownOptions: MarkdownOptions
@@ -702,7 +466,6 @@ const AssistantRow = memo(function AssistantRow({
     turn?.status === "completed" ||
     turn?.status === "failed" ||
     turn?.status === "cancelled"
-  const chips = collectTurnChips(turnEvents, artifacts, message, turn, t.diff)
   const pluginToolNames = new Set(
     renderers.flatMap(({ match }) =>
       match && "kind" in match && match.kind === "tool" ? [match.name] : [],
@@ -719,9 +482,8 @@ const AssistantRow = memo(function AssistantRow({
     hopCount: 0,
     createdAt: turn.createdAt,
   }
-  let segments = projectTurnSegments(turnEvents, {
+  const segments = projectTurnSegments(turnEvents, {
     threadId: parent.threadId,
-    gates,
     pluginToolNames,
     boundaries: cutsWithin(turnEvents, boundaries),
   })
@@ -736,12 +498,8 @@ const AssistantRow = memo(function AssistantRow({
       .filter((s) => s.kind === "error")
       .map((s) => s.message)
       .join("\n")
-  // A final correction or a custom renderer owns the whole reply.
-  if (
-    renderer ||
-    (canonical && (!streamed || (!running && canonical !== streamed)))
-  ) {
-    segments = segments.filter((s) => s.kind !== "prose")
+  // Keep the same prose keys and interleaving when the ledger reply arrives.
+  if (!streamed && (renderer || canonical)) {
     segments.push({ kind: "prose", id: `reply-${id}`, text: body })
   }
   const initial =
@@ -751,7 +509,7 @@ const AssistantRow = memo(function AssistantRow({
   // Providers can request permission without emitting a tool call.
   const needsReceipts =
     turn &&
-    gates.some((g) => g.kind === "permission" && g.status !== "pending") &&
+    gates.some((g) => g.status !== "pending") &&
     !segments.some((s) => s.kind === "activity")
   if (initial || needsReceipts) {
     segments.unshift({
@@ -764,7 +522,6 @@ const AssistantRow = memo(function AssistantRow({
     })
   }
   const activities = segments.filter((s) => s.kind === "activity")
-  const firstToolLog = activities.find((s) => s.tools.length) ?? activities[0]
   const allTools = activities.flatMap((s) => s.tools)
   const seen = new Set<string>()
   const content = segments.map((segment) => {
@@ -803,8 +560,9 @@ const AssistantRow = memo(function AssistantRow({
             channelId={channelId}
             worktreePath={worktreePath}
             gates={gates}
+            hasPendingGate={hasPendingGate}
             allTools={allTools}
-            showUnmatched={segment === firstToolLog}
+            showUnmatched={segment === activities.at(-1)}
             disclosure={stores.workLogDisclosure}
             isRunning={running}
             defaultExpanded={preferences.toolTraceDefault === "expanded"}
@@ -813,7 +571,7 @@ const AssistantRow = memo(function AssistantRow({
       )
     return (
       <div key={segment.id} className="flex flex-col gap-2 text-ink-primary">
-        {renderer && message ? (
+        {renderer && message && !streamed ? (
           <RenderedMessage renderer={renderer} message={message} />
         ) : (
           renderMarkdown(segment.text, agents, segment.id, {
@@ -977,13 +735,6 @@ const AssistantRow = memo(function AssistantRow({
         message={parent}
         artifacts={artifacts}
       />
-      <ArtifactDiffChips
-        channelId={channelId}
-        chips={chips}
-        threadId={message ? message.threadId : turn.threadId}
-        workspaceId={workspaceId}
-        worktreePath={worktreePath}
-      />
       {authCmd !== null ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-[8px] bg-tray px-3 py-1.5 text-[12px] text-ink-secondary shadow-[inset_0_0_0_0.5px_var(--border-hairline)]">
           <span>{t.authHint}</span>
@@ -994,21 +745,6 @@ const AssistantRow = memo(function AssistantRow({
     </article>
   )
 })
-
-function hasLongHumanProse(body: string): boolean {
-  const withoutQuotedRefs = body
-    .replace(/```quoted_reference[\s\S]*?```/g, "")
-    .trim()
-  if (withoutQuotedRefs.length > 360) return true
-  let lines = 1
-  for (let i = 0; i < withoutQuotedRefs.length; i += 1) {
-    if (withoutQuotedRefs.charCodeAt(i) === 10) {
-      lines += 1
-      if (lines > 6) return true
-    }
-  }
-  return false
-}
 
 const HumanMessageRow = memo(function HumanMessageRow({
   workspaceId,
@@ -1028,14 +764,9 @@ const HumanMessageRow = memo(function HumanMessageRow({
 }) {
   const { preferences, t } = useApp()
   const inner = useRef<HTMLDivElement>(null)
-  const canFold = hasLongHumanProse(message.body)
   const [tall, setTall] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  useEffect(() => {
-    if (!canFold) {
-      setTall(false)
-      return
-    }
+  useLayoutEffect(() => {
     const node = inner.current
     if (!node) return
     const measure = () => setTall(node.scrollHeight > 220)
@@ -1044,7 +775,7 @@ const HumanMessageRow = memo(function HumanMessageRow({
     const observer = new ResizeObserver(measure)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [canFold])
+  }, [])
   const seen = new Set<string>()
   const renderedBody = renderMarkdown(message.body, agents, message.id, {
     ...markdownOptions,
@@ -1059,9 +790,9 @@ const HumanMessageRow = memo(function HumanMessageRow({
       <div className="min-w-0 max-w-[78%] rounded-[14px] bg-bubble px-[15px] py-[10px] text-[14.5px] leading-[1.6] text-ink-primary">
         <div
           className={
-            tall && !expanded
-              ? "max-h-[220px] overflow-hidden [mask-image:linear-gradient(black_75%,transparent)]"
-              : undefined
+            expanded
+              ? undefined
+              : `max-h-[220px] overflow-hidden ${tall ? "[mask-image:linear-gradient(black_75%,transparent)]" : ""}`
           }
         >
           <div ref={inner} className="whitespace-pre-wrap break-words">
@@ -1129,6 +860,8 @@ export function TurnStream({
   channelId,
   worktreePath,
   compact = false,
+  scrollRef,
+  jumpTarget,
 }: {
   threadId: string
   gates?: readonly DecisionGate[]
@@ -1138,6 +871,8 @@ export function TurnStream({
   channelId?: string
   worktreePath?: string
   compact?: boolean
+  scrollRef?: RefObject<StreamCommands | null>
+  jumpTarget?: HTMLDivElement | null
 }) {
   const { stores, t, streamWidth, setStreamWidth, ui, client } = useApp()
   const renderers = useUiSlots(ui, "messageRenderer")
@@ -1225,7 +960,6 @@ export function TurnStream({
   const worktrees = useStore(stores.worktree)
   const artifacts = useStore(stores.artifact)
   const allDelegatedTasks = useStore(stores.delegatedTask)
-  const allDelegatedQuestions = useStore(stores.delegatedQuestion)
   const daemon = useStore(stores.daemon)
   const threadMessages = useMemo(
     () => readIndexedGroup(messages, threadId, (m) => m.threadId),
@@ -1244,43 +978,36 @@ export function TurnStream({
     latestAssistantId,
     latestCompletedTurnId,
   } = useMemo(
-    () => projectTimeline(threadMessages, threadTurns, commandResults),
-    [threadMessages, threadTurns, commandResults],
+    () =>
+      projectTimeline(
+        threadMessages,
+        threadTurns,
+        commandResults,
+        new Set(
+          allDelegatedTasks
+            .filter((task) => task.parentThreadId === threadId)
+            .map((task) => task.id),
+        ),
+      ),
+    [threadMessages, threadTurns, commandResults, allDelegatedTasks, threadId],
   )
   const interruptions = useMemo(
     () =>
       [
-        ...threadMessages.map((m) => m.createdAt),
+        ...threadMessages
+          .filter((m) => m.authorType === "human")
+          .map((m) => m.createdAt),
         ...commandResults.map((m) => m.createdAt),
-        ...allDelegatedQuestions
-          .filter(
-            (q) =>
-              q.parentThreadId === threadId || q.childThreadId === threadId,
-          )
-          .map((q) => q.createdAt),
       ].sort(),
-    [threadMessages, commandResults, allDelegatedQuestions, threadId],
+    [threadMessages, commandResults],
+  )
+  const hasPendingGate = gates.some(
+    (gate) => gate.threadId === threadId && gate.status === "pending",
   )
   const gatesByTurn = useMemo(
     () => Map.groupBy(gates, (g) => g.turnId),
     [gates],
   )
-  // Checkpoints created outside a turn are attached directly to the thread.
-  const linkedArtifacts = new Set([
-    ...threadTurns.flatMap((turn) => turn.artifactIds ?? []),
-    ...threadMessages.flatMap((message) =>
-      message.authorType === "agent" ? (message.artifactIds ?? []) : [],
-    ),
-  ])
-  const threadCheckpoints = artifacts
-    .filter(
-      (artifact) =>
-        artifact.threadId === threadId &&
-        artifact.kind === "git-checkpoint" &&
-        !artifact.turnId &&
-        !linkedArtifacts.has(artifact.id),
-    )
-    .map(artifactChip)
   const delegatedTasks = useMemo(
     () =>
       allDelegatedTasks
@@ -1326,16 +1053,24 @@ export function TurnStream({
       ),
     [threadTurns, turnEvents],
   )
-  const { detached, newReplies, jumpToBottom, startIndex, loadEarlier } =
-    useStreamScroll({
-      contentRef: streamContainerRef,
-      daemonId: daemon.endpoint?.url ?? client?.url ?? "local",
-      workspaceId: workspaceId ?? "",
-      threadId,
-      entries: timeline,
-      activityKey: `${eventCount}:${delegatedTasks.length}:${providers.length}`,
-    })
-  const { rosters, visibleTasks } = useDelegationRosters(
+  const {
+    showPill,
+    unseenReplies,
+    hasUnseenOutput,
+    jumpToBottom,
+    scrollToEntry,
+    startIndex,
+    loadEarlier,
+  } = useStreamScroll({
+    contentRef: streamContainerRef,
+    daemonId: daemon.endpoint?.url ?? client?.url ?? "local",
+    workspaceId: workspaceId ?? "",
+    threadId,
+    entries: timeline,
+    activityKey: String(eventCount),
+  })
+  useImperativeHandle(scrollRef, () => ({ scrollToEntry, jumpToBottom }))
+  const { rosters } = useDelegationRosters(
     threadId,
     {
       tasks: delegatedTasks,
@@ -1345,13 +1080,7 @@ export function TurnStream({
     timeline,
     startIndex,
   )
-  const visibleEntries = timeline
-    .slice(startIndex)
-    .filter(
-      ({ message }) =>
-        message?.notice?.kind !== "delegation_started" ||
-        !visibleTasks.has(message.notice.taskId),
-    )
+  const visibleEntries = timeline.slice(startIndex)
   function renderEntry(entry: StreamEntry, showIdentity: boolean) {
     switch (entry.kind) {
       case "command": {
@@ -1384,10 +1113,9 @@ export function TurnStream({
           />
         ) : (
           <div className={noticeClass}>
-            <span className="max-w-[85%] whitespace-pre-wrap break-words">
-              {message.authorType === "gate_resolution"
-                ? t.resolved
-                : message.body}
+            <Info aria-hidden className="shrink-0" size={14} />
+            <span className="truncate" title={message.body}>
+              {message.body}
             </span>
           </div>
         )
@@ -1431,6 +1159,7 @@ export function TurnStream({
               channelRole={channelRole}
               latest={entry.id === latestAssistantId}
               latestCompleted={!!turn && turn.id === latestCompletedTurnId}
+              hasPendingGate={hasPendingGate}
               gates={gatesByTurn.get(turn?.id) ?? noEvents}
               markdownOptions={markdownOptions}
               agents={agents}
@@ -1478,7 +1207,7 @@ export function TurnStream({
       <div
         key={entry.id}
         data-entry-key={entry.id}
-        className="flex min-w-0 flex-col gap-2"
+        className="flex min-w-0 flex-col gap-2 scroll-mt-3 rounded-[var(--r-sm)] motion-safe:transition-shadow data-[highlighted=true]:shadow-[0_0_0_0.5px_var(--ink-muted)]"
         style={{ marginTop: streamSpacing(previous, entry.block) }}
       >
         {renderEntry(entry, !sameSpeaker)}
@@ -1549,28 +1278,25 @@ export function TurnStream({
         )}
         {rows}
         {renderRoster()}
-        <ArtifactDiffChips
-          chips={threadCheckpoints}
-          worktreePath={worktreePath}
-          threadId={threadId}
-          workspaceId={workspaceId}
-          channelId={channelId}
-        />
-        {detached ? (
-          <div className="pointer-events-none sticky bottom-3 z-20 -mt-8 flex justify-end">
-            <button
-              aria-label={`${t.jumpToBottom} · ${newReplies ? t.newReplies(newReplies) : t.newActivity}`}
-              title={t.jumpToBottom}
-              className="pointer-events-auto inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-surface/95 px-3 text-[12px] text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs motion-safe:transition-colors hover:bg-hover hover:text-ink-primary"
-              data-testid="jump-to-bottom"
-              onClick={jumpToBottom}
-              type="button"
-            >
-              <ArrowDown aria-hidden size={14} />
-              {newReplies ? t.newReplies(newReplies) : t.newActivity}
-            </button>
-          </div>
-        ) : null}
+        {showPill && jumpTarget
+          ? createPortal(
+              <button
+                title={t.jumpToBottom}
+                className="pointer-events-auto inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-surface/95 px-3 text-[12px] text-ink-secondary shadow-[var(--shadow-popover)] backdrop-blur-xs motion-safe:transition-colors hover:bg-hover hover:text-ink-primary"
+                data-testid="jump-to-bottom"
+                onClick={jumpToBottom}
+                type="button"
+              >
+                <ArrowDown aria-hidden size={14} />
+                {unseenReplies
+                  ? t.newReplies(unseenReplies)
+                  : hasUnseenOutput
+                    ? t.newOutput
+                    : t.jumpToBottom}
+              </button>,
+              jumpTarget,
+            )
+          : null}
       </div>
     </div>
   )

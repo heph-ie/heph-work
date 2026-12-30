@@ -42,8 +42,6 @@ export interface RosterInput {
   providers?: readonly ProviderSubagent[]
 }
 
-// The timeline and the list must agree on visible assignments in the same
-// render, including immediately after expansion or a priority change.
 type GroupKey = string | undefined
 
 export function useDelegationRosters(
@@ -69,7 +67,6 @@ export function useDelegationRosters(
       const id = task?.parentTurnId ?? provider?.parentTurnId
       return id && turns.has(id) ? id : undefined
     })
-    const visibleTasks = new Set<string>()
     const rosters = new Map<GroupKey, Roster>()
     for (const [id, group] of groups) {
       const hidden = (turns.get(id ?? "") ?? startIndex) < startIndex
@@ -80,7 +77,6 @@ export function useDelegationRosters(
       const expanded = state.visit === visit && state.keys.has(id)
       const visible =
         grouped && !expanded ? rows.slice(0, rows.some(isLive) ? 3 : 0) : rows
-      for (const { task } of visible) if (task) visibleTasks.add(task.id)
       const toggle = () =>
         setState((previous) => {
           const keys = new Set(previous.visit === visit ? previous.keys : [])
@@ -97,7 +93,7 @@ export function useDelegationRosters(
         toggle,
       })
     }
-    return { rosters, visibleTasks }
+    return { rosters }
   }, [rows, timeline, startIndex, state, visit])
 }
 

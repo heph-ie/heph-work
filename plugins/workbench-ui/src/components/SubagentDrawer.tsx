@@ -1,7 +1,7 @@
 import type { ProviderSubagent } from "@heph/protocol"
 import { EmptyState, InspectorTabs, Tooltip } from "@heph/ui"
 import { ArrowUpRight, FileDiff, GitBranch, Square, Unlink } from "lucide-react"
-import { useLayoutEffect, useMemo, useState } from "react"
+import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import {
@@ -26,6 +26,7 @@ import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useNow } from "../lib/useNow.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
+import type { StreamCommands } from "../lib/useStreamScroll.js"
 import { useActivityInput, useMarkRead } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
@@ -35,6 +36,7 @@ import type { SubagentInspector } from "../routes.js"
 import { ChatComposer } from "./ChatComposer.js"
 import { RosterRow } from "./DelegationRoster.js"
 import { PendingApprovalDock } from "./PendingApprovalDock.js"
+import { StreamViewport } from "./StreamViewport.js"
 import { TurnStream } from "./TurnStream.js"
 
 export type SubagentDrawerProps = SubagentInspector & {
@@ -195,6 +197,7 @@ function ParentDrawer(props: SubagentDrawerProps) {
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface"
+      data-thread-container
       data-testid="subagent-drawer"
     >
       <InspectorTabs
@@ -312,6 +315,7 @@ function ManagedSubagent({
   waiting?: WaitingBadge
 }) {
   const { stores, t, openDiff } = useApp()
+  const stream = useRef<StreamCommands>(null)
   useMarkRead(childThreadId)
   const delegatedTasks = useStore(stores.delegatedTask)
   const labels = useAgentLabels()
@@ -456,28 +460,36 @@ function ManagedSubagent({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {task?.status === "failed" && task.errorMessage && !hasChildTurns ? (
-          <div className="px-4 pt-4">
-            <div
-              className="rounded-[8px] bg-status-fail px-3 py-2 text-[12.5px] text-status-fail-fg"
-              data-testid="subagent-error"
-            >
-              {task.errorMessage}
-            </div>
-          </div>
-        ) : null}
-        <TurnStream
-          channelId={resolvedChannelId}
-          compact
-          gates={childGates}
-          isSubagent
-          leadAgentId={targetAgentId}
-          threadId={childThreadId}
-          workspaceId={resolvedWorkspaceId}
-          worktreePath={resolvedWorktreePath}
-        />
-      </div>
+      <StreamViewport key={childThreadId}>
+        {(overlay) => (
+          <>
+            {task?.status === "failed" &&
+            task.errorMessage &&
+            !hasChildTurns ? (
+              <div className="px-4 pt-4">
+                <div
+                  className="rounded-[8px] bg-status-fail px-3 py-2 text-[12.5px] text-status-fail-fg"
+                  data-testid="subagent-error"
+                >
+                  {task.errorMessage}
+                </div>
+              </div>
+            ) : null}
+            <TurnStream
+              scrollRef={stream}
+              jumpTarget={overlay}
+              channelId={resolvedChannelId}
+              compact
+              gates={childGates}
+              isSubagent
+              leadAgentId={targetAgentId}
+              threadId={childThreadId}
+              workspaceId={resolvedWorkspaceId}
+              worktreePath={resolvedWorktreePath}
+            />
+          </>
+        )}
+      </StreamViewport>
 
       <PendingApprovalDock
         compact
@@ -485,6 +497,7 @@ function ManagedSubagent({
         channelId={resolvedChannelId}
       />
       <ChatComposer
+        onSend={() => stream.current?.jumpToBottom()}
         channelId={resolvedChannelId}
         compact
         isSubagent

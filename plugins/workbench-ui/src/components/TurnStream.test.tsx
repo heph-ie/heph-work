@@ -15,6 +15,7 @@ import { createClientKernel } from "../client-kernel.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { ChatComposer } from "./ChatComposer.js"
+import { StreamViewport } from "./StreamViewport.js"
 import { TurnStream } from "./TurnStream.js"
 
 const createdAt = "2026-12-29T12:00:00Z"
@@ -78,13 +79,18 @@ function setup(kind: "channel" | "dm" = "channel") {
   ) =>
     render(
       <AppProvider client={client} stores={stores} initialLocale="en" ui={ui}>
-        <TurnStream
-          compact
-          threadId="parent"
-          channelId="room"
-          workspaceId="ws"
-          worktreePath="/repo"
-        />
+        <StreamViewport>
+          {(overlay) => (
+            <TurnStream
+              jumpTarget={overlay}
+              compact
+              threadId="parent"
+              channelId="room"
+              workspaceId="ws"
+              worktreePath="/repo"
+            />
+          )}
+        </StreamViewport>
         {composer && (
           <ChatComposer
             threadId="parent"
@@ -134,7 +140,7 @@ it.each(["channel", "dm"] as const)(
       screen
         .getByTestId("agent-msg-m4")
         .closest<HTMLElement>("[data-entry-key]")?.style.marginTop,
-    ).toBe("22px")
+    ).toBe("12px")
     if (kind === "channel")
       expect(second.getAttribute("aria-label")).toContain("Lead")
   },
@@ -305,8 +311,8 @@ it("separates copying an answer from copying the prompt, sanitized work and fina
   }
 })
 
-it("names the checkpoint exclusions before any restore can run", () => {
-  const { stores, show, call } = setup()
+it("keeps checkpoints in the inspector and approved tools together across hidden ledger entries", () => {
+  const { stores, show } = setup()
   stores.turn.set(() => [turn])
   stores.artifact.set(() => [
     {
@@ -320,19 +326,59 @@ it("names the checkpoint exclusions before any restore can run", () => {
       createdAt,
     },
   ])
-  show()
-  fireEvent.click(
-    within(screen.getByTestId("turn-turn")).getByTestId(
-      "checkpoint-revert-button",
-    ),
+  const at = (n: number) => `2026-12-29T12:00:0${n}Z`
+  stores.gate.set(() =>
+    [1, 2].map((n) => ({
+      id: `g${n}`,
+      threadId: "parent",
+      workspaceId: "ws",
+      turnId: "turn",
+      kind: "permission",
+      status: "resolved",
+      title: "Bash",
+      createdAt: at(n),
+      resolvedAt: at(n + 1),
+      payload: { toolCallId: `t${n}` },
+      resolution: { outcome: "approved" },
+    })),
   )
-  const dialog = screen.getByRole("dialog")
-  expect(dialog.textContent).toContain(".gitignore")
-  expect(dialog.textContent).toMatch(/5\s?MB/)
-  expect(call).not.toHaveBeenCalledWith(
-    "worktree.revertCheckpoint",
-    expect.anything(),
+  stores.turnEvent.set(() =>
+    [1, 2, 3].map((n) => ({
+      id: `e${n}`,
+      turnId: "turn",
+      sequence: n,
+      createdAt: at(n),
+      kind: "tool_call",
+      payload: { toolCallId: `t${n}`, title: "Bash", status: "completed" },
+    })),
   )
+  stores.message.set(() => [
+    message(1, "human", "Start"),
+    {
+      ...message(2, "system", "Gate one"),
+      authorType: "gate_resolution",
+      createdAt: at(2),
+    },
+    {
+      ...message(3, "system", "Gate two"),
+      notice: {
+        kind: "gate_resolved",
+        gateId: "g2",
+        gateKind: "permission",
+        outcome: "approved",
+      },
+      createdAt: at(3),
+    },
+    message(4, "Ada", "Done"),
+  ])
+  const { container } = show()
+  expect(container.querySelectorAll("[data-entry-key]")).toHaveLength(2)
+  expect(screen.queryByTestId("checkpoint-revert-button")).toBeNull()
+  const trace = screen.getByTestId("tool-trace-turn")
+  for (const n of [1, 2]) {
+    const row = within(trace).getByTestId(`tool-trace-item-t${n}`)
+    expect(within(row).getByText("Approved")).toBeTruthy()
+  }
 })
 
 function task(id: string): DelegatedTask {
@@ -465,7 +511,7 @@ it("surfaces only live work from hidden turns until earlier history loads", () =
   show()
   expect(screen.queryByTestId("turn-turn")).toBeNull()
   expect(screen.queryByText("Review old")).toBeNull()
-  expect(screen.getByText(/Started old/)).toBeTruthy()
+  expect(screen.queryByText(/Started old/)).toBeNull()
   expect(screen.getByText("Review live")).toBeTruthy()
   expect(screen.queryByText(/Started live/)).toBeNull()
   expect(within(stack("later")).getAllByRole("listitem")).toHaveLength(1)
@@ -579,14 +625,12 @@ it("keeps providers with their parent, separates orphan work and preserves repli
   expect(document.querySelector('[data-entry-key="m3"]')).toBeNull()
   expect(screen.getByTestId("turn-after")).toBeTruthy()
   expect(screen.getByText(/Started test-elsewhere/)).toBeTruthy()
-  expect(screen.getByText(/Review question/)).toBeTruthy()
-  expect(screen.getByText("Tests passed")).toBeTruthy()
+  expect(screen.queryByText(/Review question/)).toBeNull()
+  expect(screen.queryByText("Tests passed")).toBeNull()
   act(() =>
     stores.delegatedTask.set(() => [{ ...managed, detachedAt: createdAt }]),
   )
-  expect(
-    document.querySelector('[data-entry-key="m3"]')?.textContent,
-  ).toContain("Started test")
+  expect(document.querySelector('[data-entry-key="m3"]')).toBeNull()
 })
 
 it("collapses the parent roster on returning from a detached child", () => {
@@ -618,7 +662,7 @@ it("collapses the parent roster on returning from a detached child", () => {
   ).toHaveLength(4)
 })
 
-it("preserves independent expansion across new turns and restores hidden notices on collapse", () => {
+it("preserves independent expansion across new turns and keeps notices hidden on collapse", () => {
   const { stores, client } = setup()
   const tasks = ["a", "b", "c", "d"].map(task)
   stores.delegatedTask.set(() => tasks)
@@ -647,7 +691,7 @@ it("preserves independent expansion across new turns and restores hidden notices
       </Profiler>
     </AppProvider>,
   )
-  expect(screen.getByText(/Started d/)).toBeTruthy()
+  expect(screen.queryByText(/Started d/)).toBeNull()
   expect(screen.queryByText(/Started a/)).toBeNull()
   fireEvent.click(screen.getByRole("button", { name: "Show all 4" }))
   expect(screen.queryByText(/Started d/)).toBeNull()
@@ -676,12 +720,12 @@ it("preserves independent expansion across new turns and restores hidden notices
   fireEvent.click(header)
   expect(later.getAttribute("aria-expanded")).toBe("true")
   expect(within(stack("later")).getAllByRole("listitem")).toHaveLength(4)
-  expect(screen.getByText(/Started d/)).toBeTruthy()
-  expect(screen.getByText(/Started a/)).toBeTruthy()
+  expect(screen.queryByText(/Started d/)).toBeNull()
+  expect(screen.queryByText(/Started a/)).toBeNull()
   expect(duplicates).toEqual([])
 })
 
-it("keeps only the recent history and preserves a live reply's identity through streaming and canonical settlement", () => {
+it("keeps only the recent history and preserves a live reply's identity through streaming and canonical settlement", async () => {
   const { stores, show } = setup()
   stores.message.set(() =>
     Array.from({ length: 1000 }, (_, i) =>
@@ -689,6 +733,11 @@ it("keeps only the recent history and preserves a live reply's identity through 
     ),
   )
   const { container } = show()
+  const viewport = screen.getByTestId("stream-viewport")
+  Object.defineProperties(viewport, {
+    scrollHeight: { value: 1500 },
+    clientHeight: { value: 500 },
+  })
   const count = () => container.querySelectorAll("[data-entry-key]").length
   expect(count()).toBe(80)
   expect(screen.queryByText("Entry 920")).toBeNull()
@@ -710,7 +759,7 @@ it("keeps only the recent history and preserves a live reply's identity through 
       },
     ])
   })
-  const pill = screen.getByTestId("jump-to-bottom")
+  const pill = await screen.findByTestId("jump-to-bottom")
   expect(pill.textContent).toBe("1 new reply")
   act(() =>
     stores.turnEvent.set(() =>
@@ -732,5 +781,5 @@ it("keeps only the recent history and preserves a live reply's identity through 
   expect(pill.textContent).toBe("1 new reply")
   fireEvent.click(pill)
   expect(count()).toBe(80)
-  expect(screen.getByText("Done")).toBeTruthy()
+  expect(screen.getByText(".".repeat(20))).toBeTruthy()
 })

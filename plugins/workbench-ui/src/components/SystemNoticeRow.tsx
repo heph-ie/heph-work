@@ -4,14 +4,23 @@ import type {
   MessageNotice,
   Thread,
 } from "@heph/protocol"
-import { ChevronDown, ChevronRight, GitFork, GitMerge } from "lucide-react"
+import {
+  ChevronDown,
+  ChevronRight,
+  GitFork,
+  GitMerge,
+  MessagesSquare,
+  Workflow,
+} from "lucide-react"
 import { memo, type ReactNode, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { providerText } from "../lib/provider-text.js"
 
 export const noticeClass =
-  "flex min-w-0 items-center justify-center gap-2 text-[12px] text-ink-muted before:h-[0.5px] before:flex-1 before:bg-hairline after:h-[0.5px] after:flex-1 after:bg-hairline"
+  "flex min-w-0 items-center gap-2 py-0.5 text-xs text-ink-muted"
+
+const boundaryClass = `${noticeClass} border-t-[0.5px] border-hairline pt-2`
 
 const chip = "shrink-0 rounded-full bg-hover px-2 py-0.5 text-[11px]"
 
@@ -42,6 +51,7 @@ function ContextNotice({
   const Chevron = open ? ChevronDown : ChevronRight
   const content = (
     <>
+      <MessagesSquare aria-hidden className="shrink-0" size={14} />
       <span className="shrink-0">{t.handoffContext}</span>
       <span className={`${chip} font-mono`}>
         {notice.fromVersion !== undefined && `v${notice.fromVersion} → `}v
@@ -56,7 +66,7 @@ function ContextNotice({
   )
   return (
     <div data-testid={`handoff-bundle-${messageId}`}>
-      <div className={noticeClass}>
+      <div className={boundaryClass}>
         {detail ? (
           <button
             type="button"
@@ -77,7 +87,7 @@ function ContextNotice({
 }
 
 const noticeAction =
-  "inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 hover:bg-hover hover:text-ink-primary"
+  "inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-[6px] py-0.5 hover:bg-hover hover:text-ink-primary"
 
 function forkTitle(title: string) {
   const prefix = "Fork · "
@@ -103,16 +113,7 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
 }) {
   const { t, navigate } = useApp()
   const [expanded, setExpanded] = useState(false)
-  if (notice.kind === "gate_resolved") {
-    return (
-      <div className={noticeClass} data-testid="gate-resolved-notice">
-        {notice.gateKind === "permission"
-          ? t.permissionNotice
-          : t.questionNotice}
-        <span className={chip}>{t[notice.outcome]}</span>
-      </div>
-    )
-  }
+  if (notice.kind === "gate_resolved") return null
   if (notice.kind === "context_handoff") {
     return (
       <ContextNotice
@@ -133,13 +134,13 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
   let summary: string | undefined
   if (notice.kind === "fork_created") {
     testId = `fork-notice-${messageId}`
-    icon = <GitFork aria-hidden className="shrink-0" size={12} />
+    icon = <GitFork aria-hidden className="shrink-0" size={14} />
     label = t.forkedBranch(
       forkTitle(notice.childTitle || thread?.title || t.forkedThread),
     )
   } else if (notice.kind === "fork_merged") {
     testId = `merge-notice-${messageId}`
-    icon = <GitMerge aria-hidden className="shrink-0" size={12} />
+    icon = <GitMerge aria-hidden className="shrink-0" size={14} />
     label = t.mergedBranch(
       forkTitle(notice.sourceTitle || thread?.title || t.forkedThread),
     )
@@ -162,17 +163,7 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
           : notice.status === "completed"
             ? "done"
             : notice.status
-    const dot =
-      status === "done"
-        ? "bg-m-moss"
-        : status === "failed"
-          ? "bg-m-rose"
-          : status === "waitingQuestion"
-            ? "bg-m-violet"
-            : "bg-m-steel"
-    icon = (
-      <span aria-hidden className={`size-1.5 shrink-0 rounded-full ${dot}`} />
-    )
+    icon = <Workflow aria-hidden className="shrink-0" size={14} />
     label = [name || t.subagent, t[status], notice.title]
       .filter(Boolean)
       .join(" · ")
@@ -187,7 +178,13 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
   )
   return (
     <div data-testid={testId}>
-      <div className={noticeClass}>
+      <div
+        className={
+          notice.kind === "fork_created" || notice.kind === "fork_merged"
+            ? boundaryClass
+            : noticeClass
+        }
+      >
         {targetChannel ? (
           <button
             className={noticeAction}

@@ -1,22 +1,31 @@
 import type { ContextHandoff, Message, Thread } from "@heph/protocol"
 import { FileDiff, GitMerge, MoreHorizontal, Plus, Square } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import {
+  type RefObject,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react"
 import { useApp } from "../app-context.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { ConversationTeamStack } from "../components/ConversationTeamStack.js"
 import { InlineConversationTitle } from "../components/InlineConversationTitle.js"
 import { PendingApprovalDock } from "../components/PendingApprovalDock.js"
 import { SheetHeader } from "../components/SheetHeader.js"
+import { StreamViewport } from "../components/StreamViewport.js"
 import { TurnStream } from "../components/TurnStream.js"
 import { WorktreeBranchPopover } from "../components/WorktreeBranchPopover.js"
 import { useStore } from "../hooks.js"
 import {
   activeChannelMemberIds,
+  channelThreadSelection,
   conversationDisplayTitle,
   isSubagentThread,
   mainRootThreadId,
 } from "../lib/project-helpers.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
+import type { StreamCommands } from "../lib/useStreamScroll.js"
 import { useMarkRead } from "../lib/useThreadActivity.js"
 import { Button } from "../primitives/Button.js"
 import {
@@ -80,13 +89,21 @@ export function ChannelThreadView({
   channelId,
   threadId,
   onOpenCreateThread,
+  scrollRef,
 }: {
   channelId: string
   threadId: string
+  scrollRef?: RefObject<{ scrollToEntry(id: string): void } | null>
   onOpenCreateThread?: (workspaceId: string) => void
 }) {
   const { client, stores, t, openDiff, navigate, toast, sidebarCollapsed } =
     useApp()
+  const stream = useRef<StreamCommands>(null)
+  useImperativeHandle(
+    scrollRef,
+    () => ({ scrollToEntry: (id) => stream.current?.scrollToEntry(id) }),
+    [],
+  )
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
@@ -108,16 +125,8 @@ export function ChannelThreadView({
   const activeThreadIdRef = useRef<string | undefined>(undefined)
 
   const channel = channels.find((ch) => ch.id === channelId)
-  const channelThreads = threads
-    .filter((candidate) => candidate.channelId === channelId)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-  const visibleChannelThreads = channelThreads.filter(
-    (candidate) => !isSubagentThread(candidate),
-  )
-  const thread =
-    channelThreads.find((candidate) => candidate.id === threadId) ??
-    visibleChannelThreads.at(-1) ??
-    channelThreads.at(-1)
+  const { channelThreads, visibleChannelThreads, thread } =
+    channelThreadSelection(threads, channelId, threadId)
   const activeThreadId = thread?.id
   useMarkRead(activeThreadId ?? threadId)
   const {
@@ -274,7 +283,7 @@ export function ChannelThreadView({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-thread-container className="flex min-h-0 flex-1 flex-col">
       <SheetHeader
         actions={
           <div className="flex items-center gap-1">
@@ -423,19 +432,25 @@ export function ChannelThreadView({
       ) : null}
       {thread ? (
         <>
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <TurnStream
-              channelId={channel.id}
-              gates={gates}
-              leadAgentId={activeLeadId}
-              threadId={thread.id}
-              workspaceId={channel.workspaceId}
-              worktreePath={inspectPath}
-            />
-          </div>
+          <StreamViewport key={thread.id}>
+            {(overlay) => (
+              <TurnStream
+                key={thread.id}
+                scrollRef={stream}
+                jumpTarget={overlay}
+                channelId={channel.id}
+                gates={gates}
+                leadAgentId={activeLeadId}
+                threadId={thread.id}
+                workspaceId={channel.workspaceId}
+                worktreePath={inspectPath}
+              />
+            )}
+          </StreamViewport>
           <div className="isolate flex shrink-0 flex-col pt-2">
             <PendingApprovalDock threadId={thread.id} channelId={channel.id} />
             <ChatComposer
+              onSend={() => stream.current?.jumpToBottom()}
               channelId={channel.id}
               key={thread.id}
               leadAgentId={activeLeadId}

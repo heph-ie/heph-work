@@ -387,6 +387,12 @@ test("line reviews persist across reload and show the agent's resolution after r
     if ((await toggle.getAttribute("aria-pressed")) === "false") {
       await toggle.click()
     }
+    if (
+      (await page
+        .getByTestId("inspector-rail-overview")
+        .getAttribute("aria-selected")) === "true"
+    )
+      await page.getByTestId("inspector-rail-diff").click()
     await page.getByTestId("git-review-all").click()
     await expect(
       drawer.getByText("Pending delivery", { exact: true }),

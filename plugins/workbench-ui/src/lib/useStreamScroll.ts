@@ -76,15 +76,26 @@ function windowStart(
   return start
 }
 
-type Position =
-  | { phase: "following" }
-  | { phase: "restoring"; anchor: Anchor }
-  | { phase: "detached"; firstId?: string; seen: Set<string> }
+export const STREAM_BOTTOM_SHOW_PILL_PX = 48
+export const STREAM_BOTTOM_REARM_PX = 4
+export const STREAM_PILL_SHOW_DEBOUNCE_MS = 150
 
-interface Controller {
-  layout: () => void
-  jump: () => void
-  earlier: () => void
+type ScrollMode =
+  | { kind: "following" }
+  | {
+      kind: "detached"
+      firstId?: string
+      seen: Set<string>
+      activityKey: string
+    }
+
+export interface StreamCommands {
+  scrollToEntry(id: string): void
+  jumpToBottom(): void
+}
+interface Controller extends StreamCommands {
+  layout(): void
+  loadEarlier(): void
 }
 
 export function useStreamScroll({
@@ -96,150 +107,241 @@ export function useStreamScroll({
   activityKey,
 }: StreamScrollOptions) {
   const key = streamAnchorKey(daemonId, workspaceId, threadId)
-  const initial = useMemo<Position>(() => {
-    const anchor = readAnchor(key)
-    return anchor ? { phase: "restoring", anchor } : { phase: "following" }
-  }, [key])
+  const initial = useMemo(() => ({ anchor: readAnchor(key) }), [key])
   const [view, setView] = useState<{
-    initial: Position
-    position: Position
+    initial: typeof initial
+    mode: ScrollMode
     focusedId?: string
-  }>({ initial, position: initial })
-  const { position, focusedId } =
-    view.initial === initial
-      ? view
-      : { position: initial, focusedId: undefined }
+  }>()
+  const current = view?.initial === initial ? view : undefined
+  const mode = current?.mode
   const firstId =
-    position.phase === "restoring"
-      ? position.anchor.entryId
-      : position.phase === "detached"
-        ? position.firstId
+    mode?.kind === "detached"
+      ? mode.firstId
+      : !mode
+        ? initial.anchor?.entryId
         : undefined
+  const focusedId = current?.focusedId
   const startIndex = useMemo(
     () => windowStart(entries, firstId, focusedId),
     [entries, firstId, focusedId],
   )
-  const newReplies = useMemo(() => {
-    if (position.phase !== "detached") return 0
-    // Older history can be prepended while a turn streams in the same batch.
-    const firstKnown = entries.findIndex((row) => position.seen.has(row.id))
+  const unseenReplies = useMemo(() => {
+    if (mode?.kind !== "detached") return 0
+    // History prepended before the first known entry isn't a new reply.
+    const firstKnown = entries.findIndex((row) => mode.seen.has(row.id))
     let count = 0
     for (let i = firstKnown + 1; i < entries.length; i++) {
-      if (entries[i].reply && !position.seen.has(entries[i].id)) count++
+      if (entries[i].reply && !mode.seen.has(entries[i].id)) count++
     }
     return count
-  }, [entries, position])
-  const latest = useRef({ entries, startIndex })
+  }, [entries, mode])
+  const [showPill, setShowPill] = useState(false)
+  const latest = useRef({ entries, startIndex, activityKey })
   const controller = useRef<Controller | null>(null)
 
-  // Observer callbacks can run as soon as the incoming stream is attached.
   useLayoutEffect(() => {
-    void activityKey
-    void position
-    latest.current = { entries, startIndex }
+    void mode
+    latest.current = { entries, startIndex, activityKey }
     controller.current?.layout()
-  }, [activityKey, entries, position, startIndex])
+  }, [entries, mode, startIndex, activityKey])
 
   useLayoutEffect(() => {
     const content = contentRef.current
     if (!content) return
     const viewport = findViewport(content)
+    const container =
+      viewport.closest<HTMLElement>("[data-thread-container]") ?? viewport
     const storage = trackAnchor(key)
-    if (initial.phase === "following") storage.clear()
-    let mode: Position = initial
+    let restore = initial.anchor
+    if (!restore) storage.clear()
+    let position: ScrollMode = { kind: "following" }
     let focusedRow: string | undefined
-    let anchor = initial.phase === "restoring" ? initial.anchor : undefined
-    let node: HTMLElement | undefined
-    let previousTop = viewport.scrollTop
-    let previousHeight = viewport.clientHeight
+    let anchor: Anchor | undefined
+    let pendingEntry: string | undefined
+    let prepend: { top: number; height: number } | undefined
     let readingUp = false
     let touchY: number | undefined
-    // Density zoom scales client rectangles but not scrollTop. Keep both
-    // the stored anchor and scroll compensation in the viewport's CSS pixels.
+    let frame = 0
+    let timer: number | undefined
+    let highlighted: HTMLElement | undefined
+    let highlightTimer: number | undefined
+    let previousTop = viewport.scrollTop
+    let previousHeight = viewport.scrollHeight
+    let previousClient = viewport.clientHeight
+    const distance = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
+    const rowById = (id: string) =>
+      Array.from(content.querySelectorAll<HTMLElement>(ROW)).find(
+        (row) => row.dataset.entryKey === id,
+      )
+    // Store anchor offsets in CSS pixels, independent of density zoom.
     const offset = (row: HTMLElement) =>
       (row.getBoundingClientRect().top - viewport.getBoundingClientRect().top) /
       (viewport.currentCSSZoom || 1)
+    const persist = () => {
+      if (position.kind === "detached" && anchor) storage.save(anchor)
+    }
+    const updatePill = () => {
+      if (
+        position.kind === "following" ||
+        distance() <= STREAM_BOTTOM_SHOW_PILL_PX
+      ) {
+        window.clearTimeout(timer)
+        timer = undefined
+        setShowPill(false)
+      } else if (timer === undefined) {
+        timer = window.setTimeout(
+          () => setShowPill(true),
+          STREAM_PILL_SHOW_DEBOUNCE_MS,
+        )
+      }
+    }
+    // A synchronous programmatic write records its destination immediately.
+    // Its delayed scroll event therefore has zero movement, while a reader's
+    // next gesture (even during the same animation frame) still wins.
     const remember = () => {
       previousTop = viewport.scrollTop
-      previousHeight = viewport.clientHeight
-      node = firstVisible(content, viewport.getBoundingClientRect().top)
-      const entryId = node?.dataset.entryKey
-      if (node && entryId) anchor = { entryId, offset: offset(node) }
+      previousHeight = viewport.scrollHeight
+      previousClient = viewport.clientHeight
+      if (position.kind === "detached") {
+        const row = firstVisible(content, viewport.getBoundingClientRect().top)
+        const entryId = row?.dataset.entryKey
+        if (row && entryId) anchor = { entryId, offset: offset(row) }
+      }
+      updatePill()
     }
-    const persist = () => {
-      if (mode.phase === "detached" && anchor) storage.save(anchor)
+    const transition = (next: ScrollMode) => {
+      position = next
+      setView({ initial, mode: next, focusedId: focusedRow })
     }
-    const transition = (position: Position) => {
-      mode = position
-      setView({ initial, position, focusedId: focusedRow })
-    }
-    const detach = (earlier = false) => {
-      const { entries: rows, startIndex: start } = latest.current
+    const detach = (index = latest.current.startIndex) => {
+      restore = undefined
+      const { entries: rows, activityKey } = latest.current
       transition({
-        phase: "detached",
-        firstId: rows[earlier ? Math.max(0, start - PAGE_SIZE) : start]?.id,
-        seen:
-          mode.phase === "detached"
-            ? mode.seen
-            : new Set(rows.map((row) => row.id)),
+        ...(position.kind === "detached"
+          ? position
+          : {
+              kind: "detached",
+              seen: new Set(rows.map((row) => row.id)),
+              activityKey,
+            }),
+        firstId: rows[index]?.id,
       })
     }
-    const earlier = () => {
-      if (!latest.current.startIndex) return
+    const loadEarlier = () => {
+      const start = latest.current.startIndex
+      if (!start || prepend) return
       readingUp = false
-      remember()
-      detach(true)
+      prepend = { top: viewport.scrollTop, height: viewport.scrollHeight }
+      detach(Math.max(0, start - PAGE_SIZE))
     }
-    const jump = () => {
+    const follow = () => {
       readingUp = false
-      anchor = node = undefined
+      anchor = undefined
+      restore = undefined
+      pendingEntry = undefined
+      prepend = undefined
       storage.clear()
-      transition({ phase: "following" })
+      transition({ kind: "following" })
+    }
+    const pin = () => {
+      if (position.kind !== "following") return
+      if (viewport === content)
+        content.lastElementChild?.scrollIntoView?.({ block: "end" })
+      else
+        viewport.scrollTop = Math.max(
+          0,
+          viewport.scrollHeight - viewport.clientHeight,
+        )
+      remember()
+    }
+    const jumpToBottom = () => {
+      follow()
+      pin()
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        pin()
+        frame = requestAnimationFrame(pin)
+      })
+    }
+    const scrollToEntry = (id: string) => {
+      const index = latest.current.entries.findIndex((row) => row.id === id)
+      if (index < 0) return
+      pendingEntry = id
+      readingUp = false
+      detach(Math.min(index, latest.current.startIndex))
+    }
+    const clearHighlight = () => {
+      if (highlighted) delete highlighted.dataset.highlighted
+      window.clearTimeout(highlightTimer)
+    }
+    const detectMovement = () => {
+      const movement = viewport.scrollTop - previousTop
+      const unchanged =
+        previousHeight === viewport.scrollHeight &&
+        previousClient === viewport.clientHeight
+      if (
+        unchanged &&
+        movement < 0 &&
+        distance() > STREAM_BOTTOM_REARM_PX &&
+        position.kind === "following"
+      )
+        detach()
+      if (position.kind === "detached") {
+        if (movement > 0) {
+          readingUp = false
+          if (unchanged && distance() <= STREAM_BOTTOM_REARM_PX) follow()
+        } else if (readingUp && viewport.scrollTop <= 1) loadEarlier()
+      }
     }
     const layout = () => {
-      if (mode.phase === "restoring" && !latest.current.entries.length) return
-      if (anchor && !node?.isConnected)
-        node = Array.from(content.querySelectorAll<HTMLElement>(ROW)).find(
-          (row) => row.dataset.entryKey === anchor?.entryId,
-        )
-      if (mode.phase === "restoring") {
-        if (node) {
+      // React layout may run before a pending native scroll event.
+      if (!restore && !prepend && !pendingEntry) detectMovement()
+      if (restore) {
+        if (!latest.current.entries.length) return
+        const row = rowById(restore.entryId)
+        if (row) {
+          viewport.scrollTop += offset(row) - restore.offset
           detach()
-          persist()
-        } else jump()
+        } else follow()
       }
-      if (mode.phase === "following") {
-        if (viewport === content)
-          content.lastElementChild?.scrollIntoView?.({ block: "end" })
-        else viewport.scrollTop = viewport.scrollHeight
-      } else {
-        // Scroll and ResizeObserver can fire in either order. When the row
-        // didn't move within the document, only the reader moved.
-        const movement = viewport.scrollTop - previousTop
-        const shift = anchor && node ? offset(node) - anchor.offset : 0
-        if (
-          movement &&
-          previousHeight === viewport.clientHeight &&
-          (!node || Math.abs(shift + movement) <= 1)
-        ) {
-          if (movement > 0) readingUp = false
-          remember()
-          if (readingUp && viewport.scrollTop <= 1) earlier()
-        } else if (Math.abs(shift) > 0.5) {
-          viewport.scrollTop += shift
+      if (position.kind === "following") {
+        pin()
+        return
+      }
+      if (prepend) {
+        viewport.scrollTop =
+          prepend.top + viewport.scrollHeight - prepend.height
+        prepend = undefined
+      }
+      if (pendingEntry) {
+        const row = rowById(pendingEntry)
+        pendingEntry = undefined
+        if (row) {
+          row.scrollIntoView?.({
+            block: "start",
+            behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")
+              .matches
+              ? "instant"
+              : "smooth",
+          })
+          clearHighlight()
+          highlighted = row
+          row.dataset.highlighted = "true"
+          highlightTimer = window.setTimeout(clearHighlight, 1200)
         }
       }
-      previousTop = viewport.scrollTop
-      previousHeight = viewport.clientHeight
+      remember()
     }
     const scroll = () => {
-      if (mode.phase === "detached" && previousTop !== viewport.scrollTop)
-        layout()
+      detectMovement()
+      remember()
     }
-    const gesture = (event: Event, up: boolean) => {
+    const gesture = (event: Event, delta: number) => {
       if (event.defaultPrevented) return
       for (const target of event.composedPath()) {
-        if (target === viewport) break
+        if (target === viewport || target === container) break
         if (
           target instanceof HTMLElement &&
           target.scrollTop > 0 &&
@@ -247,21 +349,18 @@ export function useStreamScroll({
         )
           return
       }
-      readingUp = up
-      if (
-        !up ||
-        (viewport.scrollHeight <= viewport.clientHeight &&
-          !latest.current.startIndex)
+      readingUp = delta < 0
+      if (!readingUp) return
+      if (viewport.scrollTop <= 1 && latest.current.startIndex) loadEarlier()
+      else if (
+        position.kind === "following" &&
+        viewport.scrollTop > 0 &&
+        distance() - delta > STREAM_BOTTOM_REARM_PX
       )
-        return
-      if (viewport.scrollTop <= 1 && latest.current.startIndex) earlier()
-      else if (mode.phase !== "detached") {
-        remember()
         detach()
-      }
     }
     const wheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && event.deltaY) gesture(event, event.deltaY < 0)
+      if (!event.ctrlKey && event.deltaY) gesture(event, event.deltaY)
     }
     const touchStart = (event: TouchEvent) => {
       touchY = event.touches.length === 1 ? event.touches[0].clientY : undefined
@@ -270,15 +369,37 @@ export function useStreamScroll({
       const previous = touchY
       touchStart(event)
       if (previous !== undefined && touchY !== undefined && touchY !== previous)
-        gesture(event, touchY > previous)
+        gesture(event, previous - touchY)
     }
     const keyDown = (event: KeyboardEvent) => {
-      if (event.target !== viewport || isImeCompositionKey(event)) return
+      if (
+        isImeCompositionKey(event) ||
+        (event.target instanceof Element &&
+          event.target.closest(
+            'input, textarea, select, [contenteditable], [role="textbox"], [role="dialog"], [role="menu"], [role="listbox"], [popover]',
+          ))
+      )
+        return
       if (
         ["PageUp", "Home", "ArrowUp"].includes(event.key) ||
         (event.shiftKey && event.key === " ")
-      )
-        gesture(event, true)
+      ) {
+        gesture(event, -Infinity)
+        if (
+          event.target instanceof Node &&
+          !viewport.contains(event.target) &&
+          !event.defaultPrevented
+        ) {
+          event.preventDefault()
+          const amount =
+            event.key === "Home"
+              ? viewport.scrollHeight
+              : event.key === "ArrowUp"
+                ? 40
+                : viewport.clientHeight
+          viewport.scrollBy?.({ top: -amount })
+        }
+      }
     }
     const focus = (event: FocusEvent) => {
       const target =
@@ -289,9 +410,9 @@ export function useStreamScroll({
           : undefined
       if (focusedRow === id) return
       focusedRow = id
-      setView({ initial, position: mode, focusedId: id })
+      setView({ initial, mode: position, focusedId: id })
     }
-    controller.current = { layout, jump, earlier }
+    controller.current = { layout, jumpToBottom, loadEarlier, scrollToEntry }
     const observer =
       typeof ResizeObserver === "undefined" ? null : new ResizeObserver(layout)
     if (viewport !== content) observer?.observe(viewport)
@@ -305,7 +426,7 @@ export function useStreamScroll({
     viewport.addEventListener("wheel", wheel, options)
     viewport.addEventListener("touchstart", touchStart, options)
     viewport.addEventListener("touchmove", touchMove, options)
-    viewport.addEventListener("keydown", keyDown, options)
+    container.addEventListener("keydown", keyDown, { signal: listeners.signal })
     window.addEventListener("pagehide", persist, options)
     layout()
     return () => {
@@ -314,14 +435,21 @@ export function useStreamScroll({
       controller.current = null
       observer?.disconnect()
       listeners.abort()
+      cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
+      clearHighlight()
     }
   }, [contentRef, initial, key])
 
   return {
-    detached: position.phase === "detached",
-    newReplies,
+    detached: mode?.kind === "detached",
+    showPill: mode?.kind === "detached" && showPill,
+    unseenReplies,
+    hasUnseenOutput:
+      mode?.kind === "detached" && mode.activityKey !== activityKey,
     startIndex,
-    jumpToBottom: () => controller.current?.jump(),
-    loadEarlier: () => controller.current?.earlier(),
+    jumpToBottom: () => controller.current?.jumpToBottom(),
+    scrollToEntry: (id: string) => controller.current?.scrollToEntry(id),
+    loadEarlier: () => controller.current?.loadEarlier(),
   }
 }

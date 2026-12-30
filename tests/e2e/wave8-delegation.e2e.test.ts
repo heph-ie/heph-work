@@ -153,6 +153,18 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
 
   await roster.getByTestId(`delegated-task-open-${run.taskId}`).click()
   await expect(labels).toHaveText(["Run tests"])
+  await drawer.getByRole("button", { name: /Close.*Run tests/ }).click()
+  await expect(tabs).toHaveCount(0)
+  await inspector.getByTestId("inspector-rail-overview").click()
+  const overview = inspector.getByTestId("thread-overview")
+  await expect(overview.getByTestId("overview-turn-1")).toContainText(
+    "Coordinate the review",
+  )
+  await overview
+    .getByTestId("overview-subagent")
+    .filter({ hasText: "Run tests" })
+    .click()
+  await expect(labels).toHaveText(["Run tests"])
   await expect(drawer.getByTestId("pending-approval-dock")).toContainText(
     "Perform execute",
   )

@@ -7,28 +7,25 @@ const work: StreamBlock = { kind: "work" }
 const intervention: StreamBlock = { kind: "intervention" }
 
 describe("stream rhythm", () => {
-  it("gives a new speaker or an intervention a full exchange gap", () => {
+  it("gives a new speaker a full exchange gap", () => {
     expect(streamSpacing(null, human)).toBe(0)
-    for (const previous of [
-      human,
-      intervention,
-      { ...lead, speaker: "writer" },
-    ])
+    for (const previous of [human, { ...lead, speaker: "writer" }])
       expect(streamSpacing(previous, lead)).toBe(22)
     expect(streamSpacing(lead, human)).toBe(22)
-    expect(streamSpacing(lead, intervention)).toBe(22)
+    expect(streamSpacing(intervention, lead)).toBe(12)
+    expect(streamSpacing(lead, intervention)).toBe(12)
   })
 
   it("keeps same-author follow-ups close without merging unrelated speakers", () => {
     expect(streamSpacing(lead, { ...lead })).toBe(6)
     expect(streamSpacing(human, human)).toBe(6)
-    expect(streamSpacing(intervention, intervention)).toBe(22)
+    expect(streamSpacing(intervention, intervention)).toBe(12)
   })
 
   it("separates prose and work more than adjacent work rows", () => {
     expect(streamSpacing(lead, work)).toBe(8)
     expect(streamSpacing(work, lead)).toBe(8)
     expect(streamSpacing(work, work)).toBe(2)
-    expect(streamSpacing(work, intervention)).toBe(22)
+    expect(streamSpacing(work, intervention)).toBe(12)
   })
 })

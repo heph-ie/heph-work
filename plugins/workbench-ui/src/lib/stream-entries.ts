@@ -22,6 +22,7 @@ export function projectTimeline(
   messages: readonly Message[],
   threadTurns: readonly Turn[],
   commands: readonly CommandResultMessage[],
+  taskIds: ReadonlySet<string> = new Set(),
 ) {
   const threadMessages = messages.toSorted((a, b) => a.sequence - b.sequence)
   const messageById = new Map(threadMessages.map((m) => [m.id, m]))
@@ -163,25 +164,29 @@ export function projectTimeline(
       })
       continue
     }
-    if (
-      message.notice ||
-      message.authorType === "system" ||
-      message.authorType === "gate_resolution"
-    )
-      entries.push({
-        ...row,
-        kind: "notice",
-        message,
-        block: { kind: "intervention" },
-      })
-    else if (message.authorType === "human")
-      entries.push({
-        ...row,
-        kind: "human",
-        message,
-        block: { kind: "prose", speaker: "human" },
-      })
-    else assistant({ message, turn: turnByMessageId.get(message.id) })
+    const { notice, authorType } = message
+    const hidden =
+      authorType === "gate_resolution" ||
+      notice?.kind === "gate_resolved" ||
+      (notice && "taskId" in notice && taskIds.has(notice.taskId))
+    // Keep hidden ledger messages as delivery anchors for follow-up turns.
+    if (!hidden) {
+      if (notice || authorType === "system")
+        entries.push({
+          ...row,
+          kind: "notice",
+          message,
+          block: { kind: "intervention" },
+        })
+      else if (authorType === "human")
+        entries.push({
+          ...row,
+          kind: "human",
+          message,
+          block: { kind: "prose", speaker: "human" },
+        })
+      else assistant({ message, turn: turnByMessageId.get(message.id) })
+    }
     for (const turn of anchoredTurnsByMessageId.get(message.id) ?? [])
       assistant({ turn })
   }

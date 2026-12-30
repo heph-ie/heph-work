@@ -167,6 +167,15 @@ it("keeps the same dock and reserved width across Files and Subagent, including 
   const switchTo = (tab: string) =>
     fireEvent.click(screen.getByTestId(`inspector-rail-${tab}`))
   checkDock(420)
+  const overview = screen.getByTestId("inspector-rail-overview")
+  expect(overview.previousElementSibling).toBeNull()
+  expect(overview.nextElementSibling).toBe(
+    screen.getByTestId("inspector-rail-files"),
+  )
+  switchTo("overview")
+  expect(overview.getAttribute("aria-selected")).toBe("true")
+  expect(ui.inspector.getState()).toBeNull()
+  checkDock(420)
   switchTo("subagent")
   checkDock(420)
   expect(screen.getByTestId("subagent-tab-list")).toBeTruthy()

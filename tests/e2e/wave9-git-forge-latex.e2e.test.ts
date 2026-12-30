@@ -26,6 +26,12 @@ async function openGit(page: Page, channelId: string) {
   await expect(toggle).toBeEnabled()
   if ((await toggle.getAttribute("aria-pressed")) === "false")
     await toggle.click()
+  if (
+    (await page
+      .getByTestId("inspector-rail-overview")
+      .getAttribute("aria-selected")) === "true"
+  )
+    await page.getByTestId("inspector-rail-diff").click()
   await expect(page.getByTestId("git-overview")).toBeVisible()
 }
 

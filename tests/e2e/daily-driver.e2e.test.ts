@@ -162,6 +162,12 @@ test("review, discard and revert with recoverable safety snapshot", async ({
   const channel = `nav-channel-${seed.dmChannelIds.claude}`
   await id(channel).click()
   await id("inspector-toggle-button").click()
+  if (
+    (await page
+      .getByTestId("inspector-rail-overview")
+      .getAttribute("aria-selected")) === "true"
+  )
+    await page.getByTestId("inspector-rail-diff").click()
   await expect(id("inspector-rail-diff")).toHaveAttribute(
     "aria-selected",
     "true",
@@ -247,8 +253,12 @@ test("review, discard and revert with recoverable safety snapshot", async ({
   writeFileSync(file, "recover me\n")
   await page.reload()
   await id(channel).click()
+  await id("inspector-toggle-button").click()
   await id("checkpoint-revert-button").click()
-  await id("checkpoint-revert-confirm").click()
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Revert checkpoint" })
+    .click()
   await expect.poll(() => readFileSync(file, "utf8")).toBe("delivered\n")
   const safety = git(
     "for-each-ref",

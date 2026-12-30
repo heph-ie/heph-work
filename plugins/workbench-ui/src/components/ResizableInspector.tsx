@@ -1,11 +1,21 @@
 import { useResizablePanel } from "@heph/ui"
-import { GitBranch, Maximize2, Minimize2, PanelLeft, X } from "lucide-react"
+import {
+  GitBranch,
+  ListTree,
+  Maximize2,
+  Minimize2,
+  PanelLeft,
+  X,
+} from "lucide-react"
 import { Activity, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp, useWorkbenchSnapshot } from "../app-context.js"
 import type { InspectorTabSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { TypedStorage } from "../lib/async-resource.js"
-import { latestThreadId } from "../lib/project-helpers.js"
+import {
+  channelThreadSelection,
+  latestThreadId,
+} from "../lib/project-helpers.js"
 import { providerKey } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
@@ -16,6 +26,7 @@ import { ResizeGrip } from "../primitives/ResizeGrip.js"
 import type { InspectorState } from "../routes.js"
 import { SlotMount } from "./SlotMount.js"
 import { SubagentDrawer } from "./SubagentDrawer.js"
+import { ThreadOverview } from "./ThreadOverview.js"
 import { usePanelSelection } from "./usePanelSelection.js"
 
 export const INSPECTOR_WIDTH_STORAGE_KEY = "heph.inspectorWidth"
@@ -94,6 +105,7 @@ function PluginInspectorPane({
 type BuiltInTab = NonNullable<InspectorState>["kind"]
 
 const tabIcons = {
+  overview: ListTree,
   subagent: GitBranch,
   plugin: PanelLeft,
 }
@@ -132,10 +144,12 @@ interface RailTabItem {
 export function ResizableInspector({
   inspector,
   pluginInspector = null,
+  onJump,
   onClose,
   onWidthChange,
   onDraggingChange,
 }: {
+  onJump?: (entryId: string) => void
   inspector: InspectorState
   pluginInspector?: PluginInspectorState | null
   onClose: () => void
@@ -158,7 +172,8 @@ export function ResizableInspector({
     window.addEventListener("resize", resize)
     return () => window.removeEventListener("resize", resize)
   }, [])
-  const subagent = inspector !== null && !pluginInspector
+  const subagent =
+    inspector?.kind === "subagent" && !pluginInspector ? inspector : undefined
   const width = clampInspectorWidth(
     expanded ? Math.max(normalWidth, viewport * 0.56) : normalWidth,
     viewport,
@@ -206,14 +221,14 @@ export function ResizableInspector({
   const params = pluginInspector?.params
   const param = (key: string) =>
     typeof params?.[key] === "string" ? params[key] : undefined
-  const inspectorThreadId = inspector?.parentThreadId ?? param("threadId")
+  const inspectorThreadId = subagent?.parentThreadId ?? param("threadId")
   const seedThread = inspectorThreadId
     ? threads.find((th) => th.id === inspectorThreadId)
-    : routeThreadId
-      ? threads.find((th) => th.id === routeThreadId)
+    : route?.kind === "channel"
+      ? channelThreadSelection(threads, route.channelId, route.threadId).thread
       : undefined
   const channelId =
-    inspector?.channelId ??
+    subagent?.channelId ??
     param("channelId") ??
     seedThread?.channelId ??
     routeChannelId
@@ -221,7 +236,7 @@ export function ResizableInspector({
     ? channels.find((ch) => ch.id === channelId)
     : undefined
   const workspaceId =
-    inspector?.workspaceId ??
+    subagent?.workspaceId ??
     param("workspaceId") ??
     channel?.workspaceId ??
     seedThread?.workspaceId ??
@@ -232,6 +247,7 @@ export function ResizableInspector({
   const threadId =
     inspectorThreadId ||
     seedThread?.id ||
+    routeThreadId ||
     (channelId ? latestThreadId(threads, channelId) : "") ||
     undefined
   const resolvedThread = threadId
@@ -262,9 +278,9 @@ export function ResizableInspector({
     ? agents.find((a) => a.id === channel.leadAgentId)
     : undefined
   const title =
-    (inspector?.origin === "provider"
-      ? providerText(inspector.title)
-      : inspector?.title) ||
+    (subagent?.origin === "provider"
+      ? providerText(subagent.title)
+      : subagent?.title) ||
     param("title") ||
     resolvedThread?.title ||
     (channel?.kind === "dm"
@@ -276,6 +292,10 @@ export function ResizableInspector({
     t.appName
 
   function selectTab(next: string) {
+    if (next === "overview") {
+      setInspector({ kind: "overview" })
+      return
+    }
     if (next !== "subagent") {
       ui?.inspector.openTab(next, {
         worktreePath,
@@ -379,7 +399,19 @@ export function ResizableInspector({
       })),
   ]
 
-  railTabs.sort((a, b) => a.order - b.order)
+  const coreOrder = ["diff", "files", "subagent"]
+  function rank(tab: RailTabItem) {
+    const index = coreOrder.indexOf(tab.value)
+    return index < 0 ? coreOrder.length : index
+  }
+  railTabs.sort((a, b) => rank(a) - rank(b) || a.order - b.order)
+  if (route?.kind === "channel")
+    railTabs.unshift({
+      order: 0,
+      value: "overview",
+      label: t.overview,
+      iconKind: "overview",
+    })
   const currentTabValue = activePluginTab
     ? activePluginTab.kind || activePluginTab.id
     : (inspector?.kind ?? "")
@@ -451,12 +483,19 @@ export function ResizableInspector({
                 }
               />
             ))}
-            {activePluginTab || !inspector ? null : (
+            {!activePluginTab && inspector?.kind === "overview" && threadId ? (
+              <ThreadOverview
+                key={threadId}
+                threadId={threadId}
+                onJump={onJump}
+              />
+            ) : null}
+            {!subagent ? null : (
               <SubagentDrawer
-                {...inspector}
+                {...subagent}
                 providers={providers}
-                channelId={inspector.channelId ?? channelId}
-                workspaceId={inspector.workspaceId ?? workspaceId}
+                channelId={subagent.channelId ?? channelId}
+                workspaceId={subagent.workspaceId ?? workspaceId}
               />
             )}
           </div>

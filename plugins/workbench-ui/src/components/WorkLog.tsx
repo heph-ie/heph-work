@@ -1,12 +1,14 @@
 import type { DecisionGate, Turn } from "@heph/protocol"
-import { ChevronDown, ChevronRight } from "lucide-react"
+import { ChevronDown, ChevronRight, Shield } from "lucide-react"
 import { useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import type { Dictionary } from "../i18n/index.js"
 import { formatDurationMs } from "../lib/format.js"
+import { permissionDetails } from "../lib/permission-details.js"
+import { formatClockTime } from "../lib/preferences.js"
 import { providerText } from "../lib/provider-text.js"
-import { asRecord } from "../lib/record.js"
+import { asRecord, firstNonBlank } from "../lib/record.js"
 import { approvalToolId, denied } from "../lib/turn-event-format.js"
 import {
   type ActivitySegment,
@@ -35,6 +37,7 @@ interface WorkLogProps extends Omit<FileContext, "threadId"> {
   showUnmatched?: boolean
   disclosure?: Map<string, boolean>
   paused?: boolean
+  hasPendingGate?: boolean
 }
 
 function summaryText(
@@ -87,6 +90,7 @@ function ActivityLog({
   disclosure,
   disclosureKey,
   paused,
+  hasPendingGate = gates.some((gate) => gate.status === "pending"),
   workspaceId,
   channelId,
   worktreePath,
@@ -104,7 +108,7 @@ function ActivityLog({
     paused ??
     (turn.status === "waiting_gate" ||
       gates.some((g) => g.turnId === turn.id && g.status === "pending"))
-  const live = isTail && (isRunning || waiting)
+  const live = isTail && (isRunning || waiting) && !(waiting && hasPendingGate)
   const thinking = Boolean(thinkingText.trim())
   const scope = {
     threadId: turn.threadId,
@@ -116,12 +120,7 @@ function ActivityLog({
   const byTool = new Map<string, DecisionGate[]>()
   const unmatched: DecisionGate[] = []
   for (const gate of gates) {
-    if (
-      gate.turnId !== turn.id ||
-      gate.kind !== "permission" ||
-      gate.status === "pending"
-    )
-      continue
+    if (gate.turnId !== turn.id || gate.status === "pending") continue
     const id = approvalToolId(gate)
     if (showUnmatched && !allTools.some((tool) => tool.id === id))
       unmatched.push(gate)
@@ -164,7 +163,14 @@ function ActivityLog({
     }
   })
   const groups = groupConsecutiveTools(rows)
-  const folded = groups.filter((group) => !standalone(group.tools[0]))
+  // Receipts must remain visible even with a collapsed activity summary.
+  function pinned(group: ToolGroup) {
+    return (
+      standalone(group.tools[0]) ||
+      group.tools.some((tool) => byTool.has(tool.id))
+    )
+  }
+  const folded = groups.filter((group) => !pinned(group))
   const collapsible = !!(thinking || folded.length)
   const active = rows.findLast(
     (tool) => tool.status === "pending" || tool.status === "in_progress",
@@ -216,7 +222,7 @@ function ActivityLog({
       ) : null}
       {groups.map((group) => {
         const tool = group.tools[0]
-        const visible = standalone(tool)
+        const visible = pinned(group)
         if (!visible && !open) return null
         return (
           <div
@@ -239,19 +245,50 @@ function ActivityLog({
                 group={group}
                 gatesByTool={byTool}
                 scope={scope}
-                expanded={!thinking && groups.length === 1 && !live}
+                expanded={
+                  visible || (!thinking && groups.length === 1 && !live)
+                }
               />
             )}
           </div>
         )
       })}
-      {(open || !collapsible || !tools.length) &&
-        unmatched.map((gate) => (
-          <div key={gate.id} className="flex items-center gap-2 text-ink-muted">
-            <span className="truncate">{providerText(gate.title)}</span>
-            <ApprovalChip gate={gate} />
-          </div>
-        ))}
+      {unmatched.map((gate) => (
+        <DecisionReceipt key={gate.id} gate={gate} />
+      ))}
     </div>
+  )
+}
+
+function DecisionReceipt({ gate }: { gate: DecisionGate }) {
+  const { preferences } = useApp()
+  const permission = permissionDetails(gate)
+  const detail = firstNonBlank(
+    asRecord(gate.payload).question,
+    permission?.description,
+    permission?.command,
+    permission?.resources.join(", "),
+    asRecord(gate.resolution).reason,
+  )
+  return (
+    <details className="min-w-0 text-xs text-ink-muted">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 py-0.5 hover:text-ink-primary">
+        <Shield aria-hidden className="shrink-0" size={14} />
+        <span className="truncate">{providerText(gate.title)}</span>
+        <ApprovalChip gate={gate} receipt />
+        <ChevronRight
+          aria-hidden
+          className="shrink-0 in-open:rotate-90"
+          size={12}
+        />
+      </summary>
+      <div className="whitespace-pre-wrap break-words pl-5">
+        {formatClockTime(
+          gate.resolvedAt ?? gate.createdAt,
+          preferences.timeFormat,
+        )}
+        {detail && ` · ${providerText(detail)}`}
+      </div>
+    </details>
   )
 }

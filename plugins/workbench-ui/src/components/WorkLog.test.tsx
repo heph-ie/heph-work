@@ -175,10 +175,12 @@ it("groups completed reads and exposes failure details with matching approval", 
   expect(screen.getByText('{"cmd":"pnpm test"}')).toBeTruthy()
 })
 
-it("keeps activity between prose blocks and replaces corrected text exactly once", () => {
+it("keeps activity between prose blocks through settlement even when the canonical reply differs", () => {
   stores.turn.set(() => [turn])
   const { container } = render(<TurnStream compact threadId={turn.threadId} />)
-  expect(screen.queryByTestId("thinking-state")).toBeNull()
+  expect(screen.getByTestId("thinking-state").textContent).toContain(
+    en.thinking,
+  )
   act(() =>
     stores.turnEvent.set(() => [
       {
@@ -233,9 +235,8 @@ it("keeps activity between prose blocks and replaces corrected text exactly once
       },
     ])
   })
-  expect(screen.getByText("Corrected")).toBeTruthy()
-  expect(container.textContent).toMatch(/Plan.*Corrected/)
-  expect(container.textContent).not.toMatch(/First|Last/)
+  expect(screen.queryByText("Corrected")).toBeNull()
+  expect(container.textContent).toMatch(/First.*Plan.*Last/)
   expect(
     screen
       .getByTestId("copy-msg-reply")
@@ -271,7 +272,9 @@ it("attributes a handoff to the triggering author and the actual recipient", () 
     { ...turn, triggerMessageId: source.id, status: "completed" },
   ])
   render(<TurnStream compact threadId={turn.threadId} />)
-  const strip = within(screen.getByTestId("handoff-strip"))
+  const handoff = screen.getByTestId("handoff-strip")
+  expect(handoff.className).not.toMatch(/before:|after:/)
+  const strip = within(handoff)
   expect(strip.getByText("Sender", { selector: "span" })).toBeTruthy()
   expect(strip.getByText("Reviewer")).toBeTruthy()
   expect(
@@ -299,9 +302,13 @@ it("folds a tall human prompt without losing its copy action", () => {
     },
   ])
   render(<TurnStream compact threadId={turn.threadId} />)
+  const row = screen.getByTestId("human-msg-human")
+  const clip = '[class*="max-h-[220px]"]'
+  expect(row.querySelector(clip)).toBeTruthy()
   const more = screen.getByRole("button", { name: en.showMore })
   expect(more.getAttribute("aria-expanded")).toBe("false")
   fireEvent.click(more)
+  expect(row.querySelector(clip)).toBeNull()
   const less = screen.getByRole("button", { name: en.showLess })
   expect(less.getAttribute("aria-expanded")).toBe("true")
   fireEvent.click(less)
@@ -396,14 +403,43 @@ it.each(["empty", "text_delta", "thinking"] as const)(
     expect(screen.getByTestId("tool-approval-chip-anonymous").textContent).toBe(
       en.cancelled,
     )
-    expect(screen.getAllByTestId(/^tool-approval-chip-/)).toHaveLength(2)
+    expect(screen.getAllByTestId(/^tool-approval-chip-/)).toHaveLength(3)
     const late = activity({ title: "Read", rawInput: { path: "a.ts" } })
     act(() => stores.turnEvent.set((events) => [...events, ...late.events]))
     const row = screen.getByTestId("tool-trace-item-t0")
     expect(within(row).getByTestId("tool-approval-chip-missing")).toBeTruthy()
-    expect(screen.getAllByTestId(/^tool-approval-chip-/)).toHaveLength(2)
+    expect(screen.getAllByTestId(/^tool-approval-chip-/)).toHaveLength(3)
   },
 )
+
+it("uses the dock as the only waiting indicator for pending gates", () => {
+  render(
+    <WorkLog
+      {...props}
+      gates={[{ ...approval("pending"), status: "pending" }]}
+    />,
+  )
+  expect(screen.queryByTestId("thinking-state")).toBeNull()
+  expect(screen.queryByText(en.waitingForInput)).toBeNull()
+})
+
+it("shows a single expandable receipt for a resolved question in a collapsed log", () => {
+  const gate = {
+    ...approval("decision"),
+    kind: "question" as const,
+    payload: { question: "Which file?" },
+    resolution: { outcome: "answered", answer: "private" },
+  }
+  render(<WorkLog {...settled} defaultExpanded={false} gates={[gate]} />)
+  const receipt = screen.getByTestId("tool-approval-chip-decision")
+  expect(receipt.textContent).toBe(en.answered)
+  const details = receipt.closest("details")
+  expect(details?.open).toBe(false)
+  fireEvent.click(screen.getByText("Read sources"))
+  expect(details?.open).toBe(true)
+  expect(details?.textContent).toContain("Which file?")
+  expect(details?.textContent).not.toContain("private")
+})
 
 it("updates file links when the workspace root arrives or changes", () => {
   const read = activity({ title: "Read", rawInput: { path: "/repo/a.ts" } })

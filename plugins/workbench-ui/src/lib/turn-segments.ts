@@ -1,9 +1,8 @@
-import type { DecisionGate, TurnEvent } from "@heph/protocol"
+import type { TurnEvent } from "@heph/protocol"
 import { providerSubagentOf } from "./provider-subagents.js"
 import { providerText } from "./provider-text.js"
 import { asRecord } from "./record.js"
 import {
-  approvalToolId,
   classifyToolIcon,
   collectToolCalls,
   describeTool,
@@ -37,48 +36,22 @@ export type TurnSegment =
 
 interface SegmentOptions {
   threadId?: string
-  gates?: readonly DecisionGate[]
   pluginToolNames?: ReadonlySet<string>
   boundaries?: readonly string[]
 }
 
-function isolate(tool: ToolTraceSummary, gates: Set<string>) {
-  return (
-    tool.icon === "edit" ||
-    tool.status === "failed" ||
-    gates.has(tool.id) ||
-    /^(ask_?(user_?question|parent|human_?gate)|request_?user_?input|handoff|fork(_?thread)?|compact|context_?(handoff|compaction))(?:$|[: (])/i.test(
-      tool.action ?? tool.name,
-    )
-  )
-}
-
 export function projectTurnSegments(
   events: readonly TurnEvent[],
-  {
-    threadId,
-    gates = [],
-    pluginToolNames,
-    boundaries = [],
-  }: SegmentOptions = {},
+  { threadId, pluginToolNames, boundaries = [] }: SegmentOptions = {},
 ): TurnSegment[] {
   const ordered = [...events].sort((a, b) => a.sequence - b.sequence)
-  const gateTools = new Set<string>()
   const cuts = boundaries.map((s) => Date.parse(s))
-  for (const gate of gates) {
-    if (gate.turnId !== ordered[0]?.turnId) continue
-    const id = approvalToolId(gate)
-    if (id) gateTools.add(id)
-    cuts.push(Date.parse(gate.createdAt))
-    if (gate.resolvedAt) cuts.push(Date.parse(gate.resolvedAt))
-  }
   const times = cuts.filter(Number.isFinite).sort((a, b) => a - b)
   let nextCut = 0
 
   const starts = new Map<string, ToolTraceSummary>()
   const hidden = new Set<string>()
   const plugins = new Map<string, SummarizedToolCall>()
-  const isolated = new Set<string>()
   for (const call of collectToolCalls(ordered)) {
     if (providerSubagentOf(call.payload, threadId)) {
       for (const e of call.events) hidden.add(e.id)
@@ -91,8 +64,6 @@ export function projectTurnSegments(
       continue
     }
     starts.set(call.events[0].id, tool)
-    if (isolate(tool, gateTools))
-      for (const e of call.events) isolated.add(e.id)
   }
 
   const segments: TurnSegment[] = []
@@ -138,7 +109,8 @@ export function projectTurnSegments(
     }
     if (author && speaker && author !== speaker) boundary(event.createdAt)
     speaker = author ?? speaker
-    if (hidden.has(event.id) || p.notice || event.kind === "diff") {
+    if (event.kind === "diff") continue
+    if (hidden.has(event.id) || p.notice) {
       boundary(event.createdAt)
       const tool = plugins.get(event.id)
       if (tool) segments.push({ kind: "plugin", id: event.id, tool })
@@ -157,16 +129,6 @@ export function projectTurnSegments(
       case "tool_result": {
         flushProse()
         const tool = starts.get(event.id)
-        const previous = activity.at(-1)
-        if (
-          previous &&
-          (isolated.has(previous.id) || isolated.has(event.id)) &&
-          (tool ||
-            event.kind === "thinking" ||
-            asRecord(previous.payload).toolCallId !== p.toolCallId)
-        ) {
-          flushActivity(false, event.createdAt)
-        }
         if (tool) tools.push(tool)
         if (
           tool ||

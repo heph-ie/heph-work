@@ -440,9 +440,12 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   await expect(drawer).toBeVisible()
   const inspector = page.getByTestId("resizable-inspector")
   const inspectorTabs = inspector.getByRole("tab")
-  await expect(inspectorTabs).toHaveCount(3)
-  for (const tab of ["diff", "files", "subagent"]) {
-    await expect(page.getByTestId(`inspector-rail-${tab}`)).toBeVisible()
+  const expectedTabs = ["overview", "diff", "files", "subagent"]
+  await expect(inspectorTabs).toHaveCount(expectedTabs.length)
+  for (const [index, tab] of expectedTabs.entries()) {
+    const item = inspectorTabs.nth(index)
+    await expect(item).toHaveAttribute("data-testid", `inspector-rail-${tab}`)
+    await expect(item).toBeVisible()
   }
   await expect(drawer.getByText("permission:allow")).toBeVisible({
     timeout: 30_000,

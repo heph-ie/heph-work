@@ -37,6 +37,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   localStorage.clear()
   vi.unstubAllGlobals()
 })
@@ -93,21 +94,37 @@ function Stream({
         )
     })
   })
-  const { detached, newReplies, jumpToBottom, startIndex, loadEarlier } =
-    useStreamScroll({
-      contentRef,
-      daemonId,
-      workspaceId,
-      threadId,
-      entries,
-      activityKey,
-    })
+  const {
+    detached,
+    unseenReplies,
+    hasUnseenOutput,
+    showPill,
+    scrollToEntry,
+    jumpToBottom,
+    startIndex,
+    loadEarlier,
+  } = useStreamScroll({
+    contentRef,
+    daemonId,
+    workspaceId,
+    threadId,
+    entries,
+    activityKey,
+  })
   return (
     <div
       ref={viewport}
       className={standalone ? undefined : "overflow-y-auto"}
       data-testid="host"
     >
+      <button type="button" onClick={() => scrollToEntry("1")}>
+        Go to first prompt
+      </button>
+      {showPill && (
+        <output>
+          {unseenReplies || (hasUnseenOutput ? "New output" : "Jump to bottom")}
+        </output>
+      )}
       <section>
         <div ref={contentRef}>
           {startIndex > 0 && (
@@ -124,7 +141,7 @@ function Stream({
           ))}
           {detached && (
             <button type="button" onClick={jumpToBottom}>
-              Jump {newReplies}
+              Jump {unseenReplies}
             </button>
           )}
         </div>
@@ -143,7 +160,7 @@ function scrollTo(top: number) {
 it("keeps following through layout scrolls, resizes and streaming", () => {
   const { rerender } = render(<Stream />)
   expect(host().scrollTop).toBe(300)
-  scrollTo(120)
+  scrollTo(299)
   expect(jump()).toBeNull()
   imageHeight = 51
   resize()
@@ -169,16 +186,15 @@ it.each([
     (key) => [key, () => fireEvent.keyDown(host(), { key })] as const,
   ),
 ] as const)(
-  "detaches on %s until an explicit jump, even at the bottom",
+  "detaches on %s and re-arms when scrolled to bottom",
   (_, gesture) => {
     const { rerender } = render(<Stream />)
     gesture()
     scrollTo(50)
-    scrollTo(300)
     rerender(<Stream entries={history(11)} />)
-    expect(host().scrollTop).toBe(300)
-    fireEvent.click(screen.getByText("Jump 1"))
-    expect(host().scrollTop).toBe(340)
+    expect(host().scrollTop).toBe(50)
+    expect(screen.getByText("Jump 1")).toBeTruthy()
+    scrollTo(336)
     expect(jump()).toBeNull()
     rerender(<Stream entries={history(12)} />)
     expect(host().scrollTop).toBe(380)
@@ -198,25 +214,102 @@ it("ignores zoom, editing, composition and downward gestures", () => {
 })
 
 it.each(["PageUp", "Home", "ArrowUp", " "])(
-  "only detaches on %j when the viewport itself receives the key",
+  "listens for %j from descendants, ignoring popovers",
   (key) => {
     render(<Stream />)
     const keyEvent = { key, shiftKey: key === " " }
     const button = screen.getByText("2")
-    const link = document.createElement("a")
-    link.href = "#details"
-    const details = document.createElement("details")
-    const summary = document.createElement("summary")
-    details.append(summary)
-    button.parentElement?.append(link, details)
-    for (const target of [button, link, details, summary]) {
-      fireEvent.keyDown(target, keyEvent)
-      expect(jump()).toBeNull()
-    }
-    fireEvent.keyDown(host(), keyEvent)
+    button.setAttribute("popover", "")
+    fireEvent.keyDown(button, keyEvent)
+    expect(jump()).toBeNull()
+    button.removeAttribute("popover")
+    fireEvent.keyDown(button, keyEvent)
     expect(jump()?.textContent).toBe("Jump 0")
   },
 )
+
+it("ignores wheel jitter and debounces only showing at >48px, with immediate hide and rearm at 4px", () => {
+  vi.useFakeTimers()
+  const { rerender } = render(<Stream />)
+  const advance = (ms: number) =>
+    act(() => {
+      vi.advanceTimersByTime(ms)
+    })
+  fireEvent.wheel(host(), { deltaY: -1 })
+  scrollTo(299)
+  expect(jump()).toBeNull()
+  scrollTo(252)
+  advance(200)
+  expect(screen.queryByRole("status")).toBeNull()
+  scrollTo(251)
+  advance(149)
+  expect(screen.queryByRole("status")).toBeNull()
+  advance(1)
+  expect(screen.getByRole("status").textContent).toBe("Jump to bottom")
+  rerender(<Stream activityKey="delta" />)
+  expect(screen.getByRole("status").textContent).toBe("New output")
+  rerender(<Stream entries={history(11)} activityKey="delta" />)
+  expect(screen.getByRole("status").textContent).toBe("1")
+  scrollTo(292)
+  expect(screen.queryByRole("status")).toBeNull()
+  scrollTo(335)
+  expect(jump()).toBeTruthy()
+  scrollTo(336)
+  expect(jump()).toBeNull()
+  scrollTo(240)
+  advance(150)
+  expect(screen.getByRole("status").textContent).toBe("Jump to bottom")
+})
+
+it("expands truncated history before scrolling and clears a temporary highlight", () => {
+  vi.useFakeTimers()
+  const scrollIntoView = vi.fn()
+  const original = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = scrollIntoView
+  try {
+    render(<Stream entries={history(200)} />)
+    expect(screen.queryByText("1")).toBeNull()
+    fireEvent.click(screen.getByText("Go to first prompt"))
+    const row = screen.getByText("1").parentElement
+    expect(scrollIntoView).toHaveBeenCalledWith({
+      block: "start",
+      behavior: "smooth",
+    })
+    expect(row?.dataset.highlighted).toBe("true")
+    expect(jump()).toBeTruthy()
+    act(() => {
+      vi.advanceTimersByTime(1200)
+    })
+    expect(row?.dataset.highlighted).toBeUndefined()
+  } finally {
+    HTMLElement.prototype.scrollIntoView = original
+  }
+})
+
+it("forces bottom immediately and over both frames but yields to a scrollbar drag", () => {
+  vi.useFakeTimers()
+  render(<Stream />)
+  scrollTo(80)
+  fireEvent.click(screen.getByText("Jump 0"))
+  expect(host().scrollTop).toBe(300)
+  imageHeight = 23
+  act(() => {
+    vi.advanceTimersToNextFrame()
+  })
+  expect(host().scrollTop).toBe(323)
+  imageHeight = 32
+  act(() => {
+    vi.advanceTimersToNextFrame()
+  })
+  expect(host().scrollTop).toBe(332)
+  scrollTo(80)
+  fireEvent.click(screen.getByText("Jump 0"))
+  scrollTo(130)
+  act(() => {
+    vi.advanceTimersToNextFrame()
+  })
+  expect(host().scrollTop).toBe(130)
+})
 
 it("skips commits for focus changes outside rows and within the same row", () => {
   const onRender = vi.fn()
@@ -257,7 +350,7 @@ it("lets a nested tool log consume upward gestures until it reaches its top", ()
   expect(jump()?.textContent).toBe("Jump 0")
 })
 
-it("does not overwrite the reading anchor when a taller viewport temporarily clamps scrollTop", () => {
+it("leaves viewport clamping to the browser when detached", () => {
   render(<Stream />)
   fireEvent.wheel(host(), { deltaY: -10 })
   scrollTo(240)
@@ -266,19 +359,22 @@ it("does not overwrite the reading anchor when a taller viewport temporarily cla
   resize()
   viewportHeight = 100
   resize()
-  expect(host().scrollTop).toBe(240)
+  expect(host().scrollTop).toBe(140)
   expect(jump()?.textContent).toBe("Jump 0")
 })
 
-it("keeps a wheel movement that arrives just before the browser dispatches scroll", () => {
-  const entries = history(10)
-  const { rerender } = render(<Stream entries={entries} />)
-  fireEvent.wheel(host(), { deltaY: -80 })
-  host().scrollTop = 220
-  rerender(<Stream entries={entries} activityKey="chunk" />)
-  fireEvent.scroll(host())
-  expect(host().scrollTop).toBe(220)
-})
+it.each([true, false])(
+  "keeps upward movement before the browser dispatches scroll (wheel %s)",
+  (wheel) => {
+    const entries = history(10)
+    const { rerender } = render(<Stream entries={entries} />)
+    if (wheel) fireEvent.wheel(host(), { deltaY: -80 })
+    host().scrollTop = 220
+    rerender(<Stream entries={entries} activityKey="chunk" />)
+    fireEvent.scroll(host())
+    expect(host().scrollTop).toBe(220)
+  },
+)
 
 it("counts only new reply identities, independent of chunks and completion", () => {
   const { rerender } = render(<Stream />)
@@ -312,11 +408,11 @@ it("keeps prepended history out of the new-reply count", () => {
     />,
   )
   expect(jump()?.textContent).toBe("Jump 1")
-  expect(host().scrollTop).toBe(137)
+  expect(host().scrollTop).toBe(97)
 })
 
 it.each([true, false])(
-  "compensates for image decode and reflow (scroll first %s)",
+  "never overrides native scrolling during image decode and reflow (scroll first %s)",
   (scrollFirst) => {
     render(<Stream />)
     fireEvent.wheel(host(), { deltaY: -10 })
@@ -324,11 +420,11 @@ it.each([true, false])(
     imageHeight = 83
     if (scrollFirst) scrollTo(60)
     resize()
-    expect(host().scrollTop).toBe(173)
+    expect(host().scrollTop).toBe(scrollFirst ? 60 : 90)
     fireEvent.scroll(host())
     imageHeight = 119
     fireEvent.load(screen.getByAltText("preview"))
-    expect(host().scrollTop).toBe(209)
+    expect(host().scrollTop).toBe(scrollFirst ? 60 : 90)
     expect(jump()?.textContent).toBe("Jump 0")
   },
 )
@@ -601,15 +697,15 @@ it.each([0.94, 1.07])(
     expect(host().scrollTop).toBeCloseTo(115)
     imageHeight = 47
     resize()
-    expect(host().scrollTop).toBeCloseTo(162)
+    expect(host().scrollTop).toBeCloseTo(115)
     fireEvent.click(screen.getByText("Earlier"))
-    expect(host().scrollTop).toBeCloseTo(3362)
+    expect(host().scrollTop).toBeCloseTo(3315)
     unmount()
     render(<Stream entries={entries} />)
     const position = screen
-      .getByText("87")
+      .getByText("86")
       .closest("[data-entry-key]")
       ?.getBoundingClientRect().top
-    expect(position).toBeCloseTo(20 - 35 * scale)
+    expect(position).toBeCloseTo(20 - 28 * scale)
   },
 )

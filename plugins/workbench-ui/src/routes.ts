@@ -39,4 +39,4 @@ export type SubagentInspector = {
   | { origin: "provider"; provider: ProviderSubagent }
 )
 
-export type InspectorState = SubagentInspector | null
+export type InspectorState = { kind: "overview" } | SubagentInspector | null

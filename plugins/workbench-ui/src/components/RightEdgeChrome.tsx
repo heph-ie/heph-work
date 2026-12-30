@@ -11,8 +11,10 @@ import {
   useWorkbenchSnapshot,
 } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
-import { isSubagentThread } from "../lib/project-helpers.js"
+import { channelThreadSelection } from "../lib/project-helpers.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
+import { rememberedSubagent } from "../lib/subagent-tabs.js"
+import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { Button } from "../primitives/Button.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
@@ -67,21 +69,10 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
   const channel = isThreadRoute
     ? channels.find((ch) => ch.id === route.channelId)
     : undefined
-  const channelThreads = channel
-    ? threads
-        .filter((candidate) => candidate.channelId === channel.id)
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    : []
-  const visibleChannelThreads = channelThreads.filter(
-    (candidate) => !isSubagentThread(candidate),
-  )
   const thread =
-    route?.kind === "channel"
-      ? (channelThreads.find((candidate) => candidate.id === route.threadId) ??
-        visibleChannelThreads.at(-1) ??
-        channelThreads.at(-1))
+    isThreadRoute && channel
+      ? channelThreadSelection(threads, channel.id, route.threadId).thread
       : undefined
-
   const activeThreadId = thread?.id
   const workspace = channel
     ? workspaces.find((ws) => ws.id === channel.workspaceId)
@@ -111,12 +102,8 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
     }
   }
 
-  const subagent = activeThreadId
-    ? tasks
-        .filter((task) => task.parentThreadId === activeThreadId)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
-    : undefined
-  const showInspectorToggle = inspectorOpen || !!firstTab || !!subagent
+  const providers = useProviderSubagents(activeThreadId ?? "")
+  const showInspectorToggle = inspectorOpen || !!firstTab || !!activeThreadId
   const chrome = useRef<HTMLDivElement>(null)
   const extraButtons = compact
     ? 0
@@ -138,9 +125,29 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
       setInspector(null)
       return
     }
+    if (
+      activeThreadId &&
+      lastInspectorKind === "subagent" &&
+      (providers.length ||
+        tasks.some(
+          (task) => task.parentThreadId === activeThreadId && !task.detachedAt,
+        ))
+    ) {
+      setInspector(
+        rememberedSubagent(stores, activeThreadId) ?? {
+          kind: "subagent",
+          origin: "list",
+          parentThreadId: activeThreadId,
+          title: t.subagents,
+          workspaceId,
+          channelId,
+        },
+      )
+      return
+    }
     const tab =
       (lastInspectorKind && resolveInspectorTab(tabs, "", lastInspectorKind)) ||
-      firstTab
+      (!activeThreadId && firstTab)
     if (tab) {
       ui?.inspector.openTab(tab.kind || tab.id, {
         workspaceId,
@@ -149,16 +156,8 @@ export function RightEdgeChrome({ onBackToApp }: { onBackToApp: () => void }) {
         worktreePath: inspectPath,
         title: inspectorTitle,
       })
-    } else if (subagent) {
-      setInspector({
-        kind: "subagent",
-        taskId: subagent.id,
-        childThreadId: subagent.childThreadId,
-        parentThreadId: subagent.parentThreadId,
-        title: subagent.title,
-        workspaceId: subagent.workspaceId,
-        channelId,
-      })
+    } else if (activeThreadId) {
+      setInspector({ kind: "overview" })
     }
   }
 

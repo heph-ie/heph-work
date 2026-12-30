@@ -19,16 +19,12 @@ afterEach(() => {
   t = en
 })
 
-it("delays empty thinking for 200 ms and cancels the pending timer on unmount", () => {
-  const view = render(<ThinkingState />)
-  act(() => vi.advanceTimersByTime(199))
-  expect(screen.queryByTestId("thinking-state")).toBeNull()
-  act(() => vi.advanceTimersByTime(1))
-  expect(screen.getByTestId("thinking-state")).toBeTruthy()
+it("reserves the thinking row immediately without a mount timer", () => {
+  render(<ThinkingState />)
+  expect(screen.getByTestId("thinking-state").textContent).toContain(
+    en.thinking,
+  )
   expect(screen.queryByTestId("thinking-elapsed")).toBeNull()
-  view.unmount()
-  const second = render(<ThinkingState />)
-  second.unmount()
   expect(vi.getTimerCount()).toBe(0)
 })
 

@@ -14,7 +14,7 @@ async function streamTurn(boot: Boot, root: string, page: Page) {
   return { stream, daemon, seed, channel }
 }
 
-test("WorkLog groups exploration, exposes edits and failures, and freezes elapsed time for approval", async ({
+test("WorkLog groups exploration, exposes edits and failures, and keeps approval on the gated tool", async ({
   page,
   boot,
   root,
@@ -49,7 +49,7 @@ test("WorkLog groups exploration, exposes edits and failures, and freezes elapse
     status: "failed",
     rawOutput: { error: "File not found" },
   })
-  tool("edit", "Edit", {
+  tool("tc_perm_1", "Edit", {
     content: [
       {
         type: "diff",
@@ -75,9 +75,8 @@ test("WorkLog groups exploration, exposes edits and failures, and freezes elapse
   })
 
   const row = (id: string) => page.getByTestId(`tool-trace-item-${id}`)
-  const explore = page.getByRole("button", {
-    name: /Read 2 files · Searched 2 times · 6 matches · Fetched 2 pages/,
-  })
+  const state = page.getByTestId("thinking-state")
+  const explore = state.getByRole("button")
   await expect(explore).toHaveAttribute("aria-expanded", "false")
   await expect(row("read1")).toHaveCount(0)
   await expect(row("missing")).toBeVisible()
@@ -100,11 +99,9 @@ test("WorkLog groups exploration, exposes edits and failures, and freezes elapse
   await expect(row("grep")).toContainText("function")
   await expect(row("glob")).toContainText("*.ts")
   await expect(row("api")).toContainText("https://docs.example/api")
-  const edit = row("edit")
+  const edit = row("tc_perm_1")
   await edit.getByRole("button", { name: /Edit.*README.md.*\+2 −1/ }).click()
   await expect(edit.locator("pre")).toHaveText("-old\n+new\n+notes")
-  const state = page.getByTestId("thinking-state")
-  await state.getByRole("button").click()
   await expect(page.getByText("Confirming the last step")).toBeVisible()
   await row("shell")
     .getByRole("button", { name: /pnpm test.*Exit 0/ })
@@ -123,17 +120,23 @@ test("WorkLog groups exploration, exposes edits and failures, and freezes elapse
   const elapsed = state.getByTestId("thinking-elapsed")
   await page.clock.fastForward(3000)
   await expect(elapsed).toHaveText(/^[1-9]\d*s$/)
-  const ticking = Number.parseInt(await elapsed.innerText(), 10)
   stream.permission()
-  await expect(state).toContainText("Waiting for your input")
-  const frozen = await elapsed.innerText()
-  expect(Number.parseInt(frozen, 10)).toBeGreaterThanOrEqual(ticking)
+  await expect(page.getByTestId("pending-approval-dock")).toContainText(
+    "Perform edit",
+  )
+  await expect(state).toHaveCount(0)
   await page.clock.fastForward(5000)
-  await expect(elapsed).toHaveText(frozen)
+  await expect(state).toHaveCount(0)
   await page.getByTestId("approval-approve").click()
   await expect(page.getByText(/permission:allow/)).toBeVisible()
   await expect(state).toHaveCount(0)
   await expect(row("missing")).toContainText("Failed · File not found")
+  await expect(page.getByTestId("gate-resolved-notice")).toHaveCount(0)
+  const logs = page.getByTestId(/^tool-trace-(?!item-)/)
+  await expect(logs).toHaveCount(1)
+  const chip = edit.getByTestId(/^tool-approval-chip-/)
+  await expect(chip).toHaveText("Approved")
+  await expect(chip.locator("svg")).toBeVisible()
 })
 
 test("wheel detaches a live stream, counts new replies and restores a daemon-scoped reading position", async ({
@@ -146,9 +149,7 @@ test("wheel detaches a live stream, counts new replies and restores a daemon-sco
   stream.chunk(
     Array.from({ length: 64 }, (_, i) => `\n\nSection ${i}`).join(""),
   )
-  const viewport = page.locator("main .overflow-y-auto").filter({
-    has: page.locator("[data-stream-width]"),
-  })
+  const viewport = page.getByTestId("stream-viewport")
   const distance = () =>
     viewport.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)
   const jump = page.getByTestId("jump-to-bottom")
@@ -158,7 +159,23 @@ test("wheel detaches a live stream, counts new replies and restores a daemon-sco
   await viewport.hover()
   await page.mouse.wheel(0, -580)
   await expect(jump).toBeInViewport()
+  await expect(jump).toHaveText("Jump to bottom")
+  await expect(viewport.getByTestId("jump-to-bottom")).toHaveCount(0)
+  const frame = await viewport.boundingBox()
+  const pill = await jump.boundingBox()
+  if (!frame || !pill) throw new Error("Jump control or viewport is missing")
+  expect(
+    Math.abs(frame.x + frame.width / 2 - pill.x - pill.width / 2),
+  ).toBeLessThan(2)
+  expect(frame.y + frame.height - pill.y - pill.height).toBeCloseTo(12, 0)
   await expect.poll(distance).toBeGreaterThan(500)
+  await page.mouse.wheel(0, 1000)
+  await expect(jump).toHaveCount(0)
+  stream.chunk("\n\nReattached output")
+  await expect(page.getByText("Reattached output")).toBeInViewport()
+  await expect.poll(distance).toBeLessThanOrEqual(1)
+  await page.mouse.wheel(0, -580)
+  await expect(jump).toHaveText("Jump to bottom")
   const reply = page
     .locator("[data-entry-key]")
     .filter({ hasText: "Section 63" })
@@ -171,7 +188,7 @@ test("wheel detaches a live stream, counts new replies and restores a daemon-sco
 
   stream.chunk("\n\nEnd of the report")
   await expect(page.getByText("End of the report")).toBeAttached()
-  await expect(jump).toHaveText("New activity")
+  await expect(jump).toHaveText("New output")
   await stayedPut()
   stream.finish()
   await expect(page.getByTestId("composer-stop")).toHaveCount(0)
@@ -209,4 +226,87 @@ test("wheel detaches a live stream, counts new replies and restores a daemon-sco
   await expect(replies).toHaveCount(4)
   await expect(replies.last()).toBeInViewport()
   await expect.poll(distance).toBeLessThanOrEqual(1)
+})
+
+test("sending follows a detached stream and Overview navigates prompts, the plan and file edits", async ({
+  page,
+  boot,
+  root,
+}) => {
+  await page.setViewportSize({ width: 1600, height: 900 })
+  const { stream } = await streamTurn(boot, root, page)
+  stream.update({
+    sessionUpdate: "plan",
+    entries: [
+      { content: "Review content", priority: "high", status: "completed" },
+      {
+        content: "Rewrite introduction",
+        priority: "medium",
+        status: "in_progress",
+      },
+    ],
+  })
+  stream.update({
+    sessionUpdate: "tool_call",
+    toolCallId: "docs",
+    title: "Edit",
+    kind: "edit",
+    status: "completed",
+    content: [
+      {
+        type: "diff",
+        path: "README.md",
+        oldText: "old\n",
+        newText: "new\nnotes\n",
+      },
+    ],
+  })
+  stream.chunk(Array.from({ length: 64 }, (_, i) => `\n\nResult ${i}`).join(""))
+  stream.finish()
+  await expect(page.getByText("Result 63", { exact: true })).toBeInViewport()
+  const viewport = page.getByTestId("stream-viewport")
+  const jump = page.getByTestId("jump-to-bottom")
+  await viewport.hover()
+  await page.mouse.wheel(0, -580)
+  await expect(jump).toHaveText("Jump to bottom")
+  await page.getByTestId("composer-input").fill("Next question")
+  await page.getByTestId("composer-send").click()
+  await expect(jump).toHaveCount(0)
+  await expect(page.getByText("hello from mock")).toBeInViewport()
+  await expect
+    .poll(() =>
+      viewport.evaluate(
+        (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+      ),
+    )
+    .toBeLessThanOrEqual(1)
+  await page.getByTestId("inspector-toggle-button").click()
+  const panel = page.getByTestId("resizable-inspector")
+  await expect(panel.getByRole("tab").first()).toHaveAccessibleName("Overview")
+  const overview = panel.getByTestId("thread-overview")
+  await expect(overview.getByTestId("overview-meta")).toContainText(/claude/i)
+  const plan = overview.getByTestId("overview-plan")
+  await expect(plan).toContainText("Review content")
+  await expect(
+    overview.locator("summary").filter({ hasText: "Plan" }),
+  ).toContainText(/1\s*\/\s*2/)
+  const first = overview.getByTestId("overview-turn-1")
+  await expect(first).toContainText(/#1\s*Check the implementation/)
+  await expect(overview.getByTestId("overview-turn-2")).toContainText(
+    /#2\s*Next question/,
+  )
+  const target = viewport
+    .locator("[data-entry-key]")
+    .filter({ hasText: "Check the implementation" })
+  await expect(target).not.toBeInViewport()
+  await first.click()
+  await expect(target).toHaveAttribute("data-highlighted", "true")
+  await expect(target).toBeInViewport()
+  await expect(jump).toHaveText("Jump to bottom")
+  const file = overview.getByTestId("overview-file")
+  await expect(file).toContainText("README.md")
+  await file.click()
+  await expect(panel.getByTestId("inspector-files-panel")).toContainText(
+    "# e2e",
+  )
 })

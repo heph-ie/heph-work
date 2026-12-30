@@ -13,7 +13,7 @@ import { formatDurationMs } from "../lib/format.js"
 import { formatClockTime } from "../lib/preferences.js"
 import { providerText } from "../lib/provider-text.js"
 import { asRecord } from "../lib/record.js"
-import { secretMask } from "../lib/secret-mask.js"
+import { relativePath } from "../lib/tool-diff.js"
 import { denied } from "../lib/turn-event-format.js"
 import {
   classifyToolIcon,
@@ -27,16 +27,6 @@ export interface FileContext {
   workspaceId?: string
   channelId?: string
   worktreePath?: string
-}
-
-function relativePath(value: string | undefined, root?: string) {
-  if (!value || value.includes(secretMask)) return
-  let path = value.replaceAll("\\", "/")
-  const base = root?.replaceAll("\\", "/").replace(/\/+$/, "")
-  if (base && path.startsWith(`${base}/`)) path = path.slice(base.length + 1)
-  if (/^(?:\/|[a-z][\w+.-]*:)/i.test(path) || path.split("/").includes(".."))
-    return
-  return path.replace(/^\.\//, "")
 }
 
 function FileLink({
@@ -65,7 +55,13 @@ function FileLink({
   )
 }
 
-export function ApprovalChip({ gate }: { gate: DecisionGate }) {
+export function ApprovalChip({
+  gate,
+  receipt,
+}: {
+  gate: DecisionGate
+  receipt?: boolean
+}) {
   const { t, preferences } = useApp()
   const outcome = asRecord(gate.resolution).outcome ?? gate.resolution
   const [label, color] =
@@ -78,18 +74,22 @@ export function ApprovalChip({ gate }: { gate: DecisionGate }) {
         ? [t.approved, "text-m-eucalyptus"]
         : denied(gate)
           ? [t.denied, "text-m-rose"]
-          : [t.resolved, "text-ink-muted"]
+          : outcome === "answered"
+            ? [t.answered, "text-m-eucalyptus"]
+            : [t.resolved, "text-ink-muted"]
   const time = formatClockTime(
     gate.resolvedAt ?? gate.createdAt,
     preferences.timeFormat,
   )
   return (
     <span
-      className={`ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] ${color}`}
+      className={`inline-flex shrink-0 items-center gap-1 text-[11px] ${receipt ? "rounded-full bg-subtle px-1.5" : "ml-auto"} ${color}`}
       data-testid={`tool-approval-chip-${gate.id}`}
       title={`${providerText(gate.title)} · ${time}`}
     >
-      <Shield aria-hidden className="shrink-0" size={12} strokeWidth={1.75} />
+      {!receipt && (
+        <Shield aria-hidden className="shrink-0" size={12} strokeWidth={1.75} />
+      )}
       {label}
     </span>
   )

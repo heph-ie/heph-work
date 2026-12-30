@@ -6,8 +6,10 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { ThreadOverview } from "../../workbench-ui/src/components/ThreadOverview.js"
 import { TurnStream } from "../../workbench-ui/src/components/TurnStream.js"
 import { en } from "../../workbench-ui/src/i18n/en.js"
 import { renderMarkdown } from "../../workbench-ui/src/lib/markdown.js"
@@ -20,6 +22,12 @@ const client = new DaemonRpcClient({
 })
 const show = vi.fn()
 const stores = {
+  thread: [{ id: "th", workspaceId: "ws", channelId: "ch", worktreeId: "wt" }],
+  agent: [],
+  channel: [],
+  workspace: [],
+  delegatedTask: [],
+  overviewEventsByTurnId: new Map(),
   providerEventsByThreadId: createStore(new Map()),
   message: [] as unknown[],
   turn: [] as unknown[],
@@ -55,11 +63,15 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 it("restores a checkpoint only on confirmation and reports the safety ID", async () => {
-  render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
+  render(<ThreadOverview threadId="th" />)
   fireEvent.click(screen.getByTestId("checkpoint-revert-button"))
   expect(screen.getByRole("dialog").textContent).toContain("safety checkpoint")
   expect(call).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByTestId("checkpoint-revert-confirm"))
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", {
+      name: "Revert checkpoint",
+    }),
+  )
   expect(call).toHaveBeenCalledWith("worktree.revertCheckpoint", {
     worktreePath,
     checkpointId: "cp_123",
@@ -86,7 +98,7 @@ it.each(["./src/a.ts#L42", "src/a.ts:42"])(
   },
 )
 
-it("renders a linked checkpoint once alongside its agent reply", () => {
+it("shows a linked checkpoint only in Overview", () => {
   stores.turn.push({
     id: "turn",
     status: "completed",
@@ -107,6 +119,8 @@ it("renders a linked checkpoint once alongside its agent reply", () => {
   try {
     render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
     expect(screen.getByText("done")).toBeTruthy()
+    expect(screen.queryByTestId("checkpoint-revert-button")).toBeNull()
+    render(<ThreadOverview threadId="th" />)
     expect(screen.getAllByTestId("checkpoint-revert-button")).toHaveLength(1)
   } finally {
     stores.message.pop()
