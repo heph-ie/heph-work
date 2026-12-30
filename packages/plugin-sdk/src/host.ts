@@ -108,6 +108,8 @@ export type EffectivePermissionPolicy =
   "readonly" | "ask" | "accept_edits" | "full_access"
 
 export interface AgentToolCallerContext {
+  /** Owning workspace when the tool targets a different project. */
+  readonly threadWorkspaceId?: string
   readonly workspaceId: string
   readonly channelId: string
   readonly threadId: string

@@ -157,6 +157,14 @@ it("scopes agent discovery and bounded reads to registered skills in the calling
     workspaceId: "w",
     threadId: "t",
   })
+  await read.handler(
+    { name: "Local" },
+    { ...caller, threadWorkspaceId: "home" },
+  )
+  expect(dispatch).toHaveBeenLastCalledWith("workspace.resolveRoot", {
+    workspaceId: "w",
+    threadId: undefined,
+  })
   const fetch = (name: string) => read.handler({ name }, caller)
   expect(await fetch("local")).toEqual({
     _untrustedData: true,

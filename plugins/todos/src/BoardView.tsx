@@ -1,5 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
+import { isProjectWorkspace } from "@heph/protocol"
 import { Button, SegmentedControl, Select, useAsyncResource } from "@heph/ui"
 import {
   Check,
@@ -31,7 +32,7 @@ export function BoardView({
   onReady,
 }: {
   ctx: HephClientContext
-  onReady?: (show: (draft?: CreateDraft) => void) => () => void
+  onReady?: (show: (target: CreateDraft | string) => void) => () => void
 }) {
   const live = useAsyncResource(
     () => ctx.rpc.call<WorkTodo[]>("todos.list", {}),
@@ -62,11 +63,16 @@ export function BoardView({
     setDrag("")
     setOver("")
   }
-  const create = useCallback(
-    (draft?: CreateDraft) => setModal({ mode: "create", draft }),
+  const show = useCallback(
+    (target: CreateDraft | string) =>
+      setModal(
+        typeof target === "string"
+          ? { mode: "detail", id: target }
+          : { mode: "create", draft: target },
+      ),
     [setModal],
   )
-  useEffect(() => onReady?.(create), [create, onReady])
+  useEffect(() => onReady?.(show), [show, onReady])
   const close = () =>
     setDialog((prev) =>
       prev.generation === generation ? { generation } : prev,
@@ -138,7 +144,7 @@ export function BoardView({
     )
   }
   const add = (
-    <Button size="sm" variant="ink" onClick={() => create()}>
+    <Button size="sm" variant="ink" onClick={() => show({})}>
       <Plus size={14} />
       {t("New task", "新建任务")}
     </Button>
@@ -211,7 +217,7 @@ export function BoardView({
             }}
             options={[
               { value: "", label: t("All workspaces", "所有工作区") },
-              ...snapshot.workspaces.map((w) => ({
+              ...snapshot.workspaces.filter(isProjectWorkspace).map((w) => ({
                 value: w.id,
                 label: w.name,
               })),

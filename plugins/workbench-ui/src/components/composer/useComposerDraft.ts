@@ -53,7 +53,7 @@ function emptyDraft() {
       requestId: string
       executionConfig?: FirstMessageRetry["executionConfig"]
     } | null,
-    deliveryChoice: createStore<{ turnId?: string }>({}),
+    deliveryChoice: createStore<{ turnId?: string; projectId?: string }>({}),
     queueEdits: createStore<string[]>([]),
     attachments: createStore<UploadedAttachment[]>([]),
     contexts: createStore<DraftContext[]>([]),
@@ -104,7 +104,14 @@ export function useComposerDraft(
     (turnId?: string) => {
       if (turnId === draft.deliveryChoice.getSnapshot().turnId) return
       draft.retry = null
-      draft.deliveryChoice.set(() => ({ turnId }))
+      draft.deliveryChoice.set((choice) => ({ ...choice, turnId }))
+    },
+    [draft],
+  )
+  const setProjectId = useCallback(
+    (projectId: string) => {
+      draft.retry = null
+      draft.deliveryChoice.set((choice) => ({ ...choice, projectId }))
     },
     [draft],
   )
@@ -127,6 +134,7 @@ export function useComposerDraft(
     if (
       !draft.editor &&
       !draft.body.getSnapshot() &&
+      draft.deliveryChoice.getSnapshot().projectId === undefined &&
       !draft.error.getSnapshot()?.restore &&
       !draft.sendInFlight.getSnapshot().length &&
       !draft.queueEdits.getSnapshot().length &&
@@ -228,10 +236,15 @@ export function useComposerDraft(
     }
   }
 
-  function captureDraft(rawBody: string, mentions: ComposerMentions) {
+  function captureDraft(
+    rawBody: string,
+    mentions: ComposerMentions,
+    targetWorkspaceId?: string,
+  ) {
     const payload = JSON.stringify([
       rawBody,
       mentions,
+      targetWorkspaceId,
       noteTurn,
       ...fileIds,
       attachments.map((attachment) => attachment.id),
@@ -252,7 +265,7 @@ export function useComposerDraft(
     let submittedChoice = deliveryChoice
     function resetNote() {
       if (noteTurn === undefined) return
-      submittedChoice = {}
+      submittedChoice = { projectId: deliveryChoice.projectId }
       draft.deliveryChoice.set(() => submittedChoice)
     }
     function recover(message: string, first?: FirstMessageRetry) {
@@ -272,8 +285,7 @@ export function useComposerDraft(
         else if (snapshot) editor.restoreSnapshot(snapshot)
         else editor.setText(rawBody)
         target.body.set(() => rawBody)
-        if (target.deliveryChoice.getSnapshot().turnId !== noteTurn)
-          target.deliveryChoice.set(() => ({ turnId: noteTurn }))
+        target.deliveryChoice.set(() => deliveryChoice)
         target.fileIds.set(() => fileIds)
         if (contexts.length)
           target.contexts.set((current) => [
@@ -325,6 +337,7 @@ export function useComposerDraft(
     visit,
     generation,
     deliveryChoice,
+    setProjectId,
     sending: blocked(pending, body),
     sendInFlight: draft.sendInFlight,
     beginSend,

@@ -76,3 +76,33 @@ it("reports missing MCP without suggesting tools or substitutes", () => {
   expect(policy).toContain("Never substitute native cron")
   expect(policy).toContain("successful managed tool result")
 })
+
+it("keeps optional Work Agent guidance scoped to the coordinating Lead", () => {
+  const home = {
+    ...dm,
+    isBotHome: true,
+    hasTeammates: true,
+    botConfig: { codeWork: "workers" as const },
+  }
+  const policy = render(home)
+  expect(policy).toContain("Coordinator mode")
+  expect(policy).toMatch(
+    /description, skills and defaultWorkspaceId in list_team_agents/,
+  )
+  expect(policy).toMatch(
+    /Prefer a matching specialist Bot via targetAgentProfileId/,
+  )
+  expect(policy).toContain("Fall back to targetEngine")
+  expect(policy).toContain("targetWorkspaceId")
+  expect(policy).toContain('isolation: "worktree"')
+  expect(policy).not.toMatch(/Preferred Work Agent|Use native Read/)
+  const detached = render({ ...home, mcpAttached: false })
+  expect(detached).toContain("not attached")
+  expect(detached).not.toMatch(/delegate_task|targetWorkspaceId/)
+  const child = render({ ...home, isSubagent: true })
+  expect(child).not.toMatch(/Coordinator mode|Bot Home|delegate_task/)
+  expect(child).toContain("Use native Read")
+  const direct = render({ ...home, botConfig: { codeWork: "self" } })
+  expect(direct).toContain("targetWorkspaceId")
+  expect(direct).not.toMatch(/Coordinator mode|specialist Bot/)
+})

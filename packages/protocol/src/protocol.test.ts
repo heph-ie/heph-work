@@ -836,6 +836,24 @@ describe("@heph/protocol avatars, templates, persona fields & gate options", () 
     }
     expect(personaConfigHash(cosmeticVariant)).toBe(h0)
 
+    expect(
+      personaConfigHash({ ...base, botConfig: { codeWork: "self" } }),
+    ).toBe(h0)
+    const coordinator = personaConfigHash({
+      ...base,
+      botConfig: { codeWork: "workers" },
+    })
+    expect(coordinator).not.toBe(h0)
+    expect(
+      personaConfigHash({
+        ...base,
+        botConfig: {
+          codeWork: "workers",
+          worker: { providerId: "codex" },
+        },
+      }),
+    ).not.toBe(coordinator)
+
     // Session-binding fields must alter hash
     expect(
       personaConfigHash({ ...base, systemPrompt: "Be thorough and concise!" }),

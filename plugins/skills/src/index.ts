@@ -40,11 +40,18 @@ function describe({ name, description, source }: InstalledSkill) {
 }
 
 export default defineHostPlugin((ctx) => {
-  async function registry({ workspaceId, threadId }: AgentToolCallerContext) {
+  async function registry({
+    workspaceId,
+    threadId,
+    threadWorkspaceId,
+  }: AgentToolCallerContext) {
     const { rootPath } = z.object({ rootPath: z.string().min(1) }).parse(
       await ctx.rpc.dispatch("workspace.resolveRoot", {
         workspaceId,
-        threadId,
+        threadId:
+          threadWorkspaceId && threadWorkspaceId !== workspaceId
+            ? undefined
+            : threadId,
       }),
     )
     return (

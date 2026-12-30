@@ -3,6 +3,7 @@ import type {
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
 import type { Automation, AutomationRunStatus } from "@heph/protocol"
+import { isProjectWorkspace } from "@heph/protocol"
 import {
   ConfirmDialog,
   createTranslator,
@@ -44,7 +45,9 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
       value={workspace}
       options={[
         { value: "", label: t("All workspaces", "所有工作区") },
-        ...snapshot.workspaces.map((w) => ({ value: w.id, label: w.name })),
+        ...snapshot.workspaces
+          .filter(isProjectWorkspace)
+          .map((w) => ({ value: w.id, label: w.name })),
       ]}
       onChange={setWorkspace}
     />

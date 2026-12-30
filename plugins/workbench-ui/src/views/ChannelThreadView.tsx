@@ -1,5 +1,12 @@
 import type { ContextHandoff, Message, Thread } from "@heph/protocol"
-import { FileDiff, GitMerge, MoreHorizontal, Plus, Square } from "lucide-react"
+import {
+  FileDiff,
+  GitMerge,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Square,
+} from "lucide-react"
 import {
   type RefObject,
   useEffect,
@@ -8,6 +15,8 @@ import {
   useState,
 } from "react"
 import { useApp } from "../app-context.js"
+import { BotEditorDialog } from "../components/BotEditorDialog.js"
+import { BotHomeHeader } from "../components/BotHomeHeader.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { ConversationTeamStack } from "../components/ConversationTeamStack.js"
 import { InlineConversationTitle } from "../components/InlineConversationTitle.js"
@@ -119,6 +128,7 @@ export function ChannelThreadView({
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
+  const [editingBot, setEditingBot] = useState<string>()
   const [actionError, setActionError] = useState<string | null>(null)
   const [mergingBack, setMergingBack] = useState(false)
   const mergingBackRef = useRef(false)
@@ -160,6 +170,10 @@ export function ChannelThreadView({
   }
 
   const workspace = workspaces.find((ws) => ws.id === channel.workspaceId)
+  const homeBot =
+    workspace?.kind === "bot_home" && !thread?.parentThreadId
+      ? agents.find((agent) => agent.id === workspace.botAgentId)
+      : undefined
   const activeLeadId = thread?.activeAgentProfileId ?? channel.leadAgentId
   const parentThread = thread?.parentThreadId
     ? threads.find((candidate) => candidate.id === thread.parentThreadId)
@@ -258,7 +272,7 @@ export function ChannelThreadView({
     (nested && thread.title?.trim()) ||
     conversationDisplayTitle(channel, thread, agents, t.mainThread)
   const moreMenuItems: DropdownMenuItem[] = []
-  if (onOpenCreateThread) {
+  if (onOpenCreateThread && workspace?.kind !== "bot_home") {
     moreMenuItems.push({
       id: "new-thread",
       label: t.newThread,
@@ -314,7 +328,17 @@ export function ChannelThreadView({
                 <Square aria-hidden size={14} fill="currentColor" />
               </Button>
             ) : null}
-            {moreMenuItems.length > 0 ? (
+            {homeBot ? (
+              <Button
+                aria-label={t.editAgent}
+                title={t.editAgent}
+                size="icon"
+                variant="ghost"
+                onClick={() => setEditingBot(homeBot.id)}
+              >
+                <Pencil aria-hidden size={14} strokeWidth={1.75} />
+              </Button>
+            ) : moreMenuItems.length > 0 ? (
               <DropdownMenu
                 align="right"
                 ariaLabel={t.moreActions}
@@ -329,60 +353,68 @@ export function ChannelThreadView({
           </div>
         }
         left={
-          <div className="flex min-w-0 items-center gap-2">
-            {(viewingSubagent || canMergeBack) && thread?.parentThreadId ? (
-              <Button
-                data-testid="back-to-parent-thread"
-                onClick={() => {
-                  const targetParentId = thread.parentThreadId
-                  if (!targetParentId) {
-                    return
-                  }
-                  navigate({
-                    kind: "channel",
-                    channelId: parentThread?.channelId ?? channel.id,
-                    threadId: targetParentId,
-                  })
-                }}
-                size="sm"
-                variant="ghost"
-              >
-                ← {parentThread?.title ?? t.mainThread}
-              </Button>
-            ) : null}
-            <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] tracking-[-0.015em]">
-              {workspace ? (
-                <>
-                  <span className="max-w-[clamp(140px,25vw,320px)] truncate text-ink-secondary">
-                    {workspace.name}
-                  </span>
-                  <span aria-hidden className="text-ink-muted">
-                    /
-                  </span>
-                </>
+          homeBot && thread ? (
+            <BotHomeHeader
+              bot={homeBot}
+              threads={visibleChannelThreads}
+              threadId={thread.id}
+            />
+          ) : (
+            <div className="flex min-w-0 items-center gap-2">
+              {(viewingSubagent || canMergeBack) && thread?.parentThreadId ? (
+                <Button
+                  data-testid="back-to-parent-thread"
+                  onClick={() => {
+                    const targetParentId = thread.parentThreadId
+                    if (!targetParentId) {
+                      return
+                    }
+                    navigate({
+                      kind: "channel",
+                      channelId: parentThread?.channelId ?? channel.id,
+                      threadId: targetParentId,
+                    })
+                  }}
+                  size="sm"
+                  variant="ghost"
+                >
+                  ← {parentThread?.title ?? t.mainThread}
+                </Button>
               ) : null}
-              <InlineConversationTitle
+              <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] tracking-[-0.015em]">
+                {workspace ? (
+                  <>
+                    <span className="max-w-[clamp(140px,25vw,320px)] truncate text-ink-secondary">
+                      {workspace.name}
+                    </span>
+                    <span aria-hidden className="text-ink-muted">
+                      /
+                    </span>
+                  </>
+                ) : null}
+                <InlineConversationTitle
+                  key={thread?.id ?? channel.id}
+                  title={inspectorTitle}
+                  channelId={channel.id}
+                  threadId={nested ? thread.id : undefined}
+                />
+              </div>
+              {thread && inspectPath && (
+                <WorktreeBranchPopover
+                  key={`branch-${thread.id}`}
+                  tree={worktree}
+                  thread={thread}
+                  path={inspectPath}
+                  title={inspectorTitle}
+                />
+              )}
+              <ConversationTeamStack
                 key={thread?.id ?? channel.id}
-                title={inspectorTitle}
-                channelId={channel.id}
-                threadId={nested ? thread.id : undefined}
+                channel={channel}
+                thread={thread}
               />
             </div>
-            {thread && inspectPath && (
-              <WorktreeBranchPopover
-                key={`branch-${thread.id}`}
-                tree={worktree}
-                thread={thread}
-                path={inspectPath}
-                title={inspectorTitle}
-              />
-            )}
-            <ConversationTeamStack
-              key={thread?.id ?? channel.id}
-              channel={channel}
-              thread={thread}
-            />
-          </div>
+          )
         }
       />
       {actionError !== null ? (
@@ -402,7 +434,13 @@ export function ChannelThreadView({
           </button>
         </div>
       ) : null}
-      {sidebarCollapsed && visibleChannelThreads.length > 1 ? (
+      {homeBot && editingBot === homeBot.id ? (
+        <BotEditorDialog
+          agent={homeBot}
+          close={() => setEditingBot(undefined)}
+        />
+      ) : null}
+      {!homeBot && sidebarCollapsed && visibleChannelThreads.length > 1 ? (
         <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-hairline px-5 [scrollbar-width:none]">
           {visibleChannelThreads.map((candidate) => {
             const active = thread?.id === candidate.id

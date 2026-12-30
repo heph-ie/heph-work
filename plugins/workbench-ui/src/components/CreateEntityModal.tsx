@@ -1,4 +1,9 @@
-import type { AgentProfile, Channel, Thread, Workspace } from "@heph/protocol"
+import {
+  type Channel,
+  isProjectWorkspace,
+  type Thread,
+  type Workspace,
+} from "@heph/protocol"
 import {
   Button,
   Dialog,
@@ -7,35 +12,17 @@ import {
   Input,
   isImeCompositionKey,
   Select,
-  type SelectOption,
-  Textarea,
 } from "@heph/ui"
-import { ChevronRight } from "lucide-react"
-import { useId, useMemo, useState } from "react"
+import { useId, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 
-import {
-  ACCESS_LEVELS,
-  type AccessLevel,
-  accessLevelLabel,
-  agentFieldsFromAccessLevel,
-  readDefaultAccessLevel,
-  readDefaultHostToolsPolicy,
-} from "../lib/permissions.js"
-import { engineLabel, isActiveAgent } from "../lib/project-helpers.js"
-import { useEnginePresets } from "../lib/useEngineIds.js"
+import { isActiveAgent } from "../lib/project-helpers.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import { CliOptionsProbeSection } from "./CliOptionsProbeSection.js"
+import { BotEditorDialog } from "./BotEditorDialog.js"
 
 export type CreateEntityMode = "agent" | "channel"
 
-/**
- * Lightweight modal to create a Workspace (when none exists), an Agent
- * (+ its 1v1 DM channel & starter thread), or a multi-agent Channel
- * (with non-null Lead Agent — Red Line #2). All text inputs carry the
- * shared CJK IME composition Enter guard (Red Line #6).
- */
 export function CreateEntityModal({
   mode,
   workspaceId,
@@ -45,8 +32,19 @@ export function CreateEntityModal({
   mode: CreateEntityMode
   onClose: () => void
 }) {
+  if (mode === "agent") return <BotEditorDialog close={onClose} />
+  return <CreateChannelDialog workspaceId={workspaceId} onClose={onClose} />
+}
+
+function CreateChannelDialog({
+  workspaceId,
+  onClose,
+}: {
+  workspaceId?: string
+  onClose: () => void
+}) {
   const { client, stores, t, navigate } = useApp()
-  const workspaces = useStore(stores.workspace)
+  const workspaces = useStore(stores.workspace).filter(isProjectWorkspace)
   const activeWorkspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
   const agents = useStore(stores.agent).filter(
@@ -55,23 +53,8 @@ export function CreateEntityModal({
       (a.kind !== "engine" || !a.workspaceId) &&
       (!a.workspaceId || a.workspaceId === activeWorkspace?.id),
   )
-  const engines = useEnginePresets(false, mode === "agent")
-
-  const defaultAccessLevel = useMemo(() => readDefaultAccessLevel(), [])
-
   const [wsName, setWsName] = useState("workspace")
   const [wsPath, setWsPath] = useState("")
-
-  const [agentName, setAgentName] = useState("")
-  const [providerId, setProviderId] = useState<string>("codex")
-  const [agentPrompt, setAgentPrompt] = useState("")
-  const [accessLevel, setAccessLevel] =
-    useState<AccessLevel>(defaultAccessLevel)
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [modelId, setModelId] = useState<string | undefined>(undefined)
-  const [configOptions, setConfigOptions] = useState<
-    Record<string, string> | undefined
-  >(undefined)
 
   const [channelName, setChannelName] = useState("")
   const [memberIds, setMemberIds] = useState<string[]>(() =>
@@ -81,15 +64,6 @@ export function CreateEntityModal({
 
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-
-  const accessLevelOptions = useMemo<SelectOption<AccessLevel>[]>(
-    () =>
-      ACCESS_LEVELS.map((level) => ({
-        value: level,
-        label: accessLevelLabel(level, t),
-      })),
-    [t],
-  )
 
   const formId = useId()
 
@@ -119,66 +93,33 @@ export function CreateEntityModal({
     setError(null)
     try {
       const ws = await ensureWorkspace()
-      if (mode === "agent") {
-        const trimmedName = agentName.trim()
-        if (!trimmedName) {
-          throw new Error(t.agentNameRequired)
-        }
-        const trimmedPrompt = agentPrompt.trim()
-        const agent = await client.call<AgentProfile>("agent.create", {
-          defaultModel: modelId,
-          defaultConfigOptions: configOptions,
-          name: trimmedName,
-          providerId,
-          ...agentFieldsFromAccessLevel(accessLevel),
-          hostToolsPolicy: readDefaultHostToolsPolicy(),
-          ...(trimmedPrompt ? { systemPrompt: trimmedPrompt } : {}),
-        })
-        const dm = await client.call<Channel>("channel.create", {
-          workspaceId: ws.id,
-          kind: "dm",
-          name: `dm-${agent.name}`,
-          leadAgentId: agent.id,
-          memberAgentIds: [agent.id],
-        })
-        const thread = await client.call<Thread>("thread.create", {
-          workspaceId: ws.id,
-          channelId: dm.id,
-          title: `DM · ${agent.name}`,
-        })
-        navigate({ kind: "channel", channelId: dm.id, threadId: thread.id })
-        onClose()
-      } else {
-        const trimmedName = channelName.trim().replace(/^#/, "")
-        if (!trimmedName) {
-          throw new Error(t.channelNameRequired)
-        }
-        const members = memberIds.filter((id) =>
-          agents.some((a) => a.id === id),
-        )
-        if (members.length === 0) {
-          throw new Error(t.channelMemberRequired)
-        }
-        const effectiveLead = members.includes(leadId) ? leadId : members[0]
-        const channel = await client.call<Channel>("channel.create", {
-          workspaceId: ws.id,
-          kind: "channel",
-          name: trimmedName,
-          leadAgentId: effectiveLead,
-          memberAgentIds: members,
-        })
-        const thread = await client.call<Thread>("thread.create", {
-          workspaceId: ws.id,
-          channelId: channel.id,
-          title: trimmedName,
-        })
-        navigate({
-          kind: "channel",
-          channelId: channel.id,
-          threadId: thread.id,
-        })
-        onClose()
+      const trimmedName = channelName.trim().replace(/^#/, "")
+      if (!trimmedName) {
+        throw new Error(t.channelNameRequired)
       }
+      const members = memberIds.filter((id) => agents.some((a) => a.id === id))
+      if (members.length === 0) {
+        throw new Error(t.channelMemberRequired)
+      }
+      const effectiveLead = members.includes(leadId) ? leadId : members[0]
+      const channel = await client.call<Channel>("channel.create", {
+        workspaceId: ws.id,
+        kind: "channel",
+        name: trimmedName,
+        leadAgentId: effectiveLead,
+        memberAgentIds: members,
+      })
+      const thread = await client.call<Thread>("thread.create", {
+        workspaceId: ws.id,
+        channelId: channel.id,
+        title: trimmedName,
+      })
+      navigate({
+        kind: "channel",
+        channelId: channel.id,
+        threadId: thread.id,
+      })
+      onClose()
     } catch (cause) {
       setError(formatErrorMessage(cause))
     } finally {
@@ -199,13 +140,6 @@ export function CreateEntityModal({
     })
   }
 
-  const accessSummary =
-    accessLevel === defaultAccessLevel &&
-    !modelId &&
-    !Object.keys(configOptions ?? {}).length
-      ? t.followsGlobalDefault
-      : accessLevelLabel(accessLevel, t)
-
   return (
     <Dialog
       open
@@ -213,7 +147,7 @@ export function CreateEntityModal({
       onClose={onClose}
       size="sm"
       closeLabel={t.close}
-      title={mode === "agent" ? t.newAgent : t.newChannel}
+      title={t.newChannel}
       footer={
         <>
           <Button
@@ -239,7 +173,7 @@ export function CreateEntityModal({
     >
       <form
         id={formId}
-        data-testid={`create-modal-${mode}`}
+        data-testid="create-modal-channel"
         onKeyDownCapture={(event) => {
           // Guard implicit submit before text controls stop IME propagation.
           if (isImeCompositionKey(event) && event.key === "Enter") {
@@ -273,168 +207,53 @@ export function CreateEntityModal({
           </div>
         ) : null}
 
-        {mode === "agent" ? (
-          <div className="space-y-3">
-            <div className="text-[12px] text-ink-secondary">
-              <div className="pb-1.5">{t.agentPreset}</div>
-              <div className="grid grid-cols-5 gap-1.5">
-                {engines.map(({ id, label }) => {
-                  const selected = providerId === id
-                  return (
-                    <button
-                      className={`flex cursor-pointer flex-col items-center gap-1 rounded-[var(--r-sm)] py-2 text-[11px] transition-all ${
-                        selected
-                          ? "bg-accent-soft font-medium text-accent-text shadow-[inset_0_0_0_1px_var(--accent-bg)]"
-                          : "bg-canvas text-ink-secondary hover:bg-hover hover:text-ink-primary"
-                      }`}
-                      key={id}
-                      onClick={() => {
-                        setProviderId(id)
-                        setModelId(undefined)
-                        setConfigOptions(undefined)
-                      }}
-                      type="button"
-                    >
-                      <AgentIcon agentId={id} size="16" />
-                      <span className="max-w-full truncate px-1">
-                        {engineLabel({ id, label })}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            <Field label={t.agentName}>
-              <Input
-                data-testid="create-agent-name"
-                onChange={(event) => setAgentName(event.target.value)}
-                value={agentName}
-              />
-            </Field>
-
-            <Field label={t.instructions}>
-              <Textarea
-                data-testid="create-agent-prompt"
-                onChange={(event) => setAgentPrompt(event.target.value)}
-                placeholder={t.systemPrompt}
-                value={agentPrompt}
-              />
-            </Field>
-
-            <div className="rounded-[var(--r-md)] bg-canvas/60 shadow-hairline">
-              <button
-                aria-expanded={advancedOpen}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[12px] text-ink-secondary transition-colors hover:text-ink-primary"
-                data-testid="agent-advanced-toggle"
-                onClick={() => setAdvancedOpen((prev) => !prev)}
-                type="button"
-              >
-                <span className="inline-flex items-center gap-1.5 font-medium">
-                  <ChevronRight
-                    aria-hidden
-                    className={`shrink-0 text-ink-muted transition-transform duration-[var(--t-fast)] ${
-                      advancedOpen ? "rotate-90" : ""
+        <div className="space-y-3">
+          <Field label={t.channelName}>
+            <Input
+              data-testid="create-channel-name"
+              onChange={(event) => setChannelName(event.target.value)}
+              placeholder="architecture"
+              value={channelName}
+            />
+          </Field>
+          <div className="text-[12px] text-ink-secondary">
+            <div className="pb-1.5">{t.selectMembers}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {agents.map((agent) => {
+                const checked = memberIds.includes(agent.id)
+                return (
+                  <button
+                    className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-[12px] transition-all ${
+                      checked
+                        ? "bg-accent-soft font-medium text-accent-text shadow-[inset_0_0_0_1px_var(--accent-bg)]"
+                        : "bg-canvas text-ink-secondary hover:bg-hover"
                     }`}
-                    size={12}
-                    strokeWidth={1.75}
-                  />
-                  <span>{t.advancedDefaults}</span>
-                </span>
-                {!advancedOpen && (
-                  <span className="truncate rounded-[5px] bg-subtle px-1.5 py-0.5 text-[11px] text-ink-muted">
-                    {accessSummary}
-                  </span>
-                )}
-              </button>
-
-              {advancedOpen ? (
-                <div className="space-y-3 border-t border-hairline px-3 py-3">
-                  <div className="text-[11.5px] text-ink-secondary">
-                    <div className="pb-1">{t.accessLevel}</div>
-                    <Select
-                      ariaLabel={t.accessLevel}
-                      className="w-full"
-                      onChange={setAccessLevel}
-                      options={accessLevelOptions}
-                      size="sm"
-                      testId="create-agent-access-select"
-                      value={accessLevel}
-                      variant="field"
-                    />
-                  </div>
-
-                  <CliOptionsProbeSection
-                    cwd={activeWorkspace?.rootPath}
-                    enabled={advancedOpen}
-                    modelId={modelId}
-                    onChange={(patch) => {
-                      if ("modelId" in patch) {
-                        setModelId(patch.modelId)
-                      }
-                      if ("configOptions" in patch) {
-                        setConfigOptions(patch.configOptions)
-                      }
-                    }}
-                    providerId={providerId}
-                    testIdPrefix="create-agent"
-                    configOptions={configOptions}
-                  />
-                </div>
-              ) : null}
+                    key={agent.id}
+                    onClick={() => toggleMember(agent.id)}
+                    type="button"
+                  >
+                    <AgentIcon agentId={agent.providerId} size="13" />
+                    <span>{agent.name}</span>
+                  </button>
+                )
+              })}
             </div>
           </div>
-        ) : (
-          <div className="space-y-3">
-            <Field label={t.channelName}>
-              <Input
-                data-testid="create-channel-name"
-                onChange={(event) => setChannelName(event.target.value)}
-                placeholder="architecture"
-                value={channelName}
-              />
-            </Field>
-            <div className="text-[12px] text-ink-secondary">
-              <div className="pb-1.5">{t.selectMembers}</div>
-              <div className="flex flex-wrap gap-1.5">
-                {agents.map((agent) => {
-                  const checked = memberIds.includes(agent.id)
-                  return (
-                    <button
-                      className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-[12px] transition-all ${
-                        checked
-                          ? "bg-accent-soft font-medium text-accent-text shadow-[inset_0_0_0_1px_var(--accent-bg)]"
-                          : "bg-canvas text-ink-secondary hover:bg-hover"
-                      }`}
-                      key={agent.id}
-                      onClick={() => toggleMember(agent.id)}
-                      type="button"
-                    >
-                      <AgentIcon agentId={agent.providerId} size="13" />
-                      <span>{agent.name}</span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-            <div className="grid gap-1.5 text-label">
-              <span className="font-medium">{t.selectLead}</span>
-              <Select
-                ariaLabel={t.selectLead}
-                className="w-full"
-                disabled={!memberIds.length}
-                placeholder={t.selectLead}
-                onChange={setLeadId}
-                value={
-                  memberIds.includes(leadId) ? leadId : (memberIds[0] ?? "")
-                }
-                options={agents
-                  .filter((agent) => memberIds.includes(agent.id))
-                  .map((agent) => ({ value: agent.id, label: agent.name }))}
-              />
-            </div>
+          <div className="grid gap-1.5 text-label">
+            <span className="font-medium">{t.selectLead}</span>
+            <Select
+              ariaLabel={t.selectLead}
+              className="w-full"
+              disabled={!memberIds.length}
+              placeholder={t.selectLead}
+              onChange={setLeadId}
+              value={memberIds.includes(leadId) ? leadId : (memberIds[0] ?? "")}
+              options={agents
+                .filter((agent) => memberIds.includes(agent.id))
+                .map((agent) => ({ value: agent.id, label: agent.name }))}
+            />
           </div>
-        )}
+        </div>
 
         {error ? (
           <div

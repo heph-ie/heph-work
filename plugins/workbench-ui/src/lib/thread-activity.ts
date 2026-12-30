@@ -70,6 +70,15 @@ export function indexActivity(input: ActivityInput) {
   }
 }
 
+export function homeThreadIds(
+  activity: ReturnType<typeof indexActivity>,
+  workspaceId: string,
+) {
+  return (activity.children.get(undefined) ?? [])
+    .filter((thread) => thread.workspaceId === workspaceId)
+    .map((thread) => thread.id)
+}
+
 export function isDelegatedTaskActive(status: DelegatedTaskStatus) {
   return !isTerminalDelegatedTaskStatus(status)
 }

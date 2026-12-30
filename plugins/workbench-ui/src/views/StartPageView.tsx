@@ -2,6 +2,7 @@ import {
   type AgentProfile,
   type Channel,
   isAgentAvailable,
+  isProjectWorkspace,
   type Thread,
   type Workspace,
   type Worktree,
@@ -58,7 +59,7 @@ export function StartPageView({
   onOpenCreateProject?: () => void
 }) {
   const { client, stores, t, navigate } = useApp()
-  const workspaces = useStore(stores.workspace)
+  const workspaces = useStore(stores.workspace).filter(isProjectWorkspace)
   const workspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
   const available = useEnginePresets()

@@ -183,6 +183,65 @@ export class AgentsRepo {
   }
   constructor(private readonly store: HephStore) {}
 
+  openHome(agentId: string, rootPath: string, newChat?: { title?: string }) {
+    const { store } = this
+    return store.orchestrator.transaction(() => {
+      const agent = this.get(agentId)
+      if (!agent || agent.archivedAt || agent.kind !== "role")
+        throw new Error("Expected an active Bot")
+      const row = store
+        .sql("SELECT * FROM workspaces WHERE bot_agent_id = ?")
+        .get(agentId)
+      const workspace = row
+        ? mapWorkspace(row)
+        : store.orchestrator.dispatch<Workspace>({
+            type: "workspace.create",
+            name: agent.name,
+            botAgentId: agentId,
+            rootPath,
+          }).value
+      const workspaceId = workspace.id
+      const channel =
+        store.channels
+          .listByWorkspace(workspaceId)
+          .find((c) => c.kind === "dm" && c.leadAgentId === agentId) ??
+        store.channels.create({
+          workspaceId,
+          kind: "dm",
+          name: agent.name,
+          leadAgentId: agentId,
+          memberAgentIds: [agentId],
+        })
+      const threads = store.threads
+        .listByChannel(channel.id)
+        .filter((t) => !t.parentThreadId)
+      const create = (title: string) => {
+        const thread = store.threads.create({
+          workspaceId,
+          channelId: channel.id,
+          title,
+        })
+        threads.push(thread)
+        return thread
+      }
+      const primary = threads[0] ?? create(agent.name)
+      const thread = newChat
+        ? create(
+            newChat.title?.trim() || `${agent.name} · ${threads.length + 1}`,
+          )
+        : primary
+      return { workspace, channel, thread, threads }
+    })
+  }
+
+  setPinned(id: string, pinned: boolean): AgentProfile {
+    return this.store.orchestrator.dispatch<AgentProfile>({
+      type: "agent.update",
+      id,
+      pinned,
+    }).value
+  }
+
   requireAvailable(id: string, workspaceId: string): AgentProfile {
     return this.store.orchestrator.requireAvailableAgent(id, workspaceId)
   }
@@ -197,6 +256,7 @@ export class AgentsRepo {
     permissionPolicy?: AgentProfile["permissionPolicy"]
     defaultModel?: string | null
     defaultConfigOptions?: Record<string, string>
+    botConfig?: AgentProfile["botConfig"]
     hostToolsPolicy?: AgentProfile["hostToolsPolicy"]
   }): AgentProfile {
     return this.store.orchestrator.dispatch<AgentProfile>({
@@ -216,6 +276,7 @@ export class AgentsRepo {
       permissionPolicy?: AgentProfile["permissionPolicy"]
       defaultModel?: string | null
       defaultConfigOptions?: Record<string, string>
+      botConfig?: AgentProfile["botConfig"]
       hostToolsPolicy?: AgentProfile["hostToolsPolicy"]
     },
   ): AgentProfile {
@@ -266,9 +327,16 @@ export class AgentsRepo {
   ): AgentProfile[] {
     const rows = this.store
       .sql(
-        "SELECT * FROM agent_profiles WHERE (workspace_id IS NULL OR workspace_id = ?) AND (? OR archived_at IS NULL) ORDER BY name",
+        `SELECT * FROM agent_profiles WHERE (
+          workspace_id IS NULL OR workspace_id = ?
+          OR id = (SELECT bot_agent_id FROM workspaces WHERE id = ?)
+        ) AND (? OR archived_at IS NULL) ORDER BY name`,
       )
-      .all(workspaceId ?? null, opts?.includeArchived ? 1 : 0) as ReadRow[]
+      .all(
+        workspaceId ?? null,
+        workspaceId ?? null,
+        opts?.includeArchived ? 1 : 0,
+      ) as ReadRow[]
     return rows.map(mapAgent)
   }
 }
@@ -464,7 +532,9 @@ export class ThreadsRepo {
   listByChannel(channelId: string): Thread[] {
     return (
       this.store
-        .sql("SELECT * FROM threads WHERE channel_id = ? ORDER BY created_at")
+        .sql(
+          "SELECT * FROM threads WHERE channel_id = ? ORDER BY created_at, rowid",
+        )
         .all(channelId) as ReadRow[]
     ).map(mapThread)
   }
@@ -1139,6 +1209,7 @@ export class ArtifactsRepo {
 }
 
 type CreateDelegatedTask = {
+  targetWorkspaceId?: string
   workspaceId: string
   parentThreadId: string
   parentTurnId?: string

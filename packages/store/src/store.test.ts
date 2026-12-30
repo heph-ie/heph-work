@@ -1254,7 +1254,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 17,
+        user_version: 19,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1928,7 +1928,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 17,
+        user_version: 19,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
@@ -3071,6 +3071,13 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
     ALTER TABLE automation_runs DROP COLUMN model;
     ALTER TABLE messages DROP COLUMN delegation_targets_json;
     ALTER TABLE messages DROP COLUMN execution_config_json;
+    DROP INDEX idx_delegated_tasks_target_workspace;
+    ALTER TABLE delegated_tasks DROP COLUMN target_workspace_id;
+    DROP INDEX idx_workspaces_bot_agent;
+    ALTER TABLE workspaces DROP COLUMN bot_agent_id;
+    ALTER TABLE workspaces DROP COLUMN kind;
+    ALTER TABLE agent_profiles DROP COLUMN pinned_at;
+    ALTER TABLE agent_profiles DROP COLUMN bot_config_json;
     DROP TRIGGER late_turn_event;
     DROP INDEX idx_turn_compaction;
     ALTER TABLE turns DROP COLUMN compaction_cursor;

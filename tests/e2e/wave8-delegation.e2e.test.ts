@@ -333,7 +333,9 @@ test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI t
   const editor = page.getByTestId("composer-input")
   await editor.click()
   await page.keyboard.insertText("让@claude")
-  await expect(page.getByText("Roles", { exact: true })).toBeVisible()
+  await expect(
+    page.getByTestId("mention-menu").getByText("Bots", { exact: true }),
+  ).toBeVisible()
   await expect(page.getByTestId(`mention-agent-${reviewer.id}`)).toBeVisible()
   await expect(page.getByText("CLI Engines", { exact: true })).toBeVisible()
   await page.getByTestId("mention-engine-claude-code").click()

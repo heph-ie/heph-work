@@ -3,6 +3,7 @@ import {
   constants,
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
@@ -44,10 +45,14 @@ import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
 import {
   AgentCreateSchema,
   AgentPatchSchema,
+  AgentSetPinnedInputSchema,
   AutomationCreateSchema,
   AutomationPatchSchema,
   AutomationRunCreateSchema,
   AutomationRunPatchSchema,
+  type BotHomeResult,
+  BotNewChatInputSchema,
+  BotOpenHomeInputSchema,
   EngineProbeSchema,
   PermissionPolicySchema,
   ThreadOriginSchema,
@@ -1729,6 +1734,42 @@ async function bootDaemon(
         typeof AgentPatchSchema
       > & { agentId: string }
       return store.agents.update(agentId, patch)
+    },
+  })
+  ctx.rpc.register({
+    method: "agent.setPinned",
+    inputSchema: AgentSetPinnedInputSchema,
+    handler: (params) => {
+      const { agentId, pinned } = params as z.infer<
+        typeof AgentSetPinnedInputSchema
+      >
+      return store.agents.setPinned(agentId, pinned)
+    },
+  })
+  function openBotHome(
+    agentId: string,
+    newChat?: { title?: string },
+  ): BotHomeResult {
+    const agent = store.agents.get(agentId)
+    if (agent?.kind !== "role" || agent.archivedAt) {
+      throw new Error("Bot Home requires an active Bot")
+    }
+    const rootPath = path.join(opts.homeDir, "bots", agent.id)
+    mkdirSync(rootPath, { recursive: true, mode: 0o700 })
+    return store.agents.openHome(agent.id, rootPath, newChat)
+  }
+  ctx.rpc.register({
+    method: "bot.openHome",
+    inputSchema: BotOpenHomeInputSchema,
+    handler: (params) =>
+      openBotHome((params as z.infer<typeof BotOpenHomeInputSchema>).agentId),
+  })
+  ctx.rpc.register({
+    method: "bot.newChat",
+    inputSchema: BotNewChatInputSchema,
+    handler: (params) => {
+      const { agentId, title } = params as z.infer<typeof BotNewChatInputSchema>
+      return openBotHome(agentId, { title })
     },
   })
   ctx.rpc.register({

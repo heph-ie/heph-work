@@ -13,6 +13,7 @@ import type {
   WorkTodoPriority,
   WorkTodoStatus,
 } from "@heph/protocol"
+import { isProjectWorkspace } from "@heph/protocol"
 import {
   Button,
   ConfirmDialog,
@@ -132,14 +133,19 @@ export function Editor({
   const t = createTranslator(snapshot.locale)
   const [name, setName] = useState(item?.title ?? draft?.title ?? "")
   const [prompt, setPrompt] = useState(item?.prompt ?? draft?.prompt ?? "")
-  const [workspaceId, setWorkspace] = useState(
-    item?.workspaceId ||
+  const projects = snapshot.workspaces.filter(isProjectWorkspace)
+  const [workspaceId, setWorkspace] = useState(() => {
+    const preferred =
+      item?.workspaceId ||
       draft?.workspaceId ||
       workspace ||
-      snapshot.activeWorkspaceId ||
-      snapshot.workspaces[0]?.id ||
-      "",
-  )
+      snapshot.activeWorkspaceId
+    return (
+      projects.find((project) => project.id === preferred)?.id ??
+      projects[0]?.id ??
+      ""
+    )
+  })
   const choices = useAssignees(ctx, workspaceId)
   const [assignee, setAssignee] = useState(assigneeValue(item))
   const { assigneeKind, agentProfileId } = assignment(assignee)
@@ -383,10 +389,10 @@ export function Editor({
             <Select
               {...ghost}
               ariaLabel={project}
-              disabled={busy || !!item || !snapshot.workspaces.length}
+              disabled={busy || !!item || !projects.length}
               placeholder={t("Choose project", "选择工作区")}
               value={workspaceId}
-              options={snapshot.workspaces.map((w) => ({
+              options={projects.map((w) => ({
                 value: w.id,
                 label: w.name,
               }))}

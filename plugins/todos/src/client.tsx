@@ -12,8 +12,8 @@ export default defineClientPlugin((ctx: HephClientContext) => {
   const zh = () => ctx.workbench.getSnapshot().locale === "zh-CN"
   const id = "heph.todos.board"
   const getLabel = () => (zh() ? "任务看板" : "Tasks")
-  let pending: CreateDraft | undefined
-  type Show = (draft?: CreateDraft) => void
+  let pending: CreateDraft | string | undefined
+  type Show = (target: CreateDraft | string) => void
   let editor: Show | undefined
   function onReady(show: Show) {
     editor = show
@@ -66,13 +66,16 @@ export default defineClientPlugin((ctx: HephClientContext) => {
     },
     run: open,
   })
-  function create(draft: CreateDraft = {}) {
-    if (editor) editor(draft)
+  function show(target: CreateDraft | string) {
+    if (editor) editor(target)
     else {
-      pending = draft
+      pending = target
       open()
     }
   }
+  ctx.actions.register("todos.openDetail", (id) => {
+    if (typeof id === "string" && id) show(id)
+  })
   ctx.actions.register("todos.openCreateModal", (payload) => {
     const draft: CreateDraft = {}
     if (payload && typeof payload === "object") {
@@ -87,13 +90,13 @@ export default defineClientPlugin((ctx: HephClientContext) => {
         if (typeof value === "string") draft[key] = value
       }
     }
-    create(draft)
+    show(draft)
   })
   ctx.ui.register("command", {
     id: "heph.todos.new",
     get label() {
       return zh() ? "新建任务" : "New Task"
     },
-    run: () => create(),
+    run: () => show({}),
   })
 })

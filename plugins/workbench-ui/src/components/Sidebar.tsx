@@ -1,4 +1,9 @@
-import type { Channel, Thread, Workspace } from "@heph/protocol"
+import {
+  type Channel,
+  isProjectWorkspace,
+  type Thread,
+  type Workspace,
+} from "@heph/protocol"
 import { Button, formatErrorMessage } from "@heph/ui"
 import {
   ArrowLeft,
@@ -59,6 +64,8 @@ import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
 import { InlineRenameInput } from "./InlineConversationTitle.js"
 import { CompactChrome } from "./OverlayHost.js"
+import { groupProjectRuns, ProjectBotRuns } from "./ProjectBotRuns.js"
+import { BotActivityBadge, SidebarBots } from "./SidebarBots.js"
 import { SlotMount } from "./SlotMount.js"
 import { ThreadRow } from "./ThreadRow.js"
 
@@ -98,12 +105,22 @@ export function Sidebar({
   const compactChrome = useContext(CompactChrome)
   const projectMenuItems = useUiSlots(ui, "projectMenuItem")
   const sidebarItems = useUiSlots(ui, "sidebarItem")
-  const workspaces = useStore(stores.workspace)
-  const channels = useStore(stores.channel)
+  const allWorkspaces = useStore(stores.workspace)
+  const workspaces = useMemo(
+    () => allWorkspaces.filter(isProjectWorkspace),
+    [allWorkspaces],
+  )
+  const allChannels = useStore(stores.channel)
+  const channels = useMemo(() => {
+    const ids = new Set(workspaces.map((ws) => ws.id))
+    return allChannels.filter((channel) => ids.has(channel.workspaceId))
+  }, [workspaces, allChannels])
   const threads = useStore(stores.thread)
   const agents = useStore(stores.agent)
   const gates = useStore(stores.gate)
   const activity = useActivityInput()
+  const tasks = useStore(stores.delegatedTask)
+  const runsByProject = useMemo(() => groupProjectRuns(tasks), [tasks])
   const worktrees = useStore(stores.worktree)
   const messages = useStore(stores.message)
   const sends = useMemo(() => lastHumanSends(messages), [messages])
@@ -258,9 +275,9 @@ export function Sidebar({
     stores.workspace.set(() => remaining)
     if (activeWorkspaceId === ws.id) {
       setInspector(null)
+      const project = remaining.find(isProjectWorkspace)
       const next =
-        remaining[0] &&
-        findWorkspaceChannels(channels, remaining[0].id).mainChannel
+        project && findWorkspaceChannels(channels, project.id).mainChannel
       navigate(
         next
           ? {
@@ -621,6 +638,7 @@ export function Sidebar({
               </Button>
             ))}
 
+            <SidebarBots />
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between px-2.5 pb-[2px] pt-2 text-[12.5px] font-medium text-ink-muted">
                 <span>{t.projects}</span>
@@ -678,6 +696,18 @@ export function Sidebar({
               {workspaces.map((ws) => {
                 const expanded = isProjectExpanded(ws.id)
 
+                const runs = runsByProject.get(ws.id)
+                const badge = runs && (
+                  <BotActivityBadge
+                    busy={runs.busy}
+                    humanGateCount={runs.tasks.reduce(
+                      (count, task) =>
+                        count +
+                        (activity.gates.get(task.childThreadId)?.length ?? 0),
+                      0,
+                    )}
+                  />
+                )
                 const peers = channels.filter((ch) => ch.workspaceId === ws.id)
                 const rows = projectRows.get(ws.id) ?? []
                 const candidates = rows.filter(
@@ -724,6 +754,7 @@ export function Sidebar({
                             strokeWidth={1.75}
                           />
                           <span className="truncate">{ws.name}</span>
+                          {badge}
                         </button>
                       )}
 
@@ -1041,6 +1072,14 @@ export function Sidebar({
                         })}
                       </div>
                     ) : null}
+                    {runs && (
+                      <ProjectBotRuns
+                        projectId={ws.id}
+                        visible={expanded}
+                        tasks={runs.tasks}
+                        badge={badge}
+                      />
+                    )}
                   </div>
                 )
               })}

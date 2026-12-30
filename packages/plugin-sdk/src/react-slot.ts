@@ -121,7 +121,7 @@ export function executionAgentChoices(
     agents,
     options: [
       ...group(zh ? "CLI 引擎" : "CLI Engines", engines),
-      ...group(zh ? "自定义角色" : "Custom Roles", roles),
+      ...group("Bots", roles),
     ],
     async resolve(id: string) {
       const agent = agents.find((candidate) => candidate.id === id)

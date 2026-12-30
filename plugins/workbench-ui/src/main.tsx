@@ -1,4 +1,5 @@
 import * as sdk from "@heph/plugin-sdk/client"
+import { isProjectWorkspace } from "@heph/protocol"
 import * as ui from "@heph/ui"
 import { formatErrorMessage } from "@heph/ui"
 import * as icons from "lucide-react"
@@ -357,6 +358,9 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
 
   // Initialize plugins once per endpoint and refresh projections on reconnect.
   let hydratedUrl: string | null = null
+  kernel.nav.route.subscribe(() => {
+    if (hydratedUrl) kernel.nav.rememberBotChat(hydratedUrl)
+  })
   let disposing = Promise.resolve()
   let hydrateGen = 0
 
@@ -405,16 +409,18 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
         hydratedUrl = url
         const restart = consumePluginRestart(url)
         if (restart) kernel.nav.setRoute({ kind: "settings-plugins", restart })
+        if (kernel.nav.route.getSnapshot() === null)
+          kernel.nav.restoreBotChat(url)
         // Auto-land on `✦ Main` of the first workspace after initial
         // hydration so the workbench never opens to a blank sheet.
         if (kernel.nav.route.getSnapshot() === null) {
           const workspaces = stores.workspace.getSnapshot()
           const channels = stores.channel.getSnapshot()
           const threads = stores.thread.getSnapshot()
-          const firstWorkspace = workspaces[0]
+          const firstWorkspace = workspaces.find(isProjectWorkspace)
           const mainChannel = firstWorkspace
             ? findWorkspaceChannels(channels, firstWorkspace.id).mainChannel
-            : channels.find((ch) => ch.kind === "channel")
+            : undefined
           if (mainChannel) {
             kernel.nav.setRoute({
               kind: "channel",
@@ -422,7 +428,13 @@ export function mountWorkbench(target: HTMLElement): ClientKernel {
               threadId: mainRootThreadId(threads, mainChannel.id),
             })
           } else {
-            const firstDm = channels.find((ch) => ch.kind === "dm")
+            const firstDm = channels.find(
+              (ch) =>
+                ch.kind === "dm" &&
+                workspaces.some(
+                  (ws) => ws.id === ch.workspaceId && isProjectWorkspace(ws),
+                ),
+            )
             if (firstDm) {
               kernel.nav.openThread({ channelId: firstDm.id })
             }

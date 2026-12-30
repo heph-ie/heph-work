@@ -22,8 +22,10 @@ import { runGit } from "@heph/node-kit/git"
 import {
   AutomationRunSchema,
   AutomationSchema,
+  type BotHomeResult,
   DaemonEventEnvelopeSchema,
   DecisionGateSchema,
+  isProjectWorkspace,
   type PluginRuntimeHealth,
   type TurnEventsPage,
   WorkTodoSchema,
@@ -2928,6 +2930,133 @@ describe("@heph/daemon persona & membership RPCs", () => {
   it("leaves skills.list to the skills plugin", async () => {
     const daemon = await startTestDaemon()
     expect((await rpcCall(daemon, "skills.list")).error?.code).toBe(-32601)
+  })
+
+  it("persists one private Bot Home, side chats and pin state across restarts", async () => {
+    const homeDir = tmpDir("heph-bot-")
+    const options = { homeDir, dbPath: path.join(homeDir, "state.db") }
+    const daemon = await startTestDaemon(options)
+    const botConfig = {
+      codeWork: "workers",
+      worker: {
+        providerId: "codex",
+        model: "gpt-5",
+        configOptions: { effort: "high" },
+        permissionPolicy: "ask",
+      },
+    }
+    const bot = (await rpc(daemon, "agent.create", {
+      name: "Planner",
+      providerId: "claude-code",
+      botConfig,
+    })) as { id: string }
+    const input = { agentId: bot.id }
+    const events: string[] = []
+    const unsubscribe = daemon.store.events.subscribe((event) => {
+      events.push(event.type)
+    })
+    const home = (await rpc(daemon, "bot.openHome", input)) as BotHomeResult
+    const rootPath = path.join(homeDir, "bots", bot.id)
+    expect(statSync(rootPath).mode & 0o777).toBe(0o700)
+    expect(home.workspace).toMatchObject({
+      kind: "bot_home",
+      botAgentId: bot.id,
+      name: "Planner",
+      rootPath,
+    })
+    expect(home.channel).toMatchObject({
+      kind: "dm",
+      workspaceId: home.workspace.id,
+      leadAgentId: bot.id,
+      memberAgentIds: [bot.id],
+    })
+    expect(home.thread).toMatchObject({
+      channelId: home.channel.id,
+      title: "Planner",
+    })
+    expect(home.threads).toEqual([home.thread])
+    expect(await rpc(daemon, "bot.openHome", input)).toEqual(home)
+    const side = (await rpc(daemon, "bot.newChat", {
+      ...input,
+      title: "Review",
+    })) as BotHomeResult
+    expect(side.thread.id).not.toBe(home.thread.id)
+    expect(side.thread).toMatchObject({
+      channelId: home.channel.id,
+      title: "Review",
+    })
+    expect(side.thread.parentThreadId).toBeUndefined()
+    const pinned = (await rpc(daemon, "agent.setPinned", {
+      ...input,
+      pinned: true,
+    })) as { pinnedAt: string }
+    expect(pinned.pinnedAt).toEqual(expect.any(String))
+    unsubscribe()
+    expect(events).toEqual([
+      "workspace.created",
+      "channel.created",
+      "thread.created",
+      "thread.created",
+      "agent_profile.updated",
+    ])
+    await daemon.stop()
+
+    const restarted = await startTestDaemon(options)
+    expect(await rpc(restarted, "bot.openHome", input)).toEqual({
+      ...home,
+      threads: [home.thread, side.thread],
+    })
+    expect(await rpc(restarted, "workbench.snapshot")).toMatchObject({
+      workspaces: [home.workspace],
+      channels: [home.channel],
+      threads: expect.arrayContaining([home.thread, side.thread]),
+      agentProfiles: expect.arrayContaining([
+        expect.objectContaining({
+          id: bot.id,
+          botConfig,
+          pinnedAt: pinned.pinnedAt,
+        }),
+      ]),
+    })
+    expect(
+      restarted.store.workspaces.list().filter(isProjectWorkspace),
+    ).toEqual([])
+    expect(
+      await rpc(restarted, "agent.setPinned", {
+        ...input,
+        pinned: false,
+      }),
+    ).not.toHaveProperty("pinnedAt")
+    await rpc(restarted, "agent.remove", input)
+    expect(await rpc(restarted, "workbench.snapshot")).toMatchObject({
+      workspaces: [],
+      channels: [],
+      threads: [],
+    })
+    expect(restarted.store.sql("PRAGMA foreign_key_check").all()).toEqual([])
+  })
+
+  it("validates Bot identity before creating directories and keeps failed opens atomic", async () => {
+    const homeDir = tmpDir("heph-bot-")
+    const daemon = await startTestDaemon({ homeDir })
+    const bot = daemon.store.agents.create({ name: "Bot", providerId: "codex" })
+    const engine = daemon.store.agents.ensureEngine({ providerId: "codex" })
+    daemon.store.agents.archive(bot.id)
+    for (const agentId of ["missing", engine.id, bot.id]) {
+      for (const method of ["bot.openHome", "bot.newChat"]) {
+        expect(
+          (await rpcCall(daemon, method, { agentId })).error?.message,
+        ).toContain("active Bot")
+      }
+    }
+    const botsPath = path.join(homeDir, "bots")
+    expect(existsSync(botsPath)).toBe(false)
+    daemon.store.agents.unarchive(bot.id)
+    writeFileSync(botsPath, "blocked")
+    expect(
+      (await rpcCall(daemon, "bot.openHome", { agentId: bot.id })).error,
+    ).toBeDefined()
+    expect(daemon.store.workspaces.list()).toEqual([])
   })
 
   it("removes unused profiles and protects channel members", async () => {

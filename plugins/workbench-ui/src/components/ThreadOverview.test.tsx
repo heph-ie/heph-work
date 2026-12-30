@@ -369,3 +369,188 @@ it("follows the active engine lead while retaining the original owner of earlier
   expect(item.textContent).toContain("Delegated · Claude Code")
   expect(item.querySelector('[data-avatar-kind="engine"] svg')).toBeTruthy()
 })
+
+function botHome() {
+  const result = setup()
+  const { stores } = result
+  stores.workspace.set(() => [
+    {
+      id: "ws",
+      name: "Ada",
+      kind: "bot_home",
+      botAgentId: "Ada",
+      rootPath: "/bots/ada",
+      createdAt,
+    },
+    {
+      id: "project",
+      name: "Lab",
+      kind: "project",
+      rootPath: "/lab",
+      createdAt,
+    },
+  ])
+  stores.agent.set((agents) =>
+    agents.map((agent) =>
+      agent.id === "Ada"
+        ? {
+            ...agent,
+            description: "Project coordinator",
+            botConfig: {
+              codeWork: "workers",
+              worker: { providerId: "claude-code", model: "sonnet" },
+            },
+          }
+        : agent,
+    ),
+  )
+  stores.thread.set(() => [
+    thread,
+    { ...thread, id: "side" },
+    {
+      ...thread,
+      id: "worker",
+      workspaceId: "project",
+      channelId: "lab",
+      parentThreadId: "side",
+      relationshipToParent: "subagent",
+    },
+    { ...thread, id: "other", workspaceId: "project", channelId: "lab" },
+  ])
+  return result
+}
+
+it("shows saved skills and only a valid default project in Bot summary", () => {
+  const { stores, show } = botHome()
+  stores.agent.set((agents) =>
+    agents.map((agent) => ({
+      ...agent,
+      botConfig: {
+        codeWork: "self",
+        defaultWorkspaceId: "project",
+        skillNames: ["proofread", "review"],
+      },
+    })),
+  )
+  show()
+  const overview = within(screen.getByTestId("bot-overview"))
+  overview.getByText(en.defaultProject)
+  overview.getByText("Lab")
+  overview.getByText(en.botSkills)
+  overview.getByText("review")
+  overview.getByText("proofread")
+  act(() =>
+    stores.workspace.set((workspaces) =>
+      workspaces.filter((ws) => ws.id !== "project"),
+    ),
+  )
+  expect(overview.queryByText(en.defaultProject)).toBeNull()
+  overview.getByText("review")
+})
+
+it("combines side-chat and delegated activity without leaking unrelated gates or changing the turn navigator", () => {
+  const { stores, show, onJump } = botHome()
+  stores.gate.set(() =>
+    ["side", "worker", "other"].map((threadId) => ({
+      id: threadId,
+      threadId,
+      title: `Approve ${threadId}`,
+      kind: "permission",
+      status: "pending",
+      payload: {},
+      workspaceId: threadId === "side" ? "ws" : "project",
+      createdAt,
+    })),
+  )
+  stores.delegatedTask.set(() => [
+    {
+      id: "work",
+      parentThreadId: "side",
+      childThreadId: "worker",
+      workspaceId: "project",
+      targetAgentProfileId: "Bo",
+      title: "Prepare patch",
+      prompt: "Implement",
+      status: "running",
+      permissionPolicy: "ask",
+      isolation: "worktree",
+      mode: "async",
+      completionWake: "always",
+      handoffVersion: 1,
+      createdAt,
+      updatedAt: createdAt,
+    },
+  ])
+  show()
+  const overview = within(screen.getByTestId("bot-overview"))
+  overview.getByText("Project coordinator")
+  overview.getByText("Codex · model")
+  overview.getByText("Claude Code · sonnet")
+  overview.getByRole("button", { name: en.editAgent })
+  expect(overview.queryByText("Approve other")).toBeNull()
+  fireEvent.click(overview.getByRole("button", { name: "Approve side" }))
+  expect(screen.getByRole("status").textContent).toContain('"threadId":"side"')
+  fireEvent.click(overview.getByRole("button", { name: "Approve worker" }))
+  expect(screen.getByRole("status").textContent).toContain(
+    '"threadId":"worker"',
+  )
+  fireEvent.click(overview.getByText("Prepare patch"))
+  expect(
+    JSON.parse(screen.getByRole("status").textContent ?? "{}").inspector,
+  ).toMatchObject({
+    kind: "subagent",
+    workspaceId: "project",
+    channelId: "lab",
+    parentThreadId: "side",
+    childThreadId: "worker",
+    taskId: "work",
+  })
+  fireEvent.click(screen.getByText("#1"))
+  expect(onJump).toHaveBeenCalledWith("m1")
+})
+
+it("opens only active assignments owned by this Bot via the installed plugin actions", async () => {
+  const { ui, call, show } = botHome()
+  const openTask = vi.fn()
+  const openAutomation = vi.fn()
+  ui.actions.register("todos.openDetail", openTask)
+  ui.actions.register("automations.openDetail", openAutomation)
+  for (const id of ["heph.todos.board", "heph.automations.schedules"])
+    ui.register("mainView", { id, title: id, mount: vi.fn() })
+  const task = {
+    id: "t",
+    title: "Review build",
+    assigneeKind: "agent",
+    agentProfileId: "Ada",
+    status: "backlog",
+  }
+  const automation = {
+    id: "a",
+    name: "Nightly",
+    enabled: true,
+    agentProfileId: "Ada",
+  }
+  call.mockImplementation(async (method) => {
+    if (method === "todos.list")
+      return [
+        task,
+        { ...task, title: "Other task", agentProfileId: "Bo" },
+        { ...task, title: "Finished", status: "done" },
+      ]
+    if (method === "automations.list")
+      return [
+        automation,
+        { ...automation, name: "Paused", enabled: false },
+        { ...automation, name: "Other schedule", agentProfileId: "Bo" },
+      ]
+    return []
+  })
+  show()
+  fireEvent.click(await screen.findByText(task.title))
+  fireEvent.click(await screen.findByText(automation.name))
+  expect(openTask).toHaveBeenCalledWith("t")
+  expect(openAutomation).toHaveBeenCalledWith("a")
+  expect(
+    screen.queryByText(/Other task|Finished|Paused|Other schedule/),
+  ).toBeNull()
+})

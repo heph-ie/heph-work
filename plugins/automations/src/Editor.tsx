@@ -9,6 +9,7 @@ import {
 import {
   type Automation,
   type AutomationIsolation,
+  isProjectWorkspace,
   projectAcpOptions,
 } from "@heph/protocol"
 import {
@@ -164,13 +165,16 @@ export function Editor({
   const t = createTranslator(snapshot.locale)
   const [name, setName] = useState(item?.name ?? template?.name ?? "")
   const [prompt, setPrompt] = useState(item?.prompt ?? template?.prompt ?? "")
-  const [workspaceId, setWorkspace] = useState(
-    item?.workspaceId ||
-      workspace ||
-      snapshot.activeWorkspaceId ||
-      snapshot.workspaces[0]?.id ||
-      "",
-  )
+  const projects = snapshot.workspaces.filter(isProjectWorkspace)
+  const [workspaceId, setWorkspace] = useState(() => {
+    const preferred =
+      item?.workspaceId || workspace || snapshot.activeWorkspaceId
+    return (
+      projects.find((project) => project.id === preferred)?.id ??
+      projects[0]?.id ??
+      ""
+    )
+  })
   const engines = useAsyncResource(() => probeEngines(ctx), { key: ctx })
   const choices = executionAgentChoices(ctx, workspaceId, engines.data)
   const { agents } = choices
@@ -399,7 +403,7 @@ export function Editor({
               disabled={!!item}
               placeholder={t("Choose workspace", "选择工作区")}
               value={workspaceId}
-              options={snapshot.workspaces.map((w) => ({
+              options={projects.map((w) => ({
                 value: w.id,
                 label: w.name,
               }))}

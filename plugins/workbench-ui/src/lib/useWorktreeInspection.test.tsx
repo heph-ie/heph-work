@@ -301,7 +301,13 @@ it("keeps a sidebar diff mounted on activity and shares explicit popover refresh
   const { show, call, stores } = setup()
   vi.setSystemTime(new Date("2026-12-01T00:04:00Z"))
   stores.workspace.set(() => [
-    { id: "w", name: "Project", rootPath: "/repo", createdAt: tree.createdAt },
+    {
+      kind: "project" as const,
+      id: "w",
+      name: "Project",
+      rootPath: "/repo",
+      createdAt: tree.createdAt,
+    },
   ])
   stores.channel.set(() => [
     {

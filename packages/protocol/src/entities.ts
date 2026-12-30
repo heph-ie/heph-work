@@ -14,13 +14,26 @@ export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>
 export const HostToolsPolicySchema = z.enum(["host", "agent"])
 export type HostToolsPolicy = z.infer<typeof HostToolsPolicySchema>
 
+export const WorkspaceKindSchema = z.enum(["project", "bot_home"])
 export const WorkspaceSchema = z.object({
+  kind: WorkspaceKindSchema.default("project"),
+  botAgentId: z.string().min(1).optional(),
   id: z.string().min(1),
   name: z.string().min(1),
   rootPath: z.string().min(1),
   createdAt: z.string(),
 })
 export type Workspace = z.infer<typeof WorkspaceSchema>
+
+export function isProjectWorkspace(ws?: Pick<Workspace, "kind">): boolean {
+  return ws?.kind !== "bot_home"
+}
+
+// Stable identity also lets workspace-scoped Bots access their own Home
+// without granting them access to any other workspace.
+export function botHomeWorkspaceId(agentId: string) {
+  return `bot-home-${agentId}`
+}
 
 export const MorandiAvatarToneSchema = z.enum([
   "violet",
@@ -54,7 +67,29 @@ export const AgentAvatarSchema = z.discriminatedUnion("kind", [
 ])
 export type AgentAvatar = z.infer<typeof AgentAvatarSchema>
 
+export const BotWorkerConfigSchema = z.object({
+  providerId: z.string().trim().min(1),
+  model: ExecutionConfigSchema.shape.model,
+  configOptions: ExecutionConfigSchema.shape.configOptions,
+  permissionPolicy: PermissionPolicySchema.optional(),
+})
+export type BotWorkerConfig = z.infer<typeof BotWorkerConfigSchema>
+
+export const BotConfigSchema = z.object({
+  codeWork: z.enum(["self", "workers"]).default("self"),
+  worker: BotWorkerConfigSchema.optional(),
+  defaultWorkspaceId: z.string().min(1).optional(),
+  skillNames: z
+    .array(z.string().trim().min(1))
+    .max(32)
+    .transform((names) => (names.length ? [...new Set(names)] : undefined))
+    .optional(),
+})
+export type BotConfig = z.infer<typeof BotConfigSchema>
+
 export const AgentProfileSchema = z.object({
+  pinnedAt: z.string().optional(),
+  botConfig: BotConfigSchema.optional(),
   id: z.string().min(1),
   kind: z.enum(["engine", "role"]).default("role"),
   workspaceId: z.string().min(1).nullish(),
@@ -73,6 +108,10 @@ export const AgentProfileSchema = z.object({
 })
 export type AgentProfile = z.infer<typeof AgentProfileSchema>
 
+export function isBotProfile(agent?: Pick<AgentProfile, "kind">): boolean {
+  return agent?.kind !== "engine"
+}
+
 export function isEngineAgent(agent?: Pick<AgentProfile, "kind">): boolean {
   return agent?.kind === "engine"
 }
@@ -84,12 +123,15 @@ export function isAgentAvailable(
   return (
     agent !== undefined &&
     agent.archivedAt === undefined &&
-    (agent.workspaceId == null || agent.workspaceId === workspaceId)
+    (agent.workspaceId == null ||
+      agent.workspaceId === workspaceId ||
+      (isBotProfile(agent) && workspaceId === botHomeWorkspaceId(agent.id)))
   )
 }
 
 export const AgentCreateSchema = AgentProfileSchema.omit({
   kind: true,
+  pinnedAt: true,
   id: true,
   createdAt: true,
   updatedAt: true,
@@ -450,6 +492,7 @@ export type DelegatedTaskCompletionWake = z.infer<
 >
 
 export const DelegatedTaskSchema = z.object({
+  targetWorkspaceId: z.string().min(1).optional(),
   origin: z.literal("heph").optional(),
   detachedAt: z.string().optional(),
   id: z.string().min(1),

@@ -1,5 +1,5 @@
 import type { ComposerContextInput } from "@heph/plugin-sdk/client"
-import { isAgentAvailable } from "@heph/protocol"
+import { isAgentAvailable, isProjectWorkspace } from "@heph/protocol"
 import {
   ArrowUp,
   Eye,
@@ -275,6 +275,7 @@ export function ChatComposer({
     visit,
     generation,
     deliveryChoice,
+    setProjectId,
     sending,
     sendInFlight,
     beginSend,
@@ -286,6 +287,28 @@ export function ChatComposer({
     noteTurn,
     setNoteTurn,
   } = useComposerDraft(workspaceId, threadId, draftMode, activeTurn?.id)
+  const workspaces = useStore(stores.workspace)
+  const home = workspaces.find(
+    (item) => item.id === workspaceId && item.kind === "bot_home",
+  )
+  const projects = useMemo(() => {
+    if (home && !draftMode && !isSubagent)
+      return workspaces.filter(isProjectWorkspace)
+  }, [workspaces, home, draftMode, isSubagent])
+  const defaultProjectId = home
+    ? agents.find((agent) => agent.id === home.botAgentId)?.botConfig
+        ?.defaultWorkspaceId
+    : undefined
+  // An empty string records an explicit clear for this draft.
+  const defaultProject = projects?.find((item) => item.id === defaultProjectId)
+  const targetWorkspaceId =
+    deliveryChoice.projectId === undefined
+      ? defaultProject?.id
+      : projects?.find((item) => item.id === deliveryChoice.projectId)?.id
+  useEffect(() => {
+    if (projects && deliveryChoice.projectId && !targetWorkspaceId)
+      setProjectId("")
+  }, [projects, deliveryChoice.projectId, targetWorkspaceId, setProjectId])
   const dragDepth = useRef(0)
   const [readingFiles, setReadingFiles] = useState(0)
   const [dragging, setDragging] = useState(false)
@@ -514,7 +537,7 @@ export function ChatComposer({
       resetNote,
       unchanged,
       executionConfig,
-    } = captureDraft(rawBody, mentions)
+    } = captureDraft(rawBody, mentions, targetWorkspaceId)
     const notes = new Set(
       contexts.flatMap(({ note }) =>
         note && !trimmed.includes(note) ? [note] : [],
@@ -566,6 +589,7 @@ export function ChatComposer({
         current?.visit !== visit ||
         current.deliveryMode !== deliveryMode ||
         current.deliveryChoice !== deliveryChoice ||
+        current.targetWorkspaceId !== targetWorkspaceId ||
         current.activeTurnId !== activeTurn?.id ||
         current.text !== rawBody ||
         (name && !unchanged())
@@ -658,6 +682,8 @@ export function ChatComposer({
       if (!draftMode) {
         onSend?.()
         resetNote()
+        const text =
+          messageBody || sentAttachments.map((a) => a.file.name).join(", ")
         const receipt = await client.call<{
           outcome: string
           delivery?: { status: string }
@@ -665,8 +691,8 @@ export function ChatComposer({
           ...mentions,
           threadId,
           requestId,
-          body:
-            messageBody || sentAttachments.map((a) => a.file.name).join(", "),
+          body: text,
+          ...(!note && targetWorkspaceId ? { targetWorkspaceId } : {}),
           ...(executionConfig ? { executionConfig } : {}),
           deliveryMode,
           ...(note ? { expectedTurnId: noteTurn } : {}),
@@ -785,6 +811,7 @@ export function ChatComposer({
     visit: generation === client.endpointGeneration ? visit : null,
     deliveryMode,
     deliveryChoice,
+    targetWorkspaceId,
     activeTurnId: activeTurn?.id,
     text: editorRef.current?.getText() ?? body,
     contextIds: contexts.map((context) => context.id),
@@ -846,6 +873,7 @@ export function ChatComposer({
         const unchanged =
           current.deliveryMode === initial.deliveryMode &&
           current.deliveryChoice === initial.deliveryChoice &&
+          current.targetWorkspaceId === initial.targetWorkspaceId &&
           current.activeTurnId === initial.activeTurnId &&
           current.text === initial.text &&
           current.contextIds.length === expectedContexts.length &&
@@ -1453,7 +1481,32 @@ export function ChatComposer({
             </div>
           </div>
         </fieldset>
-        {draftMode || (worktreePath && locationLabel) ? (
+        {projects && !note ? (
+          <div className="px-2.5 pt-1.5">
+            <Select
+              ariaLabel={t.targetProject}
+              testId="composer-project-target"
+              className="max-w-full"
+              triggerClassName="max-w-52 rounded-full shadow-hairline"
+              placement="top"
+              variant="ghost"
+              size="sm"
+              value={targetWorkspaceId ?? ""}
+              onChange={setProjectId}
+              options={[
+                {
+                  value: "",
+                  label: defaultProject ? t.noProject : t.allProjects,
+                },
+                ...projects.map(({ id, name, rootPath }) => ({
+                  value: id,
+                  label: name,
+                  description: rootPath,
+                })),
+              ]}
+            />
+          </div>
+        ) : draftMode || (worktreePath && locationLabel) ? (
           <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 text-[12px] text-ink-muted">
             {!draftMode && worktreePath && locationLabel ? (
               <button

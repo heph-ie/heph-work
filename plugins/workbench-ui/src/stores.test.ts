@@ -410,6 +410,14 @@ describe("BF-1: all 19 StoreDomainEvent variants project into entity stores", ()
     stores.applyEnvelope(envelope("gate.raised", { gate }))
     expect(stores.gate.getSnapshot()[0].status).toBe("pending")
     stores.applyEnvelope(
+      envelope("decision_gate.updated", {
+        gate: { ...gate, workspaceId: "ws_2" },
+      }),
+    )
+    expect(stores.gate.getSnapshot().map((row) => row.workspaceId)).toEqual([
+      "ws_2",
+    ])
+    stores.applyEnvelope(
       envelope("gate.resolved", {
         gate: { ...gate, status: "resolved", resolvedBy: "human" },
       }),
@@ -426,6 +434,14 @@ describe("BF-1: all 19 StoreDomainEvent variants project into entity stores", ()
     const stores = freshStores()
     stores.applyEnvelope(envelope("worktree.created", { worktree: WORKTREE }))
     expect(stores.worktree.getSnapshot()).toHaveLength(1)
+    stores.applyEnvelope(
+      envelope("worktree.updated", {
+        worktree: { ...WORKTREE, workspaceId: "ws_2" },
+      }),
+    )
+    expect(stores.worktree.getSnapshot().map((row) => row.workspaceId)).toEqual(
+      ["ws_2"],
+    )
     stores.applyEnvelope(
       envelope("worktree.removed", {
         worktree: { ...WORKTREE, status: "removed" },
@@ -450,6 +466,17 @@ describe("BF-1: all 19 StoreDomainEvent variants project into entity stores", ()
       }),
     )
     expect(stores.artifact.getSnapshot()).toHaveLength(1)
+    stores.applyEnvelope(
+      envelope("artifact.updated", {
+        artifactRef: {
+          ...stores.artifact.getSnapshot()[0],
+          workspaceId: "ws_2",
+        },
+      }),
+    )
+    expect(stores.artifact.getSnapshot().map((row) => row.workspaceId)).toEqual(
+      ["ws_2"],
+    )
   })
 
   it("resetEphemeral clears every entity store", () => {
@@ -581,6 +608,14 @@ describe("delegation & thread.updated store projection", () => {
       envelope("delegated_question.raised", { delegatedQuestion: QUESTION }, 2),
     )
     expect(stores.delegatedQuestion.getSnapshot()).toEqual([QUESTION])
+    stores.applyEnvelope(
+      envelope("delegated_question.updated", {
+        delegatedQuestion: { ...QUESTION, workspaceId: "ws_2" },
+      }),
+    )
+    expect(
+      stores.delegatedQuestion.getSnapshot().map((row) => row.workspaceId),
+    ).toEqual(["ws_2"])
 
     const answered = {
       ...QUESTION,
@@ -643,7 +678,9 @@ describe("Task 5: workspace.updated and archived agent_profile", () => {
         2,
       ),
     )
-    expect(stores.workspace.getSnapshot()).toEqual([{ ...ws, name: "demo-v2" }])
+    expect(stores.workspace.getSnapshot()).toEqual([
+      { ...ws, kind: "project", name: "demo-v2" },
+    ])
   })
 
   it("keeps archived agent_profile on updated and drops on removed", () => {

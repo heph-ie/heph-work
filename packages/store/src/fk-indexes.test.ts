@@ -51,6 +51,12 @@ it("indexes every child key, including composite foreign keys", () => {
       }
     }
     expect(missing).toEqual([])
+    expect(
+      store
+        .sql(`SELECT "unique", partial FROM pragma_index_list('workspaces')
+      WHERE name = 'idx_workspaces_bot_agent'`)
+        .get(),
+    ).toEqual({ unique: 1, partial: 1 })
     const plan = store
       .sql("EXPLAIN QUERY PLAN DELETE FROM turn_events WHERE turn_id = ?")
       .all("turn")

@@ -208,6 +208,11 @@ export function RosterRow({
     thread?.workspaceId ??
     workspace ??
     parent?.workspaceId
+  const workspaces = useStore(stores.workspace)
+  const project =
+    task?.targetWorkspaceId && task.targetWorkspaceId !== workspaceId
+      ? workspaces.find((item) => item.id === task.targetWorkspaceId)
+      : undefined
   const turn = threadId ? input.turns.get(threadId)?.at(-1) : undefined
   const agent = row.run?.agent
   const name =
@@ -395,21 +400,29 @@ export function RosterRow({
           {task && <ManagedActions task={task} active={live} />}
         </div>
       </div>
-      <div className="ml-7 flex min-w-0 items-center gap-2 text-[11.5px] text-ink-muted">
+      <div className="ml-7 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-muted">
         {row.run && (
           <span
-            className="max-w-[60%] truncate rounded bg-subtle px-1.5 py-px text-ink-secondary shadow-hairline"
+            className="shrink-0 max-w-[60%] truncate rounded bg-subtle px-1.5 py-px text-ink-secondary shadow-hairline"
             title={row.run.label}
           >
             {row.run.label}
+          </span>
+        )}
+        {project && (
+          <span
+            className="max-w-[30%] shrink-0 truncate rounded px-1.5 py-px text-ink-secondary shadow-hairline"
+            title={project.name}
+          >
+            {project.name}
           </span>
         )}
         {detail && (
           <span
             className={
               kind === "failed"
-                ? "min-w-0 truncate text-status-fail-fg"
-                : "min-w-0 truncate text-ink-secondary"
+                ? "min-w-0 flex-1 truncate text-status-fail-fg"
+                : "min-w-0 flex-1 truncate text-ink-secondary"
             }
           >
             {detail}
@@ -426,7 +439,7 @@ export function RosterRow({
             <span className="truncate">{branch}</span>
           </span>
         ) : !worktreeId && !worktreePath ? (
-          <span>{t.sharedCheckout}</span>
+          <span className="shrink-0">{t.sharedCheckout}</span>
         ) : null}
         {worktreePath && threadId && (
           <button

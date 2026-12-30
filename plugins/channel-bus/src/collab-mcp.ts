@@ -12,6 +12,8 @@ import {
   ExecutionConfigSchema,
   type GateOption,
   GateOptionSchema,
+  isBotProfile,
+  isProjectWorkspace,
   type Message,
   type PermissionPolicy,
 } from "@heph/protocol"
@@ -19,6 +21,7 @@ import type { HephStore } from "@heph/store"
 import { z } from "zod"
 import type {
   ChannelWorktreeHost,
+  DelegateTaskInput,
   Engine,
   SteeringSnapshot,
 } from "./channel-service.js"
@@ -119,9 +122,9 @@ export function toolsForRole(
 
 export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
   list_team_agents:
-    "List available enabled CLI engines for targetEngine and active custom roles for targetAgentProfileId. The roles exclude yourself.",
+    "List available enabled CLI engines for targetEngine, other active Bots for targetAgentProfileId and registered projects for targetWorkspaceId.",
   delegate_task:
-    "Assign work in a tracked child thread. Specify exactly one of targetAgentProfileId (exact profile ID), targetAgent (name, ID or 'self' for a fresh clone), or targetEngine (provider ID), optionally with model and reasoning configOptions. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
+    "Assign work in a tracked child thread. Specify exactly one of targetAgentProfileId (exact profile ID), targetAgent (name, ID or 'self' for a fresh clone), or targetEngine (provider ID), optionally with model and reasoning configOptions. Set targetWorkspaceId to a registered project ID from list_team_agents to work there. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
   task_status:
     "Read the status and result summary of a delegated task you started.",
   task_send:
@@ -161,6 +164,7 @@ const inputs = {
     targetAgentProfileId: nonblank.optional(),
     targetAgent: nonblank.optional(),
     targetEngine: nonblank.optional(),
+    targetWorkspaceId: nonblank.optional(),
     ...ExecutionConfigSchema.shape,
     task: nonblank,
     title: nonblank.optional(),
@@ -267,25 +271,7 @@ export interface CollabEnginePort {
     turnId: string,
     continuationToken?: string,
   ): SteeringSnapshot
-  delegateTask(input: {
-    parentThreadId: string
-    parentTurnId?: string
-    parentAgentProfileId: string
-    targetAgentProfileId?: string
-    targetAgent?: string
-    targetEngine?: string
-    model?: string
-    configOptions?: Record<string, string>
-    task: string
-    title?: string
-    isolation?: "shared" | "worktree"
-    mode?: "async" | "wait"
-    timeoutMs?: number
-    permissionPolicy?: PermissionPolicy | "inherit"
-    relayNote?: string
-    includeReferenceContext?: boolean
-    clientRequestId?: string
-  }): Promise<{
+  delegateTask(input: DelegateTaskInput): Promise<{
     taskId: string
     childThreadId: string
     status: DelegatedTaskStatus
@@ -511,20 +497,35 @@ async function listTeamAgents(
   ctx: CollabSessionContext,
 ): Promise<unknown> {
   requireRole(ctx, "list_team_agents")
+  const projects = deps.store.workspaces
+    .list()
+    .filter(isProjectWorkspace)
+    .map(({ id, name, rootPath }) => ({ id, name, rootPath }))
+  const byId = new Map(projects.map((project) => [project.id, project]))
   const agents = deps.store.agents
     .listByWorkspace(ctx.workspaceId, { includeArchived: false })
-    .filter(
-      (agent) => agent.kind !== "engine" && agent.id !== ctx.agentProfileId,
-    )
-    .map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      ...(agent.description !== undefined
-        ? { description: agent.description }
-        : {}),
-      providerId: agent.providerId,
-      permissionPolicy: agent.permissionPolicy,
-    }))
+    .filter((agent) => isBotProfile(agent) && agent.id !== ctx.agentProfileId)
+    .map((agent) => {
+      const { defaultWorkspaceId, skillNames, codeWork } = agent.botConfig ?? {}
+      const project = defaultWorkspaceId && byId.get(defaultWorkspaceId)
+      return {
+        id: agent.id,
+        name: agent.name,
+        ...(agent.description !== undefined
+          ? { description: agent.description }
+          : {}),
+        providerId: agent.providerId,
+        permissionPolicy: agent.permissionPolicy,
+        codeWork: codeWork ?? "self",
+        ...(project
+          ? {
+              defaultWorkspaceId: project.id,
+              defaultWorkspaceName: project.name,
+            }
+          : {}),
+        ...(skillNames?.length ? { skills: skillNames } : {}),
+      }
+    })
   const engines = ((await deps.engine.listEngines?.()) ?? []).map(
     ({ id, label, defaultModel, permissionPolicy }) => ({
       id,
@@ -533,7 +534,7 @@ async function listTeamAgents(
       permissionPolicy,
     }),
   )
-  return { engines, agents }
+  return { engines, agents, projects }
 }
 
 async function delegateTask(
@@ -1007,6 +1008,9 @@ export function collabPolicy(
   )
   const instructions = renderOrchestrationInstructions({
     mcpAttached,
+    botConfig: deps.store.agents.get(caller.agentProfileId)?.botConfig,
+    isBotHome:
+      deps.store.workspaces.get(caller.workspaceId)?.kind === "bot_home",
     isSubagent: caller.isSubagent,
     isChannel: deps.store.channels.get(caller.channelId)?.kind === "channel",
     hasTeammates: !caller.isSubagent && core.includes("delegate_task"),
@@ -1051,7 +1055,10 @@ export class CollabMcpRuntime {
     const actor = this.deps.store.agents.get(identity.agentProfileId)
     if (
       !actor ||
-      (actor.workspaceId && actor.workspaceId !== thread.workspaceId)
+      (actor.workspaceId &&
+        actor.workspaceId !== thread.workspaceId &&
+        this.deps.store.workspaces.get(thread.workspaceId)?.botAgentId !==
+          actor.id)
     ) {
       throw new Error(
         `collab identity mismatch: agent ${identity.agentProfileId} does not belong to workspace ${thread.workspaceId}`,

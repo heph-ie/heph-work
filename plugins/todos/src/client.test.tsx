@@ -44,8 +44,14 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
   } = { sidebarItem: [], mainView: [], command: [] }
   const snapshot = {
     locale,
-    activeWorkspaceId: "project",
+    activeWorkspaceId: "home",
     workspaces: [
+      {
+        kind: "bot_home",
+        id: "home",
+        name: "Private home",
+        rootPath: "/bots/lead",
+      },
       { id: "project", name: "Example", rootPath: "/example" },
       { id: "other", name: "Research", rootPath: "/research" },
     ],
@@ -867,4 +873,24 @@ it("assigns a task to an engine directly from the editor or detail dialog", asyn
   ).toEqual(
     Array(2).fill(["agent.ensureEngine", { providerId: "claude-code" }]),
   )
+})
+
+it("excludes Bot Homes from project choices even when Home is active", async () => {
+  await fixture([])
+  fireEvent.click(screen.getAllByRole("button", { name: "New task" })[0])
+  const picker = within(screen.getByRole("dialog")).getByRole("combobox", {
+    name: "Project",
+  })
+  expect(picker.textContent).toContain("Example")
+  fireEvent.click(picker)
+  expect(screen.getByRole("option", { name: "Example" })).toBeTruthy()
+  expect(screen.queryByRole("option", { name: "Private home" })).toBeNull()
+})
+
+it("opens the assigned task by id from Bot Home", async () => {
+  const { actions } = await fixture()
+  await act(async () => {
+    actions.get("todos.openDetail")?.(task.id)
+  })
+  expect(within(screen.getByRole("dialog")).getByText(task.prompt)).toBeTruthy()
 })

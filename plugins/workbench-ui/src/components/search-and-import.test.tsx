@@ -13,7 +13,13 @@ import { GlobalSearchModal } from "./GlobalSearchModal.js"
 
 afterEach(cleanup)
 const createdAt = "2026-12-27T12:00:00Z"
-const workspace = { id: "ws", name: "demo", rootPath: "/demo", createdAt }
+const workspace = {
+  kind: "project" as const,
+  id: "ws",
+  name: "demo",
+  rootPath: "/demo",
+  createdAt,
+}
 const target = { kind: "channel", channelId: "ch", threadId: "th" }
 
 function Watch({

@@ -197,7 +197,8 @@ export function applyDelivery(
       )
         throw new Error("No matching active turn")
       if (
-        action.delegationTargets?.length &&
+        (action.delegationTargets?.length ||
+          action.targetWorkspaceId !== undefined) &&
         (action.kind !== "queue" || action.origin?.kind !== "human")
       )
         throw new Error("Only queued human messages can request delegation")

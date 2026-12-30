@@ -41,6 +41,7 @@ function mount(
   const nav = new NavService(stores)
   stores.workspace.set(() =>
     ["alpha", "beta"].map((id) => ({
+      kind: "project" as const,
       id,
       name: id,
       rootPath: `/tmp/${id}`,
@@ -495,7 +496,7 @@ it("lists available engines once, omits empty role sections and uses engine defa
   expect(picker.querySelector('[data-avatar-kind="engine"] svg')).toBeTruthy()
   fireEvent.click(picker)
   expect(screen.getByText("CLI Engines")).toBeTruthy()
-  expect(screen.queryByText("Roles")).toBeNull()
+  expect(screen.queryByText("Bots")).toBeNull()
   expect(screen.queryByText(/offline|disabled/)).toBeNull()
   expect(
     screen.getAllByRole("button", { name: "Claude Code", pressed: true }),
@@ -558,7 +559,7 @@ it("adds a role to an engine-led team without including a delegation identity", 
   )
   fireEvent.click(screen.getByTestId("start-agent-picker"))
   await screen.findByRole("button", { name: "Codex", pressed: true })
-  expect(screen.getByText("Roles")).toBeTruthy()
+  expect(screen.getByText("Bots")).toBeTruthy()
   expect(screen.queryByText(/Narrowed|Elsewhere|Archived/)).toBeNull()
   fireEvent.click(screen.getByLabelText("Teammates Lead"))
   send("Review")
@@ -581,4 +582,24 @@ it("links to engine settings if no engine or role is available", () => {
   fireEvent.click(screen.getByRole("button", { name: "CLI Engines" }))
   expect(nav.route.getSnapshot()).toEqual({ kind: "settings-acp-agents" })
   expect(call).not.toHaveBeenCalledWith("agent.ensureEngine", expect.anything())
+})
+
+it("excludes managed Bot Homes from the project switcher", () => {
+  const { stores } = mount()
+  act(() =>
+    stores.workspace.set((projects) => [
+      {
+        kind: "bot_home",
+        botAgentId: agent.id,
+        id: "home",
+        name: "Private home",
+        rootPath: "/bots/lead",
+        createdAt,
+      },
+      ...projects,
+    ]),
+  )
+  fireEvent.click(screen.getByTestId("start-project-switcher"))
+  expect(screen.getByText("beta")).toBeTruthy()
+  expect(screen.queryByText("Private home")).toBeNull()
 })

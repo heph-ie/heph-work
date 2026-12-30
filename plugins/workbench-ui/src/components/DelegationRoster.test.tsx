@@ -276,13 +276,14 @@ it("detaches only a started managed child, handles errors and uses the authorita
   const call = vi
     .fn()
     .mockRejectedValueOnce(new Error("Detach denied"))
-    .mockResolvedValue({
+    .mockResolvedValueOnce({
       id: "new-root",
       channelId: "new-channel",
       workspaceId,
       createdAt,
     })
-  const { update } = mount(
+    .mockResolvedValueOnce([{ id: "new-channel", workspaceId }])
+  const { update, stores } = mount(
     [task("a"), task("q", "queued"), task("b", "starting")],
     {},
     createWorkbenchStores(),
@@ -305,6 +306,14 @@ it("detaches only a started managed child, handles errors and uses the authorita
     }),
   )
   expect(state("inspector")).toBeNull()
+  expect(call).toHaveBeenCalledWith("channel.list", { workspaceId })
+  expect(stores.channel.getSnapshot()).toContainEqual({
+    id: "new-channel",
+    workspaceId,
+  })
+  expect(stores.thread.getSnapshot()).toContainEqual(
+    expect.objectContaining({ id: "new-root", channelId: "new-channel" }),
+  )
   expect(
     call.mock.calls.filter(([name]) => name === "thread.detachSubagent"),
   ).toEqual([
@@ -714,6 +723,42 @@ it("renders a branded target beside the delegated badge and respects the channel
     row("other").querySelector('[data-avatar-kind="engine"] svg'),
   ).toBeTruthy()
   expect(screen.getByText("Subagent · Native")).toBeTruthy()
+})
+
+it("keeps run, target and checkout badges readable beside long outcomes", () => {
+  const resultSummary = "Reviewed the complete dependency graph "
+    .repeat(3)
+    .trim()
+  const delegated = {
+    ...task("a", "completed"),
+    resultSummary,
+    targetWorkspaceId: "project",
+  }
+  const { stores, update } = mount([delegated])
+  const project = {
+    kind: "project" as const,
+    id: "project",
+    name: "Workbench",
+    rootPath: "/repo",
+    createdAt,
+  }
+  act(() =>
+    stores.workspace.set(() => [
+      project,
+      { ...project, id: workspaceId, name: "Local" },
+    ]),
+  )
+  const content = within(row("a"))
+  for (const name of [en.delegatedRun, project.name, en.sharedCheckout])
+    expect(content.getByText(name).classList.contains("shrink-0")).toBe(true)
+  expect(content.getByText(resultSummary).className).toContain(
+    "min-w-0 flex-1 truncate",
+  )
+  update([{ ...delegated, targetWorkspaceId: workspaceId }])
+  expect(content.queryByText("Local")).toBeNull()
+  expect(content.queryByText(project.name)).toBeNull()
+  update([{ ...delegated, targetWorkspaceId: "deleted" }])
+  expect(content.queryByText("deleted")).toBeNull()
 })
 
 it("loads a failed child's error when the task has no saved outcome", async () => {

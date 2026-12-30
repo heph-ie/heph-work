@@ -93,14 +93,14 @@ function RunHistory({
   )
 }
 
-type Draft = { item?: Automation; template?: AutomationTemplate }
+type Draft = { itemId?: string; template?: AutomationTemplate }
 
 export function AutomationsView({
   ctx,
   onReady,
 }: {
   ctx: HephClientContext
-  onReady: (open: () => void) => () => void
+  onReady: (open: (id?: string) => void) => () => void
 }) {
   const live = useAsyncResource(
     () => ctx.rpc.call<Automation[]>("automations.list", {}),
@@ -126,7 +126,11 @@ export function AutomationsView({
       generation: (previous?.generation ?? 0) + 1,
     }))
   }, [])
-  useEffect(() => onReady(openEditor), [onReady, openEditor])
+  useEffect(
+    () => onReady((itemId) => openEditor({ itemId })),
+    [onReady, openEditor],
+  )
+  const selected = live.data?.find((row) => row.id === editing?.itemId)
   const [expanded, setExpanded] = useState<string>()
   const rows = live.data?.filter(
     (row) =>
@@ -245,7 +249,7 @@ export function AutomationsView({
                 label={t("Edit", "编辑")}
                 icon={Pencil}
                 disabled={isPending(row.id)}
-                run={() => openEditor({ item: row })}
+                run={() => openEditor({ itemId: row.id })}
               />
               <Action
                 label={t("History", "历史记录")}
@@ -266,13 +270,13 @@ export function AutomationsView({
           {expanded === row.id && <RunHistory ctx={ctx} id={row.id} t={t} />}
         </article>
       ))}
-      {editing && (
+      {editing && (!editing.itemId || selected) && (
         <Editor
           key={editing.generation}
           ctx={ctx}
           snapshot={snapshot}
           workspace={workspace}
-          item={editing.item}
+          item={selected}
           template={editing.template}
           saved={() => {
             setStatus("all")

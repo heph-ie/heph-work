@@ -234,6 +234,13 @@ it("upgrades a populated v13 database copy and retains human delegation through 
        INSERT INTO agent_profiles (id,name,provider_id,permission_policy,created_at)
          VALUES ('engine:claude-code','claude-code','claude-code','ask','2026'),
                 ('engine-old','pi','pi','readonly','2026');
+       DROP INDEX idx_delegated_tasks_target_workspace;
+       ALTER TABLE delegated_tasks DROP COLUMN target_workspace_id;
+       DROP INDEX idx_workspaces_bot_agent;
+       ALTER TABLE workspaces DROP COLUMN bot_agent_id;
+       ALTER TABLE workspaces DROP COLUMN kind;
+       ALTER TABLE agent_profiles DROP COLUMN pinned_at;
+       ALTER TABLE agent_profiles DROP COLUMN bot_config_json;
        DROP TRIGGER late_turn_event;
        DROP INDEX idx_turn_compaction;
        ALTER TABLE turns DROP COLUMN compaction_cursor;

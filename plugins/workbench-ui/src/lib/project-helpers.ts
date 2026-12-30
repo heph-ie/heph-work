@@ -1,4 +1,5 @@
 import type { AgentProfile, Channel, Thread, Workspace } from "@heph/protocol"
+import { isProjectWorkspace } from "@heph/protocol"
 import type { MainRoute } from "../routes.js"
 
 export function isSubagentThread(thread: Thread): boolean {
@@ -144,7 +145,11 @@ export function resolveActiveWorkspaceId(
   workspaces: readonly Workspace[],
 ): string | undefined {
   if (route?.kind === "start" && route.workspaceId) {
-    if (workspaces.some((ws) => ws.id === route.workspaceId)) {
+    if (
+      workspaces.some(
+        (ws) => isProjectWorkspace(ws) && ws.id === route.workspaceId,
+      )
+    ) {
       return route.workspaceId
     }
   }
@@ -154,7 +159,7 @@ export function resolveActiveWorkspaceId(
       return channel.workspaceId
     }
   }
-  return workspaces[0]?.id
+  return workspaces.find(isProjectWorkspace)?.id
 }
 
 export {

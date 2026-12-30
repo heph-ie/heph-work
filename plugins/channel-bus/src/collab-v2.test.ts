@@ -656,6 +656,63 @@ describe("collab-mcp", () => {
     )
   })
 
+  it("shows other active global Bots with specialist routing metadata in Bot Home", async () => {
+    const { store, runtime } = makeRig()
+    const project = store.workspaces.create({
+      name: "Docs",
+      rootPath: tmpDir("heph-collab-docs-"),
+    })
+    const create = (name: string, botConfig?: AgentProfile["botConfig"]) =>
+      store.agents.create({ name, providerId: "codex", botConfig })
+    const lead = create("Coordinator", { codeWork: "workers" })
+    const home = store.agents.openHome(lead.id, tmpDir("heph-collab-home-"))
+    const generalist = create("Generalist")
+    const specialist = create("Writer", {
+      codeWork: "workers",
+      defaultWorkspaceId: project.id,
+      skillNames: ["proofread", "translate"],
+    })
+    store.agents.archive(create("Retired Bot").id)
+    store.agents.ensureEngine({ providerId: "codex" })
+
+    const list = () =>
+      runtime.invokeTool(
+        "list_team_agents",
+        { threadId: home.thread.id, agentProfileId: lead.id },
+        {},
+      )
+    const basic = (agent: AgentProfile) => ({
+      id: agent.id,
+      name: agent.name,
+      providerId: agent.providerId,
+      permissionPolicy: agent.permissionPolicy,
+      codeWork: "self",
+    })
+    const writer = {
+      ...basic(specialist),
+      codeWork: "workers",
+      skills: ["proofread", "translate"],
+    }
+    await expect(list()).resolves.toEqual({
+      engines: expect.any(Array),
+      projects: expect.any(Array),
+      agents: [
+        basic(generalist),
+        {
+          ...writer,
+          defaultWorkspaceId: project.id,
+          defaultWorkspaceName: project.name,
+        },
+      ],
+    })
+    store.workspaces.delete(project.id)
+    await expect(list()).resolves.toEqual({
+      engines: expect.any(Array),
+      projects: expect.any(Array),
+      agents: [basic(generalist), writer],
+    })
+  })
+
   it("delegates tasks with clamped timeoutMs and active parentTurnId", async () => {
     const rig = makeRig()
     const leadTurn = startTurn(rig.store, rig.leadThread, rig.lead)

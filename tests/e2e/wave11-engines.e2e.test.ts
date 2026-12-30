@@ -17,7 +17,7 @@ test("Start launches a canonical engine and one click changes the Lead without c
   const engine = page.getByRole("button", { name: "Claude Code", exact: true })
   await expect(engine.locator("svg title")).toHaveText("Claude Code")
   await expect(
-    page.getByRole("button", { name: "claude", exact: true }),
+    picker.locator("..").getByRole("button", { name: "claude", exact: true }),
   ).toBeVisible()
   await engine.click()
   const editor = page.getByTestId("composer-input")
@@ -107,16 +107,14 @@ test("Start launches a canonical engine and one click changes the Lead without c
   ).toBeVisible()
   await expect(lead).toHaveAttribute("data-value", "engine:codex")
   await lead.click()
-  await page.getByRole("menuitem", { name: /Manage roles/i }).click()
+  await page.getByRole("menuitem", { name: /Manage Bots/i }).click()
   const roles = page.getByTestId("settings-agents-view")
   await expect(
-    roles.getByRole("heading", { name: "Custom Roles" }),
+    roles.getByRole("heading", { name: "Bots", exact: true }),
   ).toBeVisible()
-  await expect(roles.getByRole("button", { name: /^Edit role / })).toHaveCount(
-    1,
-  )
+  await expect(roles.getByRole("button", { name: /^Edit Bot / })).toHaveCount(1)
   await expect(
-    roles.getByRole("button", { name: "Edit role claude" }),
+    roles.getByRole("button", { name: "Edit Bot claude" }),
   ).toBeVisible()
 })
 

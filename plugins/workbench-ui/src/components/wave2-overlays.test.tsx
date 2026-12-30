@@ -45,7 +45,13 @@ const channel: Channel = {
 function renderApp(ui: ReactNode) {
   const stores = createWorkbenchStores()
   stores.workspace.set(() => [
-    { id: "ws", name: "Demo", rootPath: "/tmp/demo", createdAt },
+    {
+      kind: "project" as const,
+      id: "ws",
+      name: "Demo",
+      rootPath: "/tmp/demo",
+      createdAt,
+    },
   ])
   stores.agent.set(() => [lead, { ...lead, id: "agent2", name: "Grace" }])
   const client = new DaemonRpcClient({
@@ -62,13 +68,17 @@ function renderApp(ui: ReactNode) {
   return { ...view, call, stores }
 }
 
-it("requires an explicit role name even with a default CLI", async () => {
+it("requires an explicit Bot name even with a default CLI", async () => {
   const { call } = renderApp(
     <CreateEntityModal mode="agent" onClose={vi.fn()} />,
   )
-  expect(screen.getByTestId("create-agent-name")).toHaveProperty("value", "")
-  fireEvent.click(screen.getByTestId("create-modal-submit"))
-  await screen.findByText(en.agentNameRequired)
+  expect(screen.getByLabelText(en.agentName)).toHaveProperty("value", "")
+  fireEvent.change(screen.getByLabelText(en.agentName), {
+    target: { value: "   " },
+  })
+  const form = screen.getByLabelText(en.agentName).closest("form")
+  if (!form) throw new Error("Missing Bot editor")
+  fireEvent.submit(form)
   expect(call).not.toHaveBeenCalledWith("agent.create", expect.anything())
 })
 

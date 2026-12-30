@@ -209,9 +209,9 @@ async function auditSettings(page: Page) {
 
   await visit("agents")
   const roles = id("settings-agents-view")
-  await expect(roles).toContainText("No custom roles yet")
+  await expect(roles).toContainText("No Bots yet")
   await expect(roles).not.toContainText("Claude Code")
-  const defaults = roles.getByText("Defaults for new roles", { exact: true })
+  const defaults = roles.getByText("Defaults for new Bots", { exact: true })
   await defaults.click()
   const permission = id("default-permission-policy")
   await permission.click()
@@ -244,7 +244,9 @@ async function auditConversation(page: Page) {
   await expect(picker).toContainText("Claude Code")
   await picker.click()
   await expect(page.getByText("CLI Engines", { exact: true })).toBeVisible()
-  await expect(page.getByText("Roles", { exact: true })).toHaveCount(0)
+  await expect(
+    picker.locator("..").getByText("Bots", { exact: true }),
+  ).toHaveCount(0)
   await picker.click()
   const worktree = id("start-worktree-toggle")
   for (const pressed of ["true", "false"]) {
@@ -281,7 +283,7 @@ async function auditConversation(page: Page) {
   const menu = id("mention-menu")
   await expect(menu.getByTestId("mention-engine-claude-code")).toBeVisible()
   await expect(menu.getByTestId(/^mention-agent-/)).toHaveCount(0)
-  await expect(menu.getByText("Roles", { exact: true })).toHaveCount(0)
+  await expect(menu.getByText("Bots", { exact: true })).toHaveCount(0)
   await menu.getByTestId("mention-engine-claude-code").click()
   await expect(menu).toBeHidden()
   await expect(editor.locator('[data-chip-kind="engine"]')).toContainText(

@@ -106,6 +106,9 @@ it("discovers a live daemon, authenticates both transports and reports status", 
   try {
     const { id } = d.store.workspaces.create({ name: "demo", rootPath: home })
     expect(await event.promise).toBe("workspace.created")
+    const bot = d.store.agents.create({ name: "Planner", providerId: "codex" })
+    await client.rpc("bot.openHome", { agentId: bot.id })
+    expect((await invoke("todos", "list", "-w", bot.name)).code).toBe(1)
     expect(await json("workspaces")).toEqual([
       { id, name: "demo", rootPath: home },
     ])

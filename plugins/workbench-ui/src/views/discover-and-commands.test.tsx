@@ -338,7 +338,13 @@ function renderShell() {
   const stores = createWorkbenchStores()
   const createdAt = "2026-12-24T00:00:00.000Z"
   stores.workspace.set(() => [
-    { id: "ws", name: "Demo", rootPath: "/tmp/demo", createdAt },
+    {
+      kind: "project" as const,
+      id: "ws",
+      name: "Demo",
+      rootPath: "/tmp/demo",
+      createdAt,
+    },
   ])
   stores.channel.set(() => [
     {
@@ -494,7 +500,7 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
     "Preferences",
     "Projects & Worktrees",
     "CLI Engines",
-    "Custom Roles",
+    "Bots",
     "Plugins & MCP",
     "System",
   ])

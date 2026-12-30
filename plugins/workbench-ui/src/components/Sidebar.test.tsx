@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
-import { AppProvider } from "../app-context.js"
+import { AppProvider, useApp } from "../app-context.js"
 import { createClientKernel } from "../client-kernel.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
@@ -46,6 +46,7 @@ it("groups plugin actions and passes the selected project root to each menu", as
     ["one", "two"].map((id) => ({
       id,
       name: id,
+      kind: "project",
       rootPath: `/tmp/${id}`,
       createdAt: "2026-12-24T00:00:00.000Z",
     })),
@@ -80,7 +81,13 @@ const workspaceId = "w"
 function setup() {
   const stores = createWorkbenchStores()
   stores.workspace.set(() => [
-    { id: "w", name: "Project", rootPath: "/project", createdAt },
+    {
+      kind: "project",
+      id: "w",
+      name: "Project",
+      rootPath: "/project",
+      createdAt,
+    },
   ])
   stores.channel.set(() =>
     ["b", "pin", "a", "auto", "main"].map((id) => ({
@@ -430,4 +437,220 @@ it("coalesces visible isolated worktrees and skips the shared checkout", async (
   })
   await waitFor(() => expect(screen.getAllByText("+9")).toHaveLength(2))
   expect(call.mock.calls).toEqual([["worktree.inspect", { worktreeId: "iso" }]])
+})
+
+it("lists active Bots pinned first without exposing Home in Projects", () => {
+  const { stores } = setup()
+  expect(screen.getByTestId("sidebar-new-bot-button").textContent).toBe(
+    "New Bot",
+  )
+  act(() => {
+    stores.workspace.set((ws) => [
+      ...ws,
+      {
+        kind: "bot_home",
+        id: "home",
+        name: "Beta",
+        botAgentId: "Beta",
+        rootPath: "/home",
+        createdAt,
+      },
+    ])
+    stores.agent.set(() =>
+      ["Beta", "Alpha", "Charlie", "Archived", "Codex"].map((name) => ({
+        id: name,
+        name,
+        kind: name === "Codex" ? "engine" : "role",
+        providerId: "codex",
+        permissionPolicy: "ask",
+        createdAt,
+        pinnedAt: name === "Beta" ? createdAt : undefined,
+        archivedAt: name === "Archived" ? createdAt : undefined,
+      })),
+    )
+  })
+  expect(
+    screen.getAllByTestId(/^sidebar-bot-row-/).map((row) => row.title),
+  ).toEqual(["Beta", "Alpha", "Charlie"])
+  expect(screen.queryByTestId("project-toggle-home")).toBeNull()
+  expect(screen.getByTestId("project-toggle-w")).toBeTruthy()
+})
+
+function Selection() {
+  const { route, inspector } = useApp()
+  return (
+    <output data-testid="selection">
+      {JSON.stringify({ route, inspector })}
+    </output>
+  )
+}
+
+it("shows only attached cross-project runs, prioritizes live runs and opens the parent with the child inspector", () => {
+  const stores = createWorkbenchStores()
+  const client = new DaemonRpcClient({
+    endpoint: { url: "https://daemon.test", token: "test" },
+  })
+  stores.workspace.set(() => [
+    {
+      id: workspaceId,
+      kind: "project",
+      name: "Project",
+      rootPath: "/project",
+      createdAt,
+    },
+    {
+      id: "home",
+      kind: "bot_home",
+      botAgentId: "bot",
+      name: "Home",
+      rootPath: "/home",
+      createdAt,
+    },
+  ])
+  stores.agent.set(() => [
+    {
+      id: "bot",
+      name: "Manager",
+      kind: "role",
+      providerId: "codex",
+      permissionPolicy: "ask",
+      createdAt,
+    },
+    {
+      id: "engine",
+      name: "Codex",
+      kind: "engine",
+      providerId: "codex",
+      permissionPolicy: "ask",
+      createdAt,
+    },
+  ])
+  stores.thread.set(() => [
+    { id: "parent", workspaceId: "home", channelId: "room", createdAt },
+  ])
+  stores.worktree.set(() => [
+    {
+      id: "iso",
+      workspaceId: "home",
+      repoPath: "/project",
+      path: "/iso",
+      branch: "feat",
+      status: "active",
+      createdAt,
+    },
+  ])
+  const task = {
+    id: "live",
+    title: "Inspect",
+    workspaceId: "home",
+    targetWorkspaceId: workspaceId,
+    parentThreadId: "parent",
+    childThreadId: "child",
+    targetAgentProfileId: "engine",
+    prompt: "Review",
+    isolation: "worktree",
+    worktreeId: "iso",
+    status: "running",
+    permissionPolicy: "ask",
+    mode: "async",
+    completionWake: "always",
+    handoffVersion: 1,
+    createdAt,
+    updatedAt: createdAt,
+  } as const
+  stores.delegatedTask.set(() => [
+    { ...task, id: "local", workspaceId },
+    { ...task, id: "detached", detachedAt: createdAt },
+    { ...task, id: "other", targetWorkspaceId: "elsewhere" },
+  ])
+  render(
+    <AppProvider stores={stores} client={client} initialLocale="en">
+      <Sidebar />
+      <Selection />
+    </AppProvider>,
+  )
+  const header = screen.getByTestId("project-toggle-w")
+  expect(screen.queryByText("Bot runs")).toBeNull()
+  act(() =>
+    stores.delegatedTask.set((prev) => [
+      ...prev,
+      ...Array.from({ length: 8 }, (_, i) => ({
+        ...task,
+        id: String(i),
+        childThreadId: `child${i}`,
+        title: `Run ${i}`,
+        status: "completed" as const,
+        updatedAt: `2026-02-0${i + 1}`,
+      })),
+      task,
+    ]),
+  )
+  const toggle = screen.getByTestId("project-bot-runs-toggle-w")
+  expect(toggle.getAttribute("aria-expanded")).toBe("false")
+  expect(screen.queryByTestId("project-bot-runs-list-w")).toBeNull()
+  for (const element of [header, toggle])
+    expect(within(element).getByTitle("Running")).toBeTruthy()
+  act(() =>
+    stores.gate.set(() => [
+      {
+        id: "edit",
+        workspaceId: "home",
+        threadId: "child",
+        status: "pending",
+        kind: "permission",
+        title: "Edit?",
+        payload: {},
+        createdAt,
+      },
+    ]),
+  )
+  for (const element of [header, toggle]) {
+    expect(within(element).queryByTitle("Running")).toBeNull()
+    expect(within(element).getByTitle("Needs you").textContent).toBe("1")
+  }
+  fireEvent.click(toggle)
+  fireEvent.click(header)
+  fireEvent.click(header)
+  const list = within(screen.getByTestId("project-bot-runs-list-w"))
+  const runs = () => list.getAllByTestId(/^project-bot-run-/)
+  expect(runs().map((r) => r.title)).toEqual([
+    "Inspect",
+    "Run 7",
+    "Run 6",
+    "Run 5",
+    "Run 4",
+    "Run 3",
+    "Run 2",
+    "Run 1",
+  ])
+  fireEvent.click(list.getByText("Show all (9)"))
+  expect(runs()).toHaveLength(9)
+  fireEvent.click(list.getByText("Show less"))
+  expect(runs()).toHaveLength(8)
+  const live = list.getByTestId("project-bot-run-live")
+  expect(within(live).getByText("Manager")).toBeTruthy()
+  expect(within(live).getByTestId("agent-avatar").dataset.avatarKind).toBe(
+    "engine",
+  )
+  fireEvent.click(live)
+  expect(JSON.parse(screen.getByTestId("selection").textContent ?? "")).toEqual(
+    {
+      route: { kind: "channel", channelId: "room", threadId: "parent" },
+      inspector: {
+        kind: "subagent",
+        origin: "heph",
+        taskId: "live",
+        childThreadId: "child",
+        parentThreadId: "parent",
+        title: "Inspect",
+        workspaceId: "home",
+        channelId: "room",
+        worktreePath: "/iso",
+      },
+    },
+  )
+  act(() =>
+    stores.delegatedTask.set(() => [{ ...task, detachedAt: createdAt }]),
+  )
+  expect(screen.queryByText("Bot runs")).toBeNull()
 })

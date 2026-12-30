@@ -1,3 +1,4 @@
+import { isProjectWorkspace } from "@heph/protocol"
 import {
   CheckSquare,
   Clock,
@@ -166,6 +167,8 @@ function ShellContent() {
   } = useApp()
   const daemon = useStore(stores.daemon)
   const workspaces = useStore(stores.workspace)
+  const firstProject = workspaces.find(isProjectWorkspace)
+  const agents = useStore(stores.agent)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
   const gates = useStore(stores.gate)
@@ -264,6 +267,30 @@ function ShellContent() {
     channels,
     workspaces,
   )
+  // Another client may archive the Bot or remove its Home during a
+  // conversation. Also handle a missed deletion after snapshot replacement.
+  const homeChannel = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!hydrated || route?.kind !== "channel") {
+      homeChannel.current = undefined
+      return
+    }
+    const channel = channels.find((c) => c.id === route.channelId)
+    const home = workspaces.find(
+      (w) => w.id === channel?.workspaceId && w.kind === "bot_home",
+    )
+    const removed = homeChannel.current === route.channelId && !home
+    homeChannel.current = home ? route.channelId : undefined
+    if (
+      removed ||
+      (home && !agents.some((a) => a.id === home.botAgentId && !a.archivedAt))
+    )
+      navigate({ kind: "start" })
+  }, [agents, channels, hydrated, navigate, route, workspaces])
+  const activeProjectId =
+    workspaces.find(
+      (ws) => ws.id === activeWorkspaceId && isProjectWorkspace(ws),
+    )?.id ?? firstProject?.id
   useEffect(() => {
     function openFile(path: string, line?: number) {
       const current = route?.kind === "channel" ? route : undefined
@@ -364,10 +391,15 @@ function ShellContent() {
   }, [route?.kind, setInspector])
 
   const fallbackRoute = useCallback((): MainRoute => {
-    if (lastRouteRef.current) {
-      return lastRouteRef.current
+    const previous = lastRouteRef.current
+    if (
+      previous &&
+      (previous.kind !== "channel" ||
+        channels.some((ch) => ch.id === previous.channelId))
+    ) {
+      return previous
     }
-    const firstWs = workspaces[0]
+    const firstWs = firstProject
     if (firstWs) {
       const { mainChannel } = findWorkspaceChannels(channels, firstWs.id)
       if (mainChannel) {
@@ -379,7 +411,7 @@ function ShellContent() {
       }
     }
     return { kind: "start", workspaceId: firstWs?.id }
-  }, [channels, threads, workspaces])
+  }, [channels, threads, firstProject])
 
   const mainViews = useUiSlots(ui, "mainView")
   const isThreadRoute = route?.kind === "channel"
@@ -463,7 +495,7 @@ function ShellContent() {
       label: t.newThread,
       group: groupNav,
       icon: <CmdIcon kind="plus" />,
-      run: () => navigate({ kind: "start", workspaceId: activeWorkspaceId }),
+      run: () => navigate({ kind: "start", workspaceId: activeProjectId }),
     },
     {
       id: "create:project",
@@ -742,9 +774,7 @@ function ShellContent() {
               (route === null && workspaces.length > 0) ? (
               <StartPageView
                 workspaceId={
-                  route?.kind === "start"
-                    ? route.workspaceId
-                    : workspaces[0]?.id
+                  route?.kind === "start" ? route.workspaceId : firstProject?.id
                 }
                 onOpenCreateProject={() => setCreateProjectOpen(true)}
               />
@@ -846,7 +876,7 @@ function ShellContent() {
 
       {createEntityModal ? (
         <CreateEntityModal
-          workspaceId={activeWorkspaceId}
+          workspaceId={activeProjectId}
           mode={createEntityModal}
           onClose={() => setCreateEntityModal(null)}
         />

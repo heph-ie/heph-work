@@ -1,5 +1,28 @@
 import { z } from "zod"
-import type { Message, Thread, Turn, TurnEvent } from "./entities.js"
+import type {
+  Channel,
+  Message,
+  Thread,
+  Turn,
+  TurnEvent,
+  Workspace,
+} from "./entities.js"
+
+export const BotOpenHomeInputSchema = z.object({
+  agentId: z.string().min(1),
+})
+export const BotNewChatInputSchema = BotOpenHomeInputSchema.extend({
+  title: z.string().trim().min(1).optional(),
+})
+export const AgentSetPinnedInputSchema = BotOpenHomeInputSchema.extend({
+  pinned: z.boolean(),
+})
+export interface BotHomeResult {
+  workspace: Workspace
+  channel: Channel
+  thread: Thread
+  threads: Thread[]
+}
 
 /**
  * Content blocks accepted in prompts and message attachments over RPC.

@@ -37,8 +37,16 @@ async function fixture(locale = "en") {
   } = { sidebarItem: [], mainView: [], command: [] }
   const snapshot = {
     locale,
-    activeWorkspaceId: "project",
-    workspaces: [{ id: "project", name: "Example", rootPath: "/example" }],
+    activeWorkspaceId: "home",
+    workspaces: [
+      {
+        kind: "bot_home",
+        id: "home",
+        name: "Private home",
+        rootPath: "/bots/lead",
+      },
+      { id: "project", name: "Example", rootPath: "/example" },
+    ],
     agents: [
       {
         id: "engine:claude-code",
@@ -78,6 +86,7 @@ async function fixture(locale = "en") {
     async (method: string, _params?: unknown) => responses[method],
   )
   const invoke = vi.fn()
+  const actions = new Map<string, (payload: unknown) => unknown>()
   const openThread = vi.fn()
   const subscribe = () => () => {}
   await register({
@@ -101,7 +110,7 @@ async function fixture(locale = "en") {
     workbench: { getSnapshot: () => snapshot, subscribe },
     events: { subscribe },
     nav: { openThread },
-    actions: { invoke },
+    actions: { invoke, register: actions.set.bind(actions) },
     toast: { show: vi.fn() },
     rpc: { call },
   } as unknown as HephClientContext)
@@ -119,7 +128,7 @@ async function fixture(locale = "en") {
       }
     })
   }
-  return { slots, mount, responses, call, invoke, openThread }
+  return { slots, mount, responses, call, invoke, openThread, actions }
 }
 function click(name: string) {
   fireEvent.click(screen.getByRole("button", { name }))
@@ -520,7 +529,7 @@ it("offers available engines once before roles and resolves on submit", async ()
   expect(options.map((option) => option.textContent)).toEqual([
     "CLI Engines",
     "Claude Code",
-    "Custom Roles",
+    "Bots",
     "Casey",
   ])
   expect(
@@ -541,4 +550,27 @@ it("offers available engines once before roles and resolves on submit", async ()
   expect(call).toHaveBeenCalledWith("agent.ensureEngine", {
     providerId: "claude-code",
   })
+})
+
+it("excludes Bot Homes from project choices even when Home is active", async () => {
+  const { mount } = await fixture()
+  await mount()
+  click("New automation")
+  const picker = within(screen.getByRole("dialog")).getByRole("combobox", {
+    name: "Workspace",
+  })
+  expect(picker.textContent).toContain("Example")
+  fireEvent.click(picker)
+  expect(screen.getByRole("option", { name: "Example" })).toBeTruthy()
+  expect(screen.queryByRole("option", { name: "Private home" })).toBeNull()
+})
+
+it("opens an assigned automation by id on the first mount", async () => {
+  const { actions, responses, mount } = await fixture()
+  responses["automations.list"] = [automation]
+  actions.get("automations.openDetail")?.(automation.id)
+  await mount()
+  expect(
+    within(screen.getByRole("dialog")).getByDisplayValue(automation.name),
+  ).toBeTruthy()
 })

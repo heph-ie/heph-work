@@ -66,6 +66,7 @@ export const MessageDeliverySchema = z.object({
     .optional(),
   /** Explicit API recipients survive edits. Body mentions are recalculated. */
   pinnedAgentIds: z.array(id).optional(),
+  targetWorkspaceId: id.optional(),
   delegationTargets: ExplicitDelegationTargetsSchema.optional(),
   mentionedAgentIds: z.array(id).optional(),
   requireApproval: z.boolean().optional(),

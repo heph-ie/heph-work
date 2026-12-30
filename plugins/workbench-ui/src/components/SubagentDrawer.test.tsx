@@ -329,7 +329,10 @@ it("detaches the selected managed thread and follows the returned channel", asyn
   expect(screen.queryByTestId("subagent-detach")).toBeNull()
   act(() => stores.delegatedTask.set(() => [first, second]))
   const response = Promise.withResolvers<unknown>()
-  call.mockReturnValueOnce(response.promise)
+  const channels = Promise.withResolvers<unknown>()
+  call
+    .mockReturnValueOnce(response.promise)
+    .mockReturnValueOnce(channels.promise)
   fireEvent.click(screen.getByTestId("subagent-detach"))
   expect(screen.getByTestId<HTMLButtonElement>("subagent-stop").disabled).toBe(
     true,
@@ -338,11 +341,22 @@ it("detaches the selected managed thread and follows the returned channel", asyn
     response.resolve({
       id: "a",
       channelId: "new-room",
-      workspaceId: "ws",
+      workspaceId: "project",
       createdAt,
     }),
   )
   expect(call).toHaveBeenCalledWith("thread.detachSubagent", { threadId: "a" })
+  expect(call).toHaveBeenCalledWith("channel.list", { workspaceId: "project" })
+  expect(nav.route.getSnapshot()).toMatchObject({ channelId: "room" })
+  const channel = { id: "new-room", workspaceId: "project" }
+  await act(async () => channels.resolve([channel]))
+  expect(stores.channel.getSnapshot()).toContainEqual(channel)
+  expect(stores.thread.getSnapshot().find((t) => t.id === "a")).toEqual({
+    id: "a",
+    workspaceId: "project",
+    channelId: "new-room",
+    createdAt,
+  })
   expect(nav.route.getSnapshot()).toEqual({
     kind: "channel",
     channelId: "new-room",

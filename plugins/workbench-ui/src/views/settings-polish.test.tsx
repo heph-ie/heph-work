@@ -479,6 +479,7 @@ it("rechecks dirty state and serializes reviewed removals", async () => {
   const stores = createWorkbenchStores()
   stores.workspace.set(() => [
     {
+      kind: "project",
       id: "ws",
       name: "demo",
       rootPath: "/tmp/demo",
@@ -691,6 +692,7 @@ it("keeps entity creation open through pending RPCs and unlocks after a failure"
   stores.agent.set(() => [scout])
   stores.workspace.set(() => [
     {
+      kind: "project",
       id: "ws",
       name: "Project",
       rootPath: "/repo",
@@ -739,7 +741,7 @@ it("keeps the editor open while saving and leaves inherited tools and concurrent
       method === "agent.update" ? pending.promise : [],
     ),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
   const name = screen.getByLabelText(en.agentName)
   fireEvent.change(name, { target: { value: "Draft" } })
   fireEvent.change(name, { target: { value: "Scout" } })
@@ -771,7 +773,7 @@ it("allows an explicit tool policy even when it matches the local creation defau
       method === "agent.update" ? { ...scout, hostToolsPolicy: "host" } : [],
     ),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
   const host = screen.getByRole("tab", { name: en.hostToolsHost })
   const inherit = screen.getByRole("tab", {
     name: en.hostToolsInherited,
@@ -801,9 +803,13 @@ it("clears saved engine defaults only if the provider change is kept", async () 
       method === "agent.update" ? { ...scout, providerId: "pi" } : [],
     ),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
   function chooseProvider(name: string) {
-    fireEvent.click(screen.getByRole("combobox", { name: en.agentPreset }))
+    fireEvent.click(
+      screen.getByRole("combobox", {
+        name: `${en.botBrain} · ${en.agentPreset}`,
+      }),
+    )
     fireEvent.click(screen.getByRole("option", { name }))
   }
   chooseProvider("Pi")
@@ -869,7 +875,7 @@ it("creates, edits, archives, restores and deletes a global agent with native mo
     "agent.create",
     expect.objectContaining({ workspaceId: expect.anything() }),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
   fireEvent.change(screen.getByLabelText(en.agentDescription), {
     target: { value: "Code review" },
   })
@@ -900,10 +906,177 @@ it("creates, edits, archives, restores and deletes a global agent with native mo
   expect(call).toHaveBeenCalledWith("agent.remove", { agentId: "a" })
 })
 
+it("refreshes project skills, preserves unknown names and ignores reordered selections", async () => {
+  const stores = createWorkbenchStores()
+  const project = {
+    id: "lab",
+    name: "Laboratory",
+    rootPath: "/lab",
+    createdAt: scout.createdAt,
+  }
+  stores.workspace.set(() => [
+    { ...project, kind: "project" },
+    { ...project, kind: "bot_home", id: "home", name: "Home" },
+  ])
+  stores.agent.set(() => [
+    { ...scout, botConfig: { codeWork: "self", skillNames: ["old", "other"] } },
+  ])
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string, params?: { workspaceId?: string }) => {
+      if (method === "skills.list" && params?.workspaceId === "lab")
+        return [{ name: "review", description: "Review code" }]
+      return method === "agent.update" ? scout : []
+    }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
+  const picker = within(screen.getByTestId("bot-skills-picker"))
+  const old = picker.getByRole("button", { name: "old", pressed: true })
+  fireEvent.click(old)
+  fireEvent.click(old)
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  expect(call).toHaveBeenCalledWith("skills.list", { workspaceId: undefined })
+  const select = screen.getByTestId("bot-default-project-select")
+  fireEvent.click(select)
+  expect(screen.queryByRole("option", { name: "Home" })).toBeNull()
+  fireEvent.click(screen.getByRole("option", { name: "Laboratory" }))
+  fireEvent.click(await picker.findByTitle("Review code"))
+  picker.getByRole("button", { name: "review", pressed: true })
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: scout.id,
+    botConfig: {
+      codeWork: "self",
+      defaultWorkspaceId: "lab",
+      skillNames: ["other", "old", "review"],
+    },
+  })
+})
+
+it("allows clearing project and saved skills without the skills plugin", async () => {
+  const stores = createWorkbenchStores()
+  stores.workspace.set(() => [
+    {
+      kind: "project",
+      id: "lab",
+      name: "Lab",
+      rootPath: "/lab",
+      createdAt: scout.createdAt,
+    },
+  ])
+  stores.agent.set(() => [
+    {
+      ...scout,
+      botConfig: {
+        codeWork: "self",
+        defaultWorkspaceId: "lab",
+        skillNames: ["missing"],
+      },
+    },
+  ])
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) => {
+      if (method === "skills.list") throw new Error("plugin disabled")
+      return method === "agent.update" ? scout : []
+    }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
+  const select = screen.getByTestId("bot-default-project-select")
+  expect(select.getAttribute("data-value")).toBe("lab")
+  fireEvent.click(select)
+  fireEvent.click(screen.getByRole("option", { name: en.noDefaultProject }))
+  fireEvent.click(
+    screen.getByRole("button", { name: "missing", pressed: true }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: scout.id,
+    botConfig: { codeWork: "self" },
+  })
+})
+
+it("limits pre-attached skills to 32 while allowing replacement", async () => {
+  const stores = createWorkbenchStores()
+  const skillNames = Array.from({ length: 32 }, (_, i) => `skill-${i}`)
+  stores.agent.set(() => [
+    { ...scout, botConfig: { codeWork: "self", skillNames } },
+  ])
+  mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) =>
+      method === "skills.list" ? [{ name: "replacement" }] : [],
+    ),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
+  const picker = within(screen.getByTestId("bot-skills-picker"))
+  const replacement = await picker.findByText("replacement")
+  expect(replacement.hasAttribute("disabled")).toBe(true)
+  fireEvent.click(picker.getByText("skill-0"))
+  fireEvent.click(replacement)
+  expect(replacement.getAttribute("aria-pressed")).toBe("true")
+  expect(picker.getByText("skill-0").hasAttribute("disabled")).toBe(true)
+})
+
+it("saves worker defaults separately from the Bot's own CLI options", async () => {
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [{ ...scout, defaultModel: "brain-model" }])
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) => {
+      if (method === "acp.describeOptions")
+        return {
+          available: true,
+          models: { availableModels: [{ modelId: "worker-model" }] },
+          configOptions: [{ id: "effort", options: [{ value: "high" }] }],
+        }
+      if (method === "agent.update") return scout
+      return []
+    }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
+  fireEvent.click(screen.getByRole("tab", { name: en.delegateToWorker }))
+  const select = (control: HTMLElement, name: string) => {
+    fireEvent.click(control)
+    fireEvent.click(screen.getByRole("option", { name }))
+  }
+  select(screen.getByTestId("bot-worker-engine-select"), "Pi")
+  select(await screen.findByTestId("worker-model-select"), "worker-model")
+  select(screen.getByTestId("worker-thought-select"), "high")
+  select(
+    screen.getByRole("combobox", { name: en.workPermission }),
+    en.accessReadonly,
+  )
+  fireEvent.click(screen.getByRole("tab", { name: en.workDirectly }))
+  expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  fireEvent.click(screen.getByRole("tab", { name: en.delegateToWorker }))
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: scout.id,
+    botConfig: {
+      codeWork: "workers",
+      worker: {
+        providerId: "pi",
+        model: "worker-model",
+        configOptions: { effort: "high" },
+        permissionPolicy: "readonly",
+      },
+    },
+  })
+})
+
 it("groups project profiles under their workspace and omits empty projects", () => {
   const stores = createWorkbenchStores()
   stores.workspace.set(() =>
     ["Alpha", "Empty"].map((name) => ({
+      kind: "project" as const,
       id: name,
       name,
       rootPath: `/tmp/${name}`,
@@ -1024,10 +1197,16 @@ it("excludes canonical and clamped engines from the role library", () => {
     },
   ])
   stores.workspace.set(() => [
-    { id: "w", name: "Project", rootPath: "/repo", createdAt: scout.createdAt },
+    {
+      kind: "project",
+      id: "w",
+      name: "Project",
+      rootPath: "/repo",
+      createdAt: scout.createdAt,
+    },
   ])
   mount(<SettingsAgentsView />, stores)
-  expect(screen.getByRole("heading", { name: "Custom Roles" })).toBeTruthy()
+  expect(screen.getByRole("heading", { name: "Bots" })).toBeTruthy()
   expect(screen.getByText(en.noAgents)).toBeTruthy()
   expect(screen.queryByText("Codex")).toBeNull()
   expect(screen.queryByText("Project")).toBeNull()

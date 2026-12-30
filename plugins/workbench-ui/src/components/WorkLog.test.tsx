@@ -447,6 +447,7 @@ it("updates file links when the workspace root arrives or changes", () => {
   render(<WorkLog {...settled} worktreePath={undefined} segment={read} />)
   expect(screen.queryByRole("button")).toBeNull()
   const workspace = {
+    kind: "project" as const,
     id: "ws",
     name: "Sources",
     rootPath: "/repo",

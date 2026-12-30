@@ -8,11 +8,12 @@ import type {
   WorkTodo,
   WorkTodoPriority,
 } from "@heph/protocol"
-import { resolveAgentReference } from "@heph/protocol"
+import { isProjectWorkspace, resolveAgentReference } from "@heph/protocol"
 import type { DaemonClient } from "./client-connection.js"
 
-export function workspaces(client: DaemonClient, signal?: AbortSignal) {
-  return client.rpc<Workspace[]>("workspace.list", {}, signal)
+export async function workspaces(client: DaemonClient, signal?: AbortSignal) {
+  const rows = await client.rpc<Workspace[]>("workspace.list", {}, signal)
+  return rows.filter(isProjectWorkspace)
 }
 
 export async function resolveWorkspace(
@@ -67,7 +68,7 @@ export async function status(client: DaemonClient) {
   return {
     health,
     url: client.url,
-    workspaces: snapshot.workspaces.length,
+    workspaces: snapshot.workspaces.filter(isProjectWorkspace).length,
     activeTurns: snapshot.turns.filter((t) =>
       ["queued", "running", "waiting_gate"].includes(t.status),
     ).length,

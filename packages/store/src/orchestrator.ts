@@ -8,6 +8,7 @@ import {
   AgentProfileSchema,
   type ArtifactRef,
   ArtifactRefSchema,
+  botHomeWorkspaceId,
   type Channel,
   ChannelSchema,
   type ContextHandoff,
@@ -31,6 +32,7 @@ import {
   GateOptionSchema,
   isAgentAvailable,
   isEngineAgent,
+  isProjectWorkspace,
   isTerminalDelegatedTaskStatus,
   type MemberSession,
   MemberSessionSchema,
@@ -38,6 +40,7 @@ import {
   MessageSchema,
   type OutboxStatus,
   PermissionPolicySchema,
+  personaConfigHash,
   reduceDelegatedTask,
   resolveAcpPermission,
   type StoreDomainEvent,
@@ -119,6 +122,8 @@ export function mapWorkspace(row: Row): Workspace {
     id: String(row.id),
     name: String(row.name),
     rootPath: String(row.root_path),
+    kind: row.kind as Workspace["kind"],
+    botAgentId: opt(row.bot_agent_id),
     createdAt: String(row.created_at),
   }
 }
@@ -131,6 +136,8 @@ export function mapAgent(row: Row): AgentProfile {
   return {
     id: String(row.id),
     kind: row.kind as AgentProfile["kind"],
+    pinnedAt: opt(row.pinned_at),
+    botConfig: jparse<AgentProfile["botConfig"]>(row.bot_config_json),
     workspaceId:
       opt(row.workspace_id) ?? (row.kind === "engine" ? null : undefined),
     defaultModel: opt(row.default_model),
@@ -327,6 +334,7 @@ export function mapDelegatedTask(row: Row): DelegatedTask {
     parentThreadId: String(row.parent_thread_id),
     parentTurnId: opt(row.parent_turn_id),
     childThreadId: String(row.child_thread_id),
+    targetWorkspaceId: opt(row.target_workspace_id),
     targetAgentProfileId: String(row.target_agent_profile_id),
     title: String(row.title),
     prompt: String(row.prompt),
@@ -454,6 +462,7 @@ const delegationFields = {
   workspaceId: z.string().min(1),
   parentThreadId: z.string().min(1),
   parentTurnId: z.string().min(1).optional(),
+  targetWorkspaceId: DelegatedTaskSchema.shape.targetWorkspaceId,
   targetAgentProfileId: z.string().min(1),
   title: z.string().min(1),
   prompt: z.string(),
@@ -478,6 +487,7 @@ const CommandSchemas = [
   cmd("workspace.delete", { workspaceId: z.string().min(1) }),
   cmd("thread.delete", { threadId: z.string().min(1) }),
   cmd("workspace.create", {
+    botAgentId: z.string().min(1).optional(),
     name: z.string().min(1),
     rootPath: z.string().min(1),
   }),
@@ -501,7 +511,11 @@ const CommandSchemas = [
     hostToolsPolicy: AgentCreateSchema.shape.hostToolsPolicy,
   }),
   cmd("agent.create", AgentCreateSchema.shape),
-  cmd("agent.update", { id: z.string().min(1), ...AgentPatchSchema.shape }),
+  cmd("agent.update", {
+    id: z.string().min(1),
+    pinned: z.boolean().optional(),
+    ...AgentPatchSchema.shape,
+  }),
   cmd("agent.unarchive", { id: z.string().min(1) }),
   cmd("agent.archive", { id: z.string().min(1) }),
   cmd("agent.remove", { id: z.string().min(1) }),
@@ -1244,6 +1258,14 @@ export class Orchestrator {
       case "workspace.delete": {
         const { workspaceId } = command
         this.mustWorkspace(workspaceId)
+        // Scoped Bots may own a Home outside their original project.
+        for (const home of this.sql(`SELECT w.id FROM workspaces w
+          JOIN agent_profiles a ON a.id = w.bot_agent_id
+          WHERE a.workspace_id = ?`).all(workspaceId))
+          this.dispatch({
+            type: "workspace.delete",
+            workspaceId: String(home.id),
+          })
         const rows = this.sql(
           "SELECT id FROM threads WHERE workspace_id = ?",
         ).all(workspaceId)
@@ -1296,8 +1318,11 @@ export class Orchestrator {
         }
       }
       case "workspace.create": {
+        const { botAgentId } = command
         const workspace = WorkspaceSchema.parse({
-          id: randomUUID(),
+          id: botAgentId ? botHomeWorkspaceId(botAgentId) : randomUUID(),
+          kind: botAgentId ? "bot_home" : "project",
+          botAgentId,
           name: command.name,
           rootPath: command.rootPath,
           createdAt: now(),
@@ -1306,6 +1331,8 @@ export class Orchestrator {
           id: workspace.id,
           name: workspace.name,
           root_path: workspace.rootPath,
+          kind: workspace.kind,
+          bot_agent_id: workspace.botAgentId ?? null,
           created_at: workspace.createdAt,
         })
         return {
@@ -1409,6 +1436,7 @@ export class Orchestrator {
         }
       }
       case "agent.create": {
+        this.validateProject(command.botConfig?.defaultWorkspaceId)
         if (command.workspaceId) this.mustWorkspace(command.workspaceId)
         const timestamp = now()
         const agent = AgentProfileSchema.parse({
@@ -1435,6 +1463,7 @@ export class Orchestrator {
           created_at: agent.createdAt,
           updated_at: agent.updatedAt ?? null,
           archived_at: agent.archivedAt ?? null,
+          bot_config_json: jstr(agent.botConfig),
         })
         return {
           value: agent,
@@ -1447,12 +1476,20 @@ export class Orchestrator {
         }
       }
       case "agent.update": {
+        this.validateProject(command.botConfig?.defaultWorkspaceId)
         const current = this.mustAgent(command.id)
         if (isEngineAgent(current))
           throw new Error("Engine identities cannot be edited")
         const updatedAt = now()
         const agent = AgentProfileSchema.parse({
           ...current,
+          botConfig: command.botConfig ?? current.botConfig,
+          pinnedAt:
+            command.pinned === undefined
+              ? current.pinnedAt
+              : command.pinned
+                ? updatedAt
+                : undefined,
           defaultModel:
             command.defaultModel === null
               ? undefined
@@ -1483,7 +1520,7 @@ export class Orchestrator {
         this.sql(
           `UPDATE agent_profiles
              SET name = ?, provider_id = ?, description = ?, system_prompt = ?,
-                 avatar = ?, permission_policy = ?,
+                 avatar = ?, permission_policy = ?, pinned_at = ?, bot_config_json = ?,
                  host_tools_policy = ?,default_model=?,default_config_options=?, updated_at = ?
            WHERE id = ?`,
         ).run(
@@ -1493,18 +1530,38 @@ export class Orchestrator {
           agent.systemPrompt ?? null,
           jstr(agent.avatar),
           agent.permissionPolicy,
+          agent.pinnedAt ?? null,
+          jstr(agent.botConfig),
           agent.hostToolsPolicy ?? null,
           agent.defaultModel ?? null,
           jstr(agent.defaultConfigOptions),
           updatedAt,
           agent.id,
         )
-        const personaChanged =
-          agent.systemPrompt !== current.systemPrompt ||
-          agent.providerId !== current.providerId ||
-          agent.permissionPolicy !== current.permissionPolicy ||
-          agent.hostToolsPolicy !== current.hostToolsPolicy
-        if (personaChanged) {
+        if (agent.name !== current.name) {
+          const home = this.sql(
+            "SELECT id FROM workspaces WHERE bot_agent_id = ?",
+          ).get(agent.id)
+          if (home) {
+            this.dispatch({
+              type: "workspace.update",
+              id: String(home.id),
+              name: agent.name,
+            })
+            const dm = this.sql(`SELECT id FROM channels WHERE workspace_id = ?
+              AND kind = 'dm' AND lead_agent_id = ? ORDER BY created_at, rowid LIMIT 1`).get(
+              home.id,
+              agent.id,
+            )
+            if (dm)
+              this.dispatch({
+                type: "channel.rename",
+                channelId: String(dm.id),
+                name: agent.name,
+              })
+          }
+        }
+        if (personaConfigHash(agent) !== personaConfigHash(current)) {
           this.sql(
             `UPDATE member_sessions
                 SET needs_session_reset = 1
@@ -1624,6 +1681,16 @@ export class Orchestrator {
         const agent = this.mustAgent(command.id)
         if (isEngineAgent(agent))
           throw new Error("Engine identities cannot be edited")
+        // Remove the managed conversation first. A project reference below
+        // rolls this entire operation (including staged events) back.
+        const home = this.sql(
+          "SELECT id FROM workspaces WHERE bot_agent_id = ?",
+        ).get(agent.id)
+        if (home)
+          this.dispatch({
+            type: "workspace.delete",
+            workspaceId: String(home.id),
+          })
         const refs = [
           ["messages", "agent_profile_id"],
           ["turns", "agent_profile_id"],
@@ -2048,20 +2115,26 @@ export class Orchestrator {
             questionId: String(question.id),
           })
         }
-        this.sql(
-          "UPDATE threads SET parent_thread_id = NULL, relationship_to_parent = NULL WHERE id = ?",
-        ).run(current.id)
+        const destination = this.detachDestination(current, task)
+        const workspaceId = destination?.workspaceId ?? current.workspaceId
+        this.sql(`UPDATE threads SET parent_thread_id = NULL,
+          relationship_to_parent = NULL,
+          active_agent_profile_id = COALESCE(?, active_agent_profile_id)
+          WHERE id = ?`).run(destination?.leadAgentId ?? null, current.id)
         const changed = this.sql(`WITH RECURSIVE subtree(id) AS (
           SELECT ? UNION SELECT t.id FROM threads t JOIN subtree s ON t.parent_thread_id = s.id
-        ) UPDATE threads SET root_thread_id = ? WHERE id IN (SELECT id FROM subtree) RETURNING id`).all(
+        ) UPDATE threads SET root_thread_id = ?, workspace_id = ?,
+          channel_id = COALESCE(?, channel_id)
+          WHERE id IN (SELECT id FROM subtree) RETURNING *`).all(
           current.id,
           current.id,
+          workspaceId,
+          destination?.id ?? null,
         )
-        const events = changed.map(({ id }) =>
-          this.event("thread.updated", current.workspaceId, {
-            thread: this.mustThread(String(id)),
-          }),
+        const events = changed.map((row) =>
+          this.event("thread.updated", workspaceId, { thread: mapThread(row) }),
         )
+        if (destination) this.moveDetachedRecords(destination, events)
         // Keep the active handle for Stop, but never resume its subagent policy
         // as the independent thread's Lead, including after a daemon restart.
         const sessions = this.sql(
@@ -2070,7 +2143,7 @@ export class Orchestrator {
         ).all(timestamp, current.id)
         for (const row of sessions) {
           events.push(
-            this.event("member_session.upserted", current.workspaceId, {
+            this.event("member_session.upserted", workspaceId, {
               memberSession: mapMemberSession(row as Row),
             }),
           )
@@ -2764,6 +2837,7 @@ export class Orchestrator {
       }
       case "delegated_task.reserve":
       case "delegated_task.create": {
+        this.validateProject(command.targetWorkspaceId)
         this.assertThreadAcceptingWork(command.parentThreadId)
         this.mustWorkspace(command.workspaceId)
         const parentThread = this.mustThread(command.parentThreadId)
@@ -2839,6 +2913,7 @@ export class Orchestrator {
           parentThreadId: parentThread.id,
           parentTurnId: command.parentTurnId,
           childThreadId: childThread.id,
+          targetWorkspaceId: command.targetWorkspaceId,
           targetAgentProfileId: targetAgent.id,
           title: command.title,
           prompt: command.prompt,
@@ -2860,6 +2935,7 @@ export class Orchestrator {
           parent_thread_id: task.parentThreadId,
           parent_turn_id: task.parentTurnId ?? null,
           child_thread_id: task.childThreadId,
+          target_workspace_id: task.targetWorkspaceId ?? null,
           target_agent_profile_id: task.targetAgentProfileId,
           title: task.title,
           prompt: task.prompt,
@@ -3270,6 +3346,92 @@ export class Orchestrator {
     }
   }
 
+  private detachDestination(thread: Thread, task: DelegatedTask) {
+    const workspaceId = task.targetWorkspaceId
+    // ON DELETE SET NULL turns a deleted target into an in-place detach.
+    if (!workspaceId || workspaceId === thread.workspaceId) return
+    if (!isProjectWorkspace(this.mustWorkspace(workspaceId))) return
+
+    const agent = this.mustAgent(
+      thread.activeAgentProfileId ?? task.targetAgentProfileId,
+    )
+    const { providerId } = agent
+    let leadAgentId = agent.id
+    if (
+      !isAgentAvailable(agent, workspaceId) ||
+      (isEngineAgent(agent) && agent.workspaceId)
+    ) {
+      // An assignment's restricted policy must never overwrite existing
+      // global engine settings when promoting a scoped worker.
+      leadAgentId = `engine:${providerId}`
+      if (
+        !this.sql("SELECT 1 FROM agent_profiles WHERE id = ?").get(leadAgentId)
+      )
+        leadAgentId = this.dispatch<AgentProfile>({
+          type: "agent.ensureEngine",
+          providerId,
+          canonical: true,
+        }).value.id
+    }
+    return this.dispatch<Channel>({
+      type: "channel.create",
+      workspaceId,
+      kind: "dm",
+      name: thread.title?.trim() || "Detached",
+      leadAgentId,
+      memberAgentIds: [leadAgentId],
+    }).value
+  }
+
+  private moveDetachedRecords(channel: Channel, events: StoreDomainEvent[]) {
+    // The new DM contains exactly the moved subtree. Reuse that membership
+    // rather than binding a variable number of descendant IDs per statement.
+    const { workspaceId, id } = channel
+    const subtree = "(SELECT id FROM threads WHERE channel_id = ?)"
+    const move = (table: string, owner = "thread_id") =>
+      this.sql(`UPDATE ${table} SET workspace_id = ?
+        WHERE ${owner} IN ${subtree} RETURNING *`).all(workspaceId, id)
+
+    for (const row of this.sql(`UPDATE worktrees SET workspace_id = ?
+      WHERE id IN (SELECT worktree_id FROM threads WHERE channel_id = ?)
+      RETURNING *`).all(workspaceId, id))
+      events.push(
+        this.event("worktree.updated", workspaceId, {
+          worktree: mapWorktree(row),
+        }),
+      )
+    for (const row of move("decision_gates"))
+      events.push(
+        this.event("decision_gate.updated", workspaceId, {
+          gate: mapGate(row),
+        }),
+      )
+    for (const row of move("artifacts"))
+      events.push(
+        this.event("artifact.updated", workspaceId, {
+          artifactRef: mapArtifact(row),
+        }),
+      )
+    for (const row of move("context_handoffs"))
+      events.push(
+        this.event("context_handoff.updated", workspaceId, {
+          contextHandoff: mapContextHandoff(row),
+        }),
+      )
+    for (const row of move("delegated_tasks", "parent_thread_id"))
+      events.push(
+        this.event("delegated_task.updated", workspaceId, {
+          delegatedTask: mapDelegatedTask(row),
+        }),
+      )
+    for (const row of move("delegated_questions", "parent_thread_id"))
+      events.push(
+        this.event("delegated_question.updated", workspaceId, {
+          delegatedQuestion: mapDelegatedQuestion(row),
+        }),
+      )
+  }
+
   private reparentThreads(worktreeId: string, workspaceId: string) {
     return this.sql(
       `UPDATE threads
@@ -3339,6 +3501,12 @@ export class Orchestrator {
   private mustNotFinished(turn: Turn): void {
     if (["completed", "failed", "cancelled"].includes(turn.status)) {
       throw new Error(`turn already finished (${turn.status})`)
+    }
+  }
+
+  private validateProject(id?: string): void {
+    if (id && !isProjectWorkspace(this.mustWorkspace(id))) {
+      throw new Error(`workspace ${id} must be a project`)
     }
   }
 

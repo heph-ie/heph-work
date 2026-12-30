@@ -8,7 +8,6 @@ import {
 import {
   ArrowUp,
   Check,
-  ChevronDown,
   Circle,
   CircleDot,
   FileDiff,
@@ -17,13 +16,14 @@ import {
   GitFork,
   RotateCcw,
 } from "lucide-react"
-import { type ReactNode, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import {
   delegatedTaskStatusMeta,
   resolveRunPresentation,
 } from "../lib/delegation-roster.js"
+import { accessLevelLabel } from "../lib/permissions.js"
 import { providerKey } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
 import {
@@ -34,39 +34,9 @@ import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { readIndexedGroup } from "../stores.js"
+import { BotOverview } from "./BotOverview.js"
+import { overviewLink as link, Section } from "./OverviewSection.js"
 import { SlotMount } from "./SlotMount.js"
-
-const link =
-  "flex min-w-0 w-full cursor-pointer items-center gap-2 rounded-md px-1 py-1.5 text-left hover:bg-hover hover:text-ink-primary"
-function Section({
-  title,
-  count,
-  children,
-}: {
-  title: string
-  count?: string | number
-  children: ReactNode
-}) {
-  return (
-    <details
-      open
-      className="group py-3 shadow-[inset_0_0.5px_var(--border-hairline)]"
-    >
-      <summary className="flex cursor-pointer items-center gap-1 py-1 text-[13px] font-medium text-ink-primary">
-        <ChevronDown
-          aria-hidden
-          size={14}
-          className="-rotate-90 group-open:rotate-0"
-        />
-        {title}
-        <span className="ml-auto text-xs tabular-nums text-ink-muted">
-          {count}
-        </span>
-      </summary>
-      {children}
-    </details>
-  )
-}
 
 function CheckpointRevert({
   worktreePath,
@@ -294,6 +264,12 @@ export function ThreadOverview({
     (item) => item.id === thread?.workspaceId,
   )
   const labels = useAgentLabels()
+  const bot =
+    workspace?.kind === "bot_home" &&
+    workspace.botAgentId &&
+    !thread?.parentThreadId
+      ? labels.get(workspace.botAgentId)
+      : undefined
   const tree = useStore(stores.worktree).find(
     (item) => item.id === thread?.worktreeId,
   )
@@ -319,15 +295,17 @@ export function ThreadOverview({
         turns,
         events,
         [
-          ...tasks.filter(
-            (task) => task.parentThreadId === threadId && !task.detachedAt,
-          ),
+          ...(bot
+            ? []
+            : tasks.filter(
+                (task) => task.parentThreadId === threadId && !task.detachedAt,
+              )),
           ...providers,
         ],
         artifacts.filter((a) => a.threadId === threadId),
         path,
       ),
-    [messages, turns, events, tasks, providers, artifacts, threadId, path],
+    [messages, turns, events, tasks, providers, artifacts, threadId, path, bot],
   )
   if (!thread) return null
   const parent = threads.find((item) => item.id === thread.parentThreadId)
@@ -338,12 +316,6 @@ export function ThreadOverview({
   const leadId = thread.activeAgentProfileId ?? channel?.leadAgentId
   const members =
     channel && leadId ? [...new Set([leadId, ...channel.memberAgentIds])] : []
-  const permissions = {
-    readonly: t.accessReadonly,
-    ask: t.accessAsk,
-    accept_edits: t.accessAcceptEdits,
-    full_access: t.accessFullAccess,
-  }
   const scope = {
     thread,
     labels,
@@ -356,65 +328,69 @@ export function ThreadOverview({
       data-testid="thread-overview"
       className="min-h-0 flex-1 overflow-y-auto px-4 text-xs text-ink-secondary"
     >
-      <div data-testid="overview-meta" className="space-y-2.5 py-4">
-        {path && (
-          <div className="flex items-center gap-2 font-mono" title={path}>
-            <GitBranch aria-hidden size={14} className="shrink-0" />
-            {tree?.branch && (
-              <span
-                className="max-w-1/2 truncate text-ink-primary"
-                title={tree.branch}
-              >
-                {tree.branch}
-              </span>
-            )}
-            <span
-              dir="rtl"
-              className="flex-1 truncate text-left text-ink-muted"
-            >
-              <bdi>{path}</bdi>
-            </span>
-            {scope.worktreePath && (
-              <OpenActions
-                workspaceId={thread.workspaceId}
-                threadId={threadId}
-              />
-            )}
-          </div>
-        )}
-        {members.map((id) => {
-          const agent = labels.get(id)
-          if (!agent) return null
-          const model =
-            turns.findLast(
-              (tr) => tr.agentProfileId === id && tr.tokenUsage?.modelId,
-            )?.tokenUsage?.modelId ??
-            agent.defaultModel ??
-            agent.providerId
-          return (
-            <div key={id} className="flex items-center gap-2">
-              <AgentAvatar {...agent} size="sm" />
-              <span className="max-w-1/3 truncate font-medium text-ink-primary">
-                {agent.name}
-              </span>
-              {id === leadId && (
-                <span className="text-ink-muted">{t.lead}</span>
+      {bot ? (
+        <BotOverview bot={bot} workspaceId={thread.workspaceId} />
+      ) : (
+        <div data-testid="overview-meta" className="space-y-2.5 py-4">
+          {path && (
+            <div className="flex items-center gap-2 font-mono" title={path}>
+              <GitBranch aria-hidden size={14} className="shrink-0" />
+              {tree?.branch && (
+                <span
+                  className="max-w-1/2 truncate text-ink-primary"
+                  title={tree.branch}
+                >
+                  {tree.branch}
+                </span>
               )}
-              <span title={model} className="ml-auto truncate">
-                {model}
+              <span
+                dir="rtl"
+                className="flex-1 truncate text-left text-ink-muted"
+              >
+                <bdi>{path}</bdi>
               </span>
-              <span className="shrink-0 text-ink-muted">
-                {permissions[agent.permissionPolicy]}
-              </span>
+              {scope.worktreePath && (
+                <OpenActions
+                  workspaceId={thread.workspaceId}
+                  threadId={threadId}
+                />
+              )}
             </div>
-          )
-        })}
-        <p className="tabular-nums text-ink-muted">
-          {t.overviewTurns} {turns.length} · {tokens.toLocaleString(locale)}{" "}
-          {t.overviewTokens}
-        </p>
-        <TurnDetails data={unlinked} {...scope} />
-      </div>
+          )}
+          {members.map((id) => {
+            const agent = labels.get(id)
+            if (!agent) return null
+            const model =
+              turns.findLast(
+                (tr) => tr.agentProfileId === id && tr.tokenUsage?.modelId,
+              )?.tokenUsage?.modelId ??
+              agent.defaultModel ??
+              agent.providerId
+            return (
+              <div key={id} className="flex items-center gap-2">
+                <AgentAvatar {...agent} size="sm" />
+                <span className="max-w-1/3 truncate font-medium text-ink-primary">
+                  {agent.name}
+                </span>
+                {id === leadId && (
+                  <span className="text-ink-muted">{t.lead}</span>
+                )}
+                <span title={model} className="ml-auto truncate">
+                  {model}
+                </span>
+                <span className="shrink-0 text-ink-muted">
+                  {accessLevelLabel(agent.permissionPolicy, t)}
+                </span>
+              </div>
+            )
+          })}
+          <p className="tabular-nums text-ink-muted">
+            {t.overviewTurns} {turns.length} · {tokens.toLocaleString(locale)}{" "}
+            {t.overviewTokens}
+          </p>
+        </div>
+      )}
+      <TurnDetails data={unlinked} {...scope} />
       {plan.length > 0 && (
         <Section
           title={t.overviewPlan}

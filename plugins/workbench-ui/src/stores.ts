@@ -607,6 +607,7 @@ export function createWorkbenchStores(): WorkbenchStores {
         turnHistory.appended(appended.turnId)
         return
       }
+      case "decision_gate.updated":
       case "gate.raised":
       case "gate.resolved": {
         const updated = (payload as { gate: DecisionGate }).gate
@@ -625,6 +626,7 @@ export function createWorkbenchStores(): WorkbenchStores {
         })
         return
       }
+      case "worktree.updated":
       case "worktree.created":
       case "worktree.removed": {
         // `created` upserts the snapshot; `removed` carries the full
@@ -652,6 +654,7 @@ export function createWorkbenchStores(): WorkbenchStores {
         worktree.set((prev) => upsertById(prev, snapshot))
         return
       }
+      case "artifact.updated":
       case "artifact.attached": {
         const attached = (payload as { artifactRef: ArtifactRef }).artifactRef
         artifact.set((prev) => upsertById(prev, attached))
@@ -668,6 +671,7 @@ export function createWorkbenchStores(): WorkbenchStores {
         )
         return
       }
+      case "delegated_question.updated":
       case "delegated_question.raised":
       case "delegated_question.answered": {
         const current = (payload as { delegatedQuestion: DelegatedQuestion })

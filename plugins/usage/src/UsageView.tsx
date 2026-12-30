@@ -1,4 +1,5 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
+import { isProjectWorkspace } from "@heph/protocol"
 import {
   Button,
   createTranslator,
@@ -210,7 +211,9 @@ export function UsageView({ ctx }: { ctx: HephClientContext }) {
             onChange={setProject}
             options={[
               { value: "", label: translate("All projects", "全部项目") },
-              ...workspaces.map((w) => ({ value: w.id, label: w.name })),
+              ...workspaces
+                .filter(isProjectWorkspace)
+                .map((w) => ({ value: w.id, label: w.name })),
             ]}
             className="usage-filter"
           />

@@ -135,6 +135,7 @@ it("scopes config, errors and clean worktree review to the expanded Git project"
   const createdAt = "2026-12-29T00:00:00Z"
   stores.workspace.set(() =>
     ["git", "notes", "other"].map((id) => ({
+      kind: "project" as const,
       id,
       name: id,
       rootPath: `/repos/${id}`,

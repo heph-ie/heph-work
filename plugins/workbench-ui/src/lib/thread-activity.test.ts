@@ -11,6 +11,7 @@ import type {
 import { expect, it } from "vitest"
 import {
   type ActivityInput,
+  homeThreadIds,
   indexActivity,
   selectThreadActivity,
 } from "./thread-activity.js"
@@ -138,4 +139,31 @@ it("shows a pending lock or parent as waiting instead of a human gate", () => {
   expect(
     project({ deliveries: [{ ...queued, status: "paused" }] }),
   ).toMatchObject({ status: "waiting", busy: true })
+})
+
+it("aggregates the Bot's chats and cross-project work without unrelated project gates", () => {
+  const threads = [
+    { id: "main", workspaceId: "home" },
+    { id: "side", workspaceId: "home" },
+    { id: "other", workspaceId: "project" },
+    { id: "child", workspaceId: "project", parentThreadId: "side" },
+  ] as Thread[]
+  const activity = indexActivity({
+    ...empty,
+    threads,
+    tasks: [
+      {
+        parentThreadId: "side",
+        childThreadId: "child",
+        status: "running",
+      } as DelegatedTask,
+    ],
+    gates: ["child", "other"].map((id) => ({ ...gate, id, threadId: id })),
+  })
+  const roots = homeThreadIds(activity, "home")
+  expect(roots).toEqual(["main", "side"])
+  const summary = selectThreadActivity(activity, roots)
+  expect(summary.humanGates.map((g) => g.id)).toEqual(["child"])
+  expect(summary.activeTasks).toHaveLength(1)
+  expect(summary.busy).toBe(true)
 })

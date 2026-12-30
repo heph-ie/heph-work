@@ -95,6 +95,103 @@ function posts(...requests: Promise<unknown>[]) {
   return { ...view, sent }
 }
 
+it("scopes project targets to Bot Home drafts and skips removed projects", async () => {
+  const { stores, sent, type, send, switchThread } = posts()
+  const home = {
+    id: "ws",
+    kind: "bot_home" as const,
+    botAgentId: "agent",
+    name: "Helper",
+    rootPath: "/bots/agent",
+    createdAt: runningTurn.createdAt,
+  }
+  const project = {
+    id: "project",
+    kind: "project" as const,
+    name: "Demo",
+    rootPath: "/repo",
+    createdAt: runningTurn.createdAt,
+  }
+  act(() => stores.workspace.set(() => [{ ...project, id: "ws" }]))
+  expect(screen.queryByLabelText(en.targetProject)).toBeNull()
+  act(() => stores.workspace.set(() => [home, project]))
+  const target = () => screen.getByRole("combobox", { name: en.targetProject })
+  expect(target().textContent).toBe(en.allProjects)
+  fireEvent.click(target())
+  expect(screen.getAllByRole("option")).toHaveLength(2)
+  fireEvent.click(screen.getByRole("option", { name: /Demo/ }))
+  type("Check the build")
+  switchThread()
+  expect(target().textContent).toBe(en.allProjects)
+  switchThread("thread")
+  expect(target().textContent).toBe(project.name)
+  await act(async () => send())
+  expect(sent[0]).toMatchObject({
+    body: "Check the build",
+    targetWorkspaceId: project.id,
+  })
+  act(() => stores.workspace.set(() => [home]))
+  expect(target().textContent).toBe(en.allProjects)
+  type("Hello")
+  await act(async () => send())
+  expect(sent[1].body).toBe("Hello")
+  expect(sent[1]).not.toHaveProperty("targetWorkspaceId")
+})
+
+it("follows a valid Bot default until overridden or cleared in a draft", async () => {
+  const { stores, sent, type, send, switchThread } = posts()
+  const home = {
+    id: "ws",
+    kind: "bot_home" as const,
+    botAgentId: "agent",
+    name: "Helper",
+    rootPath: "/bots/agent",
+    createdAt: runningTurn.createdAt,
+  }
+  const project = {
+    id: "project",
+    kind: "project" as const,
+    name: "Demo",
+    rootPath: "/repo",
+    createdAt: runningTurn.createdAt,
+  }
+  const other = { ...project, id: "other", name: "Second", rootPath: "/second" }
+  act(() => stores.workspace.set(() => [home, project, other]))
+  const setDefault = (defaultWorkspaceId: string) =>
+    act(() =>
+      stores.agent.set(([agent]) => [
+        { ...agent, botConfig: { codeWork: "self", defaultWorkspaceId } },
+      ]),
+    )
+  const target = () => screen.getByRole("combobox", { name: en.targetProject })
+  setDefault(home.id)
+  expect(target().textContent).toBe(en.allProjects)
+  setDefault("missing")
+  expect(target().textContent).toBe(en.allProjects)
+  setDefault(project.id)
+  expect(target().textContent).toBe(project.name)
+  type("Check the default")
+  await act(async () => send())
+  expect(sent[0]).toMatchObject({ targetWorkspaceId: project.id })
+  fireEvent.click(target())
+  fireEvent.click(screen.getByRole("option", { name: /Second/ }))
+  expect(target().textContent).toBe(other.name)
+  type("Use my override")
+  await act(async () => send())
+  expect(sent[1]).toMatchObject({ targetWorkspaceId: other.id })
+  fireEvent.click(target())
+  fireEvent.click(screen.getByRole("option", { name: en.noProject }))
+  setDefault(other.id)
+  expect(target().textContent).toBe(en.noProject)
+  switchThread()
+  expect(target().textContent).toBe(other.name)
+  switchThread("thread")
+  expect(target().textContent).toBe(en.noProject)
+  type("No target")
+  await act(async () => send())
+  expect(sent[2]).not.toHaveProperty("targetWorkspaceId")
+})
+
 it("holds the send lock on the submitting thread until the RPC settles", async () => {
   const pending = Promise.withResolvers()
   const { input, type, send, switchThread, sent } = posts(pending.promise)
@@ -777,7 +874,7 @@ it("groups installed engines, optional roles and files after CJK text", async ()
   const menu = screen.getByTestId("mention-menu")
   await waitFor(() => expect(menu.textContent).toContain("app.ts"))
   expect(menu.textContent).toMatch(
-    /CLI Engines.*Claude Code.*Custom Engine.*Roles.*Reviewer.*Helper.*Files.*app.ts/,
+    /CLI Engines.*Claude Code.*Custom Engine.*Bots.*Reviewer.*Helper.*Files.*app.ts/,
   )
   expect(menu.textContent).not.toMatch(/missing|disabled|Private|Old/)
   expect(menu.querySelectorAll('[data-testid^="mention-agent-"]')).toHaveLength(

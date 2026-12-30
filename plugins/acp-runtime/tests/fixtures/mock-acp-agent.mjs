@@ -350,7 +350,7 @@ function controlledPrompt(msg) {
 
 // Simulate only the model's choice. Use the actual session-scoped stdio MCP
 // bridge and derive the target from the Lead's prompt, never the test input.
-async function delegateEngine(server, targetEngine) {
+async function delegateEngine(server, targetEngine, targetWorkspaceId) {
   const bridge = spawn(server.command, server.args, {
     env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
     stdio: ["pipe", "pipe", "inherit"],
@@ -383,6 +383,7 @@ async function delegateEngine(server, targetEngine) {
             name: "delegate_task",
             arguments: {
               targetEngine,
+              targetWorkspaceId,
               task: "Review README",
               isolation: "worktree",
               mode: "async",
@@ -405,10 +406,20 @@ async function runScenario(msg, selected = scenario) {
       const match = /^- delegate_task (\{"targetEngine":"[^"]+"\})/m.exec(
         prompt,
       )
-      if (match && collabServer) {
+      const worker = /^Preferred Work Agent: (\{.*\})$/m.exec(prompt)
+      const project = /^Project target: (\{.*\})$/m.exec(prompt)
+      const workspace = project && JSON.parse(project[1])
+      const target = match ?? (project && worker)
+      if (target && collabServer) {
         const server = collabServer
         collabServer = undefined
-        await delegateEngine(server, JSON.parse(match[1]).targetEngine)
+        await delegateEngine(
+          server,
+          JSON.parse(target[1]).targetEngine,
+          workspace?.name && workspace.rootPath
+            ? workspace.targetWorkspaceId
+            : undefined,
+        )
       }
       return runScenario(msg, "default")
     }

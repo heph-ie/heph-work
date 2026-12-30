@@ -1,3 +1,4 @@
+import { isProjectWorkspace } from "@heph/protocol"
 import { type CommandItem, Dialog as Modal, useAsyncResource } from "@heph/ui"
 import { FileText, Folder } from "lucide-react"
 import { Fragment, type ReactNode, useMemo, useState } from "react"
@@ -224,6 +225,7 @@ export function GlobalSearchModal({
     }
     if (raw)
       for (const ws of workspaces
+        .filter(isProjectWorkspace)
         .filter(
           (w) =>
             (!workspaceId || workspaceId === w.id) && matches(w.name, query),

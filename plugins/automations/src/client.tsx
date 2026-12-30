@@ -9,12 +9,13 @@ import "./automations.css"
 
 export default defineClientPlugin((ctx: HephClientContext) => {
   const zh = () => ctx.workbench.getSnapshot().locale === "zh-CN"
-  let pending = false
-  let showEditor: (() => void) | undefined
-  function onReady(open: () => void) {
+  type Show = (id?: string) => void
+  let pending: { id?: string } | undefined
+  let showEditor: Show | undefined
+  function onReady(open: Show) {
     showEditor = open
-    if (pending) open()
-    pending = false
+    if (pending) open(pending.id)
+    pending = undefined
     return () => {
       if (showEditor === open) showEditor = undefined
     }
@@ -67,17 +68,21 @@ export default defineClientPlugin((ctx: HephClientContext) => {
     },
     run: open,
   })
+  function show(id?: string) {
+    if (showEditor) showEditor(id)
+    else {
+      pending = { id }
+      open()
+    }
+  }
+  ctx.actions.register("automations.openDetail", (id) => {
+    if (typeof id === "string" && id) show(id)
+  })
   ctx.ui.register("command", {
     id: `${id}.new`,
     get label() {
       return zh() ? "新建自动化" : "New automation"
     },
-    run() {
-      if (showEditor) showEditor()
-      else {
-        pending = true
-        open()
-      }
-    },
+    run: () => show(),
   })
 })

@@ -55,6 +55,51 @@ export class NavService {
     }))
   }
 
+  // Bot chats share the channel route, so inbox links, plugin navigation,
+  // history hydration and the inspector all resolve the same conversation.
+  private botChat(threadId: string) {
+    const thread = this.stores.thread
+      .getSnapshot()
+      .find((t) => t.id === threadId)
+    if (!thread || thread.parentThreadId) return
+    const home = this.stores.workspace
+      .getSnapshot()
+      .find((w) => w.id === thread.workspaceId && w.kind === "bot_home")
+    if (
+      home &&
+      this.stores.agent
+        .getSnapshot()
+        .some((a) => a.id === home.botAgentId && !a.archivedAt)
+    )
+      return thread
+  }
+
+  rememberBotChat(endpoint: string) {
+    const route = this.route.getSnapshot()
+    const key = `heph.botChat.${endpoint}`
+    try {
+      if (route?.kind === "channel" && this.botChat(route.threadId)) {
+        sessionStorage.setItem(key, route.threadId)
+      } else {
+        sessionStorage.removeItem(key)
+      }
+    } catch {
+      // Browsers may disable storage.
+    }
+  }
+
+  restoreBotChat(endpoint: string) {
+    let id: string | null
+    try {
+      id = sessionStorage.getItem(`heph.botChat.${endpoint}`)
+    } catch {
+      return
+    }
+    const thread = id && this.botChat(id)
+    if (thread)
+      this.openThread({ channelId: thread.channelId, threadId: thread.id })
+  }
+
   openNeedsYou(): void {
     this.route.set(() => ({ kind: "needs-you" }))
   }

@@ -409,7 +409,15 @@ export function ResizableInspector({
     railTabs.unshift({
       order: 0,
       value: "overview",
-      label: t.overview,
+      label: channels.some(
+        (ch) =>
+          ch.id === route.channelId &&
+          workspaces.some(
+            (ws) => ws.id === ch.workspaceId && ws.kind === "bot_home",
+          ),
+      )
+        ? t.botOverview
+        : t.overview,
       iconKind: "overview",
     })
   const currentTabValue = activePluginTab

@@ -48,6 +48,7 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
       threadId = memberSession.threadId
       break
     }
+    case "decision_gate.updated":
     case "gate.raised":
     case "gate.resolved": {
       const { gate } = event.payload
@@ -55,6 +56,7 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
       turnId = gate.turnId
       break
     }
+    case "artifact.updated":
     case "artifact.attached": {
       const { artifactRef } = event.payload
       threadId = artifactRef.threadId
@@ -67,6 +69,7 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
       threadId = delegatedTask.parentThreadId
       break
     }
+    case "delegated_question.updated":
     case "delegated_question.raised":
     case "delegated_question.answered": {
       const { delegatedQuestion } = event.payload

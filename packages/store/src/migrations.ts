@@ -827,6 +827,29 @@ const MIGRATIONS: Migration[] = [
       ) WHERE status IN ('done','failed');
     `,
   },
+  {
+    // v18. One managed Home per Bot. Projects retain their existing IDs.
+    sql: `
+      ALTER TABLE workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'
+        CHECK (kind IN ('project', 'bot_home'));
+      ALTER TABLE workspaces ADD COLUMN bot_agent_id TEXT
+        REFERENCES agent_profiles(id) ON DELETE CASCADE;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_bot_agent
+        ON workspaces(bot_agent_id) WHERE bot_agent_id IS NOT NULL;
+      ALTER TABLE agent_profiles ADD COLUMN pinned_at TEXT;
+      ALTER TABLE agent_profiles ADD COLUMN bot_config_json TEXT
+        CHECK (bot_config_json IS NULL OR json_valid(bot_config_json));
+    `,
+  },
+  {
+    // v19. A Bot run stays in its Home until detached.
+    sql: `
+      ALTER TABLE delegated_tasks ADD COLUMN target_workspace_id TEXT
+        REFERENCES workspaces(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_delegated_tasks_target_workspace
+        ON delegated_tasks(target_workspace_id);
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

@@ -145,19 +145,41 @@ function escapeXmlAttr(value: string): string {
 /**
  * Computes a deterministic digest over the session-binding fields of an
  * `AgentProfile` so session resets and persona re-injection trigger if and
- * only if prompt/engine/policy change.
+ * only if prompt, engine, policy or coordination instructions change.
  */
 export function personaConfigHash(
   agent: Pick<
     AgentProfile,
-    "systemPrompt" | "providerId" | "permissionPolicy" | "hostToolsPolicy"
+    | "systemPrompt"
+    | "providerId"
+    | "permissionPolicy"
+    | "hostToolsPolicy"
+    | "botConfig"
   >,
 ): string {
+  const coordinator = agent.botConfig?.codeWork === "workers"
+  const worker = agent.botConfig?.worker
   const canonical = JSON.stringify([
     agent.systemPrompt ?? null,
     agent.providerId,
     agent.permissionPolicy,
     agent.hostToolsPolicy ?? null,
+    ...(agent.botConfig?.defaultWorkspaceId ||
+    agent.botConfig?.skillNames?.length
+      ? [
+          agent.botConfig.defaultWorkspaceId ?? null,
+          [...(agent.botConfig.skillNames ?? [])].sort(),
+        ]
+      : []),
+    ...(coordinator
+      ? [
+          "workers",
+          worker?.providerId,
+          worker?.model,
+          worker?.permissionPolicy,
+          Object.entries(worker?.configOptions ?? {}).sort(),
+        ]
+      : []),
   ])
   return sha256Hex(canonical)
 }

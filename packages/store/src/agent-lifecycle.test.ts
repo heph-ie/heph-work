@@ -246,3 +246,239 @@ it("explains every required reference instead of exposing a foreign key failure"
   }
   expect(store.agents.get(lead.id)).toEqual(lead)
 })
+
+it("persists Bot preferences independently from pinning", () => {
+  const { store } = fixture()
+  const bot = store.agents.create({
+    name: "Planner",
+    providerId: "pi",
+    botConfig: { codeWork: "self" },
+  })
+  expect(store.agents.get(bot.id)?.botConfig).toEqual({ codeWork: "self" })
+  const botConfig = {
+    codeWork: "workers",
+    worker: {
+      providerId: "codex",
+      model: "gpt",
+      configOptions: { effort: "high" },
+      permissionPolicy: "ask",
+    },
+  } as const
+  store.agents.update(bot.id, { botConfig })
+  const events: unknown[] = []
+  store.events.subscribe((event) => events.push(event))
+  const pinned = store.agents.setPinned(bot.id, true)
+  expect(pinned.pinnedAt).toEqual(expect.any(String))
+  expect(store.agents.get(bot.id)).toMatchObject({
+    pinnedAt: pinned.pinnedAt,
+    botConfig,
+  })
+  store.agents.setPinned(bot.id, false)
+  expect(store.agents.get(bot.id)?.pinnedAt).toBeUndefined()
+  expect(events).toMatchObject([
+    { type: "agent_profile.updated", payload: { agentProfile: pinned } },
+    { type: "agent_profile.updated", payload: { agentProfile: { botConfig } } },
+  ])
+})
+
+it("opens one managed DM, creates independent roots and removes the entire ledger", () => {
+  const { store, workspaceId } = fixture()
+  const bot = store.agents.create({
+    workspaceId,
+    name: "Planner",
+    providerId: "pi",
+  })
+  const rootPath = "/home-test"
+  const events: string[] = []
+  store.events.subscribe((event) => events.push(event.type))
+  const first = store.agents.openHome(bot.id, rootPath, { title: "Side" })
+  const { workspace, channel, thread } = store.agents.openHome(bot.id, rootPath)
+  expect(first.threads).toEqual([thread, first.thread])
+  expect(first.thread.title).toBe("Side")
+  expect(first.thread.rootThreadId).toBe(first.thread.id)
+  expect(thread.title).toBe(bot.name)
+  expect(workspace).toMatchObject({
+    kind: "bot_home",
+    botAgentId: bot.id,
+    rootPath,
+  })
+  expect(channel).toMatchObject({
+    kind: "dm",
+    leadAgentId: bot.id,
+    memberAgentIds: [bot.id],
+  })
+  expect(store.agents.listByWorkspace(workspace.id)).toContainEqual(bot)
+  expect(events).toEqual([
+    "workspace.created",
+    "channel.created",
+    "thread.created",
+    "thread.created",
+  ])
+  store.agents.update(bot.id, { name: "Architect" })
+  expect(store.agents.openHome(bot.id, rootPath)).toMatchObject({
+    workspace: { id: workspace.id, name: "Architect" },
+    channel: { id: channel.id, name: "Architect" },
+    thread: { id: thread.id },
+  })
+  const session = store.memberSessions.upsert({
+    threadId: thread.id,
+    agentProfileId: bot.id,
+  })
+  const message = store.messages.append({
+    threadId: thread.id,
+    authorType: "human",
+    authorLabel: "Me",
+    body: "hello",
+  })
+  const turn = store.turns.start({
+    threadId: thread.id,
+    memberSessionId: session.id,
+    triggerMessageId: message.id,
+  })
+  store.turns.complete({ turnId: turn.id, lastSeenSequence: message.sequence })
+  const worker = store.agents.ensureEngine({
+    workspaceId: workspace.id,
+    providerId: "codex",
+  })
+  store.delegatedTasks.reserve({
+    workspaceId: workspace.id,
+    parentThreadId: thread.id,
+    targetAgentProfileId: worker.id,
+    title: "Test",
+    prompt: "Test",
+    isolation: "worktree",
+    mode: "wait",
+    completionWake: "none",
+    permissionPolicy: "readonly",
+    repoPath: "/work",
+  })
+  store.agents.remove(bot.id)
+  expect(events.slice(-2)).toEqual([
+    "workspace.deleted",
+    "agent_profile.removed",
+  ])
+  expect(store.agents.get(worker.id)).toBeUndefined()
+  expect(store.agents.get(bot.id)).toBeUndefined()
+  expect(store.workspaces.get(workspace.id)).toBeUndefined()
+  expect(store.channels.get(channel.id)).toBeUndefined()
+  for (const root of first.threads)
+    expect(store.threads.get(root.id)).toBeUndefined()
+  expect(store.turns.get(turn.id)).toBeUndefined()
+  expect(store.sql("PRAGMA foreign_key_check").all()).toEqual([])
+})
+
+it("rolls back Home deletion when existing project references require archival", () => {
+  const { store, lead } = fixture()
+  const home = store.agents.openHome(lead.id, "/home-test")
+  const events: unknown[] = []
+  store.events.subscribe((event) => events.push(event))
+  expect(() => store.agents.remove(lead.id)).toThrow(/archive/)
+  expect(store.agents.openHome(lead.id, "/home-test")).toEqual(home)
+  expect(events).toEqual([])
+  store.agents.archive(lead.id)
+  expect(() => store.agents.openHome(lead.id, "/home-test")).toThrow(
+    /active Bot/,
+  )
+  const engine = store.agents.ensureEngine({ providerId: "pi" })
+  expect(() => store.agents.openHome(engine.id, "/home-test")).toThrow(
+    /active Bot/,
+  )
+  expect(() => store.agents.setPinned(engine.id, true)).toThrow(/engine/i)
+})
+
+it("accepts only project defaults and delegation targets, clearing deleted targets", () => {
+  const { store, workspaceId, lead } = fixture()
+  const { workspace, channel, thread } = store.agents.openHome(
+    lead.id,
+    "/home-test",
+  )
+  const input = {
+    workspaceId: workspace.id,
+    parentThreadId: thread.id,
+    targetAgentProfileId: lead.id,
+    title: "Test",
+    prompt: "Test",
+    isolation: "worktree",
+    mode: "wait",
+    completionWake: "none",
+    permissionPolicy: "readonly",
+    repoPath: "/work",
+  } as const
+  for (const id of [workspace.id, "missing"]) {
+    const botConfig = { codeWork: "self", defaultWorkspaceId: id } as const
+    expect(() =>
+      store.agents.create({ name: "Bot", providerId: "pi", botConfig }),
+    ).toThrow(/workspace/)
+    expect(() => store.agents.update(lead.id, { botConfig })).toThrow(
+      /workspace/,
+    )
+    expect(() =>
+      store.delegatedTasks.reserve({ ...input, targetWorkspaceId: id }),
+    ).toThrow(/workspace/)
+    expect(() =>
+      store.delegatedTasks.create({
+        ...input,
+        childThreadId: thread.id,
+        targetWorkspaceId: id,
+      }),
+    ).toThrow(/workspace/)
+  }
+  const botConfig = {
+    codeWork: "self" as const,
+    defaultWorkspaceId: workspaceId,
+    skillNames: [" a ", "a"],
+  }
+  store.agents.update(lead.id, { botConfig })
+  expect(store.agents.get(lead.id)?.botConfig).toEqual({
+    ...botConfig,
+    skillNames: ["a"],
+  })
+  const child = store.threads.create({
+    workspaceId: workspace.id,
+    channelId: channel.id,
+    parentThreadId: thread.id,
+    relationshipToParent: "subagent",
+  })
+  const tasks = [
+    store.delegatedTasks.reserve({ ...input, targetWorkspaceId: workspaceId })
+      .task,
+    store.delegatedTasks.create({
+      ...input,
+      childThreadId: child.id,
+      targetWorkspaceId: workspaceId,
+    }),
+  ]
+  for (const task of tasks) {
+    expect(task.targetWorkspaceId).toBe(workspaceId)
+    expect(store.delegatedTasks.get(task.id)?.targetWorkspaceId).toBe(
+      workspaceId,
+    )
+  }
+  store.workspaces.delete(workspaceId)
+  for (const task of tasks) {
+    expect(store.delegatedTasks.get(task.id)).toMatchObject({
+      id: task.id,
+      targetWorkspaceId: undefined,
+    })
+  }
+})
+
+it("resets sessions for a changed project or skill set, preserving reordered skills", () => {
+  const { store, lead, thread, workspaceId } = fixture()
+  const session = store.memberSessions.upsert({
+    threadId: thread.id,
+    agentProfileId: lead.id,
+  })
+  const reset = () => store.memberSessions.get(session.id)?.needsSessionReset
+  const update = (skillNames: string[], defaultWorkspaceId?: string) =>
+    store.agents.update(lead.id, {
+      botConfig: { codeWork: "self", skillNames, defaultWorkspaceId },
+    })
+  update(["a", "b"])
+  expect(reset()).toBe(true)
+  store.memberSessions.markPersonaApplied(thread.id, lead.id, "applied")
+  update(["b", "a"])
+  expect(reset()).toBe(false)
+  update(["a", "b"], workspaceId)
+  expect(reset()).toBe(true)
+})

@@ -1,5 +1,6 @@
 import {
   DEFAULT_WORKTREE_BRANCH_PREFIX,
+  isProjectWorkspace,
   normalizeWorktreeBranchPrefix,
   type ProjectConfigSummary,
   type Workspace,
@@ -514,7 +515,7 @@ function ProjectRow({
 
 export function SettingsWorkspacesView() {
   const { client, stores, t } = useApp()
-  const workspaces = useStore(stores.workspace)
+  const workspaces = useStore(stores.workspace).filter(isProjectWorkspace)
   const worktrees = useStore(stores.worktree)
   const settings = useAsyncResource(() =>
     client.call<{
