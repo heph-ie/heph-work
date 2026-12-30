@@ -146,7 +146,16 @@ async function setup(
     },
   )
   const tools = new Map<string, AgentToolSpec>()
+  const listeners = new Set<(id: string) => void>()
+  async function notify(threadId: unknown) {
+    for (const listener of listeners) listener(String(threadId))
+    await vi.advanceTimersByTimeAsync(0)
+  }
   const close = await host({
+    subscribeExecutionChanges(listener: (id: string) => void) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
     agentTools: {
       register: (spec: AgentToolSpec) => tools.set(spec.name, spec),
     },
@@ -176,6 +185,8 @@ async function setup(
     createTodo,
     call,
     close,
+    notify,
+    listeners,
     dispatch,
     turns,
     methods,
@@ -306,7 +317,7 @@ it("times out a stalled precheck", async () => {
 })
 it("manual override bypasses the precheck, persists the launch, and preserves latest status across overlapping runs", async () => {
   vi.useFakeTimers()
-  const { call, turns, items, runs, dispatch } = await setup()
+  const { call, turns, items, runs, dispatch, notify } = await setup()
   const { id } = await call("automations.create", {
     ...automation,
     enabled: false,
@@ -349,9 +360,9 @@ it("manual override bypasses the precheck, persists the launch, and preserves la
   })
   const second = await call("automations.runNow", { id })
   turns.set(String(second.threadId), "failed")
-  await vi.advanceTimersByTimeAsync(3000)
+  await notify(second.threadId)
   turns.set(String(first.threadId), "completed")
-  await vi.advanceTimersByTimeAsync(3000)
+  await notify(first.threadId)
   expect(runs[0]).toMatchObject({
     status: "completed",
     finishedAt: expect.any(String),
@@ -441,13 +452,19 @@ it("reports missing todos for a saved action and allows switching to thread exec
     status: "running",
   })
 })
-it("reconciles missed thread completion via polling", async () => {
+it("recovers a missed thread completion on the 60s safety sweep", async () => {
   vi.useFakeTimers()
   const { call, turns, runs } = await setup()
-  const { id } = await call("automations.create", automation)
+  const { id } = await call("automations.create", {
+    ...automation,
+    enabled: false,
+  })
   const row = await call("automations.runNow", { id })
+  await vi.advanceTimersByTimeAsync(0)
   turns.set(String(row.threadId), "completed")
-  await vi.advanceTimersByTimeAsync(3000)
+  await vi.advanceTimersByTimeAsync(59_999)
+  expect(runs[0].status).toBe("running")
+  await vi.advanceTimersByTimeAsync(1)
   expect(runs[0].status).toBe("completed")
 })
 it("records a failed run if todos becomes unavailable after discovery", async () => {
@@ -550,7 +567,7 @@ it.each(["cancelled", "failed"])(
       status: "paused",
       errorMessage: "",
     }
-    const { runs, items, dispatch } = await setup(
+    const { runs, items, dispatch, notify } = await setup(
       true,
       [{ ...activeRun, executionPhase: "dispatching" }],
       [],
@@ -565,7 +582,7 @@ it.each(["cancelled", "failed"])(
     expect(runs[0].finishedAt).toBeUndefined()
     delivery.status = status
     if (status === "failed") delivery.errorMessage = "Agent archived"
-    await vi.advanceTimersByTimeAsync(3000)
+    await notify(activeRun.threadId)
     expect(runs[0]).toMatchObject({ status, finishedAt: expect.any(String) })
     if (status === "failed") expect(runs[0].error).toBe("Agent archived")
     expect(items[0].lastStatus).toBe(status)
@@ -584,7 +601,7 @@ it("follows a resumed queue through a live turn to completion without replay", a
     status: "paused",
   }
   const turns: Row[] = []
-  const { runs, items, dispatch } = await setup(
+  const { runs, items, dispatch, notify } = await setup(
     true,
     [{ ...activeRun, status: "queued" }],
     turns,
@@ -592,7 +609,7 @@ it("follows a resumed queue through a live turn to completion without replay", a
   )
   expect(runs[0].status).toBe("queued")
   delivery.status = "claimed"
-  await vi.advanceTimersByTimeAsync(3000)
+  await notify(activeRun.threadId)
   expect(runs[0].status).toBe("queued")
   turns.push({
     id: "resumed",
@@ -601,14 +618,14 @@ it("follows a resumed queue through a live turn to completion without replay", a
     status: "running",
   })
   delivery.status = "dispatched"
-  await vi.advanceTimersByTimeAsync(3000)
+  await notify(activeRun.threadId)
   expect(runs[0]).toMatchObject({
     status: "running",
     executionTurnId: "resumed",
   })
   expect(items[0].lastStatus).toBe("running")
   turns[0].status = "completed"
-  await vi.advanceTimersByTimeAsync(3000)
+  await notify(activeRun.threadId)
   expect(runs[0].status).toBe("completed")
   expect(dispatch).not.toHaveBeenCalledWith(
     "channels.postHumanMessage",

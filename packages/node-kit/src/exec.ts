@@ -1,3 +1,4 @@
+import { type ChildProcess, execFile, spawn } from "node:child_process"
 import { accessSync, constants, readdirSync, statSync } from "node:fs"
 import { access, stat } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -145,4 +146,88 @@ export function resolveExecutableSync(
     }
   }
   return null
+}
+
+interface SubprocessOptions {
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  shell?: boolean
+  windowsHide?: boolean
+  timeoutMs: number
+  signal?: AbortSignal
+  capture: boolean
+}
+
+interface SubprocessResult {
+  stdout: string
+  stderr: string
+  code: number | null
+  termination: NodeJS.Signals | null
+  stopped?: "cancelled" | "timeout"
+}
+
+function killTree(child: ChildProcess) {
+  if (!child.pid) return
+  try {
+    if (windows) {
+      execFile(
+        path.join(
+          process.env.SystemRoot ?? "C:\\Windows",
+          "System32",
+          "taskkill.exe",
+        ),
+        ["/pid", String(child.pid), "/t", "/f"],
+        { windowsHide: true, timeout: 5000 },
+        (error) => {
+          if (error) child.kill("SIGKILL")
+        },
+      )
+    } else process.kill(-child.pid, "SIGKILL")
+  } catch {
+    child.kill("SIGKILL")
+  }
+}
+
+/** Keep ownership through close even on cancellation. Capture only stream tails. */
+export function runSubprocess(
+  command: string,
+  args: readonly string[],
+  { signal, timeoutMs, capture, ...options }: SubprocessOptions,
+) {
+  return new Promise<SubprocessResult>((resolve, reject) => {
+    signal?.throwIfAborted()
+    const child = spawn(command, args, {
+      ...options,
+      detached: !windows,
+      stdio: capture ? ["ignore", "pipe", "pipe"] : "ignore",
+    })
+    const output = { stdout: "", stderr: "" }
+    for (const stream of ["stdout", "stderr"] as const) {
+      child[stream]?.setEncoding("utf8").on("data", (chunk: string) => {
+        output[stream] = (output[stream] + chunk).slice(-32768)
+      })
+    }
+
+    let stopped: SubprocessResult["stopped"]
+    let failure: Error | undefined
+    function stop(reason: "cancelled" | "timeout") {
+      if (stopped || failure) return
+      stopped = reason
+      killTree(child)
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+    }
+    const abort = () => stop("cancelled")
+    const timer = setTimeout(() => stop("timeout"), timeoutMs)
+    signal?.addEventListener("abort", abort, { once: true })
+    child.once("error", (error) => {
+      failure = error
+    })
+    child.once("close", (code, termination) => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", abort)
+      if (failure) reject(failure)
+      else resolve({ ...output, stopped, code, termination })
+    })
+  })
 }

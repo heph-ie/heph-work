@@ -400,6 +400,8 @@ export function ChatComposer({
     .at(-1)
 
   const {
+    probeError,
+    retryProbe,
     availableCommands,
     modelSelect,
     modeSelect,
@@ -1330,6 +1332,19 @@ export function ChatComposer({
                   onClick={takeRecoveredEdit}
                 >
                   {t.restoreQueueEdit}
+                </button>
+              </div>
+            )}
+
+            {probeError && !composerError && (
+              <div role="status" className="text-xs text-ink-secondary">
+                {t.composerOptions} · {probeError}
+                <button
+                  type="button"
+                  className="ml-2 underline"
+                  onClick={retryProbe}
+                >
+                  {t.retry}
                 </button>
               </div>
             )}

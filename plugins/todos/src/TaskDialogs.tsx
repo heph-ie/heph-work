@@ -30,7 +30,7 @@ import {
   useKeyedMutation,
 } from "@heph/ui"
 import { Pencil, Plus } from "lucide-react"
-import { useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { PriorityIcon, type TaskProps } from "./TaskCard.js"
 import { Badge, type CreateDraft, openThread } from "./view.js"
 
@@ -652,7 +652,18 @@ function Activity({
   const { t, ctx, snapshot, pending, mutate } = view
   const notes = useAsyncResource(
     () => ctx.rpc.call<WorkTodoNote[]>("todos.listNotes", { todoId }),
-    { key: todoId, pollMs: 5000 },
+    { key: todoId },
+  )
+  useLayoutEffect(
+    () =>
+      ctx.events.subscribe((event) => {
+        if (
+          event.type === "work_todo.changed" &&
+          event.payload.entityId === todoId
+        )
+          void notes.refresh()
+      }, notes.refresh),
+    [ctx, notes.refresh, todoId],
   )
   return (
     <section className="htd-section">
@@ -749,9 +760,25 @@ function Delivery({
         },
       }
     },
-    { key: worktreeId, pollMs: 5000 },
+    // External Git edits may have no corresponding daemon event.
+    { key: worktreeId, pollMs: 60_000 },
   )
-  // Polling may update availability, but cannot change an open confirmation.
+  useLayoutEffect(
+    () =>
+      ctx.events.subscribe((event) => {
+        if (
+          (event.type === "turn.completed" &&
+            event.payload.turn.threadId === item.threadId) ||
+          ((event.type === "worktree.created" ||
+            event.type === "worktree.updated" ||
+            event.type === "worktree.removed") &&
+            event.payload.worktree.id === worktreeId)
+        )
+          void refresh()
+      }, refresh),
+    [ctx, refresh, worktreeId, item.threadId],
+  )
+  // Refreshes may update availability, but cannot change an open confirmation.
   type Snapshot = NonNullable<typeof data>
   const [state, setState] = useState<
     | { kind: "idle" }

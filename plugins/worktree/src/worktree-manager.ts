@@ -543,26 +543,8 @@ export class WorktreeManager {
         ...(await status({ worktreePath: worktree.path })),
         isGit: true,
       }
-    } catch {
-      return {
-        ...metadata,
-        branch: worktree.branch,
-        headSha: null,
-        detached: false,
-        unborn: false,
-        conflicts: [],
-        snapshotFingerprint: "",
-        dirty: false,
-        changedFiles: 0,
-        isGit: false,
-        clean: false,
-        upstream: null,
-        ahead: 0,
-        behind: 0,
-        staged: [],
-        unstaged: [],
-        untracked: [],
-      }
+    } catch (cause) {
+      throw new Error("Worktree status unavailable", { cause })
     }
   }
 

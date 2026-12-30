@@ -34,6 +34,7 @@ export class RpcRouter {
   constructor(
     private readonly rpc: RpcRegistryService,
     private readonly logger: Logger,
+    private readonly admits: (method: string) => boolean,
   ) {}
 
   async handle(rawBody: string): Promise<RpcResponse> {
@@ -52,6 +53,12 @@ export class RpcRouter {
       return RpcResponseSchema.parse({
         id,
         error: { code: ERROR_METHOD_NOT_FOUND, message: "Method not found" },
+      })
+    }
+    if (!this.admits(method)) {
+      return RpcResponseSchema.parse({
+        id,
+        error: { code: -32000, message: "Daemon not ready" },
       })
     }
     try {

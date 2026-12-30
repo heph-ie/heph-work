@@ -19,6 +19,7 @@ interface Inspection {
   locked: boolean
   activeWriterThreadId: string | null
 }
+type CheckoutState = "pending" | "ready" | "non_git" | "unavailable"
 interface Snapshot {
   data?: Inspection
   error?: string
@@ -217,7 +218,15 @@ export function useWorktreeInspectionResource(
     else if (entry.visible) schedule(client, cache, entry, true)
   }, [cache, client, entry, generation, owner, revision])
 
-  return { ...snapshot, refresh }
+  const state: CheckoutState =
+    snapshot.error !== undefined
+      ? "unavailable"
+      : !snapshot.data
+        ? "pending"
+        : snapshot.data.isGit
+          ? "ready"
+          : "non_git"
+  return { ...snapshot, state, refresh }
 }
 
 export function useWorktreeInspection(

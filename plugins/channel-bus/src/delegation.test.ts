@@ -1,7 +1,11 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import type { AcpSessionHandle, OpenSessionOptions } from "@core/acp-runtime"
+import type {
+  AcpSessionHandle,
+  OpenSessionOptions,
+  OwnedSessionHandle,
+} from "@core/acp-runtime"
 import { PathWriteLock, runGit, WorktreeManager } from "@core/worktree"
 import { createHostContext, type HostContext } from "@heph/kernel"
 import type {
@@ -106,7 +110,7 @@ function makeFakeAcp(store: HephStore) {
       gateOpeners.delete(key)
       gates.delete(key)
     },
-    async openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle> {
+    async openSession(opts: OpenSessionOptions): Promise<OwnedSessionHandle> {
       nextId += 1
       const handleId = `handle_${nextId}`
       const agent = opts.agentProfileId
@@ -120,6 +124,7 @@ function makeFakeAcp(store: HephStore) {
         permissionPolicy: opts.permissionPolicy,
       })
       const handle: AcpSessionHandle = {
+        kind: "owned",
         handleId,
         providerId: opts.providerId,
         acpSessionId: opts.resumeSessionId ?? `acp_${nextId}`,

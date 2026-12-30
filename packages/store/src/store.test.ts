@@ -3278,6 +3278,60 @@ describe("v7 automation persistence", () => {
     return { store, ws, ch, input, automation, run, todo }
   }
 
+  it("invalidates changed parent resources only after commit, including FK updates", () => {
+    const { store, ws, ch, todo, run, automation } = fixture()
+    store.threads.create({ workspaceId: ws.id, channelId: ch.id })
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((event) => events.push(event))
+    const task = store.todos.create({ ...todo, sourceThreadId: thread.id })
+    const changed = (type: string, entityId: string) =>
+      expect.objectContaining({
+        type,
+        workspaceId: ws.id,
+        payload: { entityId },
+      })
+    const taskChanged = changed("work_todo.changed", task.id)
+    const automationChanged = changed("automation.changed", automation.id)
+    expect(events.splice(0)).toEqual([taskChanged])
+    const addNote = () =>
+      store.todos.addNote({
+        todoId: task.id,
+        authorKind: "human",
+        authorLabel: "Me",
+        body: "review",
+      })
+    expect(() =>
+      store.orchestrator.transaction(() => {
+        addNote()
+        store.automations.delete(automation.id)
+        throw new Error("rollback")
+      }),
+    ).toThrow("rollback")
+    expect(events).toEqual([])
+    expect(store.todos.listNotes(task.id)).toEqual([])
+    const execution = store.automationRuns.create(run)
+    expect(events.splice(0)).toEqual([automationChanged])
+    store.orchestrator.transaction(() => {
+      store.automationRuns.update(execution.id, { status: "running" })
+      store.automations.update(automation.id, { enabled: false })
+      expect(events).toEqual([])
+    })
+    expect(events.splice(0)).toEqual([automationChanged])
+    addNote()
+    store.todos.update(task.id, { title: "updated" })
+    expect(events.splice(0)).toEqual([taskChanged, taskChanged])
+    store.threads.delete(thread.id)
+    expect(events.splice(0)).toContainEqual(taskChanged)
+    store.todos.delete(task.id)
+    store.automations.delete(automation.id)
+    expect(events).toEqual([taskChanged, automationChanged])
+    store.db.close()
+  })
+
   const downgrade = `
 ${downgradeToV21}
 CREATE TABLE agent_templates AS SELECT * FROM agent_profiles WHERE 0;

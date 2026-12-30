@@ -150,6 +150,49 @@ export interface DaemonHandle {
   stop(): Promise<void>
 }
 
+type ServerPhase =
+  | "assembling"
+  | "recovering"
+  | "ready"
+  | "maintenance"
+  | "restarting"
+  | "stopping"
+  | "stopped"
+
+const controlMethods = new Set([
+  "daemon.health",
+  "daemon.shutdown",
+  "channels.stopThread",
+  "gate.list",
+  "gate.listPending",
+  "gate.resolve",
+  "gate.cancel",
+  "delegation.cancel",
+  "delegatedQuestion.resolve",
+  "delivery.list",
+  "delivery.cancel",
+  "delivery.resume",
+  "delivery.discard",
+])
+
+// Apply at the public RPC boundary. Plugin startup and replay must still
+// dispatch internal recovery calls through the registry before readiness.
+function admitsRpc(phase: ServerPhase, method: string): boolean {
+  switch (phase) {
+    case "ready":
+      return true
+    case "assembling":
+    case "recovering":
+    case "maintenance":
+      return controlMethods.has(method)
+    case "restarting":
+      return method === "daemon.restart" || controlMethods.has(method)
+    case "stopping":
+    case "stopped":
+      return false
+  }
+}
+
 const RPC_BODY_LIMIT = 1024 * 1024
 const STOP_IDLE_TIMEOUT_MS = 5_000
 
@@ -244,6 +287,7 @@ async function bootDaemon(
   resources: DaemonResources,
 ): Promise<DaemonHandle> {
   const { workerPool, daemonInstanceId, cleanup } = resources
+  let phase: ServerPhase = "assembling"
   const startedAt = Date.now()
   const logRing = new LogRing()
   const baseLogger = opts.logger ?? defaultLogger
@@ -324,8 +368,12 @@ async function bootDaemon(
   }
   for (const spec of currentSettings.mcpServers)
     ctx.mcpRegistry.upsert(spec, { layer: "user_override" })
-  let ready = false
-  let stopping = false
+  function closing() {
+    return phase === "stopping" || phase === "stopped"
+  }
+  function serving() {
+    return phase === "ready" || phase === "maintenance"
+  }
   let activeUploads = 0
   const identity = {
     buildFingerprint,
@@ -359,8 +407,7 @@ async function bootDaemon(
       activeHolds,
       activeWrites,
       restartSafe:
-        ready &&
-        !stopping &&
+        phase === "ready" &&
         activeTurns + waitingGates + activeHolds + activeWrites === 0,
     }
   }
@@ -368,22 +415,32 @@ async function bootDaemon(
     return {
       ...identity,
       ...workload(fromRpc),
-      status: stopping ? "stopping" : ready ? "ok" : "starting",
+      status:
+        closing() || phase === "restarting"
+          ? "stopping"
+          : serving()
+            ? "ok"
+            : "starting",
     }
   }
   // Yield between batches and recheck the same admission fence as shutdown.
   let maintenanceTimer: NodeJS.Timeout | undefined
   function scheduleMaintenance(delay = 10_000) {
-    if (!ready || stopping) return
+    if (phase !== "ready") return
     clearTimeout(maintenanceTimer)
     maintenanceTimer = setTimeout(() => {
+      let next = 10_000
       try {
-        if (!workload(false).restartSafe) return scheduleMaintenance()
+        if (!workload(false).restartSafe) return
+        phase = "maintenance"
         const { done } = compactHistoricalTurns(store, {
           maxTurnsPerPass: 2,
           maxMsPerPass: 25,
         })
-        if (!done) return scheduleMaintenance(250)
+        if (!done) {
+          next = 250
+          return
+        }
         const limit = 500
         const events = pruneDomainEvents(store, { keepLatest: 50_000, limit })
         const effects = pruneOutboxEffects(store, {
@@ -397,19 +454,20 @@ async function bootDaemon(
         const pages =
           incremental &&
           Number(store.sql("PRAGMA freelist_count").get()?.freelist_count)
-        scheduleMaintenance(
-          events >= limit || effects >= limit || pages ? 250 : 300_000,
-        )
+        next = events >= limit || effects >= limit || pages ? 250 : 300_000
       } catch (error) {
         logger("Idle database maintenance failed", error)
-        scheduleMaintenance(60_000)
+        next = 60_000
+      } finally {
+        if (phase === "maintenance") phase = "ready"
+        scheduleMaintenance(next)
       }
     }, delay)
     maintenanceTimer.unref()
   }
   function stopAdmission() {
     clearTimeout(maintenanceTimer)
-    stopping = true
+    phase = "stopping"
     ctx.rpc.stopAccepting()
     void workerPool.shutdown(STOP_IDLE_TIMEOUT_MS)
   }
@@ -430,7 +488,7 @@ async function bootDaemon(
       if (expected && expected !== daemonInstanceId)
         return { ok: false, busy: false, reason: "instance_mismatch" }
       const state = workload(true)
-      if (!ready || (!force && !state.restartSafe))
+      if (phase !== "ready" || (!force && !state.restartSafe))
         return { ok: false, busy: true, ...state }
       // No await between checking idleness and closing admission. Defer
       // transport teardown until the router has written the acknowledgement.
@@ -1029,7 +1087,37 @@ async function bootDaemon(
   const botFiles = createBotFiles(store, opts.homeDir, logger)
   const botCheckIns = new BotCheckIns(store, ctx.rpc, openBotHome, logger)
   registerPersistenceRpc(ctx, store, openBotHome, botCheckIns)
-  registerPluginManagement(ctx, opts, logger, hub, daemonInstanceId)
+  registerPluginManagement(ctx, opts, hub)
+  ctx.rpc.register({
+    method: "daemon.restart",
+    handler: () => {
+      const { onRestart } = opts
+      if (!onRestart)
+        return {
+          ok: false,
+          restarting: false,
+          reason: "manual_restart_required",
+        }
+      if (phase === "ready") {
+        phase = "restarting"
+        clearTimeout(maintenanceTimer)
+        // Let the acknowledgement reach the client before teardown.
+        setTimeout(async () => {
+          if (phase !== "restarting") return
+          try {
+            await onRestart()
+          } catch (error) {
+            if (phase === "restarting") {
+              phase = "ready"
+              scheduleMaintenance()
+            }
+            logger("Daemon restart failed", error)
+          }
+        }, 50)
+      }
+      return { ok: true, restarting: true, pid: process.pid, daemonInstanceId }
+    },
+  })
   ctx.rpc.register({
     method: "commands.list",
     handler: async () => ctx.commands.list(),
@@ -1340,10 +1428,12 @@ async function bootDaemon(
   // `server.close()` forever.
   const upgradedSockets = new Set<import("node:stream").Duplex>()
 
-  const router = new RpcRouter(ctx.rpc, logger)
+  const router = new RpcRouter(ctx.rpc, logger, (method) =>
+    admitsRpc(phase, method),
+  )
   const handleMedia = createMediaRoutes(ctx, store, opts)
   const server: HttpServer = createServer((req, res) => {
-    if (stopping) return sendJson(res, 503, { error: "Daemon stopping" })
+    if (closing()) return sendJson(res, 503, { error: "Daemon stopping" })
     const upload = req.method !== "GET" && req.url?.split("?")[0] !== "/api/rpc"
     if (upload) activeUploads++
     const request = handleRequest(req, res).catch((error) => {
@@ -1359,7 +1449,7 @@ async function bootDaemon(
     })
   })
   server.on("upgrade", (req, socket, head) => {
-    if (stopping) return socket.destroy()
+    if (closing()) return socket.destroy()
     handleUpgrade(req, socket, head).catch((error) => {
       logger("upgrade handler crashed", error)
       socket.destroy()
@@ -1445,7 +1535,7 @@ async function bootDaemon(
       req.method === "GET" &&
       (url.pathname === "/api/health" || url.pathname === "/healthz")
     )
-      return sendJson(res, ready ? 200 : 503, health(false))
+      return sendJson(res, serving() ? 200 : 503, health(false))
     if (url.pathname === "/api/rpc" && req.method === "POST") {
       let body: string
       try {
@@ -1458,7 +1548,7 @@ async function bootDaemon(
         throw error
       }
       try {
-        if (stopping) return sendJson(res, 503, { error: "Daemon stopping" })
+        if (closing()) return sendJson(res, 503, { error: "Daemon stopping" })
         const response = await router.handle(body)
         sendJson(res, 200, response)
       } catch (error) {
@@ -1670,6 +1760,7 @@ async function bootDaemon(
   }
   try {
     resources.lock.updateAddress(port, url)
+    phase = "recovering"
     await ctx.start()
     store.orchestrator.replayPending(store.outbox.listPending())
     if (opts.token === undefined) {
@@ -1684,16 +1775,17 @@ async function bootDaemon(
       )
     }
   } catch (error) {
+    stopAdmission()
     await closeTransport()
     throw error
   }
 
-  ready = true
+  phase = "ready"
   botCheckIns.start()
   scheduleMaintenance()
   let stopPromise: Promise<void> | null = null
   function stop(): Promise<void> {
-    if (!stopping) stopAdmission()
+    if (!closing()) stopAdmission()
     stopPromise ??= Promise.resolve().then(shutdown)
     return stopPromise
   }
@@ -1701,7 +1793,11 @@ async function bootDaemon(
     try {
       await closeTransport()
     } finally {
-      await cleanup()
+      try {
+        await cleanup()
+      } finally {
+        phase = "stopped"
+      }
     }
   }
   async function closeTransport() {

@@ -1,4 +1,3 @@
-import { execFile, spawn } from "node:child_process"
 import {
   closeSync,
   constants,
@@ -8,6 +7,7 @@ import {
   readSync,
 } from "node:fs"
 import { join } from "node:path"
+import { runSubprocess } from "@heph/node-kit/exec"
 import { type ProjectConfig, ProjectConfigSchema } from "@heph/protocol"
 
 const MAX_BYTES = 256 * 1024
@@ -86,81 +86,29 @@ interface HookEnv {
   HEPH_WORKSPACE_NAME: string
 }
 
-export function runWorktreeHook(
+export async function runWorktreeHook(
   script: string,
   env: HookEnv,
   cwd: string,
   timeoutMs = 180_000,
   signal?: AbortSignal,
 ) {
-  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-    signal?.throwIfAborted()
-    const windows = process.platform === "win32"
-    const child = spawn(
-      windows ? "cmd.exe" : "bash",
-      windows ? ["/d", "/s", "/c", script] : ["-e", "-c", script],
-      {
-        cwd,
-        env: { ...process.env, ...env },
-        detached: !windows,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    )
-    const output = { stdout: "", stderr: "" }
-    for (const stream of ["stdout", "stderr"] as const) {
-      child[stream].setEncoding("utf8").on("data", (chunk: string) => {
-        output[stream] = (output[stream] + chunk).slice(-32768)
-      })
-    }
-    const finish = () => {
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", abort)
-    }
-    let stopped: Error | undefined
-    function stop(reason: string) {
-      stopped = new Error(reason)
-      finish()
-      try {
-        if (windows && child.pid) {
-          execFile(
-            join(
-              process.env.SystemRoot ?? "C:\\Windows",
-              "System32",
-              "taskkill.exe",
-            ),
-            ["/pid", String(child.pid), "/t", "/f"],
-            {
-              windowsHide: true,
-              timeout: 5000,
-            },
-            (error) => {
-              if (error) child.kill("SIGKILL")
-            },
-          )
-        } else if (child.pid) process.kill(-child.pid, "SIGKILL")
-      } catch {
-        child.kill("SIGKILL")
-      }
-      child.stdout.destroy()
-      child.stderr.destroy()
-      // Keep ownership until close confirms that the child has exited.
-    }
-    const abort = () => stop("Hook cancelled")
-    const timer = setTimeout(
-      () => stop(`Hook timed out after ${timeoutMs} ms`),
+  const windows = process.platform === "win32"
+  const { stdout, stderr, stopped, code, termination } = await runSubprocess(
+    windows ? "cmd.exe" : "bash",
+    windows ? ["/d", "/s", "/c", script] : ["-e", "-c", script],
+    {
+      cwd,
+      env: { ...process.env, ...env },
       timeoutMs,
-    )
-    signal?.addEventListener("abort", abort, { once: true })
-    child.once("error", (error) => {
-      finish()
-      reject(error)
-    })
-    child.once("close", (code, termination) => {
-      finish()
-      if (stopped) reject(stopped)
-      else if (code === 0) resolve(output)
-      else reject(new Error(`Hook exited with ${code ?? termination}`))
-    })
-  })
+      signal,
+      capture: true,
+      windowsHide: true,
+    },
+  )
+  if (stopped === "cancelled") throw new Error("Hook cancelled")
+  if (stopped === "timeout")
+    throw new Error(`Hook timed out after ${timeoutMs} ms`)
+  if (code !== 0) throw new Error(`Hook exited with ${code ?? termination}`)
+  return { stdout, stderr }
 }

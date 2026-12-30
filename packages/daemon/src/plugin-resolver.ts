@@ -332,6 +332,21 @@ export async function resolvePluginComponent(
     registerClient?.(ctx)
     if (!plugin) return
     const sandbox = createSandboxedHostContext(ctx as HostContext, options)
+    if (options.additionalRpcMethods?.has("turn.listByThread")) {
+      sandbox.subscribeExecutionChanges = (listener) =>
+        ctx.store.events.subscribe((event) => {
+          switch (event.type) {
+            case "turn.completed":
+            case "turn.updated":
+              return listener(event.payload.turn.threadId)
+            case "gate.raised":
+            case "gate.resolved":
+              return listener(event.payload.gate.threadId)
+            case "delivery.updated":
+              return listener(event.payload.delivery.threadId)
+          }
+        })
+    }
     if (trustedGitDiff) {
       sandbox.textGeneration = {
         async generate(input) {

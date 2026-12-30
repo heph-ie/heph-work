@@ -1,4 +1,4 @@
-import type { ActiveSession, ClientConnection } from "@agentclientprotocol/sdk"
+import type { ActiveSession } from "@agentclientprotocol/sdk"
 import {
   canonicalizeExistingAncestor,
   KeyedSerialExecutor,
@@ -21,7 +21,6 @@ import {
 import { EffectWorkerPool, type HephStore } from "@heph/store"
 import {
   AcpSessionConnection,
-  type AcpSessionSpec,
   ConnectionLifecycle,
   cloneSessionMeta,
   closeAcpTransport,
@@ -39,11 +38,22 @@ import type {
   AcpSessionHandle,
   AcpSessionMeta,
   AcpSessionStatus,
+  ForkSessionReference,
+  OwnedSessionHandle,
   PromptResult,
   SendPromptOptions,
 } from "./contract.js"
 import { extraBinaryDirs, resolvePreset } from "./presets.js"
-import { probeTransientAcpSession } from "./transient-session.js"
+import { probeFailure, probeTransientAcpSession } from "./transient-session.js"
+
+type ProbeFailure = ReturnType<typeof probeFailure>
+type ProbeResult = AcpSessionMeta | ProbeFailure | null
+interface SessionMetaRequest {
+  threadId: string
+  agentProfileId: string
+  hydrate?: boolean
+  retryProbe?: boolean
+}
 
 const PROBE_FAILURE_BACKOFF_MS = 30_000
 
@@ -146,37 +156,31 @@ export const DEFAULT_TIMINGS: PoolTimings = {
   maxBackgroundHoldMs: 3_600_000,
 }
 
-/**
- * What the pool needs from a session's connection. Real ACP sessions
- * (`AcpSessionConnection`) and natively forked companions
- * (`ForkedSessionConn`) both satisfy it structurally.
- */
-interface PoolConn extends ConnectionLifecycle {
-  readonly spec: AcpSessionSpec
-  readonly connection: ClientConnection
-  touchActivity(): void
-  touchKeepalive(): void
-  runTurn(
-    hydratedBlocks: Array<Record<string, unknown>>,
-    opts: SendPromptOptions,
-  ): Promise<Omit<PromptResult, "durationMs">>
-  drainBackground?(): Promise<void>
-  cancel(): void
-  dispose(): Promise<void>
-}
-
-interface PoolEntry {
-  firstPromptConfig?: ExecutionConfig
+interface OwnedEntry {
+  kind: "owned"
+  handle: OwnedSessionHandle
+  conn: AcpSessionConnection
   cachedMeta?: AcpSessionMeta
-  queued: Set<() => void>
-  handle: AcpSessionHandle
-  conn: PoolConn
-  mcpFingerprint?: string
+  pendingConfigs: ExecutionConfig[]
+  nextOperation: number
+  queued: Map<number, { config?: ExecutionConfig; cancel(): void }>
+  mcpFingerprint: string
   instructionPolicyHash?: string
 }
 
-function cancelQueued(entry: PoolEntry): void {
-  for (const cancel of entry.queued) cancel()
+// A fork is a session id on another wire. Only the owner can run turns.
+// Track independent keepalive and expiry without creating a second transport.
+interface ForkReference {
+  kind: "fork_reference"
+  handle: ForkSessionReference
+  source: Pick<AcpSessionConnection, "closed">
+  conn: ConnectionLifecycle
+}
+
+type PoolEntry = OwnedEntry | ForkReference
+
+function cancelQueued(entry: OwnedEntry): void {
+  for (const operation of entry.queued.values()) operation.cancel()
   entry.queued.clear()
 }
 
@@ -189,10 +193,9 @@ function isLive(conn: AcpSessionConnection): boolean {
   )
 }
 
-function idleWithConfig(entry: PoolEntry, config: ExecutionConfig): boolean {
+function idleWithConfig(entry: OwnedEntry, config: ExecutionConfig): boolean {
   const { conn } = entry
   if (
-    !(conn instanceof AcpSessionConnection) ||
     !isLive(conn) ||
     conn.turnActive ||
     conn.backgroundTasks ||
@@ -206,56 +209,6 @@ function idleWithConfig(entry: PoolEntry, config: ExecutionConfig): boolean {
   } catch {
     // Changed or missing values must take the normal strict open path.
     return false
-  }
-}
-
-/**
- * Companion entry for an agent-side forked session (`session/fork`
- * result is active on the SAME wire). The child process is owned by the
- * source entry: disposal here only drops the entry, and the session is
- * considered dead as soon as the owning wire closes. Prompting a forked
- * session is an explicit v1 boundary — the SDK's `ActiveSession` queue
- * cannot adopt agent-created session ids, so the wake path resumes the
- * session or hydrates a logical session instead.
- */
-class ForkedSessionConn extends ConnectionLifecycle implements PoolConn {
-  readonly spec: AcpSessionSpec
-  readonly connection: ClientConnection
-  private readonly source: PoolConn
-  private readonly forkedSessionId: string
-
-  constructor(source: PoolConn, spec: AcpSessionSpec, forkedSessionId: string) {
-    super()
-    this.source = source
-    this.spec = spec
-    this.connection = source.connection
-    this.forkedSessionId = forkedSessionId
-  }
-
-  override get closed(): boolean {
-    return super.closed || this.source.closed
-  }
-
-  runTurn(): Promise<Omit<PromptResult, "durationMs">> {
-    return Promise.reject(
-      new Error(
-        "prompting a natively forked session is not supported in v1; " +
-          "resume the session or hydrate a logical session instead",
-      ),
-    )
-  }
-
-  cancel(): void {
-    const agent = this.connection.agent as unknown as {
-      notify(method: string, params: unknown): Promise<void>
-    }
-    agent
-      .notify("session/cancel", { sessionId: this.forkedSessionId })
-      .catch(() => {})
-  }
-
-  async dispose(): Promise<void> {
-    this.dispatch({ type: "close" })
   }
 }
 
@@ -307,15 +260,18 @@ export class SessionPool {
     string,
     PreferredSessionConfig
   >()
-  private readonly probing = new Map<string, Promise<AcpSessionMeta | null>>()
+  private readonly probing = new Map<string, Promise<ProbeResult>>()
   private readonly sourceQueue = new KeyedSerialExecutor<string>()
   private readonly configQueueByKey = new KeyedSerialExecutor<string>()
   private readonly activeProbes = new Set<() => Promise<void>>()
-  private readonly probeFailedUntil = new Map<string, number>()
+  private readonly probeFailures = new Map<
+    string,
+    { until: number; failure: ProbeFailure }
+  >()
   private state: "open" | "disposing" | "disposed" = "open"
   private disposal?: Promise<void>
   private readonly opening = new Map<
-    Promise<AcpSessionHandle>,
+    Promise<OwnedSessionHandle>,
     { threadId?: string; controller: AbortController }
   >()
   private readonly closing = new Map<
@@ -373,7 +329,7 @@ export class SessionPool {
   listActiveHolds() {
     return Array.from(this.holds.values())
   }
-  private observeHold(conn: PoolConn) {
+  private observeHold(conn: AcpSessionConnection) {
     const { threadId, agentProfileId, handleId } = conn.spec
     if (!threadId || !agentProfileId) return
     conn.onHoldChange = () => {
@@ -422,7 +378,7 @@ export class SessionPool {
    * ids stay unique), and forwarded only when the agent supports
    * attaching them.
    */
-  async openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle> {
+  async openSession(opts: OpenSessionOptions): Promise<OwnedSessionHandle> {
     this.assertOpen()
     if (opts.threadId)
       this.store.orchestrator.assertThreadAcceptingWork(opts.threadId)
@@ -441,7 +397,7 @@ export class SessionPool {
   private async openSessionInternal(
     opts: OpenSessionOptions,
     signal: AbortSignal,
-  ): Promise<AcpSessionHandle> {
+  ): Promise<OwnedSessionHandle> {
     const scope = this.discoveryKey(
       opts.providerId,
       opts.cwd,
@@ -497,7 +453,7 @@ export class SessionPool {
     if (resumeSessionId !== undefined) {
       for (const entry of this.entries.values()) {
         if (
-          !(entry.conn instanceof AcpSessionConnection) ||
+          entry.kind !== "owned" ||
           entry.handle.acpSessionId !== resumeSessionId ||
           entry.handle.providerId !== opts.providerId ||
           entry.handle.threadId !== opts.threadId ||
@@ -534,7 +490,7 @@ export class SessionPool {
             this.assertOpen(signal)
             if (!idleWithConfig(entry, config)) continue
           }
-          entry.firstPromptConfig = explicit ? config : undefined
+          if (explicit) entry.pendingConfigs.push(config)
           return entry.handle
         }
       }
@@ -820,14 +776,12 @@ export class SessionPool {
           }
         }
       }
-      if (explicit) await conn.applyExecutionConfig(config)
-      await this.enforcePolicyMode(
-        conn,
-        opts.permissionPolicy,
-        userOverrodeMode,
+      await conn.applyExecutionConfig(config, () =>
+        this.enforcePolicyMode(conn, opts.permissionPolicy, userOverrodeMode),
       )
       if (explicit) conn.verifyExecutionConfig(config, cachedMeta)
-      const handle: AcpSessionHandle = {
+      const handle: OwnedSessionHandle = {
+        kind: "owned",
         handleId,
         providerId: opts.providerId,
         acpSessionId: session.sessionId,
@@ -852,9 +806,11 @@ export class SessionPool {
         mcpSkippedCount: forwardMcp ? 0 : mcpServers.length,
       }
       const entry: PoolEntry = {
-        firstPromptConfig: explicit ? config : undefined,
+        kind: "owned",
+        pendingConfigs: explicit ? [config] : [],
         cachedMeta,
-        queued: new Set(),
+        nextOperation: 0,
+        queued: new Map(),
         handle,
         conn,
         mcpFingerprint: fingerprint,
@@ -868,6 +824,7 @@ export class SessionPool {
       if (opts.threadId !== undefined && opts.agentProfileId !== undefined) {
         for (const [otherId, other] of this.entries) {
           if (
+            other.kind === "owned" &&
             otherId !== handleId &&
             other.handle.threadId === opts.threadId &&
             other.conn.spec.agentProfileId === opts.agentProfileId &&
@@ -925,12 +882,14 @@ export class SessionPool {
   async forkSession(
     handleId: string,
     opts: { cwd: string; sourceCurrent?: () => boolean },
-  ): Promise<AcpSessionHandle> {
+  ): Promise<ForkSessionReference> {
     return await this.runOnSource(handleId, async () => {
       const entry = this.entries.get(handleId)
       if (!entry) {
         throw new Error(`unknown acp session handle "${handleId}"`)
       }
+      if (entry.kind !== "owned")
+        throw new Error("cannot fork a fork reference")
       if (entry.conn.closed || opts.sourceCurrent?.() === false)
         throw new Error("acp fork source changed")
       const forkedSessionId = await forkSessionOnConnection(
@@ -940,7 +899,8 @@ export class SessionPool {
       )
       if (this.entries.get(handleId) !== entry || entry.conn.closed)
         throw new Error("acp fork source closed")
-      const handle: AcpSessionHandle = {
+      const handle: ForkSessionReference = {
+        kind: "fork_reference",
         handleId: newHandleId(),
         providerId: entry.handle.providerId,
         acpSessionId: forkedSessionId,
@@ -951,19 +911,12 @@ export class SessionPool {
         status: "connected",
         mcpSkippedCount: entry.handle.mcpSkippedCount,
       }
-      const spec: AcpSessionSpec = {
-        ...entry.conn.spec,
-        handleId: handle.handleId,
-        cwd: opts.cwd,
-        resumeSessionId: undefined,
-      }
       this.assertOpen()
-      const forked = new ForkedSessionConn(entry.conn, spec, forkedSessionId)
-      this.observeHold(forked)
       this.entries.set(handle.handleId, {
-        queued: new Set(),
+        kind: "fork_reference",
+        source: entry.conn,
         handle,
-        conn: forked,
+        conn: new ConnectionLifecycle(),
       })
       return handle
     })
@@ -985,18 +938,28 @@ export class SessionPool {
   ): Promise<PromptResult> {
     const entry = this.entries.get(handleId)
     if (!entry) throw new Error(`unknown acp session handle "${handleId}"`)
+    if (entry.kind !== "owned")
+      throw new Error("resume the fork reference before prompting")
+    // Bind the request before waiting on either queue. Direct callers using
+    // handle ids consume explicit opens in admission order.
+    const admitted = entry.pendingConfigs.shift()
+    const snapshot =
+      opts.executionConfig === undefined
+        ? admitted
+        : ExecutionConfigSchema.parse(opts.executionConfig)
     const cancelled = Promise.withResolvers<never>()
     const cancel = () => cancelled.reject(new Error("acp prompt cancelled"))
-    entry.queued.add(cancel)
+    const operationId = entry.nextOperation++
+    entry.queued.set(operationId, { config: snapshot, cancel })
     const run = this.runOnSource(handleId, async () => {
       const { conn, handle } = entry
-      if (!entry.queued.delete(cancel) || conn.closed)
+      const operation = entry.queued.get(operationId)
+      entry.queued.delete(operationId)
+      if (!operation || conn.closed)
         throw new Error("acp prompt cancelled or session closed")
       // Metadata can change while the turn waits in the ACP lane.
-      if (entry.firstPromptConfig && conn instanceof AcpSessionConnection) {
-        conn.verifyExecutionConfig(entry.firstPromptConfig, entry.cachedMeta)
-        entry.firstPromptConfig = undefined
-      }
+      if (operation.config)
+        conn.verifyExecutionConfig(operation.config, entry.cachedMeta)
       const startedAt = Date.now()
       const generation = conn.beginTurn(opts, startedAt)
       handle.status = projectAcpHandleStatus(conn.lifecycleState)
@@ -1014,7 +977,7 @@ export class SessionPool {
       } finally {
         handle.status = projectAcpHandleStatus(conn.lifecycleState)
         if (handle.status === "held") {
-          void conn.drainBackground?.().finally(() => {
+          void conn.drainBackground().finally(() => {
             handle.status = projectAcpHandleStatus(conn.lifecycleState)
           })
         }
@@ -1024,14 +987,14 @@ export class SessionPool {
     try {
       return await Promise.race([run, cancelled.promise])
     } finally {
-      entry.queued.delete(cancel)
+      entry.queued.delete(operationId)
     }
   }
 
   /** Immediate control-lane cancel: notifies the agent and settles gates. */
   async cancel(handleId: string): Promise<void> {
     const entry = this.entries.get(handleId)
-    if (!entry) return
+    if (entry?.kind !== "owned") return
     cancelQueued(entry)
     await this.pool.enqueue("control", async () => {
       entry.conn.cancel()
@@ -1065,6 +1028,10 @@ export class SessionPool {
     }
     for (const [id, entry] of this.entries) {
       if (entry.handle.threadId !== threadId) continue
+      if (entry.kind === "fork_reference") {
+        if (dispose) pending.push(this.disposeHandle(id))
+        continue
+      }
       const { conn } = entry
       const active =
         conn.turnActive || conn.backgroundTasks || conn.pendingGateIds.size
@@ -1089,19 +1056,26 @@ export class SessionPool {
   sweep(): number {
     const now = Date.now()
     let reaped = 0
+    const pendingByWorkspace = new Map<string, Set<string> | null>()
     for (const [handleId, entry] of this.entries) {
       const { conn } = entry
-      if (conn.closed) {
+      if (
+        conn.closed ||
+        (entry.kind === "fork_reference" && entry.source.closed)
+      ) {
         // Dead wire: drop from the pool and tear the remainder down.
         void this.disposeHandle(handleId).catch(() => {})
         continue
       }
       if (
-        entry.queued.size ||
+        (entry.kind === "owned" && entry.queued.size) ||
         !isAcpConnectionReapable(conn.lifecycleState, {
           ...this.timings,
           now,
-          hasExternalPendingGate: this.hasPendingGateForThread(entry.handle),
+          hasExternalPendingGate: this.hasPendingGateForThread(
+            entry.handle,
+            pendingByWorkspace,
+          ),
         })
       )
         continue
@@ -1113,15 +1087,26 @@ export class SessionPool {
     return reaped
   }
 
-  private hasPendingGateForThread(handle: AcpSessionHandle): boolean {
-    if (!handle.workspaceId || !handle.threadId) return false
-    try {
-      const pending = this.store.gates.listPending(handle.workspaceId)
-      return pending.some((gate) => gate.threadId === handle.threadId)
-    } catch {
-      // If the gate check itself fails, stay conservative: not reapable.
-      return true
+  private hasPendingGateForThread(
+    { workspaceId, threadId }: AcpSessionHandle,
+    pendingByWorkspace: Map<string, Set<string> | null>,
+  ): boolean {
+    if (!workspaceId || !threadId) return false
+    let pending = pendingByWorkspace.get(workspaceId)
+    if (pending === undefined) {
+      try {
+        pending = new Set(
+          this.store.gates
+            .listPending(workspaceId)
+            .map((gate) => gate.threadId),
+        )
+      } catch {
+        // A failed read protects the entire workspace for this sweep only.
+        pending = null
+      }
+      pendingByWorkspace.set(workspaceId, pending)
     }
+    return pending === null || pending.has(threadId)
   }
 
   /** Marks a handle closed and removes it from the pool synchronously. */
@@ -1129,8 +1114,9 @@ export class SessionPool {
     const entry = this.entries.get(handleId)
     if (!entry) return this.closing.get(handleId)?.done
     this.entries.delete(handleId)
-    cancelQueued(entry)
     entry.handle.status = "closed" satisfies AcpSessionStatus
+    if (entry.kind === "fork_reference") return
+    cancelQueued(entry)
     const done = entry.conn.dispose()
     this.closing.set(handleId, { threadId: entry.handle.threadId, done })
     try {
@@ -1217,11 +1203,14 @@ export class SessionPool {
    * is cached yet, runs a deduplicated short-lived probe session for the
    * provider.
    */
-  async getSessionMeta(opts: {
-    threadId: string
-    agentProfileId: string
-    hydrate?: boolean
-  }): Promise<AcpSessionMeta | null> {
+  async getSessionMeta(
+    opts: SessionMetaRequest,
+  ): Promise<AcpSessionMeta | null> {
+    const result = await this.getSessionMetaResult(opts)
+    return result && "error" in result ? null : result
+  }
+
+  async getSessionMetaResult(opts: SessionMetaRequest): Promise<ProbeResult> {
     const key = threadAgentKey(opts.threadId, opts.agentProfileId)
     const agent = this.store.agents.get(opts.agentProfileId)
     const overrides = this.preferredConfigByThreadAgent.get(key)
@@ -1243,8 +1232,13 @@ export class SessionPool {
     const { cached, scope, cwd } = context
     if (cached) return this.mergeMetaWithPrefs(cached, prefs)
     if (opts.hydrate !== true) return null
-    const probed = await this.probeProviderMeta(agent.providerId, cwd, scope)
-    if (!probed) return null
+    const probed = await this.probeProviderMeta(
+      agent.providerId,
+      cwd,
+      scope,
+      opts.retryProbe,
+    )
+    if (!probed || "error" in probed) return probed
     return this.mergeMetaWithPrefs(probed, prefs)
   }
 
@@ -1443,7 +1437,7 @@ export class SessionPool {
     let matched: AcpSessionConnection | undefined
     for (const entry of this.entries.values()) {
       if (
-        entry.conn instanceof AcpSessionConnection &&
+        entry.kind === "owned" &&
         isLive(entry.conn) &&
         entry.conn.spec.threadId === threadId &&
         entry.conn.spec.agentProfileId === agentProfileId
@@ -1458,19 +1452,23 @@ export class SessionPool {
     providerId: string,
     cwd: string,
     scope: string,
-  ): Promise<AcpSessionMeta | null> {
+    retry = false,
+  ): Promise<ProbeResult> {
     if (this.state !== "open") return Promise.resolve(null)
-    if (Date.now() < (this.probeFailedUntil.get(scope) ?? 0)) {
-      return Promise.resolve(null)
-    }
     const existing = this.probing.get(scope)
     if (existing) return existing
-    const promise = (async (): Promise<AcpSessionMeta | null> => {
+    const cached = this.probeFailures.get(scope)
+    if (!retry && cached && Date.now() < cached.until) {
+      return Promise.resolve(cached.failure)
+    }
+    const promise = (async (): Promise<ProbeResult> => {
+      let resolved = false
       try {
         const preset = await resolvePreset(providerId, this.presetOverrides, {
           extraDirs: extraBinaryDirs(this.homeDir),
         })
         if (this.state !== "open") return null
+        resolved = true
         const meta = withoutSessionIds(
           await probeTransientAcpSession({
             preset,
@@ -1480,17 +1478,19 @@ export class SessionPool {
           }),
         )
         if (this.state !== "open") return null
-        this.probeFailedUntil.delete(scope)
+        this.probeFailures.delete(scope)
         this.discovery.set(scope, cloneSessionMeta(meta))
         return meta
-      } catch {
-        if (this.state === "open") {
-          this.probeFailedUntil.set(
-            scope,
-            Date.now() + PROBE_FAILURE_BACKOFF_MS,
-          )
-        }
-        return null
+      } catch (error) {
+        if (this.state !== "open") return null
+        const failure = resolved
+          ? probeFailure(error)
+          : { available: false as const, error: "ACP provider unavailable" }
+        this.probeFailures.set(scope, {
+          until: Date.now() + PROBE_FAILURE_BACKOFF_MS,
+          failure,
+        })
+        return failure
       } finally {
         this.probing.delete(scope)
       }

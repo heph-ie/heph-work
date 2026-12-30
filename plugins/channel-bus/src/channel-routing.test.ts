@@ -1,7 +1,11 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import type { AcpSessionHandle, OpenSessionOptions } from "@core/acp-runtime"
+import type {
+  AcpSessionHandle,
+  OpenSessionOptions,
+  OwnedSessionHandle,
+} from "@core/acp-runtime"
 import { PathWriteLock, runGit } from "@core/worktree"
 import { createHostContext, type HostContext } from "@heph/kernel"
 import {
@@ -116,7 +120,7 @@ function makeFakeAcp(store: HephStore) {
     failNextPrompt(agentName) {
       failNext.add(agentName)
     },
-    async openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle> {
+    async openSession(opts: OpenSessionOptions): Promise<OwnedSessionHandle> {
       if (opts.resumeSessionId !== undefined && acp.failResume) {
         throw new Error("mock stale resume failure")
       }
@@ -128,6 +132,7 @@ function makeFakeAcp(store: HephStore) {
         : undefined
       agentNameByHandle.set(`handle_${nextId}`, agent?.name ?? opts.providerId)
       const handle: AcpSessionHandle = {
+        kind: "owned",
         handleId: `handle_${nextId}`,
         providerId: opts.providerId,
         acpSessionId: opts.resumeSessionId ?? `acp_${nextId}`,

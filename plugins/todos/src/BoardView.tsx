@@ -11,7 +11,13 @@ import {
   LoaderCircle,
   Plus,
 } from "lucide-react"
-import { type ReactNode, useCallback, useEffect, useState } from "react"
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react"
 import { type TaskAction, TaskCard } from "./TaskCard.js"
 import { Editor, TaskDialog } from "./TaskDialogs.js"
 import { type CreateDraft, openThread, useView } from "./view.js"
@@ -36,7 +42,14 @@ export function BoardView({
 }) {
   const live = useAsyncResource(
     () => ctx.rpc.call<WorkTodo[]>("todos.list", {}),
-    { key: ctx, pollMs: 5000 },
+    { key: ctx },
+  )
+  useLayoutEffect(
+    () =>
+      ctx.events.subscribe((event) => {
+        if (event.type === "work_todo.changed") void live.refresh()
+      }, live.refresh),
+    [ctx, live.refresh],
   )
   const view = useView(ctx, live.refresh)
   const { t, snapshot, mutate, error } = view

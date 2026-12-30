@@ -148,3 +148,17 @@ export function probeTransientAcpSession(
 ): Promise<AcpSessionMeta> {
   return runTransientSession(opts, async ({ meta }) => cloneSessionMeta(meta))
 }
+
+// Never send provider exception text (which can include argv, paths or
+// credentials) across the RPC boundary.
+export function probeFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : ""
+  return {
+    available: false as const,
+    error: /^ACP session timed out after [0-9]+ms$/.test(message)
+      ? "ACP options probe timed out"
+      : message === "Transient ACP transport closed"
+        ? "ACP connection closed during options probe"
+        : "ACP options handshake failed",
+  }
+}

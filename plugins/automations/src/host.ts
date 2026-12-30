@@ -8,6 +8,7 @@ import {
   inspectExecution,
   registerTypedRpc,
   requireExecutionAgent,
+  watchExecutions,
   workspaceRoot,
 } from "@heph/plugin-sdk/host"
 import {
@@ -449,20 +450,11 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
         startup: true,
       })
   }
-  let polling = false
-  const poll = setInterval(() => {
-    if (polling) return
-    polling = true
-    void reconcile()
-      .catch(report)
-      .finally(() => {
-        polling = false
-      })
-  }, 3000)
+  const unwatch = watchExecutions(ctx, inspect, reconcile, report)
   const timer = setInterval(() => void tick().catch(report), 1000)
   return () => {
     clearInterval(timer)
-    clearInterval(poll)
+    unwatch()
     controller.abort()
     schedules.clear()
   }

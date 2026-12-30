@@ -37,6 +37,7 @@ import {
   resolveGitCommonDir,
   resolveGitToplevel,
   runGit,
+  runSubprocess,
   withScratchIndex,
   writeFileAtomic,
   writeFileAtomicSync,
@@ -486,4 +487,58 @@ it("reads divergence from a linked checkout's own HEAD and upstream", async () =
     behind: 1,
     dirty: false,
   })
+})
+
+it("keeps bounded stream tails and the subprocess exit status", async () => {
+  const result = await runSubprocess(
+    process.execPath,
+    [
+      "-e",
+      'process.stdout.write("x".repeat(100000)+"end"); process.stderr.write("y".repeat(100000)+"err"); process.exitCode=3',
+    ],
+    { cwd: root, timeoutMs: 5000, capture: true },
+  )
+  expect(result).toMatchObject({
+    stdout: `${"x".repeat(32765)}end`,
+    stderr: `${"y".repeat(32765)}err`,
+    code: 3,
+  })
+})
+
+it("waits for close before reporting cancellation", async () => {
+  const controller = new AbortController()
+  const running = runSubprocess(
+    process.execPath,
+    [
+      "-e",
+      'require("node:fs").writeFileSync("pid",String(process.pid)); setTimeout(()=>{},10000)',
+    ],
+    { cwd: root, timeoutMs: 5000, capture: false, signal: controller.signal },
+  )
+  try {
+    await expect
+      .poll(() => readFile(path("pid"), "utf8"), { timeout: 3000 })
+      .toMatch(/^\d+$/)
+  } finally {
+    controller.abort()
+  }
+  await expect(running).resolves.toMatchObject({ stopped: "cancelled" })
+  const pid = Number(await readFile(path("pid"), "utf8"))
+  expect(() => process.kill(pid, 0)).toThrow()
+})
+
+it("distinguishes timeout, pre-abort and spawn failure", async () => {
+  const options = { cwd: root, timeoutMs: 100, capture: true }
+  await expect(
+    runSubprocess(process.execPath, ["-e", "setTimeout(()=>{},5000)"], options),
+  ).resolves.toMatchObject({ stopped: "timeout" })
+  await expect(
+    runSubprocess(path("missing"), [], {
+      ...options,
+      signal: AbortSignal.abort(),
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" })
+  await expect(
+    runSubprocess(path("missing"), [], options),
+  ).rejects.toMatchObject({ code: "ENOENT" })
 })

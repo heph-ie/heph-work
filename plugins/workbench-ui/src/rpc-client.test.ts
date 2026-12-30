@@ -109,6 +109,7 @@ async function delay(ms: number): Promise<void> {
 function createGraph(daemon: DaemonHandle): {
   workspaceId: string
   threadId: string
+  agentProfileId: string
 } {
   const workspace = daemon.store.workspaces.create({
     name: "demo",
@@ -131,7 +132,11 @@ function createGraph(daemon: DaemonHandle): {
     channelId: channel.id,
     workspaceId: workspace.id,
   })
-  return { workspaceId: workspace.id, threadId: thread.id }
+  return {
+    workspaceId: workspace.id,
+    threadId: thread.id,
+    agentProfileId: agent.id,
+  }
 }
 
 function raiseGate(
@@ -658,6 +663,46 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
     ["message.search", search],
     ["skills.list", { workspaceId }],
   ])
+})
+
+it("resynchronizes mounted resource subscribers on socket replacement", async () => {
+  const daemon = await startTestDaemon()
+  const client = new DaemonRpcClient({ endpoint: endpointOf(daemon) })
+  try {
+    client.connect()
+    await waitFor(() => client.describeConnection().socketState === "open")
+    const refresh = vi.fn()
+    const event = vi.fn()
+    const unsubscribe = client.subscribeEvents(event, refresh)
+    const { workspaceId, agentProfileId } = createGraph(daemon)
+    const todo = daemon.store.todos.create({
+      workspaceId,
+      agentProfileId,
+      title: "Review",
+      prompt: "Review",
+      isolation: "worktree",
+      status: "backlog",
+      priority: "normal",
+    })
+    await waitFor(() =>
+      event.mock.calls.some(([row]) => row.type === "work_todo.changed"),
+    )
+    expect(event).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "work_todo.changed",
+        workspaceId,
+        payload: { entityId: todo.id },
+      }),
+    )
+    client.connect()
+    await waitFor(() => refresh.mock.calls.length === 1)
+    unsubscribe()
+    client.connect()
+    await waitFor(() => client.describeConnection().socketState === "open")
+    expect(refresh).toHaveBeenCalledTimes(1)
+  } finally {
+    client.close()
+  }
 })
 
 it("keeps B pinging when A closes late", async () => {

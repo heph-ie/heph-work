@@ -10,6 +10,7 @@ import {
   postExecutionMessage,
   registerTypedRpc,
   requireExecutionAgent,
+  watchExecutions,
 } from "@heph/plugin-sdk/host"
 import {
   normalizeWorkTodoAssignee,
@@ -503,18 +504,20 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   // Core persistence RPCs are registered during synchronous daemon assembly.
   await Promise.resolve()
   await reconcile(true)
-  let polling = false
-  const poll = setInterval(() => {
-    if (polling) return
-    polling = true
-    void reconcile()
-      .catch(report)
-      .finally(() => {
-        polling = false
-      })
-  }, 3000)
+  const unwatch = watchExecutions(
+    ctx,
+    async (threadId) => {
+      const task = await call<WorkTodo | null>(
+        "todos.store.findRunningByThread",
+        { threadId },
+      )
+      if (task) await inspect(task)
+    },
+    reconcile,
+    report,
+  )
   return () => {
-    clearInterval(poll)
+    unwatch()
     controller.abort()
     pending.clear()
   }

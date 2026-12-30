@@ -70,6 +70,10 @@ async function setup(
       const rows = tasks
       const index = rows.findIndex((r) => r.id === input.id)
       switch (method.split(".").at(-1)) {
+        case "findRunningByThread":
+          return rows.find(
+            (r) => r.threadId === input.threadId && r.status === "running",
+          )
         case "listNotes":
           return notes.filter((n) => n.todoId === input.todoId)
         case "addNote":
@@ -104,7 +108,16 @@ async function setup(
       }
     },
   )
+  const listeners = new Set<(id: string) => void>()
+  async function notify(threadId: unknown) {
+    for (const listener of listeners) listener(String(threadId))
+    await vi.advanceTimersByTimeAsync(0)
+  }
   const close = await host({
+    subscribeExecutionChanges(listener: (id: string) => void) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
     rpc: {
       dispatch,
       register: (spec: RpcMethodSpec) => methods.set(spec.method, spec),
@@ -122,9 +135,9 @@ async function setup(
       spec.inputSchema ? spec.inputSchema.parse(input) : input,
     )) as Row
   }
-  async function pollTurn(run: Row, status: string) {
+  async function notifyTurn(run: Row, status: string) {
     turns.push(turn(run.threadId, run.executionAttemptId, status))
-    await vi.advanceTimersByTimeAsync(3000)
+    await notify(run.threadId)
   }
   const invoke = async (name: string, input: unknown) => {
     const tool = tools.get(name)
@@ -141,8 +154,10 @@ async function setup(
   }
   return {
     call,
-    pollTurn,
+    notifyTurn,
     close,
+    notify,
+    listeners,
     dispatch,
     turns,
     tasks,
@@ -188,7 +203,7 @@ it("requires a launch claim to move into running", async () => {
 
 it("claims a worktree task once and reconciles missed completion through the daemon", async () => {
   vi.useFakeTimers()
-  const { call, dispatch, tasks, pollTurn } = await setup()
+  const { call, dispatch, tasks, notifyTurn } = await setup()
   const { id } = await call("todos.create", task)
   const [first, second] = await Promise.allSettled([
     call("todos.start", { id }),
@@ -202,7 +217,7 @@ it("claims a worktree task once and reconciles missed completion through the dae
     workspaceId: "w",
     repoPath: process.cwd(),
   })
-  await pollTurn(tasks[0], "completed")
+  await notifyTurn(tasks[0], "completed")
   expect(tasks[0].status).toBe("review")
 })
 it("lists, edits, completes, reopens and deletes tasks", async () => {
@@ -236,7 +251,7 @@ it("lists, edits, completes, reopens and deletes tasks", async () => {
 
 it("starts a shared thread, handles failures and ignores earlier turns after retry", async () => {
   vi.useFakeTimers()
-  const { call, dispatch, pollTurn, tasks } = await setup()
+  const { call, dispatch, notifyTurn, tasks } = await setup()
   const { id } = await call("todos.create", { ...task, isolation: "shared" })
   const run = await call("todos.start", { id })
   expect(dispatch).toHaveBeenCalledWith(
@@ -259,19 +274,52 @@ it("starts a shared thread, handles failures and ignores earlier turns after ret
   expect(dispatch.mock.calls.map(([method]) => method)).not.toContain(
     "worktree.create",
   )
-  await pollTurn(run, "failed")
+  await notifyTurn(run, "failed")
   expect(tasks[0].status).toBe("failed")
   const retry = await call("todos.start", { id })
   await vi.advanceTimersByTimeAsync(3000)
   expect(tasks[0].status).toBe("running")
-  await pollTurn(retry, "completed")
+  await notifyTurn(retry, "completed")
   expect(tasks[0].status).toBe("review")
 })
 
-it("stops polling on disposal", async () => {
+it("coalesces changes for a thread while its ACP post is still pending", async () => {
   vi.useFakeTimers()
-  const { close } = await setup()
+  const { call, tasks, dispatch, turns, listeners } = await setup()
+  const { id } = await call("todos.create", task)
+  const posted = Promise.withResolvers<never>()
+  const original = dispatch.getMockImplementation()
+  if (!original) throw new Error("Missing dispatch")
+  dispatch.mockImplementation((method, input) =>
+    method === "channels.postHumanMessage"
+      ? posted.promise
+      : original(method, input),
+  )
+  const run = await call("todos.start", { id })
+  dispatch.mockClear()
+  turns.push(turn(run.threadId, run.executionAttemptId, "completed"))
+  for (const notify of listeners) {
+    notify(String(run.threadId))
+    notify(String(run.threadId))
+  }
+  await vi.advanceTimersByTimeAsync(0)
+  expect(tasks[0].status).toBe("review")
+  expect(
+    dispatch.mock.calls.filter(
+      ([method]) => method === "todos.store.findRunningByThread",
+    ),
+  ).toHaveLength(1)
+  posted.reject(new Error("Late disconnect"))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(tasks[0].status).toBe("review")
+})
+
+it("removes the execution listener and recovery sweep on disposal", async () => {
+  vi.useFakeTimers()
+  const { close, listeners } = await setup()
+  expect(listeners.size).toBe(1)
   close()
+  expect(listeners.size).toBe(0)
   cleanups.delete(close)
   expect(vi.getTimerCount()).toBe(0)
 })
@@ -348,7 +396,7 @@ it.each(["human", "unassigned"])(
   "moves %s cards without launching and hands off explicitly",
   async (assigneeKind) => {
     vi.useFakeTimers()
-    const { call, dispatch, pollTurn, invoke, tasks } = await setup()
+    const { call, dispatch, notifyTurn, invoke, tasks } = await setup()
     const { id } = await call("todos.create", { ...task, assigneeKind })
     expect(tasks[0].agentProfileId).toBeUndefined()
     await expect(call("todos.start", { id })).rejects.toThrow(/agent/)
@@ -371,7 +419,7 @@ it.each(["human", "unassigned"])(
     await expect(
       invoke("todo_update_status", { id, status: "done" }),
     ).rejects.toThrow(/Stop/)
-    await pollTurn(run, "completed")
+    await notifyTurn(run, "completed")
     expect(await call("todos.update", transfer)).toMatchObject({
       agentProfileId: null,
       threadId: null,
@@ -438,7 +486,7 @@ it("registers only six JSON tools and scopes agent actions to the caller workspa
 
 it("quotes notes, uses title fallback, clamps permissions, and posts a review follow-up", async () => {
   vi.useFakeTimers()
-  const { call, invoke, dispatch, pollTurn, tasks } = await setup()
+  const { call, invoke, dispatch, notifyTurn, tasks } = await setup()
   const { id } = await invoke("todo_create", {
     title: "Review changes",
     agentProfileId: "a",
@@ -475,7 +523,7 @@ it("quotes notes, uses title fallback, clamps permissions, and posts a review fo
       /^Review changes.*Human note.*Agent note \\u003c\/card_notes>/s,
     ),
   })
-  await pollTurn(tasks[0], "completed")
+  await notifyTurn(tasks[0], "completed")
   expect(
     await call("todos.requestChanges", { id, body: "Please retry" }),
   ).toMatchObject({ status: "running" })
@@ -485,7 +533,7 @@ it("quotes notes, uses title fallback, clamps permissions, and posts a review fo
     executionAttemptId: tasks[0].executionAttemptId,
     body: "Please retry",
   })
-  await pollTurn(tasks[0], "completed")
+  await notifyTurn(tasks[0], "completed")
   expect(tasks[0].status).toBe("review")
 })
 
@@ -512,10 +560,10 @@ it("caps concurrent agent-tool starts at four, excluding manual progress", async
 
 it("does not settle a pending follow-up against the previous completed turn", async () => {
   vi.useFakeTimers()
-  const { call, dispatch, tasks, turns, pollTurn } = await setup()
+  const { call, dispatch, tasks, turns, notifyTurn } = await setup()
   const { id } = await call("todos.create", task)
   const run = await call("todos.start", { id })
-  await pollTurn(run, "completed")
+  await notifyTurn(run, "completed")
   const posted = Promise.withResolvers<{
     outcome: string
     messageId: unknown
@@ -609,7 +657,7 @@ it.each(["steered", "queued"] as const)(
   "follows the actual %s execution and ignores older turns",
   async (outcome) => {
     vi.useFakeTimers()
-    const { call, tasks, dispatch, pollTurn } = await setup(
+    const { call, tasks, dispatch, notifyTurn } = await setup(
       undefined,
       [reviewed()],
       outcome,
@@ -632,9 +680,9 @@ it.each(["steered", "queued"] as const)(
       executionTurnId:
         outcome === "steered" ? `turn-${run.executionAttemptId}` : null,
     })
-    await pollTurn(reviewed(), "completed")
+    await notifyTurn(reviewed(), "completed")
     expect(tasks[0].status).toBe("running")
-    await pollTurn(run, "completed")
+    await notifyTurn(run, "completed")
     expect(tasks[0].status).toBe("review")
   },
 )
@@ -688,7 +736,7 @@ it("recovers steering by the active turn ID even when another message triggered 
 it("keeps paused attempts through restart and observes a later discard", async () => {
   vi.useFakeTimers()
   const delivery = { messageId: "old", agentProfileId: "a", status: "paused" }
-  const { tasks, dispatch } = await setup(
+  const { tasks, dispatch, notify } = await setup(
     undefined,
     [
       {
@@ -708,6 +756,6 @@ it("keeps paused attempts through restart and observes a later discard", async (
     expect.anything(),
   )
   delivery.status = "cancelled"
-  await vi.advanceTimersByTimeAsync(3100)
+  await notify("previous")
   expect(tasks[0].status).toBe("cancelled")
 })

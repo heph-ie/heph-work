@@ -61,7 +61,8 @@ export function WorktreeBranchPopover({
   const info = inspection.data
   const drift = tree && info && tree.branch !== info.branch
   const managed = !!(tree || thread.worktreeId)
-  const busy = !!(action || inspection.pending || inspection.error)
+  const unavailable = inspection.state === "unavailable"
+  const busy = !!(action || inspection.pending || unavailable)
   const canIsolate = !!info?.headSha && !busy
   const blocked = busy || !!info?.locked || !!info?.activeWriterThreadId
   function refresh() {
@@ -237,7 +238,7 @@ export function WorktreeBranchPopover({
                 loading={inspection.pending || action === "switch"}
                 onClick={refresh}
               >
-                {inspection.error ? t.retry : t.refresh}
+                {unavailable ? t.retry : t.refresh}
               </Button>
               {info?.branch && (
                 <Button

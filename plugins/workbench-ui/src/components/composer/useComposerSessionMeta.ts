@@ -5,7 +5,7 @@ import {
   isReasoningOptionId,
   mapAccessLevelToNativeMode,
 } from "@heph/protocol"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../../app-context.js"
 import { useStore } from "../../hooks.js"
 import {
@@ -37,6 +37,8 @@ export interface AcpCommandInfo {
 }
 
 interface AcpSessionMeta {
+  available?: boolean
+  error?: string
   configOptions?: AcpConfigOption[]
   models?: {
     currentModelId?: string | null
@@ -48,6 +50,11 @@ interface AcpSessionMeta {
   } | null
   availableCommands?: AcpCommandInfo[]
 }
+
+type SessionMetaResource =
+  | { key: string; status: "ready"; meta: AcpSessionMeta | null }
+  | { key: string; status: "failed"; error: string }
+  | { key: string; status: "loading" }
 
 interface DerivedSelect {
   configId: string | null
@@ -170,8 +177,28 @@ export function useComposerSessionMeta({
   const generation = client.endpointGeneration
   // Ensuring an engine on send must preserve draft choices on retry.
   const targetAgentId = draftCandidateKey ?? targetAgent?.id
-  const [confirmedMeta, setConfirmedMeta] = useState<AcpSessionMeta | null>(
-    null,
+  const [resource, setResource] = useState<SessionMetaResource>({
+    key: "",
+    status: "loading",
+  })
+  const confirmedMeta = resource.status === "ready" ? resource.meta : null
+  const setConfirmedMeta = useCallback(
+    (
+      next:
+        | AcpSessionMeta
+        | null
+        | ((prev: AcpSessionMeta | null) => AcpSessionMeta | null),
+    ) => {
+      setResource((prev) => ({
+        key: prev.key,
+        status: "ready",
+        meta:
+          typeof next === "function"
+            ? next(prev.status === "ready" ? prev.meta : null)
+            : next,
+      }))
+    },
+    [],
   )
   const [optimisticPatch, setOptimisticPatch] = useState<{
     requestId: number
@@ -192,6 +219,7 @@ export function useComposerSessionMeta({
     [confirmedMeta, optimisticPatch],
   )
   const [metaRefreshTick, setMetaRefreshTick] = useState(0)
+  const retryKey = useRef<string | null>(null)
   const configReqRef = useRef(0)
   const appliedPrefsRef = useRef<Set<string>>(new Set())
   const mountedRef = useRef(true)
@@ -234,17 +262,19 @@ export function useComposerSessionMeta({
       ? JSON.stringify([generation, threadId, targetAgentId])
       : ""
   const activeMetaKeyRef = useRef<string | null>(null)
-  const [loadedKey, setLoadedKey] = useState<string | null>(null)
-  const sessionMeta = loadedKey === metaKey ? selectedMeta : null
+  const sessionMeta = resource.key === metaKey ? selectedMeta : null
 
   useEffect(() => {
     void metaRefreshTick
+    const retry = retryKey.current === metaKey ? { retryProbe: true } : {}
+    retryKey.current = null
     if (activeMetaKeyRef.current !== metaKey) {
       activeMetaKeyRef.current = metaKey
-      setLoadedKey(metaKey)
+      setResource({ key: metaKey, status: "loading" })
       configReqRef.current += 1
       setOptimisticPatch(null)
-      setConfirmedMeta(null)
+    } else if (retry.retryProbe) {
+      setResource({ key: metaKey, status: "loading" })
     }
     if (draftMode ? !provider : !targetAgentId) {
       setConfirmedMeta(null)
@@ -255,6 +285,7 @@ export function useComposerSessionMeta({
     let cancelled = false
     const request = draftMode
       ? client.call<AcpSessionMeta | null>("acp.describeOptions", {
+          ...retry,
           providerId: provider,
           cwd,
           ...(defaults?.defaultModel ? { modelId: defaults.defaultModel } : {}),
@@ -263,6 +294,8 @@ export function useComposerSessionMeta({
           threadId,
           agentProfileId: targetAgentId,
           hydrate: true,
+          reportProbeError: true,
+          ...retry,
         })
     void request
       .then((res) => {
@@ -271,6 +304,16 @@ export function useComposerSessionMeta({
           activeMetaKeyRef.current === reqMetaKey &&
           configReqRef.current === reqId
         ) {
+          if (res?.available === false) {
+            return setResource({
+              key: reqMetaKey,
+              status: "failed",
+              error:
+                typeof res.error === "string" && res.error.trim()
+                  ? res.error
+                  : t.requestFailed,
+            })
+          }
           if (!isAcpSessionMeta(res)) return setConfirmedMeta(null)
           if (!draftMode) return setConfirmedMeta(res)
           setConfirmedMeta({
@@ -297,7 +340,11 @@ export function useComposerSessionMeta({
           activeMetaKeyRef.current === reqMetaKey &&
           configReqRef.current === reqId
         ) {
-          setConfirmedMeta(null)
+          setResource({
+            key: reqMetaKey,
+            status: "failed",
+            error: t.requestFailed,
+          })
         }
       })
     return () => {
@@ -310,10 +357,12 @@ export function useComposerSessionMeta({
     cwd,
     metaKey,
     metaRefreshTick,
+    t.requestFailed,
     defaults?.defaultModel,
     defaults?.defaultConfigOptions,
     targetAgentId,
     threadId,
+    setConfirmedMeta,
   ])
 
   const modelSelect = useMemo<DerivedSelect | null>(() => {
@@ -610,6 +659,7 @@ export function useComposerSessionMeta({
     sessionMeta,
     targetAgent,
     threadId,
+    setConfirmedMeta,
   ])
 
   function updateSessionConfig(
@@ -763,6 +813,14 @@ export function useComposerSessionMeta({
   }
 
   return {
+    probeError:
+      resource.key === metaKey && resource.status === "failed"
+        ? resource.error
+        : null,
+    retryProbe() {
+      retryKey.current = metaKey
+      setMetaRefreshTick((tick) => tick + 1)
+    },
     availableCommands: sessionMeta?.availableCommands,
     modelSelect,
     modeSelect,

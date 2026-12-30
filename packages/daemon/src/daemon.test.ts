@@ -1298,6 +1298,32 @@ describe("Bot memory and suggestion RPCs", () => {
     }
   })
 
+  it("lists suggestions without persisting expiry or publishing events", async () => {
+    const daemon = await startTestDaemon()
+    const bot = daemon.store.agents.create({ name: "Bot", providerId: "codex" })
+    const item = daemon.store.botSuggestions.create({
+      agentProfileId: bot.id,
+      title: "Check tests",
+      why: "Tests failed",
+      ask: "Investigate failures",
+    })
+    const changes: string[] = []
+    const unsubscribe = daemon.store.events.subscribe(({ type }) => {
+      if (type === "bot_suggestion.upserted") changes.push(type)
+    })
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + 73 * 3_600_000)
+    try {
+      expect(await rpc(daemon, "bot.suggestions.list")).toEqual([])
+      expect(daemon.store.botSuggestions.get(item.id)).toEqual(item)
+      expect(changes).toEqual([])
+    } finally {
+      clock.mockRestore()
+      unsubscribe()
+    }
+  })
+
   it("keeps suggestions open on failed admission and rejects revoked projects", async () => {
     const daemon = await startTestDaemon()
     const { workspaceId } = createGraph(daemon.store)
@@ -1405,6 +1431,32 @@ describe("automation, to-do and usage persistence RPCs", () => {
     },
   )
 
+  async function expectInvalidation(
+    daemon: DaemonHandle,
+    type: "work_todo.changed" | "automation.changed",
+    workspaceId: string,
+    entityId: string,
+    mutate: () => Promise<unknown>,
+  ) {
+    const ws = new WebSocket(`${daemon.url}/api/events`, {
+      headers: { authorization: "Bearer secret-tok" },
+    })
+    try {
+      await once(ws, "open")
+      const [result, event] = await Promise.all([
+        mutate(),
+        waitForMessage(
+          ws,
+          (value) => DaemonEventEnvelopeSchema.parse(value).type === type,
+        ),
+      ])
+      expect(event).toMatchObject({ workspaceId, payload: { entityId } })
+      return result
+    } finally {
+      ws.close()
+    }
+  }
+
   it("shares automation and run history across host dispatch and authenticated HTTP", async () => {
     const daemon = await startTestDaemon()
     const { workspaceId, threadId } = createGraph(daemon.store)
@@ -1436,13 +1488,20 @@ describe("automation, to-do and usage persistence RPCs", () => {
     ).toMatchObject({ id, enabled: false })
 
     const run = AutomationRunSchema.parse(
-      await rpc(daemon, "automations.store.createRun", {
-        automationId: id,
+      await expectInvalidation(
+        daemon,
+        "automation.changed",
         workspaceId,
-        threadId,
-        trigger: "manual",
-        status: "running",
-      }),
+        id,
+        () =>
+          rpc(daemon, "automations.store.createRun", {
+            automationId: id,
+            workspaceId,
+            threadId,
+            trigger: "manual",
+            status: "running",
+          }),
+      ),
     )
     expect(
       await rpc(daemon, "automations.store.listRuns", {
@@ -1497,7 +1556,13 @@ describe("automation, to-do and usage persistence RPCs", () => {
       authorLabel: "Me",
       body: "Please inspect changes",
     }
-    const note = await rpc(daemon, "todos.store.addNote", input)
+    const note = await expectInvalidation(
+      daemon,
+      "work_todo.changed",
+      workspaceId,
+      id,
+      () => rpc(daemon, "todos.store.addNote", input),
+    )
     expect(note).toMatchObject(input)
     expect(await rpc(daemon, "todos.store.listNotes", { todoId: id })).toEqual([
       note,
@@ -4795,6 +4860,18 @@ describe("daemon ownership and capabilities", () => {
         ownerKind: "standalone",
         restartSafe: false,
       })
+      const write = await fetch(`${url}/api/rpc`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "write",
+          method: "workspace.create",
+          params: { name: "early", rootPath: homeDir },
+        }),
+      })
+      expect(await write.json()).toMatchObject({
+        error: { code: -32000, message: "Daemon not ready" },
+      })
       const control = await fetch(`${url}/api/rpc`, {
         method: "POST",
         headers,
@@ -4815,6 +4892,40 @@ describe("daemon ownership and capabilities", () => {
       status: "ok",
       restartSafe: true,
     })
+  })
+
+  it("keeps control and recovery RPCs available during restart and reopens after failure", async () => {
+    const restart = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    const onRestart = vi.fn(() => {
+      started.resolve()
+      return restart.promise
+    })
+    const daemon = await startTestDaemon({ onRestart, logger: vi.fn() })
+    const controls = ["channels.stopThread", "gate.resolve", "delivery.resume"]
+    for (const method of controls)
+      daemon.ctx.rpc.register({ method, handler: () => method })
+    expect(await rpc(daemon, "daemon.restart")).toMatchObject({ ok: true })
+    await started.promise
+    expect(await rpc(daemon, "daemon.restart")).toMatchObject({ ok: true })
+    expect(await rpc(daemon, "daemon.health")).toMatchObject({
+      status: "stopping",
+      restartSafe: false,
+    })
+    for (const method of controls)
+      expect(await rpc(daemon, method)).toBe(method)
+    expect(await rpcCall(daemon, "workspace.list")).toMatchObject({
+      error: { code: -32000, message: "Daemon not ready" },
+    })
+    restart.reject(new Error("restart failed"))
+    await expect
+      .poll(() => rpc(daemon, "daemon.health"))
+      .toMatchObject({
+        status: "ok",
+        restartSafe: true,
+      })
+    expect(await rpc(daemon, "workspace.list")).toEqual([])
+    expect(onRestart).toHaveBeenCalledOnce()
   })
 
   it("reports live workload and refuses unsafe or misdirected shutdown", async () => {

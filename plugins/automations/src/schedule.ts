@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { runSubprocess } from "@heph/node-kit/exec"
 import type { AutomationCreate } from "@heph/protocol"
 import { Cron } from "croner"
 
@@ -34,36 +34,24 @@ export function nextRun({
   }
 }
 
-export function precheck(command: string, cwd: string, signal: AbortSignal) {
-  return new Promise<string | undefined>((resolve) => {
-    signal.throwIfAborted()
-    const group = process.platform !== "win32"
-    const child = spawn(command, {
+export async function precheck(
+  command: string,
+  cwd: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted()
+  try {
+    const { stopped, code, termination } = await runSubprocess(command, [], {
       cwd,
       shell: true,
-      detached: group,
-      stdio: "ignore",
+      signal,
+      timeoutMs: 60_000,
+      capture: false,
     })
-    function finish(reason?: string) {
-      clearTimeout(timer)
-      signal.removeEventListener("abort", abort)
-      resolve(reason)
-    }
-    function stop(reason: string) {
-      try {
-        if (group && child.pid) process.kill(-child.pid, "SIGKILL")
-        else child.kill("SIGKILL")
-      } catch {
-        /* Process already exited. */
-      }
-      finish(reason)
-    }
-    const abort = () => stop("Precheck cancelled")
-    const timer = setTimeout(() => stop("Precheck timed out after 60s"), 60000)
-    signal.addEventListener("abort", abort, { once: true })
-    child.once("error", (err) => finish(err.message))
-    child.once("exit", (code, sig) =>
-      finish(code === 0 ? undefined : `Precheck exited with ${code ?? sig}`),
-    )
-  })
+    if (stopped === "cancelled") return "Precheck cancelled"
+    if (stopped === "timeout") return "Precheck timed out after 60s"
+    if (code !== 0) return `Precheck exited with ${code ?? termination}`
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
 }

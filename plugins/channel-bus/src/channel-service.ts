@@ -2,6 +2,7 @@ import type {
   AcpAvailableCommand,
   AcpSessionHandle,
   OpenSessionOptions,
+  OwnedSessionHandle,
   PromptResult,
   SendPromptOptions,
 } from "@core/acp-runtime"
@@ -147,7 +148,7 @@ export interface ChannelAcpHost {
     threadId: string,
     agentProfileId: string,
   ): ExecutionConfig | undefined
-  openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle>
+  openSession(opts: OpenSessionOptions): Promise<OwnedSessionHandle>
   sendPrompt(handleId: string, opts: SendPromptOptions): Promise<PromptResult>
   cancel(handleId: string): Promise<void>
   cancelThread?(threadId: string): Promise<void>
@@ -2658,16 +2659,19 @@ export class ChannelBusEngine implements CollabEnginePort {
         const config = trigger.executionConfig
         if (config && config.agentProfileId !== activeAgent.id)
           throw new Error("Execution agent changed")
-        const openSessionOpts = (
-          resumeSessionId?: string,
-        ): OpenSessionOptions => ({
-          instructions,
-          instructionPolicyHash,
+        const executionConfig = {
           model: config?.model ?? runtime?.model ?? activeAgent.defaultModel,
           configOptions:
             config?.configOptions ??
             runtime?.configOptions ??
             activeAgent.defaultConfigOptions,
+        }
+        const openSessionOpts = (
+          resumeSessionId?: string,
+        ): OpenSessionOptions => ({
+          instructions,
+          instructionPolicyHash,
+          ...executionConfig,
           providerId: activeAgent.providerId,
           cwd: opts.cwd,
           permissionPolicy: effectivePermissionPolicy,
@@ -2710,7 +2714,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           ) &&
           activeSession.acpSessionId !== undefined
         let resumedLive = false
-        let handle: AcpSessionHandle
+        let handle: OwnedSessionHandle
         try {
           handle = await acp.openSession(
             resumed
@@ -2863,6 +2867,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           stream.dispose()
         })
         const result = await acp.sendPrompt(handle.handleId, {
+          executionConfig,
           blocks,
           turnId: turn.id,
           takeWriteLease: () => {

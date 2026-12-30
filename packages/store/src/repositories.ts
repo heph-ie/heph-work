@@ -1600,15 +1600,23 @@ abstract class AutomationTable<
     return this.select("WHERE id = ?", id)[0]
   }
 
+  protected write<R>(mutate: () => R): R {
+    const { orchestrator } = this.store
+    return orchestrator.inTransaction
+      ? mutate()
+      : orchestrator.transaction(() => ({ result: mutate() })).result
+  }
+
   protected remove(id: string): boolean {
-    return (
-      this.store.sql(`DELETE FROM ${this.table} WHERE id = ?`).run(id)
-        .changes === 1
+    return this.write(
+      () =>
+        this.store.sql(`DELETE FROM ${this.table} WHERE id = ?`).run(id)
+          .changes === 1,
     )
   }
 
   protected save(values: object, id?: string): T {
-    const write = () => {
+    return this.write(() => {
       const previous = id === undefined ? undefined : this.get(id)
       if (id !== undefined && !previous)
         throw new Error(`${this.table} not found: ${id}`)
@@ -1653,10 +1661,7 @@ abstract class AutomationTable<
           .run(...params)
       }
       return entity
-    }
-    return this.store.db.isTransaction
-      ? write()
-      : this.store.orchestrator.transaction(() => ({ entity: write() })).entity
+    })
   }
 
   private checkReferences(entity: Automation | AutomationRun | WorkTodo) {
@@ -1866,22 +1871,23 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
       )
   }
   addNote(input: WorkTodoNoteCreate) {
-    const note = WorkTodoNoteSchema.parse({
-      ...input,
-      id: randomUUID(),
-      createdAt: new Date().toISOString(),
-    })
-    const {
-      id,
-      todoId,
-      authorKind,
-      authorAgentId,
-      authorLabel,
-      body,
-      createdAt,
-    } = note
-    const result = this.store
-      .sql(`
+    return this.write(() => {
+      const note = WorkTodoNoteSchema.parse({
+        ...input,
+        id: randomUUID(),
+        createdAt: new Date().toISOString(),
+      })
+      const {
+        id,
+        todoId,
+        authorKind,
+        authorAgentId,
+        authorLabel,
+        body,
+        createdAt,
+      } = note
+      const result = this.store
+        .sql(`
       INSERT INTO work_todo_notes
         (id, todo_id, author_kind, author_agent_id, author_label, body, created_at)
       SELECT ?, id, ?, ?, ?, ?, ? FROM work_todos
@@ -1890,22 +1896,23 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
         WHERE (workspace_id IS NULL OR workspace_id = work_todos.workspace_id) AND id = ?
       ))
     `)
-      .run(
-        id,
-        authorKind,
-        authorAgentId ?? null,
-        authorLabel,
-        body,
-        createdAt,
-        todoId,
-        authorAgentId ?? null,
-        authorAgentId ?? null,
-      )
-    if (!result.changes)
-      throw new Error(
-        "Invalid foreign key: missing todo or author outside workspace",
-      )
-    return note
+        .run(
+          id,
+          authorKind,
+          authorAgentId ?? null,
+          authorLabel,
+          body,
+          createdAt,
+          todoId,
+          authorAgentId ?? null,
+          authorAgentId ?? null,
+        )
+      if (!result.changes)
+        throw new Error(
+          "Invalid foreign key: missing todo or author outside workspace",
+        )
+      return note
+    })
   }
   findRunningByThread(threadId: string): WorkTodo | undefined {
     return this.select(

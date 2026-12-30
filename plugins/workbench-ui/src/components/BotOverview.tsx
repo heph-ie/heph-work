@@ -8,7 +8,7 @@ import {
 } from "@heph/protocol"
 import { Button, useAsyncResource } from "@heph/ui"
 import { CircleDot, Clock, ListTodo, Pencil } from "lucide-react"
-import { useMemo, useState } from "react"
+import { useLayoutEffect, useMemo, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
@@ -150,7 +150,6 @@ function Assignments({ agentId }: { agentId: string }) {
     () => client.call<WorkTodo[]>("todos.list", {}),
     {
       key,
-      pollMs: 5000,
       enabled: views.some((view) => view.id === "heph.todos.board"),
     },
   )
@@ -158,9 +157,22 @@ function Assignments({ agentId }: { agentId: string }) {
     () => client.call<Automation[]>("automations.list", {}),
     {
       key,
-      pollMs: 5000,
       enabled: views.some((view) => view.id === "heph.automations.schedules"),
     },
+  )
+  useLayoutEffect(
+    () =>
+      client.subscribeEvents(
+        (event) => {
+          if (event.type === "work_todo.changed") void tasks.refresh()
+          if (event.type === "automation.changed") void schedules.refresh()
+        },
+        () => {
+          void tasks.refresh()
+          void schedules.refresh()
+        },
+      ),
+    [client, tasks.refresh, schedules.refresh],
   )
   const groups = [
     {

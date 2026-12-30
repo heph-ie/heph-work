@@ -373,11 +373,11 @@ it("keeps a sidebar diff mounted on activity and shares explicit popover refresh
 })
 
 function Inspector() {
-  const { data, refresh } = useWorktreeInspectionResource({
+  const { data, state, refresh } = useWorktreeInspectionResource({
     worktreeId: tree.id,
   })
   return (
-    <button type="button" onClick={refresh}>
+    <button type="button" data-state={state} onClick={refresh}>
       {data?.branch ?? "pending"}
     </button>
   )
@@ -394,4 +394,28 @@ it("coalesces explicit post-mutation refreshes during an inspection into a trail
   await act(async () => pending.resolve({ ...inspection, branch: "stale" }))
   expect(call).toHaveBeenCalledTimes(2)
   expect(screen.getByText("live")).toBeTruthy()
+})
+
+it("distinguishes unavailable from non-Git and keeps the last valid checkout on errors", async () => {
+  const { show, call } = setup()
+  call
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(inspection)
+    .mockRejectedValueOnce(new Error("busy"))
+    .mockResolvedValueOnce({ isGit: false })
+  show(<Inspector />)
+  await advance()
+  const button = screen.getByRole("button")
+  expect(button.dataset.state).toBe("unavailable")
+  fireEvent.click(button)
+  await advance()
+  expect(button.dataset.state).toBe("ready")
+  fireEvent.click(button)
+  await advance()
+  expect(button.dataset.state).toBe("unavailable")
+  expect(button.textContent).toBe("live")
+  fireEvent.click(button)
+  await advance()
+  expect(button.dataset.state).toBe("non_git")
+  expect(button.textContent).not.toBe("live")
 })

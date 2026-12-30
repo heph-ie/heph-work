@@ -1071,6 +1071,54 @@ describe("@core/acp-runtime", () => {
     expect(turns).toHaveBeenCalledTimes(1)
   })
 
+  it("reads gates once per workspace per sweep and protects every thread on read failure", async () => {
+    const rig = await buildRig()
+    const svc = makeService(rig, mockOverrides([]), { idleTimeoutMs: 5000 })
+    const open = (threadId: string, workspaceId = rig.workspaceId) =>
+      svc.openSession({
+        providerId: "mock",
+        cwd: rig.cwd,
+        permissionPolicy: "ask",
+        threadId,
+        workspaceId,
+        store: rig.store,
+      })
+    const [one, two, other] = await Promise.all([
+      open(rig.threadId),
+      open("two"),
+      open("three", "elsewhere"),
+    ])
+    svc.pool.stopSweeper()
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10000)
+    const gates = vi
+      .spyOn(rig.store.gates, "listPending")
+      .mockImplementation((id) => {
+        if (id === rig.workspaceId) throw new Error("busy")
+        return []
+      })
+    expect(svc.sweep()).toBe(1)
+    expect(gates).toHaveBeenCalledTimes(2)
+    expect(svc.pool.getHandle(other.handleId)).toBeUndefined()
+    gates.mockReturnValue([
+      {
+        id: "gate",
+        workspaceId: rig.workspaceId,
+        threadId: rig.threadId,
+        kind: "permission",
+        status: "pending",
+        title: "test",
+        payload: {},
+        createdAt: new Date().toISOString(),
+      },
+    ])
+    expect(svc.sweep()).toBe(1)
+    expect(gates).toHaveBeenCalledTimes(3)
+    expect(svc.pool.getHandle(two.handleId)).toBeUndefined()
+    expect(svc.pool.getHandle(one.handleId)).toBe(one)
+    gates.mockReturnValue([])
+    expect(svc.sweep()).toBe(1)
+  })
+
   it("protects a queued prompt from sweep and stops it while another thread occupies the lane", async () => {
     const { svc, rig, prompt } = await lifecycleRig()
     const other = await svc.openSession({
@@ -2422,6 +2470,45 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect(await prompt(next.handleId)).toBe("premium high")
   })
 
+  it("keeps each warm admission's config until its own prompt", async () => {
+    const { svc, scope, opts, prompt } = await resumeRig("config")
+    const first = await svc.openSession(opts)
+    const resume = { ...opts, resumeSessionId: first.acpSessionId }
+    const [a, b] = await Promise.all([
+      svc.openSession({ ...resume, configOptions: { effort: "high" } }),
+      svc.openSession({ ...resume, model: "premium" }),
+    ])
+    expect(a.handleId).toBe(b.handleId)
+    await svc.setSessionConfig({ ...scope, configId: "effort", value: "low" })
+    await expect(prompt(a.handleId)).rejects.toThrow(/effort=high/)
+    expect(await prompt(b.handleId)).toBe("premium low")
+  })
+
+  it("snapshots queued options before waiting for a previous turn", async () => {
+    const { svc, opts, prompt } = await resumeRig("config")
+    const first = await svc.openSession(opts)
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(AcpSessionConnection.prototype, "runTurn").mockImplementationOnce(
+      async () => {
+        started.resolve()
+        await release.promise
+        return { text: "", stopReason: "end_turn" }
+      },
+    )
+    const running = prompt(first.handleId)
+    await started.promise
+    const executionConfig = { configOptions: { effort: "low" } }
+    const queued = svc.sendPrompt(first.handleId, {
+      blocks: [{ type: "text", text: "hi" }],
+      executionConfig,
+    })
+    executionConfig.configOptions.effort = "high"
+    release.resolve()
+    await expect(queued).rejects.toThrow(/effort=low/)
+    await running
+  })
+
   it("checks the live selection on reuse and again before the queued prompt", async () => {
     const { svc, scope, opts, prompt } = await resumeRig("config")
     const first = await svc.openSession(opts)
@@ -2962,7 +3049,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     })
     const probe = vi
       .spyOn(transient, "probeTransientAcpSession")
-      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockRejectedValueOnce(
+        new Error("unavailable token=secret /private/home"),
+      )
       .mockResolvedValue({
         providerId: "mock",
         modes: null,
@@ -2978,6 +3067,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }
       const other = { ...first, threadId: second.id }
       expect(await svc.getSessionMeta(first)).toBeNull()
+      expect(
+        await rig.ctx.rpc.dispatch("acp.getSessionMeta", {
+          ...first,
+          reportProbeError: true,
+        }),
+      ).toEqual({
+        available: false,
+        error: "ACP options handshake failed",
+      })
       expect(await svc.getSessionMeta(first)).toBeNull()
       expect(
         (await svc.getSessionMeta(other))?.availableCommands[0]?.name,
@@ -3824,6 +3922,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     expect(unavailable).toMatchObject({
       providerId: "nonexistent-provider-xyz",
       available: false,
+      error: "ACP provider unavailable",
       modes: null,
       configOptions: [],
       models: null,

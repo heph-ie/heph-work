@@ -16,6 +16,7 @@ import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { DaemonOwner } from "@heph/daemon"
+import { KeyedSerialExecutor } from "@heph/node-kit"
 
 /**
  * Pure-Node Electron shell launcher (BF-4: no `electron` import here so
@@ -308,6 +309,13 @@ async function terminateStartingChild(child: ChildProcess) {
   })
 }
 
+type DaemonOwnership =
+  | { kind: "none" }
+  | { kind: "starting"; child: ChildProcess }
+  | { kind: "managed"; owner: DaemonOwner }
+
+type AttachMode = "probing" | "switching"
+
 export class DaemonLauncher {
   readonly #opts: Required<
     Omit<DaemonLauncherOptions, "profilesDir" | "daemonEntry" | "fetchImpl">
@@ -315,13 +323,25 @@ export class DaemonLauncher {
     Pick<DaemonLauncherOptions, "profilesDir" | "daemonEntry">
   readonly #fetch: typeof fetch
   readonly #discoverPort: boolean
-  #managed?: DaemonOwner
+  #ownership: DaemonOwnership = { kind: "none" }
   #helpers!: Awaited<ReturnType<typeof ownershipHelpers>>
   #state: AttachmentState = "idle"
-  #attaching?: Promise<DaemonAttachResult>
+  readonly #queue = new KeyedSerialExecutor<"daemon">()
+  #attaching?: { mode: AttachMode; result: Promise<DaemonAttachResult> }
   #stopping?: Promise<void>
   #boot?: AbortController
-  #startingChild?: ChildProcess
+
+  get #managed() {
+    return this.#ownership.kind === "managed"
+      ? this.#ownership.owner
+      : undefined
+  }
+
+  get #startingChild() {
+    return this.#ownership.kind === "starting"
+      ? this.#ownership.child
+      : undefined
+  }
 
   #transition(next: AttachmentState): void {
     this.#state = DesktopAttachmentReducer(this.#state, next)
@@ -473,21 +493,36 @@ export class DaemonLauncher {
   }
 
   ensureDaemon(): Promise<DaemonAttachResult> {
-    if (this.#stopping) return Promise.reject(new Error("Daemon is stopping"))
-    this.#attaching ??= this.#attach("probing")
-    return this.#attaching
+    return this.#enqueueAttach("probing")
   }
 
   restartDaemon(): Promise<DaemonAttachResult> {
-    if (this.#stopping) return Promise.reject(new Error("Daemon is stopping"))
-    if (this.#attaching && this.#state === "probing") {
-      return this.#attaching.then(() => this.restartDaemon())
-    }
-    this.#attaching ??= this.#attach("switching")
-    return this.#attaching
+    return this.#enqueueAttach("switching")
   }
 
-  async #attach(mode: "probing" | "switching"): Promise<DaemonAttachResult> {
+  #enqueueAttach(mode: AttachMode): Promise<DaemonAttachResult> {
+    if (this.#stopping) return Promise.reject(new Error("Daemon is stopping"))
+    // Probes can join either operation. A restart must run after a probe,
+    // even if the probe is already spawning its child.
+    if (
+      this.#attaching &&
+      (mode === "probing" || this.#attaching.mode === mode)
+    )
+      return this.#attaching.result
+    const result = this.#queue.run("daemon", async () => {
+      try {
+        if (this.#stopping)
+          throw new DOMException("Daemon is stopping", "AbortError")
+        return await this.#attach(mode)
+      } finally {
+        if (this.#attaching?.result === result) this.#attaching = undefined
+      }
+    })
+    this.#attaching = { mode, result }
+    return result
+  }
+
+  async #attach(mode: AttachMode): Promise<DaemonAttachResult> {
     this.#transition(mode)
     this.#boot = new AbortController()
     const { signal } = this.#boot
@@ -502,26 +537,34 @@ export class DaemonLauncher {
       return result
     } catch (error) {
       this.#transition("failed")
-      if (this.#startingChild && !this.#managed) {
+      const child = this.#startingChild
+      if (child) {
+        this.#ownership = { kind: "none" }
         const owner = this.#readLock()
-        if (!owner) await terminateStartingChild(this.#startingChild)
-        else if (
-          signal.aborted &&
-          this.#managedLocal(owner) &&
-          owner.pid === this.#startingChild.pid
-        )
-          this.#managed = owner
+        if (!owner) await terminateStartingChild(child)
+        else if (this.#managedLocal(owner) && owner.pid === child.pid) {
+          const identity = this.#helpers.processIdentity(owner)
+          // The lock can precede HTTP readiness. Retain verified owners on
+          // timeout. On platforms without start times, preserve authenticated
+          // quit during boot cancellation. Signals still require verification.
+          if (
+            identity === "verified" ||
+            (identity === "unknown" &&
+              signal.aborted &&
+              child.exitCode === null &&
+              child.signalCode === null)
+          )
+            this.#ownership = { kind: "managed", owner }
+        }
       }
       throw error
     } finally {
-      this.#startingChild = undefined
       this.#boot = undefined
-      this.#attaching = undefined
     }
   }
 
   async #connect(
-    mode: "probing" | "switching",
+    mode: AttachMode,
     signal: AbortSignal,
   ): Promise<DaemonAttachResult> {
     mkdirSync(this.#opts.homeDir, { recursive: true })
@@ -541,7 +584,7 @@ export class DaemonLauncher {
         await this.#shutdown(owner, "restart", signal)
         previousId = owner.daemonInstanceId
       }
-      this.#managed = undefined
+      this.#ownership = { kind: "none" }
       deadline = Date.now() + BOOT_TIMEOUT_MS
     }
     for (;;) {
@@ -550,9 +593,9 @@ export class DaemonLauncher {
       signal.throwIfAborted()
       if (probe.kind === "absent" || probe.kind === "stale_lock") {
         if (!this.#startingChild) {
-          this.#managed = undefined
+          this.#ownership = { kind: "none" }
           this.#transition("spawning")
-          this.#startingChild = this.#spawnDetached()
+          this.#ownership = { kind: "starting", child: this.#spawnDetached() }
           deadline = Date.now() + BOOT_TIMEOUT_MS
         } else if (
           this.#startingChild.exitCode !== null ||
@@ -590,22 +633,25 @@ export class DaemonLauncher {
           if (
             !previousId &&
             health.restartSafe &&
-            (await this.#shutdown(managed, "upgrade", signal))
+            (await this.#shutdown(managed, "upgrade", signal)) === "confirmed"
           ) {
             previousId = managed.daemonInstanceId
-            this.#managed = undefined
+            this.#ownership = { kind: "none" }
             deadline = Date.now() + BOOT_TIMEOUT_MS
             continue
           }
         }
-        this.#managed = managed
+        const reattached = health.pid !== this.#startingChild?.pid
+        this.#ownership = managed
+          ? { kind: "managed", owner: managed }
+          : { kind: "none" }
         return {
           url: this.url,
           token,
           pid: health.pid,
           daemonInstanceId: health.daemonInstanceId,
           buildFingerprint: health.buildFingerprint,
-          reattached: health.pid !== this.#startingChild?.pid,
+          reattached,
           updatePending: probe.kind === "version_mismatch",
         }
       }
@@ -622,13 +668,13 @@ export class DaemonLauncher {
   }
 
   stopDaemon(): Promise<void> {
-    this.#stopping ??= this.#stop()
+    if (this.#stopping) return this.#stopping
+    this.#stopping = this.#queue.run("daemon", () => this.#stop())
+    this.#boot?.abort()
     return this.#stopping
   }
 
   async #stop(): Promise<void> {
-    this.#boot?.abort()
-    await this.#attaching?.catch(() => undefined)
     this.#transition("stopping")
     try {
       if (this.#managed && sameOwner(this.#readLock(), this.#managed)) {
@@ -637,7 +683,7 @@ export class DaemonLauncher {
         if (this.#readState()?.daemonInstanceId === owner.daemonInstanceId)
           rmSync(statePath(this.#opts.homeDir), { force: true })
       }
-      this.#managed = undefined
+      this.#ownership = { kind: "none" }
       this.#transition("idle")
     } catch (error) {
       this.#transition("failed")
@@ -651,7 +697,7 @@ export class DaemonLauncher {
     owner: DaemonOwner,
     reason: "restart" | "upgrade" | "quit",
     signal?: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<"confirmed" | "busy"> {
     const identity = () => {
       const lock = this.#readLock()
       if (!this.#managedLocal(lock) || !sameOwner(lock, owner))
@@ -680,7 +726,7 @@ export class DaemonLauncher {
       }
     }
     const initial = identity()
-    if (initial === "released" || initial === "stale") return true
+    if (initial === "released" || initial === "stale") return "confirmed"
     const token = this.#token()
     if (!token)
       throw new DaemonLauncherError("auth_failed", "Daemon token missing")
@@ -714,7 +760,7 @@ export class DaemonLauncher {
           true,
         )
     }
-    if (reply?.busy && reason === "upgrade") return false
+    if (reply?.busy && reason === "upgrade") return "busy"
     if (
       reply &&
       !(
@@ -734,11 +780,11 @@ export class DaemonLauncher {
         reason === "quit" ? quitDeadline : Date.now() + STOP_GRACE_MS,
       ))
     )
-      return true
+      return "confirmed"
     signalOwner("SIGTERM")
-    if (await released(Date.now() + STOP_GRACE_MS)) return true
+    if (await released(Date.now() + STOP_GRACE_MS)) return "confirmed"
     signalOwner("SIGKILL")
-    if (await released(Date.now() + BOOT_CHILD_GRACE_MS)) return true
+    if (await released(Date.now() + BOOT_CHILD_GRACE_MS)) return "confirmed"
     throw new DaemonLauncherError(
       "busy_timeout",
       "Daemon did not stop. Check daemon.log and retry.",

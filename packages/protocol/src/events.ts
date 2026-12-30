@@ -55,6 +55,10 @@ export const StoreDomainEventSchema = z.discriminatedUnion("type", [
     agentProfileId: z.string().min(1),
   }),
   event("acp.hold_changed", { hold: ThreadRuntimeHoldSchema }),
+  // Plugin lists fetch their own snapshots. Notes and runs invalidate
+  // the parent todo or automation, respectively.
+  event("work_todo.changed", { entityId: z.string().min(1) }),
+  event("automation.changed", { entityId: z.string().min(1) }),
   event("workspace.created", { workspace: WorkspaceSchema }),
   event("workspace.updated", { workspace: WorkspaceSchema }),
   event("workspace.deleted", { workspaceId: z.string().min(1) }),

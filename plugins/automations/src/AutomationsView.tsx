@@ -10,7 +10,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react"
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useState } from "react"
 import { Editor, scheduleLabel } from "./Editor.js"
 import { type AutomationTemplate, templates } from "./templates.js"
 import {
@@ -49,13 +49,24 @@ function RunHistory({
   id: string
   t: Translate
 }) {
-  const { data, error, status } = useAsyncResource(
+  const { data, error, status, refresh } = useAsyncResource(
     () =>
       ctx.rpc.call<AutomationRun[]>("automations.listRuns", {
         automationId: id,
         limit: 10,
       }),
-    { key: id, pollMs: 5000 },
+    { key: id },
+  )
+  useLayoutEffect(
+    () =>
+      ctx.events.subscribe((event) => {
+        if (
+          event.type === "automation.changed" &&
+          event.payload.entityId === id
+        )
+          void refresh()
+      }, refresh),
+    [ctx, refresh, id],
   )
   return (
     <div
@@ -104,7 +115,14 @@ export function AutomationsView({
 }) {
   const live = useAsyncResource(
     () => ctx.rpc.call<Automation[]>("automations.list", {}),
-    { key: ctx, pollMs: 5000 },
+    { key: ctx },
+  )
+  useLayoutEffect(
+    () =>
+      ctx.events.subscribe((event) => {
+        if (event.type === "automation.changed") void live.refresh()
+      }, live.refresh),
+    [ctx, live.refresh],
   )
   const {
     snapshot,

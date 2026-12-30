@@ -95,6 +95,16 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
   const openTab = vi.fn()
   const show = vi.fn()
   const subscribe = () => () => {}
+  type Subscription = Parameters<HephClientContext["events"]["subscribe"]>
+  const subscriptions = new Set<Subscription>()
+  const events: HephClientContext["events"] = {
+    subscribe(...args) {
+      subscriptions.add(args)
+      return () => {
+        subscriptions.delete(args)
+      }
+    },
+  }
   const actions = new Map<string, (payload: unknown) => unknown>()
   await register({
     ui: {
@@ -115,7 +125,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
     },
     runtime: { react, reactDOMClient },
     workbench: { getSnapshot: () => snapshot, subscribe },
-    events: { subscribe },
+    events,
     nav: { openThread },
     inspector: { openTab },
     actions: { invoke: vi.fn(), register: actions.set.bind(actions) },
@@ -132,8 +142,60 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
       container.remove()
     }
   })
-  return { actions, slots, responses, call, openThread, openTab, show }
+  return {
+    subscriptions,
+    actions,
+    slots,
+    responses,
+    call,
+    openThread,
+    openTab,
+    show,
+  }
 }
+
+it("refreshes the board and matching notes immediately and converges on reconnect", async () => {
+  const { subscriptions, responses, call } = await fixture()
+  await act(async () => {
+    fireEvent.click(screen.getByText(task.title))
+  })
+  const notify = async (entityId: string) =>
+    act(async () => {
+      for (const [listener] of subscriptions)
+        listener({
+          type: "work_todo.changed",
+          workspaceId: task.workspaceId,
+          id: "event",
+          seq: 1,
+          createdAt: task.createdAt,
+          payload: { entityId },
+        })
+    })
+  call.mockClear()
+  await notify("another")
+  expect(call).toHaveBeenCalledWith("todos.list", {})
+  expect(call).not.toHaveBeenCalledWith("todos.listNotes", expect.anything())
+  responses["todos.listNotes"] = [
+    {
+      id: "note",
+      body: "Remote note",
+      createdAt: task.createdAt,
+      authorKind: "human",
+    },
+  ]
+  await notify(task.id)
+  screen.getByText("Remote note")
+  responses["todos.list"] = [
+    task,
+    { ...task, id: "offline", title: "Added offline" },
+  ]
+  responses["todos.listNotes"] = []
+  await act(async () => {
+    for (const [, resync] of subscriptions) resync?.()
+  })
+  screen.getByText("Added offline")
+  expect(screen.queryByText("Remote note")).toBeNull()
+})
 
 function select(name: string, choice: string) {
   fireEvent.click(screen.getByRole("combobox", { name }))
@@ -762,7 +824,7 @@ it("pins the reviewed merge through polling and refreshes a stale review", async
       targetSha: "new-base",
     }
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000)
+      await vi.advanceTimersByTimeAsync(60_000)
     })
     expect(call.mock.calls.filter(([m]) => m === "worktree.diff")).toHaveLength(
       2,

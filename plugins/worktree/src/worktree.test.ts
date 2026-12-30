@@ -290,6 +290,25 @@ describe("@core/worktree", () => {
       h.ctx.rpc.dispatch("worktree.inspectRemoval", { workspaceId: ws.id }),
     ).rejects.toThrow()
   })
+  it("reports incomplete and missing checkouts as unavailable", async () => {
+    const h = await setup()
+    const wt = await h.ctx.worktree.createForThread({ ...h, repoPath: h.repo })
+    renameSync(wt.path, `${wt.path}-missing`)
+    await expect(
+      h.ctx.rpc.dispatch("worktree.status", { worktreeId: wt.id }),
+    ).rejects.toThrow("unavailable")
+
+    mkdirSync(path.join(h.root, ".git"))
+    for (const probe of [true, false]) {
+      await expect(
+        h.ctx.rpc.dispatch("worktree.inspect", {
+          workspaceId: h.workspaceId,
+          probe,
+        }),
+      ).rejects.toThrow("unavailable")
+    }
+  })
+
   it("inspects detached commits, queued work and nested checkouts before removal", async () => {
     const h = await setup()
     const wt = await h.ctx.worktree.createForThread({

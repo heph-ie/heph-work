@@ -159,6 +159,98 @@ describe("Electron thin shell DaemonLauncher", () => {
     }
   })
 
+  it("retains a verified child after a non-abort boot timeout and confirms shutdown", async () => {
+    const homeDir = tmpHome()
+    const daemonEntry = path.join(homeDir, "slow.cjs")
+    const lock = path.join(homeDir, "daemon.lock")
+    const owner = mockOwner(homeDir, { ownerKind: "desktop-managed" })
+    rmSync(lock)
+    writeFileSync(
+      daemonEntry,
+      `
+      const fs = require("node:fs")
+      const lock = ${JSON.stringify(lock)}
+      const owner = ${JSON.stringify(owner)}
+      fs.writeFileSync(lock + ".tmp", JSON.stringify({...owner, pid: process.pid}))
+      fs.renameSync(lock + ".tmp", lock)
+      setInterval(() => { if (!fs.existsSync(lock)) process.exit(0) }, 25)
+      setTimeout(() => process.exit(1), 10000)
+    `,
+    )
+    const helper = await import(
+      new URL("./process-identity.js", `file://${resolveDaemonEntry()}`).href
+    )
+    const verify = vi
+      .spyOn(helper, "processIdentity")
+      .mockReturnValue("verified")
+    const now = vi.spyOn(Date, "now")
+    const methods: string[] = []
+    const launcher = new DaemonLauncher({
+      homeDir,
+      daemonEntry,
+      fetchImpl: async (_, init) => {
+        const { method, params } = JSON.parse(String(init?.body))
+        methods.push(method)
+        if (method === "daemon.health") {
+          now.mockReturnValue(Date.now() + 90_001)
+          throw new DOMException("busy", "TimeoutError")
+        }
+        expect(params.daemonInstanceId).toBe(owner.daemonInstanceId)
+        const current = JSON.parse(readFileSync(lock, "utf8"))
+        rmSync(lock)
+        return Response.json({
+          result: { ...current, ok: true, stopping: true },
+        })
+      },
+    })
+    try {
+      await expect(launcher.ensureDaemon()).rejects.toMatchObject({
+        code: "busy_timeout",
+      })
+      now.mockRestore()
+      await launcher.stopDaemon()
+      expect(methods).toEqual(["daemon.health", "daemon.shutdown"])
+      expect(existsSync(lock)).toBe(false)
+    } finally {
+      now.mockRestore()
+      verify.mockRestore()
+    }
+  }, 15000)
+
+  it("queues a single restart behind an active attach", async () => {
+    const homeDir = tmpHome()
+    const owner = mockOwner(homeDir)
+    const launcher = new DaemonLauncher({
+      homeDir,
+      fetchImpl: async () =>
+        Response.json({ result: { ...owner, status: "ok" } }),
+    })
+    const attach = launcher.ensureDaemon()
+    const restart = launcher.restartDaemon()
+    expect(launcher.restartDaemon()).toBe(restart)
+    expect(launcher.ensureDaemon()).toBe(restart)
+    await expect(attach).resolves.toMatchObject({ pid: owner.pid })
+    await expect(restart).rejects.toMatchObject({ code: "unowned" })
+  })
+
+  it("cancels queued activation before stop and allows later reattachment", async () => {
+    const homeDir = tmpHome()
+    const owner = mockOwner(homeDir)
+    const probe = vi.fn(async () =>
+      Response.json({ result: { ...owner, status: "ok" } }),
+    )
+    const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
+    const attach = launcher.ensureDaemon()
+    const restart = launcher.restartDaemon()
+    await launcher.stopDaemon()
+    await expect(attach).rejects.toMatchObject({ name: "AbortError" })
+    await expect(restart).rejects.toMatchObject({ name: "AbortError" })
+    expect(probe).not.toHaveBeenCalled()
+    await expect(launcher.ensureDaemon()).resolves.toMatchObject({
+      pid: owner.pid,
+    })
+  })
+
   it("fails closed when idle auto-upgrade shutdown is not acknowledged", async () => {
     const homeDir = tmpHome()
     const owner = mockOwner(homeDir, {

@@ -2,6 +2,7 @@ import type {
   AcpCapabilities,
   AcpPermissionOption,
   ContextUsage,
+  ExecutionConfig,
   PermissionPolicy,
   PromptBlock,
   Turn,
@@ -82,8 +83,18 @@ export interface PromptResult {
 export type AcpSessionStatus =
   "connected" | "running" | "waiting_gate" | "held" | "closed"
 
-export interface AcpSessionHandle {
+export type AcpSessionHandle = OwnedSessionHandle | ForkSessionReference
+
+export interface OwnedSessionHandle extends SessionIdentity {
+  readonly kind: "owned"
   readonly availableCommands?: readonly AcpAvailableCommand[]
+}
+
+export interface ForkSessionReference extends SessionIdentity {
+  readonly kind: "fork_reference"
+}
+
+interface SessionIdentity {
   handleId: string
   providerId: string
   acpSessionId: string
@@ -103,6 +114,8 @@ export interface GateResolution {
 }
 
 export interface SendPromptOptions {
+  /** The choices captured by the caller for this turn, before warm admission. */
+  executionConfig?: ExecutionConfig
   blocks: PromptBlock[]
   turnId?: string
   /** Transfer this turn's writer lease to a surviving background task. */

@@ -4,6 +4,7 @@ import { readdir } from "node:fs/promises"
 import { join, sep } from "node:path"
 import type { HostContext } from "@heph/kernel"
 import {
+  isNonGitError,
   listGitWorktrees,
   parsePorcelainStatusV2,
   resolveCommitSha,
@@ -206,7 +207,10 @@ export function registerInspection(
           if (params.threadId && thread?.workspaceId !== workspace.id)
             throw new Error("Thread unavailable")
           const path = checkoutPath(store, workspace, thread, manager)
-          const root = await resolveGitToplevel(path).catch(() => null)
+          const root = await resolveGitToplevel(path).catch((cause) => {
+            if (!thread?.worktreeId && isNonGitError(cause)) return null
+            throw new Error("Worktree inspection unavailable", { cause })
+          })
           const owner = host.locks.describe(root ?? path)
           const lock = {
             locked: !!owner,

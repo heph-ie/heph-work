@@ -1,6 +1,6 @@
 import { EngineDefaultsSchema } from "@heph/protocol"
 import { TextGenerationService } from "./text-generation.js"
-import { probeTransientAcpSession } from "./transient-session.js"
+import { probeFailure, probeTransientAcpSession } from "./transient-session.js"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.rpc` / `ctx.http` are known on the host context.
 
@@ -26,6 +26,7 @@ import type {
   AcpSessionConfigPatch,
   AcpSessionHandle,
   AcpSessionMeta,
+  OwnedSessionHandle,
 } from "./contract.js"
 import { ForkEngine, type ForkThreadResult } from "./logical-fork.js"
 import { probePresets, type ResolvedPreset, resolvePreset } from "./presets.js"
@@ -97,6 +98,7 @@ const DESCRIBE_OPTIONS_MAX_CACHE = 32
 const DESCRIBE_OPTIONS_TIMEOUT_MS = 8_000
 
 export interface DescribeOptionsInput {
+  retryProbe?: boolean
   providerId: string
   cwd?: string
   modelId?: string
@@ -574,6 +576,7 @@ export class AcpRuntimeService extends Service {
     this.ctx.rpc.register({
       method: "acp.describeOptions",
       inputSchema: z.object({
+        retryProbe: z.boolean().optional(),
         providerId: z.string().min(1),
         cwd: z.string().optional(),
         modelId: z.string().optional(),
@@ -589,14 +592,20 @@ export class AcpRuntimeService extends Service {
         threadId: z.string().min(1),
         agentProfileId: z.string().min(1),
         hydrate: z.boolean().optional(),
+        reportProbeError: z.boolean().optional(),
+        retryProbe: z.boolean().optional(),
       }),
       handler: (params: unknown) => {
         const input = params as {
           threadId: string
           agentProfileId: string
           hydrate?: boolean
+          reportProbeError?: boolean
+          retryProbe?: boolean
         }
-        return this.getSessionMeta(input)
+        return input.reportProbeError
+          ? this.pool.getSessionMetaResult(input)
+          : this.getSessionMeta(input)
       },
     })
     this.ctx.rpc.register({
@@ -671,7 +680,7 @@ export class AcpRuntimeService extends Service {
 
   openSession(
     opts: Parameters<SessionPool["openSession"]>[0],
-  ): Promise<AcpSessionHandle> {
+  ): Promise<OwnedSessionHandle> {
     const setting = this.settings().overrides[opts.providerId]
     if (setting?.enabled === false)
       return Promise.reject(new Error("Agent disabled"))
@@ -748,7 +757,10 @@ export class AcpRuntimeService extends Service {
     const now = Date.now()
     const cached = this.describeCache.get(cacheKey)
     if (cached) {
-      if (now < cached.expiresAt) {
+      if (
+        now < cached.expiresAt &&
+        (cached.value.available || !input.retryProbe)
+      ) {
         return structuredClone(cached.value)
       }
       this.describeCache.delete(cacheKey)
@@ -854,6 +866,7 @@ export class AcpRuntimeService extends Service {
       return {
         providerId: input.providerId,
         available: false,
+        error: "ACP provider unavailable",
         modes: null,
         configOptions: [],
         models: null,
@@ -888,11 +901,9 @@ export class AcpRuntimeService extends Service {
         probedAt: Date.now(),
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
       return {
         providerId: input.providerId,
-        available: false,
-        error: message,
+        ...probeFailure(error),
         modes: null,
         configOptions: [],
         models: null,

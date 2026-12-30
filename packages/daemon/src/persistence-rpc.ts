@@ -55,10 +55,7 @@ export function registerPersistenceRpc(
     ctx,
     "bot.suggestions.list",
     BotSuggestionsListInputSchema.default({}),
-    (input) => {
-      store.botSuggestions.expire()
-      return store.botSuggestions.list(input)
-    },
+    (input) => store.botSuggestions.list(input),
   )
   registerTypedRpc(
     ctx,

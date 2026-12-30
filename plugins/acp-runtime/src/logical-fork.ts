@@ -212,7 +212,10 @@ export class ForkEngine {
       const live = this.pool
         .listHandles()
         .find(
-          (h) => h.threadId === threadId && h.acpSessionId === row.acpSessionId,
+          (h) =>
+            h.kind === "owned" &&
+            h.threadId === threadId &&
+            h.acpSessionId === row.acpSessionId,
         )
       if (live) return live
       return await this.openAgentSession(threadId, agent, {
@@ -334,6 +337,7 @@ export class ForkEngine {
       .listHandles()
       .find(
         (h) =>
+          h.kind === "owned" &&
           h.threadId === thread.parentThreadId &&
           h.acpSessionId === parentRow.acpSessionId,
       )

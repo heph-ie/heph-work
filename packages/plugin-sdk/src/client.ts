@@ -598,7 +598,13 @@ export interface HephClientContext extends ActionCapabilities {
   }
   ws: { open(path: string, query?: Record<string, string>): WebSocket }
   resourceUrl(path: string): string
-  events: { subscribe(listener: (event: StoreDomainEvent) => void): () => void }
+  events: {
+    /** Reload RPC-backed projections on socket open or a sequence gap. */
+    subscribe(
+      listener: (event: StoreDomainEvent) => void,
+      onResync?: () => void,
+    ): () => void
+  }
   toast: {
     show(input: {
       title: string

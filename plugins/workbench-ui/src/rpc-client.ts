@@ -652,11 +652,29 @@ export class DaemonRpcClient {
     return new WebSocket(url.href, ["bearer", this.#endpoint.token])
   }
 
-  readonly #eventListeners = new Set<(event: StoreDomainEvent) => void>()
-  subscribeEvents(listener: (event: StoreDomainEvent) => void) {
-    this.#eventListeners.add(listener)
+  readonly #eventListeners = new Set<{
+    listener: (event: StoreDomainEvent) => void
+    onResync?: () => void
+  }>()
+  subscribeEvents(
+    listener: (event: StoreDomainEvent) => void,
+    onResync?: () => void,
+  ) {
+    const subscription = { listener, onResync }
+    this.#eventListeners.add(subscription)
     return () => {
-      this.#eventListeners.delete(listener)
+      this.#eventListeners.delete(subscription)
+    }
+  }
+
+  #notifySubscribers(event?: StoreDomainEvent) {
+    for (const { listener, onResync } of this.#eventListeners) {
+      try {
+        if (event) listener(event)
+        else onResync?.()
+      } catch (error) {
+        console.error("Plugin event listener failed", error)
+      }
     }
   }
 
@@ -877,6 +895,7 @@ export class DaemonRpcClient {
         this.#missedEvents = false
         this.#setState("online")
         this.#startKeepalive()
+        this.#notifySubscribers()
       }
       ws.onmessage = (event) => {
         if (this.#generation !== gen) {
@@ -931,19 +950,13 @@ export class DaemonRpcClient {
     if (verdict === "gap") {
       this.#missedEvents = true
       this.#setState(this.#state)
+      this.#notifySubscribers()
     }
     this.#lastSeq = envelope.seq
     this.#onEnvelope?.(envelope)
     if (!this.#eventListeners.size) return
     const event = StoreDomainEventSchema.safeParse(envelope)
-    if (event.success)
-      for (const listener of this.#eventListeners) {
-        try {
-          listener(event.data)
-        } catch (error) {
-          console.error("Plugin event listener failed", error)
-        }
-      }
+    if (event.success) this.#notifySubscribers(event.data)
   }
 
   #startKeepalive(): void {

@@ -1,6 +1,6 @@
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
-import type { HostContext, HostPluginInfo, Logger } from "@heph/kernel"
+import type { HostContext, HostPluginInfo } from "@heph/kernel"
 import {
   defaultProfilesDir,
   initialPluginHealth,
@@ -51,13 +51,11 @@ export function registerPluginManagement(
   ctx: HostContext,
   opts: Pick<
     StartDaemonOptions,
-    "homeDir" | "profile" | "profilesDir" | "onRestart" | "fetchImpl"
+    "homeDir" | "profile" | "profilesDir" | "fetchImpl"
   >,
-  logger: Logger,
   hub: WsHub,
-  daemonInstanceId: string,
 ) {
-  const { profile, homeDir, onRestart } = opts
+  const { profile, homeDir } = opts
   const manager = new PluginManager({
     homeDir,
     profilesDir: opts.profilesDir ?? defaultProfilesDir(),
@@ -251,29 +249,5 @@ export function registerPluginManagement(
     method: "plugin.remove",
     handler: async (params) =>
       changed(manager.remove(z.object({ id }).parse(params).id, profile)),
-  })
-  let restarting = false
-  ctx.rpc.register({
-    method: "daemon.restart",
-    handler: async () => {
-      if (!onRestart)
-        return {
-          ok: false,
-          restarting: false,
-          reason: "manual_restart_required",
-        }
-      if (!restarting) {
-        restarting = true
-        setTimeout(() => {
-          void Promise.resolve()
-            .then(onRestart)
-            .catch((error) => {
-              restarting = false
-              logger("Daemon restart failed", error)
-            })
-        }, 50)
-      }
-      return { ok: true, restarting: true, pid: process.pid, daemonInstanceId }
-    },
   })
 }

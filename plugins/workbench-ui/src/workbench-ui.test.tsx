@@ -5684,6 +5684,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
         threadId: "th_1",
         agentProfileId: "ag_ro",
         hydrate: true,
+        reportProbeError: true,
       })
     })
     fireEvent.click(screen.getByTestId("composer-options-trigger"))

@@ -41,3 +41,38 @@ export async function inspectExecution(
   })) as MessageDelivery[]
   return reconcileExecution(attempt, [], deliveries)
 }
+
+/** Coalesce events in the same dispatch and read only committed thread state. */
+export function watchExecutions(
+  ctx: HephHostContext,
+  inspectThread: (threadId: string) => Promise<void>,
+  recover: () => Promise<void>,
+  report: (error: unknown) => void,
+) {
+  const changed = new Set<string>()
+  let pending: NodeJS.Immediate | undefined
+  const unsubscribe = ctx.subscribeExecutionChanges?.((threadId) => {
+    changed.add(threadId)
+    pending ??= setImmediate(() => {
+      pending = undefined
+      const threads = [...changed]
+      changed.clear()
+      for (const id of threads) void inspectThread(id).catch(report)
+    })
+  })
+  let recovering = false
+  const sweep = setInterval(() => {
+    if (recovering) return
+    recovering = true
+    void recover()
+      .catch(report)
+      .finally(() => {
+        recovering = false
+      })
+  }, 60_000)
+  return () => {
+    unsubscribe?.()
+    clearImmediate(pending)
+    clearInterval(sweep)
+  }
+}

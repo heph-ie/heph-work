@@ -296,11 +296,16 @@ export async function loadClientPlugins(
                 },
               },
               events: {
-                subscribe: (listener) =>
+                subscribe: (listener, onResync) =>
                   own(() =>
-                    client.subscribeEvents((event) => {
-                      if (active()) listener(event)
-                    }),
+                    client.subscribeEvents(
+                      (event) => {
+                        if (active()) listener(event)
+                      },
+                      () => {
+                        if (active()) onResync?.()
+                      },
+                    ),
                   ),
               },
               actions: {

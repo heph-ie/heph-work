@@ -80,6 +80,7 @@ import {
   resolveSuggestion,
 } from "./memory-commands.js"
 import { assertReplay, fingerprint } from "./request-fingerprint.js"
+import { trackResourceChanges } from "./resource-changes.js"
 import { applySessionCommand } from "./session-commands.js"
 import { applyTurnCommand } from "./turn-commands.js"
 
@@ -929,6 +930,7 @@ export class Orchestrator {
   private readonly pool?: EffectWorkerPool
   private readonly effectHandler?: EffectHandler
   private pending: ApplyOutcome[] | undefined
+  private readonly drainResourceChanges
   private readonly streams = new Map<string, PendingTurnStream>()
   private readonly stagedStreams = new Set<PendingTurnStream>()
 
@@ -969,6 +971,7 @@ export class Orchestrator {
     db.exec(`CREATE TEMP TABLE IF NOT EXISTS runtime_holds (
       id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload TEXT NOT NULL
     )`)
+    this.drainResourceChanges = trackResourceChanges(db)
     this.cache = new StatementCache(db)
     this.hub = hub
     this.pool = options.workerPool
@@ -1176,6 +1179,14 @@ export class Orchestrator {
     let result: T
     try {
       result = run()
+      for (const change of this.drainResourceChanges()) {
+        const { type, workspaceId, entityId } = change
+        pending.push({
+          value: undefined,
+          events: [this.event(type, workspaceId, { entityId })],
+          effects: [],
+        })
+      }
       this.db.exec("COMMIT")
       for (const stream of this.stagedStreams) stream.clear()
     } catch (error) {

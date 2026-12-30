@@ -1381,10 +1381,10 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   }
 
   // Explicit choices must be acknowledged before the pool publishes a handle.
-  async applyExecutionConfig({
-    model,
-    configOptions,
-  }: ExecutionConfig): Promise<void> {
+  async applyExecutionConfig(
+    { model, configOptions }: ExecutionConfig,
+    alignPolicyMode: () => Promise<void>,
+  ): Promise<void> {
     const modelOption = this.sessionMeta.configOptions.find(
       (opt) => opt.category === "model" || opt.id === "model",
     )
@@ -1419,7 +1419,9 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         throw new Error(`Unsupported ACP model: ${model}`)
       }
     }
-    // Model selection can replace both the options and their allowed values.
+    // Model selection may replace the mode catalog. Align permissions before
+    // validating reasoning options against the final live catalog.
+    await alignPolicyMode()
     for (const [configId, value] of Object.entries(configOptions ?? {})) {
       const option = this.sessionMeta.configOptions.find(
         (opt) => opt.id === configId,

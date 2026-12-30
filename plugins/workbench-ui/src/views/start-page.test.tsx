@@ -603,3 +603,30 @@ it("excludes managed Bot Homes from the project switcher", () => {
   expect(screen.getByText("beta")).toBeTruthy()
   expect(screen.queryByText("Private home")).toBeNull()
 })
+
+it("shows an options probe failure, then clears it after an explicit retry", async () => {
+  let attempts = 0
+  const { call } = mount((method) => {
+    if (method === "acp.describeOptions") {
+      attempts += 1
+      return Promise.resolve(
+        attempts === 1
+          ? {
+              available: false,
+              error: "ACP options probe timed out",
+              configOptions: [],
+            }
+          : { available: true, configOptions: [] },
+      )
+    }
+  })
+  expect(await screen.findByText(/ACP options probe timed out/)).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "acp.describeOptions",
+      expect.objectContaining({ retryProbe: true }),
+    ),
+  )
+  expect(screen.queryByText(/ACP options probe timed out/)).toBeNull()
+})

@@ -286,6 +286,8 @@ export type GeneratedText =
   | { kind: "change-request"; title: string; body: string }
 
 export interface HephHostContext {
+  /** Thread invalidations for trusted execution plugins only. */
+  subscribeExecutionChanges?(listener: (threadId: string) => void): () => void
   /** Only supplied to the bundled Git plugin. */
   textGeneration?: {
     generate(input: TextGenerationRequest): Promise<GeneratedText>

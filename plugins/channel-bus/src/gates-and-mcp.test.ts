@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import {
   type AcpSessionHandle,
   type OpenSessionOptions,
+  type OwnedSessionHandle,
   SessionPool,
 } from "@core/acp-runtime"
 import { PathWriteLock } from "@core/worktree"
@@ -126,7 +127,7 @@ function makeFakeAcp(store: HephStore) {
     failNextPrompt(agentName) {
       failNext.add(agentName)
     },
-    async openSession(opts: OpenSessionOptions): Promise<AcpSessionHandle> {
+    async openSession(opts: OpenSessionOptions): Promise<OwnedSessionHandle> {
       const agent = opts.agentProfileId
         ? store.agents.get(opts.agentProfileId)
         : undefined
@@ -139,6 +140,7 @@ function makeFakeAcp(store: HephStore) {
       openedOpts.push(opts)
       nameByHandle.set(`handle_${nextId}`, agentName)
       const handle: AcpSessionHandle = {
+        kind: "owned",
         handleId: `handle_${nextId}`,
         providerId: opts.providerId,
         acpSessionId: `acp_${nextId}`,

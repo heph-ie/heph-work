@@ -365,6 +365,17 @@ describe("Unified Logical Fork engine", () => {
       await Promise.all([prompt, fork])
     }
     expect(sourceCurrent).toHaveBeenCalled()
+    const reference = await fork
+    expect(parent.kind).toBe("owned")
+    expect(reference.kind).toBe("fork_reference")
+    await expect(
+      svc.pool.sendPrompt(reference.handleId, { blocks: [] }),
+    ).rejects.toThrow(/fork reference/)
+    await expect(
+      svc.pool.forkSession(reference.handleId, { cwd: rig.rootPath }),
+    ).rejects.toThrow(/fork reference/)
+    await svc.pool.close(reference.handleId)
+    expect(svc.pool.getHandle(parent.handleId)).toBe(parent)
   })
 
   it("discards a native fork when the source advances during the operation", async () => {

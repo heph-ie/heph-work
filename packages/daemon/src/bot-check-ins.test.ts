@@ -98,6 +98,25 @@ function fixture() {
   }
 }
 
+it("expires stale suggestions once on the scheduled maintenance tick", () => {
+  const { store, bot } = fixture()
+  const item = store.botSuggestions.create({
+    agentProfileId: bot.id,
+    title: "Check tests",
+    why: "Tests failed",
+    ask: "Investigate failures",
+  })
+  const changes: string[] = []
+  store.events.subscribe((event) => {
+    if (event.type === "bot_suggestion.upserted")
+      changes.push(event.payload.botSuggestion.id)
+  })
+  vi.setSystemTime(Date.now() + 73 * 3_600_000)
+  vi.advanceTimersByTime(2 * minute)
+  expect(store.botSuggestions.get(item.id)?.status).toBe("expired")
+  expect(changes).toEqual([item.id])
+})
+
 it("uses no home, transport, or model when disabled, quiet, not due or signal-free", () => {
   const { scheduler, store, bot, project, state, dispatch, openHome } =
     fixture()
