@@ -16,9 +16,7 @@ interface Selection extends Target {
   paths?: string[]
 }
 
-export { requireGitRoot as requireRoot }
-
-function validRelativePath(path: string) {
+export function validRelativePath(path: string) {
   const parts = path.split("/")
   return !(
     win32.isAbsolute(path) ||
@@ -30,7 +28,7 @@ function validRelativePath(path: string) {
   )
 }
 
-async function validPath(dir: string, path: string) {
+export async function validPath(dir: string, path: string) {
   if (!validRelativePath(path)) return false
   let parent = dir
   for (const part of path.split("/").slice(0, -1)) {
@@ -83,17 +81,21 @@ export interface DiscardReview {
 
 export async function discardVersions(dir: string, paths: string[] = []) {
   const root = await lstat(dir, { bigint: true })
-  const { stdout } = await runGit(dir, [
-    "--no-optional-locks",
-    "--literal-pathspecs",
-    "status",
-    "--porcelain=v2",
-    "--no-renames",
-    "-uall",
-    "-z",
-    "--",
-    ...paths,
-  ])
+  const { stdout } = await runGit(
+    dir,
+    [
+      "--no-optional-locks",
+      "--literal-pathspecs",
+      "status",
+      "--porcelain=v2",
+      "--no-renames",
+      "-uall",
+      "-z",
+      "--",
+      ...paths,
+    ],
+    { rawMachineOutput: true },
+  )
   // With renames disabled each record includes one path, XY status, modes
   // and the index object ID. Keep the live index read-only during review.
   const rows = stdout.split("\0").filter((row) => !row.startsWith("# "))
@@ -190,49 +192,45 @@ export async function head(dir: string) {
 export async function commit({
   worktreePath: dir,
   message,
-  stageAll,
-}: Target & { message: string; stageAll?: boolean }) {
+  mode,
+  expectedSnapshot,
+}: Target & {
+  message: string
+  mode: "staged" | "tracked"
+  expectedSnapshot: string
+}) {
   if (!message.trim()) throw new Error("Commit message required")
-  await requireGitRoot(dir)
-  const branch = await currentBranch(dir)
-  if (stageAll) await stage({ worktreePath: dir })
-  await runGit(dir, ["commit", "-m", message.trim()])
-  return {
-    branch,
-    sha: await head(dir),
-    summary: (await runGit(dir, ["log", "-1", "--format=%s"])).stdout.trim(),
-  }
-}
+  const status = await getGitStatus(dir)
+  if (status.snapshotFingerprint !== expectedSnapshot)
+    return {
+      ok: false,
+      code: "STALE_REVIEW",
+      message: "The snapshot changed. Refresh before committing.",
+    } as const
+  if (status.conflicts.length)
+    throw new Error("Resolve merge conflicts before committing")
+  if (mode === "tracked" && status.staged.length)
+    throw new Error("Commit staged changes first")
+  if (!(mode === "tracked" ? status.unstaged : status.staged).length)
+    throw new Error("No selected changes to commit")
 
-export async function push({
-  worktreePath: dir,
-  setUpstream,
-}: Target & { setUpstream?: boolean }) {
-  await requireGitRoot(dir)
-  let branch = "",
-    remote: string | undefined
-  try {
-    branch = await currentBranch(dir)
-    remote = setUpstream
-      ? "origin"
-      : (
-          await runGit(dir, [
-            "for-each-ref",
-            "--format=%(push:remotename)",
-            `refs/heads/${branch}`,
-          ])
-        ).stdout.trim() || undefined
-    await runGit(
-      dir,
-      [
-        "push",
-        ...(setUpstream ? ["-u", "origin", `refs/heads/${branch}`] : []),
-      ],
-      { env: { GIT_TERMINAL_PROMPT: "0" } },
-    )
-    return { ok: true, branch, remote }
-  } catch (err) {
-    return { ok: false, branch, remote, error: String(err) }
+  // Git prepares the tracked-only update under its native index lock.
+  // Passing the message on stdin keeps drafts out of process listings.
+  await runGit(
+    dir,
+    ["commit", ...(mode === "tracked" ? ["-a"] : []), "-F", "-"],
+    {
+      stdin: message.trim(),
+    },
+  )
+  const sha = await head(dir)
+  return {
+    ok: true as const,
+    branch: status.branch,
+    sha,
+    summary: (
+      await runGit(dir, ["log", "-1", "--format=%s", sha, "--"])
+    ).stdout.trim(),
   }
 }
 

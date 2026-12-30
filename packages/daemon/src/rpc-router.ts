@@ -1,4 +1,5 @@
 import {
+  GitTransportError,
   type Logger,
   RpcInvalidParamsError,
   RpcMethodNotFoundError,
@@ -78,6 +79,16 @@ export class RpcRouter {
         return RpcResponseSchema.parse({
           id,
           error: { code: ERROR_METHOD_NOT_FOUND, message: error.message },
+        })
+      }
+      if (error instanceof GitTransportError) {
+        return RpcResponseSchema.parse({
+          id,
+          error: {
+            code: ERROR_INTERNAL,
+            message: error.code,
+            data: { code: error.code },
+          },
         })
       }
       this.logger(`rpc method "${method}" failed`, error)

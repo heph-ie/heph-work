@@ -15,12 +15,13 @@ import {
   isPureTheme,
   type PluginEntry,
   readNativeManifest,
+  rootContext,
 } from "@heph/kernel"
 import {
   openVerifiedRegularFile,
   resolveContainedPath,
 } from "@heph/node-kit/fs"
-import type { HephHostPlugin } from "@heph/plugin-sdk/host"
+import type { HephHostContext, HephHostPlugin } from "@heph/plugin-sdk/host"
 import type { HephPluginManifest } from "@heph/plugin-sdk/schema"
 import type { Component, Context } from "cordis"
 import mime from "mime-types"
@@ -317,11 +318,30 @@ export async function resolvePluginComponent(
     additionalRpcMethods: persistenceMethods(manifest, root, workspaceDir),
     hasClient: Boolean(client),
   }
+  const trustedGitDiff =
+    pluginId === "heph.git-diff" &&
+    existsSync(workspaceDir) &&
+    root === path.join(realpathSync(workspaceDir), "git-diff")
   const plugin = host as HephHostPlugin | undefined
   const apply = async (ctx: Context, config: unknown) => {
     registerClient?.(ctx)
     if (!plugin) return
     const sandbox = createSandboxedHostContext(ctx as HostContext, options)
+    if (trustedGitDiff) {
+      sandbox.textGeneration = {
+        async generate(input) {
+          const runtime = (
+            rootContext(ctx) as Context & {
+              acp?: { textGeneration?: HephHostContext["textGeneration"] }
+            }
+          ).acp
+          if (!runtime?.textGeneration)
+            throw new Error("ACP drafting unavailable")
+          return runtime.textGeneration.generate(input)
+        },
+      }
+      sandbox.gitTransport = { run: (...args) => ctx.gitTransport.run(...args) }
+    }
     // The SDK has no discovery API. Expose only this optional integration.
     if (options.additionalRpcMethods?.has("todos.create")) {
       Object.assign(sandbox.rpc, {

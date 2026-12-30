@@ -37,7 +37,16 @@ async function fixture() {
   register({
     locks,
     agentTools: { register: vi.fn() },
+    http: { register: vi.fn() },
     rpc: {
+      async dispatch(
+        method: string,
+        { worktreePath }: { worktreePath: string },
+      ) {
+        if (method === "workspace.resolveRoot")
+          return { workspaceId: "ws", rootPath: worktreePath }
+        throw new Error(method)
+      },
       register(spec: RpcMethodSpec) {
         methods.set(spec.method, spec)
       },
@@ -60,7 +69,7 @@ async function fixture() {
 it("rejects a stale reviewed SHA under both canonical locks without changing HEAD", async () => {
   const { main, child, sha, sourceSha, locks, merge } = await fixture()
   const base = await sha(main)
-  const acquire = vi.spyOn(locks, "acquire")
+  const acquire = vi.spyOn(locks, "withWriteLocks")
   expect(await merge(base)).toMatchObject({
     ok: false,
     phase: "stale_source",
@@ -68,7 +77,11 @@ it("rejects a stale reviewed SHA under both canonical locks without changing HEA
     conflicts: [],
   })
   expect(await sha(main)).toBe(base)
-  expect(acquire.mock.calls.map(([dir]) => dir)).toEqual([child, main])
+  expect(acquire.mock.calls[0][0].slice().sort()).toEqual([
+    child,
+    main,
+    join(main, ".git"),
+  ])
 })
 
 it("integrates the pinned commit even when the source advances and checkout restoration fails", async () => {
@@ -96,11 +109,15 @@ it("rejects a source advanced by a queued writer even without an explicit SHA", 
   const { main, child, sha, locks, merge, runGit } = await fixture()
   const base = await sha(main)
   const release = await locks.acquire(child, "writer")
-  const acquire = vi.spyOn(locks, "acquire")
+  const acquire = vi.spyOn(locks, "withWriteLocks")
   const pending = merge()
   try {
     await vi.waitFor(() =>
-      expect(acquire).toHaveBeenCalledWith(child, "worktree.merge"),
+      expect(acquire).toHaveBeenCalledWith(
+        expect.arrayContaining([child]),
+        "worktree.merge",
+        expect.any(Function),
+      ),
     )
     await runGit(child, ["commit", "--allow-empty", "-m", "late"])
   } finally {
@@ -157,11 +174,15 @@ it.each(["source", "target"])(
       await fixture()
     const targetSha = await sha(main)
     const release = await locks.acquire(main, "writer")
-    const acquire = vi.spyOn(locks, "acquire")
+    const acquire = vi.spyOn(locks, "withWriteLocks")
     const pending = merge(sourceSha, "main", targetSha)
     try {
       await vi.waitFor(() =>
-        expect(acquire).toHaveBeenCalledWith(main, "worktree.merge"),
+        expect(acquire).toHaveBeenCalledWith(
+          expect.arrayContaining([main]),
+          "worktree.merge",
+          expect.any(Function),
+        ),
       )
       expect(locks.describe(child)).toBe("worktree.merge")
       await runGit(side === "source" ? child : main, [

@@ -3,6 +3,11 @@ import type { Duplex } from "node:stream"
 import type {
   AgentToolSpec,
   ClientPluginEntry,
+  GitCredentialMatch,
+  GitCredentialProvider,
+  GitCredentialRegistry,
+  GitCredentialRequest,
+  GitTransport,
   HttpRouteResponse,
   PluginStorage,
   RegisteredAgentTool,
@@ -411,6 +416,68 @@ export class AgentToolRegistryService extends Service {
   }
 }
 
+export class GitCredentialRegistryService
+  extends Service
+  implements GitCredentialRegistry
+{
+  private readonly providers = new Map<string, GitCredentialProvider>()
+
+  constructor(ctx: Context) {
+    super(ctx, "gitCredentials")
+  }
+
+  register(provider: GitCredentialProvider): void {
+    const { id } = provider
+    if (!id?.trim() || this.providers.has(id))
+      throw new Error("Invalid or duplicate Git credential provider")
+    this.ctx.effect(() => {
+      this.providers.set(id, provider)
+      return () => {
+        this.providers.delete(id)
+      }
+    }, `gitCredentials.register(${id})`)
+  }
+
+  /** Host only. Never read a secret until account selection is unambiguous. */
+  async resolve(request: GitCredentialRequest): Promise<GitCredentialMatch> {
+    let match: GitCredentialMatch = { kind: "none" }
+    for (const provider of this.providers.values()) {
+      request.signal.throwIfAborted()
+      try {
+        const result = await provider.resolve(Object.freeze({ ...request }))
+        if (result.kind === "none") continue
+        if (result.kind === "error") {
+          const code = result.code
+          // A JavaScript plugin can return arbitrary text despite the SDK type.
+          switch (code) {
+            case "ACCOUNT_MISSING":
+            case "ACCOUNT_AMBIGUOUS":
+            case "AUTH_INVALID":
+              return { kind: "error", code }
+            default:
+              return { kind: "error", code: "SECRET_UNAVAILABLE" }
+          }
+        }
+        if (result.kind !== "matched")
+          return { kind: "error", code: "SECRET_UNAVAILABLE" }
+        const { lease } = result
+        if (!lease) return { kind: "error", code: "SECRET_UNAVAILABLE" }
+        if (request.accountId && request.accountId !== lease.accountId)
+          return { kind: "error", code: "ACCOUNT_MISSING" }
+        if (match.kind === "matched")
+          return { kind: "error", code: "ACCOUNT_AMBIGUOUS" }
+        match = { kind: "matched", lease }
+      } catch {
+        // A provider exception can contain secret material.
+        request.signal.throwIfAborted()
+        return { kind: "error", code: "SECRET_UNAVAILABLE" }
+      }
+    }
+    request.signal.throwIfAborted()
+    return match
+  }
+}
+
 export interface McpServerSpec {
   id: string
   command: string
@@ -634,6 +701,8 @@ declare module "cordis" {
   interface Context {
     readonly pluginId?: string
     agentTools: AgentToolRegistryService
+    gitCredentials: GitCredentialRegistryService
+    gitTransport: GitTransport
     readonly storage: PluginStorage
     reportHealth(update: Partial<PluginRuntimeHealth>): void
     locks: PathWriteLock

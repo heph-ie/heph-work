@@ -24,7 +24,6 @@ import {
   isRecord,
   negotiateCapabilities,
   newHandleId,
-  probeTransientAcpSession,
   selectPolicyModePatch,
   spawnAcpConnection,
 } from "./acp-client.js"
@@ -37,6 +36,7 @@ import type {
   SendPromptOptions,
 } from "./contract.js"
 import { extraBinaryDirs, resolvePreset } from "./presets.js"
+import { probeTransientAcpSession } from "./transient-session.js"
 
 const PROBE_FAILURE_BACKOFF_MS = 30_000
 

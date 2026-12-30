@@ -62,6 +62,18 @@ it("accepts the import permission for host plugins", () => {
   const value = { ...plugin, kind: "host", host, permissions: ["import"] }
   expect(manifest.parse(value)).toEqual(value)
 })
+it("accepts registration-only Git credential providers", () => {
+  const value = {
+    ...plugin,
+    kind: "host",
+    host,
+    permissions: ["gitCredentials"],
+  }
+  expect(manifest.parse(value)).toEqual(value)
+  expectTypeOf<
+    keyof HephHostContext["gitCredentials"]
+  >().toEqualTypeOf<"register">()
+})
 it("exposes plain JSON schemas and host-stamped agent tools", () => {
   const value = { ...plugin, kind: "host", host, permissions: ["agentTools"] }
   expect(manifest.parse(value)).toEqual(value)

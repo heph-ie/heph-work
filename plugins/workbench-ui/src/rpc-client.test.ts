@@ -605,7 +605,12 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
   const worktreePath = "/project"
   const paths = ["notes.md"]
   const files = [{ path: "notes.md", reviewToken: "reviewed" }]
-  const commit = { worktreePath, message: "Update notes", stageAll: true }
+  const commit = {
+    worktreePath,
+    message: "Update notes",
+    mode: "staged" as const,
+    expectedSnapshot: "snapshot",
+  }
   const push = { worktreePath, setUpstream: true }
   const merge = { worktreePath, targetBranch: "main", squash: true }
   const revert = { worktreePath, checkpointId: "cp" }

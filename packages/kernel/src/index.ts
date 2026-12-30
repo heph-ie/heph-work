@@ -1,4 +1,5 @@
 export * from "./context.js"
+export * from "./git-transport.js"
 export * from "./native-manifest.js"
 export * from "./patch-loader.js"
 export * from "./plugin-manager.js"

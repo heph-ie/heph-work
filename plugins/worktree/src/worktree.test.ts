@@ -157,6 +157,10 @@ async function setup(config = {}): Promise<Harness> {
   await built.ctx.plugin(WorktreePlugin, config)
   await built.ctx.start()
   built.managerHolder.manager = built.ctx.worktree.manager
+  built.ctx.rpc.register({
+    method: "workspace.resolveRoot",
+    handler: () => ({ rootPath: repo }),
+  })
   return {
     root,
     repo,
@@ -176,6 +180,36 @@ afterEach(() => {
 })
 
 describe("@core/worktree", () => {
+  it("holds the common Git directory during linked checkout creation and removal", async () => {
+    const h = await setup()
+    const { locks, rpc, worktree } = h.ctx
+    const common = path.join(h.repo, ".git")
+    const observed: Array<string | undefined> = []
+    rpc.register({
+      method: "settings.get",
+      handler: () => {
+        observed.push(locks.describe(common))
+        return {}
+      },
+    })
+    const child = await worktree.createForThread({ ...h, repoPath: h.repo })
+    expect(observed).toContain(h.threadId)
+    expect(locks.isLocked(common)).toBe(false)
+    rpc.register({
+      method: "pty.list",
+      handler: () => {
+        observed.push(locks.describe(common))
+        return []
+      },
+    })
+    await worktree.removeWorktree(child.id)
+    expect(observed).toContain(child.id)
+    expect(locks.isLocked(common)).toBe(false)
+    await expect(worktree.getWorktreeStatus(child.id)).rejects.toThrow(
+      /not found/,
+    )
+  })
+
   it("publishes a new thread only with its prepared checkout and source policy", async () => {
     const { ctx, repo, baseSha, threadId, workspaceId } = await setup()
     const { store, rpc } = ctx
@@ -1077,6 +1111,13 @@ describe("@core/worktree", () => {
     expect(h.ctx.rpc.has("worktree.status")).toBe(true)
     expect(h.ctx.rpc.has("worktree.remove")).toBe(true)
 
+    await expect(
+      h.ctx.rpc.dispatch("worktree.create", {
+        workspaceId: h.workspaceId,
+        repoPath: h.root,
+        threadId: h.threadId,
+      }),
+    ).rejects.toThrow("Git root does not match workspace scope")
     // worktree.create defaults baseRef to HEAD.
     const wt = (await h.ctx.rpc.dispatch("worktree.create", {
       workspaceId: h.workspaceId,
@@ -1097,6 +1138,11 @@ describe("@core/worktree", () => {
       isGit: boolean
     }
     expect(cleanStatus).toEqual({
+      headSha: h.baseSha,
+      unborn: false,
+      detached: false,
+      conflicts: [],
+      snapshotFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
       clean: true,
       upstream: null,
       ahead: 0,

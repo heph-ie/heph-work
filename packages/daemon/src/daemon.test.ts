@@ -18,6 +18,7 @@ import path from "node:path"
 import { PassThrough, Readable } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { defaultProfilesDir, type HostContext, rootContext } from "@heph/kernel"
+import { runGit } from "@heph/node-kit/git"
 import {
   AutomationRunSchema,
   AutomationSchema,
@@ -1405,6 +1406,76 @@ describe("bundled profile assembly", () => {
     })
   }
 
+  it("authenticates Git snapshots and watcher upgrades and confines Git RPCs", async () => {
+    const daemon = await startBundled("web")
+    const root = tmpDir("git-workspace-")
+    await runGit(root, ["init", "-b", "main"])
+    const scope = createGraph(daemon.store, root)
+    const bytes = Buffer.from(
+      "47494638396101000100800000000000ffffff2c000000000100010000020144003b",
+      "hex",
+    )
+    writeFileSync(path.join(root, "sample.gif"), bytes)
+    const snapshot = (await rpc(daemon, "worktree.diff", {
+      ...scope,
+      kind: "untracked",
+    })) as { images: { handle: string }[] }
+    const url = `${daemon.url}/api/git-image?side=after&handle=${snapshot.images[0].handle}`
+    expect((await fetch(url)).status).toBe(401)
+    const headers = { authorization: `Bearer ${daemon.token}` }
+    const image = await fetch(url, { headers })
+    expect(image.headers.get("content-type")).toBe("image/gif")
+    expect(Buffer.from(await image.arrayBuffer())).toEqual(bytes)
+    const wsUrl = `${daemon.url}/api/git/watch?workspaceId=${scope.workspaceId}`
+    expect((await rawUpgrade(wsUrl)).status).toBe(401)
+    const ws = new WebSocket(wsUrl, { headers })
+    try {
+      const [event] = await once(ws, "message")
+      expect(JSON.parse(String(event))).toMatchObject({
+        type: "git.ready",
+        workspaceId: scope.workspaceId,
+      })
+    } finally {
+      ws.terminate()
+    }
+    const elsewhere = tmpDir("unregistered-")
+    await runGit(elsewhere, ["init"])
+    for (const method of ["diff", "stage", "log", "stashList", "fetch"]) {
+      const call = await rpcCall(daemon, `worktree.${method}`, {
+        ...scope,
+        worktreePath: elsewhere,
+      })
+      expect(call.error?.message).toContain("Git root does not match")
+    }
+    expect(
+      (
+        await rpcCall(daemon, "worktree.diff", {
+          worktreePath: elsewhere,
+          baseRef: "HEAD",
+        })
+      ).error,
+    ).toBeDefined()
+    writeFileSync(path.join(root, "hello.txt"), "Hello world")
+    await rpc(daemon, "worktree.stage", { ...scope, paths: ["hello.txt"] })
+    daemon.ctx.gitCredentials.register({
+      id: "missing",
+      resolve: async () => ({ kind: "error", code: "SECRET_UNAVAILABLE" }),
+    })
+    const clone = await rpcCall(daemon, "worktree.clone", {
+      url: "https://example.invalid/team/repo.git",
+      destination: path.join(root, "clone"),
+      workspaceName: "test",
+    })
+    expect(clone.error).toMatchObject({ data: { code: "SECRET_UNAVAILABLE" } })
+    const disabled = await rpcCall(daemon, "worktree.generateCommitMessage", {
+      ...scope,
+      requestId: "draft",
+    })
+    expect(disabled.error?.message).toContain(
+      "Verified drafting preset unavailable",
+    )
+  })
+
   it("settles interrupted SQLite claims without replaying their prompts on boot", async () => {
     const dbPath = path.join(tmpDir("launch-recovery-"), "store.db")
     const seed = openStore(dbPath)
@@ -1626,6 +1697,11 @@ describe("bundled profile assembly", () => {
       for (const method of [
         "worktree.create",
         "worktree.status",
+        "worktree.clone",
+        "worktree.branches",
+        "worktree.checkout",
+        "worktree.createBranch",
+        "worktree.remotes",
         "worktree.remove",
         "worktree.revertCheckpoint",
       ]) {
@@ -1641,6 +1717,17 @@ describe("bundled profile assembly", () => {
         "worktree.commit",
         "worktree.push",
         "worktree.merge",
+        "worktree.mergeBranch",
+        "worktree.fetch",
+        "worktree.pull",
+        "worktree.stash",
+        "worktree.stashList",
+        "worktree.unstash",
+        "worktree.log",
+        "worktree.commitDiff",
+        "worktree.generateCommitMessage",
+        "worktree.generateChangeRequestText",
+        "worktree.cancelGeneration",
       ]) {
         expect(daemon.ctx.rpc.has(method), method).toBe(withUi)
         if (!withUi)
@@ -1843,6 +1930,53 @@ describe("bundled profile assembly", () => {
 })
 
 describe("daemon plugin management", () => {
+  it.each([true, false])(
+    "restricts Git execution to the bundled path (bundled=%s)",
+    async (bundled) => {
+      const homeDir = tmpDir("plugin-home-")
+      const pluginsDir = tmpDir("bundled-")
+      const id = "heph.git-diff"
+      const dir = pluginFixture(
+        path.join(
+          bundled ? pluginsDir : path.join(homeDir, "plugins"),
+          "git-diff",
+        ),
+        id,
+      )
+      writeFileSync(
+        path.join(dir, "heph-plugin.json"),
+        JSON.stringify({
+          id,
+          name: id,
+          version: "1.0.0",
+          kind: "host",
+          apiVersion: 1,
+          host: "index.js",
+          permissions: ["rpc", "gitCredentials"],
+        }),
+      )
+      writeFileSync(
+        path.join(dir, "index.js"),
+        `export default function(ctx) {
+          ctx.gitCredentials.register({id:"probe", async resolve(){return {kind:"none"}}})
+          ctx.rpc.register({method:"probe.capabilities",handler:()=>({
+            credentials:Object.keys(ctx.gitCredentials),
+            transport:typeof ctx.gitTransport?.run === "function"
+          })})
+        }`,
+      )
+      const daemon = await startTestDaemon({
+        homeDir,
+        pluginsDir,
+        extraPatches: [writeExtraPatch(id)],
+      })
+      expect(await rpc(daemon, "probe.capabilities", {})).toEqual({
+        credentials: ["register"],
+        transport: bundled,
+      })
+    },
+  )
+
   it.each([
     { bundled: true, permissions: [], allowed: true },
     { bundled: false, permissions: ["agentTools"], allowed: true },
@@ -3105,7 +3239,32 @@ describe("@heph/daemon workspace.resolveRoot & fs.listDirs", () => {
       worktreeId: wt.id,
       baseRef: "branch-point",
     })
-    expect(await rpc(daemon, method, { worktreePath: rootPath })).toBeNull()
+    expect(await rpc(daemon, method, { worktreePath: rootPath })).toEqual({
+      workspaceId,
+      rootPath,
+    })
+    expect(
+      await rpc(daemon, method, { worktreePath: path.join(rootPath, "other") }),
+    ).toBeNull()
+    const agent = daemon.store.agents.listByWorkspace(workspaceId)[0]
+    const session = daemon.store.memberSessions.upsert({
+      threadId,
+      agentProfileId: agent.id,
+    })
+    const turn = daemon.store.turns.start({
+      threadId,
+      memberSessionId: session.id,
+    })
+    expect(await rpc(daemon, method, { workspaceId, threadId })).toMatchObject({
+      activeWriter: true,
+    })
+    expect(await rpc(daemon, method, { worktreePath: wt.path })).toMatchObject({
+      activeWriter: true,
+    })
+    expect(await rpc(daemon, method, { workspaceId })).not.toHaveProperty(
+      "activeWriter",
+    )
+    daemon.store.turns.cancel(turn.id)
     daemon.store.worktrees.remove(wt.id)
     expect(await rpc(daemon, method, { worktreePath: wt.path })).toBeNull()
     expect(await rpc(daemon, method, { workspaceId, threadId })).toEqual({

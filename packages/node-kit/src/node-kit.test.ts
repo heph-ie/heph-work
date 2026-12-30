@@ -214,6 +214,7 @@ it("preserves NUL-delimited rename, copy, conflict and deletion paths", () => {
     upstream: "origin/main",
     ahead: 2,
     behind: 1,
+    conflicts: ["conflict"],
     changedFiles: 4,
     entries: [
       { path: " new\nname", originalPath: "old name" },
@@ -396,4 +397,90 @@ it("rejects a replaced parent directory on a verified prefix read", async () => 
   await expect(
     readVerifiedUtf8Prefix(path("replaced/skill"), 8),
   ).rejects.toThrow()
+})
+
+it("identifies unborn and detached HEAD and tracks content beyond line counts", async () => {
+  await init()
+  expect(await getGitStatus(root)).toMatchObject({
+    headSha: null,
+    unborn: true,
+    detached: false,
+    branch: "main",
+  })
+  await writeFile(path("tracked"), "original\n")
+  await commit()
+  const sha = (await git("rev-parse", "HEAD")).trim()
+  await git("switch", "--detach")
+  expect(await getGitStatus(root)).toMatchObject({
+    headSha: sha,
+    detached: true,
+    unborn: false,
+    conflicts: [],
+  })
+  await writeFile(path("tracked"), "edit one\n")
+  const before = await getGitStatus(root)
+  await writeFile(path("tracked"), "edit two\n")
+  const after = await getGitStatus(root)
+  expect(after.unstaged).toEqual(before.unstaged)
+  expect(after.snapshotFingerprint).not.toBe(before.snapshotFingerprint)
+  expect(await getGitStatus(root)).toEqual(after)
+  await writeFile(path("other"), Buffer.of(0, 1))
+  const binary = await getGitStatus(root)
+  await writeFile(path("other"), Buffer.of(0, 2))
+  expect((await getGitStatus(root)).snapshotFingerprint).not.toBe(
+    binary.snapshotFingerprint,
+  )
+})
+
+it("changes the snapshot for a new index OID even with identical working bytes", async () => {
+  await init()
+  await writeFile(path("a"), "one")
+  await git("add", "a")
+  await writeFile(path("a"), "three")
+  const first = await getGitStatus(root)
+  await writeFile(path("a"), "two")
+  await git("add", "a")
+  await writeFile(path("a"), "three")
+  const second = await getGitStatus(root)
+  expect(second.staged).toEqual(first.staged)
+  expect(second.unstaged).toEqual(first.unstaged)
+  expect(second.snapshotFingerprint).not.toBe(first.snapshotFingerprint)
+})
+
+it("reports unmerged paths even when the working file has been removed", async () => {
+  await init()
+  await writeFile(path("file"), "base")
+  await commit()
+  await git("switch", "-c", "other")
+  await writeFile(path("file"), "other")
+  await commit()
+  await git("switch", "main")
+  await writeFile(path("file"), "main")
+  await commit()
+  await expect(git("merge", "other")).rejects.toThrow()
+  const conflict = await getGitStatus(root)
+  expect(conflict.conflicts).toEqual(["file"])
+  await rm(path("file"))
+  const removed = await getGitStatus(root)
+  expect(removed.conflicts).toEqual(["file"])
+  expect(removed.snapshotFingerprint).not.toBe(conflict.snapshotFingerprint)
+})
+
+it("reads divergence from a linked checkout's own HEAD and upstream", async () => {
+  await init()
+  await writeFile(path("a"), "base")
+  await commit()
+  const linked = path("linked")
+  await git("worktree", "add", "-b", "child", linked, "HEAD")
+  await git("branch", "--set-upstream-to=main", "child")
+  await git("commit", "--allow-empty", "-m", "main")
+  await git("-C", linked, "commit", "--allow-empty", "-m", "child")
+  expect(await getGitStatus(linked)).toMatchObject({
+    headSha: (await git("rev-parse", "child")).trim(),
+    branch: "child",
+    upstream: "main",
+    ahead: 1,
+    behind: 1,
+    dirty: false,
+  })
 })

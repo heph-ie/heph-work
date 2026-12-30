@@ -28,6 +28,11 @@ export interface GitFileChange {
 }
 
 export interface WorktreeGitStatus {
+  headSha: string | null
+  detached: boolean
+  unborn: boolean
+  conflicts: string[]
+  snapshotFingerprint: string
   branch: string
   upstream: string | null
   ahead: number
@@ -47,11 +52,9 @@ export interface WorktreeStatus extends WorktreeGitStatus {
   isGit: boolean
 }
 
-export interface WorktreeCommitResult {
-  branch: string
-  sha: string
-  summary: string
-}
+export type WorktreeCommitResult =
+  | { ok: true; branch: string; sha: string; summary: string }
+  | { ok: false; code: "STALE_REVIEW"; message: string }
 
 export interface WorktreePushResult {
   ok: boolean
@@ -457,7 +460,8 @@ export class DaemonRpcClient {
   worktreeCommit(input: {
     worktreePath: string
     message: string
-    stageAll?: boolean
+    mode: "staged" | "tracked"
+    expectedSnapshot: string
   }): Promise<WorktreeCommitResult> {
     return this.call("worktree.commit", input)
   }

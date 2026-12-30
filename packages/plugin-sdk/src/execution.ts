@@ -14,6 +14,7 @@ export const WorkspaceRootSchema = z.object({
   threadId: z.string().min(1).optional(),
   worktreeId: z.string().min(1).optional(),
   baseRef: z.string().min(1).optional(),
+  activeWriter: z.boolean().optional(),
 })
 
 export async function workspaceRoot(ctx: HephHostContext, workspaceId: string) {

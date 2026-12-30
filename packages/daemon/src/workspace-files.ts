@@ -14,20 +14,64 @@ export function containedPath(root: string, input: string, allowRoot = false) {
   return real
 }
 
+function canonical(root: string) {
+  try {
+    return realpathSync.native(root)
+  } catch {
+    return path.resolve(root)
+  }
+}
+
 export function resolveWorkspaceRoot(
   store: HephStore,
   scope: { workspaceId: string; threadId?: string } | { worktreePath: string },
 ) {
-  // Path-only diff clients may look up an active managed root, never register one.
+  const root = registeredRoot(store, scope)
+  if (!root) return null
+  // A turn may have started before the runtime obtains its writer lease.
+  // Match the actual checkout across all threads, including workspace aliases.
+  const writers = store
+    .sql(`
+    SELECT DISTINCT COALESCE(w.path, NULLIF(t.repo_path, ''), s.root_path) AS cwd
+    FROM turns u JOIN threads t ON t.id = u.thread_id
+    JOIN agent_profiles a ON a.id = u.agent_profile_id
+    JOIN workspaces s ON s.id = t.workspace_id
+    LEFT JOIN worktrees w ON w.id = t.worktree_id
+    WHERE u.status IN ('running', 'waiting_gate')
+      AND a.permission_policy != 'readonly'
+      AND t.permission_policy_ceiling IS NOT 'readonly'
+  `)
+    .all()
+  if (!writers.length) return root
+  const target = canonical(root.rootPath)
+  return writers.some(({ cwd }) => canonical(String(cwd)) === target)
+    ? { ...root, activeWriter: true }
+    : root
+}
+
+function registeredRoot(
+  store: HephStore,
+  scope: { workspaceId: string; threadId?: string } | { worktreePath: string },
+) {
+  // Path-only clients may look up a known checkout, never register one.
   if ("worktreePath" in scope) {
     const worktree = store.worktrees.activeByPath(scope.worktreePath)
-    return worktree
-      ? {
-          workspaceId: worktree.workspaceId,
-          rootPath: worktree.path,
-          worktreeId: worktree.id,
-          baseRef: worktree.baseRef,
-        }
+    if (worktree)
+      return {
+        workspaceId: worktree.workspaceId,
+        rootPath: worktree.path,
+        worktreeId: worktree.id,
+        baseRef: worktree.baseRef,
+      }
+    const workspace = store.workspaces
+      .list()
+      .find(
+        ({ rootPath }) =>
+          rootPath === scope.worktreePath ||
+          canonical(rootPath) === scope.worktreePath,
+      )
+    return workspace
+      ? { workspaceId: workspace.id, rootPath: workspace.rootPath }
       : null
   }
   const { workspaceId, threadId } = scope

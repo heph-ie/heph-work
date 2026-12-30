@@ -1,118 +1,138 @@
 import { realpath } from "node:fs/promises"
-import { resolveGitToplevel } from "@heph/node-kit/git"
-import {
-  defineHostPlugin,
-  type HephHostContext,
-  WorkspaceRootSchema,
-} from "@heph/plugin-sdk/host"
+import { defineHostPlugin, type HephHostContext } from "@heph/plugin-sdk/host"
 import { z } from "zod"
 import { registerAnnotations } from "./annotations-host.js"
-import { getReviewSnapshot } from "./diff.js"
+import { diffOptions, getReviewSnapshot } from "./diff.js"
+import { registerGeneration } from "./generation.js"
 import * as actions from "./git-actions.js"
+import { getGitHistory } from "./git-history.js"
+import { mutateGit, resolveGitScope } from "./git-scope.js"
+import { runSync, syncMethods } from "./git-sync.js"
+import { registerGitWatch } from "./git-watch.js"
+import { registerImageDiff } from "./image-diff.js"
+
+const text = z.string().min(1)
+const relativePath = text.refine(
+  actions.validRelativePath,
+  "Invalid worktree path",
+)
+const selection = z.object({ paths: z.array(relativePath).optional() })
+const discard = z.object({
+  files: z.array(z.object({ path: relativePath, reviewToken: text })).min(1),
+})
+const commit = z.object({
+  message: z.string().trim().min(1),
+  mode: z.enum(["staged", "tracked"]),
+  expectedSnapshot: text,
+})
+const merge = z.object({
+  targetBranch: text.optional(),
+  squash: z.boolean().optional(),
+  expectedSourceSha: text.optional(),
+  expectedTargetSha: text.optional(),
+})
 
 export default defineHostPlugin((ctx: HephHostContext) => {
   registerAnnotations(ctx)
-  const target = z.object({ worktreePath: z.string().min(1) })
-  const diffInput = target.extend({
-    workspaceId: z.string().min(1).optional(),
-    threadId: z.string().min(1).optional(),
-    baseRef: z
-      .string()
-      .min(1)
-      .refine((ref) => !ref.startsWith("-"))
+  const images = registerImageDiff(ctx)
+  const disposeGeneration = registerGeneration(ctx)
+  const disposeWatch = registerGitWatch(ctx)
+  const diffInput = diffOptions.extend({
+    baseRef: text
+      .refine((ref) => !ref.startsWith("-") && !ref.includes("\0"))
       .optional(),
   })
-  ctx.rpc.register({
-    method: "worktree.diff",
-    handler: async (raw) => {
-      const { worktreePath, workspaceId, threadId, baseRef } =
-        diffInput.parse(raw)
-      if (threadId && !workspaceId) throw new Error("Missing workspaceId")
-      const top = await resolveGitToplevel(worktreePath)
-      if (baseRef && !workspaceId) return getReviewSnapshot(top, baseRef)
-      const root = WorkspaceRootSchema.nullable().parse(
-        await ctx.rpc.dispatch(
-          "workspace.resolveRoot",
-          workspaceId ? { workspaceId, threadId } : { worktreePath: top },
-        ),
-      )
-      if (workspaceId && (!root || (await realpath(root.rootPath)) !== top))
-        throw new Error("Git root does not match workspace scope")
-      return getReviewSnapshot(top, baseRef ?? root?.baseRef ?? "HEAD")
-    },
-  })
-  const paths = z.array(z.string().min(1))
-  const selection = target.extend({ paths: paths.optional() })
-  const register = <T extends { worktreePath: string }>(
-    method: string,
-    inputSchema: z.ZodType<T>,
-    action: (params: T, lockedRoot: string) => Promise<unknown>,
-  ) => {
+  for (const method of ["diff", "commitDiff"]) {
     ctx.rpc.register({
-      method,
-      handler: async (raw: unknown) => {
-        const params = inputSchema.parse(raw)
-        const dir = await actions
-          .requireRoot(params.worktreePath)
-          .catch((error) => {
-            if (method === "worktree.discard") return null
-            throw error
-          })
-        if (!dir) return actions.staleDiscard
-        return ctx.locks.withWriteLock(dir, method, () => action(params, dir))
+      method: `worktree.${method}`,
+      handler: async (raw) => {
+        const params = diffInput.parse(raw)
+        const root = await resolveGitScope(ctx, raw)
+        if (method === "commitDiff") params.kind = "commit"
+        return getReviewSnapshot(
+          root.rootPath,
+          params.baseRef ?? root.baseRef ?? "HEAD",
+          params,
+          images,
+        )
       },
     })
   }
-  register("worktree.stage", selection, actions.stage)
-  register("worktree.unstage", selection, actions.unstage)
-  register(
-    "worktree.discard",
-    target.extend({
-      files: z
-        .array(
-          z.object({ path: z.string().min(1), reviewToken: z.string().min(1) }),
-        )
-        .min(1),
-    }),
-    actions.discard,
-  )
-  register(
-    "worktree.commit",
-    target.extend({
-      message: z.string().trim().min(1),
-      stageAll: z.boolean().optional(),
-    }),
-    actions.commit,
-  )
-  register(
-    "worktree.push",
-    target.extend({ setUpstream: z.boolean().optional() }),
-    actions.push,
-  )
-  const mergeInput = target.extend({
-    targetBranch: z.string().min(1).optional(),
-    squash: z.boolean().optional(),
-    expectedSourceSha: z.string().min(1).optional(),
-    expectedTargetSha: z.string().min(1).optional(),
+  ctx.rpc.register({
+    method: "worktree.log",
+    handler: async (raw) =>
+      getGitHistory((await resolveGitScope(ctx, raw)).rootPath, raw),
   })
+
+  function register<T extends object>(
+    name: string,
+    schema: z.ZodType<T>,
+    action: (
+      params: T & { worktreePath: string },
+      dir: string,
+    ) => Promise<unknown>,
+  ) {
+    const method = `worktree.${name}`
+    ctx.rpc.register({
+      method,
+      handler: async (raw) => {
+        const params = schema.parse(raw)
+        const root = await resolveGitScope(ctx, raw).catch((error) => {
+          if (name === "discard") return null
+          throw error
+        })
+        if (!root) return actions.staleDiscard
+        const dir = root.rootPath
+        return mutateGit(ctx, method, raw, root, () =>
+          action({ ...params, worktreePath: dir }, dir),
+        )
+      },
+    })
+  }
+  register("stage", selection, actions.stage)
+  register("unstage", selection, actions.unstage)
+  register("discard", discard, actions.discard)
+  register("commit", commit, actions.commit)
+  for (const name of syncMethods) {
+    const method = `worktree.${name}`
+    ctx.rpc.register({
+      method,
+      handler: async (raw) => {
+        const root = await resolveGitScope(ctx, raw)
+        const run = () =>
+          runSync(ctx, name, root.rootPath, root.workspaceId, raw)
+        return name === "stashList"
+          ? run()
+          : mutateGit(ctx, method, raw, root, run)
+      },
+    })
+  }
   const method = "worktree.merge"
   ctx.rpc.register({
     method,
     handler: async (raw) => {
-      const params = mergeInput.parse(raw)
-      const child = await realpath(params.worktreePath)
+      const params = merge.parse(raw)
+      const root = await resolveGitScope(ctx, raw)
+      const child = root.rootPath
       const main = await realpath(await actions.mainWorktree(child))
       const expectedSourceSha =
         params.expectedSourceSha ?? (await actions.head(child))
-      const [first, second] = [child, main].sort()
-      return ctx.locks.withWriteLock(first, method, () =>
-        ctx.locks.withWriteLock(second, method, () =>
+      return mutateGit(
+        ctx,
+        method,
+        raw,
+        root,
+        () =>
           actions.merge(
             { ...params, worktreePath: child, expectedSourceSha },
             main,
           ),
-        ),
+        main,
       )
     },
   })
+  return () => {
+    disposeGeneration()
+    disposeWatch()
+  }
 })

@@ -1,4 +1,6 @@
 import { HostToolsPolicySchema } from "@heph/protocol"
+import { TextGenerationService } from "./text-generation.js"
+import { probeTransientAcpSession } from "./transient-session.js"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.rpc` / `ctx.http` are known on the host context.
 
@@ -10,10 +12,7 @@ import type { HostContext } from "@heph/kernel"
 import { rootContext } from "@heph/kernel"
 import { type Context, Service } from "cordis"
 import { z } from "zod"
-import {
-  getLiveSessionSnapshot,
-  probeTransientAcpSession,
-} from "./acp-client.js"
+import { getLiveSessionSnapshot } from "./acp-client.js"
 import {
   AgentConfigStore,
   type AgentPresetOverride,
@@ -193,6 +192,8 @@ export interface AcpRuntimeConfig extends Partial<PoolTimings> {
   acpConcurrency?: number
   /** Probe timeout for `acp.describeOptions` (defaults to 8000ms). */
   describeTimeoutMs?: number
+  /** Host-verified tool-restricted launchers. Never merged with user agent overrides. */
+  verifiedDraftingPresets?: ResolvedPreset[]
 }
 
 /**
@@ -200,6 +201,7 @@ export interface AcpRuntimeConfig extends Partial<PoolTimings> {
  * production guardrails, backed by `ctx.store`.
  */
 export class AcpRuntimeService extends Service {
+  readonly textGeneration: TextGenerationService
   readonly pool: SessionPool
   readonly forks: ForkEngine
   private readonly homeDir: string | undefined
@@ -225,6 +227,9 @@ export class AcpRuntimeService extends Service {
     super(ctx, "acp")
     this.homeDir = (ctx as HostContext).homeDir
     this.agents = new AgentConfigStore(this.homeDir)
+    this.textGeneration = new TextGenerationService(
+      config.verifiedDraftingPresets,
+    )
     this.defaults = config.presetOverrides ?? {}
     // SessionPool retains this map and looks up each provider at launch.
     this.presetOverrides = new Proxy(
@@ -874,6 +879,7 @@ export class AcpRuntimeService extends Service {
     if (this.disposal) return this.disposal
     this.disposal = Promise.all([
       this.pool.disposeAll(),
+      this.textGeneration.dispose(),
       ...Array.from(this.activeProbes, (close) => close()),
     ]).then(() => {})
     this.describeCache.clear()

@@ -16,4 +16,5 @@ export const HephPluginPermissionSchema = z.enum([
   "desktop.browser.inspect",
   "desktop.browser.control",
   "agentTools",
+  "gitCredentials",
 ])

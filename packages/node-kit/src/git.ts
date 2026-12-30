@@ -13,6 +13,14 @@ import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { promisify } from "node:util"
 
+import { fingerprintStatus, parsePorcelainStatusV2 } from "./git-status.js"
+
+export {
+  type FileChange,
+  type GitStatusEntry,
+  parsePorcelainStatusV2,
+} from "./git-status.js"
+
 export const MAX_GIT_BUFFER_BYTES = 64 * 1024 * 1024
 export const HARD_MAX_GIT_FILE_BYTES = 5 * 1024 * 1024
 export function gitDiagnostic(error: unknown) {
@@ -34,6 +42,7 @@ export class GitError extends Error {
     readonly args: string[],
     readonly stderr: string,
     readonly stdout: string,
+    readonly exitCode?: number,
   ) {
     super(message)
     this.name = "GitError"
@@ -42,9 +51,56 @@ export class GitError extends Error {
 
 export interface GitOptions {
   /** Extra environment (e.g. `GIT_INDEX_FILE`) merged over `process.env`. */
-  env?: Record<string, string>
+  env?: Record<string, string | undefined>
   timeoutMs?: number
+  signal?: AbortSignal
   stdin?: string
+  /** Internal parsing only. Never log raw configuration or remote URLs. */
+  rawMachineOutput?: boolean
+  /** Network operations must not return arbitrary server or helper output. */
+  suppressOutput?: boolean
+}
+
+function sanitizeGitOutput(text: string) {
+  return text
+    .replace(/([\w+.-]{1,16}:\/\/)[^/\s\0]+@/g, "$1[REDACTED]@")
+    .replace(/(https?:\/\/[^\s?#\0]+)[?#][^\s\0]*/gi, "$1[REDACTED]")
+    .replace(
+      /((?:authorization|password|access_token|private-token)\s*[:=])[^\r\n\0]*/gi,
+      "$1[REDACTED]",
+    )
+}
+
+// Never copy arguments, hook output, or an execFile exception into an error.
+// Callers only need a few well-known Git diagnostics to classify failures.
+function diagnostic(stderr: string) {
+  if (!stderr) return ""
+  const missing = "fatal: not a git repository (or any "
+  if (stderr.startsWith(missing))
+    return `${missing}of the parent directories): .git`
+  const known =
+    /not a git repository|already exists|not a working tree|No such file or directory|not possible to fast-forward|non-fast-forward|fetch first|authentication failed|could not read (?:Username|Password)|returned error: (?:401|403)|permission denied|would be overwritten|untracked working tree files|local changes|modified or untracked files|nothing to commit/i
+  return stderr.match(known)?.[0] ?? "Git command failed"
+}
+
+export async function readGitBlob(cwd: string, oid: string): Promise<Buffer> {
+  if (!/^(?:[\da-f]{40}|[\da-f]{64})$/i.test(oid))
+    throw new Error("Invalid blob OID")
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["--no-replace-objects", "cat-file", "blob", oid],
+      {
+        encoding: "buffer",
+        cwd,
+        maxBuffer: HARD_MAX_GIT_FILE_BYTES,
+        timeout: 10_000,
+      },
+    )
+    return stdout
+  } catch {
+    throw new GitError("Cannot read Git blob", ["cat-file"], "", "")
+  }
 }
 
 /**
@@ -60,6 +116,7 @@ export async function runGit(
   try {
     const result = execFileAsync("git", args, {
       cwd,
+      signal: options.signal,
       timeout: options.timeoutMs ?? 120_000,
       maxBuffer: MAX_GIT_BUFFER_BYTES,
       env: { ...process.env, ...options.env, LC_ALL: "C" },
@@ -69,24 +126,55 @@ export async function runGit(
         // Early exit (e.g. an invalid revision) is reported by execFile.
       })
       .end(options.stdin)
-    return await result
+    const { stdout, stderr } = await result
+    if (options.suppressOutput) return { stdout: "", stderr: "" }
+    return {
+      // Never mutate pathnames, blob contents, or NUL-delimited records.
+      stdout:
+        options.rawMachineOutput ||
+        /^(?:rev-parse|cat-file|ls-files|ls-tree|status|diff|log|show|for-each-ref|worktree|branch|--literal-pathspecs|--no-replace-objects)$/.test(
+          args[0],
+        )
+          ? stdout
+          : sanitizeGitOutput(stdout),
+      stderr: sanitizeGitOutput(stderr),
+    }
   } catch (err) {
     const failure = err as NodeJS.ErrnoException & {
       stderr?: string
       stdout?: string
     }
-    const detail = failure.stderr?.trim() || failure.message
+    const detail = diagnostic(failure.stderr ?? "")
+    const command =
+      /^(?:ls-files|commit|rev-parse|cat-file|worktree|diff|checkout|merge|status|branch|switch|reset|restore|add|stash|log)$/.test(
+        args[0],
+      )
+        ? args[0]
+        : ""
+    const safeArgs =
+      command === "rev-parse" && args[1] === "--show-toplevel"
+        ? args.slice(0, 2)
+        : [command]
+    const operation =
+      command === "worktree" && args[1] === "add"
+        ? "worktree add (new checkout)"
+        : command
     throw new GitError(
-      `git ${args.join(" ")} failed: ${detail}`,
-      args,
-      failure.stderr ?? "",
-      failure.stdout ?? "",
+      [operation ? `git ${operation} failed` : "Git failed", detail]
+        .filter(Boolean)
+        .join(": "),
+      safeArgs,
+      detail,
+      failure.stdout ? "[REDACTED]" : "",
+      typeof failure.code === "number" ? failure.code : undefined,
     )
   }
 }
 
 async function discover(cwd: string, flag: string) {
-  const { stdout } = await runGit(cwd, ["rev-parse", flag])
+  const { stdout } = await runGit(cwd, ["rev-parse", flag], {
+    rawMachineOutput: true,
+  })
   return realpath(resolve(cwd, stdout.replace(/\r?\n$/, "")))
 }
 export function resolveGitToplevel(cwd: string) {
@@ -102,21 +190,20 @@ export function resolveGitCommonDir(cwd: string) {
   return discover(cwd, "--git-common-dir")
 }
 
-export interface FileChange {
-  path: string
-  status: string
-  added: number
-  deleted: number
-}
+const readOnly = { rawMachineOutput: true, env: { GIT_OPTIONAL_LOCKS: "0" } }
 
 async function counts(dir: string, cached: boolean) {
-  const { stdout } = await runGit(dir, [
-    "diff",
-    ...(cached ? ["--cached"] : []),
-    "--numstat",
-    "--find-renames",
-    "-z",
-  ])
+  const { stdout } = await runGit(
+    dir,
+    [
+      "diff",
+      ...(cached ? ["--cached"] : []),
+      "--numstat",
+      "--find-renames",
+      "-z",
+    ],
+    readOnly,
+  )
   const map = new Map<string, { added: number; deleted: number }>()
   const rows = stdout.split("\0")
   for (let i = 0; i < rows.length - 1; i++) {
@@ -132,106 +219,50 @@ async function counts(dir: string, cached: boolean) {
   return map
 }
 
-export interface GitStatusEntry {
-  path: string
-  originalPath?: string
-  status: string
-}
-
-export function parsePorcelainStatusV2(output: string) {
-  const entries: GitStatusEntry[] = []
-  const staged: FileChange[] = [],
-    unstaged: FileChange[] = [],
-    untracked: string[] = []
-  let branch = "",
-    upstream: string | null = null,
-    ahead = 0,
-    behind = 0
-  const records = output.split("\0")
-  for (let i = 0; i < records.length; i++) {
-    const row = records[i]
-    if (!row || row.startsWith("! ")) continue
-    if (row.startsWith("# ")) {
-      const [, key, value, minus] = row.split(" ")
-      if (key === "branch.head") branch = value
-      if (key === "branch.upstream") upstream = value
-      if (key === "branch.ab") {
-        ahead = Number(value)
-        behind = Math.abs(Number(minus))
-      }
-      continue
-    }
-    if (row.startsWith("? ")) {
-      untracked.push(row.slice(2))
-      entries.push({ path: row.slice(2), status: "??" })
-      continue
-    }
-    const kind = row[0]
-    const fields = kind === "1" ? 8 : kind === "2" ? 9 : kind === "u" ? 10 : 0
-    if (!fields) throw new Error("Unexpected porcelain record")
-    let start = 0
-    for (let n = 0; n < fields; n++) {
-      start = row.indexOf(" ", start) + 1
-      if (!start) throw new Error("Incomplete porcelain record")
-    }
-    const path = row.slice(start)
-    const status = row.slice(2, 4)
-    const entry: GitStatusEntry = { path, status }
-    if (kind === "2") {
-      entry.originalPath = records[++i]
-      if (!entry.originalPath) throw new Error("Missing original path")
-    }
-    entries.push(entry)
-    if (status[0] !== ".")
-      staged.push({ path, status: status[0], added: 0, deleted: 0 })
-    if (status[1] !== ".")
-      unstaged.push({ path, status: status[1], added: 0, deleted: 0 })
-  }
-  return {
-    branch,
-    upstream,
-    ahead,
-    behind,
-    staged,
-    unstaged,
-    untracked,
-    entries,
-    changedFiles: entries.length,
-    dirty: !!entries.length,
-    clean: !entries.length,
-  }
-}
-export type GitStatus = ReturnType<typeof parsePorcelainStatusV2>
+export type GitStatus = Awaited<ReturnType<typeof getGitStatus>>
 export async function getGitStatus(worktreePath: string) {
   const dir = await requireGitRoot(worktreePath)
   const [{ stdout }, index, work] = await Promise.all([
-    runGit(dir, [
-      "status",
-      "--porcelain=v2",
-      "--branch",
-      "--ahead-behind",
-      "--renames",
-      "-uall",
-      "-z",
-    ]),
+    runGit(
+      dir,
+      [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ahead-behind",
+        "--renames",
+        "-uall",
+        "-z",
+      ],
+      readOnly,
+    ),
     counts(dir, true),
     counts(dir, false),
   ])
   const status = parsePorcelainStatusV2(stdout)
   for (const file of status.staged) Object.assign(file, index.get(file.path))
   for (const file of status.unstaged) Object.assign(file, work.get(file.path))
-  return status
+  const snapshotFingerprint = await fingerprintStatus(
+    dir,
+    stdout,
+    status.entries,
+  )
+  return { ...status, snapshotFingerprint }
 }
 
 export interface ScratchOptions {
   maxFileBytes?: number
-  baseRef?: string
+  /** Resolve against a named Git tree or the untouched copy of the index. */
+  baseRef?: string | { index: true }
+  /** Default to staging working files on the copied index. */
+  source?: "tracked" | "untracked" | "index" | { tree: string }
   includeIgnored?: boolean
 }
 export type SkippedFile =
   | { path: string; reason: "oversize"; sizeBytes: number }
   | { path: string; reason: "ignored" }
 export interface StagedScratch {
+  baseTree?: string
   indexFile: string
   scratchPath: string
   skippedFiles: SkippedFile[]
@@ -317,7 +348,7 @@ export async function stageIntoScratchIndex(
   if (Number.isNaN(limit)) throw new Error("Invalid file size limit")
   await requireGitRoot(top)
   const base =
-    opts.baseRef === undefined
+    typeof opts.baseRef !== "string"
       ? []
       : [
           (
@@ -331,70 +362,83 @@ export async function stageIntoScratchIndex(
         ]
   const indexFile = await scratchPath()
   const git: ScratchGit = (args, stdin) =>
-    runGit(top, args, { env: { GIT_INDEX_FILE: indexFile }, stdin })
+    runGit(top, args, {
+      env: { GIT_INDEX_FILE: indexFile, GIT_OPTIONAL_LOCKS: "0" },
+      rawMachineOutput: true,
+      stdin,
+    })
   try {
-    // Preserve sparse-checkout flags and staged paths, including forced additions.
-    const live = (
-      await runGit(top, ["rev-parse", "--git-path", "index"])
-    ).stdout.replace(/\r?\n$/, "")
-    try {
-      const source = resolve(top, live)
-      const { atime, mtimeNs } = await stat(source, { bigint: true })
-      await copyFile(source, indexFile)
-      // Git rechecks matching stat entries at or after the index mtime.
-      // Round down so the copy cannot hide a same-tick, same-size edit.
-      await utimes(indexFile, atime, Number(mtimeNs / 1_000_000_000n))
-    } catch (error) {
-      if (!missing(error)) throw error
-      // reset without an explicit revision also supports an unborn HEAD.
-      await git(["reset", "--quiet", "--", "."])
-    }
-    const { stdout } = await git([
-      "ls-files",
-      "--modified",
-      "--others",
-      "--exclude-standard",
-      "-z",
-    ])
-    const oversize = new Map<string, number>()
-    const paths: string[] = [],
-      deleted: string[] = []
-    for (const path of new Set(stdout.split("\0").filter(Boolean))) {
+    if (typeof opts.source === "object") {
+      await git(["read-tree", "--end-of-options", opts.source.tree])
+    } else {
+      // Preserve sparse-checkout flags and staged paths, including forced additions.
+      const live = (
+        await runGit(top, ["rev-parse", "--git-path", "index"])
+      ).stdout.replace(/\r?\n$/, "")
       try {
-        const info = await lstat(resolve(top, path))
-        if (info.isDirectory()) {
-          // A directory replacing a tracked file must never be staged recursively.
-          if (!path.endsWith("/")) {
-            const tracked = await git([
-              "--literal-pathspecs",
-              "ls-files",
-              "--stage",
-              "-z",
-              "--",
-              path,
-            ])
-            if (tracked.stdout.startsWith("160000 ")) paths.push(path)
-            else deleted.push(path)
-          }
-          continue
-        }
-        if (info.size > limit) oversize.set(path, info.size)
-        else paths.push(path)
+        const source = resolve(top, live)
+        const { atime, mtimeNs } = await stat(source, { bigint: true })
+        await copyFile(source, indexFile)
+        // Git rechecks matching stat entries at or after the index mtime.
+        // Round down so the copy cannot hide a same-tick, same-size edit.
+        await utimes(indexFile, atime, Number(mtimeNs / 1_000_000_000n))
       } catch (error) {
         if (!missing(error)) throw error
-        deleted.push(path)
+        // reset without an explicit revision also supports an unborn HEAD.
+        await git(["reset", "--quiet", "--", "."])
       }
     }
-    if (deleted.length)
-      await git(
-        ["update-index", "--force-remove", "-z", "--stdin"],
-        `${deleted.join("\0")}\0`,
-      )
-    if (paths.length)
-      await git(
-        ["update-index", "--add", "-z", "--stdin"],
-        `${paths.join("\0")}\0`,
-      )
+    if (typeof opts.baseRef === "object")
+      base.push((await git(["write-tree"])).stdout.trim())
+    const oversize = new Map<string, number>()
+    if (opts.source !== "index" && typeof opts.source !== "object") {
+      const { stdout } = await git([
+        "ls-files",
+        ...(opts.source === "untracked" ? [] : ["--modified"]),
+        ...(opts.source === "tracked" ? [] : ["--others"]),
+        "--exclude-standard",
+        "-z",
+      ])
+      if (opts.source === "untracked") await git(["read-tree", "--empty"])
+      const paths: string[] = [],
+        deleted: string[] = []
+      for (const path of new Set(stdout.split("\0").filter(Boolean))) {
+        try {
+          const info = await lstat(resolve(top, path))
+          if (info.isDirectory()) {
+            // A directory replacing a tracked file must never be staged recursively.
+            if (!path.endsWith("/")) {
+              const tracked = await git([
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                path,
+              ])
+              if (tracked.stdout.startsWith("160000 ")) paths.push(path)
+              else deleted.push(path)
+            }
+            continue
+          }
+          if (info.size > limit) oversize.set(path, info.size)
+          else paths.push(path)
+        } catch (error) {
+          if (!missing(error)) throw error
+          deleted.push(path)
+        }
+      }
+      if (deleted.length)
+        await git(
+          ["update-index", "--force-remove", "-z", "--stdin"],
+          `${deleted.join("\0")}\0`,
+        )
+      if (paths.length)
+        await git(
+          ["update-index", "--add", "-z", "--stdin"],
+          `${paths.join("\0")}\0`,
+        )
+    }
     await checkBlobs(git, base, limit, oversize)
     const skippedFiles: SkippedFile[] = []
     if (oversize.size) {
@@ -424,7 +468,12 @@ export async function stageIntoScratchIndex(
       for (const path of ignored.stdout.split("\0"))
         if (path) skippedFiles.push({ path, reason: "ignored" })
     }
-    return { indexFile, scratchPath: indexFile, skippedFiles }
+    return {
+      indexFile,
+      scratchPath: indexFile,
+      skippedFiles,
+      baseTree: base[0],
+    }
   } catch (error) {
     await cleanup(indexFile)
     throw error

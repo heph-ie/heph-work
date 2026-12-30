@@ -1,15 +1,4 @@
-import { realpathSync } from "node:fs"
-import { resolve } from "node:path"
-
-function lockKey(targetPath: string): string {
-  const absolute = resolve(targetPath)
-  try {
-    return realpathSync(absolute)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return absolute
-    throw error
-  }
-}
+import { canonicalizeExistingAncestor as lockKey } from "@heph/node-kit/fs"
 
 function once(fn: () => void): () => void {
   let called = false
@@ -36,7 +25,10 @@ export class PathWriteLock {
   private readonly holders = new Map<string, string>()
 
   async acquire(targetPath: string, ownerId: string): Promise<() => void> {
-    const key = lockKey(targetPath)
+    return this.acquireKey(lockKey(targetPath), ownerId)
+  }
+
+  private async acquireKey(key: string, ownerId: string) {
     const previous = this.queues.get(key) ?? Promise.resolve()
     let open!: () => void
     const gate = new Promise<void>((releaseGate) => {
@@ -55,6 +47,31 @@ export class PathWriteLock {
         this.queues.delete(key)
       }
     })
+  }
+
+  /** Snapshot all keys before waiting. Re-resolving an alias mid-acquire
+   * could change the order or acquire a key already held by this caller. */
+  async withWriteLocks<T>(
+    targetPaths: readonly string[],
+    ownerId: string,
+    fn: () => Promise<T> | T,
+  ): Promise<T> {
+    const paths = targetPaths.map(lockKey)
+    const releases: (() => void)[] = []
+    try {
+      for (const key of [...new Set(paths)].sort()) {
+        releases.push(await this.acquireKey(key, ownerId))
+      }
+      if (targetPaths.some((path, i) => lockKey(path) !== paths[i]))
+        throw new Error("Write lock target changed")
+      return await fn()
+    } finally {
+      for (const release of releases.reverse()) release()
+    }
+  }
+
+  isLocked(targetPath: string) {
+    return this.queues.has(lockKey(targetPath))
   }
 
   async withWriteLock<T>(

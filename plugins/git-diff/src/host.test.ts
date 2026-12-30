@@ -17,7 +17,7 @@ import {
   type HostContext,
   PathWriteLock,
 } from "@heph/kernel"
-import { runGit } from "@heph/node-kit/git"
+import { getGitStatus, runGit } from "@heph/node-kit/git"
 import type {
   AgentToolCallerContext,
   AgentToolSpec,
@@ -84,6 +84,7 @@ function createHost(root: string) {
       },
     },
     locks: new PathWriteLock(),
+    http: { register: vi.fn() },
     rpc: {
       register(spec: RpcMethodSpec) {
         methods.set(spec.method, spec)
@@ -97,12 +98,12 @@ function createHost(root: string) {
       },
     },
   }
-  register(
-    createSandboxedHostContext(scope as unknown as HostContext, {
-      pluginId: manifest.id,
-      permissions: new Set(manifest.permissions),
-    }),
-  )
+  const sandbox = createSandboxedHostContext(scope as unknown as HostContext, {
+    pluginId: manifest.id,
+    permissions: new Set(manifest.permissions),
+  })
+  sandbox.gitTransport = { run: runGit }
+  register(sandbox)
   return { scope, tools }
 }
 
@@ -110,7 +111,13 @@ async function delivery() {
   const root = tmpDir("heph-delivery-")
   const repo = realpathSync(await initFixtureRepo(root))
   const { scope } = createHost(root)
-  scope.rpc.register({ method: "workspace.resolveRoot", handler: () => null })
+  scope.rpc.register({
+    method: "workspace.resolveRoot",
+    handler: (params) => ({
+      workspaceId: "ws",
+      rootPath: (params as { worktreePath: string }).worktreePath,
+    }),
+  })
   const call = (name: string, args: Record<string, unknown> = {}) =>
     scope.rpc.dispatch(`worktree.${name}`, { worktreePath: repo, ...args })
   return {
@@ -131,38 +138,130 @@ async function delivery() {
     },
   }
 }
+async function commitInput(
+  worktreePath: string,
+  message: string,
+  mode: "staged" | "tracked" = "staged",
+) {
+  const { snapshotFingerprint } = await getGitStatus(worktreePath)
+  return { worktreePath, message, mode, expectedSnapshot: snapshotFingerprint }
+}
 describe("Git delivery", () => {
-  it.each(["discard", "commit"])(
-    "queues %s behind a native writer",
-    async (method) => {
-      const { repo, scope, call, reviewed } = await delivery()
-      const file = tmpFile(repo, "pending", "edit")
-      const files = method === "discard" ? await reviewed(["pending"]) : []
-      const release = await scope.locks.acquire(repo, "turn")
-      const acquire = vi.spyOn(scope.locks, "acquire")
-      const pending = call(
-        method,
-        method === "discard"
-          ? { files }
-          : { message: "queued", stageAll: true },
+  it("rejects committing during an active writer turn", async () => {
+    const { repo, scope, call } = await delivery()
+    tmpFile(repo, "src/app.ts", "changed")
+    const params = await commitInput(repo, "queued", "tracked")
+    const release = await scope.locks.acquire(repo, "turn")
+    try {
+      await expect(call("commit", params)).rejects.toThrow(
+        /active|busy|writer|lock/i,
       )
-      try {
-        await vi.waitFor(() =>
-          expect(acquire).toHaveBeenCalledWith(repo, `worktree.${method}`),
-        )
-        expect(scope.locks.describe(repo)).toBe("turn")
-        expect(existsSync(file)).toBe(true)
-        expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("init\n")
-      } finally {
-        release()
-      }
-      await pending
-      expect(scope.locks.describe(repo)).toBeUndefined()
-      if (method === "discard") expect(existsSync(file)).toBe(false)
-      else
-        expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("queued\n")
-    },
-  )
+      expect(scope.locks.describe(repo)).toBe("turn")
+      expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("init\n")
+    } finally {
+      release()
+    }
+  })
+  it("revalidates the active writer and workspace scope under the commit lock", async () => {
+    const { repo, call, scope } = await delivery()
+    tmpFile(repo, "src/app.ts", "changed")
+    const input = await commitInput(repo, "message", "tracked")
+    const root = { workspaceId: "ws", rootPath: repo }
+    scope.rpc.register({
+      method: "workspace.resolveRoot",
+      handler: vi
+        .fn()
+        .mockResolvedValueOnce(root)
+        .mockResolvedValue({ ...root, activeWriter: true }),
+    })
+    await expect(call("commit", input)).rejects.toThrow(/active writer/i)
+    scope.rpc.register({ method: "workspace.resolveRoot", handler: () => null })
+    await expect(call("commit", input)).rejects.toThrow()
+    expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("init\n")
+  })
+  it("rejects edits with identical porcelain and counts after review", async () => {
+    const { repo, call } = await delivery()
+    const file = "src/app.ts"
+    tmpFile(repo, file, "first\n")
+    const input = await commitInput(repo, "reviewed", "tracked")
+    tmpFile(repo, file, "other\n")
+    expect(await call("commit", input)).toMatchObject({
+      ok: false,
+      code: "STALE_REVIEW",
+    })
+    expect(await git(repo, ["diff", "--cached"])).toBe("")
+    expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("init\n")
+  })
+  it("rechecks the staged index after waiting for the shared Git lock", async () => {
+    const { repo, scope, call } = await delivery()
+    const file = "src/app.ts"
+    tmpFile(repo, file, "reviewed")
+    await call("stage", { paths: [file] })
+    const input = await commitInput(repo, "staged snapshot")
+    const common = path.join(repo, ".git")
+    const release = await scope.locks.acquire(common, "linked writer")
+    const pending = call("commit", input)
+    try {
+      await vi.waitFor(() =>
+        expect(scope.locks.describe(repo)).toBe("worktree.commit"),
+      )
+      tmpFile(repo, file, "modified")
+      await git(repo, ["add", file])
+    } finally {
+      release()
+    }
+    expect(await pending).toMatchObject({ ok: false, code: "STALE_REVIEW" })
+    expect(await git(repo, ["show", ":src/app.ts"])).toBe("modified")
+    expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("init\n")
+  })
+  it("commits tracked deletions while leaving new files untracked", async () => {
+    const { repo, call } = await delivery()
+    rmSync(path.join(repo, "src/app.ts"))
+    tmpFile(repo, "other", "untracked")
+    expect(
+      await call("commit", await commitInput(repo, "delete", "tracked")),
+    ).toMatchObject({ ok: true })
+    expect(await git(repo, ["ls-files"])).toBe("")
+    expect(await git(repo, ["status", "--porcelain"])).toBe("?? other\n")
+  })
+  it("preserves partial staging and leaves untracked files out of both commit modes", async () => {
+    const { repo, call } = await delivery()
+    const file = "src/app.ts"
+    tmpFile(repo, file, "index\n")
+    await call("stage", { paths: [file] })
+    tmpFile(repo, file, "worktree\n")
+    tmpFile(repo, "private", "keep")
+    await expect(
+      call("commit", await commitInput(repo, "ambiguous", "tracked")),
+    ).rejects.toThrow(/staged/)
+    await call("commit", await commitInput(repo, "index"))
+    expect(await git(repo, ["show", "HEAD:src/app.ts"])).toBe("index\n")
+    await call("commit", await commitInput(repo, "tracked", "tracked"))
+    expect(await git(repo, ["show", "HEAD:src/app.ts"])).toBe("worktree\n")
+    expect(await git(repo, ["status", "--porcelain"])).toBe("?? private\n")
+    await expect(
+      call("commit", await commitInput(repo, "empty", "tracked")),
+    ).rejects.toThrow(/No selected/)
+    await expect(
+      call("commit", { message: "implicit", mode: "tracked" }),
+    ).rejects.toThrow()
+  })
+  it("preserves unresolved index stages when asked to commit tracked changes", async () => {
+    const { repo, call } = await delivery()
+    await git(repo, ["switch", "-c", "other"])
+    for (const branch of ["other", "main"]) {
+      await git(repo, ["switch", branch])
+      tmpFile(repo, "src/app.ts", branch)
+      await git(repo, ["commit", "-am", branch])
+    }
+    await expect(git(repo, ["merge", "other"])).rejects.toThrow()
+    const conflicts = await git(repo, ["ls-files", "-u"])
+    expect(conflicts).toContain("src/app.ts")
+    await expect(
+      call("commit", await commitInput(repo, "conflicted", "tracked")),
+    ).rejects.toThrow(/conflict/)
+    expect(await git(repo, ["ls-files", "-u"])).toBe(conflicts)
+  })
   it.each(["tracked", "untracked", "index", "category"])(
     "preserves the entire selection after a queued %s change",
     async (change) => {
@@ -174,11 +273,15 @@ describe("Git delivery", () => {
       const extra = tmpFile(repo, "other", "review\n")
       const files = await reviewed([tracked, "other"])
       const release = await scope.locks.acquire(repo, "writer")
-      const acquire = vi.spyOn(scope.locks, "acquire")
+      const acquire = vi.spyOn(scope.locks, "withWriteLocks")
       const pending = call("discard", { files })
       try {
         await vi.waitFor(() =>
-          expect(acquire).toHaveBeenCalledWith(repo, "worktree.discard"),
+          expect(acquire).toHaveBeenCalledWith(
+            expect.arrayContaining([repo]),
+            "worktree.discard",
+            expect.any(Function),
+          ),
         )
         if (change === "tracked") tmpFile(repo, tracked, "latest\n")
         if (change === "untracked") tmpFile(repo, "other", "latest\n")
@@ -228,11 +331,15 @@ describe("Git delivery", () => {
     const replacement = tmpFile(second, "new", "same")
     const files = await reviewed(["new"], alias)
     const release = await scope.locks.acquire(repo, "writer")
-    const acquire = vi.spyOn(scope.locks, "acquire")
+    const acquire = vi.spyOn(scope.locks, "withWriteLocks")
     const pending = call("discard", { worktreePath: alias, files })
     try {
       await vi.waitFor(() =>
-        expect(acquire).toHaveBeenCalledWith(repo, "worktree.discard"),
+        expect(acquire).toHaveBeenCalledWith(
+          expect.arrayContaining([repo]),
+          "worktree.discard",
+          expect.any(Function),
+        ),
       )
       rmSync(alias)
       symlinkSync(second, alias, "dir")
@@ -325,7 +432,8 @@ describe("Git delivery", () => {
       handler: resolveRoot,
     })
     tmpFile(worktreePath, "added", "content")
-    await call("commit", { worktreePath, message: "child", stageAll: true })
+    await call("stage", { worktreePath, paths: ["added"] })
+    await call("commit", await commitInput(worktreePath, "child"))
     await git(repo, ["commit", "--allow-empty", "-m", "advance main"])
     const headSha = (await git(worktreePath, ["rev-parse", "HEAD"])).trim()
     const targetSha = (await git(repo, ["rev-parse", "HEAD"])).trim()
@@ -405,15 +513,14 @@ describe("Git delivery", () => {
   it("commits and pushes to a bare origin", async () => {
     const { repo, root, call } = await delivery()
     tmpFile(repo, "a", "1")
-    await expect(
-      call("commit", { message: " ", stageAll: true }),
-    ).rejects.toThrow()
+    await call("stage", { paths: ["a"] })
+    await expect(call("commit", await commitInput(repo, " "))).rejects.toThrow()
     expect(await call("push")).toMatchObject({ ok: false })
     const remote = path.join(root, "remote")
     await git(root, ["init", "--bare", remote])
     await git(repo, ["remote", "add", "origin", remote])
     expect(
-      await call("commit", { message: "  test  ", stageAll: true }),
+      await call("commit", await commitInput(repo, "  test  ")),
     ).toMatchObject({
       branch: "main",
       summary: "test",
@@ -424,7 +531,7 @@ describe("Git delivery", () => {
       remote: "origin",
     })
     tmpFile(repo, "a", "2")
-    await call("commit", { message: "next", stageAll: true })
+    await call("commit", await commitInput(repo, "next", "tracked"))
     expect(await git(repo, ["status", "--branch", "--porcelain"])).toContain(
       "origin/main [ahead 1]",
     )
@@ -440,7 +547,8 @@ describe("Git delivery", () => {
       const worktreePath = path.join(root, "child")
       await git(repo, ["worktree", "add", "-b", "child", worktreePath])
       tmpFile(worktreePath, "added", "child")
-      await call("commit", { worktreePath, message: "child", stageAll: true })
+      await call("stage", { worktreePath, paths: ["added"] })
+      await call("commit", await commitInput(worktreePath, "child"))
       expect(await call("merge", { worktreePath, squash })).toMatchObject({
         ok: true,
         targetBranch: "main",
@@ -450,11 +558,7 @@ describe("Git delivery", () => {
       expect(readFileSync(path.join(repo, "added"), "utf8")).toBe("child")
       for (const dir of [repo, worktreePath]) {
         tmpFile(dir, "src/app.ts", dir)
-        await call("commit", {
-          worktreePath: dir,
-          message: "edit",
-          stageAll: true,
-        })
+        await call("commit", await commitInput(dir, "edit", "tracked"))
       }
       expect(await call("merge", { worktreePath, squash })).toMatchObject({
         ok: false,
@@ -473,7 +577,8 @@ describe("Git delivery", () => {
     await git(repo, ["branch", "release"])
     await git(repo, ["worktree", "add", "-b", "other", worktreePath])
     tmpFile(worktreePath, "new", "content")
-    await call("commit", { worktreePath, message: "update", stageAll: true })
+    await call("stage", { worktreePath, paths: ["new"] })
+    await call("commit", await commitInput(worktreePath, "update"))
     tmpFile(repo, "dirty", "keep")
     expect(
       await call("merge", { worktreePath, targetBranch: "release" }),
@@ -550,6 +655,20 @@ function review(root = tmpDir("heph-review-")) {
 }
 
 describe("Diff annotations", () => {
+  it("preserves pinned revisions and excerpts after resolution and restart", async () => {
+    const { root, call } = review()
+    const pinned = {
+      ...comment,
+      comparisonKind: "commit",
+      leftFingerprint: "old",
+      rightFingerprint: "new",
+    }
+    const [note] = await call("add", pinned)
+    await call("setStatus", { id: note.id, status: "resolved" })
+    expect(await review(root).call("list")).toMatchObject([
+      { ...pinned, status: "resolved" },
+    ])
+  })
   it("persists across hosts, canonicalizes aliases and isolates worktrees", async () => {
     const { root, repo, call } = review()
     const alias = path.join(root, "alias")

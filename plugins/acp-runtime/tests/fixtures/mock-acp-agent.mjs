@@ -20,6 +20,7 @@ import {
   appendFileSync,
   closeSync,
   existsSync,
+  readdirSync,
   readFileSync,
   unwatchFile,
   watchFile,
@@ -40,6 +41,9 @@ const supportsMcp = arg("supports-mcp", "true") === "true"
 const supportsFork = arg("supports-fork", "false") === "true"
 const sessionLog = arg("session-log", "")
 const supportsAppend = arg("supports-append", "false") === "true"
+const draftLog = arg("draft-log", "")
+let capabilities
+let currentModeId = "write"
 const mcpLog = arg("mcp-log", "")
 const promptLog = arg("prompt-log", "")
 const control = arg("control", "")
@@ -125,6 +129,7 @@ rl.on("line", (line) => {
   }
   switch (msg.method) {
     case "initialize":
+      capabilities = msg.params.clientCapabilities
       respond(msg.id, {
         protocolVersion: 1,
         agentCapabilities: {
@@ -155,7 +160,18 @@ rl.on("line", (line) => {
           throw new Error("inherited daemon token")
         writeFileSync(mcpLog, JSON.stringify(msg.params?.mcpServers ?? []))
       }
-      if (scenario === "config" || scenario === "unsafe") {
+      if (draftLog) {
+        respond(msg.id, {
+          sessionId,
+          modes: {
+            currentModeId,
+            availableModes: [
+              { id: "read-only", name: "Read only" },
+              { id: "write", name: "Write" },
+            ],
+          },
+        })
+      } else if (scenario === "config" || scenario === "unsafe") {
         respond(msg.id, { sessionId, configOptions: configOptions() })
       } else if (scenario === "legacy") {
         respond(msg.id, {
@@ -169,6 +185,10 @@ rl.on("line", (line) => {
           },
         })
       } else respond(msg.id, { sessionId })
+      break
+    case "session/set_mode":
+      currentModeId = msg.params.modeId
+      respond(msg.id, {})
       break
     case "session/set_model":
       if (msg.params.modelId === "ignored") {
@@ -226,6 +246,25 @@ rl.on("line", (line) => {
       break
     }
     case "session/prompt": {
+      if (draftLog) {
+        writeFileSync(
+          draftLog,
+          JSON.stringify({
+            cwd: process.cwd(),
+            entries: readdirSync("."),
+            capabilities,
+            currentModeId,
+            model,
+          }),
+        )
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "private" },
+          },
+        })
+      }
       const first = control && promptLog && !existsSync(promptLog)
       if (promptLog) {
         const text = (msg.params?.prompt ?? [])

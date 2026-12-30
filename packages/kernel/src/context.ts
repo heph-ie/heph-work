@@ -6,6 +6,7 @@ import type { PluginRuntimeHealth } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
 import type { Component, Fiber } from "cordis"
 import { Context } from "cordis"
+import { GitTransportService } from "./git-transport.js"
 import {
   loadPatchTree,
   type PatchHelpers,
@@ -20,6 +21,7 @@ import {
   defaultLogger,
   EffectRegistryService,
   GateRegistryService,
+  GitCredentialRegistryService,
   HttpRouteRegistryService,
   type Logger,
   McpRegistryService,
@@ -185,6 +187,8 @@ export function createHostContext(opts: CreateHostContextOptions): HostContext {
   new RpcRegistryService(ctx)
   new CommandRegistryService(ctx)
   new AgentToolRegistryService(ctx)
+  new GitCredentialRegistryService(ctx)
+  ctx.provide("gitTransport", new GitTransportService(ctx.gitCredentials))
   new McpRegistryService(ctx)
   new ClientPluginRegistryService(ctx)
   new ArtifactService(ctx, opts.store)
@@ -398,6 +402,12 @@ export function createSandboxedHostContext(
         return scope.commands.execute(name, input)
       },
     },
+    gitCredentials: {
+      register(provider) {
+        check("gitCredentials")
+        scope.gitCredentials.register(provider)
+      },
+    },
     // Raw handlers bypass the collaboration permission pipeline. Only the
     // trusted host can inspect other plugins’ registrations.
     agentTools: {
@@ -455,6 +465,14 @@ export function createSandboxedHostContext(
       },
     },
     locks: {
+      isLocked(targetPath) {
+        check("locks")
+        return scope.locks.isLocked(targetPath)
+      },
+      withWriteLocks(targetPaths, ownerId, fn) {
+        check("locks")
+        return scope.locks.withWriteLocks(targetPaths, ownerId, fn)
+      },
       withWriteLock(targetPath, ownerId, fn) {
         check("locks")
         return scope.locks.withWriteLock(targetPath, ownerId, fn)

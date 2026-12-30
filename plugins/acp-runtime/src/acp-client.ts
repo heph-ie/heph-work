@@ -543,7 +543,7 @@ function parseConfigOptionValues(rawOptions: unknown): AcpConfigOptionValue[] {
   return values
 }
 
-function parseConfigOptions(raw: unknown): AcpConfigOption[] {
+export function parseConfigOptions(raw: unknown): AcpConfigOption[] {
   if (!Array.isArray(raw)) return []
   const options: AcpConfigOption[] = []
   for (const item of raw) {
@@ -1636,14 +1636,6 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   }
 }
 
-export interface TransientProbeOptions {
-  preset: ResolvedPreset
-  cwd: string
-  modelId?: string
-  timeoutMs: number
-  activeProbes: Set<() => Promise<void>>
-}
-
 const terminating = new WeakMap<ChildProcess, Promise<void>>()
 
 /** All teardown paths share one TERM/KILL escalation and wait for actual exit. */
@@ -1684,132 +1676,6 @@ export function closeAcpTransport(
   })
   terminating.set(child, exited)
   return exited
-}
-
-/**
- * Spawns a lightweight transient ACP session solely to inspect advertised
- * modes, models, and configOptions (optionally switching `modelId` to read
- * model-dependent options). Bounded by `timeoutMs` and always torn down in
- * `finally`.
- */
-export async function probeTransientAcpSession(
-  opts: TransientProbeOptions,
-): Promise<AcpSessionMeta> {
-  const app = createAcpApp({})
-  const { child, connection } = spawnAcpConnection(app, opts.preset, opts.cwd)
-  const close = () => closeAcpTransport(child, connection)
-  opts.activeProbes.add(close)
-  let timer: NodeJS.Timeout | undefined
-  try {
-    const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(
-          new Error(
-            `acp.describeOptions timed out after ${opts.timeoutMs}ms for "${opts.preset.presetId}"`,
-          ),
-        )
-      }, opts.timeoutMs)
-      timer.unref?.()
-    })
-    timeout.catch(() => {})
-
-    const probe = (async (): Promise<AcpSessionMeta> => {
-      await connection.agent.request("initialize", {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-        },
-      })
-      const session = await connection.agent
-        .buildSession({ cwd: opts.cwd, mcpServers: [] })
-        .start()
-      let meta = extractSessionMetaFromNewSession(
-        opts.preset.presetId,
-        session.newSessionResponse,
-        undefined,
-        session.sessionId,
-      )
-      if (opts.modelId !== undefined) {
-        const modelOpt = meta.configOptions.find(
-          (opt) => opt.category === "model" || opt.id === "model",
-        )
-        let applied = false
-        if (modelOpt) {
-          try {
-            const result = await connection.agent.request<
-              unknown,
-              Record<string, unknown>
-            >("session/set_config_option", {
-              sessionId: session.sessionId,
-              configId: modelOpt.id,
-              value: opts.modelId,
-            })
-            const nextConfigOptions =
-              isRecord(result) && Array.isArray(result.configOptions)
-                ? parseConfigOptions(result.configOptions)
-                : meta.configOptions.map((opt) =>
-                    opt.id === modelOpt.id
-                      ? { ...opt, currentValue: opts.modelId }
-                      : opt,
-                  )
-            meta = {
-              ...meta,
-              configOptions: nextConfigOptions,
-              ...(meta.models
-                ? {
-                    models: {
-                      ...meta.models,
-                      currentModelId: opts.modelId,
-                    },
-                  }
-                : {}),
-            }
-            applied = true
-          } catch {
-            // Fall through to session/set_model.
-          }
-        }
-        if (!applied) {
-          try {
-            const result = await connection.agent.request<
-              unknown,
-              Record<string, unknown>
-            >("session/set_model", {
-              sessionId: session.sessionId,
-              modelId: opts.modelId,
-            })
-            const nextConfigOptions =
-              isRecord(result) && Array.isArray(result.configOptions)
-                ? parseConfigOptions(result.configOptions)
-                : meta.configOptions.map((opt) =>
-                    opt.category === "model" || opt.id === "model"
-                      ? { ...opt, currentValue: opts.modelId }
-                      : opt,
-                  )
-            meta = {
-              ...meta,
-              configOptions: nextConfigOptions,
-              models: {
-                currentModelId: opts.modelId,
-                availableModels: meta.models?.availableModels ?? [],
-              },
-            }
-          } catch {
-            // Best-effort: return probed options even if set_model fails.
-          }
-        }
-      }
-      return cloneSessionMeta(meta)
-    })()
-    probe.catch(() => {})
-
-    return await Promise.race([probe, timeout])
-  } finally {
-    if (timer) clearTimeout(timer)
-    await close()
-    opts.activeProbes.delete(close)
-  }
 }
 
 export function newHandleId(): string {

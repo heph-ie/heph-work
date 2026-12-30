@@ -10,6 +10,10 @@ import {
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import type {
+  GitCredentialProvider,
+  GitCredentialRequest,
+} from "@heph/plugin-sdk/host"
 import { DecisionGateSchema } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it } from "vitest"
@@ -72,6 +76,99 @@ function writeProfilesDir(profile: string, patch: string): string {
   writeFileSync(path.join(dir, `${profile}.cordis.patch.yml`), patch, "utf8")
   return dir
 }
+
+describe("Git credentials", () => {
+  const request: GitCredentialRequest = {
+    operation: "pull",
+    protocol: "https",
+    host: "example.test",
+    path: "team/repo.git",
+    signal: new AbortController().signal,
+  }
+  const provider: GitCredentialProvider = {
+    id: "forge",
+    async resolve(input) {
+      return input.host === request.host
+        ? {
+            kind: "matched",
+            lease: {
+              accountId: "alpha",
+              username: "git",
+              async readSecret() {
+                throw new Error("unexpected secret read")
+              },
+            },
+          }
+        : { kind: "none" }
+    },
+  }
+
+  async function setup(...providers: GitCredentialProvider[]) {
+    const ctx = createHostContext({
+      homeDir: tmpDir("heph-home-"),
+      profile: "test",
+      profilesDir: writeProfilesDir("test", "plugins: { forge: {} }"),
+      store: openStore(":memory:"),
+      resolvePlugin: () => (fiber) => {
+        const sandbox = createSandboxedHostContext(fiber as HostContext, {
+          pluginId: "forge",
+          permissions: new Set(["gitCredentials"]),
+        })
+        for (const item of providers) sandbox.gitCredentials.register(item)
+      },
+    })
+    await ctx.start()
+    return ctx
+  }
+
+  it("gates registration, keeps resolution private and disposes providers with their fiber", async () => {
+    const ctx = await setup(provider)
+    const sandbox = createSandboxedHostContext(ctx, {
+      pluginId: "heph.git-diff",
+      permissions: new Set(),
+    })
+    expect(Object.keys(sandbox.gitCredentials)).toEqual(["register"])
+    expect(sandbox.gitTransport).toBeUndefined()
+    expect(() => sandbox.gitCredentials.register(provider)).toThrow(
+      /Permission/,
+    )
+    expect(() => ctx.gitCredentials.register(provider)).toThrow(/duplicate/)
+    expect(await ctx.gitCredentials.resolve(request)).toMatchObject({
+      kind: "matched",
+    })
+    expect(
+      await ctx.gitCredentials.resolve({ ...request, host: "other.test" }),
+    ).toEqual({ kind: "none" })
+    expect(
+      await ctx.gitCredentials.resolve({ ...request, accountId: "deleted" }),
+    ).toEqual({ kind: "error", code: "ACCOUNT_MISSING" })
+    await ctx.dispose()
+    expect(await ctx.gitCredentials.resolve(request)).toEqual({ kind: "none" })
+    ctx.store.db.close()
+  })
+
+  it("rejects competing matches and masks provider exceptions", async () => {
+    const ctx = await setup(provider, { ...provider, id: "other" })
+    expect(await ctx.gitCredentials.resolve(request)).toEqual({
+      kind: "error",
+      code: "ACCOUNT_AMBIGUOUS",
+    })
+    await ctx.dispose()
+    ctx.store.db.close()
+    const failing = await setup({
+      id: "bad",
+      async resolve() {
+        throw new Error("secret-canary")
+      },
+    })
+    expect(await failing.gitCredentials.resolve(request)).toEqual({
+      kind: "error",
+      code: "SECRET_UNAVAILABLE",
+    })
+    await failing.dispose()
+    failing.store.db.close()
+  })
+})
 
 describe("agent tool registry", () => {
   const spec = {

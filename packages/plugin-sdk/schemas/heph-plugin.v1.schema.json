@@ -120,7 +120,8 @@
           "desktop.browser",
           "desktop.browser.inspect",
           "desktop.browser.control",
-          "agentTools"
+          "agentTools",
+          "gitCredentials"
         ]
       }
     }

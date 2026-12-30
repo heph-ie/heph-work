@@ -32,6 +32,7 @@ async function inspectCheckout(path: string, removal = false) {
     (
       await runGit(path, args, {
         timeoutMs: 5000,
+        rawMachineOutput: true,
         env: { GIT_OPTIONAL_LOCKS: "0" },
       })
     ).stdout
@@ -45,17 +46,12 @@ async function inspectCheckout(path: string, removal = false) {
   )
   const parsed = parsePorcelainStatusV2(status)
   const { branch, untracked } = parsed
-  const headSha =
-    status
-      .split("\0")
-      .find((line) => line.startsWith("# branch.oid "))
-      ?.slice(13) ?? ""
   const dirtyCount = parsed.entries.length - untracked.length
   const untrackedCount = untracked.length
-  const isDetached = branch === "(detached)"
+  const isDetached = parsed.detached
   const summary = {
     branch: isDetached ? null : branch,
-    headSha: headSha === "(initial)" ? "" : headSha,
+    headSha: parsed.headSha ?? "",
     isDetached,
     dirtyCount,
     untrackedCount,

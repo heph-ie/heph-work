@@ -198,20 +198,33 @@ export class WorktreeManager {
     )
   }
 
-  async createForThread(input: CreateForThreadInput): Promise<Worktree> {
-    return (await this.trackProvision(input, input.threadId)).worktree
+  async createForThread(
+    input: CreateForThreadInput,
+    resolveRoot?: () => Promise<string>,
+  ): Promise<Worktree> {
+    const result = await this.trackProvision(input.threadId, async () => {
+      if (!resolveRoot) return input
+      const repoPath = await resolveRoot()
+      if (realpathSync(input.repoPath) !== repoPath)
+        throw new Error("Git root does not match workspace scope")
+      return { ...input, repoPath }
+    })
+    return result.worktree
   }
 
   async isolate(input: IsolateInput) {
-    return this.trackProvision(input, input.sourceThreadId)
+    return this.trackProvision(input.sourceThreadId, () => input)
   }
 
   private async trackProvision(
-    input: CreateForThreadInput | IsolateInput,
     id: string,
+    prepare: () => Promise<CreateForThreadInput> | IsolateInput,
   ) {
     this.store.orchestrator.assertThreadAcceptingWork(id)
-    const job = this.provision(input, id)
+    // Register synchronously so deletion waits for scope checks as well as Git.
+    const job = this.waitForProvisioning([id]).then(async () =>
+      this.provision(await prepare(), id),
+    )
     this.provisioning.set(job, id)
     try {
       return await job
@@ -233,8 +246,12 @@ export class WorktreeManager {
     // An isolated sibling has no database identity until Git succeeds.
     const checkoutId = "threadId" in input ? input.threadId : randomUUID()
     let path = this.managedPath(workspace.rootPath, checkoutId)
-    const release = await this.acquireWriteLock(canonical(path), checkoutId)
-    try {
+    const repo =
+      "repoPath" in input
+        ? input.repoPath
+        : checkoutPath(this.store, workspace, existing, this)
+    const common = await resolveGitCommonDir(repo)
+    return this.locks.withWriteLocks([path, common], checkoutId, async () => {
       const thread = this.store.threads.get(id)
       if (!thread) throw new Error(`thread ${id} not found`)
       if (thread.workspaceId !== workspaceId)
@@ -249,11 +266,9 @@ export class WorktreeManager {
       if (this.activeWorktreeForTop(path)) {
         throw new Error("path already has an active worktree")
       }
-      const repo =
-        "repoPath" in input
-          ? input.repoPath
-          : checkoutPath(this.store, workspace, thread, this)
       const top = await resolveGitToplevel(repo)
+      if ((await resolveGitCommonDir(top)) !== common)
+        throw new Error("Source repository changed")
       const baseRef = (
         await runGit(top, [
           "rev-parse",
@@ -263,7 +278,6 @@ export class WorktreeManager {
         ])
       ).stdout.trim()
 
-      const common = await resolveGitCommonDir(top)
       const settings = await this.options.getSettings?.()
       const prefix =
         normalizeWorktreeBranchPrefix(settings?.worktreeBranchPrefix ?? "") ??
@@ -329,9 +343,7 @@ export class WorktreeManager {
         })
         return { thread: sibling, worktree }
       })
-    } finally {
-      release()
-    }
+    })
   }
 
   private readonly setups = new Map<string, AbortController>()
@@ -465,8 +477,8 @@ export class WorktreeManager {
 
   async getWorktreeStatus(worktreeId: string): Promise<WorktreeStatus> {
     const worktree = this.store.worktrees.get(worktreeId)
-    if (!worktree) {
-      throw new Error(`worktree ${worktreeId} not found`)
+    if (worktree?.status !== "active") {
+      throw new Error(`active worktree ${worktreeId} not found`)
     }
     const activeTurns =
       this.store.orchestrator.inspectWorktreeRemoval(worktreeId).activeTurnIds
@@ -487,6 +499,11 @@ export class WorktreeManager {
       return {
         ...metadata,
         branch: worktree.branch,
+        headSha: null,
+        detached: false,
+        unborn: false,
+        conflicts: [],
+        snapshotFingerprint: "",
         dirty: false,
         changedFiles: 0,
         isGit: false,
@@ -538,9 +555,17 @@ export class WorktreeManager {
     const key = JSON.stringify([payload.worktreeId, target])
     const task = this.pending.get(key)
     if (task) return task
-    const pending = this.locks
-      .withWriteLock(target, payload.worktreeId, () =>
-        this.cleanupLocked(payload.worktreeId, target, request),
+    const commonDir =
+      row && entry(target)
+        ? resolveGitCommonDir(row.repoPath)
+        : Promise.resolve(undefined)
+    const pending = commonDir
+      .then((common) =>
+        this.locks.withWriteLocks(
+          common ? [target, common] : [target],
+          payload.worktreeId,
+          () => this.cleanupLocked(payload.worktreeId, target, common, request),
+        ),
       )
       .catch(
         (error): WorktreeCleanupResult => ({
@@ -557,6 +582,7 @@ export class WorktreeManager {
   private async cleanupLocked(
     worktreeId: string,
     target: string,
+    common: string | undefined,
     request?: RemovalOptions,
   ): Promise<WorktreeCleanupResult> {
     const row = this.store.worktrees.get(worktreeId)
@@ -583,8 +609,8 @@ export class WorktreeManager {
         !identity ||
         checkoutIdentity(target) !== identity ||
         (await resolveGitToplevel(target)) !== target ||
-        (await resolveGitCommonDir(target)) !==
-          (await resolveGitCommonDir(row.repoPath))
+        (await resolveGitCommonDir(target)) !== common ||
+        (await resolveGitCommonDir(row.repoPath)) !== common
       )
         throw new Error("Worktree ownership changed")
       if (request?.force !== true) {

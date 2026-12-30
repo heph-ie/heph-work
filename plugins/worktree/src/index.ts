@@ -8,7 +8,14 @@ import type { EffectHandler } from "@heph/store"
 import type { Context } from "cordis"
 import { Service } from "cordis"
 import { z } from "zod"
+import {
+  gitRoot,
+  mutateCheckout,
+  registerBranches,
+  workspaceScope,
+} from "./branches.js"
 import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
+import { registerClone } from "./clone.js"
 import * as actions from "./git-actions.js"
 import { registerInspection } from "./inspect.js"
 import { parseProjectConfig } from "./project-config.js"
@@ -89,6 +96,8 @@ export class WorktreeService extends Service {
       },
     })
     registerInspection(host, this.manager)
+    registerBranches(host)
+    registerClone(host)
     const projectInput = z.object({ workspaceId: z.string().min(1) })
     host.rpc.register({
       method: "workspace.projectConfig",
@@ -111,19 +120,17 @@ export class WorktreeService extends Service {
         threadId: z.string().min(1),
         baseRef: z.string().min(1).optional(),
       }),
-      handler: (params: unknown) => {
+      handler: async (params: unknown) => {
         const { workspaceId, repoPath, threadId, baseRef } = params as {
           workspaceId: string
           repoPath: string
           threadId: string
           baseRef?: string
         }
-        return this.manager.createForThread({
-          workspaceId,
-          repoPath,
-          threadId,
-          baseRef: baseRef ?? "HEAD",
-        })
+        return this.manager.createForThread(
+          { workspaceId, repoPath, threadId, baseRef: baseRef ?? "HEAD" },
+          async () => (await gitRoot(host, { workspaceId, threadId })).path,
+        )
       },
     })
     const isolate = z.object({
@@ -143,33 +150,33 @@ export class WorktreeService extends Service {
       inputSchema: revertInput,
       handler: async (raw) => {
         const params = revertInput.parse(raw)
-        const dir = await actions.requireRoot(params.worktreePath)
-        const release = await this.acquireWriteLock(
-          dir,
+        return mutateCheckout(
+          host,
+          params,
           "worktree.revertCheckpoint",
+          false,
+          (dir) =>
+            revertCheckpoint({
+              worktreePath: dir,
+              checkpointId: params.checkpointId,
+              maxFileBytes: config.maxFileBytes,
+            }),
         )
-        try {
-          return await revertCheckpoint({
-            ...params,
-            maxFileBytes: config.maxFileBytes,
-          })
-        } finally {
-          release()
-        }
       },
     })
     const statusInput = z.union([
       z.object({ worktreeId: z.string().min(1) }),
-      target,
+      workspaceScope,
+      target.strict(),
     ])
     this.ctx.rpc.register({
       method: "worktree.status",
       inputSchema: statusInput,
-      handler: (raw: unknown) => {
+      handler: async (raw: unknown) => {
         const params = statusInput.parse(raw)
         return "worktreeId" in params
           ? this.manager.getWorktreeStatus(params.worktreeId)
-          : actions.status(params)
+          : actions.status({ worktreePath: (await gitRoot(host, params)).path })
       },
     })
     this.ctx.rpc.register({

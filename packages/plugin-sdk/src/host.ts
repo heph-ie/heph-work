@@ -182,7 +182,79 @@ export function defineAgentTool<Input>(
 
 export type RegisteredAgentTool = AgentToolSpec & { readonly pluginId: string }
 
+export interface GitCredentialRequest {
+  readonly operation: "clone" | "fetch" | "pull" | "push" | "ls-remote"
+  readonly protocol: "https"
+  readonly host: string
+  readonly port?: number
+  readonly path: string
+  readonly workspaceId?: string
+  readonly accountId?: string
+  readonly signal: AbortSignal
+}
+
+export interface GitCredentialLease {
+  readonly accountId: string
+  readonly username: string
+  readSecret(): Promise<string>
+}
+
+export type GitCredentialMatch =
+  | { kind: "none" }
+  | { kind: "matched"; lease: GitCredentialLease }
+  | {
+      kind: "error"
+      code:
+        | "ACCOUNT_AMBIGUOUS"
+        | "ACCOUNT_MISSING"
+        | "SECRET_UNAVAILABLE"
+        | "AUTH_INVALID"
+    }
+
+export interface GitCredentialProvider {
+  readonly id: string
+  resolve(request: GitCredentialRequest): Promise<GitCredentialMatch>
+}
+
+export type GitCredentialRegistry = Registry<GitCredentialProvider>
+
+export interface GitTransport {
+  run(
+    cwd: string,
+    args: string[],
+    options: Pick<
+      GitCredentialRequest,
+      "operation" | "workspaceId" | "accountId"
+    > & {
+      remote?: string
+      url?: string
+      signal?: AbortSignal
+      timeoutMs?: number
+    },
+  ): Promise<{ stdout: string; stderr: string }>
+}
+
+export interface TextGenerationRequest {
+  providerId?: string
+  modelId?: string
+  purpose: "git-commit" | "change-request"
+  locale: "en" | "zh-CN"
+  diffExcerpt: string
+  signal: AbortSignal
+}
+
+export type GeneratedText =
+  | { kind: "git-commit"; message: string }
+  | { kind: "change-request"; title: string; body: string }
+
 export interface HephHostContext {
+  /** Only supplied to the bundled Git plugin. */
+  textGeneration?: {
+    generate(input: TextGenerationRequest): Promise<GeneratedText>
+  }
+  gitCredentials: GitCredentialRegistry
+  /** Only the bundled Git consumer receives this capability. */
+  gitTransport?: GitTransport
   /** Sandboxed plugins can inspect only their own registered handlers. */
   agentTools: Registry<AgentToolSpec> & {
     list(): readonly RegisteredAgentTool[]
@@ -226,6 +298,12 @@ export interface HephHostContext {
   gates: { registerHook(hook: GateHook): () => void }
   clientPlugins: Registry<ClientPluginEntry>
   locks: {
+    isLocked(targetPath: string): boolean
+    withWriteLocks<T>(
+      targetPaths: readonly string[],
+      ownerId: string,
+      fn: () => Promise<T> | T,
+    ): Promise<T>
     withWriteLock<T>(
       targetPath: string,
       ownerId: string,

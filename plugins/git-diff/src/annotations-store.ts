@@ -2,6 +2,11 @@ import type { HephClientContext } from "@heph/plugin-sdk/client"
 import { z } from "zod"
 
 export const annotationInputSchema = z.object({
+  comparisonKind: z
+    .enum(["review_all", "staged", "unstaged", "untracked", "commit"])
+    .optional(),
+  leftFingerprint: z.string().min(1).optional(),
+  rightFingerprint: z.string().min(1).optional(),
   filePath: z.string().min(1),
   side: z.enum(["additions", "deletions"]),
   startLine: z.number().int().positive(),

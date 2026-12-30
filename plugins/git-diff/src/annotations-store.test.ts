@@ -262,3 +262,24 @@ it("does not replay a queued send over a conflicting edit with the same revision
     expect.anything(),
   )
 })
+
+it("retains both reviewed revisions and the quoted excerpt across edits", async () => {
+  const revision = {
+    comparisonKind: "staged" as const,
+    leftFingerprint: "before",
+    rightFingerprint: "after",
+    codeExcerpt: input.codeExcerpt,
+  }
+  const call = vi
+    .fn()
+    .mockImplementation(async (_method, params) => [
+      { ...note, ...revision, ...params },
+    ])
+  const store = createAnnotationsStore(worktreePath, { call })
+  const added = store.add({ ...input, ...revision })
+  expect(added).toMatchObject(revision)
+  await store.refresh()
+  expect(call.mock.calls[0][1]).toMatchObject(revision)
+  store.update("first", "revised")
+  expect(store.getSnapshot()[0]).toMatchObject({ ...revision, body: "revised" })
+})
