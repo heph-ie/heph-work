@@ -30,10 +30,12 @@ import {
   type AccessLevel,
   readDefaultAccessLevel,
 } from "../lib/permissions.js"
+import { engineLabel } from "../lib/project-helpers.js"
 import {
   dispatchInsertComposerQuote,
   HEPH_INSERT_COMPOSER_QUOTE_EVENT,
 } from "../lib/ui-events.js"
+import type { EnginePreset } from "../lib/useEngineIds.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useThreadActivity } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
@@ -212,8 +214,7 @@ export function ChatComposer({
   onSubmitDraft,
   onSend,
   draftFooterSlot,
-  draftProviderId,
-  draftCandidateKey,
+  draftEngine,
   placeholder,
   compact = false,
 }: {
@@ -230,8 +231,7 @@ export function ChatComposer({
   onSend?: () => void
   onSubmitDraft?: (payload: DraftSubmitPayload) => Promise<void>
   draftFooterSlot?: ReactNode
-  draftProviderId?: string
-  draftCandidateKey?: string
+  draftEngine?: EnginePreset
   placeholder?: string
   compact?: boolean
 }) {
@@ -354,15 +354,12 @@ export function ChatComposer({
     () => agents.filter((agent) => isAgentAvailable(agent, workspaceId)),
     [agents, workspaceId],
   )
-  const activeMemberIds = useMemo(
-    () => memberAgentIds.filter((id) => activeAgents.some((a) => a.id === id)),
-    [activeAgents, memberAgentIds],
-  )
-  const leadAgent = leadAgentId
+  // Session metadata stays pinned to the Lead, including when delegating.
+  const targetAgent = leadAgentId
     ? activeAgents.find((a) => a.id === leadAgentId)
     : draftMode
       ? undefined
-      : activeAgents.find((a) => activeMemberIds.includes(a.id))
+      : activeAgents.find((a) => memberAgentIds.includes(a.id))
 
   const running = memberSessions.some(
     (session) =>
@@ -370,17 +367,9 @@ export function ChatComposer({
       (session.status === "running" || session.status === "waiting_gate"),
   )
 
-  // Keep SessionMeta (Model/Mode selectors) pinned to the Lead agent;
-  // @mentions delegate via Lead rather than retargeting the composer.
-  const targetAgentId = leadAgent?.id
-
   const latestActiveTask = activity.activeTasks
     .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
     .at(-1)
-
-  const targetAgent = targetAgentId
-    ? activeAgents.find((a) => a.id === targetAgentId)
-    : undefined
 
   const {
     availableCommands,
@@ -399,8 +388,8 @@ export function ChatComposer({
     workspacePath,
     draftMode,
     draftAccessLocked,
-    draftCandidateKey,
-    draftProviderId,
+    draftCandidateKey: draftMode ? leadAgentId : undefined,
+    draftEngine,
     targetAgent,
     running,
     setComposerError,
@@ -417,7 +406,6 @@ export function ChatComposer({
     handleCompletionKey,
   } = useComposerAutocomplete({
     activeAgents,
-    activeMemberIds,
     threadId,
     workspaceId,
     availableCommands,
@@ -468,7 +456,11 @@ export function ChatComposer({
       token: `@${mention.label}`,
       ...(mention.kind === "file"
         ? { label: mention.name, path: mention.label }
-        : { label: mention.label, providerId: mention.providerId }),
+        : {
+            label: mention.label,
+            providerId: mention.providerId,
+            ...(mention.kind === "agent" ? { avatar: mention.avatar } : {}),
+          }),
     })
   }
 
@@ -505,7 +497,8 @@ export function ChatComposer({
     if ((trimmed === "" && !staged) || uploading || noteBlocked) {
       return
     }
-    const mentions = editorRef.current?.getMentions(memberAgentIds) ?? {}
+    const mentions =
+      editorRef.current?.getMentions(leadAgentId ?? targetAgent?.id) ?? {}
     // DM and subagent deliveries always address their single lead.
     if (
       isSubagent ||
@@ -1124,9 +1117,9 @@ export function ChatComposer({
                         .slice(0, -mention.name.length)
                         .replace(/[\\/]$/, "")
                     : mention.kind === "engine"
-                      ? mention.providerId
+                      ? undefined
                       : [
-                          mention.providerId,
+                          engineLabel({ id: mention.providerId }),
                           mention.model,
                           mention.permissionPolicy === "readonly" &&
                             t.accessReadonly,
@@ -1157,6 +1150,7 @@ export function ChatComposer({
                     >
                       {mention.kind === "agent" && (
                         <AgentAvatar
+                          kind="role"
                           avatar={mention.avatar}
                           name={mention.label}
                           providerId={mention.providerId}
@@ -1165,7 +1159,11 @@ export function ChatComposer({
                         />
                       )}
                       {mention.kind === "engine" && (
-                        <AgentIcon agentId={mention.providerId} size={18} />
+                        <AgentIcon
+                          agentId={mention.providerId}
+                          label={mention.label}
+                          size={18}
+                        />
                       )}
                       {mention.kind === "file" ? (
                         <span className="truncate font-mono text-ink-primary">
@@ -1395,7 +1393,7 @@ export function ChatComposer({
 
               <div className="flex min-w-0 items-center justify-end gap-1">
                 <ComposerOptionsPopover
-                  providerId={targetAgent?.providerId ?? draftProviderId}
+                  providerId={targetAgent?.providerId ?? draftEngine?.id}
                   compact={compact}
                   accessSelect={accessSelect}
                   onAccessChange={handleAccessLevelChange}

@@ -246,6 +246,15 @@ export class EffectRegistryService extends Service {
 
 export class RpcRegistryService extends Service {
   private readonly methods = new Map<string, RpcMethodSpec>()
+  private readonly admission = { accepting: true, pending: 0 }
+
+  stopAccepting(): void {
+    this.admission.accepting = false
+  }
+
+  get pendingCalls(): number {
+    return this.admission.pending
+  }
 
   constructor(ctx: Context) {
     super(ctx, "rpc")
@@ -280,6 +289,7 @@ export class RpcRegistryService extends Service {
   }
 
   async dispatch(method: string, params: unknown): Promise<unknown> {
+    if (!this.admission.accepting) throw new Error("RPC service shutting down")
     const spec = this.methods.get(method)
     if (!spec) {
       throw new RpcMethodNotFoundError(method)
@@ -289,7 +299,12 @@ export class RpcRegistryService extends Service {
       throw new RpcInvalidParamsError(input.error.message, {
         cause: input.error,
       })
-    return await spec.handler(input ? input.data : params)
+    this.admission.pending++
+    try {
+      return await spec.handler(input ? input.data : params)
+    } finally {
+      this.admission.pending--
+    }
   }
 }
 

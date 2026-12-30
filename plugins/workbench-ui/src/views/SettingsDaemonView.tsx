@@ -15,10 +15,11 @@ import { ChevronRight, RefreshCw, RotateCw } from "lucide-react"
 import { type ReactNode, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
 import { CopyButton } from "../components/CopyButton.js"
+import { DaemonUpdateNotice } from "../components/DaemonUpdateNotice.js"
 import { SettingsPage } from "../components/SettingsPage.js"
 import { useStore } from "../hooks.js"
 import { delay } from "../lib/delay.js"
-import { getDesktopBridge } from "../lib/desktop.js"
+import { desktopForEndpoint } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
@@ -50,6 +51,10 @@ export function SettingsDaemonView() {
     })
   }
   const daemon = useStore(stores.daemon)
+  const canRecover =
+    daemon.state === "offline" &&
+    daemon.endpoint &&
+    desktopForEndpoint(daemon.endpoint.url)?.restartDaemon
   const [switcherOpen, setSwitcherOpen] = useState(false)
 
   function statusMeta(state: ConnectionState): {
@@ -79,6 +84,7 @@ export function SettingsDaemonView() {
   return (
     <SettingsPage layout="form" id="settings-daemon-view" title={t.system}>
       <SettingsCard title={t.daemonConnection}>
+        <DaemonUpdateNotice inSettings />
         <SettingsRow
           label={t.connectionStatus}
           feedback={
@@ -121,13 +127,13 @@ export function SettingsDaemonView() {
           <Button
             data-testid="restart-daemon-button"
             loading={restarting}
-            disabled={restarting || daemon.state !== "online"}
+            disabled={restarting || (daemon.state !== "online" && !canRecover)}
             onClick={() => void restart()}
             size="sm"
             variant="secondary"
           >
             <RotateCw size={14} />
-            {t.restartDaemon}
+            {restarting ? t.restartingDaemon : t.restartDaemon}
           </Button>
           <Button
             data-testid="settings-daemon-switch-button"
@@ -496,34 +502,32 @@ export async function requestDaemonRestart(
   const expired = () =>
     signal?.aborted || generation !== client.endpointGeneration
   if (expired()) return
-  const bridge = getDesktopBridge()
-  if (
-    bridge?.restartDaemon &&
-    (!endpoint || new URL(endpoint).origin === window.location.origin)
-  ) {
+  const bridge = desktopForEndpoint(endpoint)
+  if (bridge?.restartDaemon) {
     const resume = client.pauseForRestart()
     try {
       await bridge.restartDaemon()
       if (expired()) return
       return true
-    } catch (error) {
+    } catch {
       if (expired()) return
       resume()
-      throw error
+      // IPC failures include Electron internals. Show the localized recovery prompt.
+      return false
     }
   }
   let result: { restarting: boolean; pid?: number }
   try {
     result = await client.call<typeof result>("daemon.restart", {})
-  } catch (error) {
+  } catch {
     if (expired()) return
-    throw error
+    return false
   }
   if (expired()) return
   if (result.restarting && result.pid) {
     // One health probe loop owns reconnection while the server replaces itself.
     const resume = client.pauseForRestart()
-    const deadline = Date.now() + 60_000
+    const deadline = Date.now() + 90_000
     let interval = 1500
     while (Date.now() + 500 < deadline) {
       await delay(interval, signal)

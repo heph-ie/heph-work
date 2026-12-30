@@ -43,7 +43,7 @@ import { providerText } from "../lib/provider-text.js"
 import { projectTimeline, type StreamEntry } from "../lib/stream-entries.js"
 import { type StreamBlock, streamSpacing } from "../lib/stream-spacing.js"
 import { projectTurnSegments } from "../lib/turn-segments.js"
-import { type AgentLabel, useAgentLabels } from "../lib/useAgentLabels.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { type StreamCommands, useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
@@ -419,7 +419,7 @@ const AssistantRow = memo(function AssistantRow({
   turnEvents: readonly TurnEvent[]
   artifacts: readonly ArtifactRef[]
   agents: readonly AgentProfile[]
-  agent?: AgentLabel
+  agent?: AgentProfile
   leadAgentId?: string
   isSubagent: boolean
   worktreePath?: string
@@ -679,6 +679,7 @@ const AssistantRow = memo(function AssistantRow({
           {showIdentity && (
             <>
               <AgentAvatar
+                kind={agent?.kind}
                 avatar={agent?.avatar}
                 name={displayName}
                 providerId={agent?.providerId ?? agentId ?? "codex"}
@@ -779,6 +780,7 @@ const HumanMessageRow = memo(function HumanMessageRow({
   const seen = new Set<string>()
   const renderedBody = renderMarkdown(message.body, agents, message.id, {
     ...markdownOptions,
+    delegationTargets: message.delegationTargets,
     onLocalImage: (path) => seen.add(path),
   })
   const images = imageAttachments(markdownOptions, artifacts, seen, message)
@@ -1034,6 +1036,7 @@ export function TurnStream({
         title: child.title ?? childAgent?.name ?? t.subagent,
         agentId: childAgent?.providerId ?? "?",
         agentLabel: childAgent?.name ?? "",
+        agentKind: childAgent?.kind,
         avatar: childAgent?.avatar,
         workspaceId: child.workspaceId,
         channelId: child.channelId,
@@ -1074,6 +1077,7 @@ export function TurnStream({
     threadId,
     {
       tasks: delegatedTasks,
+      channelLeadId: channel?.leadAgentId,
       cards: childCards,
       providers,
     },

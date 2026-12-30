@@ -394,7 +394,11 @@
   max-width: 100%;
   justify-self: end;
 }
-.htd-agent svg {
+.htd-agent > :where(span) {
+  vertical-align: middle;
+  margin-inline-end: 3px;
+}
+.htd-agent > svg {
   display: inline;
   vertical-align: -2px;
   margin-inline-end: 3px;

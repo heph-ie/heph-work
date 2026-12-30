@@ -5,13 +5,7 @@ export function isSubagentThread(thread: Thread): boolean {
   return thread.relationshipToParent === "subagent"
 }
 
-export const PRESET_LABELS: Record<string, string> = {
-  "claude-code": "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  pi: "Pi",
-  antigravity: "Antigravity",
-}
+export { engineLabel } from "@heph/protocol"
 
 export const DEFAULT_PRESET_PRIORITY = [
   "claude-code",
@@ -204,14 +198,4 @@ export function conversationDisplayTitle(
     ? names.slice(0, 2).join(", ") +
         (names.length > 2 ? ` +${names.length - 2}` : "")
     : fallbackMain
-}
-
-export function uniqueEngineName(
-  base: string,
-  agents: readonly AgentProfile[],
-) {
-  const names = new Set(agents.map((a) => a.name.toLowerCase()))
-  let name = base
-  for (let i = 2; names.has(name.toLowerCase()); i++) name = `${base} ${i}`
-  return name
 }

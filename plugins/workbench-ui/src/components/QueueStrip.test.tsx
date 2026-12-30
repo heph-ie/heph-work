@@ -40,6 +40,7 @@ function setup(...rows: MessageDelivery[]) {
   stores.agent.set(() => [
     {
       id: "agent",
+      kind: "role",
       name: "Pilot",
       workspaceId: "ws",
       providerId: "codex",
@@ -83,28 +84,19 @@ function editBody(value: string) {
 }
 
 it("uses the bare engine's display name for a queued follow-up", () => {
-  const agentProfileId = "engine-ws-Y29kZXg.ask"
+  const agentProfileId = "engine-ws-codex.ask"
   const { stores } = setup({ ...item, agentProfileId })
   act(() =>
-    stores.message.set(() => [
+    stores.agent.set((roles) => [
+      ...roles,
       {
-        id: "notice",
-        threadId: "parent",
-        sequence: 1,
-        authorType: "system",
-        authorLabel: "system",
-        body: "Delegated",
+        id: agentProfileId,
+        kind: "engine",
+        name: "Codex",
+        workspaceId: "ws",
+        providerId: "codex",
+        permissionPolicy: "ask",
         createdAt: item.createdAt,
-        hopCount: 0,
-        notice: {
-          kind: "delegation_started",
-          taskId: "task",
-          childThreadId: item.threadId,
-          title: "Review",
-          targetAgentProfileId: agentProfileId,
-          targetAgentName: "codex",
-          isolation: "shared",
-        },
       },
     ]),
   )

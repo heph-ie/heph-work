@@ -1,4 +1,4 @@
-import type { Thread } from "@heph/protocol"
+import type { AgentProfile, Thread, Turn } from "@heph/protocol"
 import {
   Button,
   ConfirmDialog,
@@ -20,7 +20,10 @@ import {
 import { type ReactNode, useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
-import { delegatedTaskStatusMeta } from "../lib/delegation-roster.js"
+import {
+  delegatedTaskStatusMeta,
+  resolveRunPresentation,
+} from "../lib/delegation-roster.js"
 import { providerKey } from "../lib/provider-subagents.js"
 import { providerText } from "../lib/provider-text.js"
 import {
@@ -136,15 +139,20 @@ function CheckpointRevert({
 
 function TurnDetails({
   data,
+  turns,
+  labels,
+  leadId,
   thread,
   worktreePath,
 }: {
   data: OverviewSection
+  labels: ReadonlyMap<string, AgentProfile>
+  turns: readonly Turn[]
+  leadId?: string
   thread: Thread
   worktreePath?: string
 }) {
   const { setInspector, openDiff, openFiles, stores, t } = useApp()
-  const labels = useAgentLabels()
   const trees = useStore(stores.worktree)
   const { workspaceId, channelId, id: threadId } = thread
   const scope = { workspaceId, channelId, threadId, worktreePath }
@@ -155,11 +163,8 @@ function TurnDetails({
       {data.tasks.map((task) => {
         const managed = "childThreadId" in task
         const title = providerText(task.title) || t.subagent
-        const agent = labels.get(
-          managed
-            ? task.targetAgentProfileId
-            : (thread.activeAgentProfileId ?? ""),
-        )
+        const run = resolveRunPresentation(task, turns, leadId, labels, t)
+        const { agent } = run
         const status = delegatedTaskStatusMeta(task.status, t)
         return (
           <button
@@ -168,6 +173,7 @@ function TurnDetails({
             title={title}
             key={managed ? task.id : providerKey(task)}
             data-testid="overview-subagent"
+            data-run-kind={run.runKind}
             onClick={() =>
               setInspector({
                 kind: "subagent",
@@ -189,13 +195,13 @@ function TurnDetails({
               })
             }
           >
-            <AgentAvatar
-              size="sm"
-              name={agent?.name ?? title}
-              avatar={agent?.avatar}
-              providerId={agent?.providerId ?? "?"}
-            />
-            <span className="flex-1 truncate">{title}</span>
+            {agent && <AgentAvatar {...agent} size="sm" />}
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{title}</span>
+              <span className="block truncate text-[11px] text-ink-muted">
+                {run.label}
+              </span>
+            </span>
             <StatusBadge {...status} />
           </button>
         )
@@ -287,7 +293,7 @@ export function ThreadOverview({
   const workspace = useStore(stores.workspace).find(
     (item) => item.id === thread?.workspaceId,
   )
-  const agents = useStore(stores.agent)
+  const labels = useAgentLabels()
   const tree = useStore(stores.worktree).find(
     (item) => item.id === thread?.worktreeId,
   )
@@ -329,9 +335,9 @@ export function ThreadOverview({
     (item) =>
       item.parentThreadId === threadId && item.relationshipToParent === "fork",
   )
-  const members = channel
-    ? [...new Set([channel.leadAgentId, ...channel.memberAgentIds])]
-    : []
+  const leadId = thread.activeAgentProfileId ?? channel?.leadAgentId
+  const members =
+    channel && leadId ? [...new Set([leadId, ...channel.memberAgentIds])] : []
   const permissions = {
     readonly: t.accessReadonly,
     ask: t.accessAsk,
@@ -340,6 +346,9 @@ export function ThreadOverview({
   }
   const scope = {
     thread,
+    labels,
+    turns,
+    leadId,
     worktreePath: tree?.status === "removed" ? undefined : path,
   }
   return (
@@ -374,7 +383,7 @@ export function ThreadOverview({
           </div>
         )}
         {members.map((id) => {
-          const agent = agents.find((item) => item.id === id)
+          const agent = labels.get(id)
           if (!agent) return null
           const model =
             turns.findLast(
@@ -384,16 +393,11 @@ export function ThreadOverview({
             agent.providerId
           return (
             <div key={id} className="flex items-center gap-2">
-              <AgentAvatar
-                avatar={agent.avatar}
-                providerId={agent.providerId}
-                name={agent.name}
-                size="sm"
-              />
+              <AgentAvatar {...agent} size="sm" />
               <span className="max-w-1/3 truncate font-medium text-ink-primary">
                 {agent.name}
               </span>
-              {id === channel?.leadAgentId && (
+              {id === leadId && (
                 <span className="text-ink-muted">{t.lead}</span>
               )}
               <span title={model} className="ml-auto truncate">

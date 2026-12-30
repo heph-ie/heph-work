@@ -1,4 +1,4 @@
-import { HostToolsPolicySchema } from "@heph/protocol"
+import { EngineDefaultsSchema } from "@heph/protocol"
 import { TextGenerationService } from "./text-generation.js"
 import { probeTransientAcpSession } from "./transient-session.js"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
@@ -114,10 +114,19 @@ const agentFields = z.object({
       z.string().refine((v) => !v.includes("\0")),
     )
     .optional(),
-  hostToolsPolicy: HostToolsPolicySchema.optional(),
+  ...EngineDefaultsSchema.shape,
   label: z.string().trim().min(1).optional(),
   nativeConfigPath: z.string().optional(),
 })
+function engineDefaults(config?: AgentPresetOverride) {
+  return {
+    defaultModel: config?.defaultModel ?? null,
+    defaultConfigOptions: config?.defaultConfigOptions ?? {},
+    permissionPolicy: config?.permissionPolicy ?? "ask",
+    hostToolsPolicy: config?.hostToolsPolicy ?? "agent",
+  }
+}
+
 function runCommand(
   command: string,
   args: string[],
@@ -292,8 +301,7 @@ export class AcpRuntimeService extends Service {
     this.ctx.effect(() => () => this.dispose(), "acp.dispose")
   }
 
-  private settings() {
-    const config = this.agents.load()
+  private settings(config = this.agents.load()) {
     const overrides: Record<string, AgentPresetOverride> = Object.assign(
       Object.create(null),
       this.defaults,
@@ -312,11 +320,15 @@ export class AcpRuntimeService extends Service {
     })
     return { ...config, overrides, customPresets }
   }
-  private probes(settings = this.settings()) {
-    return probePresets(settings.overrides, {
+  private async probes(settings = this.settings()) {
+    const probes = await probePresets(settings.overrides, {
       extraDirs: extraBinaryDirs(this.homeDir),
       customPresets: settings.customPresets,
     })
+    return probes.map((probe) => ({
+      ...probe,
+      ...engineDefaults(settings.overrides[probe.id]),
+    }))
   }
 
   private async resolveDraftingPreset(
@@ -359,7 +371,6 @@ export class AcpRuntimeService extends Service {
         overrideCommand: value?.command,
         overrideArgs: value?.args,
         env: value?.env ?? {},
-        hostToolsPolicy: value?.hostToolsPolicy ?? "agent",
         nativeConfigPath: native?.path,
         nativeConfigExists: native ? existsSync(native.path) : undefined,
         nativeConfigFormat: native?.format,
@@ -413,6 +424,13 @@ export class AcpRuntimeService extends Service {
           config.overrides[id] = { ...config.overrides[id], ...fields }
         }
         this.agents.save(config)
+        if (this.ctx.store.agents.get(`engine:${id}`)) {
+          this.ctx.store.agents.ensureEngine({
+            providerId: id,
+            displayName: agent?.label,
+            ...engineDefaults(this.settings(config).overrides[id]),
+          })
+        }
         return this.updated(id)
       },
     )

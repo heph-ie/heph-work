@@ -18,6 +18,11 @@ import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider, useApp } from "../app-context.js"
 import { createClientKernel } from "../client-kernel.js"
 import { en } from "../i18n/en.js"
+import { zhCN } from "../i18n/zh-CN.js"
+import {
+  classifyRunKind,
+  resolveRunPresentation,
+} from "../lib/delegation-roster.js"
 import { Toaster } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
@@ -144,7 +149,18 @@ it("shares one live clock across visible rows and freezes each elapsed duration 
 })
 
 it("shows only real controls on mixed rows and never invents a provider thread", () => {
-  const { update } = mount([])
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [
+    {
+      id: "codex",
+      kind: "engine",
+      name: "Codex",
+      providerId: "codex",
+      permissionPolicy: "ask",
+      createdAt,
+    },
+  ])
+  const { update } = mount([], {}, stores)
   expect(rows()).toHaveLength(0)
   update([task("single")])
   expect(rows()).toHaveLength(1)
@@ -217,7 +233,7 @@ it("prioritizes human decisions, failures and running tasks over peer questions,
     providers: [{ ...provider, status: "failed", summary: "Failed to review" }],
   }
   const { update } = mount(tasks, props, stores)
-  const summary = screen.getByRole("button", { name: /5 concurrent subagents/ })
+  const summary = screen.getByRole("button", { name: /5 runs/ })
   expect(summary.textContent).toContain("1 needs approval")
   expect(rows()).toHaveLength(3)
   expect(rows()[0].textContent).toContain("Task gate")
@@ -249,7 +265,7 @@ it("collapses a settled group at the fourth row and keeps failed or cancelled co
   expect(rows()).toHaveLength(3)
   update([...tasks.slice(0, 3), task("d", "completed")])
   expect(rows()).toHaveLength(0)
-  const summary = screen.getByRole("button", { name: /4 concurrent subagents/ })
+  const summary = screen.getByRole("button", { name: /4 delegated/ })
   expect(summary.textContent).toMatch(/1 failed/)
   expect(summary.textContent).toMatch(/1 cancelled/)
   fireEvent.click(summary)
@@ -586,7 +602,7 @@ it("summarizes all six children, including a sanitized real pending decision", (
   )
   expect(
     screen.getByRole("button", {
-      name: "6 concurrent subagents · 1 needs approval · 2 running · 3 done",
+      name: "6 delegated · 1 needs approval · 2 running · 3 done",
     }),
   ).toBeTruthy()
   expect(row("approval").textContent).toContain("Run deploy")
@@ -636,4 +652,91 @@ it("ignores late stale inspections while a newer revision is in flight", async (
   await act(async () => older.resolve({ isGit: true, branch: "stale" }))
   expect(row("a").textContent).not.toContain("stale")
   expect(row("a").textContent).toContain("newer")
+})
+
+it("uses the original turn owner after a lead switch, even for same-CLI roles", () => {
+  const parent = { ...turn, threadId: parentThreadId, id: "main" }
+  const self = { ...task("clone"), parentTurnId: parent.id }
+  const role = { ...self, id: "review", targetAgentProfileId: "reviewer" }
+  const labels = new Map([
+    [
+      "reviewer",
+      {
+        id: "reviewer",
+        name: "Reviewer",
+        kind: "role" as const,
+        providerId: "codex",
+        permissionPolicy: "ask" as const,
+        createdAt,
+      },
+    ],
+  ])
+  expect(classifyRunKind(provider, "codex")).toBe("subagent")
+  expect(classifyRunKind(self, "codex")).toBe("subagent")
+  expect(classifyRunKind(role, "codex")).toBe("delegation")
+  const resolve = (run: DelegatedTask | ProviderSubagent) =>
+    resolveRunPresentation(run, [parent], "reviewer", labels, zhCN)
+  expect(resolve(self)).toMatchObject({ label: "子代理", readOnly: false })
+  expect(resolve(role)).toMatchObject({
+    label: "委派 · Reviewer",
+    isEngineTarget: false,
+    readOnly: false,
+  })
+  expect(resolve(provider)).toMatchObject({
+    label: "子代理 · 原生",
+    origin: "provider",
+    readOnly: true,
+  })
+})
+
+it("renders a branded target beside the delegated badge and respects the channel lead fallback", () => {
+  const stores = createWorkbenchStores()
+  const id = "engine-ws-claude-code.readonly"
+  stores.agent.set(() => [
+    {
+      id,
+      name: "Claude Code",
+      kind: "engine",
+      providerId: "claude-code",
+      permissionPolicy: "readonly",
+      createdAt,
+    },
+  ])
+  mount(
+    [task("self"), { ...task("other"), targetAgentProfileId: id }],
+    { channelLeadId: "codex", providers: [provider] },
+    stores,
+  )
+  expect(row("self").dataset.runKind).toBe("subagent")
+  expect(row("other").dataset.runKind).toBe("delegation")
+  expect(within(row("other")).getByText("Delegated · Claude Code")).toBeTruthy()
+  expect(
+    row("other").querySelector('[data-avatar-kind="engine"] svg'),
+  ).toBeTruthy()
+  expect(screen.getByText("Subagent · Native")).toBeTruthy()
+})
+
+it("loads a failed child's error when the task has no saved outcome", async () => {
+  const stores = createWorkbenchStores()
+  const child = { ...turn, status: "failed" as const }
+  stores.turn.set(() => [child])
+  const call = vi.fn().mockResolvedValue({
+    daemonInstanceId: "daemon",
+    snapshotSeq: 5,
+    events: [event(1, "error", { message: "Archived failure" })],
+    hasMore: false,
+    nextAfterSequence: 1,
+  })
+  stores.turnHistory.seed({ call } as unknown as DaemonRpcClient, {
+    daemonInstanceId: "daemon",
+    snapshotSeq: 5,
+    turns: [child],
+    turnEventSummaries: [
+      { turnId: child.id, eventCount: 1, kinds: ["error"], toolCount: 0 },
+    ],
+  })
+  mount([task("a", "failed")], {}, stores, call)
+  await waitFor(() =>
+    expect(row("a").textContent).toContain("Archived failure"),
+  )
 })

@@ -9,14 +9,14 @@ import {
   accessLevelLabel,
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
+  updateAgentAccess,
 } from "../lib/permissions.js"
 import {
+  engineLabel,
   isActiveAgent,
-  PRESET_LABELS,
-  uniqueEngineName,
   upsertEntity,
 } from "../lib/project-helpers.js"
-import { useEngineIds } from "../lib/useEngineIds.js"
+import { useEnginePresets } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 
@@ -80,6 +80,16 @@ function useAction() {
   return { busy, run }
 }
 
+function useActiveRoles(workspaceId: string) {
+  const { stores } = useApp()
+  return useStore(stores.agent).filter(
+    (a) =>
+      a.kind !== "engine" &&
+      isActiveAgent(a) &&
+      (!a.workspaceId || a.workspaceId === workspaceId),
+  )
+}
+
 export function QuickAddAgentPopover({
   channel,
   onClose,
@@ -94,17 +104,14 @@ export function QuickAddAgentPopover({
   const { client, stores, t, toast } = useApp()
   const ref = useDismiss(standalone ? onClose : undefined)
   const { busy, run } = useAction()
-  const engines = useEngineIds()
-  const agents = useStore(stores.agent).filter(
-    (a) => !a.workspaceId || a.workspaceId === channel.workspaceId,
-  )
-  const available = agents.filter(
-    (a) => isActiveAgent(a) && !channel.memberAgentIds.includes(a.id),
+  const engines = useEnginePresets()
+  const available = useActiveRoles(channel.workspaceId).filter(
+    (a) => !channel.memberAgentIds.includes(a.id),
   )
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState("")
   const [selectedProvider, setProvider] = useState<string>()
-  const providerId = selectedProvider ?? engines[0]
+  const providerId = selectedProvider ?? engines[0]?.id
   const pendingJoins = useRef(new Map<string, string>())
   const generation = client.endpointGeneration
   async function add(agent: AgentProfile) {
@@ -121,27 +128,29 @@ export function QuickAddAgentPopover({
     onClose()
   }
 
-  async function create(engineId?: string) {
+  async function addEngine(providerId: string) {
+    const agent = await client.call<AgentProfile>("agent.ensureEngine", {
+      providerId,
+    })
+    if (generation !== client.endpointGeneration) return
+    stores.agent.set((prev) => upsertEntity(prev, agent))
+    await add(agent)
+  }
+
+  async function createRole() {
+    if (!name.trim() || !providerId) return
     const key = JSON.stringify([
       generation,
       channel.id,
-      engineId ?? providerId,
-      engineId ? null : name.trim(),
+      providerId,
+      name.trim(),
     ])
     const pending = pendingJoins.current.get(key)
     const created = pending && available.find((agent) => agent.id === pending)
     if (created) return add(created)
-    const uniqueName = engineId
-      ? uniqueEngineName(
-          engineId === "claude-code" ? "claude" : engineId,
-          agents,
-        )
-      : name.trim()
-    if (!uniqueName) return
     const agent = await client.call<AgentProfile>("agent.create", {
-      ...(engineId ? { workspaceId: channel.workspaceId } : {}),
-      name: uniqueName,
-      providerId: engineId ?? providerId,
+      name: name.trim(),
+      providerId,
       permissionPolicy: readDefaultAccessLevel(),
       hostToolsPolicy: readDefaultHostToolsPolicy(),
     })
@@ -158,7 +167,23 @@ export function QuickAddAgentPopover({
       className={`${panel} ${className}`}
     >
       <fieldset disabled={busy} className="min-w-0">
-        {available.length > 0 && <div className={label}>{t.agentLibrary}</div>}
+        {engines.length > 0 && (
+          <div className={label}>{t.agentsPermissions}</div>
+        )}
+        {engines.map((engine) => (
+          <button
+            type="button"
+            key={engine.id}
+            aria-label={engineLabel(engine)}
+            className={row}
+            disabled={channel.memberAgentIds.includes(`engine:${engine.id}`)}
+            onClick={() => run(() => addEngine(engine.id))}
+          >
+            <AgentIcon agentId={engine.id} size="16" />
+            {engineLabel(engine)}
+          </button>
+        ))}
+        {available.length > 0 && <div className={label}>{t.agents}</div>}
         {available.map((a) => (
           <button
             type="button"
@@ -170,21 +195,10 @@ export function QuickAddAgentPopover({
             <span className="truncate">{a.name}</span>
           </button>
         ))}
-        <div className={label}>{t.agentsPermissions}</div>
-        {engines.map((id) => (
-          <button
-            type="button"
-            key={id}
-            className={row}
-            onClick={() => run(() => create(id))}
-          >
-            <AgentIcon agentId={id} size="16" />
-            {PRESET_LABELS[id] ?? id}
-          </button>
-        ))}
         <button
           type="button"
           className={`${row} text-accent-text`}
+          disabled={!engines.length}
           aria-expanded={creating}
           onClick={() => setCreating(!creating)}
         >
@@ -202,7 +216,7 @@ export function QuickAddAgentPopover({
                 if (isImeCompositionKey(e)) return
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  void run(() => create())
+                  void run(createRole)
                 }
               }}
             />
@@ -211,18 +225,18 @@ export function QuickAddAgentPopover({
               className="min-w-0"
               size="sm"
               disabled={busy}
-              value={providerId}
+              value={providerId ?? ""}
               onChange={setProvider}
-              options={engines.map((value) => ({
-                value,
-                label: PRESET_LABELS[value] ?? value,
+              options={engines.map((engine) => ({
+                value: engine.id,
+                label: engineLabel(engine),
               }))}
             />
             <button
               type="button"
               className={`${row} justify-center bg-hover`}
               disabled={!name.trim()}
-              onClick={() => run(() => create())}
+              onClick={() => run(createRole)}
             >
               {t.addAgentToThread}
             </button>
@@ -240,7 +254,9 @@ export function ConversationTeamStack({
   thread?: Thread
   channel: Channel
 }) {
-  const { client, stores, t } = useApp()
+  const { client, stores, t, navigate } = useApp()
+  const generation = client.endpointGeneration
+  const roles = useActiveRoles(channel.workspaceId)
   const { busy, run } = useAction()
   const leadId = thread?.activeAgentProfileId ?? channel.leadAgentId
   const members = useStore(stores.agent)
@@ -270,24 +286,45 @@ export function ConversationTeamStack({
   const agent = members.find((a) => open && open !== "add" && a.id === open.id)
   const isLead = agent?.id === leadId
 
-  function change(id: string, remove = false) {
+  const engines = useEnginePresets(true, !!thread && !!isLead)
+  const ceiling = thread?.permissionPolicyCeiling
+  const levels = ceiling
+    ? ACCESS_LEVELS.slice(0, ACCESS_LEVELS.indexOf(ceiling) + 1)
+    : ACCESS_LEVELS
+
+  function switchLead(
+    target: { agentProfileId: string } | { providerId: string },
+  ) {
     return run(async () => {
-      if (thread && !remove) {
-        const result = await client.call<{ thread: Thread }>(
-          "thread.switchAgent",
-          { threadId: thread.id, agentProfileId: id },
-        )
+      if (thread) {
+        const result = await client.call<{
+          thread: Thread
+          channel: Channel
+          agent: AgentProfile
+        }>("thread.switchAgent", { threadId: thread.id, ...target })
+        if (generation !== client.endpointGeneration) return
+        stores.agent.set((prev) => upsertEntity(prev, result.agent))
+        stores.channel.set((prev) => upsertEntity(prev, result.channel))
         stores.thread.set((prev) => upsertEntity(prev, result.thread))
-        close()
-        return
-      }
-      const updated = await client.call<Channel>(
-        remove ? "channel.removeMember" : "channel.reassignLead",
-        {
+      } else if ("agentProfileId" in target) {
+        const updated = await client.call<Channel>("channel.reassignLead", {
           channelId: channel.id,
-          ...(remove ? { agentId: id } : { leadAgentId: id }),
-        },
-      )
+          leadAgentId: target.agentProfileId,
+        })
+        if (generation !== client.endpointGeneration) return
+        stores.channel.set((prev) => upsertEntity(prev, updated))
+      }
+      close()
+    })
+  }
+
+  function removeMember(agentId: string) {
+    return run(async () => {
+      const updated = await client.call<Channel>("channel.removeMember", {
+        channelId: channel.id,
+        agentId,
+      })
+      if (generation !== client.endpointGeneration) return
       stores.channel.set((prev) => upsertEntity(prev, updated))
       close()
     })
@@ -317,13 +354,10 @@ export function ConversationTeamStack({
             title={title}
             aria-label={title}
             aria-expanded={agent === a}
-            className={circle}
+            className={`${circle} ${lead ? "z-10 outline outline-1 outline-accent/70" : ""}`}
             onClick={() => setOpen(agent === a ? null : { id: a.id })}
           >
-            <AgentAvatar
-              {...a}
-              className={`!size-[26px] rounded-full ${lead ? "ring-1 ring-accent/70" : ""}`}
-            />
+            <AgentAvatar {...a} className="!size-[26px] rounded-full" />
           </button>
         )
       })}
@@ -379,13 +413,19 @@ export function ConversationTeamStack({
                   {agent.description}
                 </p>
               )}
-              {!isLead && members.length <= 1 && (
+              {!isLead && (
                 <button
                   type="button"
                   role="menuitem"
                   disabled={busy}
                   className={row}
-                  onClick={() => change(agent.id)}
+                  onClick={() =>
+                    switchLead(
+                      thread && agent.kind === "engine"
+                        ? { providerId: agent.providerId }
+                        : { agentProfileId: agent.id },
+                    )
+                  }
                 >
                   {t.setLead}
                 </button>
@@ -396,59 +436,112 @@ export function ConversationTeamStack({
                   ariaLabel={t.accessLevel}
                   size="sm"
                   className="min-w-0"
-                  disabled={busy}
-                  value={agent.permissionPolicy}
-                  options={ACCESS_LEVELS.map((value) => ({
+                  disabled={
+                    busy || (agent.kind === "engine" && !!agent.workspaceId)
+                  }
+                  value={
+                    levels.includes(agent.permissionPolicy)
+                      ? agent.permissionPolicy
+                      : (ceiling ?? agent.permissionPolicy)
+                  }
+                  options={levels.map((value) => ({
                     value,
                     label: accessLevelLabel(value, t),
                   }))}
                   onChange={(permissionPolicy) => {
                     void run(async () => {
-                      const updated = await client.call<AgentProfile>(
-                        "agent.update",
-                        { agentId: agent.id, permissionPolicy },
+                      const updated = await updateAgentAccess(
+                        client,
+                        agent,
+                        permissionPolicy,
                       )
+                      if (generation !== client.endpointGeneration) return
                       stores.agent.set((prev) => upsertEntity(prev, updated))
                     })
                   }}
                 />
               </div>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={
-                  busy ||
-                  isLead ||
-                  agent.id === channel.leadAgentId ||
-                  channel.memberAgentIds.length <= 1
-                }
-                className={`${row} text-status-fail-fg`}
-                onClick={() => change(agent.id, true)}
-              >
-                {t.removeFromThread}
-              </button>
-              {members.length > 1 && (
+              {!isLead ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={
+                    busy ||
+                    agent.id === channel.leadAgentId ||
+                    channel.memberAgentIds.length <= 1
+                  }
+                  className={`${row} text-status-fail-fg`}
+                  onClick={() => removeMember(agent.id)}
+                >
+                  {t.removeFromThread}
+                </button>
+              ) : (
                 <>
-                  <div className={`${label} mt-1 border-t border-hairline`}>
-                    {t.switchLead}
-                  </div>
-                  <div role="listbox" aria-label={t.switchLead}>
-                    {members.map((a) => (
+                  <div
+                    role="listbox"
+                    aria-label={t.switchLead}
+                    className="mt-1 border-t border-hairline pt-1"
+                  >
+                    {engines.length > 0 && (
+                      <div className={label}>{t.agentsPermissions}</div>
+                    )}
+                    {engines.map((engine) => {
+                      const selected =
+                        agent.kind === "engine" &&
+                        agent.providerId === engine.id
+                      return (
+                        <button
+                          key={engine.id}
+                          type="button"
+                          role="option"
+                          aria-label={engineLabel(engine)}
+                          data-value={`engine:${engine.id}`}
+                          aria-selected={selected}
+                          disabled={busy || selected}
+                          className={row}
+                          onClick={() => switchLead({ providerId: engine.id })}
+                        >
+                          <AgentIcon agentId={engine.id} size="16" />
+                          <span className="truncate">
+                            {engineLabel(engine)}
+                          </span>
+                          {selected && <span aria-hidden>✓</span>}
+                        </button>
+                      )
+                    })}
+                    {thread && roles.length > 0 && (
+                      <div className={label}>{t.agents}</div>
+                    )}
+                    {(thread ? roles : members).map((a) => (
                       <button
                         key={a.id}
                         type="button"
                         role="option"
+                        aria-label={a.name}
                         data-value={a.id}
                         aria-selected={a.id === leadId}
                         disabled={busy || a.id === leadId}
                         className={row}
-                        onClick={() => change(a.id)}
+                        onClick={() => switchLead({ agentProfileId: a.id })}
                       >
                         <AgentAvatar {...a} size="sm" />
                         <span className="truncate">{a.name}</span>
-                        {a.id === leadId && "✓"}
+                        {a.id === leadId && <span aria-hidden>✓</span>}
                       </button>
                     ))}
+                  </div>
+                  <div className="mt-1 border-t border-hairline pt-1">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={`${row} text-accent-text`}
+                      onClick={() => {
+                        close()
+                        navigate({ kind: "settings-agents" })
+                      }}
+                    >
+                      + {t.manageRoles}
+                    </button>
                   </div>
                 </>
               )}

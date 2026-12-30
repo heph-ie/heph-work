@@ -10,7 +10,7 @@ import {
   LoaderCircle,
   Plus,
 } from "lucide-react"
-import { useCallback, useEffect, useState } from "react"
+import { type ReactNode, useCallback, useEffect, useState } from "react"
 import { type TaskAction, TaskCard } from "./TaskCard.js"
 import { Editor, TaskDialog } from "./TaskDialogs.js"
 import { type CreateDraft, openThread, useView } from "./view.js"
@@ -240,8 +240,18 @@ export function BoardView({
             options={[
               { value: "", label: t("All agents", "所有智能体") },
               ...snapshot.agents
-                .filter((a) => !workspace || workspace === a.workspaceId)
-                .map((a) => ({ value: a.id, label: a.name })),
+                .filter(
+                  (a) =>
+                    (!workspace ||
+                      !a.workspaceId ||
+                      workspace === a.workspaceId) &&
+                    (a.kind !== "engine" || !a.workspaceId),
+                )
+                .map((a) => ({
+                  value: a.id,
+                  label: a.name,
+                  icon: ctx.ui.agentAvatar(a) as ReactNode,
+                })),
             ]}
           />
         </div>

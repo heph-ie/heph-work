@@ -1,6 +1,7 @@
 import type { HostContext } from "@heph/kernel"
 import { defineAgentTool } from "@heph/plugin-sdk/host"
 import {
+  EngineProbeSchema,
   ExecutionConfigSchema,
   isAgentAvailable,
   projectAcpOptions,
@@ -21,14 +22,7 @@ const input = z
     "Specify at most one agentProfileId, engine or providerId",
   )
 
-const probes = z.array(
-  z.object({
-    id: provider,
-    label: z.string().optional(),
-    available: z.boolean(),
-    enabled: z.boolean().optional(),
-  }),
-)
+const probes = z.array(EngineProbeSchema)
 
 export async function listEnabledEngines(ctx: HostContext) {
   if (!ctx.rpc.has("acp.probePresets")) return []
@@ -36,7 +30,7 @@ export async function listEnabledEngines(ctx: HostContext) {
   return probes
     .parse(result)
     .filter(({ available, enabled }) => available && enabled !== false)
-    .map(({ id, label }) => ({ id, label: label ?? id }))
+    .map(({ available: _available, enabled: _enabled, ...engine }) => engine)
 }
 
 export function registerInspectAgent(ctx: HostContext) {
@@ -57,6 +51,7 @@ export function registerInspectAgent(ctx: HostContext) {
           throw new Error("Agent unavailable for inspection")
         const agents = ctx.store.agents
           .listByWorkspace(caller.workspaceId, { includeArchived: false })
+          .filter((a) => a.kind !== "engine")
           .map(({ id, name, providerId, permissionPolicy }) => ({
             id,
             name,
@@ -98,7 +93,7 @@ export function registerInspectAgent(ctx: HostContext) {
           .catch(() => undefined)
         return {
           agents,
-          engines,
+          engines: engines.map(({ id, label }) => ({ id, label })),
           inspected: {
             ...target,
             ...projectAcpOptions(meta),

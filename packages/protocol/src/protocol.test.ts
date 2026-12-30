@@ -24,6 +24,7 @@ import {
   DelegatedTaskStatusSchema,
   formatAgentPersonaBlock,
   GateOptionSchema,
+  isEngineAgent,
   McpServerSpecSchema,
   MemberSessionSchema,
   MessageSchema,
@@ -151,6 +152,25 @@ describe("@heph/protocol AgentProfile validation", () => {
       }
     },
   )
+
+  it("defaults to a role and recognizes only explicit engines", () => {
+    const role = AgentProfileSchema.parse(agent)
+    expect(role.kind).toBe("role")
+    expect(isEngineAgent(role)).toBe(false)
+    expect(isEngineAgent()).toBe(false)
+    expect(
+      isEngineAgent(
+        AgentProfileSchema.parse({
+          ...agent,
+          kind: "engine",
+          workspaceId: null,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      AgentProfileSchema.safeParse({ ...agent, kind: "other" }).success,
+    ).toBe(false)
+  })
 
   it("rejects unknown permissionPolicy and hostToolsPolicy", () => {
     expect(

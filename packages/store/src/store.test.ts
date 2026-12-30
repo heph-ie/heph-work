@@ -33,6 +33,41 @@ function setup() {
 }
 
 describe("@heph/store", () => {
+  it("deletes a thread with 25,001 nested turn events in under 1s", () => {
+    const { store, ws, ch, ag } = setup()
+    store.threads.create({ channelId: ch.id, workspaceId: ws.id })
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const session = store.memberSessions.upsert({
+      threadId: thread.id,
+      agentProfileId: ag.id,
+    })
+    const turn = store.turns.start({
+      threadId: thread.id,
+      memberSessionId: session.id,
+    })
+    store.turns.complete({ turnId: turn.id, lastSeenSequence: 0 })
+    store
+      .sql(`
+      WITH RECURSIVE rows(i) AS (
+        SELECT 0 UNION ALL SELECT i+1 FROM rows WHERE i < 25000
+      )
+      INSERT INTO turn_events
+        (id, turn_id, parent_id, sequence, kind, payload, created_at)
+      SELECT 'e'||i, ?, CASE WHEN i > 0 THEN 'e0' END,
+        i, 'thinking', '{}', CURRENT_TIMESTAMP FROM rows
+    `)
+      .run(turn.id)
+    const start = performance.now()
+    store.threads.delete(thread.id)
+    expect(performance.now() - start).toBeLessThan(1000)
+    expect(store.sql("SELECT 1 FROM turn_events").get()).toBeUndefined()
+    expect(store.threads.get(thread.id)).toBeUndefined()
+    store.close()
+  })
+
   it("keeps stop and seen watermarks when stale sessions update", () => {
     const { store, ws, ag, ch } = setup()
     const thread = store.threads.create({
@@ -1219,7 +1254,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 14,
+        user_version: 17,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1893,7 +1928,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 14,
+        user_version: 17,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
@@ -3036,6 +3071,11 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
     ALTER TABLE automation_runs DROP COLUMN model;
     ALTER TABLE messages DROP COLUMN delegation_targets_json;
     ALTER TABLE messages DROP COLUMN execution_config_json;
+    DROP TRIGGER late_turn_event;
+    DROP INDEX idx_turn_compaction;
+    ALTER TABLE turns DROP COLUMN compaction_cursor;
+    DROP INDEX idx_outbox_retention;
+    ALTER TABLE outbox_effects DROP COLUMN settled_at;
     PRAGMA user_version = 10;
   `
 
@@ -3165,6 +3205,10 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
     store.db.exec(`
       ${downgrade}
       ALTER TABLE automations DROP COLUMN action;
+      DROP INDEX idx_automation_runs_worktree;
+      DROP INDEX idx_work_todos_created_by_agent;
+      DROP INDEX idx_work_todos_source_channel;
+      DROP INDEX idx_work_todos_source_thread;
       ALTER TABLE automation_runs DROP COLUMN worktree_id;
       DROP TABLE work_todo_notes;
       DROP INDEX idx_work_todos_assignee;

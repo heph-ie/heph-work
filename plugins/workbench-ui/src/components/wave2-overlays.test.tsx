@@ -2,6 +2,7 @@
 
 import type { AgentProfile, Channel } from "@heph/protocol"
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -24,6 +25,7 @@ afterEach(cleanup)
 const createdAt = "2026-12-24T00:00:00Z"
 const lead: AgentProfile = {
   id: "agent1",
+  kind: "role",
   workspaceId: "ws",
   name: "Ada",
   providerId: "codex",
@@ -57,8 +59,18 @@ function renderApp(ui: ReactNode) {
       {ui}
     </AppProvider>,
   )
-  return { ...view, call }
+  return { ...view, call, stores }
 }
+
+it("requires an explicit role name even with a default CLI", async () => {
+  const { call } = renderApp(
+    <CreateEntityModal mode="agent" onClose={vi.fn()} />,
+  )
+  expect(screen.getByTestId("create-agent-name")).toHaveProperty("value", "")
+  fireEvent.click(screen.getByTestId("create-modal-submit"))
+  await screen.findByText(en.agentNameRequired)
+  expect(call).not.toHaveBeenCalledWith("agent.create", expect.anything())
+})
 
 it.each([
   [
@@ -123,7 +135,9 @@ it("updates team access and quick-add preset through portalled options", async (
     screen.getByRole("combobox", { name: en.accessLevel }),
   ).findByText(en.accessReadonly)
 
+  call.mockResolvedValue([{ id: "codex", available: true }])
   fireEvent.click(screen.getByTestId("channel-add-agent-button"))
+  await screen.findByRole("button", { name: "Codex" })
   fireEvent.click(screen.getByText(`+ ${en.createAndAddAgent}`))
   choose(en.agentPreset, "Codex")
   expect(
@@ -131,11 +145,12 @@ it("updates team access and quick-add preset through portalled options", async (
   ).toContain("Codex")
 })
 
-it("resumes a failed join with the existing preset agent", async () => {
+it("resumes a failed join with the existing custom role", async () => {
   const { call } = renderApp(<ConversationTeamStack channel={channel} />)
   const agent = { ...lead, id: "new", name: "Helper" }
   let fail = true
   call.mockImplementation(async (method) => {
+    if (method === "acp.probePresets") return [{ id: "codex", available: true }]
     if (method === "agent.create") return agent
     if (method === "channel.addMember") {
       if (fail) {
@@ -151,7 +166,12 @@ it("resumes a failed join with the existing preset agent", async () => {
   })
   fireEvent.click(screen.getByTestId("channel-add-agent-button"))
   const picker = within(screen.getByTestId("quick-add-agent-popover"))
-  const button = picker.getByText("Codex", { selector: "button" })
+  await picker.findByRole("button", { name: "Codex" })
+  fireEvent.click(picker.getByText(`+ ${en.createAndAddAgent}`))
+  fireEvent.change(picker.getByLabelText(en.agentName), {
+    target: { value: "Helper" },
+  })
+  const button = picker.getByText(en.addAgentToThread)
   fireEvent.click(button)
   await picker.findByText("Helper")
   await waitFor(() => expect(button.matches(":disabled")).toBe(false))
@@ -170,4 +190,140 @@ it("resumes a failed join with the existing preset agent", async () => {
       { channelId: channel.id, agentId: agent.id },
     ]),
   )
+})
+
+const thread = {
+  id: "thread",
+  channelId: channel.id,
+  workspaceId: channel.workspaceId,
+  createdAt,
+}
+const claude: AgentProfile = {
+  ...lead,
+  id: "engine:claude-code",
+  kind: "engine",
+  workspaceId: null,
+  providerId: "claude-code",
+  name: "Claude Code",
+}
+
+it("switches directly to an enabled engine or non-member role and applies the complete response", async () => {
+  const solo = { ...channel, memberAgentIds: [lead.id] }
+  const { call, stores } = renderApp(
+    <ConversationTeamStack channel={solo} thread={thread} />,
+  )
+  const grace = stores.agent.getSnapshot()[1]
+  const updated = {
+    channel: {
+      ...channel,
+      memberAgentIds: [lead.id, claude.id],
+      leadAgentId: claude.id,
+    },
+    thread: { ...thread, activeAgentProfileId: claude.id },
+    agent: claude,
+  }
+  call.mockImplementation(async (method) => {
+    if (method === "acp.probePresets")
+      return [
+        { id: "claude-code", available: true },
+        { id: "disabled", available: true, enabled: false },
+        { id: "missing", available: false },
+        { id: "custom", available: true, label: "My CLI" },
+      ]
+    return updated
+  })
+  fireEvent.click(screen.getByTestId("lead-switcher"))
+  const option = await screen.findByRole("option", { name: "Claude Code" })
+  expect(
+    screen.getAllByRole("option").map((o) => o.getAttribute("data-value")),
+  ).toEqual([claude.id, "engine:custom", lead.id, grace.id])
+  expect(screen.getByText("My CLI")).toBeTruthy()
+  fireEvent.click(option)
+  await waitFor(() =>
+    expect(stores.thread.getSnapshot()).toEqual([updated.thread]),
+  )
+  expect(stores.channel.getSnapshot()).toEqual([updated.channel])
+  expect(stores.agent.getSnapshot()).toContainEqual(claude)
+  expect(call).toHaveBeenCalledWith("thread.switchAgent", {
+    threadId: thread.id,
+    providerId: claude.providerId,
+  })
+  fireEvent.click(screen.getByTestId("lead-switcher"))
+  await screen.findByRole("option", { name: "Claude Code" })
+  expect(screen.getAllByRole("option", { name: "Claude Code" })).toHaveLength(1)
+  fireEvent.click(screen.getByRole("option", { name: "Grace" }))
+  expect(call).toHaveBeenCalledWith("thread.switchAgent", {
+    threadId: thread.id,
+    agentProfileId: grace.id,
+  })
+  expect(call).not.toHaveBeenCalledWith("agent.create", expect.anything())
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
+})
+
+it("adds the canonical engine and edits its access through ACP configuration", async () => {
+  const team = {
+    ...channel,
+    memberAgentIds: [lead.id, claude.id],
+    leadAgentId: claude.id,
+  }
+  const { call, stores } = renderApp(
+    <ConversationTeamStack channel={team} thread={thread} />,
+  )
+  call.mockImplementation(async (method) => {
+    if (method === "acp.probePresets") return [{ id: "codex", available: true }]
+    if (method === "agent.ensureEngine")
+      return {
+        ...claude,
+        id: "engine:codex",
+        name: "Codex",
+        providerId: "codex",
+      }
+    return team
+  })
+  fireEvent.click(screen.getByTestId("channel-add-agent-button"))
+  fireEvent.click(await screen.findByRole("button", { name: "Codex" }))
+  await waitFor(() =>
+    expect(screen.queryByTestId("quick-add-agent-popover")).toBeNull(),
+  )
+  expect(call).toHaveBeenCalledWith("agent.ensureEngine", {
+    providerId: "codex",
+  })
+  expect(call).toHaveBeenCalledWith("channel.addMember", {
+    channelId: team.id,
+    agentId: "engine:codex",
+  })
+  expect(call).not.toHaveBeenCalledWith("agent.create", expect.anything())
+  act(() => stores.agent.set(() => [claude]))
+  fireEvent.click(await screen.findByTestId("lead-switcher"))
+  await screen.findByRole("option", { name: "Codex" })
+  expect(screen.queryByText(en.agents)).toBeNull()
+  expect(screen.getByText(`+ ${en.manageRoles}`)).toBeTruthy()
+  choose(en.accessLevel, en.accessReadonly)
+  expect(call).toHaveBeenCalledWith("acp.updateAgentConfig", {
+    id: claude.providerId,
+    permissionPolicy: "readonly",
+  })
+  await waitFor(() =>
+    expect(stores.agent.getSnapshot()[0].permissionPolicy).toBe("readonly"),
+  )
+})
+
+it("switches an existing engine member by provider from its avatar", async () => {
+  const team = { ...channel, memberAgentIds: [lead.id, claude.id] }
+  const { call, stores } = renderApp(
+    <ConversationTeamStack channel={team} thread={thread} />,
+  )
+  act(() => stores.agent.set(() => [lead, claude]))
+  call.mockResolvedValue({
+    agent: claude,
+    channel: team,
+    thread: { ...thread, activeAgentProfileId: claude.id },
+  })
+  fireEvent.click(screen.getByRole("button", { name: /Claude Code/ }))
+  fireEvent.click(screen.getByRole("menuitem", { name: en.setLead }))
+  expect(call).toHaveBeenCalledWith("thread.switchAgent", {
+    threadId: thread.id,
+    providerId: claude.providerId,
+  })
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
 })

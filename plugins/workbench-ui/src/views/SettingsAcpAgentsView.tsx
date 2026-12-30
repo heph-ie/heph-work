@@ -17,26 +17,17 @@ import { useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
 import { CopyButton } from "../components/CopyButton.js"
 import { SettingsPage } from "../components/SettingsPage.js"
-import {
-  ACCESS_LEVELS,
-  accessLevelLabel,
-  readDefaultAccessLevel,
-  readDefaultHostToolsPolicy,
-  writeDefaultAccessLevel,
-  writeDefaultHostToolsPolicy,
-} from "../lib/permissions.js"
-import { resolveDefaultPresetId } from "../lib/project-helpers.js"
+import { engineLabel, resolveDefaultPresetId } from "../lib/project-helpers.js"
+import type { EnginePreset } from "../lib/useEngineIds.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import { AgentLaunchSettings, argsOf, Policy } from "./AgentLaunchSettings.js"
 import { AgentNativeConfig } from "./AgentNativeConfig.js"
 import { showSettingsSaved } from "./settings-saved.js"
 
-export interface Agent {
-  id: string
+export interface Agent extends EnginePreset {
   label: string
   isCustom?: boolean
   enabled: boolean
-  available: boolean
   channel: string
   args?: string[]
   command?: string
@@ -164,13 +155,11 @@ function Agents() {
             onChange={setDefault}
             options={available.map((a) => ({
               value: a.id,
-              label: a.label,
+              label: engineLabel(a),
               icon: <AgentIcon agentId={a.id} size={16} />,
             }))}
           />
         </SettingsRow>
-        <PermissionDefault />
-        <HostToolsDefault />
       </SettingsCard>
       <SettingsCard title={t.installedAgents}>
         {error && (
@@ -344,7 +333,7 @@ function AgentRow({
           <span className="flex min-w-0 flex-1 flex-col gap-1 @min-[32rem]/settings:flex-row @min-[32rem]/settings:items-center @min-[32rem]/settings:justify-between">
             <span className="flex min-w-0 items-center gap-2">
               <span className="truncate font-medium text-[13.5px]">
-                {a.label}
+                {engineLabel(a)}
               </span>
               {isDefault && (
                 <span
@@ -377,7 +366,7 @@ function AgentRow({
             installButton
           ) : (
             <Switch
-              ariaLabel={`${a.label} · ${t.enabled}`}
+              ariaLabel={`${engineLabel(a)} · ${t.enabled}`}
               checked={a.enabled}
               disabled={!!busy}
               onChange={(enabled) =>
@@ -523,103 +512,23 @@ function AgentRow({
                 agent={a}
                 refresh={refresh}
                 disabled={!!busy}
-              />
-              <AgentNativeConfig
-                agent={a}
-                exists={
-                  nativeStatus?.agent === a
-                    ? nativeStatus.exists
-                    : a.nativeConfigExists
-                }
-                onExistsChange={(exists) =>
-                  setNativeStatus({ agent: a, exists })
-                }
-              />
+              >
+                <AgentNativeConfig
+                  agent={a}
+                  exists={
+                    nativeStatus?.agent === a
+                      ? nativeStatus.exists
+                      : a.nativeConfigExists
+                  }
+                  onExistsChange={(exists) =>
+                    setNativeStatus({ agent: a, exists })
+                  }
+                />
+              </AgentLaunchSettings>
             </div>
           </div>
         </div>
       )}
     </div>
-  )
-}
-
-function PermissionDefault() {
-  const { t } = useApp()
-  const [level, setLevel] = useState(readDefaultAccessLevel)
-  const [confirm, setConfirm] = useState(false)
-  function apply(next: typeof level) {
-    writeDefaultAccessLevel(next)
-    setLevel(next)
-    setConfirm(false)
-  }
-  return (
-    <SettingsRow label={t.defaultPermission}>
-      <Select
-        testId="default-permission-policy"
-        ariaLabel={t.defaultPermission}
-        value={level}
-        options={ACCESS_LEVELS.map((value) => ({
-          value,
-          label: accessLevelLabel(value, {
-            accessReadonly: t.accessReadonly,
-            accessFullAccess: t.accessFullAccess,
-            accessAsk: t.permissionAsk,
-            accessAcceptEdits: t.permissionEdits,
-          }),
-        }))}
-        onChange={(next) => {
-          if (next === "full_access" && level !== next) setConfirm(true)
-          else apply(next)
-        }}
-      />
-      {confirm && (
-        <Dialog
-          open
-          title={t.fullAccessConfirmTitle}
-          closeLabel={t.close}
-          onClose={() => setConfirm(false)}
-        >
-          <p className="text-ink-secondary">{t.fullAccessConfirmBody}</p>
-          <div className="mt-5 flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setConfirm(false)}>
-              {t.cancel}
-            </Button>
-            <Button
-              data-testid="confirm-full-access"
-              variant="destructive"
-              onClick={() => apply("full_access")}
-            >
-              {t.fullAccessConfirmAction}
-            </Button>
-          </div>
-        </Dialog>
-      )}
-    </SettingsRow>
-  )
-}
-function HostToolsDefault() {
-  const { t } = useApp()
-  const [tools, setTools] = useState(readDefaultHostToolsPolicy)
-  const toolsOptions = [
-    { value: "agent", label: t.hostToolsAgent },
-    { value: "host", label: t.hostToolsHost },
-  ] as const
-
-  return (
-    <SettingsRow
-      label={t.defaultHostToolsPolicy}
-      description={t.hostToolsPolicyDesc}
-    >
-      <Select<HostToolsPolicy>
-        testId="default-host-tools-policy"
-        ariaLabel={t.defaultHostToolsPolicy}
-        options={toolsOptions}
-        value={tools}
-        onChange={(next) => {
-          writeDefaultHostToolsPolicy(next)
-          setTools(next)
-        }}
-      />
-    </SettingsRow>
   )
 }

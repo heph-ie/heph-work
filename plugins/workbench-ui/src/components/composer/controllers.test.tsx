@@ -503,6 +503,7 @@ it("caps existing draft roles and locks permissions when retrying after thread c
   stores.agent.set(() => [
     {
       id: "existing",
+      kind: "role",
       name: "Helper",
       providerId: "codex",
       permissionPolicy: "ask",
@@ -517,7 +518,11 @@ it("caps existing draft roles and locks permissions when retrying after thread c
     <AppProvider stores={stores} client={client}>
       <ChatComposer
         draftMode
-        draftProviderId="codex"
+        draftEngine={{
+          id: "codex",
+          available: true,
+          permissionPolicy: "full_access",
+        }}
         draftFooterSlot={<span />}
         draftAccessLocked={locked}
         leadAgentId={leadAgentId}
@@ -731,7 +736,7 @@ it("moves the current draft into the main editor before the drawer's close trans
   expect(value()).toBe("Updated draft")
 })
 
-it("groups scoped members, global agents, installed engines and files after CJK text", async () => {
+it("groups installed engines, optional roles and files after CJK text", async () => {
   const { type, stores, input } = setup(async (method) => {
     if (method === "acp.probePresets")
       return [
@@ -753,6 +758,14 @@ it("groups scoped members, global agents, installed engines and files after CJK 
         name: "Reviewer",
         description: "Claude expert",
       },
+      {
+        ...member,
+        kind: "engine",
+        id: "engine:claude-code",
+        providerId: "claude-code",
+        name: "Claude Code",
+      },
+      { ...member, kind: "engine", id: "engine-ws-codex.ask", name: "Codex" },
       { ...member, id: "unrelated", name: "Private", workspaceId: "other" },
       { ...member, id: "archived", name: "Old", archivedAt: "2026-01-01" },
       member,
@@ -764,20 +777,25 @@ it("groups scoped members, global agents, installed engines and files after CJK 
   const menu = screen.getByTestId("mention-menu")
   await waitFor(() => expect(menu.textContent).toContain("app.ts"))
   expect(menu.textContent).toMatch(
-    /In this conversation.*Helper.*Global Agents.*Reviewer.*CLI Engines.*Claude Code.*Custom Engine.*Files.*app.ts/,
+    /CLI Engines.*Claude Code.*Custom Engine.*Roles.*Reviewer.*Helper.*Files.*app.ts/,
   )
   expect(menu.textContent).not.toMatch(/missing|disabled|Private|Old/)
+  expect(menu.querySelectorAll('[data-testid^="mention-agent-"]')).toHaveLength(
+    2,
+  )
+  expect(
+    menu.querySelectorAll('[data-testid^="mention-engine-"]'),
+  ).toHaveLength(3)
   type("让@claude")
   expect(menu.textContent).toContain("Reviewer")
   expect(menu.textContent).toContain("Claude Code")
   expect(menu.textContent).not.toContain("Helper")
-  fireEvent.keyDown(input, { key: "ArrowDown" })
   expect(
     screen
       .getByTestId("mention-engine-claude-code")
       .getAttribute("aria-selected"),
   ).toBe("true")
-  fireEvent.keyDown(input, { key: "ArrowUp" })
+  fireEvent.keyDown(input, { key: "ArrowDown" })
   expect(
     screen.getByTestId("mention-agent-reviewer").getAttribute("aria-selected"),
   ).toBe("true")
@@ -787,6 +805,12 @@ it("groups scoped members, global agents, installed engines and files after CJK 
   }
   type("让@agy")
   expect(menu.textContent).toContain("Antigravity")
+  expect(menu.textContent).not.toContain(en.mentionRoles)
+  act(() =>
+    stores.agent.set((agents) => agents.filter((a) => a.kind === "engine")),
+  )
+  type("@")
+  expect(menu.textContent).not.toContain(en.mentionRoles)
   fireEvent.keyDown(input, { key: "Escape" })
   expect(screen.queryByTestId("mention-menu")).toBeNull()
 })

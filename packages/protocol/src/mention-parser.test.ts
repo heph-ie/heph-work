@@ -8,6 +8,7 @@ const reviewer = { id: "reviewer-id", name: "Alex Chen" }
 it("selects only live workspace and global agents", () => {
   const agent = {
     ...alex,
+    kind: "role" as const,
     providerId: "pi",
     permissionPolicy: "ask" as const,
     createdAt: "now",

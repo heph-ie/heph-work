@@ -493,8 +493,8 @@ it("routes sidebar shortcuts and mounts an independent settings panel with clean
   ).toEqual([
     "Preferences",
     "Projects & Worktrees",
-    "Agent Profiles",
     "CLI Engines",
+    "Custom Roles",
     "Plugins & MCP",
     "System",
   ])

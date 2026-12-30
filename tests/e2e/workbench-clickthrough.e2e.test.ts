@@ -40,6 +40,17 @@ test("workbench from first launch through settings persistence", async ({
       await id("onboarding-finish").click()
       await expect(id("start-agent-picker")).toBeVisible()
       await auditConversation(page)
+      expect(await daemon.rpc("workbench.snapshot")).toMatchObject({
+        agentProfiles: [
+          {
+            id: "engine:claude-code",
+            workspaceId: null,
+            name: "Claude Code",
+            kind: "engine",
+          },
+        ],
+        channels: [{ leadAgentId: "engine:claude-code" }],
+      })
       await auditDrawers(page)
       await auditSettings(page)
       expect(errors).toEqual([])
@@ -196,13 +207,20 @@ async function auditSettings(page: Page) {
   await id("acp-agent-toggle-codex").click()
   await expect(setDefault).toHaveCount(0)
 
+  await visit("agents")
+  const roles = id("settings-agents-view")
+  await expect(roles).toContainText("No custom roles yet")
+  await expect(roles).not.toContainText("Claude Code")
+  const defaults = roles.getByText("Defaults for new roles", { exact: true })
+  await defaults.click()
   const permission = id("default-permission-policy")
   await permission.click()
   await page.getByRole("option", { name: "Read-only" }).click()
   await permission.click()
   await page.getByRole("option", { name: "Full access" }).click()
   await page.getByRole("dialog").getByText("Cancel", { exact: true }).click()
-  await reload("acp-agents")
+  await reload("agents")
+  await defaults.click()
   await expect(permission).toHaveAttribute("data-value", "readonly")
 
   await visit("workspaces")
@@ -222,6 +240,12 @@ async function auditConversation(page: Page) {
   await expect(id("nav-new-conversation")).toHaveText("New thread")
   await expect(id("nav-needs-you")).toContainText("Needs you")
   await id("nav-new-conversation").click()
+  const picker = id("start-agent-picker")
+  await expect(picker).toContainText("Claude Code")
+  await picker.click()
+  await expect(page.getByText("CLI Engines", { exact: true })).toBeVisible()
+  await expect(page.getByText("Roles", { exact: true })).toHaveCount(0)
+  await picker.click()
   const worktree = id("start-worktree-toggle")
   for (const pressed of ["true", "false"]) {
     await worktree.click()
@@ -255,12 +279,13 @@ async function auditConversation(page: Page) {
   await editor.click()
   await editor.pressSequentially("@")
   const menu = id("mention-menu")
-  const agent = menu.getByTestId(/^mention-agent-/).first()
-  await expect(agent.getByText("claude", { exact: true })).toBeVisible()
-  await agent.click()
+  await expect(menu.getByTestId("mention-engine-claude-code")).toBeVisible()
+  await expect(menu.getByTestId(/^mention-agent-/)).toHaveCount(0)
+  await expect(menu.getByText("Roles", { exact: true })).toHaveCount(0)
+  await menu.getByTestId("mention-engine-claude-code").click()
   await expect(menu).toBeHidden()
-  await expect(editor.locator('[data-chip-kind="agent"]')).toContainText(
-    "@claude",
+  await expect(editor.locator('[data-chip-kind="engine"]')).toContainText(
+    "@Claude Code",
   )
   await editor.press("ControlOrMeta+a")
   await editor.press("Backspace")

@@ -2,6 +2,10 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
+import {
+  executionAgentChoices,
+  probeEngines,
+} from "@heph/plugin-sdk/react-slot"
 import type {
   AutomationIsolation,
   WorkTodo,
@@ -18,6 +22,7 @@ import {
   Input,
   isImeCompositionKey,
   Select,
+  type SelectOption,
   Switch,
   Textarea,
   useAsyncResource,
@@ -45,24 +50,33 @@ function assignment(value: string) {
   } as const
 }
 
+function useAssignees(
+  ctx: HephClientContext,
+  workspaceId: string,
+  enabled = true,
+) {
+  const presets = useAsyncResource(() => probeEngines(ctx), {
+    key: ctx,
+    enabled,
+  })
+  return executionAgentChoices(ctx, workspaceId, presets.data)
+}
+
 function Assignee({
   snapshot,
-  workspaceId,
+  choices,
   value,
   disabled,
   onChange,
 }: {
   snapshot: ReadonlyWorkbenchSnapshot
-  workspaceId: string
+  choices: ReturnType<typeof useAssignees>
   value: string
   disabled: boolean
   onChange: (value: string) => void
 }) {
   const t = createTranslator(snapshot.locale)
   const label = t("Assignee", "负责人")
-  const agents = snapshot.agents.filter(
-    (a) => (!a.workspaceId || a.workspaceId === workspaceId) && !a.archivedAt,
-  )
   return (
     <div className="htd-assignee-field">
       {label}
@@ -77,16 +91,10 @@ function Assignee({
         options={[
           { value: "human", label: t("Me", "我") },
           { value: "unassigned", label: t("Unassigned", "未分配") },
-          ...(agents.length
-            ? [
-                {
-                  value: "agents",
-                  label: t("Workspace agents", "工作区智能体"),
-                  disabled: true,
-                },
-              ]
-            : []),
-          ...agents.map((a) => ({ value: `agent:${a.id}`, label: a.name })),
+          ...(choices.options as SelectOption[]).map((option) => ({
+            ...option,
+            value: `agent:${option.value}`,
+          })),
         ]}
         onChange={onChange}
       />
@@ -132,6 +140,7 @@ export function Editor({
       snapshot.workspaces[0]?.id ||
       "",
   )
+  const choices = useAssignees(ctx, workspaceId)
   const [assignee, setAssignee] = useState(assigneeValue(item))
   const { assigneeKind, agentProfileId } = assignment(assignee)
   const [origin, setOrigin] = useState(draft)
@@ -151,18 +160,12 @@ export function Editor({
     name.trim() &&
     workspaceId &&
     (assigneeKind !== "agent" ||
-      snapshot.agents.some(
-        (a) =>
-          a.id === agentProfileId &&
-          (!a.workspaceId || a.workspaceId === workspaceId) &&
-          !a.archivedAt,
-      ))
+      choices.agents.some((a) => a.id === agentProfileId))
   )
   async function submit() {
     if (!valid || busy) return
-    const patch = {
+    const fields = {
       assigneeKind,
-      agentProfileId: item ? agentProfileId : (agentProfileId ?? undefined),
       isolation,
       prompt: prompt.trim(),
       title: name.trim(),
@@ -174,6 +177,14 @@ export function Editor({
       item?.status !== "running"
     const completed = await save
       .run("save", async () => {
+        const patch = {
+          ...fields,
+          agentProfileId: agentProfileId
+            ? await choices.resolve(agentProfileId)
+            : item
+              ? null
+              : undefined,
+        }
         const task = item
           ? await ctx.rpc.call<WorkTodo>("todos.update", {
               id: item.id,
@@ -362,7 +373,7 @@ export function Editor({
           </div>
           <Assignee
             snapshot={snapshot}
-            workspaceId={workspaceId}
+            choices={choices}
             value={assignee}
             disabled={busy}
             onChange={setAssignee}
@@ -420,6 +431,7 @@ export function TaskDialog({
   close,
 }: TaskProps & { deleting: boolean; close: () => void }) {
   const { ctx, pending, t, snapshot, error, mutate } = view
+  const choices = useAssignees(ctx, item.workspaceId, !deleting)
   const active = item.assigneeKind === "agent" && item.status === "running"
   const common = { open: true, onClose: close, closeLabel: t("Close", "关闭") }
   const remove = t("Delete", "删除")
@@ -493,13 +505,21 @@ export function TaskDialog({
           </span>
           <Assignee
             snapshot={snapshot}
-            workspaceId={item.workspaceId}
+            choices={choices}
             value={assigneeValue(item)}
             disabled={pending || active}
             onChange={(value) =>
-              void mutate("todos.update", {
-                id: item.id,
-                patch: assignment(value),
+              void mutate("todos.update", async () => {
+                const { assigneeKind, agentProfileId } = assignment(value)
+                return {
+                  id: item.id,
+                  patch: {
+                    assigneeKind,
+                    agentProfileId: agentProfileId
+                      ? await choices.resolve(agentProfileId)
+                      : null,
+                  },
+                }
               })
             }
           />

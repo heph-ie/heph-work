@@ -47,7 +47,7 @@
 }
 .ha-main h3,
 .ha-run-model,
-.ha-meta span {
+.ha-meta > span {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -64,12 +64,17 @@
   color: var(--ink-secondary);
   font-size: 12px;
 }
+.ha-assignee {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .ha-meta {
   gap: 5px;
   margin-top: 5px;
 }
 .ha-run-model,
-.ha-meta span,
+.ha-meta > span,
 .ha-schedule span {
   padding: 2px 6px;
   border-radius: var(--r-sm);

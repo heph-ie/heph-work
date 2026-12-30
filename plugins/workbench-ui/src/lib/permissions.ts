@@ -4,6 +4,7 @@ import type {
   PermissionPolicy,
 } from "@heph/protocol"
 import type { Dictionary } from "../i18n/index.js"
+import type { DaemonRpcClient } from "../rpc-client.js"
 import { TypedStorage } from "./async-resource.js"
 
 export type AccessLevel = PermissionPolicy
@@ -27,6 +28,26 @@ export function agentFieldsFromAccessLevel(level: AccessLevel): {
   permissionPolicy: PermissionPolicy
 } {
   return { permissionPolicy: level }
+}
+
+export async function updateAgentAccess(
+  client: DaemonRpcClient,
+  agent: AgentProfile,
+  permissionPolicy: PermissionPolicy,
+): Promise<AgentProfile> {
+  if (agent.kind !== "engine") {
+    return client.call<AgentProfile>("agent.update", {
+      agentId: agent.id,
+      permissionPolicy,
+    })
+  }
+  // A delegated run has a fixed, workspace-scoped permission policy.
+  if (agent.workspaceId) return agent
+  await client.call("acp.updateAgentConfig", {
+    id: agent.providerId,
+    permissionPolicy,
+  })
+  return { ...agent, permissionPolicy }
 }
 
 export function accessLevelLabel(

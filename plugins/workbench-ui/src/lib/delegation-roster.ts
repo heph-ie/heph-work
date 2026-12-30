@@ -1,5 +1,6 @@
 import type {
   AgentAvatar as AgentAvatarModel,
+  AgentProfile,
   DelegatedTask,
   DelegatedTaskStatus,
   ProviderSubagent,
@@ -19,12 +20,63 @@ import {
 } from "./thread-activity.js"
 import { shellCommand, shortenPath } from "./turn-event-format.js"
 
+export type RuntimeRunKind = "delegation" | "subagent"
+
+export function classifyRunKind(
+  task: DelegatedTask | ProviderSubagent,
+  parentAgentProfileId?: string,
+): RuntimeRunKind {
+  return "targetAgentProfileId" in task &&
+    task.targetAgentProfileId !== parentAgentProfileId
+    ? "delegation"
+    : "subagent"
+}
+
+export function resolveRunPresentation(
+  task: DelegatedTask | ProviderSubagent,
+  turns: readonly Turn[] | undefined,
+  leadId: string | undefined,
+  agents: ReadonlyMap<string, AgentProfile>,
+  t: Dictionary,
+) {
+  // A later lead switch must not reclassify historical assignments.
+  const parentId =
+    turns?.find((turn) => turn.id === task.parentTurnId)?.agentProfileId ??
+    leadId
+  const runKind = classifyRunKind(task, parentId)
+  const managed = "targetAgentProfileId" in task
+  const profileId = managed ? task.targetAgentProfileId : parentId
+  const agent = profileId ? agents.get(profileId) : undefined
+  const targetLabel = agent?.name
+  const badgeLabel = !managed
+    ? t.nativeSubagent
+    : runKind === "delegation"
+      ? t.delegatedRun
+      : t.subagent
+  return {
+    runKind,
+    origin: managed ? ("heph" as const) : ("provider" as const),
+    readOnly: !managed,
+    agent,
+    isEngineTarget: agent?.kind === "engine",
+    targetLabel,
+    badgeLabel,
+    label:
+      runKind === "delegation" && targetLabel
+        ? `${badgeLabel} · ${targetLabel}`
+        : badgeLabel,
+  }
+}
+
+export type RunPresentation = ReturnType<typeof resolveRunPresentation>
+
 export interface ChildWorktreeCardData {
   threadId: string
   title: string
   agentId: string
   agentLabel: string
   avatar?: AgentAvatarModel
+  agentKind?: AgentProfile["kind"]
   workspaceId?: string
   channelId?: string
   status: StatusKind
@@ -94,6 +146,7 @@ export function delegatedTaskStatusMeta(
 type Activity = ReturnType<typeof indexActivity>
 export interface RosterEntry {
   key: string
+  run?: RunPresentation
   task?: DelegatedTask
   provider?: ProviderSubagent
   card?: ChildWorktreeCardData
@@ -125,8 +178,20 @@ export function rosterRows(
   cards: readonly ChildWorktreeCardData[],
   providers: readonly ProviderSubagent[],
   input: Activity,
+  channelLeadId: string | undefined,
+  agents: ReadonlyMap<string, AgentProfile>,
   t: Dictionary,
 ) {
+  function presentation(task: DelegatedTask | ProviderSubagent) {
+    return resolveRunPresentation(
+      task,
+      input.turns.get(task.parentThreadId),
+      input.threads.get(task.parentThreadId)?.activeAgentProfileId ??
+        channelLeadId,
+      agents,
+      t,
+    )
+  }
   const rows: RosterEntry[] = []
   const managed = new Set(tasks.map((task) => task.childThreadId))
   function approval(threadId: string) {
@@ -149,6 +214,7 @@ export function rosterRows(
       : delegatedTaskStatusMeta(question ? "waiting_question" : status, t)
     rows.push({
       task,
+      run: presentation(task),
       key: `task:${task.id}`,
       ...badge,
       waitReason: gate
@@ -190,6 +256,7 @@ export function rosterRows(
   for (const provider of providers) {
     rows.push({
       provider,
+      run: presentation(provider),
       key: providerKey(provider),
       ...delegatedTaskStatusMeta(provider.status, t),
       startedAt: provider.startedAt,
@@ -217,8 +284,13 @@ export function rosterSummary(rows: RosterEntry[], t: Dictionary) {
     idle: t.rosterCancelled,
   }
   const counts = Map.groupBy(rows, (row) => row.kind)
+  const kinds = new Set(rows.map((row) => row.run?.runKind))
   return [
-    t.rosterTotal(rows.length),
+    kinds.size !== 1 || kinds.has(undefined)
+      ? t.rosterTotal(rows.length)
+      : kinds.has("delegation")
+        ? t.rosterDelegated(rows.length)
+        : t.rosterSubagents(rows.length),
     ...order.flatMap((kind) => {
       const n = counts.get(kind)?.length
       return n ? [labels[kind](n)] : []

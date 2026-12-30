@@ -15,6 +15,49 @@ const options = {
   renderImage: () => null,
 }
 
+it("matches literal braces and prefers a multi-word engine over a role prefix", () => {
+  const renderMention = vi.fn((name: string) => name)
+  render(
+    renderMarkdown("@Reviewer {2} @Claude Code @claude", {
+      ...options,
+      mentionTokens: ["Reviewer {2}", "claude", "Claude Code"],
+      renderMention,
+    }),
+  )
+  expect(renderMention.mock.calls.map(([name]) => name)).toEqual([
+    "Reviewer {2}",
+    "Claude Code",
+    "claude",
+  ])
+})
+
+it("matches literal mention labels longest first, with word boundaries and a slug fallback", () => {
+  const renderMention = vi.fn((name: string) => name)
+  render(
+    renderMarkdown(
+      [
+        "让 **@claude CODE** 对 @C++ (QA) 和 @other-id 进行分析",
+        "@Claude Code-base foo@Claude Code @@Claude Code",
+        "`@Claude Code` [@Claude Code](https://example.org)",
+        "~~~",
+        "@Claude Code",
+        "~~~",
+      ].join("\n"),
+      {
+        ...options,
+        mentionTokens: ["Claude", "Claude Code", "C++ (QA)", ""],
+        renderMention,
+      },
+    ),
+  )
+  expect(renderMention.mock.calls.map(([name]) => name)).toEqual([
+    "claude CODE",
+    "C++ (QA)",
+    "other-id",
+    "Claude",
+  ])
+})
+
 it("routes nested file links through the caller while filtering unsafe URLs", () => {
   render(
     renderMarkdown(

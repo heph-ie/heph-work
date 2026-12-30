@@ -119,6 +119,7 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
   expect(call.mock.calls.map(([method]) => method)).toEqual([
     "acp.listAgentsConfig",
   ])
+  fireEvent.click(screen.getByText(en.launchAndEnv))
   fireEvent.click(screen.getByTestId("acp-native-config-toggle"))
   expect((await preview()).textContent).toBe(`password=${secretMask}`)
   expect(call).toHaveBeenCalledWith("acp.readNativeConfig", { id: "codex" })
@@ -156,6 +157,7 @@ it("copies masked content, discards hidden edits, saves raw and resets on switch
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
   expect(screen.queryByRole("dialog")).toBeNull()
   fireEvent.click(screen.getByTestId("acp-agent-toggle-claude"))
+  fireEvent.click(screen.getByText(en.launchAndEnv))
   fireEvent.click(screen.getByTestId("acp-native-config-toggle"))
   expect(
     screen.queryByRole("textbox", { name: en.nativeConfigFile }),

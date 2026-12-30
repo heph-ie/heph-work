@@ -29,6 +29,7 @@ export interface HephDesktopBridge {
     listener: (payload: { route: NotificationRoute }) => void,
   ) => () => void
   getPathForFile?: (file: File) => string
+  daemonUpdatePending?: () => Promise<boolean>
   restartDaemon?: () => Promise<void>
   platform?: string
   isDesktop?: boolean
@@ -51,4 +52,13 @@ export function isMacDesktop(): boolean {
 export function getDesktopBridge(): HephDesktopBridge | undefined {
   return (globalThis as { __HEPH_DESKTOP__?: HephDesktopBridge })
     .__HEPH_DESKTOP__
+}
+
+export function desktopForEndpoint(endpoint?: string) {
+  const bridge = getDesktopBridge()
+  if (!bridge || !endpoint) return bridge
+  return URL.canParse(endpoint) &&
+    new URL(endpoint).origin === window.location.origin
+    ? bridge
+    : undefined
 }

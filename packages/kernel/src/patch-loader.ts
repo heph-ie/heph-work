@@ -54,7 +54,7 @@ export function parsePatch(
       {
         tag: HELPER_TAG,
         collection: "seq",
-        resolve: (value) => {
+        resolve: (value, onError) => {
           // yaml hands the raw YAMLSeq node to collection tag resolvers;
           // toJSON() yields the plain [fnName, ...args] array.
           const node = value as { toJSON?: () => unknown }
@@ -64,7 +64,7 @@ export function parsePatch(
           const [name, ...args] = call
           const fn = helpers[String(name)]
           if (typeof fn !== "function") {
-            throw new Error(`unknown helper "${String(name)}" in patch`)
+            return onError(`unknown helper "${String(name)}" in patch`)
           }
           return fn(...args)
         },

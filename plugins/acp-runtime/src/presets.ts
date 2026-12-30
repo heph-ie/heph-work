@@ -1,5 +1,6 @@
 import path from "node:path"
 import { buildEnrichedPath, resolveExecutable } from "@heph/node-kit/exec"
+import { engineLabel } from "@heph/protocol"
 
 /**
  * Launch presets for the mainstream ACP-capable CLI agents. Each preset
@@ -21,10 +22,9 @@ export interface AcpPreset {
   channels: PresetChannel[]
 }
 
-export const BUILT_IN_PRESETS: AcpPreset[] = [
+const builtInCommands: Omit<AcpPreset, "label">[] = [
   {
     id: "claude-code",
-    label: "Claude Code",
     channels: [
       {
         kind: "binary",
@@ -46,7 +46,6 @@ export const BUILT_IN_PRESETS: AcpPreset[] = [
   },
   {
     id: "codex",
-    label: "Codex",
     channels: [
       { kind: "binary", command: "codex-acp", args: [] },
       {
@@ -59,23 +58,25 @@ export const BUILT_IN_PRESETS: AcpPreset[] = [
   },
   {
     id: "opencode",
-    label: "OpenCode",
     channels: [{ kind: "binary", command: "opencode", args: ["acp"] }],
   },
   {
     id: "pi",
-    label: "Pi",
     channels: [{ kind: "binary", command: "pi-acp", args: [] }],
   },
   {
     id: "antigravity",
-    label: "Antigravity",
     channels: [
       { kind: "binary", command: "agy", args: ["acp"] },
       { kind: "binary", command: "antigravity-acp", args: [] },
     ],
   },
 ]
+
+export const BUILT_IN_PRESETS: AcpPreset[] = builtInCommands.map((preset) => ({
+  ...preset,
+  label: engineLabel(preset),
+}))
 
 export interface ResolvedPreset {
   presetId: string

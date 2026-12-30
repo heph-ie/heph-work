@@ -104,6 +104,7 @@ export function ThreadRow({
               size="xs"
               className="ring-1 ring-canvas"
               name={agent.name}
+              kind={agent.kind}
               avatar={agent.avatar}
               providerId={agent.providerId}
             />

@@ -212,6 +212,7 @@ it("keeps credentials masked while adding a custom agent in a portal", async () 
   })
   mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
   fireEvent.click(await screen.findByTestId("acp-agent-toggle-codex"))
+  fireEvent.click(screen.getByText(en.launchAndEnv))
   fireEvent.click(screen.getByTestId("acp-native-config-toggle"))
   const preview = await screen.findByTestId("acp-native-config-preview")
   expect(preview.textContent).toContain("password=")
@@ -256,9 +257,8 @@ it("persists send and notification choices without success toasts", () => {
 })
 
 it("saves default access without requiring a project", async () => {
-  await act(async () => {
-    mount(<SettingsAcpAgentsView />)
-  })
+  mount(<SettingsAgentsView />)
+  fireEvent.click(screen.getByText(en.roleDefaults))
   fireEvent.click(screen.getByTestId("default-permission-policy"))
   fireEvent.click(screen.getByRole("option", { name: "Read-only" }))
   expect(readDefaultAccessLevel()).toBe("readonly")
@@ -288,9 +288,8 @@ it.each(["readonly", "ask", "accept_edits"] as const)(
   "requires confirmation before raising %s to full access",
   async (level) => {
     writeDefaultAccessLevel(level)
-    await act(async () => {
-      mount(<SettingsAcpAgentsView />)
-    })
+    mount(<SettingsAgentsView />)
+    fireEvent.click(screen.getByText(en.roleDefaults))
     const chooseFull = () => {
       fireEvent.click(screen.getByTestId("default-permission-policy"))
       fireEvent.click(screen.getByRole("option", { name: "Full access" }))
@@ -325,6 +324,7 @@ it("masks environment variables individually, resets edits and saves a key/value
   )
   mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
   fireEvent.click(await screen.findByTestId("acp-agent-toggle-codex"))
+  fireEvent.click(screen.getByText(en.launchAndEnv))
   const button = (name: string) => screen.getByRole("button", { name })
   const value = screen.getByPlaceholderText<HTMLInputElement>("Value")
   expect(value.value).toBe("private")
@@ -664,6 +664,7 @@ it("distinguishes log failures from empty logs and retries the selected level", 
 })
 
 const scout: AgentProfile = {
+  kind: "role",
   id: "scout",
   name: "Scout",
   providerId: "codex",
@@ -738,7 +739,7 @@ it("keeps the editor open while saving and leaves inherited tools and concurrent
       method === "agent.update" ? pending.promise : [],
     ),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
   const name = screen.getByLabelText(en.agentName)
   fireEvent.change(name, { target: { value: "Draft" } })
   fireEvent.change(name, { target: { value: "Scout" } })
@@ -770,7 +771,7 @@ it("allows an explicit tool policy even when it matches the local creation defau
       method === "agent.update" ? { ...scout, hostToolsPolicy: "host" } : [],
     ),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
   const host = screen.getByRole("tab", { name: en.hostToolsHost })
   const inherit = screen.getByRole("tab", {
     name: en.hostToolsInherited,
@@ -800,7 +801,7 @@ it("clears saved engine defaults only if the provider change is kept", async () 
       method === "agent.update" ? { ...scout, providerId: "pi" } : [],
     ),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
   function chooseProvider(name: string) {
     fireEvent.click(screen.getByRole("combobox", { name: en.agentPreset }))
     fireEvent.click(screen.getByRole("option", { name }))
@@ -868,7 +869,7 @@ it("creates, edits, archives, restores and deletes a global agent with native mo
     "agent.create",
     expect.objectContaining({ workspaceId: expect.anything() }),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Edit agent Scout" }))
+  fireEvent.click(screen.getByRole("button", { name: "Edit role Scout" }))
   fireEvent.change(screen.getByLabelText(en.agentDescription), {
     target: { value: "Code review" },
   })
@@ -1002,4 +1003,117 @@ it("shows the close preference only on desktop and refreshes it after restore", 
   behavior = "minimize"
   fireEvent.focus(window)
   await waitFor(() => expect(field.getAttribute("data-value")).toBe("minimize"))
+})
+
+it("excludes canonical and clamped engines from the role library", () => {
+  const stores = createWorkbenchStores()
+  stores.agent.set(() => [
+    {
+      ...scout,
+      id: "engine:codex",
+      kind: "engine",
+      workspaceId: null,
+      name: "Codex",
+    },
+    {
+      ...scout,
+      id: "engine-w-codex.ask",
+      kind: "engine",
+      workspaceId: "w",
+      name: "Codex",
+    },
+  ])
+  stores.workspace.set(() => [
+    { id: "w", name: "Project", rootPath: "/repo", createdAt: scout.createdAt },
+  ])
+  mount(<SettingsAgentsView />, stores)
+  expect(screen.getByRole("heading", { name: "Custom Roles" })).toBeTruthy()
+  expect(screen.getByText(en.noAgents)).toBeTruthy()
+  expect(screen.queryByText("Codex")).toBeNull()
+  expect(screen.queryByText("Project")).toBeNull()
+  act(() => stores.agent.set((agents) => [...agents, scout]))
+  expect(screen.getByText("Scout")).toBeTruthy()
+  expect(screen.queryByText(en.noAgents)).toBeNull()
+})
+
+it("saves model, effort and permissions to the selected CLI without changing launch or role defaults", async () => {
+  const call = vi.fn(async (method: string): Promise<unknown> => {
+    if (method === "acp.listAgentsConfig")
+      return [
+        {
+          id: "codex",
+          label: "Codex",
+          enabled: true,
+          available: true,
+          env: { TOKEN: "private" },
+          hostToolsPolicy: "agent",
+          permissionPolicy: "ask",
+          defaultModel: "old",
+          defaultConfigOptions: { effort: "low", retained: "yes" },
+        },
+      ]
+    if (method === "acp.describeOptions")
+      return {
+        available: true,
+        models: { availableModels: [{ modelId: "new" }] },
+        configOptions: [{ id: "effort", options: [{ value: "high" }] }],
+      }
+    return {}
+  })
+  mount(<SettingsAcpAgentsView />, createWorkbenchStores(), call)
+  fireEvent.click(await screen.findByTestId("acp-agent-toggle-codex"))
+  expect(screen.getByRole("heading", { name: "CLI Engines" })).toBeTruthy()
+  expect(screen.getByText(en.launchAndEnv).closest("details")?.open).toBe(false)
+  await screen.findByTestId("codex-thought-select")
+  for (const [id, name] of [
+    ["codex-model-select", "new"],
+    ["codex-thought-select", "high"],
+    ["codex-permission-policy", "Read-only"],
+  ]) {
+    fireEvent.click(screen.getByTestId(id))
+    fireEvent.click(screen.getByRole("option", { name }))
+  }
+  fireEvent.click(screen.getByRole("tab", { name: en.hostToolsHost }))
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("acp.updateAgentConfig", {
+      id: "codex",
+      defaultModel: "new",
+      defaultConfigOptions: { effort: "high", retained: "yes" },
+      permissionPolicy: "readonly",
+      hostToolsPolicy: "host",
+    }),
+  )
+  expect(readDefaultAccessLevel()).toBe("ask")
+  expect(readDefaultHostToolsPolicy()).toBe("agent")
+})
+
+it("shows a deferred upgrade and enables offline recovery only for the desktop endpoint", async () => {
+  const stores = createWorkbenchStores()
+  const daemonUpdatePending = vi.fn(async () => true)
+  vi.stubGlobal("__HEPH_DESKTOP__", {
+    daemonUpdatePending,
+    restartDaemon: vi.fn(),
+  })
+  stores.daemon.set(() => ({
+    endpoint: { url: window.location.origin },
+    state: "offline",
+    missedEvents: false,
+  }))
+  mount(<SettingsDaemonView />, stores)
+  expect(await screen.findByText(en.daemonUpdatePending)).toBeTruthy()
+  const button = screen.getByTestId(
+    "restart-daemon-button",
+  ) as HTMLButtonElement
+  expect(button.disabled).toBe(false)
+  act(() =>
+    stores.daemon.set(() => ({
+      endpoint: { url: "https://remote.example" },
+      state: "offline",
+      missedEvents: false,
+    })),
+  )
+  expect(screen.queryByText(en.daemonUpdatePending)).toBeNull()
+  expect(button.disabled).toBe(true)
+  expect(daemonUpdatePending).toHaveBeenCalledOnce()
 })

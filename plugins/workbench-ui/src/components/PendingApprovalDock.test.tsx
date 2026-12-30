@@ -173,6 +173,7 @@ function setup(
   stores.agent.set(() => [
     {
       id: "runner",
+      kind: "role",
       workspaceId,
       createdAt,
       providerId: "codex",
@@ -181,6 +182,7 @@ function setup(
     },
     {
       id: "worker",
+      kind: "role",
       workspaceId,
       createdAt,
       providerId: "claude-code",

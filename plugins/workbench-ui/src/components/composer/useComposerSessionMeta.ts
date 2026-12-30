@@ -10,8 +10,10 @@ import {
   isPermissionNativeMode,
   mapAccessLevelToNativeMode,
   readDefaultAccessLevel,
+  updateAgentAccess,
 } from "../../lib/permissions.js"
 import { upsertEntity } from "../../lib/project-helpers.js"
+import type { EnginePreset } from "../../lib/useEngineIds.js"
 import { type AcpConfigOption, flattenConfigOptions } from "./configOptions.js"
 
 const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
@@ -145,7 +147,7 @@ export function useComposerSessionMeta({
   draftMode,
   draftAccessLocked,
   draftCandidateKey,
-  draftProviderId,
+  draftEngine,
   targetAgent,
   running,
   setComposerError,
@@ -156,14 +158,15 @@ export function useComposerSessionMeta({
   draftMode: boolean
   draftAccessLocked?: AccessLevel
   draftCandidateKey?: string
-  draftProviderId?: string
+  draftEngine?: EnginePreset
   targetAgent?: AgentProfile
   running: boolean
   setComposerError: (message: string | null) => void
 }) {
   const { client, t, stores } = useApp()
   const generation = client.endpointGeneration
-  const targetAgentId = targetAgent?.id
+  // Ensuring an engine on send must preserve draft choices on retry.
+  const targetAgentId = draftCandidateKey ?? targetAgent?.id
   const [confirmedMeta, setConfirmedMeta] = useState<AcpSessionMeta | null>(
     null,
   )
@@ -205,18 +208,13 @@ export function useComposerSessionMeta({
     }
     prevRunningRef.current = running
   }, [running])
+  const defaults = draftEngine ?? targetAgent
   const provider = draftMode
-    ? (targetAgent?.providerId ?? draftProviderId)
+    ? (targetAgent?.providerId ?? draftEngine?.id)
     : undefined
   const cwd = draftMode ? workspacePath : undefined
   const metaKey = draftMode
-    ? JSON.stringify([
-        generation,
-        workspaceId,
-        targetAgentId,
-        provider,
-        draftCandidateKey,
-      ])
+    ? JSON.stringify([generation, workspaceId, targetAgentId, provider])
     : targetAgentId
       ? JSON.stringify([generation, threadId, targetAgentId])
       : ""
@@ -244,9 +242,7 @@ export function useComposerSessionMeta({
       ? client.call<AcpSessionMeta | null>("acp.describeOptions", {
           providerId: provider,
           cwd,
-          ...(targetAgent?.defaultModel
-            ? { modelId: targetAgent.defaultModel }
-            : {}),
+          ...(defaults?.defaultModel ? { modelId: defaults.defaultModel } : {}),
         })
       : client.call<AcpSessionMeta | null>("acp.getSessionMeta", {
           threadId,
@@ -267,14 +263,14 @@ export function useComposerSessionMeta({
             models: res.models && {
               ...res.models,
               currentModelId:
-                targetAgent?.defaultModel ?? res.models.currentModelId,
+                defaults?.defaultModel ?? res.models.currentModelId,
             },
             configOptions: res.configOptions?.map((opt) => ({
               ...opt,
               currentValue:
                 (opt.category === "model" || opt.id === "model"
-                  ? targetAgent?.defaultModel
-                  : targetAgent?.defaultConfigOptions?.[opt.id]) ??
+                  ? defaults?.defaultModel
+                  : defaults?.defaultConfigOptions?.[opt.id]) ??
                 opt.currentValue,
             })),
           })
@@ -299,8 +295,8 @@ export function useComposerSessionMeta({
     cwd,
     metaKey,
     metaRefreshTick,
-    targetAgent?.defaultModel,
-    targetAgent?.defaultConfigOptions,
+    defaults?.defaultModel,
+    defaults?.defaultConfigOptions,
     targetAgentId,
     threadId,
   ])
@@ -346,7 +342,9 @@ export function useComposerSessionMeta({
   }>()
   const defaultAccessLevel = targetAgent
     ? accessLevelFromAgent(targetAgent)
-    : readDefaultAccessLevel()
+    : draftEngine
+      ? (draftEngine.permissionPolicy ?? "ask")
+      : readDefaultAccessLevel()
   const requestedAccessLevel = draftMode
     ? (draftAccessLocked ??
       (draftAccessLevel?.key === metaKey
@@ -355,7 +353,9 @@ export function useComposerSessionMeta({
     : defaultAccessLevel
   const threads = useStore(stores.thread)
   const accessCeiling = draftMode
-    ? targetAgent?.permissionPolicy
+    ? defaults
+      ? defaultAccessLevel
+      : undefined
     : threads.find((thread) => thread.id === threadId)?.permissionPolicyCeiling
   const effectiveAccessLevel =
     accessCeiling &&
@@ -664,7 +664,10 @@ export function useComposerSessionMeta({
       setDraftAccessLevel({ key: metaKey, level: nextLevel })
       return
     }
-    if (!targetAgent) {
+    if (
+      !targetAgent ||
+      (targetAgent.kind === "engine" && targetAgent.workspaceId)
+    ) {
       return
     }
     const prevAgent = targetAgent
@@ -676,11 +679,7 @@ export function useComposerSessionMeta({
         ...patch,
       }),
     )
-    void client
-      .call<AgentProfile>("agent.update", {
-        agentId: prevAgent.id,
-        ...patch,
-      })
+    void updateAgentAccess(client, prevAgent, nextLevel)
       .then((updated) => {
         if (client.endpointGeneration !== generation) return
         if (updated && typeof updated === "object" && "id" in updated) {

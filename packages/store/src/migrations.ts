@@ -689,6 +689,144 @@ const MIGRATIONS: Migration[] = [
     sql: `ALTER TABLE messages ADD COLUMN delegation_targets_json TEXT
           CHECK (delegation_targets_json IS NULL OR json_valid(delegation_targets_json));`,
   },
+  {
+    // v15. Only roles participate in the editable name registry.
+    sql: `
+      ALTER TABLE agent_profiles ADD COLUMN kind TEXT NOT NULL DEFAULT 'role'
+        CHECK (kind IN ('role', 'engine'));
+      DROP INDEX idx_agent_profiles_active_name;
+      DROP INDEX idx_global_profiles_active_name;
+      UPDATE agent_profiles SET kind = 'engine', avatar = NULL,
+        name = CASE provider_id
+          WHEN 'claude-code' THEN 'Claude Code'
+          WHEN 'codex' THEN 'Codex'
+          WHEN 'opencode' THEN 'OpenCode'
+          WHEN 'pi' THEN 'Pi'
+          WHEN 'antigravity' THEN 'Antigravity'
+          ELSE name END
+        WHERE id LIKE 'engine-%' OR id LIKE 'engine:%';
+      CREATE UNIQUE INDEX idx_agent_profiles_active_name
+        ON agent_profiles(workspace_id, name)
+        WHERE archived_at IS NULL AND kind = 'role';
+      CREATE UNIQUE INDEX idx_global_profiles_active_name
+        ON agent_profiles(name)
+        WHERE archived_at IS NULL AND workspace_id IS NULL AND kind = 'role';
+    `,
+  },
+  {
+    // v16. Index child lookups for FK checks and turn activity summaries.
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_turn_events_parent
+        ON turn_events(parent_id) WHERE parent_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_turn_events_turn_kind
+        ON turn_events(turn_id, kind);
+      CREATE INDEX IF NOT EXISTS idx_agent_profiles_workspace
+        ON agent_profiles(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_artifacts_turn
+        ON artifacts(turn_id);
+      CREATE INDEX IF NOT EXISTS idx_artifacts_thread
+        ON artifacts(thread_id);
+      CREATE INDEX IF NOT EXISTS idx_artifacts_workspace
+        ON artifacts(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_workspace
+        ON automation_runs(workspace_id, automation_id);
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_worktree
+        ON automation_runs(worktree_id);
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_channel
+        ON automation_runs(channel_id);
+      CREATE INDEX IF NOT EXISTS idx_automations_agent_profile
+        ON automations(agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_channel_members_agent
+        ON channel_members(agent_id);
+      CREATE INDEX IF NOT EXISTS idx_channels_lead_agent
+        ON channels(lead_agent_id);
+      CREATE INDEX IF NOT EXISTS idx_channels_workspace
+        ON channels(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_context_handoffs_target_agent_profile
+        ON context_handoffs(target_agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_context_handoffs_workspace
+        ON context_handoffs(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_decision_gates_turn
+        ON decision_gates(turn_id);
+      CREATE INDEX IF NOT EXISTS idx_decision_gates_thread
+        ON decision_gates(thread_id);
+      CREATE INDEX IF NOT EXISTS idx_decision_gates_workspace
+        ON decision_gates(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_questions_child_turn
+        ON delegated_questions(child_turn_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_questions_task
+        ON delegated_questions(task_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_questions_workspace
+        ON delegated_questions(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_tasks_worktree
+        ON delegated_tasks(worktree_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_tasks_target_agent_profile
+        ON delegated_tasks(target_agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_tasks_parent_turn
+        ON delegated_tasks(parent_turn_id);
+      CREATE INDEX IF NOT EXISTS idx_delegated_tasks_workspace
+        ON delegated_tasks(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_member_sessions_agent_profile
+        ON member_sessions(agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_agent_profile
+        ON messages(agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_active_agent_profile
+        ON threads(active_agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_root_thread
+        ON threads(root_thread_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_worktree
+        ON threads(worktree_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_fork_from_turn
+        ON threads(fork_from_turn_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_workspace
+        ON threads(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_channel
+        ON threads(channel_id);
+      CREATE INDEX IF NOT EXISTS idx_turns_trigger_message
+        ON turns(trigger_message_id);
+      CREATE INDEX IF NOT EXISTS idx_turns_agent_profile
+        ON turns(agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_turns_member_session
+        ON turns(member_session_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todo_notes_author_agent
+        ON work_todo_notes(author_agent_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todos_source_thread
+        ON work_todos(source_thread_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todos_source_channel
+        ON work_todos(source_channel_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todos_created_by_agent
+        ON work_todos(created_by_agent_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todos_worktree
+        ON work_todos(worktree_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todos_channel
+        ON work_todos(channel_id);
+      CREATE INDEX IF NOT EXISTS idx_work_todos_agent_profile
+        ON work_todos(agent_profile_id);
+      CREATE INDEX IF NOT EXISTS idx_worktrees_workspace
+        ON worktrees(workspace_id);
+    `,
+  },
+  {
+    // v17. NULL starts a scan, an event ID resumes it, '' marks completion.
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_human_interruptions
+        ON messages(thread_id, created_at) WHERE author_type='human';
+      ALTER TABLE turns ADD COLUMN compaction_cursor TEXT;
+      CREATE INDEX idx_turn_compaction ON turns(id)
+        WHERE status IN ('completed','failed','cancelled')
+          AND compaction_cursor IS NOT '';
+      CREATE TRIGGER late_turn_event AFTER INSERT ON turn_events
+        WHEN (SELECT compaction_cursor FROM turns WHERE id = NEW.turn_id)
+          IS NOT NULL
+        BEGIN
+          UPDATE turns SET compaction_cursor = NULL WHERE id = NEW.turn_id;
+        END;
+      ALTER TABLE outbox_effects ADD COLUMN settled_at TEXT;
+      CREATE INDEX idx_outbox_retention ON outbox_effects(
+        status, COALESCE(settled_at, dispatched_at, created_at)
+      ) WHERE status IN ('done','failed');
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

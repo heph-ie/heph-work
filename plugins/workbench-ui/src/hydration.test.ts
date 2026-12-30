@@ -226,3 +226,195 @@ it("reconciles per-thread deliveries and hold releases across hydration and rese
   expect(stores.activeHolds.getSnapshot()).toEqual([])
   expect(stores.messageDeliveries.getSnapshot()).toEqual([])
 })
+
+function historySnapshot(ids: string[]) {
+  return {
+    ...snapshot,
+    activeHolds: [],
+    messageDeliveries: [],
+    turns: ids.map((id) => ({ id, threadId: id, status: "completed" })),
+    turnEventSummaries: ids.map((turnId) => ({
+      turnId,
+      eventCount: 1,
+      kinds: ["thinking"],
+      toolCount: 0,
+    })),
+  }
+}
+
+function thinking(turnId: string, sequence = 1, text = "history") {
+  return {
+    id: `${turnId}-${sequence}`,
+    turnId,
+    sequence,
+    kind: "thinking",
+    payload: { text },
+    createdAt: event(1).createdAt,
+  }
+}
+
+function page(...events: ReturnType<typeof thinking>[]) {
+  return {
+    events,
+    daemonInstanceId: "a",
+    snapshotSeq: 5,
+    hasMore: false,
+    nextAfterSequence: 1,
+  }
+}
+
+it("batches only settled turns and merges pages with live and replayed events", async () => {
+  const stores = createWorkbenchStores()
+  const seed = historySnapshot(["first", "second", "unrelated"])
+  const pending = Promise.withResolvers<unknown>()
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce({
+      ...seed,
+      turns: [
+        seed.turns[0],
+        { ...seed.turns[1], threadId: "first" },
+        seed.turns[2],
+        { id: "active", threadId: "first", status: "running" },
+      ],
+      turnEvents: [thinking("active")],
+    })
+    .mockResolvedValueOnce({
+      ...page(thinking("first")),
+      hasMore: true,
+      nextAfterSequence: 9,
+    })
+    .mockResolvedValueOnce({ ...page(thinking("second")), hasMore: true })
+    .mockReturnValueOnce(pending.promise)
+  const acceptSnapshot = vi.fn()
+  await hydrateStores(
+    { call, acceptSnapshot } as unknown as DaemonRpcClient,
+    stores,
+  )
+  expect(call).toHaveBeenCalledTimes(1)
+  const errors = vi.fn()
+  const release = stores.turnHistory.observe("first", errors)
+  stores.turnHistory.observe("first", vi.fn())
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(call.mock.calls.slice(1)).toEqual(
+    [0, 9, 1].map((afterSequence) => [
+      "turn.getEvents",
+      { threadId: "first", turnIds: ["first", "second"], afterSequence },
+    ]),
+  )
+  release()
+  for (const [i, turnId] of ["active", "second"].entries()) {
+    stores.applyEnvelope({
+      ...event(6 + i),
+      type: "turn_event.appended",
+      payload: { turnEvent: thinking(turnId, 2, "WS") },
+    })
+  }
+  pending.resolve({
+    ...page(thinking("second"), thinking("second", 2)),
+    snapshotSeq: 9,
+  })
+  await pending.promise
+  expect(errors).not.toHaveBeenCalled()
+  expect(acceptSnapshot.mock.calls).toEqual([["a", 5]])
+  const index = stores.turnEventsByTurnId.getSnapshot()
+  expect(index.get("first")).toEqual([thinking("first")])
+  for (const id of ["active", "second"])
+    expect(index.get(id)).toEqual([thinking(id), thinking(id, 2, "WS")])
+  expect(index.has("unrelated")).toBe(false)
+})
+
+it("discards history after deletion, reset, or replacement by a newer snapshot", async () => {
+  for (const operation of ["delete", "reset", "reconnect"]) {
+    const stores = createWorkbenchStores()
+    const pending = Promise.withResolvers<unknown>()
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(historySnapshot(["one"]))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ ...historySnapshot(["one"]), snapshotSeq: 8 })
+      .mockResolvedValueOnce({
+        ...page(thinking("one", 1, "fresh")),
+        snapshotSeq: 8,
+      })
+    const client = { call } as unknown as DaemonRpcClient
+    const errors = vi.fn()
+    stores.turnHistory.observe("one", errors)
+    await hydrateStores(client, stores)
+    if (operation === "delete")
+      stores.applyEnvelope({
+        ...event(6),
+        type: "thread.deleted",
+        payload: { threadId: "one", channelId: "ch" },
+      })
+    if (operation === "reset") stores.resetEphemeral()
+    if (operation === "reconnect") await hydrateStores(client, stores)
+    pending.resolve(page(thinking("one")))
+    await pending.promise
+    expect(errors).not.toHaveBeenCalled()
+    expect(stores.turnEvent.getSnapshot()).toEqual(
+      operation === "reconnect" ? [thinking("one", 1, "fresh")] : [],
+    )
+  }
+})
+
+it("rejects stale pages and lets an open thread retry", async () => {
+  const stores = createWorkbenchStores()
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce(historySnapshot(["one"]))
+    .mockResolvedValueOnce({ ...page(thinking("one")), snapshotSeq: 4 })
+    .mockResolvedValueOnce({ ...page(thinking("one")), daemonInstanceId: "b" })
+    .mockResolvedValueOnce(page(thinking("one")))
+  await hydrateStores({ call } as unknown as DaemonRpcClient, stores)
+  const errors = vi.fn()
+  stores.turnHistory.observe("one", errors)
+  for (let i = 0; i < 2; i++) {
+    await Promise.resolve()
+    expect(stores.turnEvent.getSnapshot()).toEqual([])
+    errors.mock.calls[i][1]()
+  }
+  await Promise.resolve()
+  expect(stores.turnEvent.getSnapshot()).toEqual([thinking("one")])
+})
+
+it("evicts the least recently used completed history and keeps active turns", async () => {
+  const stores = createWorkbenchStores()
+  const ids = Array.from({ length: 21 }, (_, i) => String(i))
+  const seed = historySnapshot(ids)
+  const call = vi
+    .fn()
+    .mockImplementation(
+      async (_method: string, { threadId }: { threadId: string }) =>
+        page(thinking(threadId)),
+    )
+    .mockResolvedValueOnce({
+      ...seed,
+      turns: [
+        ...seed.turns,
+        { id: "active", threadId: "1", status: "waiting_gate" },
+      ],
+      turnEvents: [thinking("active")],
+    })
+  await hydrateStores({ call } as unknown as DaemonRpcClient, stores)
+  async function visit(id: string) {
+    const release = stores.turnHistory.observe(id, vi.fn())
+    await Promise.resolve()
+    release()
+  }
+  for (const id of ids.slice(0, 20)) await visit(id)
+  await visit("0")
+  await visit("20")
+  expect(call).toHaveBeenCalledTimes(22)
+  const index = stores.turnEventsByTurnId.getSnapshot()
+  expect(index.size).toBe(21)
+  expect(index.has("1")).toBe(false)
+  expect(index.has("0")).toBe(true)
+  expect(index.has("active")).toBe(true)
+  await visit("1")
+  expect(call).toHaveBeenCalledTimes(23)
+  expect(stores.turnEventsByTurnId.getSnapshot().get("1")).toEqual([
+    thinking("1"),
+  ])
+})

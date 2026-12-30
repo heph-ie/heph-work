@@ -104,6 +104,7 @@ function DecisionSource({
           data-testid={task ? `bubbled-${kind}-pill-${id}` : undefined}
         >
           <AgentAvatar
+            kind={agent?.kind}
             avatar={agent?.avatar}
             name={name}
             providerId={agent?.providerId ?? name}

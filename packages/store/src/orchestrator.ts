@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
+import { isDeepStrictEqual } from "node:util"
 import {
   AgentCreateSchema,
   AgentPatchSchema,
@@ -26,8 +27,10 @@ import {
   DelegatedTaskSchema,
   DelegatedTaskStatusSchema,
   delegatedTaskToLifecycleState,
+  engineLabel,
   GateOptionSchema,
   isAgentAvailable,
+  isEngineAgent,
   isTerminalDelegatedTaskStatus,
   type MemberSession,
   MemberSessionSchema,
@@ -62,6 +65,7 @@ import {
   type EffectLane,
   type EffectWorkerPool,
 } from "./effect-worker.js"
+import { compactSettledEvents } from "./maintenance.js"
 
 export function now(): string {
   return new Date().toISOString()
@@ -126,7 +130,9 @@ function nonemptyDefaults(options: AgentProfile["defaultConfigOptions"]) {
 export function mapAgent(row: Row): AgentProfile {
   return {
     id: String(row.id),
-    workspaceId: opt(row.workspace_id),
+    kind: row.kind as AgentProfile["kind"],
+    workspaceId:
+      opt(row.workspace_id) ?? (row.kind === "engine" ? null : undefined),
     defaultModel: opt(row.default_model),
     defaultConfigOptions: jparse<AgentProfile["defaultConfigOptions"]>(
       row.default_config_options,
@@ -485,9 +491,14 @@ const CommandSchemas = [
       }),
   }),
   cmd("agent.ensureEngine", {
-    workspaceId: z.string().min(1),
+    workspaceId: AgentCreateSchema.shape.workspaceId,
+    canonical: z.boolean().optional(),
     providerId: z.string().trim().min(1).max(256),
-    permissionPolicy: PermissionPolicySchema,
+    displayName: z.string().trim().min(1).optional(),
+    permissionPolicy: AgentCreateSchema.shape.permissionPolicy,
+    defaultModel: AgentCreateSchema.shape.defaultModel,
+    defaultConfigOptions: AgentCreateSchema.shape.defaultConfigOptions,
+    hostToolsPolicy: AgentCreateSchema.shape.hostToolsPolicy,
   }),
   cmd("agent.create", AgentCreateSchema.shape),
   cmd("agent.update", { id: z.string().min(1), ...AgentPatchSchema.shape }),
@@ -816,6 +827,13 @@ export class EventHub {
   }
 }
 
+interface PendingTurnStream {
+  peek():
+    | { parentId?: string; kind: TurnEvent["kind"]; payload: unknown }
+    | undefined
+  clear(): void
+}
+
 type ApplyOutcome = {
   value: unknown
   events: StoreDomainEvent[]
@@ -838,6 +856,31 @@ export class Orchestrator {
   private readonly pool?: EffectWorkerPool
   private readonly effectHandler?: EffectHandler
   private pending: ApplyOutcome[] | undefined
+  private readonly streams = new Map<string, PendingTurnStream>()
+  private readonly stagedStreams = new Set<PendingTurnStream>()
+
+  registerTurnStream(turnId: string, stream: PendingTurnStream) {
+    this.streams.set(turnId, stream)
+    return () => this.streams.delete(turnId)
+  }
+
+  // Gates and plugin tool events can bypass the ACP event callback. Stage
+  // preceding text in their transaction, consuming it only after commit.
+  private stageStream(turnId: string) {
+    const stream = this.streams.get(turnId)
+    if (!stream || this.stagedStreams.has(stream)) return
+    const event = stream.peek()
+    if (!event) return
+    this.stagedStreams.add(stream)
+    const { kind, parentId, payload } = event
+    this.dispatch({
+      type: "turn_event.append",
+      turnId,
+      kind,
+      parentId,
+      payload,
+    })
+  }
 
   constructor(
     db: DatabaseSync,
@@ -957,6 +1000,8 @@ export class Orchestrator {
   private readonly deletingThreads = new Set<string>()
 
   assertThreadAcceptingWork(threadId: string) {
+    if (this.pool && this.pool.state !== "accepting")
+      throw new Error("Store shutting down")
     if (this.deletingThreads.has(threadId))
       throw new Error("Thread deletion in progress")
   }
@@ -1044,11 +1089,13 @@ export class Orchestrator {
     try {
       result = run()
       this.db.exec("COMMIT")
+      for (const stream of this.stagedStreams) stream.clear()
     } catch (error) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK")
       throw error
     } finally {
       this.pending = undefined
+      this.stagedStreams.clear()
     }
     this.hub.emitBatch(pending.flatMap((outcome) => outcome.events))
     for (const outcome of pending) {
@@ -1059,6 +1106,15 @@ export class Orchestrator {
 
   dispatch<T>(cmd: StoreCommand): CommitResult<T> {
     if (!this.pending) return this.transaction(() => this.dispatch<T>(cmd))
+    if (
+      (cmd.type === "turn_event.append" ||
+        cmd.type === "gate.raise" ||
+        cmd.type === "turn.complete" ||
+        cmd.type === "turn.fail" ||
+        cmd.type === "turn.cancel") &&
+      cmd.turnId
+    )
+      this.stageStream(cmd.turnId)
     const outcome = this.apply(StoreCommandSchema.parse(cmd))
     for (const effect of outcome.effects) {
       this.sql(
@@ -1170,13 +1226,14 @@ export class Orchestrator {
         if (next.kind === "ignored")
           return { value: false, events: [], effects: [] }
         const { changes } = this.sql(`UPDATE outbox_effects
-          SET status = ?, attempts = attempts + ?, last_error = ?,
+          SET status = ?, attempts = attempts + ?, last_error = ?, settled_at = ?,
               claim_id = CASE WHEN ? THEN NULL ELSE claim_id END,
               dispatched_at = CASE WHEN ? THEN NULL ELSE dispatched_at END
           WHERE id = ? AND claim_id = ? AND status = 'dispatched'`).run(
           next.state,
           Number(failed),
           error ?? null,
+          next.state === "pending" ? null : now(),
           Number(next.state === "pending"),
           Number(next.state === "pending"),
           id,
@@ -1278,25 +1335,78 @@ export class Orchestrator {
         }
       }
       case "agent.ensureEngine": {
-        this.mustWorkspace(command.workspaceId)
+        const workspaceId = command.canonical
+          ? null
+          : (command.workspaceId ?? null)
+        if (workspaceId) this.mustWorkspace(workspaceId)
+        const { providerId, hostToolsPolicy } = command
+        const policy =
+          command.permissionPolicy ?? (workspaceId ? "readonly" : "ask")
         // A narrower assignment must never change a live sibling's policy.
-        const provider = Buffer.from(command.providerId).toString("base64url")
-        const id = `engine-${command.workspaceId}-${provider}.${command.permissionPolicy}`
+        const provider = Buffer.from(providerId).toString("base64url")
+        const id = workspaceId
+          ? `engine-${workspaceId}-${provider}.${policy}`
+          : `engine:${providerId}`
         const row = this.sql("SELECT * FROM agent_profiles WHERE id = ?").get(
           id,
         )
-        if (row) return { value: mapAgent(row as Row), events: [], effects: [] }
+        const current = row && mapAgent(row)
+        const name = engineLabel({ id: providerId, label: command.displayName })
+        const model = command.defaultModel ?? undefined
+        const options = nonemptyDefaults(command.defaultConfigOptions)
+        if (
+          current &&
+          current.name === name &&
+          current.permissionPolicy === policy &&
+          current.hostToolsPolicy === hostToolsPolicy &&
+          current.defaultModel === model &&
+          isDeepStrictEqual(current.defaultConfigOptions, options)
+        )
+          return { value: current, events: [], effects: [] }
+
         const timestamp = now()
-        this.insert("agent_profiles", {
-          id,
-          workspace_id: command.workspaceId,
-          name: command.providerId,
-          provider_id: command.providerId,
-          permission_policy: command.permissionPolicy,
-          created_at: timestamp,
-          updated_at: timestamp,
-        })
-        return { value: this.mustAgent(id), events: [], effects: [] }
+        if (current) {
+          this.sql(`UPDATE agent_profiles SET name = ?, permission_policy = ?,
+            host_tools_policy = ?, default_model = ?, default_config_options = ?, updated_at = ?
+            WHERE id = ?`).run(
+            name,
+            policy,
+            hostToolsPolicy ?? null,
+            model ?? null,
+            jstr(options),
+            timestamp,
+            id,
+          )
+          this.sql(
+            "UPDATE member_sessions SET needs_session_reset = 1 WHERE agent_profile_id = ?",
+          ).run(id)
+        } else {
+          this.insert("agent_profiles", {
+            id,
+            kind: "engine",
+            workspace_id: workspaceId,
+            name,
+            provider_id: providerId,
+            permission_policy: policy,
+            host_tools_policy: hostToolsPolicy ?? null,
+            default_model: model ?? null,
+            default_config_options: jstr(options),
+            created_at: timestamp,
+            updated_at: timestamp,
+          })
+        }
+        const agentProfile = this.mustAgent(id)
+        return {
+          value: agentProfile,
+          events: [
+            this.event(
+              current ? "agent_profile.updated" : "agent_profile.added",
+              workspaceId ?? "*",
+              { agentProfile },
+            ),
+          ],
+          effects: this.effectsOf(command),
+        }
       }
       case "agent.create": {
         if (command.workspaceId) this.mustWorkspace(command.workspaceId)
@@ -1337,9 +1447,9 @@ export class Orchestrator {
         }
       }
       case "agent.update": {
-        if (command.id.startsWith("engine-"))
-          throw new Error("Engine identities cannot be edited")
         const current = this.mustAgent(command.id)
+        if (isEngineAgent(current))
+          throw new Error("Engine identities cannot be edited")
         const updatedAt = now()
         const agent = AgentProfileSchema.parse({
           ...current,
@@ -1412,16 +1522,16 @@ export class Orchestrator {
         }
       }
       case "agent.unarchive": {
-        if (command.id.startsWith("engine-"))
-          throw new Error("Engine identities cannot be unarchived")
         const current = this.mustAgent(command.id)
+        if (isEngineAgent(current))
+          throw new Error("Engine identities cannot be unarchived")
         if (current.archivedAt === undefined)
           return { value: current, events: [], effects: [] }
         if (
           this.sql(
             `SELECT 1 FROM agent_profiles
              WHERE workspace_id IS ? AND name = ? AND archived_at IS NULL
-               AND id NOT GLOB 'engine-*' LIMIT 1`,
+               AND kind = 'role' LIMIT 1`,
           ).get(current.workspaceId ?? null, current.name)
         )
           throw new Error(`Agent name "${current.name}" is already in use`)
@@ -1442,9 +1552,9 @@ export class Orchestrator {
         }
       }
       case "agent.archive": {
-        if (command.id.startsWith("engine-"))
-          throw new Error("Engine identities cannot be archived")
         const current = this.mustAgent(command.id)
+        if (isEngineAgent(current))
+          throw new Error("Engine identities cannot be archived")
         if (current.archivedAt !== undefined) {
           throw new Error(`agent profile ${current.id} is already archived`)
         }
@@ -1511,9 +1621,9 @@ export class Orchestrator {
         }
       }
       case "agent.remove": {
-        if (command.id.startsWith("engine-"))
-          throw new Error("Engine identities cannot be edited")
         const agent = this.mustAgent(command.id)
+        if (isEngineAgent(agent))
+          throw new Error("Engine identities cannot be edited")
         const refs = [
           ["messages", "agent_profile_id"],
           ["turns", "agent_profile_id"],
@@ -2230,6 +2340,12 @@ export class Orchestrator {
             ).get(thread.id) as Row
           ).next,
         )
+        if (command.authorType === "human" && this.streams.size) {
+          for (const { id } of this.sql(
+            "SELECT id FROM turns WHERE thread_id=? AND status IN ('running','waiting_gate')",
+          ).all(thread.id))
+            this.stageStream(String(id))
+        }
         const message = MessageSchema.parse({
           executionConfig: command.executionConfig,
           id: command.executionAttemptId ?? randomUUID(),
@@ -2343,9 +2459,6 @@ export class Orchestrator {
           : command.type === "turn.fail"
             ? "failed"
             : "cancelled"
-        this.sql(
-          `UPDATE turns SET status = ?, completed_at = ? WHERE id = ?`,
-        ).run(status, timestamp, turn.id)
         if (completion) {
           this.sql(
             `UPDATE turns SET completed_reply = ?, token_usage = ?,
@@ -2369,6 +2482,11 @@ export class Orchestrator {
             }),
           )
         }
+        this.sql(
+          `UPDATE turns SET status = ?, completed_at = ?, compaction_cursor = ''
+           WHERE id = ?`,
+        ).run(status, timestamp, turn.id)
+        compactSettledEvents(this, turn.id)
         // Settle every owner at once. Individual gate resolutions would
         // transiently resume the member while cancelling the last gate.
         const gates = this.sql(
@@ -3250,9 +3368,12 @@ export class Orchestrator {
   }
 
   private requireSelectableAgent(id: string, workspaceId: string) {
-    if (id.startsWith("engine-"))
-      throw new Error("Engine identities cannot be selected as agents")
-    return this.requireAvailableAgent(id, workspaceId)
+    const agent = this.requireAvailableAgent(id, workspaceId)
+    if (isEngineAgent(agent) && agent.workspaceId)
+      throw new Error(
+        "Delegation engine identities cannot be selected as agents",
+      )
+    return agent
   }
 
   private mustChannel(id: string): Channel {

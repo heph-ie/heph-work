@@ -1,9 +1,12 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
@@ -14,6 +17,7 @@ import {
   defaultDaemonHomeDir,
   expectedFingerprint,
   resolveDaemonEntry,
+  rotateDaemonLog,
 } from "./daemon-launcher.js"
 
 const buildFingerprint = await expectedFingerprint()
@@ -24,6 +28,27 @@ function tmpHome(): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), "heph-desktop-"))
   tmpDirs.push(dir)
   return dir
+}
+
+function mockOwner(
+  homeDir: string,
+  overrides: Partial<import("@heph/daemon").DaemonOwner> = {},
+) {
+  const owner = {
+    pid: process.pid,
+    daemonInstanceId: "live",
+    processStartedAt: 0,
+    url: "http://127.0.0.1:8787",
+    port: 8787,
+    protocolVersion: 2,
+    ownerKind: "standalone",
+    appVersion: "2.0.0",
+    buildFingerprint,
+    ...overrides,
+  }
+  writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+  writeFileSync(path.join(homeDir, "daemon.lock"), JSON.stringify(owner))
+  return owner
 }
 
 afterEach(async () => {
@@ -67,11 +92,10 @@ describe("Electron thin shell DaemonLauncher", () => {
 
   it("shares concurrent attachment and persists the live identity", async () => {
     const homeDir = tmpHome()
-    writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
-    const identity = { pid: 421, daemonInstanceId: "live" }
+    const identity = mockOwner(homeDir)
     const probe = vi.fn(async () =>
       Response.json({
-        result: { status: "ok", buildFingerprint, ...identity },
+        result: { status: "ok", ...identity },
       }),
     )
     const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
@@ -81,177 +105,362 @@ describe("Electron thin shell DaemonLauncher", () => {
     ])
     expect(probe).toHaveBeenCalledTimes(1)
     expect(first).toBe(second)
-    expect(first).toMatchObject(identity)
+    const attached = {
+      pid: identity.pid,
+      daemonInstanceId: identity.daemonInstanceId,
+    }
+    expect(first).toMatchObject(attached)
     expect(
       JSON.parse(readFileSync(path.join(homeDir, "daemon.json"), "utf8")),
-    ).toMatchObject(identity)
+    ).toMatchObject(attached)
   })
 
-  it.each(["other-bundle", undefined])(
-    "flags a stale build (%s) without adopting or stopping it",
-    async (staleBuild) => {
-      const homeDir = tmpHome()
-      writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
-      const identity = { pid: 421, daemonInstanceId: "stale" }
+  it("discovers an ephemeral standalone port without overriding an explicit port", async () => {
+    const homeDir = tmpHome()
+    const owner = mockOwner(homeDir, {
+      port: 35123,
+      url: "http://127.0.0.1:35123",
+    })
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ result: { ...owner, status: "ok" } }),
+    )
+    const launcher = new DaemonLauncher({ homeDir, fetchImpl })
+    await expect(launcher.ensureDaemon()).resolves.toMatchObject({
+      url: owner.url,
+    })
+    expect(launcher.url).toBe(owner.url)
+    await launcher.stopDaemon()
+    const explicit = new DaemonLauncher({ homeDir, port: 8787, fetchImpl })
+    await expect(explicit.ensureDaemon()).rejects.toMatchObject({
+      code: "unowned",
+    })
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it("reports a recoverable busy timeout at the readiness deadline without spawning", async () => {
+    const homeDir = tmpHome()
+    mockOwner(homeDir, { pid: process.ppid, ownerKind: "desktop-managed" })
+    const clock = vi.spyOn(Date, "now")
+    try {
       const launcher = new DaemonLauncher({
         homeDir,
-        fetchImpl: async () =>
-          Response.json({
-            result: { status: "ok", buildFingerprint: staleBuild, ...identity },
-          }),
+        fetchImpl: async () => {
+          clock.mockReturnValue(Date.now() + 90_001)
+          throw new DOMException("busy", "TimeoutError")
+        },
       })
-      writeFileSync(
-        path.join(homeDir, "daemon.json"),
-        JSON.stringify({
-          url: launcher.url,
-          port: 8787,
-          ...identity,
-        }),
-      )
-      writeFileSync(path.join(homeDir, "daemon.lock"), JSON.stringify(identity))
-      const kill = vi.spyOn(process, "kill").mockReturnValue(true)
-      try {
-        await expect(launcher.ensureDaemon()).rejects.toThrow(
-          "Daemon version mismatch",
-        )
-        await launcher.stopDaemon()
-        expect(kill).not.toHaveBeenCalled()
-      } finally {
-        kill.mockRestore()
-      }
-    },
-  )
+      await expect(launcher.ensureDaemon()).rejects.toMatchObject({
+        code: "busy_timeout",
+        recoverable: true,
+      })
+      expect(existsSync(path.join(homeDir, "daemon.log"))).toBe(false)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("fails closed when idle auto-upgrade shutdown is not acknowledged", async () => {
+    const homeDir = tmpHome()
+    const owner = mockOwner(homeDir, {
+      pid: process.ppid,
+      ownerKind: "desktop-managed",
+      buildFingerprint: "old",
+    })
+    const launcher = new DaemonLauncher({
+      homeDir,
+      fetchImpl: async (_, init) => {
+        const { method } = JSON.parse(String(init?.body))
+        return method === "daemon.health"
+          ? Response.json({
+              result: { ...owner, status: "ok", restartSafe: true },
+            })
+          : Response.json({ error: "denied" })
+      },
+    })
+    await expect(launcher.ensureDaemon()).rejects.toMatchObject({
+      code: "unowned",
+    })
+    expect(existsSync(path.join(homeDir, "daemon.log"))).toBe(false)
+  })
+
+  it("waits out repeated busy probes without spawning a competing daemon", async () => {
+    const homeDir = tmpHome()
+    const owner = mockOwner(homeDir)
+    const probe = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("busy", "TimeoutError"))
+      .mockRejectedValueOnce(new DOMException("busy", "TimeoutError"))
+      .mockResolvedValue(Response.json({ result: { ...owner, status: "ok" } }))
+    const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
+    await expect(launcher.ensureDaemon()).resolves.toMatchObject({
+      reattached: true,
+    })
+    expect(probe).toHaveBeenCalledTimes(3)
+    expect(existsSync(path.join(homeDir, "daemon.log"))).toBe(false)
+  })
 
   it("blocks activation while stopping and retries after a failed restart", async () => {
     const homeDir = tmpHome()
+    const owner = mockOwner(homeDir)
     const launcher = new DaemonLauncher({
       homeDir,
       fetchImpl: async () =>
-        Response.json({
-          result: {
-            status: "ok",
-            buildFingerprint,
-            pid: 421,
-            daemonInstanceId: "new",
-          },
-        }),
+        Response.json({ result: { status: "ok", ...owner } }),
     })
     const stop = launcher.stopDaemon()
     expect(launcher.stopDaemon()).toBe(stop)
     await expect(launcher.ensureDaemon()).rejects.toThrow("stopping")
     await stop
-    await expect(launcher.restartDaemon()).rejects.toThrow("token missing")
-    writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
+    await expect(launcher.restartDaemon()).rejects.toMatchObject({
+      code: "unowned",
+    })
     expect(await launcher.ensureDaemon()).toMatchObject({
-      daemonInstanceId: "new",
+      daemonInstanceId: "live",
     })
   })
 
-  it.each([
-    { pid: 421, daemonInstanceId: "replacement" },
-    { pid: 422, daemonInstanceId: "old" },
-    null,
-  ])(
-    "never signals a cached PID on identity mismatch or outage %j",
-    async (identity) => {
-      const homeDir = tmpHome()
-      writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
-      let initial = true
-      const original = { pid: 421, daemonInstanceId: "old" }
-      const launcher = new DaemonLauncher({
-        homeDir,
-        fetchImpl: async () => {
-          if (initial)
-            return Response.json({
-              result: { status: "ok", buildFingerprint, ...original },
-            })
-          if (!identity) throw new Error("offline")
-          return Response.json({
-            result: { status: "ok", buildFingerprint, ...identity },
-          })
-        },
-      })
-      await launcher.ensureDaemon()
-      initial = false
-      writeFileSync(path.join(homeDir, "daemon.lock"), JSON.stringify(original))
-      const kill = vi.spyOn(process, "kill").mockImplementation(() => {
-        throw new Error("unexpected signal")
-      })
-      try {
-        await launcher.stopDaemon()
-        expect(kill).not.toHaveBeenCalled()
-      } finally {
-        kill.mockRestore()
-      }
-    },
-  )
-
-  it.each(["remote", "unowned"])(
-    "does not stop a %s daemon even with matching credentials",
+  it.each(["remote", "standalone"])(
+    "never stops or signals a %s daemon with matching credentials",
     async (kind) => {
       const homeDir = tmpHome()
-      writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
-      const identity = { pid: 421, daemonInstanceId: "confirmed" }
+      const owner = mockOwner(homeDir, {
+        pid: process.ppid,
+        ownerKind: kind === "remote" ? "desktop-managed" : "standalone",
+      })
+      const probe = vi.fn(async () =>
+        Response.json({ result: { status: "ok", ...owner } }),
+      )
       const launcher = new DaemonLauncher({
         homeDir,
         host: kind === "remote" ? "remote.invalid" : "127.0.0.1",
-        fetchImpl: async () =>
-          Response.json({
-            result: { status: "ok", buildFingerprint, ...identity },
-          }),
+        fetchImpl: probe,
       })
       await launcher.ensureDaemon()
-      if (kind === "remote")
-        writeFileSync(
-          path.join(homeDir, "daemon.lock"),
-          JSON.stringify(identity),
-        )
-      const kill = vi.spyOn(process, "kill").mockImplementation(() => {
-        throw new Error("unexpected signal")
-      })
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true)
       try {
+        await expect(launcher.restartDaemon()).rejects.toMatchObject({
+          code: "unowned",
+        })
         await launcher.stopDaemon()
         expect(kill).not.toHaveBeenCalled()
+        expect(probe).toHaveBeenCalledOnce()
       } finally {
         kill.mockRestore()
       }
     },
   )
 
-  it("ignores the old healthy process and transient outages after restart", async () => {
+  it.each([
+    { daemonInstanceId: "other" },
+    { pid: 422 },
+    { processStartedAt: 1 },
+    { ownerKind: "standalone" as const },
+  ])(
+    "leaves the new owner alone when the attached identity changes %j",
+    async (replacement) => {
+      const homeDir = tmpHome()
+      const owner = mockOwner(homeDir, {
+        pid: process.ppid,
+        ownerKind: "desktop-managed",
+      })
+      const probe = vi.fn(async () =>
+        Response.json({ result: { ...owner, status: "ok" } }),
+      )
+      const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
+      await launcher.ensureDaemon()
+      mockOwner(homeDir, {
+        pid: process.ppid,
+        ownerKind: "desktop-managed",
+        ...replacement,
+      })
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true)
+      try {
+        await launcher.stopDaemon()
+        expect(kill).not.toHaveBeenCalled()
+        expect(probe).toHaveBeenCalledOnce()
+      } finally {
+        kill.mockRestore()
+      }
+    },
+  )
+
+  it.each([true, false])(
+    "defers a busy compatible upgrade (work admitted after health = %s)",
+    async (race) => {
+      const homeDir = tmpHome()
+      const owner = mockOwner(homeDir, {
+        pid: process.ppid,
+        ownerKind: "desktop-managed",
+        buildFingerprint: "old",
+      })
+      const probe = vi.fn(async (_url, init) => {
+        const { method, params } = JSON.parse(init.body)
+        if (method === "daemon.shutdown") {
+          expect(params).toEqual({
+            force: false,
+            daemonInstanceId: owner.daemonInstanceId,
+          })
+          return Response.json({ result: { ok: false, busy: true } })
+        }
+        return Response.json({
+          result: { ...owner, status: "ok", restartSafe: race },
+        })
+      })
+      const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
+      await expect(launcher.ensureDaemon()).resolves.toMatchObject({
+        updatePending: true,
+        reattached: true,
+      })
+      expect(probe).toHaveBeenCalledTimes(race ? 2 : 1)
+      expect(existsSync(path.join(homeDir, "daemon.log"))).toBe(false)
+    },
+  )
+
+  it("refuses incompatible protocol without stopping an unattached daemon", async () => {
     const homeDir = tmpHome()
-    writeFileSync(path.join(homeDir, "daemon.token"), "test-key")
-    const results = [
-      { restarting: true, pid: 10, daemonInstanceId: "old" },
-      { status: "ok", buildFingerprint, pid: 10, daemonInstanceId: "old" },
-      null,
-      { status: "ok", buildFingerprint, pid: 11, daemonInstanceId: "new" },
-    ]
+    const owner = mockOwner(homeDir, {
+      pid: process.ppid,
+      ownerKind: "desktop-managed",
+      protocolVersion: 1,
+    })
+    const probe = vi.fn(async () =>
+      Response.json({ result: { ...owner, status: "ok", restartSafe: true } }),
+    )
+    const launcher = new DaemonLauncher({ homeDir, fetchImpl: probe })
+    await expect(launcher.ensureDaemon()).rejects.toMatchObject({
+      code: "version_mismatch",
+      recoverable: true,
+    })
+    await launcher.stopDaemon()
+    expect(probe).toHaveBeenCalledOnce()
+  })
+
+  it("rejects authentication failure without fallback spawning", async () => {
+    const homeDir = tmpHome()
+    mockOwner(homeDir)
+    const launcher = new DaemonLauncher({
+      homeDir,
+      fetchImpl: async () => new Response(null, { status: 401 }),
+    })
+    await expect(launcher.ensureDaemon()).rejects.toMatchObject({
+      code: "auth_failed",
+    })
+    expect(existsSync(path.join(homeDir, "daemon.log"))).toBe(false)
+  })
+
+  it("will not signal unverifiable processes even when shutdown times out", async () => {
+    const homeDir = tmpHome()
+    mockOwner(homeDir, { pid: process.ppid, ownerKind: "desktop-managed" })
+    const launcher = new DaemonLauncher({
+      homeDir,
+      fetchImpl: async () => {
+        throw new DOMException("busy", "TimeoutError")
+      },
+    })
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true)
+    try {
+      await expect(launcher.restartDaemon()).rejects.toMatchObject({
+        code: "unowned",
+      })
+      expect(kill.mock.calls.every(([, sig]) => sig === 0)).toBe(true)
+    } finally {
+      kill.mockRestore()
+    }
+  })
+
+  it("re-verifies lock and process identity before TERM and KILL for a hung daemon", async () => {
+    const homeDir = tmpHome()
+    const pid = 999_999_999
+    mockOwner(homeDir, {
+      pid,
+      processStartedAt: 42,
+      ownerKind: "desktop-managed",
+    })
+    const helper = await import(
+      new URL("./process-identity.js", `file://${resolveDaemonEntry()}`).href
+    )
+    const verify = vi
+      .spyOn(helper, "processIdentity")
+      .mockReturnValue("verified")
+    const now = vi.spyOn(Date, "now")
+    let current = Date.now()
+    const kill = vi.spyOn(process, "kill").mockImplementation((_, sig) => {
+      if (sig === "SIGKILL") throw new Error("verified kill reached")
+      return true
+    })
+    const launcher = new DaemonLauncher({
+      homeDir,
+      fetchImpl: async () => {
+        throw new DOMException("busy", "TimeoutError")
+      },
+    })
+    try {
+      now.mockImplementation(() => {
+        current += 11_000
+        return current
+      })
+      await expect(launcher.restartDaemon()).rejects.toThrow(
+        "verified kill reached",
+      )
+      expect(kill.mock.calls).toEqual([
+        [pid, "SIGTERM"],
+        [pid, "SIGKILL"],
+      ])
+      expect(verify.mock.calls.length).toBeGreaterThanOrEqual(4)
+    } finally {
+      kill.mockRestore()
+      verify.mockRestore()
+      now.mockRestore()
+    }
+  })
+
+  it("rotates only logs over 10 MiB and keeps five previous files", () => {
+    const file = path.join(tmpHome(), "daemon.log")
+    writeFileSync(file, "")
+    truncateSync(file, 10 * 1024 * 1024)
+    rotateDaemonLog(file)
+    expect(existsSync(file)).toBe(true)
+    truncateSync(file, 10 * 1024 * 1024 + 1)
+    for (let i = 1; i <= 5; i++) writeFileSync(`${file}.${i}`, String(i))
+    rotateDaemonLog(file)
+    expect(existsSync(file)).toBe(false)
+    expect(statSync(`${file}.1`).size).toBe(10 * 1024 * 1024 + 1)
+    expect(readFileSync(`${file}.5`, "utf8")).toBe("4")
+    expect(existsSync(`${file}.6`)).toBe(false)
+  })
+
+  it("upgrades an idle managed daemon using non-forced shutdown and a supervised fresh child", async () => {
+    const homeDir = tmpHome()
+    const port = 43_000 + Math.floor(Math.random() * 2_000)
+    const original = new DaemonLauncher({ homeDir, port })
+    launchers.push(original)
+    const first = await original.ensureDaemon()
     const methods: string[] = []
     const launcher = new DaemonLauncher({
       homeDir,
+      port,
       fetchImpl: async (url, init) => {
-        expect(String(url)).not.toContain("test-key")
-        expect(new Headers(init?.headers).get("authorization")).toBe(
-          "Bearer test-key",
+        const { method, params } = JSON.parse(String(init?.body))
+        methods.push(method)
+        if (
+          method === "daemon.shutdown" &&
+          params.daemonInstanceId === first.daemonInstanceId
         )
-        methods.push(JSON.parse(String(init?.body)).method)
-        const result = results.shift()
-        if (!result) throw new Error("offline")
-        return Response.json({ result })
+          expect(params.force).toBe(false)
+        const res = await fetch(url, init)
+        if (method !== "daemon.health") return res
+        const data = await res.json()
+        if (data.result?.daemonInstanceId === first.daemonInstanceId)
+          data.result.buildFingerprint = "old"
+        return Response.json(data, { status: res.status })
       },
     })
-    const restart = launcher.restartDaemon()
-    expect(launcher.ensureDaemon()).toBe(restart)
-    expect(launcher.restartDaemon()).toBe(restart)
-    expect(await restart).toMatchObject({ pid: 11, daemonInstanceId: "new" })
-    expect(methods).toEqual([
-      "daemon.restart",
-      "daemon.health",
-      "daemon.health",
-      "daemon.health",
-    ])
-  })
+    launchers.push(launcher)
+    const next = await launcher.ensureDaemon()
+    expect(next).toMatchObject({ reattached: false, updatePending: false })
+    expect(next.daemonInstanceId).not.toBe(first.daemonInstanceId)
+    expect(methods).toContain("daemon.shutdown")
+  }, 130_000)
 
   it.each(["managed", "attached"])(
     "restarts a %s daemon on a new healthy PID",
@@ -269,13 +478,17 @@ describe("Electron thin shell DaemonLauncher", () => {
       const controller =
         mode === "attached" ? new DaemonLauncher({ homeDir, port }) : launcher
       if (mode === "attached") {
+        launchers.push(controller)
         rmSync(state)
         expect(await controller.ensureDaemon()).toMatchObject({
           pid: first.pid,
           daemonInstanceId: first.daemonInstanceId,
         })
       }
-      const next = await controller.restartDaemon()
+      const restart = controller.restartDaemon()
+      expect(controller.restartDaemon()).toBe(restart)
+      expect(controller.ensureDaemon()).toBe(restart)
+      const next = await restart
       expect(next.daemonInstanceId).not.toBe(first.daemonInstanceId)
       expect(next.reattached).toBe(false)
       expect(next.pid).toBeGreaterThan(1)

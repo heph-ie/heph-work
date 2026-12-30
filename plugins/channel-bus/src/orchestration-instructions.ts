@@ -27,7 +27,7 @@ export function renderOrchestrationInstructions(
     const names = new Set(ctx.tools.map((tool) => tool.name))
     if (!ctx.isSubagent && ctx.hasTeammates && names.has("delegate_task"))
       lines.push(
-        'Use delegate_task for managed teammate assignments instead of native subagents. Use isolation "worktree" for concurrent writers. Completion wakes you automatically.',
+        'Use delegate_task for managed teammate assignments instead of native subagents. Discover targets with list_team_agents. Specify targetEngine for a CLI engine, targetAgentProfileId for a custom role, or targetAgent: "self" for a fresh clone. Use isolation "worktree" for concurrent writers. Completion wakes you automatically.',
       )
     if (names.has("inspect_agent"))
       lines.push(

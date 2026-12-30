@@ -216,7 +216,7 @@ export function AutomationsView({
             />
             <div className="ha-main">
               <h3 title={row.name}>{row.name}</h3>
-              <Metadata snapshot={snapshot} item={row} />
+              <Metadata ctx={ctx} snapshot={snapshot} item={row} />
             </div>
             <div className="ha-schedule">
               <span>

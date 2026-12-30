@@ -24,9 +24,10 @@ import {
 import { formatDurationMs } from "../lib/format.js"
 import type { StreamEntry } from "../lib/stream-entries.js"
 import { isDelegatedTaskActive } from "../lib/thread-activity.js"
-import { type AgentLabel, useAgentLabels } from "../lib/useAgentLabels.js"
+import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
 import { useNow } from "../lib/useNow.js"
+import { useTurnHistory } from "../lib/useProviderSubagents.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
@@ -37,6 +38,7 @@ import { StatusBadge } from "../primitives/StatusBadge.js"
 const empty: readonly never[] = []
 
 export interface RosterInput {
+  channelLeadId?: string
   tasks?: readonly DelegatedTask[]
   cards?: readonly ChildWorktreeCardData[]
   providers?: readonly ProviderSubagent[]
@@ -46,17 +48,23 @@ type GroupKey = string | undefined
 
 export function useDelegationRosters(
   threadId: string,
-  { tasks = empty, cards = empty, providers = empty }: RosterInput,
+  {
+    tasks = empty,
+    cards = empty,
+    providers = empty,
+    channelLeadId,
+  }: RosterInput,
   timeline: readonly StreamEntry[],
   startIndex: number,
 ) {
   const { t } = useApp()
   const input = useActivityInput()
+  const agents = useAgentLabels()
   const visit = useMemo(() => Symbol(threadId), [threadId])
   const [state, setState] = useState({ visit, keys: new Set<GroupKey>() })
   const rows = useMemo(
-    () => rosterRows(tasks, cards, providers, input, t),
-    [tasks, cards, providers, input, t],
+    () => rosterRows(tasks, cards, providers, input, channelLeadId, agents, t),
+    [tasks, cards, providers, input, channelLeadId, agents, t],
   )
   return useMemo(() => {
     const turns = new Map<string, number>()
@@ -117,7 +125,6 @@ export function DelegationRoster({
   workspaceId?: string
 }) {
   const { stores, t } = useApp()
-  const agents = useAgentLabels()
   const worktrees = useStore(stores.worktree)
   const now = useNow(visible.some((row) => isLive(row) && row.startedAt))
   if (!rows.length) return null
@@ -144,13 +151,12 @@ export function DelegationRoster({
         </button>
       )}
       {visible.length > 0 && (
-        <ul aria-label={t.delegations}>
+        <ul aria-label={t.childRuns}>
           {visible.map((row) => (
             <RosterRow
               key={row.key}
               row={row}
               now={now}
-              agents={agents}
               worktrees={worktrees}
               workspaceId={workspaceId}
               channelId={channelId}
@@ -175,7 +181,6 @@ export function RosterRow({
   overview,
   row,
   now,
-  agents,
   worktrees,
   workspaceId: workspace,
   channelId: channel,
@@ -183,7 +188,6 @@ export function RosterRow({
   overview?: boolean
   row: RosterEntry
   now: number
-  agents: ReadonlyMap<string, AgentLabel>
   worktrees: readonly Worktree[]
   workspaceId?: string
   channelId?: string
@@ -205,23 +209,20 @@ export function RosterRow({
     workspace ??
     parent?.workspaceId
   const turn = threadId ? input.turns.get(threadId)?.at(-1) : undefined
-  const parentTurn = provider
-    ? input.turns
-        .get(provider.parentThreadId)
-        ?.find((t) => t.id === provider.parentTurnId)
-    : undefined
-  const profile =
-    task?.targetAgentProfileId ??
-    turn?.agentProfileId ??
-    parentTurn?.agentProfileId ??
-    thread?.activeAgentProfileId
-  const agent = profile ? agents.get(profile) : undefined
-  const name = agent?.name || card?.agentLabel || profile || t.subagent
+  const agent = row.run?.agent
+  const name =
+    agent?.name || card?.agentLabel || row.run?.badgeLabel || t.subagent
   const worktreeId = task?.worktreeId ?? thread?.worktreeId
   const { tree, path: worktreePath } = resolveSubagentWorktree(
     worktrees,
     worktreeId,
     card?.worktreePath,
+  )
+  // Failed children without an outcome need the original error event.
+  useTurnHistory(
+    kind === "failed" && turn && !row.outcome && !turn.completedReply
+      ? threadId
+      : undefined,
   )
   const byTurn = useStore(stores.turnEventsByTurnId)
   const events = turn ? (byTurn.get(turn.id) ?? empty) : empty
@@ -320,6 +321,7 @@ export function RosterRow({
   return (
     <li
       ref={anchor}
+      data-run-kind={row.run?.runKind}
       data-testid={
         overview
           ? undefined
@@ -332,12 +334,17 @@ export function RosterRow({
       className="relative min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-[12.5px] last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
     >
       <div className="flex min-w-0 items-center gap-1.5 @max-[340px]:gap-1">
-        <AgentAvatar
-          name={name}
-          avatar={agent?.avatar ?? card?.avatar}
-          providerId={agent?.providerId ?? card?.agentId ?? profile ?? ""}
-          size="sm"
-        />
+        {agent ? (
+          <AgentAvatar {...agent} size="sm" />
+        ) : card ? (
+          <AgentAvatar
+            kind={card.agentKind}
+            name={name}
+            avatar={card.avatar}
+            providerId={card.agentId}
+            size="sm"
+          />
+        ) : null}
         <button
           type="button"
           onClick={inspect}
@@ -389,7 +396,14 @@ export function RosterRow({
         </div>
       </div>
       <div className="ml-7 flex min-w-0 items-center gap-2 text-[11.5px] text-ink-muted">
-        {overview && <span className="max-w-[35%] truncate">{name}</span>}
+        {row.run && (
+          <span
+            className="max-w-[60%] truncate rounded bg-subtle px-1.5 py-px text-ink-secondary shadow-hairline"
+            title={row.run.label}
+          >
+            {row.run.label}
+          </span>
+        )}
         {detail && (
           <span
             className={
@@ -401,15 +415,8 @@ export function RosterRow({
             {detail}
           </span>
         )}
-        {provider ? (
-          <span className="shrink-0" title={t.providerSubagentReadOnly}>
-            <span className="@max-[420px]:hidden">
-              {t.providerSubagentReadOnly}
-            </span>
-            <span className="hidden @max-[420px]:inline">
-              {t.accessReadonly}
-            </span>
-          </span>
+        {row.run?.readOnly ? (
+          <span className="shrink-0">{t.accessReadonly}</span>
         ) : branch ? (
           <span
             className="inline-flex min-w-0 max-w-[50%] items-center gap-1 font-mono @max-[420px]:max-w-[35%]"

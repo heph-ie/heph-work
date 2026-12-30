@@ -6,18 +6,16 @@ import { DirectoryPicker } from "../components/DirectoryPicker.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
-  PRESET_LABELS,
+  engineLabel,
   resolveDefaultPresetId,
   upsertEntity,
 } from "../lib/project-helpers.js"
+import type { EnginePreset } from "../lib/useEngineIds.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "../primitives/AgentIcon.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 
-interface PresetProbeResult {
-  id: string
-  label: string
-  available: boolean
+interface PresetProbeResult extends EnginePreset {
   channel: "binary" | "npx" | "uvx" | "missing"
   command?: string
 }
@@ -87,9 +85,10 @@ export function OnboardingView({
       active = false
     }
   }, [client])
-  const availableIds = BRANDED_PRESET_IDS.filter(
-    (id) => probes?.[id]?.available,
-  )
+  const presetIds = [
+    ...new Set([...BRANDED_PRESET_IDS, ...Object.keys(probes ?? {})]),
+  ].filter((id) => probes?.[id]?.enabled !== false)
+  const availableIds = presetIds.filter((id) => probes?.[id]?.available)
   const selectedPresetId =
     choice ??
     resolveDefaultPresetId(preferences.defaultAgentPresetId, availableIds)
@@ -130,7 +129,9 @@ export function OnboardingView({
     setSubmitting(true)
     setError(null)
     try {
-      updatePreferences({ defaultAgentPresetId: selectedPresetId })
+      // The first submitted draft resolves this choice to its global engine.
+      if (availableIds.length || probeError)
+        updatePreferences({ defaultAgentPresetId: selectedPresetId })
       workspaceRef.current ??= await client.call<Workspace>(
         "workspace.create",
         { name: name.trim(), rootPath: rootPath.trim() },
@@ -234,7 +235,7 @@ export function OnboardingView({
                 <fieldset className="flex flex-col gap-3" disabled={submitting}>
                   <legend className="sr-only">{t.defaultAgentDesc}</legend>
                   <div className="divide-y divide-hairline overflow-hidden rounded-[12px] shadow-hairline">
-                    {BRANDED_PRESET_IDS.map((id) => {
+                    {presetIds.map((id) => {
                       const badge = cliBadge(id)
                       return (
                         <label
@@ -246,13 +247,17 @@ export function OnboardingView({
                             name="preset"
                             value={id}
                             data-testid={`onboarding-preset-${id}`}
-                            checked={selectedPresetId === id}
+                            disabled={!probeError && !probes?.[id]?.available}
+                            checked={
+                              selectedPresetId === id &&
+                              (probeError || !!probes?.[id]?.available)
+                            }
                             onChange={() => setChoice(id)}
                             className="accent-[var(--accent-bg)]"
                           />
                           <AgentIcon agentId={id} size="16" />
                           <span className="flex-1 text-[13px] font-medium text-ink-primary">
-                            {PRESET_LABELS[id] ?? id}
+                            {engineLabel(probes?.[id] ?? { id })}
                           </span>
                           <StatusBadge kind={badge.kind} label={badge.label} />
                         </label>

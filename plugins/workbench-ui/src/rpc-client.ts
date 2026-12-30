@@ -20,6 +20,9 @@ import type {
   WorkbenchEvent,
 } from "./stores.js"
 
+const HEALTH_TIMEOUT_MS = 2_000
+const CONTROL_TIMEOUT_MS = 10_000
+
 export interface GitFileChange {
   path: string
   status: string
@@ -555,6 +558,12 @@ export class DaemonRpcClient {
           "content-type": "application/json",
         },
         body: JSON.stringify(request),
+        signal:
+          method === "daemon.restart" || method === "daemon.shutdown"
+            ? AbortSignal.timeout(CONTROL_TIMEOUT_MS)
+            : method === "daemon.health"
+              ? AbortSignal.timeout(HEALTH_TIMEOUT_MS)
+              : undefined,
       },
       "rpc",
     )
@@ -834,7 +843,10 @@ export class DaemonRpcClient {
           method: "daemon.health",
           params: {},
         }),
-        signal: this.#abort.signal,
+        signal: AbortSignal.any([
+          this.#abort.signal,
+          AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+        ]),
       })
     } catch (error) {
       if (this.#generation !== gen) {
@@ -1008,7 +1020,10 @@ export class DaemonRpcClient {
     checkEndpoint()
     let response: Response
     try {
-      response = await fetch(url, { ...init, signal: this.#abort.signal })
+      const signal = init.signal
+        ? AbortSignal.any([this.#abort.signal, init.signal])
+        : this.#abort.signal
+      response = await fetch(url, { ...init, signal })
     } catch (error) {
       if (
         endpoint.aborted ||

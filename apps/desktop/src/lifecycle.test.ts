@@ -93,7 +93,7 @@ describe("Electron window/daemon lifecycle policy (BF-5)", () => {
         app,
       )
       const done = controller.beforeQuit({ preventDefault: vi.fn() })
-      await vi.advanceTimersByTimeAsync(18_000)
+      await vi.advanceTimersByTimeAsync(20_000)
       await done
       expect(app.quit).toHaveBeenCalledOnce()
       expect(warn).toHaveBeenCalledOnce()

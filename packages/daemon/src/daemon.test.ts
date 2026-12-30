@@ -25,6 +25,7 @@ import {
   DaemonEventEnvelopeSchema,
   DecisionGateSchema,
   type PluginRuntimeHealth,
+  type TurnEventsPage,
   WorkTodoSchema,
 } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
@@ -434,7 +435,12 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
       messageDeliveries: [{ threadId, requestId: "next" }],
       activeHolds: [{ threadId, backgroundTaskCount: 1 }],
       turns: [{ id: history.id }, { id: logged.id }, { id: active.id }],
-      turnEvents: [{ id: thought.id }, { id: live.id }],
+      turnEvents: [{ id: live.id }],
+      turnEventSummaries: [
+        { turnId: history.id, eventCount: 1, kinds: ["text_delta"] },
+        { turnId: logged.id, eventCount: 1, kinds: ["thinking"] },
+        { turnId: active.id, eventCount: 1, kinds: ["text_delta"] },
+      ],
       artifacts: [{ id: artifact.id }],
       gates: [],
       worktrees: [],
@@ -451,6 +457,118 @@ describe("@heph/daemon read-only hydration RPCs (BF-1)", () => {
       turnEvents: [{ id: text.id }, { id: thought.id }, { id: live.id }],
       gates: [{ workspaceId: other.workspaceId }],
     })
+  })
+
+  it("pages historical turns under a concurrent WAL writer without crossing threads", async () => {
+    const dbPath = path.join(tmpDir("history-"), "db")
+    const daemon = await startTestDaemon({ dbPath })
+    const { store } = daemon
+    const { workspaceId, threadId } = createGraph(store)
+    const other = createGraph(store, "/tmp/another")
+    const session = store.memberSessions.upsert({
+      threadId,
+      agentProfileId: store.agents.listByWorkspace(workspaceId)[0].id,
+      status: "running",
+    })
+    const start = () =>
+      store.turns.start({ threadId, memberSessionId: session.id })
+    const first = start()
+    const thought = store.turnEvents.append({
+      turnId: first.id,
+      kind: "thinking",
+      payload: "思".repeat(50_000),
+    })
+    const tool = store.turnEvents.append({
+      turnId: first.id,
+      kind: "tool_call",
+      payload: "查".repeat(50_000),
+    })
+    store.turns.complete({ turnId: first.id })
+    const second = start()
+    const diff = store.turnEvents.append({
+      turnId: second.id,
+      kind: "diff",
+      payload: { path: "a" },
+    })
+    store.turns.complete({ turnId: second.id })
+    const page = async (options = {}) =>
+      (await rpc(daemon, "turn.getEvents", {
+        threadId,
+        ...options,
+      })) as TurnEventsPage
+    const writer = openStore(dbPath)
+    store.db.exec("PRAGMA busy_timeout = 10")
+    writer.db.exec("BEGIN IMMEDIATE")
+    try {
+      const snapshot = (await rpc(daemon, "workbench.snapshot")) as Pick<
+        TurnEventsPage,
+        "snapshotSeq" | "daemonInstanceId"
+      >
+      expect(snapshot).toMatchObject({
+        turnEvents: [],
+        turnEventSummaries: [
+          {
+            turnId: first.id,
+            eventCount: 2,
+            toolCount: 1,
+            kinds: ["thinking", "tool_call"],
+          },
+          { turnId: second.id, eventCount: 1, toolCount: 0, kinds: ["diff"] },
+        ],
+      })
+      const firstPage = await page()
+      expect(firstPage).toMatchObject({
+        daemonInstanceId: snapshot.daemonInstanceId,
+        snapshotSeq: snapshot.snapshotSeq,
+        events: [{ id: thought.id }],
+        hasMore: true,
+      })
+      // A single indivisible event can exceed a custom byte budget.
+      const oversized = await page({
+        afterSequence: firstPage.nextAfterSequence,
+        maxBytes: 100,
+      })
+      expect(oversized).toMatchObject({
+        events: [{ id: tool.id }],
+        hasMore: true,
+      })
+      expect(
+        await page({ afterSequence: oversized.nextAfterSequence }),
+      ).toMatchObject({
+        events: [{ id: diff.id }],
+        hasMore: false,
+      })
+      expect(await page({ maxBytes: 512 * 1024, limit: 1 })).toMatchObject({
+        events: [{ id: thought.id }],
+        hasMore: true,
+      })
+      expect(await page({ turnIds: [second.id] })).toMatchObject({
+        events: [{ id: diff.id }],
+        hasMore: false,
+      })
+      expect(
+        await page({ turnIds: [first.id], threadId: other.threadId }),
+      ).toMatchObject({
+        events: [],
+        hasMore: false,
+      })
+      expect(
+        await rpcCall(daemon, "turn.getEvents", {
+          threadId: other.threadId,
+          afterSequence: firstPage.nextAfterSequence,
+        }),
+      ).toHaveProperty("error")
+      expect(store.db.isTransaction).toBe(false)
+      expect(
+        await page({ afterSequence: firstPage.nextAfterSequence }),
+      ).toMatchObject({
+        events: [{ id: tool.id }, { id: diff.id }],
+        hasMore: false,
+      })
+    } finally {
+      writer.db.exec("ROLLBACK")
+      writer.close()
+    }
   })
 
   it("hydrates workspaces, agents, channels, threads, messages, turns, worktrees, artifacts and mcp.list", async () => {
@@ -1405,6 +1523,172 @@ describe("bundled profile assembly", () => {
       ...(await resolveEnabledPlugins(homeDir, profile, profilesDir)),
     })
   }
+
+  it("broadcasts canonical engine identities and syncs persisted defaults", async () => {
+    const daemon = await startBundled("headless")
+    const id = "claude-code"
+    const provider = { providerId: id }
+    const identity = {
+      ...provider,
+      id: "engine:claude-code",
+      workspaceId: null,
+      kind: "engine",
+      name: "Claude Code",
+    }
+    const defaults = {
+      defaultModel: "sonnet",
+      defaultConfigOptions: { effort: "high" },
+      permissionPolicy: "readonly",
+      hostToolsPolicy: "host",
+    }
+    await rpc(daemon, "acp.updateAgentConfig", {
+      id,
+      command: process.execPath,
+      enabled: true,
+    })
+    expect(daemon.store.agents.get(identity.id)).toBeUndefined()
+    const ws = new WebSocket(`${daemon.url}/api/events`, {
+      headers: { authorization: "Bearer secret-tok" },
+    })
+    await once(ws, "open")
+    try {
+      const event = (type: string) =>
+        waitForMessage(
+          ws,
+          (value) => DaemonEventEnvelopeSchema.parse(value).type === type,
+        )
+      const created = event("agent_profile.added")
+      const agent = await rpc(daemon, "agent.ensureEngine", provider)
+      expect(agent).toMatchObject({ ...identity, permissionPolicy: "ask" })
+      expect(await created).toMatchObject({
+        payload: { agentProfile: identity },
+      })
+      expect(await rpc(daemon, "agent.ensureEngine", provider)).toEqual(agent)
+
+      const updated = event("agent_profile.updated")
+      expect(
+        await rpc(daemon, "acp.updateAgentConfig", { id, ...defaults }),
+      ).toMatchObject(defaults)
+      const profile = { ...identity, ...defaults }
+      expect(await updated).toMatchObject({
+        payload: { agentProfile: profile },
+      })
+      expect(daemon.store.agents.get(identity.id)).toMatchObject(profile)
+      expect(await rpc(daemon, "acp.probePresets")).toContainEqual(
+        expect.objectContaining({ id, ...defaults }),
+      )
+      expect(await rpc(daemon, "workbench.snapshot")).toMatchObject({
+        agentProfiles: [expect.objectContaining(profile)],
+      })
+      await rpc(daemon, "acp.updateAgentConfig", {
+        id,
+        defaultModel: null,
+        defaultConfigOptions: {},
+        enabled: false,
+      })
+      expect(daemon.store.agents.get(identity.id)?.defaultModel).toBeUndefined()
+      expect(
+        daemon.store.agents.get(identity.id)?.defaultConfigOptions,
+      ).toBeUndefined()
+      expect(
+        (await rpcCall(daemon, "agent.ensureEngine", provider)).error?.message,
+      ).toContain("unavailable")
+    } finally {
+      ws.close()
+    }
+  })
+
+  it("imports disabled engines with their saved defaults and keeps clamped identities out of selectors", async () => {
+    const daemon = await startBundled("headless")
+    const { store, ctx } = daemon
+    const { id: workspaceId } = store.workspaces.create({
+      name: "Archive",
+      rootPath: tmpDir("archive-"),
+    })
+    const providerId = "codex"
+    await rpc(daemon, "acp.updateAgentConfig", {
+      id: providerId,
+      enabled: false,
+      defaultModel: "archive-model",
+      permissionPolicy: "accept_edits",
+    })
+    const delegate = store.agents.ensureEngine({
+      workspaceId,
+      providerId,
+      permissionPolicy: "readonly",
+    })
+    const { channelId } = (await ctx.rpc.dispatch("thread.importTranscript", {
+      workspaceId,
+      providerId,
+      title: "From disk",
+      messages: [{ role: "assistant", body: "reply" }],
+    })) as { channelId: string }
+    expect(store.channels.get(channelId)?.leadAgentId).toBe("engine:codex")
+    const engine = expect.objectContaining({
+      id: "engine:codex",
+      kind: "engine",
+      defaultModel: "archive-model",
+      permissionPolicy: "accept_edits",
+    })
+    expect(await rpc(daemon, "agent.list", { workspaceId })).toEqual([engine])
+    expect(
+      await rpc(daemon, "workbench.snapshot", { workspaceId }),
+    ).toMatchObject({
+      agentProfiles: expect.arrayContaining([
+        engine,
+        expect.objectContaining({
+          id: delegate.id,
+          name: "Codex",
+          kind: "engine",
+          providerId,
+          permissionPolicy: "readonly",
+        }),
+      ]),
+    })
+  })
+
+  it("uses custom engine labels and validates reasoning defaults before persistence", async () => {
+    const daemon = await startBundled("headless")
+    const id = "custom-runner"
+    const defaults = {
+      defaultModel: "m1",
+      defaultConfigOptions: { reasoning_effort: "high" },
+      permissionPolicy: "accept_edits",
+      hostToolsPolicy: "agent",
+    }
+    await rpc(daemon, "acp.addCustomAgent", {
+      id,
+      command: process.execPath,
+      label: "My Runner",
+      ...defaults,
+    })
+    expect(
+      (
+        await rpcCall(daemon, "acp.updateAgentConfig", {
+          id,
+          defaultConfigOptions: { mode: "full_access" },
+        })
+      ).error,
+    ).toBeDefined()
+    expect(
+      await rpc(daemon, "agent.ensureEngine", { providerId: id }),
+    ).toMatchObject({
+      ...defaults,
+      id: "engine:custom-runner",
+      kind: "engine",
+      name: "My Runner",
+    })
+    await rpc(daemon, "acp.updateAgentConfig", {
+      id,
+      label: "Renamed",
+      defaultModel: "m2",
+    })
+    expect(daemon.store.agents.get("engine:custom-runner")).toMatchObject({
+      ...defaults,
+      name: "Renamed",
+      defaultModel: "m2",
+    })
+  })
 
   it("authenticates Git snapshots and watcher upgrades and confines Git RPCs", async () => {
     const daemon = await startBundled("web")
@@ -3918,11 +4202,16 @@ describe("daily driver RPCs", () => {
       (await rpcCall(d, "message.search", { query: 123 })).error,
     ).toBeDefined()
   })
-  it("imports namesake providers under a neutral local agent and reuses it", async () => {
+  it("imports offline transcripts under canonical engines, ignoring roles and clamped delegates", async () => {
     const { store, ctx } = await startTestDaemon()
     const { id: workspaceId } = store.workspaces.create({
       name: "demo",
       rootPath: tmpDir("project-"),
+    })
+    store.agents.ensureEngine({
+      workspaceId,
+      providerId: "codex",
+      permissionPolicy: "readonly",
     })
     const profile = { name: "codex", providerId: "codex" }
     const global = store.agents.create({
@@ -3956,7 +4245,10 @@ describe("daily driver RPCs", () => {
     }
     const first = await importSession("one")
     expect(first).toMatchObject({
-      workspaceId,
+      id: "engine:codex",
+      workspaceId: null,
+      name: "Codex",
+      kind: "engine",
       providerId: "codex",
       permissionPolicy: "ask",
     })
@@ -3964,7 +4256,7 @@ describe("daily driver RPCs", () => {
     expect([global.id, local.id]).not.toContain(first?.id)
     expect(await importSession("two")).toEqual(first)
     store.agents.update(local.id, { name: "z-local" })
-    expect(await importSession("three")).toEqual(global)
+    expect(await importSession("three")).toEqual(first)
   })
   it("blocks HTTP transcript imports and allows atomic imports via an authorized host", async () => {
     const pluginsDir = tmpDir("bundled-")
@@ -4148,6 +4440,253 @@ describe("daily driver RPCs", () => {
 })
 
 describe("daemon ownership and capabilities", () => {
+  it("keeps history cursors stable while fetching successive pages", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const daemon = await startTestDaemon()
+      const { store } = daemon
+      const { workspaceId, threadId } = createGraph(store)
+      const session = store.memberSessions.upsert({
+        threadId,
+        agentProfileId: store.agents.listByWorkspace(workspaceId)[0].id,
+        status: "running",
+      })
+      const { id } = store.turns.start({
+        threadId,
+        memberSessionId: session.id,
+      })
+      for (const text of ["a", "b", "c"])
+        store.turnEvents.append({
+          turnId: id,
+          kind: "text_delta",
+          payload: { text },
+        })
+      // Simulate a legacy turn settled before turn-end compaction existed.
+      store.sql("UPDATE turns SET status='completed' WHERE id=?").run(id)
+      vi.advanceTimersByTime(9_000)
+      const page = (await daemon.ctx.rpc.dispatch("turn.getEvents", {
+        threadId,
+        limit: 2,
+      })) as TurnEventsPage
+      expect(page.hasMore).toBe(true)
+      vi.advanceTimersByTime(2_000)
+      expect(
+        await daemon.ctx.rpc.dispatch("turn.getEvents", {
+          threadId,
+          afterSequence: page.nextAfterSequence,
+        }),
+      ).toMatchObject({
+        events: [{ payload: { text: "c" } }],
+        hasMore: false,
+      })
+      vi.advanceTimersByTime(8_000)
+      expect(store.turnEvents.listByTurn(id)).toMatchObject([
+        { payload: { text: "abc" } },
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("defers idle maintenance during holds, drains in batches and cancels on stop", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const daemon = await startTestDaemon()
+      const { store } = daemon
+      store.db.exec(`CREATE TABLE reclaimable(bytes BLOB);
+        INSERT INTO reclaimable VALUES(zeroblob(131072));
+        DROP TABLE reclaimable;`)
+      const pages = () =>
+        Number(store.sql("PRAGMA freelist_count").get()?.freelist_count)
+      store.sql("INSERT INTO runtime_holds VALUES ('hold','thread','{}')").run()
+      store
+        .sql(`WITH RECURSIVE ids(n) AS (
+        VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 501
+      ) INSERT INTO outbox_effects
+        (id,lane,kind,payload,status,created_at,dispatched_at)
+        SELECT n,'acp','test','{}','failed','2020-01-01','2020-01-01' FROM ids`)
+        .run()
+      const count = () =>
+        store.sql("SELECT COUNT(*) AS n FROM outbox_effects").get()?.n
+      const before = pages()
+      expect(before).toBeGreaterThan(0)
+      vi.advanceTimersByTime(10_000)
+      expect(pages()).toBe(before)
+      expect(count()).toBe(501)
+      store.sql("DELETE FROM runtime_holds").run()
+      vi.advanceTimersByTime(10_000)
+      expect(count()).toBe(1)
+      expect(pages()).toBe(0)
+      vi.advanceTimersByTime(250)
+      expect(count()).toBe(0)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      await daemon.stop()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("publishes the bound address before plugin readiness without admitting shutdown", async () => {
+    const homeDir = tmpDir("heph-boot-")
+    const release = Promise.withResolvers<void>()
+    const boot = startTestDaemon({
+      homeDir,
+      extraPatches: [writeExtraPatch("slow")],
+      resolvePlugin: () => () => release.promise,
+    })
+    const lock = () =>
+      JSON.parse(readFileSync(path.join(homeDir, "daemon.lock"), "utf8"))
+    try {
+      await expect.poll(() => lock().port).toBeGreaterThan(0)
+      const { url } = lock()
+      const headers = { authorization: "Bearer secret-tok" }
+      const response = await fetch(`${url}/api/health`, { headers })
+      expect(response.status).toBe(503)
+      expect(await response.json()).toMatchObject({
+        status: "starting",
+        ownerKind: "standalone",
+        restartSafe: false,
+      })
+      const control = await fetch(`${url}/api/rpc`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "stop",
+          method: "daemon.shutdown",
+          params: { force: true },
+        }),
+      })
+      expect(await control.json()).toMatchObject({
+        result: { ok: false, busy: true },
+      })
+    } finally {
+      release.resolve()
+    }
+    const daemon = await boot
+    expect(await rpc(daemon, "daemon.health")).toMatchObject({
+      status: "ok",
+      restartSafe: true,
+    })
+  })
+
+  it("reports live workload and refuses unsafe or misdirected shutdown", async () => {
+    const homeDir = tmpDir("heph-shutdown-")
+    const file = path.join(homeDir, "daemon.lock")
+    const stopped = Promise.withResolvers<void>()
+    const daemon = await startTestDaemon({
+      homeDir,
+      ownerKind: "desktop-managed",
+      dbPath: path.join(homeDir, "state.db"),
+      onShutdown: stopped.resolve,
+    })
+    const lock = JSON.parse(readFileSync(file, "utf8"))
+    expect(lock).toMatchObject({
+      ownerKind: "desktop-managed",
+      port: daemon.port,
+      url: daemon.url,
+      protocolVersion: 2,
+      processStartedAt: expect.any(Number),
+    })
+    const { store } = daemon
+    expect(await rpc(daemon, "daemon.health")).toMatchObject({
+      daemonInstanceId: lock.daemonInstanceId,
+      ownerKind: lock.ownerKind,
+      protocolVersion: lock.protocolVersion,
+      appVersion: lock.appVersion,
+      restartSafe: true,
+    })
+    expect(
+      await rpc(daemon, "daemon.shutdown", {
+        force: true,
+        daemonInstanceId: "stale",
+      }),
+    ).toMatchObject({ ok: false, reason: "instance_mismatch" })
+    const graph = createGraph(store)
+    const { threadId, workspaceId } = graph
+    const agentProfileId = store.agents.listByWorkspace(workspaceId)[0].id
+    const session = store.memberSessions.upsert({
+      threadId,
+      agentProfileId,
+      status: "running",
+    })
+    store.turns.start({ threadId, memberSessionId: session.id })
+    store.gates.raise({
+      ...graph,
+      kind: "permission",
+      title: "allow?",
+      payload: {},
+    })
+    store.orchestrator.dispatch({
+      type: "acp.hold_changed",
+      hold: {
+        threadId,
+        agentProfileId,
+        heldSince: "2026-12-29",
+        handleId: "held",
+        backgroundTaskCount: 1,
+      },
+    })
+    const workload = {
+      restartSafe: false,
+      activeTurns: 1,
+      waitingGates: 1,
+      activeHolds: 1,
+    }
+    expect(await rpc(daemon, "daemon.shutdown")).toMatchObject({
+      ok: false,
+      busy: true,
+      ...workload,
+    })
+    expect(await rpc(daemon, "daemon.health")).toMatchObject(workload)
+    expect(
+      await rpc(daemon, "daemon.shutdown", {
+        force: true,
+        daemonInstanceId: lock.daemonInstanceId,
+      }),
+    ).toEqual({
+      ok: true,
+      stopping: true,
+      pid: process.pid,
+      daemonInstanceId: lock.daemonInstanceId,
+    })
+    await stopped.promise
+    expect(store.db.isOpen).toBe(false)
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it("closes RPC and turn admission synchronously after checking outstanding calls", async () => {
+    const daemon = await startTestDaemon()
+    const { store, ctx } = daemon
+    const { threadId, workspaceId } = createGraph(store)
+    const session = store.memberSessions.upsert({
+      threadId,
+      agentProfileId: store.agents.listByWorkspace(workspaceId)[0].id,
+      status: "idle",
+    })
+    const release = Promise.withResolvers<void>()
+    ctx.rpc.register({ method: "test.write", handler: () => release.promise })
+    const pending = ctx.rpc.dispatch("test.write", {})
+    expect(await rpc(daemon, "daemon.shutdown")).toMatchObject({
+      ok: false,
+      busy: true,
+      activeWrites: 1,
+    })
+    release.resolve()
+    await pending
+    const shutdown = ctx.rpc.dispatch("daemon.shutdown", {})
+    const rejected = ctx.rpc.dispatch("thread.create", {})
+    expect(() =>
+      store.turns.start({
+        threadId,
+        memberSessionId: session.id,
+      }),
+    ).toThrow(/shutting down/)
+    await expect(rejected).rejects.toThrow(/shutting down/)
+    await expect(shutdown).resolves.toMatchObject({ ok: true, stopping: true })
+    await daemon.stop()
+  })
+
   it("recovers a dead lock and releases it on bind failure", async () => {
     const homeDir = tmpDir("heph-stale-")
     const file = path.join(homeDir, "daemon.lock")

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { extname, isAbsolute, join, resolve } from "node:path"
 import { writeFileAtomicSync } from "@heph/node-kit/fs"
-import type { HostToolsPolicy } from "@heph/protocol"
+import type { HostToolsPolicy, PermissionPolicy } from "@heph/protocol"
 import { BUILT_IN_PRESETS } from "./presets.js"
 
 export interface AgentPresetOverride {
@@ -10,6 +10,9 @@ export interface AgentPresetOverride {
   command?: string
   args?: string[]
   env?: Record<string, string>
+  defaultModel?: string | null
+  defaultConfigOptions?: Record<string, string>
+  permissionPolicy?: PermissionPolicy
   hostToolsPolicy?: HostToolsPolicy
 }
 export interface CustomAcpAgent extends AgentPresetOverride {

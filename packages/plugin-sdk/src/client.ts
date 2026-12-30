@@ -561,6 +561,10 @@ export interface ActionCapabilities {
 export interface HephClientContext extends ActionCapabilities {
   readonly desktop?: { readonly browser?: DesktopBrowserService }
   ui: {
+    /** Host-rendered React node for a client slot, sharing workbench identity. */
+    agentAvatar(
+      agent: Pick<AgentProfile, "name" | "providerId" | "kind" | "avatar">,
+    ): unknown
     register<K extends UiSlotKind>(kind: K, spec: UiSlotRegistry[K]): void
     list<K extends UiSlotKind>(kind: K): readonly UiSlotRegistry[K][]
     subscribe(listener: () => void): () => void

@@ -543,18 +543,18 @@ function ShellContent() {
       run: () => navigate({ kind: "settings-preferences" }),
     },
     {
-      id: "settings:agents",
-      label: t.agents,
-      group: t.settings,
-      icon: <CmdIcon kind="settings" />,
-      run: () => navigate({ kind: "settings-agents" }),
-    },
-    {
       id: "settings:acp-agents",
       label: t.agentsPermissions,
       group: t.settings,
       icon: <CmdIcon kind="settings" />,
       run: () => navigate({ kind: "settings-acp-agents" }),
+    },
+    {
+      id: "settings:agents",
+      label: t.agents,
+      group: t.settings,
+      icon: <CmdIcon kind="settings" />,
+      run: () => navigate({ kind: "settings-agents" }),
     },
     {
       id: "settings:workspaces",

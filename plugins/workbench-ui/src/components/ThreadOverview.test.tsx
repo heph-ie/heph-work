@@ -97,6 +97,7 @@ function setup() {
   stores.agent.set(() =>
     ["Ada", "Bo"].map((name) => ({
       id: name,
+      kind: "role",
       name,
       permissionPolicy: "ask",
       defaultModel: "model",
@@ -253,6 +254,7 @@ it("groups edits and late provider activity under the original prompt and opens 
     ]),
   )
   expect(first.getByText(en.done)).toBeTruthy()
+  expect(first.getByText(en.nativeSubagent)).toBeTruthy()
   fireEvent.click(first.getByTestId("overview-subagent"))
   expect(screen.getByRole("status").textContent).toContain(
     '"origin":"provider"',
@@ -322,4 +324,48 @@ it("keeps the outline snapshot stable for live tokens and tracks plan updates", 
     }),
   )
   expect(screen.getByText("New step")).toBeTruthy()
+})
+
+it("follows the active engine lead while retaining the original owner of earlier runs", () => {
+  const { stores, show } = setup()
+  const id = "engine:claude-code"
+  stores.agent.set((agents) => [
+    ...agents,
+    {
+      id,
+      name: "Claude Code",
+      kind: "engine",
+      providerId: "claude-code",
+      permissionPolicy: "ask",
+      createdAt,
+    },
+  ])
+  stores.thread.set(() => [{ ...thread, activeAgentProfileId: id }])
+  stores.delegatedTask.set(() => [
+    {
+      id: "task",
+      parentTurnId: "t1",
+      parentThreadId: thread.id,
+      childThreadId: "child",
+      title: "Review",
+      workspaceId: "ws",
+      targetAgentProfileId: id,
+      prompt: "Review",
+      status: "running",
+      permissionPolicy: "ask",
+      isolation: "shared",
+      mode: "async",
+      completionWake: "always",
+      handoffVersion: 1,
+      createdAt,
+      updatedAt: createdAt,
+    },
+  ])
+  show()
+  const meta = screen.getByTestId("overview-meta")
+  expect(meta.textContent).toContain("Claude CodeLead")
+  expect(meta.querySelector('[data-avatar-kind="engine"] svg')).toBeTruthy()
+  const item = screen.getByTestId("overview-subagent")
+  expect(item.textContent).toContain("Delegated · Claude Code")
+  expect(item.querySelector('[data-avatar-kind="engine"] svg')).toBeTruthy()
 })

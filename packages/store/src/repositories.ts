@@ -13,6 +13,9 @@ import type {
   Thread,
   Turn,
   TurnEvent,
+  TurnEventSummary,
+  TurnEventsInput,
+  TurnEventsPage,
   Workspace,
   Worktree,
 } from "@heph/protocol"
@@ -62,6 +65,7 @@ import {
   mapWorktree,
   Orchestrator,
   StatementCache,
+  type StoreCommand,
 } from "./orchestrator.js"
 import { UsageRepo } from "./usage.js"
 
@@ -167,15 +171,14 @@ export class WorkspacesRepo {
 
 export class AgentsRepo {
   ensureEngine(
-    workspaceId: string,
-    providerId: string,
-    permissionPolicy: AgentProfile["permissionPolicy"] = "readonly",
+    input: Omit<
+      Extract<StoreCommand, { type: "agent.ensureEngine" }>,
+      "type" | "effects"
+    >,
   ): AgentProfile {
     return this.store.orchestrator.dispatch<AgentProfile>({
+      ...input,
       type: "agent.ensureEngine",
-      workspaceId,
-      providerId,
-      permissionPolicy,
     }).value
   }
   constructor(private readonly store: HephStore) {}
@@ -232,9 +235,7 @@ export class AgentsRepo {
   listAll() {
     return (
       this.store
-        .sql(
-          "SELECT * FROM agent_profiles WHERE id NOT LIKE 'engine-%' ORDER BY name",
-        )
+        .sql("SELECT * FROM agent_profiles ORDER BY name")
         .all() as ReadRow[]
     ).map(mapAgent)
   }
@@ -265,7 +266,7 @@ export class AgentsRepo {
   ): AgentProfile[] {
     const rows = this.store
       .sql(
-        "SELECT * FROM agent_profiles WHERE id NOT LIKE 'engine-%' AND (workspace_id IS NULL OR workspace_id = ?) AND (? OR archived_at IS NULL) ORDER BY name",
+        "SELECT * FROM agent_profiles WHERE (workspace_id IS NULL OR workspace_id = ?) AND (? OR archived_at IS NULL) ORDER BY name",
       )
       .all(workspaceId ?? null, opts?.includeArchived ? 1 : 0) as ReadRow[]
     return rows.map(mapAgent)
@@ -878,6 +879,67 @@ export class TurnEventsRepo {
         .sql("SELECT * FROM turn_events WHERE turn_id = ? ORDER BY sequence")
         .all(turnId) as ReadRow[]
     ).map(mapTurnEvent)
+  }
+
+  summary(turnId: string): TurnEventSummary {
+    // The (turn_id, kind) covering index avoids loading historical payloads.
+    const counts = this.store
+      .sql(`SELECT kind, COUNT(*) AS n FROM turn_events
+            WHERE turn_id = ? GROUP BY kind`)
+      .all(turnId)
+    return {
+      turnId,
+      eventCount: counts.reduce((sum, row) => sum + Number(row.n), 0),
+      kinds: counts.map((row) => row.kind as TurnEvent["kind"]),
+      toolCount: Number(counts.find((row) => row.kind === "tool_call")?.n ?? 0),
+    }
+  }
+
+  page({
+    threadId,
+    turnIds,
+    afterSequence,
+    limit,
+    maxBytes,
+  }: TurnEventsInput): Pick<
+    TurnEventsPage,
+    "events" | "hasMore" | "nextAfterSequence"
+  > {
+    // Resolve the opaque cursor to two indexed seeks. Ordering by turn first
+    // keeps concurrent turns contiguous without sorting their event payloads.
+    const cursor = afterSequence
+      ? this.store
+          .sql(`SELECT t.rowid AS position, e.sequence
+            FROM turn_events e JOIN turns t ON t.id = e.turn_id
+            WHERE e.rowid = ? AND t.thread_id = ?`)
+          .get(afterSequence, threadId)
+      : undefined
+    if (afterSequence && !cursor) throw new Error("Invalid turn event cursor")
+    const turns = this.store.sql(`SELECT rowid AS position, id FROM turns
+        WHERE thread_id = ? AND rowid >= ? ORDER BY rowid`)
+    const rows = this.store.sql(`SELECT rowid AS cursor, * FROM turn_events
+        WHERE turn_id = ? AND sequence > ? ORDER BY sequence`)
+    const selected = turnIds && new Set(turnIds)
+    const events: TurnEvent[] = []
+    let nextAfterSequence = afterSequence
+    let bytes = 2 // JSON array brackets
+    for (const turn of turns.iterate(threadId, cursor?.position ?? 0)) {
+      if (selected && !selected.has(String(turn.id))) continue
+      const sequence = cursor?.position === turn.position ? cursor.sequence : -1
+      for (const row of rows.iterate(turn.id, sequence)) {
+        if (events.length === limit)
+          return { events, hasMore: true, nextAfterSequence }
+        const event = mapTurnEvent(row)
+        bytes +=
+          Buffer.byteLength(JSON.stringify(event)) + (events.length ? 1 : 0)
+        // Never strand a client on a single large tool result.
+        if (events.length && bytes > maxBytes)
+          return { events, hasMore: true, nextAfterSequence }
+        events.push(event)
+        nextAfterSequence = Number(row.cursor)
+      }
+    }
+    return { events, hasMore: false, nextAfterSequence }
   }
 
   /**
@@ -1770,6 +1832,34 @@ export class HephStore {
     this.delegatedTasks = new DelegatedTasksRepo(this)
     this.delegatedQuestions = new DelegatedQuestionsRepo(this)
     this.contextHandoffs = new ContextHandoffsRepo(this)
+  }
+
+  close(): void {
+    if (!this.db.isOpen) return
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    } catch {
+      // A read-only connection cannot checkpoint. Still release its handle.
+    }
+    this.db.close()
+  }
+
+  /** Pin the event fence and projections together without reserving a write lock. */
+  readSnapshot<T>(
+    read: (snapshotSeq: number) => T extends PromiseLike<unknown> ? never : T,
+  ): T {
+    this.db.exec("BEGIN")
+    try {
+      const row = this.sql(
+        "SELECT COALESCE(MAX(seq), 0) AS seq FROM domain_events",
+      ).get()
+      const result = read(Number(row?.seq))
+      this.db.exec("COMMIT")
+      return result
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK")
+      throw error
+    }
   }
 
   sql(text: string): StatementSync {

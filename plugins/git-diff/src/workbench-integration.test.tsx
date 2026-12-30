@@ -27,6 +27,7 @@ const stores = {
   channel: [],
   workspace: [],
   delegatedTask: [],
+  turnHistory: { observe: vi.fn() },
   overviewEventsByTurnId: new Map(),
   providerEventsByThreadId: createStore(new Map()),
   message: [] as unknown[],

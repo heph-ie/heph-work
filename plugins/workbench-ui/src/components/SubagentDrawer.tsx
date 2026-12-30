@@ -9,6 +9,7 @@ import {
   isLive,
   managedActivity,
   prioritizeRows,
+  type RunPresentation,
   resolveSubagentWorktree,
   rosterRows,
 } from "../lib/delegation-roster.js"
@@ -29,7 +30,6 @@ import { useStopExecution } from "../lib/useStopExecution.js"
 import type { StreamCommands } from "../lib/useStreamScroll.js"
 import { useActivityInput, useMarkRead } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { AgentIcon } from "../primitives/AgentIcon.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
 import type { SubagentInspector } from "../routes.js"
@@ -54,6 +54,11 @@ function ParentDrawer(props: SubagentDrawerProps) {
   const { stores, t, setInspector } = useApp()
   const activity = useActivityInput()
   const labels = useAgentLabels()
+  const parentChannel =
+    activity.threads.get(parentThreadId)?.channelId ?? channelId
+  const channelLeadId = useStore(stores.channel).find(
+    (channel) => channel.id === parentChannel,
+  )?.leadAgentId
   const worktrees = useStore(stores.worktree)
   const tasks = useMemo(
     () =>
@@ -70,10 +75,12 @@ function ParentDrawer(props: SubagentDrawerProps) {
           [],
           providers.filter((p) => p.parentThreadId === parentThreadId),
           activity,
+          channelLeadId,
+          labels,
           t,
         ),
       ),
-    [tasks, providers, parentThreadId, activity, t],
+    [tasks, providers, parentThreadId, activity, channelLeadId, labels, t],
   )
   // Look at the same subtree as the child's approval dock, including grandchildren.
   const waiting = useMemo(
@@ -96,19 +103,15 @@ function ParentDrawer(props: SubagentDrawerProps) {
       parentThreadId,
       channelId,
       workspaceId,
-      title: t.subagents,
+      title: t.childRuns,
     }),
-    [parentThreadId, channelId, workspaceId, t.subagents],
+    [parentThreadId, channelId, workspaceId, t.childRuns],
   )
-  const items = rows.map((row) => {
+  const items = rows.flatMap((row) => {
+    const { run } = row
+    if (!run) return []
     const { task, provider } = row
     const child = task && activity.threads.get(task.childThreadId)
-    const profile =
-      task?.targetAgentProfileId ??
-      activity.turns
-        .get(parentThreadId)
-        ?.find((turn) => turn.id === provider?.parentTurnId)?.agentProfileId
-    const agent = profile ? labels.get(profile) : undefined
     const route: SubagentInspector = task
       ? {
           ...list,
@@ -145,14 +148,19 @@ function ParentDrawer(props: SubagentDrawerProps) {
       route,
       badge,
       title: route.title,
-      label: route.title,
-      icon: (
-        <AgentIcon
-          size={13}
-          agentId={agent?.providerId ?? profile ?? ""}
-          label={agent?.name ?? route.title}
-        />
+      run,
+      label: (
+        <span className="block text-left">
+          <span className="block overflow-hidden text-ellipsis text-[10px] leading-3 text-ink-muted">
+            {run.label}
+          </span>
+          <span className="sr-only"> — </span>
+          <span className="block overflow-hidden text-ellipsis leading-[14px]">
+            {route.title}
+          </span>
+        </span>
       ),
+      icon: run.agent ? <AgentAvatar {...run.agent} size="xs" /> : null,
       suffix: tone ? (
         <span
           title={badge?.label ?? row.label}
@@ -199,6 +207,7 @@ function ParentDrawer(props: SubagentDrawerProps) {
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface"
       data-thread-container
       data-testid="subagent-drawer"
+      data-run-kind={active?.run.runKind}
     >
       <InspectorTabs
         overviewIcon={
@@ -209,7 +218,7 @@ function ParentDrawer(props: SubagentDrawerProps) {
             className="shrink-0"
           />
         }
-        overviewLabel={t.subagents}
+        overviewLabel={t.childRuns}
         overviewTestId="subagent-tab-list"
         itemTestId="subagent-tab-item"
         closeLabel={t.close}
@@ -236,7 +245,7 @@ function ParentDrawer(props: SubagentDrawerProps) {
       {!active ? (
         rows.length ? (
           <ul
-            aria-label={t.subagents}
+            aria-label={t.childRuns}
             className="@container min-h-0 flex-1 overflow-y-auto"
           >
             {rows.map((row) => (
@@ -245,7 +254,6 @@ function ParentDrawer(props: SubagentDrawerProps) {
                 key={row.key}
                 row={row}
                 now={now}
-                agents={labels}
                 worktrees={worktrees}
                 workspaceId={workspaceId}
                 channelId={channelId}
@@ -256,7 +264,11 @@ function ParentDrawer(props: SubagentDrawerProps) {
           <EmptyState title={t.noSubagents} />
         )
       ) : active.route.origin === "provider" ? (
-        <ProviderHistory key={active.key} provider={active.route.provider} />
+        <ProviderHistory
+          key={active.key}
+          provider={active.route.provider}
+          run={active.run}
+        />
       ) : (
         active.route.origin !== "list" && (
           <ManagedSubagent
@@ -268,6 +280,7 @@ function ParentDrawer(props: SubagentDrawerProps) {
                 ? props.worktreePath
                 : undefined)
             }
+            run={active.run}
             waiting={active.badge}
           />
         )
@@ -278,13 +291,21 @@ function ParentDrawer(props: SubagentDrawerProps) {
 
 // Provider histories have no Heph thread. Never mount read markers, the
 // approval dock, stop actions or the composer against a provider tool ID.
-function ProviderHistory({ provider }: { provider: ProviderSubagent }) {
+function ProviderHistory({
+  provider,
+  run,
+}: {
+  provider: ProviderSubagent
+  run: RunPresentation
+}) {
   const { t } = useApp()
   const status = delegatedTaskStatusMeta(provider.status, t)
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 text-[13px] text-ink-primary">
       <div className="mb-3 flex items-center justify-between gap-2 text-[12px] text-ink-secondary">
-        <span>{t.providerSubagentReadOnly}</span>
+        {run.agent && <AgentAvatar {...run.agent} size="sm" />}
+        <span className="min-w-0 flex-1 truncate">{run.label}</span>
+        <span>{t.accessReadonly}</span>
         <StatusBadge kind={status.kind} label={status.label} />
       </div>
       <p className="whitespace-pre-wrap break-words">
@@ -311,14 +332,15 @@ function ManagedSubagent({
   channelId,
   worktreePath,
   waiting,
+  run,
 }: Exclude<SubagentInspector, { origin: "provider" | "list" }> & {
+  run: RunPresentation
   waiting?: WaitingBadge
 }) {
   const { stores, t, openDiff } = useApp()
   const stream = useRef<StreamCommands>(null)
   useMarkRead(childThreadId)
   const delegatedTasks = useStore(stores.delegatedTask)
-  const labels = useAgentLabels()
   const threads = useStore(stores.thread)
   const worktrees = useStore(stores.worktree)
   const workspaces = useStore(stores.workspace)
@@ -332,8 +354,7 @@ function ManagedSubagent({
   const parentThread = threads.find((th) => th.id === parentThreadId)
   const targetAgentId =
     task?.targetAgentProfileId ?? childThread?.activeAgentProfileId
-  const agent = targetAgentId ? labels.get(targetAgentId) : undefined
-  const agentName = agent?.name ?? targetAgentId ?? t.subagent
+  const { agent } = run
   const resolvedWorkspaceId =
     workspaceId ??
     task?.workspaceId ??
@@ -376,20 +397,14 @@ function ManagedSubagent({
     <>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-3.5 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <AgentAvatar
-            avatar={agent?.avatar}
-            name={agentName}
-            providerId={agent?.providerId ?? targetAgentId ?? "codex"}
-            ringBg="var(--bg-surface)"
-            size="sm"
-          />
+          {agent && <AgentAvatar {...agent} size="sm" />}
           <div className="min-w-0 flex-1">
             <div
               className="flex min-w-0 flex-wrap items-center gap-1.5"
               data-testid="subagent-status"
             >
               <span className="truncate text-[12.5px] font-medium text-ink-primary">
-                {agentName}
+                {run.label}
               </span>
               <StatusBadge kind={statusMeta.kind} label={statusMeta.label} />
             </div>

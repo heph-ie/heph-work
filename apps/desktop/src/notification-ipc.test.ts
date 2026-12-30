@@ -16,6 +16,7 @@ const showMessageBox = vi.fn(async () => ({
   checkboxChecked: false,
 }))
 const app = Object.assign(new EventEmitter(), {
+  requestSingleInstanceLock: vi.fn(() => true),
   setName: vi.fn(),
   getPath: () => userData,
   getLocale: () => "en",
@@ -25,8 +26,22 @@ const app = Object.assign(new EventEmitter(), {
   }),
   whenReady: async () => {},
 })
+const ensureDaemon = vi.fn(async () => ({
+  url: origin,
+  token: "test",
+  updatePending: false,
+}))
+class DaemonLauncherError extends Error {
+  constructor(
+    readonly code: string,
+    readonly recoverable: boolean,
+  ) {
+    super(code)
+  }
+}
 const restartDaemon = vi.fn(async () => ({ url: origin, token: "new+token" }))
 const openExternal = vi.fn(async (_url: string) => {})
+const initialLoad = vi.fn(async (_url: string) => {})
 let win: MockWindow
 class MockWindow extends EventEmitter {
   hide = vi.fn()
@@ -39,7 +54,7 @@ class MockWindow extends EventEmitter {
     getURL: vi.fn(() => origin),
     setWindowOpenHandler: vi.fn(),
   })
-  loadURL = vi.fn(async (_url: string) => {})
+  loadURL = vi.fn((url: string) => initialLoad(url))
   isDestroyed = vi.fn(() => false)
   isMinimized = () => true
   isFocused = () => false
@@ -80,14 +95,14 @@ vi.mock("electron", () => ({
 }))
 vi.mock("./browser-service.js", () => ({ installBrowserService: vi.fn() }))
 vi.mock("./daemon-launcher.js", () => ({
-  defaultDaemonHomeDir: () => "/tmp",
+  DaemonLauncherError,
+  SHUTDOWN_TIMEOUT_MS: 20_000,
+  defaultDaemonHomeDir: () => userData,
   DaemonLauncher: class {
     url = origin
     restartDaemon = restartDaemon
     stopDaemon = stopDaemon
-    async ensureDaemon() {
-      return { url: origin, token: "test" }
-    }
+    ensureDaemon = ensureDaemon
   },
 }))
 
@@ -115,6 +130,7 @@ it("checks the sender, origin and main frame for every alert IPC and restores th
     "heph:dock-bounce",
     "heph:resolve-close",
     "heph:acknowledge-close",
+    "heph:daemon-update-pending",
     "heph:get-close-behavior",
     "heph:set-close-behavior",
   ]) {
@@ -333,3 +349,93 @@ it.each(["timeout", "unresponsive", "crash", "loading", "reload", "repeat"])(
     expect(stopDaemon).not.toHaveBeenCalled()
   },
 )
+
+it("exits the secondary process without discovering or stopping any daemon", async () => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  app.removeAllListeners()
+  handlers.clear()
+  app.requestSingleInstanceLock.mockReturnValueOnce(false)
+  await import("./main.js")
+  expect(app.quit).toHaveBeenCalledOnce()
+  expect(handlers.size).toBe(0)
+  expect(ensureDaemon).not.toHaveBeenCalled()
+  expect(stopDaemon).not.toHaveBeenCalled()
+})
+
+it("restores the existing window on second launch and clears deferred upgrade after restart", async () => {
+  app.emit("second-instance")
+  expect(win.restore).toHaveBeenCalledOnce()
+  expect(win.show).toHaveBeenCalledOnce()
+  expect(win.focus).toHaveBeenCalledOnce()
+  expect(ensureDaemon).toHaveBeenCalledOnce()
+  win.emit("closed")
+  ensureDaemon.mockResolvedValueOnce({
+    url: origin,
+    token: "old",
+    updatePending: true,
+  })
+  app.emit("second-instance")
+  await vi.runAllTimersAsync()
+  expect(invoke("daemon-update-pending")).toBe(true)
+  await restart()
+  expect(invoke("daemon-update-pending")).toBe(false)
+})
+
+it("only offers forced recovery for a verified, managed daemon", async () => {
+  win.emit("closed")
+  ensureDaemon
+    .mockRejectedValueOnce(new DaemonLauncherError("auth_failed", false))
+    .mockRejectedValueOnce(new DaemonLauncherError("busy_timeout", true))
+  showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+  app.emit("activate")
+  await vi.runAllTimersAsync()
+  expect(showMessageBox).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({
+      buttons: ["Retry", "Quit"],
+      message: expect.stringContaining("authentication"),
+    }),
+  )
+  expect(showMessageBox).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({
+      buttons: ["Retry", "Quit", "Force restart"],
+      message: expect.stringContaining("not responding"),
+    }),
+  )
+  expect(restartDaemon).toHaveBeenCalledOnce()
+  expect(win.loadURL).toHaveBeenCalledWith(`${origin}/?token=new%2Btoken`)
+})
+
+it("retries a failed initial navigation without leaking the token or opening another window", async () => {
+  win.emit("closed")
+  initialLoad.mockRejectedValueOnce(new Error("failed to load ?token=private"))
+  showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+  app.emit("activate")
+  await vi.runAllTimersAsync()
+  expect(showMessageBox).toHaveBeenCalledOnce()
+  expect(JSON.stringify(showMessageBox.mock.calls)).not.toContain(
+    "token=private",
+  )
+  expect(win.loadURL).toHaveBeenCalledTimes(2)
+  expect(restartDaemon).not.toHaveBeenCalled()
+})
+
+it("allows quitting after an incompatible standalone daemon refuses attachment", async () => {
+  win.emit("closed")
+  ensureDaemon.mockRejectedValueOnce(
+    new DaemonLauncherError("version_mismatch", false),
+  )
+  showMessageBox.mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+  app.emit("activate")
+  await vi.runAllTimersAsync()
+  expect(showMessageBox).toHaveBeenCalledWith(
+    expect.objectContaining({
+      buttons: ["Retry", "Quit"],
+      message: expect.stringContaining("Incompatible daemon"),
+    }),
+  )
+  expect(restartDaemon).not.toHaveBeenCalled()
+  expect(app.quit).toHaveBeenCalledTimes(2)
+})

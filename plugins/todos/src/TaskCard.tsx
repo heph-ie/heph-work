@@ -7,6 +7,7 @@ import {
   Trash2,
   User,
 } from "lucide-react"
+import type { ReactNode } from "react"
 import { Action, Badge, type useView } from "./view.js"
 
 export type TaskAction =
@@ -44,7 +45,7 @@ export function PriorityIcon({ priority }: { priority: WorkTodo["priority"] }) {
 }
 export function TaskCard({
   item,
-  view: { snapshot, t, pending },
+  view: { ctx, snapshot, t, pending },
   act,
   list,
   onDragEnd,
@@ -53,10 +54,7 @@ export function TaskCard({
   const workspace =
     snapshot.workspaces.find((w) => w.id === item.workspaceId)?.name ??
     item.workspaceId
-  const agent =
-    snapshot.agents.find((a) => a.id === item.agentProfileId)?.name ??
-    item.agentProfileId ??
-    t("Agent", "智能体")
+  const agent = snapshot.agents.find((a) => a.id === item.agentProfileId)
   const creator =
     item.createdByKind === "automation"
       ? t("Automation", "自动化")
@@ -131,7 +129,10 @@ export function TaskCard({
                   {t("Me", "我")}
                 </>
               ) : (
-                agent
+                <>
+                  {agent && (ctx.ui.agentAvatar(agent) as ReactNode)}
+                  {agent?.name ?? t("Agent", "智能体")}
+                </>
               )}
             </span>
           )}

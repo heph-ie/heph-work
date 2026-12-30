@@ -11,7 +11,12 @@ import {
   Tray,
 } from "electron"
 import { installBrowserService } from "./browser-service.js"
-import { DaemonLauncher, defaultDaemonHomeDir } from "./daemon-launcher.js"
+import {
+  type DaemonAttachResult,
+  DaemonLauncher,
+  DaemonLauncherError,
+  defaultDaemonHomeDir,
+} from "./daemon-launcher.js"
 import {
   CloseController,
   ClosePreference,
@@ -20,15 +25,23 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 app.setName("Heph Work")
-const envPort = Number(process.env.HEPH_PORT)
-const launcher = new DaemonLauncher({
-  homeDir: defaultDaemonHomeDir(),
-  port: Number.isInteger(envPort) && envPort > 0 ? envPort : undefined,
-  profile: "desktop",
-})
-
-const quit = new QuitController(launcher, app)
-app.on("before-quit", (event) => void quit.beforeQuit(event))
+let launcher: DaemonLauncher
+let quit: QuitController
+let updatePending = false
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  const envPort = Number(process.env.HEPH_PORT)
+  launcher = new DaemonLauncher({
+    homeDir: defaultDaemonHomeDir(),
+    port: Number.isInteger(envPort) && envPort > 0 ? envPort : undefined,
+    profile: "desktop",
+  })
+  quit = new QuitController(launcher, app)
+  app.on("before-quit", (event) => void quit.beforeQuit(event))
+  app.on("second-instance", activate)
+  void app.whenReady().then(startDesktop)
+}
 
 let preference: ClosePreference
 let closeController: CloseController | undefined
@@ -39,11 +52,10 @@ function isCurrentWindow(win: BrowserWindow) {
   return win === mainWindow && !win.isDestroyed()
 }
 
-async function loadWorkbench(
-  win: BrowserWindow,
-  { url, token }: { url: string; token: string },
-) {
+async function loadWorkbench(win: BrowserWindow, daemon: DaemonAttachResult) {
   if (!isCurrentWindow(win)) return
+  const { url, token } = daemon
+  updatePending = Boolean(daemon.updatePending)
   try {
     // The preload consumes the credential and removes it from the URL.
     await win.loadURL(`${url}/?token=${encodeURIComponent(token)}`)
@@ -87,7 +99,7 @@ function restore(win: BrowserWindow) {
 }
 
 function activate() {
-  if (quit.quitting) return
+  if (quit.quitting || !preference) return
   if (mainWindow && isCurrentWindow(mainWindow)) restore(mainWindow)
   else void createWindow()
 }
@@ -140,8 +152,8 @@ function installCloseHandler(win: BrowserWindow) {
       const { response, checkboxChecked } = await dialog.showMessageBox(win, {
         message: zh ? "关闭 Heph Work？" : "Close Heph Work?",
         detail: zh
-          ? "最小化会让守护进程和任务在后台继续运行，退出应用会停止本地守护进程。"
-          : "Minimizing keeps the daemon and tasks running in the background. Quitting stops the local daemon.",
+          ? "最小化会让守护进程和任务在后台继续运行，退出应用会停止由桌面端托管的本地守护进程。"
+          : "Minimizing keeps the daemon and tasks running in the background. Quitting stops the desktop-managed daemon.",
         buttons: zh
           ? ["最小化到后台", "退出应用", "取消"]
           : ["Minimize to background", "Quit app", "Cancel"],
@@ -174,20 +186,68 @@ function installCloseHandler(win: BrowserWindow) {
 }
 
 async function openWindow(): Promise<void> {
-  let daemon: { url: string; token: string }
-  try {
-    daemon = await launcher.ensureDaemon()
-  } catch (error) {
-    if (quit.quitting) return
-    const message = error instanceof Error ? error.message : String(error)
-    dialog.showErrorBox(
-      "Heph Work failed to start daemon",
-      `${message}\n\nCheck ${path.join(defaultDaemonHomeDir(), "daemon.log")} for details.`,
-    )
-    app.quit()
-    return
+  let force = false
+  let win: BrowserWindow | undefined
+  while (!quit.quitting) {
+    try {
+      const daemon = await (force
+        ? launcher.restartDaemon()
+        : launcher.ensureDaemon())
+      if (quit.quitting || (win && !isCurrentWindow(win))) return
+      win ??= buildWindow()
+      await loadWorkbench(win, daemon)
+      return
+    } catch (error) {
+      if (quit.quitting) return
+      const zh = app.getLocale().startsWith("zh")
+      const reason = error instanceof DaemonLauncherError ? error : undefined
+      const message = {
+        auth_failed: zh
+          ? "守护进程鉴权失败，请检查本地令牌。"
+          : "Daemon authentication failed. Check the local token.",
+        version_mismatch: zh
+          ? "守护进程版本不兼容，请重启或更新守护进程。"
+          : "Incompatible daemon. Restart or update the daemon.",
+        busy_timeout: zh ? "守护进程无响应。" : "The daemon is not responding.",
+        starting: zh
+          ? "守护进程仍在启动，请稍后重试。"
+          : "The daemon is still starting. Try again shortly.",
+        unowned: zh
+          ? "请在启动守护进程的终端中重启它。"
+          : "Restart the daemon from its terminal.",
+        startup_failed: zh
+          ? "无法启动守护进程，请检查日志。"
+          : "Could not start the daemon. Check the log.",
+      }[reason?.code ?? "startup_failed"]
+      const buttons = zh ? ["重试", "退出"] : ["Retry", "Quit"]
+      const detail = [path.join(defaultDaemonHomeDir(), "daemon.log")]
+      if (reason?.recoverable) {
+        buttons.push(zh ? "强制重启" : "Force restart")
+        detail.unshift(
+          zh
+            ? "强制重启将中断当前任务。"
+            : "A forced restart interrupts active work.",
+        )
+      }
+      const { response } = await dialog.showMessageBox({
+        type: "warning",
+        message,
+        detail: detail.join("\n"),
+        buttons,
+        defaultId: 0,
+        cancelId: 1,
+      })
+      if (quit.quitting) return
+      if (response === 1) {
+        app.quit()
+        return
+      }
+      force = response === 2 && !!reason?.recoverable
+    }
   }
-  if (quit.quitting) return
+}
+
+function buildWindow() {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -218,10 +278,10 @@ async function openWindow(): Promise<void> {
     }
     return { action: "deny" }
   })
-  await loadWorkbench(win, daemon)
+  return win
 }
 
-app.whenReady().then(() => {
+function startDesktop() {
   let restarting: Promise<void> | undefined
   function trustedWindow(event: Electron.IpcMainInvokeEvent) {
     const win = mainWindow
@@ -240,6 +300,10 @@ app.whenReady().then(() => {
   preference = new ClosePreference(
     path.join(app.getPath("userData"), "close-behavior.json"),
   )
+  ipcMain.handle("heph:daemon-update-pending", (event) => {
+    trustedWindow(event)
+    return updatePending
+  })
   ipcMain.handle("heph:get-close-behavior", (event) => {
     trustedWindow(event)
     return preference.get()
@@ -309,4 +373,4 @@ app.whenReady().then(() => {
   void installTray()
   void createWindow()
   app.on("activate", activate)
-})
+}

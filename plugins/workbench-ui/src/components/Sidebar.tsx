@@ -408,12 +408,12 @@ export function Sidebar({
       title: t.settingsWorkspace,
       entries: [
         { kind: "settings-workspaces", label: t.workspaces, icon: Folder },
-        { kind: "settings-agents", label: t.agents, icon: Bot },
         {
           kind: "settings-acp-agents",
           label: t.agentsPermissions,
           icon: Terminal,
         },
+        { kind: "settings-agents", label: t.agents, icon: Bot },
       ],
     },
     {
@@ -821,6 +821,8 @@ export function Sidebar({
                             selected === id &&
                             (route.threadId === thread?.id ||
                               (!nested && !route.threadId))
+                          const leadId =
+                            thread?.activeAgentProfileId ?? channel.leadAgentId
                           const activeMembers = agents.filter(
                             (a) =>
                               isActiveAgent(a) &&
@@ -834,8 +836,7 @@ export function Sidebar({
                                 )
                           ).sort(
                             (a, b) =>
-                              Number(b.id === channel.leadAgentId) -
-                              Number(a.id === channel.leadAgentId),
+                              Number(b.id === leadId) - Number(a.id === leadId),
                           )
                           const next = peers.find((c) => c.id !== id)
                           const key = rowKey(entry)
@@ -884,6 +885,7 @@ export function Sidebar({
                                           <AgentAvatar
                                             size="xs"
                                             name={agent.name}
+                                            kind={agent.kind}
                                             avatar={agent.avatar}
                                             providerId={agent.providerId}
                                           />

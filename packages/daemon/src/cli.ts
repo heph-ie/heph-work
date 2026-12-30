@@ -20,6 +20,7 @@ export function parseCliArgs(args: string[]) {
     allowPositionals: true,
     options: {
       home: { type: "string" },
+      owner: { type: "string" },
       "profiles-dir": { type: "string" },
       "plugins-dir": { type: "string" },
       profile: { type: "string" },
@@ -46,6 +47,7 @@ function printUsage(): void {
       "       heph-workd plugin <add|remove> <spec>",
       "options:",
       "  --profile <name>      profile name (default: headless)",
+      "  --owner <kind>        standalone (default) or desktop-managed",
       "  --port <port>         listen port (default: 0 = ephemeral)",
       "  --host <host>         bind host (default: 127.0.0.1)",
       "  --token <token>       Bearer token (default: generated + persisted)",
@@ -178,6 +180,12 @@ export async function main(argv: string[]): Promise<number> {
     return 2
   }
 
+  const ownerKind = flags.owner ?? "standalone"
+  if (ownerKind !== "standalone" && ownerKind !== "desktop-managed") {
+    printUsage()
+    return 2
+  }
+
   const resolved = await resolveEnabledPlugins(
     homeDir,
     profile,
@@ -199,24 +207,32 @@ export async function main(argv: string[]): Promise<number> {
     baselinePlugins: CORE_BASELINE_PLUGINS,
     ...resolved,
     pluginsDir,
-    async onRestart() {
-      await handle.stop()
-      // Keep the renderer on the same origin even after an ephemeral bind.
-      const args = process.argv.slice(1)
-      if (!Number(flags.port)) args.push("--port", new URL(handle.url).port)
-      const replacement = spawn(process.execPath, args, {
-        detached: true,
-        stdio: "ignore",
-      })
-      replacement.once("error", (error) => {
-        console.error("Failed to restart daemon", error)
-        exit.resolve(1)
-      })
-      replacement.once("spawn", () => {
-        replacement.unref()
-        exit.resolve(0)
-      })
+    ownerKind,
+    onShutdown: (completion) => {
+      void completion.then(() => exit.resolve(0), exit.reject)
     },
+    onRestart:
+      ownerKind === "desktop-managed"
+        ? undefined
+        : async () => {
+            await handle.stop()
+            // Keep the renderer on the same origin even after an ephemeral bind.
+            const args = process.argv.slice(1)
+            if (!Number(flags.port))
+              args.push("--port", new URL(handle.url).port)
+            const replacement = spawn(process.execPath, args, {
+              detached: true,
+              stdio: "ignore",
+            })
+            replacement.once("error", (error) => {
+              console.error("Failed to restart daemon", error)
+              exit.resolve(1)
+            })
+            replacement.once("spawn", () => {
+              replacement.unref()
+              exit.resolve(0)
+            })
+          },
     staticDir,
   })
   process.stdout.write(

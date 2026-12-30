@@ -110,7 +110,7 @@ function seedTurn(
     store.turnEvents.append({
       turnId: turn.id,
       kind: "text_delta",
-      payload: { text: `${reply} event ${i}` },
+      payload: { text: `${reply} event ${i}`, messageId: String(i) },
     })
   }
   store.turns.complete({ turnId: turn.id, completedReply: reply })
@@ -689,7 +689,7 @@ describe("Unified Logical Fork engine", () => {
       rig.store.turnEvents.append({
         turnId: pTurn.id,
         kind: "text_delta",
-        payload: { text: `p event ${i}` },
+        payload: { text: `p event ${i}`, messageId: String(i) },
       })
     }
     rig.store.turns.complete({ turnId: pTurn.id, completedReply: "p reply" })

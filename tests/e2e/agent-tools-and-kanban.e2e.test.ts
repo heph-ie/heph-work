@@ -726,3 +726,47 @@ test("shared Kanban tracks owners, manual progress, notes and chat context", asy
     expect((await links.allTextContents()).sort()).toEqual(expected.sort())
   }
 })
+
+test("tasks and automations share a canonical CLI while roles stay distinct", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog")
+  const engineMark = '[data-avatar-kind="engine"] svg'
+  async function chooseClaude(name: string) {
+    const select = dialog.getByRole("combobox", { name, exact: true })
+    await select.click()
+    const engine = page.getByRole("option", {
+      name: "Claude Code",
+      exact: true,
+    })
+    await expect(engine.locator(engineMark)).toBeVisible()
+    const role = page.getByRole("option", { name: "claude", exact: true })
+    await expect(role.getByTestId("agent-avatar-badge")).toBeVisible()
+    await engine.click()
+    await expect(select.locator(engineMark)).toBeVisible()
+  }
+
+  await page.getByTestId("sidebar-slot-heph.todos.board").click()
+  await page
+    .locator(".htd-tabs")
+    .getByRole("button", { name: "New task" })
+    .click()
+  await dialog.getByPlaceholder("What needs to happen?").fill("Review API")
+  await chooseClaude("Assignee")
+  await dialog.getByRole("button", { name: "Create task" }).click()
+  await expect(page.locator(`.htd-agent ${engineMark}`)).toBeVisible()
+
+  await page.getByTestId("sidebar-slot-heph.automations.schedules").click()
+  await page.getByRole("button", { name: "New automation" }).click()
+  await dialog.getByRole("tab", { name: "Manual" }).click()
+  await dialog.getByRole("textbox", { name: "Name" }).fill("API automation")
+  await dialog.getByRole("textbox", { name: "Prompt" }).fill("Review API")
+  await chooseClaude("Agent")
+  await dialog.getByRole("button", { name: "Create", exact: true }).click()
+  await expect(page.locator(`.ha-assignee ${engineMark}`)).toBeVisible()
+  for (const method of ["todos.list", "automations.list"]) {
+    expect(await daemon.rpc(method, {})).toEqual([
+      expect.objectContaining({ agentProfileId: "engine:claude-code" }),
+    ])
+  }
+})

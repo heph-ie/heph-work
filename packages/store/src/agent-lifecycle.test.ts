@@ -20,31 +20,117 @@ function fixture() {
   return { store, workspaceId, lead, channel, thread }
 }
 
+it("publishes canonical engine defaults exactly when they change", () => {
+  const { store, workspaceId, thread } = fixture()
+  const role = store.agents.create({
+    name: "Claude Code",
+    providerId: "claude-code",
+  })
+  const events: unknown[] = []
+  store.events.subscribe((event) => events.push(event))
+  const input = {
+    providerId: "claude-code",
+    defaultModel: "sonnet",
+    defaultConfigOptions: { reasoning: "high" },
+    hostToolsPolicy: "agent" as const,
+  }
+  const agent = store.agents.ensureEngine(input)
+  expect(agent).toMatchObject({
+    ...input,
+    id: "engine:claude-code",
+    kind: "engine",
+    name: role.name,
+    workspaceId: null,
+    permissionPolicy: "ask",
+  })
+  expect(agent.avatar).toBeUndefined()
+  expect(
+    store.agents.ensureEngine({ ...input, workspaceId, canonical: true }),
+  ).toEqual(agent)
+  const updated = store.agents.ensureEngine({
+    providerId: input.providerId,
+    permissionPolicy: "readonly",
+    hostToolsPolicy: "host",
+  })
+  expect(updated.defaultModel).toBeUndefined()
+  expect(updated.defaultConfigOptions).toBeUndefined()
+  expect(updated.permissionPolicy).toBe("readonly")
+  expect(updated.hostToolsPolicy).toBe("host")
+  expect(events).toMatchObject([
+    { type: "agent_profile.added", payload: { agentProfile: agent } },
+    { type: "agent_profile.updated", payload: { agentProfile: updated } },
+  ])
+  expect(store.agents.listByWorkspace(workspaceId)).toContainEqual(updated)
+  expect(
+    store.threads.setActiveAgent(thread.id, agent.id).activeAgentProfileId,
+  ).toBe(agent.id)
+  expect(() => store.agents.update(agent.id, { name: "renamed" })).toThrow(
+    /engine/i,
+  )
+  expect(() => store.agents.archive(agent.id)).toThrow(/engine/i)
+  expect(() => store.agents.remove(agent.id)).toThrow(/engine/i)
+  expect(store.agents.get(role.id)).toEqual(role)
+})
+
+it("includes clamped custom engines in snapshots and rolls back events with writes", () => {
+  const { store, workspaceId } = fixture()
+  const input = { workspaceId, providerId: "custom", displayName: "Custom CLI" }
+  const events: unknown[] = []
+  store.events.subscribe((event) => events.push(event))
+  const before = store.agents.listAll()
+  expect(() =>
+    store.orchestrator.transaction(() => {
+      store.agents.ensureEngine(input)
+      throw new Error("abort")
+    }),
+  ).toThrow("abort")
+  expect(events).toEqual([])
+  expect(store.agents.listAll()).toEqual(before)
+  const agent = store.agents.ensureEngine(input)
+  expect(agent).toMatchObject({
+    name: input.displayName,
+    workspaceId,
+    kind: "engine",
+  })
+  expect(store.agents.listAll()).toContainEqual(agent)
+  expect(events).toMatchObject([
+    { type: "agent_profile.added", payload: { agentProfile: agent } },
+  ])
+})
+
 it.each([true, false])(
   "separates CLI names from visible names (engine first %s)",
   (first) => {
     const { store, workspaceId, thread } = fixture()
     const ensure = () =>
-      store.agents.ensureEngine(workspaceId, "codex", "accept_edits")
+      store.agents.ensureEngine({
+        workspaceId,
+        providerId: "codex",
+        permissionPolicy: "accept_edits",
+      })
     const engine = first ? ensure() : undefined
     const visible = store.agents.create({
       workspaceId,
-      name: "codex",
+      name: "Codex",
       providerId: "codex",
     })
     const after = ensure()
     expect(after).toMatchObject({
-      name: "codex",
+      name: "Codex",
       permissionPolicy: "accept_edits",
     })
     if (engine) expect(after.id).toBe(engine.id)
-    const reader = store.agents.ensureEngine(workspaceId, "codex", "readonly")
+    const reader = store.agents.ensureEngine({
+      workspaceId,
+      providerId: "codex",
+      permissionPolicy: "readonly",
+    })
     expect(reader.id).not.toBe(after.id)
     expect(store.agents.get(after.id)?.permissionPolicy).toBe("accept_edits")
     expect(
       store.agents
         .listByWorkspace(workspaceId)
-        .filter((agent) => agent.name === "codex"),
+        .filter((agent) => agent.name === "Codex" && agent.kind === "role"),
     ).toEqual([visible])
     expect(() => store.threads.setActiveAgent(thread.id, after.id)).toThrow(
       /engine/i,
@@ -54,7 +140,7 @@ it.each([true, false])(
 
 it("rejects unarchiving internal identities and visible name conflicts without events", () => {
   const { store, workspaceId, lead } = fixture()
-  const engine = store.agents.ensureEngine(workspaceId, "codex")
+  const engine = store.agents.ensureEngine({ workspaceId, providerId: "codex" })
   expect(engine.permissionPolicy).toBe("readonly")
   store.agents.archive(lead.id)
   store.agents.create({ name: "Lead", providerId: "codex" })

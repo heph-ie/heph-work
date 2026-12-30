@@ -5,6 +5,7 @@ import { useApp, usePluginInspector } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { createStore } from "../stores.js"
+import { DaemonUpdateNotice } from "./DaemonUpdateNotice.js"
 import { CompactChrome } from "./OverlayHost.js"
 
 /**
@@ -126,6 +127,7 @@ export function SheetHeader({
                 {t.authFailed} · {t.connect}
               </button>
             ) : null}
+            <DaemonUpdateNotice />
             {daemon.missedEvents ? (
               <span className="shrink-0 text-[11px] text-status-warn-fg">
                 {t.missedEvents}

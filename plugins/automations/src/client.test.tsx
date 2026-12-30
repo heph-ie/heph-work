@@ -40,10 +40,30 @@ async function fixture(locale = "en") {
     activeWorkspaceId: "project",
     workspaces: [{ id: "project", name: "Example", rootPath: "/example" }],
     agents: [
-      { id: "agent", workspaceId: "project", name: "Casey", providerId: "cli" },
+      {
+        id: "engine:claude-code",
+        kind: "engine",
+        name: "Claude Code",
+        providerId: "claude-code",
+      },
+      {
+        id: "engine-project-claude-code.ask",
+        kind: "engine",
+        name: "Claude Code",
+        providerId: "claude-code",
+        workspaceId: "project",
+      },
+      {
+        id: "agent",
+        kind: "role",
+        workspaceId: "project",
+        name: "Casey",
+        providerId: "cli",
+      },
     ],
   }
   const responses: Record<string, unknown> = {
+    "acp.probePresets": [],
     "automations.capabilities": { canEnqueueTodo: false },
     "automations.previewNextRun": {
       valid: true,
@@ -62,6 +82,13 @@ async function fixture(locale = "en") {
   const subscribe = () => () => {}
   await register({
     ui: {
+      agentAvatar: (agent: { kind: string; providerId: string }) => (
+        <span
+          aria-hidden
+          data-avatar-kind={agent.kind}
+          data-provider={agent.providerId}
+        />
+      ),
       register<K extends keyof typeof slots>(
         key: K,
         value: (typeof slots)[K][number],
@@ -179,6 +206,7 @@ it("guards title and prompt shortcuts during IME composition", async () => {
   const { mount, call } = await fixture()
   await mount()
   click("New automation")
+  await screen.findByText("Casey")
   tab("Manual")
   const fields = [fill("Name", "测试"), fill("Prompt", "详情")]
   const listener = vi.fn()
@@ -231,6 +259,7 @@ it("creates a manual automation, disables it and runs it on demand", async () =>
   const { mount, call, responses } = await fixture()
   await mount()
   click("New automation")
+  await screen.findByText("Casey")
   tab("Manual")
   fill("Name", automation.name)
   fill("Prompt", automation.prompt)
@@ -423,11 +452,17 @@ it.each(["reject", "resolve"] as const)(
     responses["automations.create"] = save.promise
     await mount()
     click("New automation")
+    await screen.findByText("Casey")
     tab("Manual")
     fill("Name", "First")
     fill("Prompt", "First prompt")
     click("Create")
-    expect(call).toHaveBeenCalledWith("automations.create", expect.anything())
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "automations.create",
+        expect.anything(),
+      ),
+    )
 
     const command = slots.command.find(
       (item) => item.label === "New automation",
@@ -463,4 +498,47 @@ it("keeps a failed save editable and accepts a retry", async () => {
   responses["automations.update"] = automation
   click("Save")
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+})
+
+it("offers available engines once before roles and resolves on submit", async () => {
+  const { mount, call, responses } = await fixture()
+  responses["acp.probePresets"] = [
+    { id: "claude-code", label: "Claude Code", available: true },
+    { id: "disabled", label: "Disabled", available: true, enabled: false },
+    { id: "missing", label: "Missing", available: false },
+  ]
+  responses["agent.ensureEngine"] = { id: "engine:claude-code" }
+  await mount()
+  click("New automation")
+  tab("Manual")
+  fill("Name", automation.name)
+  fill("Prompt", automation.prompt)
+  const selector = screen.getByRole("combobox", { name: "Agent" })
+  await within(selector).findByText("Claude Code")
+  fireEvent.click(selector)
+  const options = screen.getAllByRole("option")
+  expect(options.map((option) => option.textContent)).toEqual([
+    "CLI Engines",
+    "Claude Code",
+    "Custom Roles",
+    "Casey",
+  ])
+  expect(
+    options[1].querySelector(
+      '[data-avatar-kind="engine"][data-provider="claude-code"]',
+    ),
+  ).toBeTruthy()
+  expect(options[3].querySelector('[data-avatar-kind="role"]')).toBeTruthy()
+  fireEvent.click(options[1])
+  expect(call).not.toHaveBeenCalledWith("agent.ensureEngine", expect.anything())
+  click("Create")
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "automations.create",
+      expect.objectContaining({ agentProfileId: "engine:claude-code" }),
+    ),
+  )
+  expect(call).toHaveBeenCalledWith("agent.ensureEngine", {
+    providerId: "claude-code",
+  })
 })

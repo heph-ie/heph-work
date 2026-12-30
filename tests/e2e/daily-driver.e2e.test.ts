@@ -68,7 +68,7 @@ test("Settings has six pages", async ({ page }) => {
   await expect(page.getByTestId(/^nav-settings-/)).toHaveCount(6)
   for (const [key, label] of Object.entries({
     preferences: "Preferences",
-    agents: "Agent Profiles",
+    agents: "Custom Roles",
     "acp-agents": "CLI Engines",
     workspaces: "Projects & Worktrees",
     plugins: "Plugins & MCP",

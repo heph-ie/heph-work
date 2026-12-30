@@ -1,5 +1,14 @@
-import type { Page } from "@playwright/test"
+import type { Locator, Page } from "@playwright/test"
 import { type Boot, controlled, expect, test } from "./fixtures/wave8.js"
+
+async function expectEngineRun(row: Locator, name: string) {
+  await expect(row).toContainText(`Delegated · ${name}`)
+  const avatar = row.locator('[data-avatar-kind="engine"]')
+  await expect(avatar.locator("svg")).toBeVisible()
+  await expect(avatar.locator("svg title")).toHaveText(name)
+  await expect(avatar.locator("img")).toHaveCount(0)
+  await expect(avatar.getByTestId("agent-avatar-badge")).toHaveCount(0)
+}
 
 interface Assignment {
   taskId: string
@@ -60,7 +69,7 @@ async function assignments(page: Page, boot: Boot, root: string) {
   return { daemon, stream, threadId, clone, edit, run, dock, turns, parent }
 }
 
-test("mixed subagents switch worktrees, stop one assignment and detach a waiting sibling", async ({
+test("delegations and subagents switch worktrees, stop one assignment and detach a waiting sibling", async ({
   page,
   boot,
   root,
@@ -69,7 +78,7 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   const { stream, threadId, clone, edit, run, turns, parent, dock } =
     await assignments(page, boot, root)
   expect(clone.childThreadId).not.toBe(threadId)
-  expect(edit.targetAgentName).toBe("codex")
+  expect(edit.targetAgentName).toBe("Codex")
   expect(
     new Set([clone, edit, run].map((task) => task.worktreePath)).size,
   ).toBe(3)
@@ -82,22 +91,30 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   })
   const roster = page.getByTestId("delegated-task-stack")
   const summary = roster.getByTestId("delegation-roster-summary")
-  await expect(summary).toHaveText(
-    "4 concurrent subagents · 2 need approval · 2 running",
-  )
+  await expect(summary).toHaveText("4 runs · 2 need approval · 2 running")
   await expect(summary).toHaveAttribute("aria-expanded", "false")
   await expect(roster.getByRole("listitem")).toHaveCount(3)
   await roster.getByRole("button", { name: "Show all 4" }).click()
   await expect(summary).toHaveAttribute("aria-expanded", "true")
   await expect(roster.getByTestId(/^delegated-task-row-/)).toHaveCount(3)
   const editor = roster.getByTestId(`delegated-task-row-${edit.taskId}`)
-  await expect(editor.getByAltText("Codex")).toBeVisible()
+  await expect(editor).toHaveAttribute("data-run-kind", "delegation")
+  await expectEngineRun(editor, "Codex")
+  const role = roster.getByTestId(`delegated-task-row-${run.taskId}`)
+  await expect(role).toContainText("Delegated · runner")
+  await expect(role.getByAltText("runner")).toBeVisible()
+  const self = roster.getByTestId(`delegated-task-row-${clone.taskId}`)
+  await expect(self).toHaveAttribute("data-run-kind", "subagent")
+  await expect(self.getByText("Subagent", { exact: true })).toBeVisible()
   const native = roster.getByTestId(/^provider-subagent-row-/)
   await expect(native).toContainText("Provider review")
+  await expect(native).toHaveAttribute("data-run-kind", "subagent")
+  await expect(native).toContainText("Subagent · Native")
   await expect(native.getByRole("button", { name: "Inspect" })).toBeVisible()
   await native.getByRole("button", { name: "Agent: Provider review" }).click()
   const drawer = page.getByTestId("subagent-drawer")
-  await expect(drawer).toContainText("Provider subagent · read-only")
+  await expect(drawer).toContainText("Subagent · Native")
+  await expect(drawer).toContainText(/read-only/i)
   await expect(
     drawer.getByTestId(
       /^(composer-input|pending-approval-dock|subagent-(stop|detach|open-main))$/,
@@ -118,25 +135,27 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   const labels = tabs.locator("span.truncate")
   const list = drawer.getByTestId("subagent-tab-list")
   const rows = drawer.getByTestId("subagent-list-row")
-  await expect(labels).toHaveText(["Agent: Provider review"])
+  const nativeTab = "Subagent · Native — Agent: Provider review"
+  const engineTab = "Delegated · Codex — Edit docs"
+  const roleTab = "Delegated · runner — Run tests"
+  await expect(labels).toHaveText([nativeTab])
 
   const next = drawer.getByTestId("subagent-next-waiting")
   const branch = drawer.getByTestId("composer-branch")
   await expect(next).toHaveAttribute("title", "Edit docs")
   await next.click()
   await expect(branch).toHaveAttribute("title", edit.worktreePath)
-  await expect(drawer.getByTestId("subagent-status")).toContainText("Codex")
+  await expect(drawer.getByTestId("subagent-status")).toContainText(
+    "Delegated · Codex",
+  )
   await expect(drawer.getByTestId("subagent-open-main")).toHaveCount(0)
-  await expect(labels).toHaveText(["Agent: Provider review", "Edit docs"])
+  await expect(labels).toHaveText([nativeTab, engineTab])
+  await expectEngineRun(tabs.last(), "Codex")
   await list.click()
   await expect(list).toHaveAttribute("aria-pressed", "true")
   await expect(rows).toHaveCount(4)
   await rows.filter({ hasText: "Run tests" }).click()
-  await expect(labels).toHaveText([
-    "Agent: Provider review",
-    "Edit docs",
-    "Run tests",
-  ])
+  await expect(labels).toHaveText([nativeTab, engineTab, roleTab])
   await expect(branch).toHaveAttribute("title", run.worktreePath)
   await tabs.first().click()
   await expect(drawer).toContainText("No broken links")
@@ -152,7 +171,7 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   await expect(rows).toHaveCount(4)
 
   await roster.getByTestId(`delegated-task-open-${run.taskId}`).click()
-  await expect(labels).toHaveText(["Run tests"])
+  await expect(labels).toHaveText([roleTab])
   await drawer.getByRole("button", { name: /Close.*Run tests/ }).click()
   await expect(tabs).toHaveCount(0)
   await inspector.getByTestId("inspector-rail-overview").click()
@@ -160,11 +179,15 @@ test("mixed subagents switch worktrees, stop one assignment and detach a waiting
   await expect(overview.getByTestId("overview-turn-1")).toContainText(
     "Coordinate the review",
   )
-  await overview
-    .getByTestId("overview-subagent")
-    .filter({ hasText: "Run tests" })
-    .click()
-  await expect(labels).toHaveText(["Run tests"])
+  const runs = overview.getByTestId("overview-subagent")
+  await expectEngineRun(runs.filter({ hasText: "Edit docs" }), "Codex")
+  await expect(runs.filter({ hasText: "Provider review" })).toContainText(
+    "Subagent · Native",
+  )
+  const runner = runs.filter({ hasText: "Run tests" })
+  await expect(runner).toContainText("Delegated · runner")
+  await runner.click()
+  await expect(labels).toHaveText([roleTab])
   await expect(drawer.getByTestId("pending-approval-dock")).toContainText(
     "Perform execute",
   )
@@ -300,7 +323,7 @@ test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI t
     agents: [{ name: "antigravity", providerId: "antigravity" }],
   })
   const reviewer = await daemon.rpc<{ id: string }>("agent.create", {
-    name: "claude-reviewer",
+    name: "claude",
     providerId: "claude-code",
     permissionPolicy: "ask",
   })
@@ -310,13 +333,15 @@ test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI t
   const editor = page.getByTestId("composer-input")
   await editor.click()
   await page.keyboard.insertText("让@claude")
-  await expect(page.getByText("Global Agents", { exact: true })).toBeVisible()
+  await expect(page.getByText("Roles", { exact: true })).toBeVisible()
   await expect(page.getByTestId(`mention-agent-${reviewer.id}`)).toBeVisible()
   await expect(page.getByText("CLI Engines", { exact: true })).toBeVisible()
   await page.getByTestId("mention-engine-claude-code").click()
-  await expect(
-    editor.locator('[data-chip-kind="engine"][data-chip-id="claude-code"]'),
-  ).toContainText("Claude Code")
+  const chip = editor.locator(
+    '[data-chip-kind="engine"][data-chip-id="claude-code"]',
+  )
+  await expect(chip).toHaveText("@Claude Code", { useInnerText: true })
+  await expect(chip.locator("svg title")).toHaveText("Claude Code")
   await page.keyboard.insertText(" review README")
 
   const post = page.waitForRequest(
@@ -327,8 +352,18 @@ test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI t
   await page.getByTestId("composer-send").click()
   expect((await post).postDataJSON().params).toMatchObject({
     threadId,
-    delegationTargets: [{ kind: "engine", providerId: "claude-code" }],
+    delegationTargets: [
+      { kind: "engine", providerId: "claude-code", label: "Claude Code" },
+    ],
   })
+  // The conflicting role named "claude" must never consume the first word.
+  const sent = page
+    .getByTestId(/^human-msg-/)
+    .filter({ hasText: "review README" })
+  const pill = sent.locator('[data-mention-kind="engine"]')
+  await expect(pill).toHaveText("Claude Code", { useInnerText: true })
+  await expect(pill.locator("svg title")).toHaveText("Claude Code")
+  await expect(sent.getByTestId("agent-avatar")).toHaveCount(0)
   const tasks = () =>
     daemon.rpc<
       { childThreadId: string; targetAgentProfileId: string; status: string }[]
@@ -336,6 +371,8 @@ test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI t
   await expect.poll(tasks).toMatchObject([{ status: "completed" }])
   const [child] = await tasks()
   expect(child.targetAgentProfileId).not.toBe(reviewer.id)
+  const run = page.getByTestId(/^delegated-task-row-/)
+  await expectEngineRun(run, "Claude Code")
   await expect(
     daemon.rpc("turn.listByThread", { threadId: child.childThreadId }),
   ).resolves.toMatchObject([
@@ -343,4 +380,8 @@ test("CJK @Claude Code in a DM routes through the Lead to a real delegated CLI t
       completedReply: expect.stringContaining("Claude reviewed README"),
     },
   ])
+  await page.reload()
+  await page.getByTestId(`nav-channel-${seed.dmChannelIds.antigravity}`).click()
+  await expect(pill).toHaveText("Claude Code", { useInnerText: true })
+  await expectEngineRun(run, "Claude Code")
 })

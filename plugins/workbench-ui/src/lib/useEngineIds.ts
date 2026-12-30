@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useState } from "react"
+import type { PermissionPolicy } from "@heph/protocol"
+import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
-import { DEFAULT_PRESET_PRIORITY } from "./project-helpers.js"
 
-interface EnginePreset {
+export interface EnginePreset {
+  defaultModel?: string | null
+  defaultConfigOptions?: Record<string, string>
+  permissionPolicy?: PermissionPolicy
   id: string
   label?: string
   available: boolean
@@ -33,12 +36,4 @@ export function useEnginePresets(installedOnly = true, enabled = true) {
     }
   }, [client, generation, installedOnly, enabled])
   return presets
-}
-
-export function useEngineIds(installedOnly = true, enabled = true) {
-  const presets = useEnginePresets(installedOnly, enabled)
-  return useMemo<readonly string[]>(
-    () => (presets.length ? presets.map((p) => p.id) : DEFAULT_PRESET_PRIORITY),
-    [presets],
-  )
 }

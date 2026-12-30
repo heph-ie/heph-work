@@ -19,6 +19,7 @@ import type { HephStore } from "@heph/store"
 import { z } from "zod"
 import type {
   ChannelWorktreeHost,
+  Engine,
   SteeringSnapshot,
 } from "./channel-service.js"
 import { GateCancelledError, type GateService } from "./gate-service.js"
@@ -118,7 +119,7 @@ export function toolsForRole(
 
 export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
   list_team_agents:
-    "Find available Heph Work teammates before delegating managed work. Excludes yourself and archived agents.",
+    "List available enabled CLI engines for targetEngine and active custom roles for targetAgentProfileId. The roles exclude yourself.",
   delegate_task:
     "Assign work in a tracked child thread. Specify exactly one of targetAgentProfileId (exact profile ID), targetAgent (name, ID or 'self' for a fresh clone), or targetEngine (provider ID), optionally with model and reasoning configOptions. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
   task_status:
@@ -254,6 +255,7 @@ export interface IssuedTurnRole {
 }
 
 export interface CollabEnginePort {
+  listEngines?(): Promise<Engine[]>
   canDelegate?(threadId: string): boolean
   liveHandle?(handleId: string): object | undefined
   turnRole?(turnId: string): IssuedTurnRole | undefined
@@ -511,7 +513,9 @@ async function listTeamAgents(
   requireRole(ctx, "list_team_agents")
   const agents = deps.store.agents
     .listByWorkspace(ctx.workspaceId, { includeArchived: false })
-    .filter((agent) => agent.id !== ctx.agentProfileId)
+    .filter(
+      (agent) => agent.kind !== "engine" && agent.id !== ctx.agentProfileId,
+    )
     .map((agent) => ({
       id: agent.id,
       name: agent.name,
@@ -521,7 +525,15 @@ async function listTeamAgents(
       providerId: agent.providerId,
       permissionPolicy: agent.permissionPolicy,
     }))
-  return { agents }
+  const engines = ((await deps.engine.listEngines?.()) ?? []).map(
+    ({ id, label, defaultModel, permissionPolicy }) => ({
+      id,
+      label,
+      defaultModel,
+      permissionPolicy,
+    }),
+  )
+  return { engines, agents }
 }
 
 async function delegateTask(
@@ -997,11 +1009,7 @@ export function collabPolicy(
     mcpAttached,
     isSubagent: caller.isSubagent,
     isChannel: deps.store.channels.get(caller.channelId)?.kind === "channel",
-    hasTeammates:
-      !caller.isSubagent &&
-      deps.store.agents
-        .listByWorkspace(caller.workspaceId, { includeArchived: false })
-        .some((agent) => agent.id !== caller.agentProfileId),
+    hasTeammates: !caller.isSubagent && core.includes("delegate_task"),
     tools: [...core.map((name) => ({ name })), ...plugins],
   })
   return { core, plugins, instructions }

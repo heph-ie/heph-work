@@ -83,7 +83,9 @@ async function prepareThread(
     } else if (thread.activeAgentProfileId !== agent.id) {
       await client.rpc(
         "thread.switchAgent",
-        { threadId: thread.id, agentProfileId: agent.id },
+        agent.kind === "engine"
+          ? { threadId: thread.id, providerId: agent.providerId }
+          : { threadId: thread.id, agentProfileId: agent.id },
         signal,
       )
     }

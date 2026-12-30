@@ -375,3 +375,20 @@ it("drops pending plugin results and MCP credentials on endpoint switch", async 
   expect(screen.queryByTestId("plugin-row-core")).toBeNull()
   expect(screen.getByTestId("plugin-row-sample")).toBeTruthy()
 })
+
+it("offers localized recovery when a desktop restart fails", async () => {
+  vi.stubGlobal("__HEPH_DESKTOP__", {
+    restartDaemon: vi
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          "Error invoking remote method 'heph:restart-daemon': TimeoutError",
+        ),
+      ),
+  })
+  const call = await mount([{ ...core, pendingRestart: true }])
+  click("restart-daemon-button")
+  expect(await screen.findByText(/restart heph-workd manually/)).toBeTruthy()
+  expect(screen.queryByText(/TimeoutError/)).toBeNull()
+  expect(call).not.toHaveBeenCalledWith("daemon.restart", {})
+})

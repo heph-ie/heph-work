@@ -223,11 +223,36 @@ it("upgrades a populated v13 database copy and retains human delegation through 
     }
     const queued = store.deliveries.enqueue(threadId, request)
     store.db.exec(
-      "ALTER TABLE messages DROP COLUMN delegation_targets_json; PRAGMA user_version=13",
+      `ALTER TABLE messages DROP COLUMN delegation_targets_json;
+       DROP INDEX idx_agent_profiles_active_name;
+       DROP INDEX idx_global_profiles_active_name;
+       ALTER TABLE agent_profiles DROP COLUMN kind;
+       CREATE UNIQUE INDEX idx_agent_profiles_active_name ON agent_profiles(workspace_id,name)
+         WHERE archived_at IS NULL AND id NOT GLOB 'engine-*';
+       CREATE UNIQUE INDEX idx_global_profiles_active_name ON agent_profiles(name)
+         WHERE archived_at IS NULL AND workspace_id IS NULL;
+       INSERT INTO agent_profiles (id,name,provider_id,permission_policy,created_at)
+         VALUES ('engine:claude-code','claude-code','claude-code','ask','2026'),
+                ('engine-old','pi','pi','readonly','2026');
+       DROP TRIGGER late_turn_event;
+       DROP INDEX idx_turn_compaction;
+       ALTER TABLE turns DROP COLUMN compaction_cursor;
+       DROP INDEX idx_outbox_retention;
+       ALTER TABLE outbox_effects DROP COLUMN settled_at;
+       PRAGMA user_version=13`,
     )
     store.db.prepare("VACUUM INTO ?").run(path)
     store.db.close()
     store = openStore(path)
+    expect(store.agents.get(leadAgentId)?.kind).toBe("role")
+    expect(store.agents.get("engine:claude-code")).toMatchObject({
+      kind: "engine",
+      name: "Claude Code",
+    })
+    expect(store.agents.get("engine-old")).toMatchObject({
+      kind: "engine",
+      name: "Pi",
+    })
     expect(store.messages.listByThread(threadId)).toEqual([old])
     expect(store.deliveries.apply(threadId, { op: "claim" })[0].id).toBe(
       queued.id,

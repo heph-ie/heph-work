@@ -6,13 +6,16 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import type { DaemonOwner } from "@heph/daemon"
 
 /**
  * Pure-Node Electron shell launcher (BF-4: no `electron` import here so
@@ -43,6 +46,7 @@ interface DaemonIdentity {
 export interface DaemonAttachResult extends DaemonIdentity {
   url: string
   token: string
+  updatePending?: boolean
   /** True when an already-healthy daemon was adopted instead of spawned. */
   reattached: boolean
 }
@@ -66,7 +70,7 @@ const transitions: Record<AttachmentState, readonly AttachmentState[]> = {
   probing: ["spawning", "attached", "failed"],
   spawning: ["attached", "failed"],
   attached: ["probing", "switching", "stopping"],
-  switching: ["attached", "failed"],
+  switching: ["spawning", "attached", "failed"],
   stopping: ["idle", "failed"],
   failed: ["probing", "switching", "stopping"],
 }
@@ -81,15 +85,80 @@ export function DesktopAttachmentReducer(
   return next
 }
 
-const RPC_TIMEOUT_MS = 2_000
+const PROBE_TIMEOUT_MS = 2_000
+const CONTROL_TIMEOUT_MS = 10_000
 const BOOT_CHILD_GRACE_MS = 2_000
 const STOP_GRACE_MS = 10_000
-// Allow both ownership checks, child cleanup, and a final scheduling margin.
-export const SHUTDOWN_TIMEOUT_MS =
-  STOP_GRACE_MS + 2 * RPC_TIMEOUT_MS + BOOT_CHILD_GRACE_MS + 2_000
-const BOOT_TIMEOUT_MS = 60_000
+export const SHUTDOWN_TIMEOUT_MS = 20_000
+const BOOT_TIMEOUT_MS = 90_000
 const POLL_INTERVAL_MS = 250
 const DEFAULT_PORT = 8787
+
+type Health = DaemonIdentity & {
+  status: "ok"
+  ownerKind: DaemonOwner["ownerKind"]
+  protocolVersion: number
+  restartSafe: boolean
+}
+
+type Probe =
+  | { kind: "absent" | "stale_lock" }
+  | { kind: "starting" | "busy_timeout" | "auth_failed"; owner?: DaemonOwner }
+  | {
+      kind: "healthy" | "version_mismatch"
+      owner?: DaemonOwner
+      health: Health
+    }
+
+export class DaemonLauncherError extends Error {
+  constructor(
+    readonly code:
+      | "starting"
+      | "busy_timeout"
+      | "auth_failed"
+      | "version_mismatch"
+      | "unowned"
+      | "startup_failed",
+    message: string,
+    readonly recoverable = false,
+  ) {
+    super(message)
+  }
+}
+
+// Electron's packaged runtime lives outside the app module search path.
+async function ownershipHelpers() {
+  const dir = path.dirname(resolveDaemonEntry())
+  const load = (file: string) =>
+    import(pathToFileURL(path.join(dir, file)).href)
+  const {
+    readDaemonLock,
+    DAEMON_PROTOCOL_VERSION,
+  }: typeof import("@heph/daemon") = await load("daemon-lock.js")
+  const { processIdentity }: typeof import("@heph/daemon") = await load(
+    "process-identity.js",
+  )
+  return { readDaemonLock, processIdentity, DAEMON_PROTOCOL_VERSION }
+}
+
+export function rotateDaemonLog(file: string) {
+  if (!existsSync(file) || statSync(file).size <= 10 * 1024 * 1024) return
+  for (let i = 5; i > 0; i--) {
+    const prev = i === 1 ? file : `${file}.${i - 1}`
+    if (existsSync(prev)) renameSync(prev, `${file}.${i}`)
+  }
+}
+
+function sameOwner(a: DaemonOwner | undefined, b: DaemonOwner) {
+  return (
+    a?.daemonInstanceId === b.daemonInstanceId &&
+    a.pid === b.pid &&
+    a.processStartedAt === b.processStartedAt &&
+    a.ownerKind === b.ownerKind &&
+    a.url === b.url &&
+    a.port === b.port
+  )
+}
 
 function statePath(homeDir: string): string {
   return path.join(homeDir, "daemon.json")
@@ -257,7 +326,9 @@ export class DaemonLauncher {
   > &
     Pick<DaemonLauncherOptions, "profilesDir" | "daemonEntry">
   readonly #fetch: typeof fetch
-  #managedBuild?: string
+  readonly #discoverPort: boolean
+  #managed?: DaemonOwner
+  #helpers!: Awaited<ReturnType<typeof ownershipHelpers>>
   #state: AttachmentState = "idle"
   #attaching?: Promise<DaemonAttachResult>
   #stopping?: Promise<void>
@@ -278,37 +349,66 @@ export class DaemonLauncher {
       daemonEntry: opts.daemonEntry,
     }
     this.#fetch = opts.fetchImpl ?? fetch
+    this.#discoverPort = opts.port === undefined
   }
 
   get url(): string {
     return `http://${this.#opts.host}:${this.#opts.port}`
   }
 
+  #isLocal() {
+    return ["127.0.0.1", "localhost", "[::1]"].includes(this.#opts.host)
+  }
+
+  #readLock() {
+    if (!this.#isLocal()) return
+    try {
+      return this.#helpers.readDaemonLock(this.#opts.homeDir)
+    } catch {
+      throw new DaemonLauncherError(
+        "unowned",
+        "Cannot identify the daemon lock owner. Check daemon.log and quit the previous daemon before retrying.",
+      )
+    }
+  }
+
+  #managedLocal(owner: DaemonOwner | undefined): owner is DaemonOwner {
+    return (
+      this.#isLocal() &&
+      owner?.ownerKind === "desktop-managed" &&
+      owner.url === this.url &&
+      owner.port === this.#opts.port &&
+      owner.pid > 1 &&
+      owner.pid !== process.pid
+    )
+  }
+
   async #rpc(
     token: string,
-    method: "daemon.health" | "daemon.restart",
+    method: "daemon.health" | "daemon.shutdown",
     signal?: AbortSignal,
+    params: object = {},
   ) {
+    const timeout = AbortSignal.timeout(
+      method === "daemon.health" ? PROBE_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
+    )
     const response = await this.#fetch(`${this.url}/api/rpc`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ id: method, method, params: {} }),
-      signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT_MS)])
-        : AbortSignal.timeout(RPC_TIMEOUT_MS),
+      body: JSON.stringify({ id: method, method, params }),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       redirect: "error",
     })
+    if (response.status === 401 || response.status === 403)
+      throw new DaemonLauncherError(
+        "auth_failed",
+        "Daemon authentication failed. Verify daemon.token and retry.",
+      )
     if (!response.ok) throw new Error(`${method} failed (${response.status})`)
-    const payload = (await response.json()) as {
-      result?: Partial<DaemonIdentity> & {
-        status?: string
-        restarting?: boolean
-      }
-    }
-    return payload.result
+    return (await response.json()).result
   }
 
   #token(): string {
@@ -316,33 +416,72 @@ export class DaemonLauncher {
     return existsSync(file) ? readFileSync(file, "utf8").trim() : ""
   }
 
-  async #health(
-    token: string,
-    signal?: AbortSignal,
-  ): Promise<DaemonIdentity | undefined> {
-    if (!token) return
-    const health = await this.#rpc(token, "daemon.health", signal).catch(
-      () => undefined,
-    )
-    if (health?.status !== "ok") return
-    const { pid, daemonInstanceId } = health
-    if (
-      typeof pid === "number" &&
-      Number.isSafeInteger(pid) &&
-      pid > 1 &&
-      typeof daemonInstanceId === "string" &&
-      daemonInstanceId.length > 0
-    ) {
+  async #probe(token: string, signal?: AbortSignal): Promise<Probe> {
+    const owner = this.#readLock()
+    if (this.#isLocal() && !owner) return { kind: "absent" }
+    if (owner) {
+      if (this.#helpers.processIdentity(owner) === "stale")
+        return { kind: "stale_lock" }
+      // A standalone CLI can bind an ephemeral port. Keep the configured
+      // host fixed so a lock can never redirect credentials to a remote URL.
+      if (
+        this.#discoverPort &&
+        owner.port > 0 &&
+        owner.url === `http://${this.#opts.host}:${owner.port}`
+      )
+        this.#opts.port = owner.port
+      if (owner.port === 0) return { kind: "starting", owner }
+      if (owner.url !== this.url || owner.port !== this.#opts.port)
+        throw new DaemonLauncherError(
+          "unowned",
+          "Another daemon owns this home. Check the configured host and port.",
+        )
+    }
+    if (!token) return { kind: "starting", owner }
+    let health: Health
+    try {
+      health = await this.#rpc(token, "daemon.health", signal)
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (error instanceof DaemonLauncherError)
+        return { kind: "auth_failed", owner }
       return {
-        pid,
-        daemonInstanceId,
-        buildFingerprint: health.buildFingerprint,
+        kind:
+          error instanceof Error && error.name === "TimeoutError"
+            ? "busy_timeout"
+            : "starting",
+        owner,
       }
+    }
+    if (
+      health?.status !== "ok" ||
+      !Number.isSafeInteger(health.pid) ||
+      health.pid <= 1 ||
+      typeof health.daemonInstanceId !== "string" ||
+      !health.daemonInstanceId ||
+      (owner &&
+        (health.pid !== owner.pid ||
+          health.daemonInstanceId !== owner.daemonInstanceId ||
+          health.ownerKind !== owner.ownerKind ||
+          !sameOwner(this.#readLock(), owner)))
+    )
+      return { kind: "starting", owner }
+    const expected = await expectedFingerprint(this.#opts.daemonEntry)
+    return {
+      kind:
+        health.buildFingerprint === expected &&
+        health.protocolVersion === this.#helpers.DAEMON_PROTOCOL_VERSION
+          ? "healthy"
+          : "version_mismatch",
+      health,
+      owner,
     }
   }
 
   async probeHealth(token: string): Promise<boolean> {
-    return Boolean(await this.#health(token))
+    this.#helpers ??= await ownershipHelpers()
+    const probe = await this.#probe(token)
+    return probe.kind === "healthy" || probe.kind === "version_mismatch"
   }
 
   ensureDaemon(): Promise<DaemonAttachResult> {
@@ -353,7 +492,7 @@ export class DaemonLauncher {
 
   restartDaemon(): Promise<DaemonAttachResult> {
     if (this.#stopping) return Promise.reject(new Error("Daemon is stopping"))
-    if (this.#attaching && this.#state !== "switching") {
+    if (this.#attaching && this.#state === "probing") {
       return this.#attaching.then(() => this.restartDaemon())
     }
     this.#attaching ??= this.#attach("switching")
@@ -365,26 +504,26 @@ export class DaemonLauncher {
     this.#boot = new AbortController()
     const { signal } = this.#boot
     try {
+      this.#helpers ??= await ownershipHelpers()
+      signal.throwIfAborted()
       const result = await this.#connect(mode, signal)
       signal.throwIfAborted()
-      // A build may be replaced during startup. Keep our own child eligible
-      // for cleanup even if we subsequently refuse to show its UI.
-      if (!result.reattached) this.#managedBuild = result.buildFingerprint
-      const expected = await expectedFingerprint(this.#opts.daemonEntry)
-      signal.throwIfAborted()
-      if (result.buildFingerprint !== expected) {
-        throw new Error(
-          `Daemon version mismatch (PID ${result.pid}). Finish any running tasks, quit the previous Heph Work daemon, then reopen this app.`,
-        )
-      }
-      this.#managedBuild = expected
       const { url, pid, daemonInstanceId } = result
       this.#writeState({ url, port: this.#opts.port, pid, daemonInstanceId })
       this.#transition("attached")
       return result
     } catch (error) {
       this.#transition("failed")
-      if (this.#startingChild) await terminateStartingChild(this.#startingChild)
+      if (this.#startingChild && !this.#managed) {
+        const owner = this.#readLock()
+        if (!owner) await terminateStartingChild(this.#startingChild)
+        else if (
+          signal.aborted &&
+          this.#managedLocal(owner) &&
+          owner.pid === this.#startingChild.pid
+        )
+          this.#managed = owner
+      }
       throw error
     } finally {
       this.#startingChild = undefined
@@ -398,42 +537,100 @@ export class DaemonLauncher {
     signal: AbortSignal,
   ): Promise<DaemonAttachResult> {
     mkdirSync(this.#opts.homeDir, { recursive: true })
-    let token = this.#token()
     let previousId: string | undefined
-    let spawnedPid: number | undefined
+    let deadline = Date.now() + BOOT_TIMEOUT_MS
     if (mode === "switching") {
-      if (!token) throw new Error("Daemon token missing")
-      const previous = await this.#rpc(token, "daemon.restart", signal)
-      if (!previous?.restarting || !previous.daemonInstanceId) {
-        throw new Error("Daemon did not confirm restart")
+      const owner = this.#readLock() ?? this.#managed
+      if (
+        !this.#managedLocal(owner) ||
+        (this.#managed && !sameOwner(this.#managed, owner))
+      )
+        throw new DaemonLauncherError(
+          "unowned",
+          "Restart the standalone daemon from its terminal.",
+        )
+      if (this.#helpers.processIdentity(owner) !== "stale") {
+        await this.#shutdown(owner, "restart", signal)
+        previousId = owner.daemonInstanceId
       }
-      previousId = previous.daemonInstanceId
-    } else {
-      const existing = await this.#health(token, signal)
-      signal.throwIfAborted()
-      if (existing)
-        return { url: this.url, token, ...existing, reattached: true }
-      this.#transition("spawning")
-      this.#startingChild = this.#spawnDetached()
-      spawnedPid = this.#startingChild.pid
+      this.#managed = undefined
+      deadline = Date.now() + BOOT_TIMEOUT_MS
     }
-
-    const deadline = Date.now() + BOOT_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      await delay(POLL_INTERVAL_MS, undefined, { signal })
-      token = this.#token()
-      const health = await this.#health(token, signal)
+    for (;;) {
+      const token = this.#token()
+      const probe = await this.#probe(token, signal)
       signal.throwIfAborted()
-      if (health && health.daemonInstanceId !== previousId) {
+      if (probe.kind === "absent" || probe.kind === "stale_lock") {
+        if (!this.#startingChild) {
+          this.#managed = undefined
+          this.#transition("spawning")
+          this.#startingChild = this.#spawnDetached()
+          deadline = Date.now() + BOOT_TIMEOUT_MS
+        } else if (
+          this.#startingChild.exitCode !== null ||
+          this.#startingChild.signalCode !== null
+        ) {
+          throw new DaemonLauncherError(
+            "startup_failed",
+            "Daemon exited during startup. Check daemon.log and retry.",
+          )
+        }
+      } else if (probe.kind === "auth_failed") {
+        throw new DaemonLauncherError(
+          "auth_failed",
+          "Daemon authentication failed. Verify daemon.token and retry.",
+        )
+      } else if (
+        "health" in probe &&
+        probe.health.daemonInstanceId !== previousId
+      ) {
+        const { owner, health } = probe
+        const managed = this.#managedLocal(owner) ? owner : undefined
+        if (probe.kind === "version_mismatch") {
+          if (
+            !managed ||
+            this.#startingChild ||
+            health.protocolVersion !== this.#helpers.DAEMON_PROTOCOL_VERSION ||
+            typeof health.restartSafe !== "boolean"
+          )
+            throw new DaemonLauncherError(
+              "version_mismatch",
+              "Daemon version mismatch. Finish running tasks and restart the previous daemon.",
+              !!managed,
+            )
+          // Shutdown re-checks the workload atomically with the admission barrier.
+          if (
+            !previousId &&
+            health.restartSafe &&
+            (await this.#shutdown(managed, "upgrade", signal))
+          ) {
+            previousId = managed.daemonInstanceId
+            this.#managed = undefined
+            deadline = Date.now() + BOOT_TIMEOUT_MS
+            continue
+          }
+        }
+        this.#managed = managed
         return {
           url: this.url,
           token,
-          ...health,
-          reattached: mode === "probing" && health.pid !== spawnedPid,
+          pid: health.pid,
+          daemonInstanceId: health.daemonInstanceId,
+          buildFingerprint: health.buildFingerprint,
+          reattached: health.pid !== this.#startingChild?.pid,
+          updatePending: probe.kind === "version_mismatch",
         }
       }
+      if (Date.now() >= deadline) {
+        const managed = "owner" in probe && this.#managedLocal(probe.owner)
+        throw new DaemonLauncherError(
+          probe.kind === "busy_timeout" ? "busy_timeout" : "starting",
+          "Daemon is not responding. Check daemon.log, retry or force restart.",
+          managed,
+        )
+      }
+      await delay(POLL_INTERVAL_MS, undefined, { signal })
     }
-    throw new Error("Timed out waiting for a new healthy daemon")
   }
 
   stopDaemon(): Promise<void> {
@@ -446,7 +643,13 @@ export class DaemonLauncher {
     await this.#attaching?.catch(() => undefined)
     this.#transition("stopping")
     try {
-      await this.#stopVerified()
+      if (this.#managed && sameOwner(this.#readLock(), this.#managed)) {
+        const owner = this.#managed
+        await this.#shutdown(owner, "quit")
+        if (this.#readState()?.daemonInstanceId === owner.daemonInstanceId)
+          rmSync(statePath(this.#opts.homeDir), { force: true })
+      }
+      this.#managed = undefined
       this.#transition("idle")
     } catch (error) {
       this.#transition("failed")
@@ -456,69 +659,111 @@ export class DaemonLauncher {
     }
   }
 
-  async #stopVerified(): Promise<void> {
-    const state = this.#readState()
-    if (
-      !this.#managedBuild ||
-      state?.url !== this.url ||
-      state.port !== this.#opts.port ||
-      state.pid === process.pid ||
-      !state.daemonInstanceId ||
-      !["127.0.0.1", "localhost", "[::1]"].includes(this.#opts.host)
-    )
-      return
-
-    const token = this.#token()
-    const ownsLock = () => {
+  async #shutdown(
+    owner: DaemonOwner,
+    reason: "restart" | "upgrade" | "quit",
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const identity = () => {
+      const lock = this.#readLock()
+      if (!this.#managedLocal(lock) || !sameOwner(lock, owner))
+        return "released"
+      return this.#helpers.processIdentity(owner)
+    }
+    const released = async (deadline: number) => {
+      while (sameOwner(this.#readLock(), owner)) {
+        if (Date.now() >= deadline) return identity() === "stale"
+        await delay(POLL_INTERVAL_MS, undefined, { signal })
+      }
+      return true
+    }
+    const signalOwner = (sig: NodeJS.Signals) => {
+      const state = identity()
+      if (state === "released" || state === "stale") return
+      if (state !== "verified" || !sameOwner(this.#readLock(), owner))
+        throw new DaemonLauncherError(
+          "unowned",
+          "Cannot verify daemon process. Stop it manually and retry.",
+        )
       try {
-        const lock = JSON.parse(
-          readFileSync(path.join(this.#opts.homeDir, "daemon.lock"), "utf8"),
-        )
-        return (
-          lock.pid === state.pid &&
-          lock.daemonInstanceId === state.daemonInstanceId
-        )
-      } catch {
-        return false
+        process.kill(owner.pid, sig)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
       }
     }
-    const sameOwner = async () => {
-      const live = await this.#health(token)
-      return (
-        live?.daemonInstanceId === state.daemonInstanceId &&
-        live.pid === state.pid &&
-        live.buildFingerprint === this.#managedBuild &&
-        ownsLock()
+    const initial = identity()
+    if (initial === "released" || initial === "stale") return true
+    const token = this.#token()
+    if (!token)
+      throw new DaemonLauncherError("auth_failed", "Daemon token missing")
+    // Reserve 10s TERM + 2s KILL and a scheduling margin under the quit watchdog.
+    const quitDeadline = Date.now() + 7_000
+    const rpcSignal = reason === "quit" ? AbortSignal.timeout(7_000) : signal
+    let reply:
+      | (Partial<DaemonIdentity> & {
+          busy?: boolean
+          stopping?: boolean
+          ok?: boolean
+        })
+      | undefined
+    try {
+      reply = await this.#rpc(token, "daemon.shutdown", rpcSignal, {
+        force: reason !== "upgrade",
+        daemonInstanceId: owner.daemonInstanceId,
+      })
+      if (!reply)
+        throw new DaemonLauncherError(
+          "unowned",
+          "Daemon did not acknowledge shutdown. Verify its version and retry.",
+        )
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (error instanceof DaemonLauncherError) throw error
+      if (reason === "upgrade")
+        throw new DaemonLauncherError(
+          "busy_timeout",
+          "Daemon upgrade timed out. Retry or restart manually.",
+          true,
+        )
+    }
+    if (reply?.busy && reason === "upgrade") return false
+    if (
+      reply &&
+      !(
+        reply.stopping &&
+        reply.ok &&
+        reply.pid === owner.pid &&
+        reply.daemonInstanceId === owner.daemonInstanceId
       )
-    }
-    if (!(await sameOwner())) return
-    try {
-      process.kill(state.pid, "SIGTERM")
-    } catch {
-      return
-    }
-    const deadline = Date.now() + STOP_GRACE_MS
-    while (Date.now() < deadline) {
-      await delay(POLL_INTERVAL_MS)
-      if (!ownsLock()) {
-        if (this.#readState()?.daemonInstanceId === state.daemonInstanceId) {
-          rmSync(statePath(this.#opts.homeDir), { force: true })
-        }
-        return
-      }
-    }
-    if (!(await sameOwner())) return
-    try {
-      process.kill(state.pid, "SIGKILL")
-    } catch {
-      // Already gone.
-    }
+    )
+      throw new DaemonLauncherError(
+        "unowned",
+        "Shutdown was refused. Verify the daemon owner and retry.",
+      )
+    if (
+      reply &&
+      (await released(
+        reason === "quit" ? quitDeadline : Date.now() + STOP_GRACE_MS,
+      ))
+    )
+      return true
+    signalOwner("SIGTERM")
+    if (await released(Date.now() + STOP_GRACE_MS)) return true
+    signalOwner("SIGKILL")
+    if (await released(Date.now() + BOOT_CHILD_GRACE_MS)) return true
+    throw new DaemonLauncherError(
+      "busy_timeout",
+      "Daemon did not stop. Check daemon.log and retry.",
+      true,
+    )
   }
 
   #spawnDetached(): ChildProcess {
     const entry = this.#opts.daemonEntry ?? resolveDaemonEntry()
     const args = [
       entry,
+      "--owner",
+      "desktop-managed",
       "--home",
       this.#opts.homeDir,
       "--host",
@@ -531,24 +776,27 @@ export class DaemonLauncher {
     if (this.#opts.profilesDir !== undefined) {
       args.push("--profiles-dir", this.#opts.profilesDir)
     }
-    let logFd: number | null = null
-    try {
-      logFd = openSync(path.join(this.#opts.homeDir, "daemon.log"), "a")
-    } catch {
-      logFd = null
-    }
+    const file = path.join(this.#opts.homeDir, "daemon.log")
+    rotateDaemonLog(file)
+    const logFd = openSync(file, "a", 0o600)
     try {
       const child = spawn(process.execPath, args, {
         detached: true,
-        stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+        stdio: ["ignore", logFd, logFd],
         env: buildDaemonEnv(process.env),
+      })
+      child.once("error", () => {
+        this.#boot?.abort(
+          new DaemonLauncherError(
+            "startup_failed",
+            "Unable to launch daemon. Verify the application installation.",
+          ),
+        )
       })
       child.unref()
       return child
     } finally {
-      if (logFd !== null) {
-        closeSync(logFd)
-      }
+      closeSync(logFd)
     }
   }
 

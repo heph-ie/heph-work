@@ -50,7 +50,20 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
       { id: "other", name: "Research", rootPath: "/research" },
     ],
     agents: [
-      { id: "agent", workspaceId: "project", name: "Casey" },
+      {
+        id: "engine:claude-code",
+        kind: "engine",
+        name: "Claude Code",
+        providerId: "claude-code",
+      },
+      {
+        id: "engine-project-claude-code.ask",
+        kind: "engine",
+        name: "Claude Code",
+        providerId: "claude-code",
+        workspaceId: "project",
+      },
+      { id: "agent", kind: "role", workspaceId: "project", name: "Casey" },
       {
         id: "retired",
         workspaceId: "other",
@@ -62,6 +75,7 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
     ],
   }
   const responses: Record<string, unknown> = {
+    "acp.probePresets": [],
     "todos.list": rows,
     "todos.listNotes": [],
     "todos.create": task,
@@ -78,6 +92,13 @@ async function fixture(rows: WorkTodo[] = [task], locale = "en") {
   const actions = new Map<string, (payload: unknown) => unknown>()
   await register({
     ui: {
+      agentAvatar: (agent: { kind: string; providerId: string }) => (
+        <span
+          aria-hidden
+          data-avatar-kind={agent.kind}
+          data-provider={agent.providerId}
+        />
+      ),
       register<K extends keyof typeof slots>(
         key: K,
         value: (typeof slots)[K][number],
@@ -794,3 +815,56 @@ it.each(["resolve", "reject"] as const)(
     expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull()
   },
 )
+
+it("assigns a task to an engine directly from the editor or detail dialog", async () => {
+  const { call, responses } = await fixture()
+  responses["acp.probePresets"] = [
+    { id: "claude-code", label: "Claude Code", available: true },
+  ]
+  responses["agent.ensureEngine"] = { id: "engine:claude-code" }
+  const choose = async () => {
+    fireEvent.click(screen.getByRole("combobox", { name: "Assignee" }))
+    const engine = await screen.findByRole("option", { name: "Claude Code" })
+    expect(
+      engine.querySelector(
+        '[data-avatar-kind="engine"][data-provider="claude-code"]',
+      ),
+    ).toBeTruthy()
+    expect(
+      screen
+        .getByRole("option", { name: "Casey" })
+        .querySelector('[data-avatar-kind="role"]'),
+    ).toBeTruthy()
+    fireEvent.click(engine)
+  }
+  fireEvent.click(screen.getByText(task.title))
+  await choose()
+  const assignment = {
+    assigneeKind: "agent",
+    agentProfileId: "engine:claude-code",
+  }
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("todos.update", {
+      id: task.id,
+      patch: assignment,
+    }),
+  )
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Edit" }),
+  )
+  await choose()
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }),
+  )
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("todos.update", {
+      id: task.id,
+      patch: expect.objectContaining({ ...assignment, title: task.title }),
+    }),
+  )
+  expect(
+    call.mock.calls.filter(([method]) => method === "agent.ensureEngine"),
+  ).toEqual(
+    Array(2).fill(["agent.ensureEngine", { providerId: "claude-code" }]),
+  )
+})

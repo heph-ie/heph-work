@@ -6,6 +6,13 @@ export {
   type LaneConcurrency,
 } from "./effect-worker.js"
 export {
+  compactHistoricalTurns,
+  compactTurn,
+  pruneDomainEvents,
+  pruneOutboxEffects,
+  streamFragment,
+} from "./maintenance.js"
+export {
   type CommitResult,
   type EffectHandler,
   type EffectRequest,

@@ -3,6 +3,10 @@ import type {
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
 import {
+  executionAgentChoices,
+  probeEngines,
+} from "@heph/plugin-sdk/react-slot"
+import {
   type Automation,
   type AutomationIsolation,
   projectAcpOptions,
@@ -17,6 +21,7 @@ import {
   isImeCompositionKey,
   SegmentedControl,
   Select,
+  type SelectOption,
   Switch,
   Textarea,
   useAsyncResource,
@@ -166,11 +171,13 @@ export function Editor({
       snapshot.workspaces[0]?.id ||
       "",
   )
-  const agents = snapshot.agents.filter(
-    (a) => (!a.workspaceId || a.workspaceId === workspaceId) && !a.archivedAt,
-  )
+  const engines = useAsyncResource(() => probeEngines(ctx), { key: ctx })
+  const choices = executionAgentChoices(ctx, workspaceId, engines.data)
+  const { agents } = choices
   const [agent, setAgent] = useState(item?.agentProfileId)
-  const agentProfileId = agent ?? agents[0]?.id
+  // Avoid probing the first role and silently replacing it when CLIs load.
+  const discovering = engines.status === "idle" || engines.status === "loading"
+  const agentProfileId = agent ?? (discovering ? undefined : agents[0]?.id)
   const [isolation, setIsolation] = useState<AutomationIsolation>(
     item?.isolation ?? "worktree",
   )
@@ -241,10 +248,9 @@ export function Editor({
   )
 
   async function submit() {
-    if (!valid || busy) return
+    if (!valid || busy || !agentProfileId) return
     const empty = item ? null : undefined
-    const patch = {
-      agentProfileId,
+    const fields = {
       model: (runThread && model) || empty,
       configOptions: runThread && Object.keys(config).length ? config : empty,
       isolation,
@@ -257,6 +263,10 @@ export function Editor({
       precheckCmd: precheck.trim() || empty,
     }
     const changed = await run("save", async () => {
+      const patch = {
+        ...fields,
+        agentProfileId: await choices.resolve(agentProfileId),
+      }
       if (item) await ctx.rpc.call("automations.update", { id: item.id, patch })
       else
         await ctx.rpc.call("automations.create", {
@@ -373,7 +383,7 @@ export function Editor({
                 variant="subtle"
                 value={agentProfileId ?? ""}
                 placeholder={t("Choose agent", "选择智能体")}
-                options={agents.map((a) => ({ value: a.id, label: a.name }))}
+                options={choices.options as SelectOption[]}
                 onChange={changeAgent}
               />
               <span>{t("⌘↵ to save", "⌘↵ 保存")}</span>

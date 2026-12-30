@@ -375,6 +375,52 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("@core/channel-bus routing & quoted history", () => {
+  it("delegates @Claude Code via the Lead even alongside a shorter Claude role", async () => {
+    const rig = await makeRig({
+      members: [{ name: "Lead", lead: true }, { name: "Claude" }],
+    })
+    const { store, channel, thread } = rig
+    const acp = makeFakeAcp(store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(store))
+    const target = {
+      kind: "engine" as const,
+      providerId: "claude-code",
+      label: "Claude Code",
+    }
+    const result = await engine.postHumanMessage({
+      threadId: thread.id,
+      body: "让 @Claude Code 对代码进行详细的分析",
+      delegationTargets: [target],
+    })
+    expect(result.dispatchedTurns.map((t) => t.agentProfileId)).toEqual([
+      channel.leadAgentId,
+    ])
+    expect(store.messages.get(result.messageId)?.delegationTargets).toEqual([
+      target,
+    ])
+    expect(acp.prompts[0].text).toContain(
+      'delegate_task {"targetEngine":"claude-code"}',
+    )
+    expect(acp.prompts[0].text).not.toContain(rig.agents.Claude.id)
+    const task = await engine.delegateTask({
+      parentThreadId: thread.id,
+      parentAgentProfileId: channel.leadAgentId,
+      targetEngine: target.providerId,
+      task: "Review",
+      mode: "wait",
+    })
+    expect(store.agents.get(task.targetAgentProfileId)).toMatchObject({
+      kind: "engine",
+      name: target.label,
+      providerId: target.providerId,
+      workspaceId: thread.workspaceId,
+      permissionPolicy: "ask",
+    })
+    expect(store.channels.get(channel.id)?.leadAgentId).toBe(
+      channel.leadAgentId,
+    )
+  })
+
   it.each(["dm", "channel"] as const)(
     "routes queued global and engine targets outside quoted %s history without adding members",
     async (kind) => {
@@ -2672,3 +2718,98 @@ it("keeps queued follow-ups when a held turn settles after shutdown", async () =
     status: "paused",
   })
 })
+
+it("stages ACP chunks before gates, plugin tools and settlement without losing rolled-back text", async () => {
+  const rig = await makeRig({})
+  const { store, thread } = rig
+  const acp = makeFakeAcp(store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(store))
+  const send = acp.sendPrompt
+  const events: string[] = []
+  store.events.subscribe(({ type }) => {
+    if (["turn_event.appended", "gate.raised", "turn.completed"].includes(type))
+      events.push(type)
+  })
+  acp.sendPrompt = async (handle, opts) => {
+    const turnId = opts.turnId
+    if (!turnId) throw new Error("missing turn")
+    const emit = (text: string) =>
+      opts.onEvent?.({ kind: "text_delta", payload: { text } })
+    emit("a")
+    emit("b")
+    const tool = () =>
+      store.turnEvents.append({ turnId, kind: "tool_call", payload: {} })
+    expect(() =>
+      store.orchestrator.transaction(() => {
+        tool()
+        throw new Error("rollback")
+      }),
+    ).toThrow("rollback")
+    expect(store.turnEvents.listByTurn(turnId)).toHaveLength(0)
+    const gate = store.gates.raise({
+      threadId: thread.id,
+      workspaceId: thread.workspaceId,
+      turnId,
+      kind: "permission",
+      title: "Proceed?",
+      payload: {},
+    })
+    expect(store.turnEvents.listByTurn(turnId)[0].payload).toEqual({
+      text: "ab",
+    })
+    store.gates.cancel(gate.id)
+    emit("c")
+    tool()
+    emit("d")
+    return send(handle, opts)
+  }
+  const result = await engine.postHumanMessage({
+    threadId: thread.id,
+    body: "go",
+  })
+  expect(events).toEqual([
+    "turn_event.appended",
+    "gate.raised",
+    "turn_event.appended",
+    "turn_event.appended",
+    "turn_event.appended",
+    "turn.completed",
+  ])
+  const rows = store.turnEvents.listByTurn(result.dispatchedTurns[0].id)
+  expect(rows.map(({ payload }) => payload)).toEqual([
+    { text: "abc" },
+    {},
+    { text: "d" },
+  ])
+  engine.dispose()
+})
+
+it.each(["stop", "fail", "dispose"])(
+  "persists a pending ACP fragment before %s",
+  async (action) => {
+    const rig = await makeRig()
+    const { store, thread } = rig
+    const acp = makeFakeAcp(store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(store))
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<never>()
+    acp.sendPrompt = async (_, opts) => {
+      opts.onEvent?.({ kind: "thinking", payload: { text: "pending" } })
+      started.resolve()
+      return finish.promise
+    }
+    const post = engine.postHumanMessage({ threadId: thread.id, body: "go" })
+    await started.promise
+    const [turn] = store.turns.listByThread(thread.id)
+    const rows = () => store.turnEvents.listByTurn(turn.id)
+    expect(rows()).toHaveLength(0)
+    if (action === "stop") await engine.stopThread(thread.id)
+    if (action === "dispose") engine.dispose()
+    if (action !== "fail") expect(rows()).toHaveLength(1)
+    finish.reject(new Error("prompt interrupted"))
+    await expect(post).rejects.toThrow("prompt interrupted")
+    expect(rows()[0]?.payload).toEqual({ text: "pending" })
+    if (action === "fail") expect(rows()[1]?.kind).toBe("error")
+    engine.dispose()
+  },
+)

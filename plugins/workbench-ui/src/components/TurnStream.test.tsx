@@ -53,6 +53,7 @@ function setup(kind: "channel" | "dm" = "channel") {
   stores.agent.set(() =>
     ["Ada", "Bo"].map((name) => ({
       id: name,
+      kind: "role",
       name,
       providerId: "codex",
       createdAt,
@@ -114,6 +115,37 @@ afterEach(() => {
   cleanup()
   localStorage.clear()
   vi.restoreAllMocks()
+})
+
+it("renders whole engine labels and resolves explicit role mentions by ID before names", () => {
+  const { stores, show } = setup()
+  stores.agent.set((agents) => [
+    ...agents,
+    { ...agents[0], id: "short", name: "claude" },
+    { ...agents[0], id: "collision", name: "Claude Code" },
+    { ...agents[0], id: "reviewer", name: "Code Reviewer" },
+  ])
+  stores.message.set(() => [
+    {
+      ...message(
+        1,
+        "human",
+        "让 @claude code 对代码进行详细的分析 @Ada @Code Reviewer",
+      ),
+      delegationTargets: [
+        { kind: "engine", providerId: "claude-code", label: "Claude Code" },
+        { kind: "agent", agentProfileId: "Bo", label: "Ada" },
+      ],
+    },
+  ])
+  show()
+  const row = screen.getByTestId("human-msg-m1")
+  const chip = row.querySelector('[data-mention-kind="engine"]')
+  expect(chip?.querySelector("svg title")?.textContent).toBe("Claude Code")
+  expect(chip?.lastChild?.textContent).toBe("Claude Code")
+  expect(chip?.querySelector("img")).toBeNull()
+  expect(within(row).getByAltText("Bo")).toBeTruthy()
+  expect(within(row).getByAltText("Code Reviewer")).toBeTruthy()
 })
 
 it.each(["channel", "dm"] as const)(
@@ -417,30 +449,28 @@ function started(sequence: number, taskId: string): Message {
   }
 }
 
-it("labels bare engines from the system delegation notice even after detachment", () => {
+it("labels detached engines from the profile even without the parent notice", () => {
   const { stores, show } = setup()
-  const engine = "engine-ws-Y29kZXg.ask"
-  const notice: Message = {
-    ...message(1, "system", "Delegated"),
-    threadId: "former-parent",
-    notice: {
-      kind: "delegation_started",
-      taskId: "review",
-      childThreadId: "parent",
-      title: "Review",
-      targetAgentProfileId: engine,
-      targetAgentName: "codex",
-      isolation: "shared",
+  const engine = "engine-ws-codex.ask"
+  stores.agent.set((roles) => [
+    ...roles,
+    {
+      id: engine,
+      kind: "engine",
+      name: "Codex",
+      providerId: "codex",
+      workspaceId: "ws",
+      permissionPolicy: "ask",
+      createdAt,
     },
-  }
-  stores.message.set(() => [notice])
+  ])
   stores.turn.set(() => [
     { ...turn, agentProfileId: engine, status: "running" },
   ])
   show()
   const article = screen.getByRole("article", { name: /Codex/ })
   expect(article.querySelector("svg title")?.textContent).toBe("Codex")
-  expect(stores.agent.getSnapshot().map((a) => a.id)).toEqual(["Ada", "Bo"])
+  expect(article.querySelector('[data-avatar-kind="engine"]')).toBeTruthy()
 })
 
 function stack(parentTurnId?: string) {

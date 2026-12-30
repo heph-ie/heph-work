@@ -18,7 +18,7 @@ import {
   ChannelBusService,
   type ChannelWorktreeHost,
 } from "./channel-service.js"
-import { RUNNING_TASK_NEXT } from "./collab-mcp.js"
+import { collabPolicy, RUNNING_TASK_NEXT } from "./collab-mcp.js"
 import { DelegateLaunchLimiter } from "./delegate-limiter.js"
 import { recoverStaleDelegations } from "./delegation-reactors.js"
 import { PermissionEscalationError } from "./permission-ceiling.js"
@@ -731,14 +731,20 @@ describe("Single-Lead routing & delegation engine", () => {
         body: "turn-one-lead",
       })
       // Switch to worker1 (sees delta 1..2 + msg 3, replies msg 4).
-      const sw1 = engine.switchThreadAgent(rig.thread.id, rig.agents.worker1.id)
+      const sw1 = await engine.switchThreadAgent({
+        threadId: rig.thread.id,
+        agentProfileId: rig.agents.worker1.id,
+      })
       expect(sw1.handoff?.strategy).toBe("full_summary")
       await engine.postHumanMessage({
         threadId: rig.thread.id,
         body: "turn-two-worker1",
       })
       // Switch back to lead (lastSeenSequence is 2 -> delta covers 3..4 only).
-      const sw2 = engine.switchThreadAgent(rig.thread.id, rig.agents.lead.id)
+      const sw2 = await engine.switchThreadAgent({
+        threadId: rig.thread.id,
+        agentProfileId: rig.agents.lead.id,
+      })
       expect(sw2.handoff?.strategy).toBe("provider_switch_delta")
       expect(sw2.handoff?.coveredFromSeq).toBe(3)
       expect(sw2.handoff?.coveredToSeq).toBe(4)
@@ -1312,6 +1318,10 @@ const presets = [
     available: true,
     enabled: true,
     command: "/private/codex",
+    permissionPolicy: "full_access",
+    defaultModel: "small",
+    defaultConfigOptions: { effort: "low" },
+    hostToolsPolicy: "agent",
   },
   { id: "disabled", label: "Disabled", available: true, enabled: false },
   { id: "missing", label: "Missing", available: false, enabled: true },
@@ -1345,6 +1355,176 @@ async function bareEngineRig() {
 }
 
 describe("agent identity and launch admission", () => {
+  it("discovers enabled engines and guides a Lead with no custom roles", async () => {
+    const { store, collab } = await bareEngineRig()
+    const { id: workspaceId } = store.workspaces.create({
+      name: "CLI",
+      rootPath: tmpDir("heph-cli-"),
+    })
+    const lead = store.agents.ensureEngine({ providerId: "codex" })
+    const { id: channelId } = store.channels.create({
+      workspaceId,
+      kind: "dm",
+      name: "CLI",
+      leadAgentId: lead.id,
+      memberAgentIds: [lead.id],
+    })
+    const { id: threadId } = store.threads.create({ workspaceId, channelId })
+    const agentProfileId = lead.id
+    await expect(
+      collab.invokeTool("list_team_agents", { threadId, agentProfileId }, {}),
+    ).resolves.toEqual({
+      engines: [
+        {
+          id: "codex",
+          label: "Codex",
+          defaultModel: "small",
+          permissionPolicy: "full_access",
+        },
+      ],
+      agents: [],
+    })
+    const { instructions } = collabPolicy(
+      { store },
+      {
+        workspaceId,
+        channelId,
+        agentProfileId,
+        isSubagent: false,
+        permissionPolicy: lead.permissionPolicy,
+      },
+      true,
+    )
+    for (const term of [
+      "Use delegate_task",
+      "instead of native subagents",
+      "targetEngine",
+      "targetAgentProfileId",
+      'targetAgent: "self"',
+    ])
+      expect(instructions).toContain(term)
+  })
+
+  it("validates canonical engine switches and rejects scoped delegation identities", async () => {
+    const { ctx, store, thread, workspaceId } = await bareEngineRig()
+    const switchTo = (agentProfileId: string) =>
+      ctx.rpc.dispatch("thread.switchAgent", {
+        threadId: thread.id,
+        agentProfileId,
+      })
+    const canonical = store.agents.ensureEngine({ providerId: "codex" })
+    const scoped = store.agents.ensureEngine({
+      providerId: "codex",
+      workspaceId,
+    })
+    const disabled = store.agents.ensureEngine({ providerId: "disabled" })
+    await expect(switchTo(scoped.id)).rejects.toThrow(/Engine identities/)
+    await expect(switchTo(disabled.id)).rejects.toThrow(/disabled/)
+    await expect(switchTo(canonical.id)).resolves.toMatchObject({
+      thread: { activeAgentProfileId: "engine:codex" },
+      agent: { id: "engine:codex", defaultModel: "small" },
+    })
+  })
+
+  it("switches directly to an engine, then an external role without redirecting siblings", async () => {
+    const { ctx, store, workspaceId, thread, channel, engine, acp } =
+      await bareEngineRig()
+    const threadId = thread.id
+    const switchEngine = () =>
+      ctx.rpc.dispatch("thread.switchAgent", { threadId, providerId: "codex" })
+    const result = await switchEngine()
+    expect(result).toMatchObject({
+      thread: { activeAgentProfileId: "engine:codex" },
+      channel: {
+        leadAgentId: "engine:codex",
+        memberAgentIds: expect.arrayContaining(["engine:codex"]),
+      },
+      agent: {
+        kind: "engine",
+        name: "Codex",
+        workspaceId: null,
+        defaultModel: "small",
+        defaultConfigOptions: { effort: "low" },
+        hostToolsPolicy: "agent",
+        permissionPolicy: "full_access",
+      },
+    })
+    await switchEngine()
+    expect(store.channels.get(channel.id)?.memberAgentIds).toHaveLength(
+      channel.memberAgentIds.length + 1,
+    )
+    const sibling = store.threads.create({ workspaceId, channelId: channel.id })
+    const role = store.agents.create({
+      name: "Code Reviewer",
+      providerId: "mock",
+      permissionPolicy: "readonly",
+    })
+    expect(
+      await ctx.rpc.dispatch("thread.switchAgent", {
+        threadId,
+        agentProfileId: role.id,
+      }),
+    ).toMatchObject({
+      thread: { activeAgentProfileId: role.id },
+      channel: {
+        leadAgentId: "engine:codex",
+        memberAgentIds: expect.arrayContaining([role.id]),
+      },
+      agent: { kind: "role", name: role.name },
+    })
+    await engine.postHumanMessage({ threadId, body: "review" })
+    await engine.postHumanMessage({ threadId: sibling.id, body: "implement" })
+    expect(acp.started).toEqual([role.name, "Codex"])
+  })
+
+  it("rolls back engine creation and DM promotion together on failed activation", async () => {
+    const { ctx, store, workspaceId, agents } = await bareEngineRig()
+    const dm = store.channels.create({
+      workspaceId,
+      kind: "dm",
+      name: "Private",
+      leadAgentId: agents.lead.id,
+      memberAgentIds: [agents.lead.id],
+    })
+    const thread = store.threads.create({ workspaceId, channelId: dm.id })
+    const switchEngine = () =>
+      ctx.rpc.dispatch("thread.switchAgent", {
+        threadId: thread.id,
+        providerId: "codex",
+      })
+    vi.spyOn(store.threads, "setActiveAgent").mockImplementationOnce(() => {
+      throw new Error("activation failed")
+    })
+    await expect(switchEngine()).rejects.toThrow("activation failed")
+    expect(store.channels.get(dm.id)).toEqual(dm)
+    expect(store.agents.get("engine:codex")).toBeUndefined()
+    expect(await switchEngine()).toMatchObject({
+      channel: { kind: "channel", leadAgentId: "engine:codex" },
+      thread: { activeAgentProfileId: "engine:codex" },
+    })
+  })
+
+  it("rejects unavailable and ambiguous switches before changing membership", async () => {
+    const { ctx, thread, store, channel } = await bareEngineRig()
+    const before = store.channels.get(channel.id)
+    for (const target of [
+      {},
+      { providerId: "disabled" },
+      { providerId: "missing" },
+      { providerId: "codex", agentProfileId: channel.leadAgentId },
+    ]) {
+      await expect(
+        ctx.rpc.dispatch("thread.switchAgent", {
+          threadId: thread.id,
+          ...target,
+        }),
+      ).rejects.toThrow()
+    }
+    expect(store.channels.get(channel.id)).toEqual(before)
+    expect(store.threads.get(thread.id)).toEqual(thread)
+    expect(store.agents.get("engine:codex")).toBeUndefined()
+  })
+
   it.each(["unknown", "disabled", "missing"])(
     "rejects %s engines before creating any identity or child",
     async (targetEngine) => {
@@ -1438,9 +1618,9 @@ describe("agent identity and launch admission", () => {
 
   it("inspects a verified bare engine caller without enumerating hidden agents", async () => {
     const { engine, acp, collab, input } = await bareEngineRig()
-    acp.hold("codex")
+    acp.hold("Codex")
     const task = await engine.delegateTask(input)
-    await waitUntil(() => acp.started.includes("codex"))
+    await waitUntil(() => acp.started.includes("Codex"))
     try {
       const self = {
         threadId: task.childThreadId,
@@ -1464,7 +1644,7 @@ describe("agent identity and launch admission", () => {
         }),
       ).rejects.toThrow(/unavailable/i)
     } finally {
-      acp.release("codex")
+      acp.release("Codex")
       await waitUntil(() => !engine.isThreadBusy(task.childThreadId))
     }
   })
@@ -2003,7 +2183,15 @@ describe("Agent library and managed delegation", () => {
     })
     expect(task.status).toBe("completed")
     expect(task.targetAgentProfileId).not.toContain(":")
-    expect(store.agents.listByWorkspace(workspaceId)).toHaveLength(size)
+    expect(store.agents.listByWorkspace(workspaceId)).toHaveLength(size + 1)
+    expect(store.agents.get(task.targetAgentProfileId)).toMatchObject({
+      kind: "engine",
+      name: "Codex",
+      defaultModel: "small",
+      defaultConfigOptions: { effort: "low" },
+      permissionPolicy: "readonly",
+      hostToolsPolicy: "agent",
+    })
     expect(store.agents.get(task.targetAgentProfileId)?.providerId).toBe(
       "codex",
     )

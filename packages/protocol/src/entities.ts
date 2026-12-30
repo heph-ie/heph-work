@@ -56,7 +56,8 @@ export type AgentAvatar = z.infer<typeof AgentAvatarSchema>
 
 export const AgentProfileSchema = z.object({
   id: z.string().min(1),
-  workspaceId: z.string().min(1).optional(),
+  kind: z.enum(["engine", "role"]).default("role"),
+  workspaceId: z.string().min(1).nullish(),
   defaultModel: ExecutionConfigSchema.shape.model,
   defaultConfigOptions: ExecutionConfigSchema.shape.configOptions,
   name: z.string().min(1),
@@ -72,6 +73,10 @@ export const AgentProfileSchema = z.object({
 })
 export type AgentProfile = z.infer<typeof AgentProfileSchema>
 
+export function isEngineAgent(agent?: Pick<AgentProfile, "kind">): boolean {
+  return agent?.kind === "engine"
+}
+
 export function isAgentAvailable(
   agent: AgentProfile | undefined,
   workspaceId: string,
@@ -79,16 +84,18 @@ export function isAgentAvailable(
   return (
     agent !== undefined &&
     agent.archivedAt === undefined &&
-    (agent.workspaceId === undefined || agent.workspaceId === workspaceId)
+    (agent.workspaceId == null || agent.workspaceId === workspaceId)
   )
 }
 
 export const AgentCreateSchema = AgentProfileSchema.omit({
+  kind: true,
   id: true,
   createdAt: true,
   updatedAt: true,
   archivedAt: true,
 }).extend({
+  workspaceId: z.string().min(1).optional(),
   name: z.string().trim().min(1),
   providerId: z.string().trim().min(1),
   permissionPolicy: PermissionPolicySchema.optional(),
@@ -97,6 +104,33 @@ export const AgentCreateSchema = AgentProfileSchema.omit({
 export const AgentPatchSchema = AgentCreateSchema.omit({
   workspaceId: true,
 }).partial()
+
+const engineNames = new Map([
+  ["claude-code", "Claude Code"],
+  ["codex", "Codex"],
+  ["opencode", "OpenCode"],
+  ["pi", "Pi"],
+  ["antigravity", "Antigravity"],
+])
+
+export function engineLabel({ id, label }: { id: string; label?: string }) {
+  return engineNames.get(id) ?? (label?.trim() || id)
+}
+
+export const EngineDefaultsSchema = AgentCreateSchema.pick({
+  defaultModel: true,
+  defaultConfigOptions: true,
+  permissionPolicy: true,
+  hostToolsPolicy: true,
+})
+
+// Project only selection and execution metadata from a runtime probe.
+export const EngineProbeSchema = EngineDefaultsSchema.extend({
+  id: z.string().trim().min(1).max(256),
+  label: z.string().trim().min(1),
+  available: z.boolean(),
+  enabled: z.boolean().optional(),
+})
 
 export const ThreadOriginSchema = z.object({
   kind: z.enum(["human", "automation", "todo", "import"]),

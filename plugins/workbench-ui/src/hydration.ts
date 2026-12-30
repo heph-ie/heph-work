@@ -13,6 +13,7 @@ import type {
   ThreadRuntimeHold,
   Turn,
   TurnEvent,
+  TurnEventSummary,
   Workspace,
   Worktree,
 } from "@heph/protocol"
@@ -32,6 +33,7 @@ interface Snapshot {
   activeHolds?: ThreadRuntimeHold[]
   turns: Turn[]
   turnEvents: TurnEvent[]
+  turnEventSummaries?: TurnEventSummary[]
   artifacts: ArtifactRef[]
   gates: DecisionGate[]
   worktrees: Worktree[]
@@ -68,6 +70,7 @@ export async function hydrateStores(
     if (!current()) return
     // Minimal RPC fixtures return [] or undefined for unimplemented methods.
     if (snapshot === undefined || Array.isArray(snapshot)) {
+      stores.turnHistory.reset()
       await hydrateLegacy(client, stores, current)
       if (current())
         await hydrateActivity(
@@ -105,8 +108,10 @@ export async function hydrateStores(
     stores.contextHandoff.set(() => Object.freeze(snapshot.contextHandoffs))
 
     seq = snapshot.snapshotSeq
-    if (client.acceptSnapshot?.(snapshot.daemonInstanceId, seq) === false)
+    if (client.acceptSnapshot?.(snapshot.daemonInstanceId, seq) === false) {
+      stores.turnHistory.reset()
       seq = Number.POSITIVE_INFINITY
+    } else stores.turnHistory.seed(client, snapshot)
   } finally {
     fence.finish(seq)
   }

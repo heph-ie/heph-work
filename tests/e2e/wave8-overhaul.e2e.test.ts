@@ -310,3 +310,50 @@ test("sending follows a detached stream and Overview navigates prompts, the plan
     "# e2e",
   )
 })
+
+test("cold reload restores completed WorkLog details from a single history batch", async ({
+  page,
+  boot,
+  root,
+}) => {
+  const { stream, daemon, channel } = await streamTurn(boot, root, page)
+  stream.update({
+    sessionUpdate: "agent_thought_chunk",
+    content: { type: "text", text: "Checking archived evidence" },
+  })
+  stream.update({
+    sessionUpdate: "tool_call",
+    status: "completed",
+    toolCallId: "archive",
+    title: "Read",
+    rawInput: { path: "evidence.md" },
+  })
+  stream.chunk("\n\nArchived reply")
+  stream.finish()
+  await expect(page.getByTestId("composer-stop")).toHaveCount(0)
+  await expect
+    .poll(() => daemon.rpc("workbench.snapshot"))
+    .toMatchObject({
+      turns: [{ status: "completed" }],
+      turnEvents: [],
+    })
+
+  const methods: string[] = []
+  page.on("request", (request) => {
+    if (request.url().endsWith("/api/rpc") && request.method() === "POST")
+      methods.push(request.postDataJSON().method)
+  })
+  await page.reload()
+  await channel.click()
+  await expect(page.getByText("Archived reply", { exact: true })).toBeVisible()
+  const log = page.getByTestId(/^tool-trace-(?!item-)/)
+  await log.locator("button[aria-expanded=false]").first().click()
+  await expect(log.getByTestId(/^thinking-block-/)).toHaveText(
+    "Checking archived evidence",
+  )
+  await expect(log.getByTestId("tool-trace-item-archive")).toContainText(
+    "evidence.md",
+  )
+  expect(methods.filter((name) => name === "turn.getEvents")).toHaveLength(1)
+  expect(methods).not.toContain("turnEvent.listByTurn")
+})

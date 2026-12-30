@@ -10,6 +10,7 @@ export interface MarkdownRendererOptions {
   resolveFile: (url: string) => string | null
   onOpenFile: (path: string, line?: number) => void
   renderImage: (url: string, alt: string, key: string) => ReactNode
+  mentionTokens?: readonly string[]
   renderMention?: (name: string, key: string) => ReactNode
   renderQuote?: (lines: string[], key: string) => ReactNode
 }
@@ -159,10 +160,20 @@ function CodeBlock({
   )
 }
 
+function mentionPattern(tokens: readonly string[] = []): string {
+  const labels = [...new Set(tokens)]
+    .filter((label) => label && !hasControlChar(label))
+    .sort((a, b) => b.length - a.length)
+    .map((label) => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  labels.push("[\\w-]+")
+  return `(?<![\\w@])@(?:${labels.join("|")})(?![\\w-])`
+}
+
 function renderInline(
   text: string,
   options: MarkdownRendererOptions,
   keyPrefix: string,
+  mentions: string | undefined,
   inBold = false,
   inItalic = false,
 ): ReactNode[] {
@@ -177,8 +188,8 @@ function renderInline(
   if (!inItalic) {
     parts.push("(?<!\\*)\\*(?!\\s)[^*\\n]+(?<!\\s)\\*(?!\\*)")
   }
-  if (options.renderMention) parts.push("(?<![\\w@])@[\\w-]+")
-  const tokenPattern = new RegExp(`(${parts.join("|")})`, "g")
+  if (mentions && text.includes("@")) parts.push(mentions)
+  const tokenPattern = new RegExp(parts.join("|"), "gi")
   const nodes: ReactNode[] = []
   let cursor = 0
   let part = 0
@@ -249,6 +260,7 @@ function renderInline(
             token.slice(2, -2),
             options,
             `${key}-b`,
+            mentions,
             true,
             inItalic,
           )}
@@ -263,7 +275,14 @@ function renderInline(
     ) {
       nodes.push(
         <em className="italic" key={key}>
-          {renderInline(token.slice(1, -1), options, `${key}-i`, inBold, true)}
+          {renderInline(
+            token.slice(1, -1),
+            options,
+            `${key}-i`,
+            mentions,
+            inBold,
+            true,
+          )}
         </em>,
       )
     } else if (token.startsWith("@") && options.renderMention) {
@@ -330,8 +349,12 @@ export function renderMarkdown(
   keyPrefix = "md",
 ): ReactNode[] {
   const { labels } = options
+  const mentions =
+    options.renderMention && text.includes("@")
+      ? mentionPattern(options.mentionTokens)
+      : undefined
   const inline = (value: string, key: string) =>
-    renderInline(value, options, key)
+    renderInline(value, options, key, mentions)
   const blocks: ReactNode[] = []
   const lines = text.split("\n")
   let i = 0

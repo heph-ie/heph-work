@@ -13,7 +13,7 @@ import {
   useKeyedMutation,
 } from "@heph/ui"
 import type { LucideIcon } from "lucide-react"
-import { useState, useSyncExternalStore } from "react"
+import { type ReactNode, useState, useSyncExternalStore } from "react"
 
 export type Translate = ReturnType<typeof createTranslator>
 
@@ -108,23 +108,25 @@ export function Action({
 }
 
 export function Metadata({
+  ctx,
   item,
   snapshot,
 }: {
+  ctx: HephClientContext
   item: Automation
   snapshot: ReadonlyWorkbenchSnapshot
 }) {
   const t = createTranslator(snapshot.locale)
+  const agent = snapshot.agents.find((a) => a.id === item.agentProfileId)
   return (
     <div className="ha-meta">
       <span>
         {snapshot.workspaces.find((w) => w.id === item.workspaceId)?.name ??
           item.workspaceId}
       </span>
-      <span>
-        {snapshot.agents.find((a) => a.id === item.agentProfileId)?.name ??
-          item.agentProfileId ??
-          t("Unassigned", "未分配")}
+      <span className="ha-assignee">
+        {agent && (ctx.ui.agentAvatar(agent) as ReactNode)}
+        {agent?.name ?? t("Unassigned", "未分配")}
       </span>
       {item.model && <span title={item.model}>{item.model}</span>}
       <span>

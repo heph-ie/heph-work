@@ -71,3 +71,66 @@ export function mountReactSlot(
   }
   return dispose
 }
+
+interface EnginePreset {
+  id: string
+  label: string
+  available: boolean
+  enabled?: boolean
+}
+
+export function probeEngines(ctx: HephClientContext) {
+  return ctx.rpc.call<EnginePreset[]>("acp.probePresets")
+}
+
+/** Offer each provider once. Persist a global identity only on submission. */
+export function executionAgentChoices(
+  ctx: HephClientContext,
+  workspaceId: string,
+  presets: readonly EnginePreset[] = [],
+) {
+  const snapshot = ctx.workbench.getSnapshot()
+  const engines = presets
+    .filter((preset) => preset.available && preset.enabled !== false)
+    .map(({ id, label }) => ({
+      id: `engine:${id}`,
+      kind: "engine" as const,
+      providerId: id,
+      name: label,
+    }))
+  const roles = snapshot.agents.filter(
+    (agent) =>
+      agent.kind !== "engine" &&
+      !agent.archivedAt &&
+      (!agent.workspaceId || agent.workspaceId === workspaceId),
+  )
+  const agents = [...engines, ...roles]
+  const zh = snapshot.locale === "zh-CN"
+  function group(label: string, rows: typeof agents) {
+    if (!rows.length) return []
+    return [
+      { value: `group:${label}`, label, disabled: true },
+      ...rows.map((agent) => ({
+        value: agent.id,
+        label: agent.name,
+        icon: ctx.ui.agentAvatar(agent),
+      })),
+    ]
+  }
+  return {
+    agents,
+    options: [
+      ...group(zh ? "CLI 引擎" : "CLI Engines", engines),
+      ...group(zh ? "自定义角色" : "Custom Roles", roles),
+    ],
+    async resolve(id: string) {
+      const agent = agents.find((candidate) => candidate.id === id)
+      if (!agent) throw new Error(zh ? "智能体不可用" : "Unavailable agent")
+      if (agent.kind !== "engine") return agent.id
+      const profile = await ctx.rpc.call<{ id: string }>("agent.ensureEngine", {
+        providerId: agent.providerId,
+      })
+      return profile.id
+    },
+  }
+}

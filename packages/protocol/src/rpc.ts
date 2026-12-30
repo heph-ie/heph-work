@@ -1,5 +1,5 @@
 import { z } from "zod"
-import type { Message, Thread, Turn } from "./entities.js"
+import type { Message, Thread, Turn, TurnEvent } from "./entities.js"
 
 /**
  * Content blocks accepted in prompts and message attachments over RPC.
@@ -40,6 +40,37 @@ export const RpcRequestSchema = z.object({
   params: z.unknown().optional(),
 })
 export type RpcRequest = z.infer<typeof RpcRequestSchema>
+
+export interface TurnEventSummary {
+  turnId: string
+  eventCount: number
+  kinds: TurnEvent["kind"][]
+  toolCount: number
+}
+
+export const TurnEventsInputSchema = z.object({
+  threadId: z.string().min(1),
+  turnIds: z.array(z.string().min(1)).max(1000).optional(),
+  afterSequence: z.number().int().nonnegative().default(0),
+  limit: z.number().int().min(1).max(4096).default(1024),
+  maxBytes: z
+    .number()
+    .int()
+    .min(1)
+    .max(1024 * 1024)
+    .default(256 * 1024),
+})
+export type TurnEventsInput = z.infer<typeof TurnEventsInputSchema>
+
+export interface TurnEventsPage {
+  daemonInstanceId: string
+  snapshotSeq: number
+  /** One indivisible event larger than maxBytes travels alone. */
+  events: TurnEvent[]
+  hasMore: boolean
+  /** Opaque cursor. Resume with the same threadId and turnIds. */
+  nextAfterSequence: number
+}
 
 export const RpcResponseSchema = z
   .object({

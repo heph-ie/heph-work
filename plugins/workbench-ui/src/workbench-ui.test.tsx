@@ -53,6 +53,7 @@ import { DaemonRpcClient } from "./rpc-client.js"
 import { createStore, createWorkbenchStores } from "./stores.js"
 import { ChannelThreadView } from "./views/ChannelThreadView.js"
 import { SettingsAcpAgentsView } from "./views/SettingsAcpAgentsView.js"
+import { SettingsAgentsView } from "./views/SettingsAgentsView.js"
 import {
   DaemonConnectionForm,
   SettingsDaemonView,
@@ -972,8 +973,9 @@ describe("Channel + Thread view", () => {
       /Ask anything|随便问点什么|Message|输入消息/,
     )
     fireEvent.change(textarea, { target: { value: "@" } })
-    // codex appears in sidebar, member strip AND the mention dropdown.
-    expect(screen.getAllByText("codex").length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByTestId("mention-agent-ag_2").textContent).toContain(
+      "codex",
+    )
     // Child fan-out thread appears in both the expanded Project-First sidebar
     // tree and as a compact roster row inside root thread th_1.
     expect(screen.getByTestId("nav-thread-th_2").textContent).toContain(
@@ -1785,6 +1787,7 @@ describe("BF-6: endpoint persistence and unconfigured connect UI", () => {
     stores.agent.set(() => [
       {
         id: "ag-codex",
+        kind: "role",
         workspaceId: "ws-1",
         name: "codex",
         providerId: "codex",
@@ -1953,8 +1956,11 @@ describe("workbench UI regressions & interactions", () => {
       const a = mount("th_1")
       const input = () => screen.getByTestId("composer-input")
       fireEvent.change(input(), { target: { value: `让@${query}` } })
-      await screen.findByRole("option", { name: new RegExp(label) })
-      fireEvent.keyDown(input(), { key: "Tab" })
+      const option = await screen.findByRole("option", {
+        name: new RegExp(label),
+      })
+      if (target.kind === "agent") fireEvent.click(option)
+      else fireEvent.keyDown(input(), { key: "Tab" })
       const chip = () =>
         input().querySelector(`[data-chip-kind="${target.kind}"]`)
       await waitFor(() => expect(chip()?.textContent).toContain(`@${label}`))
@@ -1990,34 +1996,48 @@ describe("workbench UI regressions & interactions", () => {
     },
   )
 
-  it("pins current member chips in a channel without delegating to a global agent", async () => {
-    const stores = createWorkbenchStores()
-    seedStores(stores, { channelKind: "channel" })
-    const client = mockClient()
-    renderApp(
-      stores,
-      client,
-      <ChatComposer
-        channelId="ch_1"
-        memberAgentIds={["ag_1", "ag_2"]}
-        threadId="th_1"
-        workspaceId="ws_1"
-      />,
-    )
-    const input = screen.getByTestId("composer-input")
-    fireEvent.change(input, { target: { value: "让@codex" } })
-    fireEvent.keyDown(input, { key: "Enter" })
-    fireEvent.click(screen.getByTestId("composer-send"))
-    await waitFor(() =>
-      expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
-        threadId: "th_1",
-        body: "让@codex",
-        deliveryMode: "queue",
-        requestId: expect.any(String),
-        mentionedAgentIds: ["ag_2"],
-      }),
-    )
-  })
+  it.each([
+    {
+      leadAgentId: "ag_1",
+      routing: {
+        delegationTargets: [
+          { kind: "agent", agentProfileId: "ag_2", label: "codex" },
+        ],
+      },
+    },
+    { leadAgentId: "ag_2", routing: { mentionedAgentIds: ["ag_2"] } },
+  ])(
+    "delegates member chips unless the role is the active lead ($leadAgentId)",
+    async ({ leadAgentId, routing }) => {
+      const stores = createWorkbenchStores()
+      seedStores(stores, { channelKind: "channel" })
+      const client = mockClient()
+      renderApp(
+        stores,
+        client,
+        <ChatComposer
+          channelId="ch_1"
+          leadAgentId={leadAgentId}
+          memberAgentIds={["ag_1", "ag_2"]}
+          threadId="th_1"
+          workspaceId="ws_1"
+        />,
+      )
+      const input = screen.getByTestId("composer-input")
+      fireEvent.change(input, { target: { value: "让@codex" } })
+      fireEvent.keyDown(input, { key: "Enter" })
+      fireEvent.click(screen.getByTestId("composer-send"))
+      await waitFor(() =>
+        expect(client.call).toHaveBeenCalledWith("channels.postHumanMessage", {
+          threadId: "th_1",
+          body: "让@codex",
+          deliveryMode: "queue",
+          requestId: expect.any(String),
+          ...routing,
+        }),
+      )
+    },
+  )
 
   it("shows the non-default permissions chip only when access differs from default", async () => {
     const stores = createWorkbenchStores()
@@ -2336,6 +2356,18 @@ describe("Task 5: hydration extensions, avatar RPCs, AgentAvatar, and AvatarPick
     } finally {
       fetchSpy.mockRestore()
     }
+  })
+
+  it("shows only the official brand for engine profiles", () => {
+    const view = render(
+      <AgentAvatar kind="engine" name="Claude Code" providerId="claude-code" />,
+    )
+    const avatar = view.getByTestId("agent-avatar")
+    expect(avatar.dataset.avatarKind).toBe("engine")
+    expect(avatar.querySelectorAll("svg")).toHaveLength(1)
+    expect(avatar.querySelector("title")?.textContent).toBe("Claude Code")
+    expect(avatar.querySelector("img")).toBeNull()
+    expect(view.queryByTestId("agent-avatar-badge")).toBeNull()
   })
 
   it("renders deterministic offline notionists AgentAvatar with size-gated badge and uploaded URL", () => {
@@ -2965,9 +2997,12 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         client.call.mock.calls
           .map(([method]) => method)
           .filter((method) =>
-            ["agent.create", "channel.create", "thread.create"].includes(
-              method,
-            ),
+            [
+              "agent.ensureEngine",
+              "agent.create",
+              "channel.create",
+              "thread.create",
+            ].includes(method),
           ),
       ).toEqual([])
     },
@@ -2977,7 +3012,18 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
     const client = mockClient()
     client.call.mockImplementation(async (method: string, params: object) => {
       if (method === "acp.probePresets")
-        return [{ id: "codex", available: true }]
+        return [
+          { id: "codex", available: true, permissionPolicy: "full_access" },
+        ]
+      if (method === "agent.ensureEngine")
+        return {
+          ...params,
+          id: "engine:codex",
+          name: "Codex",
+          kind: "engine",
+          permissionPolicy: "full_access",
+          createdAt: NOW,
+        }
       if (method === "channel.create" && failOnce) {
         failOnce = false
         throw new Error("channel unavailable")
@@ -3014,7 +3060,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
       )
       await waitFor(() =>
         expect(screen.getByTestId("start-agent-picker").textContent).toContain(
-          "codex",
+          "Codex",
         ),
       )
       const body = "Inspect logs\nFocus on failures"
@@ -3040,7 +3086,7 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         true,
       )
       expect(strip?.contains(chip)).toBe(true)
-      expect(chip.dataset.accessValue).toBe("ask")
+      expect(chip.dataset.accessValue).toBe("full_access")
       fireEvent.click(chip)
       fireEvent.click(screen.getByTestId("composer-access-option-accept_edits"))
       expect(
@@ -3074,21 +3120,16 @@ describe("Task 6: Project-First sidebar, modals, and members", () => {
         ),
       )
       const methods = client.call.mock.calls.map(([method]) => method)
-      expect(methods.filter((m) => m === "agent.create")).toHaveLength(1)
-      expect(client.call).toHaveBeenCalledWith(
-        "agent.create",
-        expect.objectContaining({
-          providerId: "codex",
-          workspaceId: "ws_1",
-          permissionPolicy: "accept_edits",
-        }),
-      )
+      expect(methods).not.toContain("agent.create")
+      expect(client.call).toHaveBeenCalledWith("agent.ensureEngine", {
+        providerId: "codex",
+      })
       expect(client.call).toHaveBeenCalledWith(
         "channel.create",
         expect.objectContaining({
           kind: "dm",
-          leadAgentId: "agent",
-          memberAgentIds: ["agent"],
+          leadAgentId: "engine:codex",
+          memberAgentIds: ["engine:codex"],
           name: "Inspect logs",
         }),
       )
@@ -4068,7 +4109,8 @@ describe("Settings suite (Task 9)", () => {
     seedStores(stores)
     const client = mockClient()
     client.call.mockResolvedValue([])
-    renderApp(stores, client, <SettingsAcpAgentsView />)
+    renderApp(stores, client, <SettingsAgentsView />)
+    fireEvent.click(screen.getByText(en.roleDefaults))
     await screen.findByTestId("default-permission-policy")
     pickSelectOption("default-permission-policy", "accept_edits")
     expect(
@@ -4694,6 +4736,16 @@ describe("OnboardingView (Task 10)", () => {
     await waitFor(() => {
       expect(client.call).toHaveBeenCalledWith("acp.probePresets")
     })
+    await waitFor(() =>
+      expect(
+        screen.getByTestId<HTMLInputElement>("onboarding-preset-codex")
+          .disabled,
+      ).toBe(false),
+    )
+    expect(
+      screen.getByTestId<HTMLInputElement>("onboarding-preset-opencode")
+        .disabled,
+    ).toBe(true)
     fireEvent.click(screen.getByTestId("onboarding-preset-codex"))
     fireEvent.click(screen.getByTestId("onboarding-finish"))
     await waitFor(() => {
@@ -4714,7 +4766,10 @@ describe("OnboardingView (Task 10)", () => {
       kind: "start",
       workspaceId: "ws_onb",
     })
-    expect(screen.getByTestId("start-agent-picker")).toBeTruthy()
+    expect(
+      (await screen.findByTestId("start-agent-picker")).textContent,
+    ).toContain("Codex")
+    expect(stores.agent.getSnapshot()).toEqual([])
     expect(
       JSON.parse(window.localStorage.getItem("heph.preferences.v1") ?? "{}")
         .defaultAgentPresetId,
@@ -4942,6 +4997,7 @@ describe("Batch 2 UI & functional fixes", () => {
       ...prev,
       {
         id: "ag_3",
+        kind: "role",
         workspaceId: "ws_1",
         name: "claude-helper",
         providerId: "claude-code",
@@ -5449,7 +5505,7 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     expect(editor.getAttribute("contenteditable")).toBe("true")
     fireEvent.change(editor, { target: { value: "@" } })
     expect(screen.getByTestId("mention-menu").textContent).toContain(
-      "claude-code",
+      "Claude Code",
     )
     fireEvent.click(screen.getByRole("option", { name: /codex/ }))
     expect(editor.value).toBe("@codex ")
@@ -7776,10 +7832,12 @@ it("projects a global profile into another project with its daemon defaults and 
   })
   renderApp(stores, client, <StartPageView workspaceId="second" />)
   fireEvent.click(screen.getByTestId("start-agent-picker"))
-  expect(await screen.findByText("custom-x")).toBeTruthy()
+  expect(
+    await screen.findByRole("button", { name: "custom-x", pressed: true }),
+  ).toBeTruthy()
   expect(screen.queryByText("offline")).toBeNull()
   expect(screen.queryByText("claude")).toBeNull()
-  fireEvent.click(screen.getByTestId("start-agent-picker"))
+  fireEvent.click(screen.getByRole("button", { name: "Scout", pressed: false }))
   await waitFor(() =>
     expect(
       screen.getByTestId("composer-options-trigger").textContent,

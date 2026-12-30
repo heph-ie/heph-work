@@ -91,6 +91,30 @@ import {
 } from "./prompt-planner.js"
 import { formatQuotedRoomHistory } from "./quoted-history.js"
 import { ResolutionWaiter } from "./resolution-waiter.js"
+import { TurnStreamBuffer } from "./turn-stream-buffer.js"
+
+const switchAgentSchema = z.union([
+  z.strictObject({
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+  }),
+  z.strictObject({
+    threadId: z.string().min(1),
+    providerId: z.string().min(1),
+  }),
+])
+
+export type Engine = Awaited<ReturnType<typeof listEnabledEngines>>[number]
+
+function requireEngine(engines: Engine[] | undefined, providerId: string) {
+  const engine = engines?.find(({ id }) => id === providerId)
+  if (!engine) throw new Error(`Engine "${providerId}" unavailable or disabled`)
+  return engine
+}
+
+function engineProfile({ id, label, ...defaults }: Engine) {
+  return { providerId: id, displayName: label, ...defaults }
+}
 
 const MAX_RESULT_SUMMARY_CHARS = 2_000
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000
@@ -383,6 +407,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     PermissionPolicy
   >()
   private readonly activeTurnRoles = new Map<string, IssuedTurnRole>()
+  private readonly streams = new Map<string, () => void>()
   private disposed = false
   private readonly drainingThreads = new Set<string>()
   private readonly drainRequested = new Set<string>()
@@ -397,6 +422,11 @@ export class ChannelBusEngine implements CollabEnginePort {
       (options.collab !== undefined ? () => options.collab : () => undefined)
     this.limiter = options.limiter ?? new DelegateLaunchLimiter()
     this.unsubscribeEvents = this.store.events.subscribe((event) => {
+      if (event.type === "turn.completed") {
+        const { turn } = event.payload as { turn: Turn }
+        this.streams.get(turn.id)?.()
+        return
+      }
       if (event.type !== "gate.raised") return
       const { gate } = event.payload as { gate: { threadId: string } }
       const task = this.store.delegatedTasks.getByChildThread(gate.threadId)
@@ -423,6 +453,7 @@ export class ChannelBusEngine implements CollabEnginePort {
   dispose(): void {
     this.disposed = true
     this.unsubscribeEvents()
+    for (const close of this.streams.values()) close()
     this.limiter.dispose()
     for (const controller of this.taskAbortControllers.values()) {
       controller.abort()
@@ -1002,13 +1033,9 @@ export class ChannelBusEngine implements CollabEnginePort {
       model: input.model,
       configOptions: input.configOptions,
     })
-    if (input.targetEngine) {
-      const engines = await this.options.listEngines?.()
-      if (!engines?.some(({ id }) => id === input.targetEngine))
-        throw new Error(
-          `Engine "${input.targetEngine}" unavailable or disabled`,
-        )
-    }
+    const engine = input.targetEngine
+      ? requireEngine(await this.listEngines(), input.targetEngine)
+      : undefined
     const parentActor = this.store.agents.requireAvailable(
       input.parentAgentProfileId,
       parentThread.workspaceId,
@@ -1021,27 +1048,30 @@ export class ChannelBusEngine implements CollabEnginePort {
         ? parentActor
         : resolveAgentReference(
             input.targetAgent,
-            this.store.agents.listByWorkspace(parentThread.workspaceId),
+            this.store.agents
+              .listByWorkspace(parentThread.workspaceId)
+              .filter((a) => a.kind !== "engine"),
           )
     if (!profile)
       throw new Error(
         `target agent "${input.targetAgent}" not found in workspace`,
       )
 
-    // A bare provider has no persona cap. Use the caller's current ceiling.
+    // Apply the engine default as a cap before persisting a child identity.
     const permissionPolicy = this.delegationCeiling(
       parentThread,
       parentActor.id,
       input.parentTurnId,
       profile,
       input.permissionPolicy,
+      engine ? (engine.permissionPolicy ?? "ask") : undefined,
     )
-    const targetAgent = input.targetEngine
-      ? this.store.agents.ensureEngine(
-          parentThread.workspaceId,
-          input.targetEngine,
+    const targetAgent = engine
+      ? this.store.agents.ensureEngine({
+          ...engineProfile(engine),
+          workspaceId: parentThread.workspaceId,
           permissionPolicy,
-        )
+        })
       : profile
 
     const parentRoot = this.writableRoot(parentThread, workspace)
@@ -1616,16 +1646,55 @@ export class ChannelBusEngine implements CollabEnginePort {
     return answered
   }
 
-  switchThreadAgent(
-    threadId: string,
-    agentProfileId: string,
-  ): { thread: Thread; handoff: ContextHandoff | undefined } {
-    const thread = this.store.threads.setActiveAgent(threadId, agentProfileId)
-    const handoff = buildProviderSwitchHandoff(this.store, {
-      threadId,
-      targetAgentProfileId: agentProfileId,
+  async listEngines() {
+    return this.options.listEngines?.() ?? []
+  }
+
+  async switchThreadAgent(input: z.infer<typeof switchAgentSchema>) {
+    // The probe may perform external I/O. Re-read the thread inside the transaction.
+    let target: Engine | string
+    if ("providerId" in input) {
+      target = requireEngine(await this.listEngines(), input.providerId)
+    } else {
+      const agent = this.store.agents.get(input.agentProfileId)
+      target =
+        agent?.kind === "engine" && !agent.workspaceId
+          ? requireEngine(await this.listEngines(), agent.providerId)
+          : input.agentProfileId
+    }
+    const { threadId } = input
+    return this.store.orchestrator.transaction(() => {
+      const current = this.store.threads.get(threadId)
+      if (!current) throw new Error(`thread ${threadId} not found`)
+      if (current.relationshipToParent === "subagent")
+        throw new Error("Detach the delegated thread before switching agents")
+      let channel = this.store.channels.get(current.channelId)
+      if (!channel) throw new Error(`channel ${current.channelId} not found`)
+      const agent =
+        typeof target === "string"
+          ? this.explicitAgent(target, current.workspaceId)
+          : this.store.agents.ensureEngine(engineProfile(target))
+      if (!channel.memberAgentIds.includes(agent.id))
+        channel = this.store.channels.addMember(channel.id, agent.id)
+
+      // A sibling may still inherit this channel's default Lead.
+      if (
+        !current.parentThreadId &&
+        channel.leadAgentId !== agent.id &&
+        !this.store.threads
+          .listByChannel(channel.id)
+          .some((t) => !t.parentThreadId && t.id !== threadId)
+      )
+        channel = this.store.channels.reassignLead(channel.id, agent.id)
+      if (current.activeAgentProfileId === agent.id)
+        return { thread: current, channel, agent, handoff: undefined }
+      const thread = this.store.threads.setActiveAgent(threadId, agent.id)
+      const handoff = buildProviderSwitchHandoff(this.store, {
+        threadId,
+        targetAgentProfileId: agent.id,
+      })
+      return { thread, channel, agent, handoff }
     })
-    return { thread, handoff }
   }
 
   async mergeBackFork(
@@ -1882,9 +1951,10 @@ export class ChannelBusEngine implements CollabEnginePort {
   }
 
   private explicitAgent(id: string, workspaceId: string) {
-    if (id.startsWith("engine-"))
+    const agent = this.store.agents.requireAvailable(id, workspaceId)
+    if (agent.kind === "engine")
       throw new Error("Engine identities cannot be selected as agents")
-    return this.store.agents.requireAvailable(id, workspaceId)
+    return agent
   }
 
   private async explicitDelegationDirective(
@@ -1894,15 +1964,11 @@ export class ChannelBusEngine implements CollabEnginePort {
     // Resolve the current registry once, outside the dispatch transaction.
     // Display labels from the client never confer authority.
     const engines = targets.some((target) => target.kind === "engine")
-      ? await this.options.listEngines?.()
+      ? await this.listEngines()
       : undefined
     const lines = targets.map((target) => {
       if (target.kind === "engine") {
-        const engine = engines?.find(({ id }) => id === target.providerId)
-        if (!engine)
-          throw new Error(
-            `Engine "${target.providerId}" unavailable or disabled`,
-          )
+        const engine = requireEngine(engines, target.providerId)
         return `- delegate_task ${JSON.stringify({ targetEngine: engine.id })} (engine: ${JSON.stringify(engine.label)})`
       }
       const agent = this.explicitAgent(
@@ -2932,6 +2998,24 @@ export class ChannelBusEngine implements CollabEnginePort {
           { type: "text", text: promptText },
           ...imageBlocks,
         ]
+        if (this.disposed) throw new Error("Channel bus disposed")
+        const stream = new TurnStreamBuffer(({ kind, payload, parentId }) =>
+          this.store.turnEvents.append({
+            turnId: turn.id,
+            kind,
+            payload,
+            parentId,
+          }),
+        )
+        const unregister = this.store.orchestrator.registerTurnStream(
+          turn.id,
+          stream,
+        )
+        this.streams.set(turn.id, () => {
+          this.streams.delete(turn.id)
+          unregister()
+          stream.dispose()
+        })
         const result = await acp.sendPrompt(handle.handleId, {
           blocks,
           turnId: turn.id,
@@ -2940,16 +3024,7 @@ export class ChannelBusEngine implements CollabEnginePort {
             release = undefined
             return lease
           },
-          onEvent: (event) => {
-            this.store.turnEvents.append({
-              turnId: turn.id,
-              kind: event.kind,
-              payload: event.payload,
-              ...(event.parentId !== undefined
-                ? { parentId: event.parentId }
-                : {}),
-            })
-          },
+          onEvent: (event) => stream.push(event),
         })
 
         const deliveredSequence = Math.max(
@@ -3038,6 +3113,7 @@ export class ChannelBusEngine implements CollabEnginePort {
       settledTurn = this.store.turns.get(turn.id)
       throw error
     } finally {
+      this.streams.get(turn.id)?.()
       const settledCeiling = this.activeTurnCeilingByTurnId.get(turn.id)
       this.activeTurnCeilingByTurnId.delete(turn.id)
       this.activeTurnRoles.delete(turn.id)
@@ -3656,16 +3732,12 @@ export class ChannelBusService extends Service {
     })
     this.ctx.rpc.register({
       method: "thread.switchAgent",
-      inputSchema: z.object({
-        threadId: z.string().min(1),
-        agentProfileId: z.string().min(1),
-      }),
-      handler: (params: unknown) => {
-        const { threadId, agentProfileId } = params as {
-          threadId: string
-          agentProfileId: string
-        }
-        return this.engine.switchThreadAgent(threadId, agentProfileId)
+      inputSchema: switchAgentSchema,
+      handler: async (params: unknown) => {
+        const { thread, channel, agent } = await this.engine.switchThreadAgent(
+          params as z.infer<typeof switchAgentSchema>,
+        )
+        return { thread, channel, agent }
       },
     })
     this.ctx.rpc.register({

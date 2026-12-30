@@ -23,8 +23,8 @@ import {
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
-import { isActiveAgent, PRESET_LABELS } from "../lib/project-helpers.js"
-import { useEngineIds } from "../lib/useEngineIds.js"
+import { engineLabel, isActiveAgent } from "../lib/project-helpers.js"
+import { useEnginePresets } from "../lib/useEngineIds.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import { CliOptionsProbeSection } from "./CliOptionsProbeSection.js"
 
@@ -52,16 +52,17 @@ export function CreateEntityModal({
   const agents = useStore(stores.agent).filter(
     (a) =>
       isActiveAgent(a) &&
+      (a.kind !== "engine" || !a.workspaceId) &&
       (!a.workspaceId || a.workspaceId === activeWorkspace?.id),
   )
-  const engines = useEngineIds(false, mode === "agent")
+  const engines = useEnginePresets(false, mode === "agent")
 
   const defaultAccessLevel = useMemo(() => readDefaultAccessLevel(), [])
 
   const [wsName, setWsName] = useState("workspace")
   const [wsPath, setWsPath] = useState("")
 
-  const [agentName, setAgentName] = useState("codex")
+  const [agentName, setAgentName] = useState("")
   const [providerId, setProviderId] = useState<string>("codex")
   const [agentPrompt, setAgentPrompt] = useState("")
   const [accessLevel, setAccessLevel] =
@@ -277,7 +278,7 @@ export function CreateEntityModal({
             <div className="text-[12px] text-ink-secondary">
               <div className="pb-1.5">{t.agentPreset}</div>
               <div className="grid grid-cols-5 gap-1.5">
-                {engines.map((id) => {
+                {engines.map(({ id, label }) => {
                   const selected = providerId === id
                   return (
                     <button
@@ -289,7 +290,6 @@ export function CreateEntityModal({
                       key={id}
                       onClick={() => {
                         setProviderId(id)
-                        setAgentName(id === "claude-code" ? "claude" : id)
                         setModelId(undefined)
                         setConfigOptions(undefined)
                       }}
@@ -297,7 +297,7 @@ export function CreateEntityModal({
                     >
                       <AgentIcon agentId={id} size="16" />
                       <span className="max-w-full truncate px-1">
-                        {PRESET_LABELS[id]?.split(" ")[0] ?? id}
+                        {engineLabel({ id, label })}
                       </span>
                     </button>
                   )

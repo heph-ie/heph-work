@@ -461,7 +461,11 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     .filter({ hasText: "Slow Runner Audit" })
     .click()
   await expect(drawer).toHaveCount(1)
-  await expect(labels).toHaveText(["Guarded Codex Patch", "Slow Runner Audit"])
+  const expectedLabels = [
+    "Delegated · codex — Guarded Codex Patch",
+    "Delegated · runner — Slow Runner Audit",
+  ]
+  await expect(labels).toHaveText(expectedLabels)
   await expect(drawer.getByTestId("composer-input")).toHaveText("")
   await tabs.first().click()
   await expect(drawer.getByTestId("composer-input")).toHaveText(
@@ -495,7 +499,7 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     await expect(inspector).toHaveCSS("position", "relative")
     await expect(inspector).toHaveJSProperty("offsetWidth", dockWidth)
   }
-  await expect(labels).toHaveText(["Guarded Codex Patch", "Slow Runner Audit"])
+  await expect(labels).toHaveText(expectedLabels)
   await expect(tabs.first()).toHaveAttribute("aria-pressed", "true")
 
   // Direct message from the embedded composer inside SubagentDrawer reaches child thread.

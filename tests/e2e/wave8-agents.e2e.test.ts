@@ -24,8 +24,8 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
   await page.getByTestId("nav-settings-agents").click()
   const library = page.getByTestId("settings-agents-view")
   const dialog = page.getByRole("dialog")
-  await library.getByRole("button", { name: "Add agent" }).click()
-  await dialog.getByLabel("Agent name").fill(scout.name)
+  await library.getByRole("button", { name: "New Role" }).click()
+  await dialog.getByLabel("Role name").fill(scout.name)
   for (const [name, value] of [
     ["CLI engine", "Claude Code"],
     ["Default model", "small"],
@@ -42,7 +42,7 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
   expect(created).toMatchObject([scout])
   const agentId = created[0].id
 
-  await library.getByRole("button", { name: "Edit agent Scout" }).click()
+  await library.getByRole("button", { name: "Edit role Scout" }).click()
   const save = dialog.getByRole("button", { name: "Save" })
   await expect(save).toHaveCount(0)
   await expect(
@@ -89,7 +89,7 @@ test("global agent edits preserve concurrent changes, defaults and tool policy t
     await expect(row).toContainText("Ready")
   }
   await expect(engines).not.toContainText("Scout")
-  await expect(engines.getByRole("button", { name: /Edit agent/ })).toHaveCount(
+  await expect(engines.getByRole("button", { name: /Edit role/ })).toHaveCount(
     0,
   )
 })

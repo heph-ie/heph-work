@@ -10,7 +10,7 @@ interface InspectorTabsProps {
   tabs: readonly {
     key: string
     title: string
-    label: string
+    label: ReactNode
     icon: ReactNode
     suffix?: ReactNode
   }[]

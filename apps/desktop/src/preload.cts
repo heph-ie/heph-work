@@ -50,6 +50,10 @@ electron.contextBridge.exposeInMainWorld("__HEPH_DESKTOP__", {
       electron.ipcRenderer.off("heph:notification-click", handle)
     }
   },
+  daemonUpdatePending: () =>
+    electron.ipcRenderer.invoke(
+      "heph:daemon-update-pending",
+    ) as Promise<boolean>,
   restartDaemon: () =>
     electron.ipcRenderer.invoke("heph:restart-daemon") as Promise<void>,
 })

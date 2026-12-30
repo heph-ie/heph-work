@@ -22,6 +22,7 @@ import type { Locale } from "./i18n/index.js"
 import { providerForEvent } from "./lib/provider-subagents.js"
 import { removeThreadAnchors } from "./lib/stream-anchors.js"
 import { indexActivity } from "./lib/thread-activity.js"
+import { createTurnHistory } from "./turn-history.js"
 
 export type WorkbenchEvent =
   DaemonEventEnvelope | { type: "plugins.themesChanged" }
@@ -267,6 +268,7 @@ export interface WorkbenchStores {
   contextHandoff: Store<readonly ContextHandoff[]>
   messagesByThreadId: TimelineIndex<Message>
   turnsByThreadId: TimelineIndex<Turn>
+  turnHistory: ReturnType<typeof createTurnHistory>
   turnEventsByTurnId: TimelineIndex<TurnEvent>
   overviewEventsByTurnId: TimelineIndex<TurnEvent>
   providerEventsByThreadId: TimelineIndex<TurnEvent>
@@ -316,6 +318,8 @@ export function createWorkbenchStores(): WorkbenchStores {
     providerEventsByThreadId,
     appendTurnEvent,
   } = createTurnEventStore()
+  const turnsByThreadId = indexBy(turn, (t) => t.threadId)
+  const turnHistory = createTurnHistory(turnsByThreadId, turnEvent)
   const workLogDisclosure = new Map<string, boolean>()
   function pruneDisclosures(removed: (threadId: string) => boolean) {
     for (const key of workLogDisclosure.keys()) {
@@ -401,6 +405,7 @@ export function createWorkbenchStores(): WorkbenchStores {
       item.workspaceId === workspaceId ||
       ids.has(item.parentThreadId) ||
       ids.has(item.childThreadId)
+    turnHistory.forget(ids, turnIds)
     pruneDisclosures((id) => ids.has(id))
     removeWhere(activeHolds, (h) => ids.has(h.threadId))
     removeWhere(messageDeliveries, (d) => ids.has(d.threadId))
@@ -495,7 +500,7 @@ export function createWorkbenchStores(): WorkbenchStores {
       }
       case "workspace.deleted": {
         const { workspaceId } = payload as { workspaceId: string }
-        const belongs = (item: { workspaceId?: string }) =>
+        const belongs = (item: { workspaceId?: string | null }) =>
           item.workspaceId === workspaceId
         removeThreads(
           new Set(
@@ -593,11 +598,13 @@ export function createWorkbenchStores(): WorkbenchStores {
       case "turn.completed": {
         const current = (payload as { turn: Turn }).turn
         turn.set((prev) => upsertById(prev, current))
+        turnHistory.update(current)
         return
       }
       case "turn_event.appended": {
         const appended = (payload as { turnEvent: TurnEvent }).turnEvent
         appendTurnEvent(appended)
+        turnHistory.appended(appended.turnId)
         return
       }
       case "gate.raised":
@@ -686,6 +693,7 @@ export function createWorkbenchStores(): WorkbenchStores {
 
   function resetEphemeral(): void {
     generation++
+    turnHistory.reset()
     buffered = undefined
     clientPluginErrors.set(() => ({}))
     workspace.set(() => EMPTY_ENTITIES)
@@ -724,7 +732,8 @@ export function createWorkbenchStores(): WorkbenchStores {
     memberSession,
     contextHandoff,
     messagesByThreadId: indexBy(message, (m) => m.threadId),
-    turnsByThreadId: indexBy(turn, (t) => t.threadId),
+    turnsByThreadId,
+    turnHistory,
     turnEventsByTurnId,
     overviewEventsByTurnId,
     providerEventsByThreadId,

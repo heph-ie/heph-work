@@ -81,7 +81,10 @@ function getNotionistsDataUri(seed: string): string {
 }
 
 export interface AgentAvatarProps {
+  kind?: "engine" | "role"
   avatar?: AgentAvatarModel
+  /** Plugin slots can mount in an independent React root. */
+  uploadedAvatarUrl?: string
   providerId: string
   name: string
   size?: AgentAvatarSize
@@ -90,13 +93,40 @@ export interface AgentAvatarProps {
   className?: string
 }
 
+export const AgentAvatar = memo(function AgentAvatar(props: AgentAvatarProps) {
+  if (props.kind !== "engine") return <RoleAvatar {...props} />
+
+  const { providerId, name, size = "md", className = "" } = props
+  const { px } = SIZE_SPECS[size]
+  return (
+    <span
+      className={`inline-flex shrink-0 select-none items-center justify-center rounded-full bg-subtle ${className}`}
+      data-avatar-kind="engine"
+      data-size={size}
+      data-testid="agent-avatar"
+      style={{
+        width: px,
+        height: px,
+        boxShadow: "0 0 0 0.5px var(--border-hairline)",
+      }}
+    >
+      <AgentIcon
+        agentId={providerId}
+        label={name}
+        size={Math.round(px * 0.72)}
+      />
+    </span>
+  )
+})
+
 /**
  * Two-layer agent identity avatar: Notion-style hand-drawn portrait (offline
  * CC0 `@dicebear/notionists` or uploaded image) on a Morandi pastel circle,
  * paired with a bottom-right official CLI brand badge (`sm` / `md` / `lg`).
  */
-export const AgentAvatar = memo(function AgentAvatar({
+function RoleAvatar({
   avatar,
+  uploadedAvatarUrl,
   providerId,
   name,
   size = "md",
@@ -114,12 +144,13 @@ export const AgentAvatar = memo(function AgentAvatar({
 
   const src = useMemo(() => {
     if (resolved.kind === "uploaded") {
+      if (uploadedAvatarUrl) return uploadedAvatarUrl
       return app?.client?.avatarUrl
         ? app.client.avatarUrl(resolved.avatarId)
         : `/api/avatars/${encodeURIComponent(resolved.avatarId)}`
     }
     return getNotionistsDataUri(resolved.seed)
-  }, [app, resolved])
+  }, [app, resolved, uploadedAvatarUrl])
 
   return (
     <span
@@ -162,4 +193,4 @@ export const AgentAvatar = memo(function AgentAvatar({
       ) : null}
     </span>
   )
-})
+}

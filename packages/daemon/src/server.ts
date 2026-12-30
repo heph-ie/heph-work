@@ -48,8 +48,11 @@ import {
   AutomationPatchSchema,
   AutomationRunCreateSchema,
   AutomationRunPatchSchema,
+  EngineProbeSchema,
   PermissionPolicySchema,
   ThreadOriginSchema,
+  type TurnEventsInput,
+  TurnEventsInputSchema,
   UsageAggregateInputSchema,
   WorkTodoAssigneeKindSchema,
   WorkTodoCreateSchema,
@@ -58,10 +61,13 @@ import {
   WorkTodoStatusSchema,
 } from "@heph/protocol"
 import {
+  compactHistoricalTurns,
   type EffectHandler,
   EffectWorkerPool,
   type HephStore,
   openStore,
+  pruneDomainEvents,
+  pruneOutboxEffects,
 } from "@heph/store"
 import type { Component } from "cordis"
 import mime from "mime-types"
@@ -84,7 +90,12 @@ import {
   normalizeMimeType,
   saveAvatar,
 } from "./avatars.js"
-import { acquireDaemonLock } from "./daemon-lock.js"
+import {
+  acquireDaemonLock,
+  DAEMON_APP_VERSION,
+  DAEMON_PROTOCOL_VERSION,
+  type DaemonOwner,
+} from "./daemon-lock.js"
 import { PluginDiscovery } from "./discover.js"
 import { listDirectories } from "./fs-browse.js"
 import { LogRing } from "./log-ring.js"
@@ -505,6 +516,8 @@ export interface StartDaemonOptions {
   onSettingsChanged?: (
     settings: ReturnType<typeof redactDaemonSettings>,
   ) => void
+  ownerKind?: DaemonOwner["ownerKind"]
+  onShutdown?: (completion: Promise<void>) => void
   onRestart?: () => void | Promise<void>
   resolvePluginMeta?: CreateHostContextOptions["resolvePluginMeta"]
   extraPatches?: string[]
@@ -807,45 +820,57 @@ async function resolveToken(opts: StartDaemonOptions): Promise<string> {
   return token
 }
 
+async function drainRequests(requests: Set<Promise<void>>) {
+  if (!requests.size) return
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      Promise.allSettled(requests),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, STOP_IDLE_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export async function startDaemon(
   opts: StartDaemonOptions,
 ): Promise<DaemonHandle> {
   await mkdir(opts.homeDir, { recursive: true })
   const daemonInstanceId = randomUUID()
-  const lock = acquireDaemonLock(opts.homeDir, daemonInstanceId)
+  const lock = acquireDaemonLock(opts.homeDir, daemonInstanceId, {
+    ownerKind: opts.ownerKind ?? "standalone",
+    buildFingerprint,
+    host: opts.host ?? "127.0.0.1",
+    port: opts.port ?? 0,
+  })
   const workerPool = opts.workerPool ?? new EffectWorkerPool()
   const requests = new Set<Promise<void>>()
   const resources: DaemonResources = {
     workerPool,
     daemonInstanceId,
     requests,
+    lock,
     cleanup,
   }
   async function cleanup() {
+    const draining = workerPool.shutdown(STOP_IDLE_TIMEOUT_MS)
     try {
-      await workerPool.shutdown(STOP_IDLE_TIMEOUT_MS)
+      // Disposing sessions and watchers releases ACP work blocked on gates.
       await resources.ctx?.dispose()
-      // Destroying a socket doesn't cancel a handler awaiting Git or ACP.
-      // Plugin disposal releases pending gates. Let handlers finish their
-      // last store access, bounding the wait for unresponsive plugins.
-      if (requests.size) {
-        let timer: NodeJS.Timeout | undefined
-        try {
-          await Promise.race([
-            Promise.allSettled(requests),
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, STOP_IDLE_TIMEOUT_MS)
-            }),
-          ])
-        } finally {
-          clearTimeout(timer)
-        }
-      }
     } finally {
       try {
-        resources.store?.db.close()
+        // A disconnected HTTP socket can still have an async handler that
+        // needs its final store access. Bound this wait for stalled plugins.
+        await Promise.all([draining, drainRequests(requests)])
       } finally {
-        lock.release()
+        try {
+          resources.store?.close()
+        } finally {
+          lock.release()
+        }
       }
     }
   }
@@ -859,6 +884,7 @@ export async function startDaemon(
 
 // Track partially initialized resources so failed boots release ownership too.
 interface DaemonResources {
+  lock: ReturnType<typeof acquireDaemonLock>
   daemonInstanceId: string
   workerPool: EffectWorkerPool
   requests: Set<Promise<void>>
@@ -953,14 +979,127 @@ async function bootDaemon(
   }
   for (const spec of currentSettings.mcpServers)
     ctx.mcpRegistry.upsert(spec, { layer: "user_override" })
-  const health = {
+  let ready = false
+  let stopping = false
+  let activeUploads = 0
+  const identity = {
     buildFingerprint,
-    status: "ok",
+    ownerKind: opts.ownerKind ?? "standalone",
+    appVersion: DAEMON_APP_VERSION,
+    protocolVersion: DAEMON_PROTOCOL_VERSION,
     profile: opts.profile,
     pid: process.pid,
     daemonInstanceId,
   }
-  ctx.rpc.register({ method: "daemon.health", handler: () => ({ ...health }) })
+  function workload(fromRpc: boolean) {
+    const row = store
+      .sql(`SELECT
+      (SELECT count(*) FROM turns WHERE status IN
+        ('queued','running','waiting_gate')) AS activeTurns,
+      (SELECT count(*) FROM decision_gates WHERE status='pending') AS waitingGates,
+      (SELECT count(*) FROM runtime_holds) AS activeHolds`)
+      .get()
+    const activeTurns = Number(row?.activeTurns)
+    const waitingGates = Number(row?.waitingGates)
+    const activeHolds = Number(row?.activeHolds)
+    // Conservatively count plugin calls, excluding this control RPC.
+    const activeWrites =
+      workerPool.pending() +
+      activeUploads +
+      ctx.rpc.pendingCalls -
+      Number(fromRpc)
+    return {
+      activeTurns,
+      waitingGates,
+      activeHolds,
+      activeWrites,
+      restartSafe:
+        ready &&
+        !stopping &&
+        activeTurns + waitingGates + activeHolds + activeWrites === 0,
+    }
+  }
+  function health(fromRpc: boolean) {
+    return {
+      ...identity,
+      ...workload(fromRpc),
+      status: stopping ? "stopping" : ready ? "ok" : "starting",
+    }
+  }
+  // Yield between batches and recheck the same admission fence as shutdown.
+  let maintenanceTimer: NodeJS.Timeout | undefined
+  function scheduleMaintenance(delay = 10_000) {
+    if (!ready || stopping) return
+    clearTimeout(maintenanceTimer)
+    maintenanceTimer = setTimeout(() => {
+      try {
+        if (!workload(false).restartSafe) return scheduleMaintenance()
+        const { done } = compactHistoricalTurns(store, {
+          maxTurnsPerPass: 2,
+          maxMsPerPass: 25,
+        })
+        if (!done) return scheduleMaintenance(250)
+        const limit = 500
+        const events = pruneDomainEvents(store, { keepLatest: 50_000, limit })
+        const effects = pruneOutboxEffects(store, {
+          completedRetentionDays: 7,
+          failedRetentionDays: 30,
+          limit,
+        })
+        const incremental =
+          store.sql("PRAGMA auto_vacuum").get()?.auto_vacuum === 2
+        if (incremental) store.sql("PRAGMA incremental_vacuum(200)").all()
+        const pages =
+          incremental &&
+          Number(store.sql("PRAGMA freelist_count").get()?.freelist_count)
+        scheduleMaintenance(
+          events >= limit || effects >= limit || pages ? 250 : 300_000,
+        )
+      } catch (error) {
+        logger("Idle database maintenance failed", error)
+        scheduleMaintenance(60_000)
+      }
+    }, delay)
+    maintenanceTimer.unref()
+  }
+  function stopAdmission() {
+    clearTimeout(maintenanceTimer)
+    stopping = true
+    ctx.rpc.stopAccepting()
+    void workerPool.shutdown(STOP_IDLE_TIMEOUT_MS)
+  }
+  ctx.rpc.register({ method: "daemon.health", handler: () => health(true) })
+  const shutdownInput = z
+    .strictObject({
+      force: z.boolean().optional(),
+      daemonInstanceId: z.string().min(1).optional(),
+    })
+    .default({})
+  ctx.rpc.register({
+    method: "daemon.shutdown",
+    inputSchema: shutdownInput,
+    handler: (params) => {
+      const { force, daemonInstanceId: expected } = params as z.infer<
+        typeof shutdownInput
+      >
+      if (expected && expected !== daemonInstanceId)
+        return { ok: false, busy: false, reason: "instance_mismatch" }
+      const state = workload(true)
+      if (!ready || (!force && !state.restartSafe))
+        return { ok: false, busy: true, ...state }
+      // No await between checking idleness and closing admission. Defer
+      // transport teardown until the router has written the acknowledgement.
+      stopAdmission()
+      setImmediate(() => {
+        const completion = stop()
+        opts.onShutdown?.(completion)
+        void completion.catch((error) =>
+          logger("Daemon shutdown failed", error),
+        )
+      })
+      return { ok: true, stopping: true, pid: process.pid, daemonInstanceId }
+    },
+  })
   // Read-only hydration RPCs (BF-1): the workbench UI seeds its entity
   // projections from these on connect/reload, then applies live deltas
   // from the event stream. They never emit events and never mutate the
@@ -978,13 +1117,7 @@ async function bootDaemon(
       const { workspaceId, includeHistoricalTurnEvents } = params as z.infer<
         typeof snapshotInput
       >
-      // Keep the event fence and all projections on one SQLite snapshot.
-      return store.orchestrator.transaction(() => {
-        const snapshotSeq = Number(
-          store
-            .sql("SELECT COALESCE(MAX(seq), 0) AS seq FROM domain_events")
-            .get()?.seq,
-        )
+      return store.readSnapshot((snapshotSeq) => {
         const workspaces = store.workspaces
           .list()
           .filter((ws) => !workspaceId || ws.id === workspaceId)
@@ -997,17 +1130,12 @@ async function bootDaemon(
         const turns = threads.flatMap((thread) =>
           store.turns.listByThread(thread.id),
         )
-        // Preserve the entire timeline for every turn with WorkLog activity.
-        const hasActivity = store.sql(
-          "SELECT 1 FROM turn_events WHERE turn_id = ? AND kind <> 'text_delta' LIMIT 1",
-        )
         const turnEvents = turns.flatMap((turn) => {
           if (
             includeHistoricalTurnEvents ||
             turn.status === "queued" ||
             turn.status === "running" ||
-            turn.status === "waiting_gate" ||
-            hasActivity.get(turn.id)
+            turn.status === "waiting_gate"
           ) {
             return store.turnEvents.listByTurn(turn.id)
           }
@@ -1036,6 +1164,9 @@ async function bootDaemon(
           activeHolds: store.orchestrator.listActiveHolds(workspaceId),
           turns,
           turnEvents,
+          turnEventSummaries: turns.map((turn) =>
+            store.turnEvents.summary(turn.id),
+          ),
           artifacts: threads.flatMap((thread) =>
             store.artifacts.listByThread(thread.id),
           ),
@@ -1110,48 +1241,50 @@ async function bootDaemon(
     handler: (params) =>
       listExternalSessions.all((params as { workspaceId: string }).workspaceId),
   })
-  function importLead(workspaceId: string, providerId: string) {
-    const agents = store.agents.listByWorkspace(workspaceId)
-    const matches = agents.filter((agent) => agent.providerId === providerId)
-    const first = matches[0]
-    if (
-      first &&
-      !matches.some(
-        (agent) =>
-          agent.id !== first.id &&
-          agent.name.toLowerCase() === first.name.toLowerCase(),
-      )
-    )
-      return first
-
-    // Imported sessions carry no persona ID. Never break a tie by row order.
-    const names = Map.groupBy(agents, (agent) => agent.name.toLowerCase())
-    const base = providerId === "claude-code" ? "claude" : providerId
-    for (let n = 1; ; n++) {
-      const name = n === 1 ? base : `${base} ${n}`
-      const existing = names.get(name.toLowerCase())
-      if (!existing)
-        return store.agents.create({
-          workspaceId,
-          name,
-          providerId,
-          permissionPolicy: "ask",
-        })
-      const [candidate] = existing
-      if (
-        existing.length === 1 &&
-        candidate.workspaceId === workspaceId &&
-        candidate.providerId === providerId &&
-        candidate.permissionPolicy === "ask" &&
-        !candidate.systemPrompt &&
-        !candidate.description &&
-        !candidate.hostToolsPolicy &&
-        !candidate.defaultModel &&
-        !candidate.defaultConfigOptions
-      )
-        return candidate
-    }
+  const probes = z.array(EngineProbeSchema)
+  async function probeEngine(providerId: string) {
+    if (!ctx.rpc.has("acp.probePresets")) return
+    const result = await ctx.rpc.dispatch("acp.probePresets", {})
+    return probes.parse(result).find((p) => p.id === providerId)
   }
+  function ensureEngine(
+    providerId: string,
+    probe?: z.infer<typeof EngineProbeSchema>,
+    overrides?: z.infer<typeof ensureEngineInput>,
+  ) {
+    // Offline imports can reuse an existing engine even without a runtime.
+    const current = !probe
+      ? store.agents.get(`engine:${providerId}`)
+      : undefined
+    return (
+      current ??
+      store.agents.ensureEngine({
+        providerId,
+        displayName: overrides?.displayName ?? probe?.label,
+        permissionPolicy:
+          overrides?.permissionPolicy ?? probe?.permissionPolicy,
+        hostToolsPolicy: probe?.hostToolsPolicy,
+        defaultModel: probe?.defaultModel,
+        defaultConfigOptions: probe?.defaultConfigOptions,
+      })
+    )
+  }
+  const ensureEngineInput = z.strictObject({
+    providerId: EngineProbeSchema.shape.id,
+    permissionPolicy: PermissionPolicySchema.optional(),
+    displayName: z.string().trim().min(1).optional(),
+  })
+  ctx.rpc.register({
+    method: "agent.ensureEngine",
+    inputSchema: ensureEngineInput,
+    handler: async (params) => {
+      const input = params as z.infer<typeof ensureEngineInput>
+      const probe = await probeEngine(input.providerId)
+      if (!probe?.available || probe.enabled === false)
+        throw new Error("CLI engine unavailable")
+      return ensureEngine(input.providerId, probe, input)
+    },
+  })
   const transcript = z.strictObject({
     workspaceId: z.string().min(1),
     providerId: z.string().min(1),
@@ -1173,17 +1306,18 @@ async function bootDaemon(
     method: "thread.importTranscript",
     internal: true,
     inputSchema: transcript,
-    handler: (params) =>
-      store.orchestrator.transaction(() => {
-        const {
-          workspaceId,
-          providerId,
-          title,
-          repoPath,
-          worktreeId,
-          externalSessionId,
-          messages,
-        } = params as z.infer<typeof transcript>
+    handler: async (params) => {
+      const {
+        workspaceId,
+        providerId,
+        title,
+        repoPath,
+        worktreeId,
+        externalSessionId,
+        messages,
+      } = params as z.infer<typeof transcript>
+      const probe = await probeEngine(providerId)
+      return store.orchestrator.transaction(() => {
         const workspace = store.workspaces.get(workspaceId)
         if (!workspace) throw new Error("Workspace not found")
         if (externalSessionId) {
@@ -1212,7 +1346,7 @@ async function bootDaemon(
         ) {
           throw new Error("Active worktree not found in workspace")
         }
-        const lead = importLead(workspaceId, providerId)
+        const lead = ensureEngine(providerId, probe)
         const { id: channelId } = store.channels.create({
           workspaceId,
           name: title,
@@ -1252,7 +1386,8 @@ async function bootDaemon(
           title,
           importedMessages: messages.length,
         }
-      }),
+      })
+    },
   })
   ctx.rpc.register({
     method: "fs.listDirs",
@@ -1309,10 +1444,12 @@ async function bootDaemon(
         workspaceId?: string
         includeArchived?: boolean
       }
-      return store.agents.listByWorkspace(
-        workspaceId,
-        includeArchived === undefined ? undefined : { includeArchived },
-      )
+      return store.agents
+        .listByWorkspace(
+          workspaceId,
+          includeArchived === undefined ? undefined : { includeArchived },
+        )
+        .filter((agent) => agent.kind !== "engine" || !agent.workspaceId)
     },
   })
   ctx.rpc.register({
@@ -1320,6 +1457,21 @@ async function bootDaemon(
     inputSchema: z.object({ threadId: z.string().min(1) }),
     handler: async (params: unknown) =>
       store.turns.listByThread((params as { threadId: string }).threadId),
+  })
+  ctx.rpc.register({
+    method: "turn.getEvents",
+    inputSchema: TurnEventsInputSchema,
+    handler: (params) => {
+      const page = store.readSnapshot((snapshotSeq) => ({
+        daemonInstanceId,
+        snapshotSeq,
+        ...store.turnEvents.page(params as TurnEventsInput),
+      }))
+      // Hydration uses a rowid cursor. Leave a quiet interval between the
+      // last multi-page read and any compaction that could absorb that row.
+      if (page.hasMore) scheduleMaintenance()
+      return page
+    },
   })
   ctx.rpc.register({
     method: "turnEvent.listByTurn",
@@ -1419,11 +1571,8 @@ async function bootDaemon(
       method,
       handler: async () => ({
         homeDir: opts.homeDir,
-        buildFingerprint,
-        daemonInstanceId,
-        pid: process.pid,
+        ...identity,
         dbPath: opts.dbPath,
-        profile: opts.profile,
         host,
         port,
         uptimeMs: Date.now() - startedAt,
@@ -1784,6 +1933,9 @@ async function bootDaemon(
 
   const router = new RpcRouter(ctx.rpc, logger)
   const server: HttpServer = createServer((req, res) => {
+    if (stopping) return sendJson(res, 503, { error: "Daemon stopping" })
+    const upload = req.method !== "GET" && req.url?.split("?")[0] !== "/api/rpc"
+    if (upload) activeUploads++
     const request = handleRequest(req, res).catch((error) => {
       logger("request handler crashed", error)
       if (!res.headersSent) {
@@ -1791,9 +1943,13 @@ async function bootDaemon(
       }
     })
     resources.requests.add(request)
-    void request.finally(() => resources.requests.delete(request))
+    void request.finally(() => {
+      resources.requests.delete(request)
+      if (upload) activeUploads--
+    })
   })
   server.on("upgrade", (req, socket, head) => {
+    if (stopping) return socket.destroy()
     handleUpgrade(req, socket, head).catch((error) => {
       logger("upgrade handler crashed", error)
       socket.destroy()
@@ -1879,7 +2035,7 @@ async function bootDaemon(
       req.method === "GET" &&
       (url.pathname === "/api/health" || url.pathname === "/healthz")
     )
-      return sendJson(res, 200, health)
+      return sendJson(res, ready ? 200 : 503, health(false))
     if (url.pathname === "/api/rpc" && req.method === "POST") {
       let body: string
       try {
@@ -1892,6 +2048,7 @@ async function bootDaemon(
         throw error
       }
       try {
+        if (stopping) return sendJson(res, 503, { error: "Daemon stopping" })
         const response = await router.handle(body)
         sendJson(res, 200, response)
       } catch (error) {
@@ -2261,20 +2418,26 @@ async function bootDaemon(
     typeof address === "object" && address !== null
       ? address.port
       : (opts.port ?? 0)
+  // Keep wildcard binds distinct from the local URL used by plugins.
+  // Desktop only manages a daemon actually bound to loopback.
+  const bindHost =
+    host.includes(":") && !host.startsWith("[")
+      ? `[${host}]`
+      : host || "0.0.0.0"
+  const url = `http://${bindHost}:${port}`
   const bridgeHost =
-    host === "0.0.0.0" || host === ""
+    bindHost === "0.0.0.0"
       ? "127.0.0.1"
-      : host === "::" || host === "[::]"
+      : bindHost === "[::]"
         ? "[::1]"
-        : host.includes(":") && !host.startsWith("[")
-          ? `[${host}]`
-          : host
+        : bindHost
   ctx.daemonEndpoint = {
     daemonUrl: `http://${bridgeHost}:${port}`,
     daemonToken: token,
     mintCollabToken,
   }
   try {
+    resources.lock.updateAddress(port, url)
     await ctx.start()
     store.orchestrator.replayPending(store.outbox.listPending())
     if (opts.token === undefined) {
@@ -2293,8 +2456,11 @@ async function bootDaemon(
     throw error
   }
 
+  ready = true
+  scheduleMaintenance()
   let stopPromise: Promise<void> | null = null
   function stop(): Promise<void> {
+    if (!stopping) stopAdmission()
     stopPromise ??= Promise.resolve().then(shutdown)
     return stopPromise
   }
@@ -2320,7 +2486,7 @@ async function bootDaemon(
   }
 
   return {
-    url: `http://${host}:${port}`,
+    url,
     port,
     token,
     ctx,

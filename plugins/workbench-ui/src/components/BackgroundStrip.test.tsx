@@ -247,6 +247,7 @@ it("expands live hold and scoped terminals without counting shells as tasks", as
     stores.agent.set(() => [
       {
         id: "agent",
+        kind: "role",
         name: "Pilot",
         providerId: "codex",
         permissionPolicy: "ask",

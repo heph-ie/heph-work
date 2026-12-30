@@ -390,7 +390,7 @@ it("keeps provider history read-only, masks secrets, and refreshes the selected 
   select(/Background search/)
   const drawer = screen.getByTestId("subagent-drawer")
   expect(drawer.textContent).toContain("Search the repository")
-  expect(drawer.textContent).toContain(en.providerSubagentReadOnly)
+  expect(drawer.textContent).toContain(en.nativeSubagent)
   for (const control of [
     "composer-input",
     "subagent-stop",
@@ -441,7 +441,7 @@ it("keeps managed and native tabs in opening order and closes to an adjacent tab
     second.title,
   ])
   fireEvent.click(overview())
-  expect(overview().textContent).toBe(en.subagents)
+  expect(overview().textContent).toBe(en.childRuns)
   expect(activeTab()).toBeUndefined()
   expect(screen.getAllByTestId("subagent-list-row")).toHaveLength(3)
   fireEvent.click(row(/Review/))
@@ -454,7 +454,8 @@ it("keeps managed and native tabs in opening order and closes to an adjacent tab
   const providerTab = tabs().find((tab) => tab.title === provider.title)
   if (!providerTab) throw new Error("Missing provider tab")
   fireEvent.click(providerTab)
-  expect(screen.getByText(en.providerSubagentReadOnly)).toBeTruthy()
+  expect(screen.getAllByText(en.nativeSubagent)).toHaveLength(2)
+  expect(screen.getByText(en.accessReadonly)).toBeTruthy()
   close(provider.title)
   expect(activeTab()?.title).toBe(second.title)
   expect(screen.getByTestId("composer-input")).toBeTruthy()
@@ -609,4 +610,50 @@ it("remembers a child's manual work disclosure across sibling switches", () => {
   expect(screen.queryByText("Reasoning")).toBeNull()
   select(/Review/)
   expect(screen.getByText("Reasoning")).toBeTruthy()
+})
+
+it("shows engine and role identities in each tab and the selected run header", () => {
+  const { stores } = setup()
+  act(() => {
+    stores.agent.set(() => [
+      {
+        id: "agent",
+        name: "Claude Code",
+        providerId: "claude-code",
+        kind: "engine",
+        permissionPolicy: "ask",
+        createdAt,
+      },
+      {
+        id: "reviewer",
+        name: "Reviewer",
+        providerId: "claude-code",
+        kind: "role",
+        permissionPolicy: "ask",
+        createdAt,
+      },
+    ])
+    stores.delegatedTask.set(() => [
+      first,
+      { ...second, targetAgentProfileId: "reviewer" },
+    ])
+  })
+  expect(screen.getByTestId("subagent-drawer").dataset.runKind).toBe(
+    "delegation",
+  )
+  expect(activeTab()?.textContent).toContain("Delegated · Claude Code — Review")
+  expect(
+    activeTab()?.querySelector('[data-avatar-kind="engine"] svg'),
+  ).toBeTruthy()
+  expect(screen.getByTestId("subagent-status").textContent).toContain(
+    "Delegated · Claude Code",
+  )
+  select(/Write/)
+  expect(activeTab()?.textContent).toContain("Delegated · Reviewer — Write")
+  expect(
+    activeTab()?.querySelector('[data-avatar-kind="notionists"]'),
+  ).toBeTruthy()
+  expect(screen.getByTestId("subagent-status").textContent).toContain(
+    "Delegated · Reviewer",
+  )
 })

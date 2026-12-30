@@ -15,6 +15,7 @@ import {
   projectTurnSegments,
   type ToolTraceSummary,
 } from "../lib/turn-segments.js"
+import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { TurnStream } from "./TurnStream.js"
 import { WorkLog } from "./WorkLog.js"
@@ -759,4 +760,42 @@ it("rejects file previews for paths outside the selected workspace", () => {
   const row = screen.getByTestId("tool-trace-item-t0")
   expect(row.textContent).toContain("/repo-other/key")
   expect(within(row).queryByRole("button")).toBeNull()
+})
+
+it("opens settled thinking lazily without losing the completed reply", async () => {
+  const completed: Turn = {
+    ...turn,
+    status: "completed",
+    completedReply: "Existing reply",
+  }
+  stores.turn.set(() => [completed])
+  const pending = Promise.withResolvers<unknown>()
+  const call = vi.fn().mockReturnValue(pending.promise)
+  stores.turnHistory.seed({ call } as unknown as DaemonRpcClient, {
+    daemonInstanceId: "daemon",
+    snapshotSeq: 4,
+    turns: [completed],
+    turnEventSummaries: [
+      { turnId: turn.id, eventCount: 1, kinds: ["thinking"], toolCount: 0 },
+    ],
+  })
+  expect(call).not.toHaveBeenCalled()
+  render(<TurnStream compact threadId={turn.threadId} />)
+  expect(screen.getByText("Existing reply")).toBeTruthy()
+  expect(call).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    pending.resolve({
+      daemonInstanceId: "daemon",
+      snapshotSeq: 4,
+      events: [segment.events[0]],
+      hasMore: false,
+      nextAfterSequence: 1,
+    })
+    await pending.promise
+  })
+  expect(screen.getByText("Existing reply")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: en.thought }))
+  expect(screen.getByTestId("thinking-block-turn").textContent).toContain(
+    "Checking tests",
+  )
 })

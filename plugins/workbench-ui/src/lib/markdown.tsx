@@ -1,4 +1,4 @@
-import type { AgentProfile } from "@heph/protocol"
+import type { AgentProfile, ExplicitDelegationTarget } from "@heph/protocol"
 import {
   hasControlChar,
   isSafeMarkdownUrl,
@@ -9,11 +9,13 @@ import {
 import { ChevronDown, FileText } from "lucide-react"
 import { type ReactNode, useState } from "react"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
 import { dispatchOpenWorkspaceFile } from "./ui-events.js"
 
 export { type MarkdownLabels, stripMarkdown } from "@heph/ui"
 
 export interface MarkdownOptions extends MarkdownLabels {
+  delegationTargets?: readonly ExplicitDelegationTarget[]
   labels?: MarkdownLabels
   basePath?: string
   onOpenImage?: (src: string, alt: string) => void
@@ -187,6 +189,7 @@ export function renderMarkdown(
   keyPrefix = "md",
   options: MarkdownOptions = {},
 ): ReactNode[] {
+  const targets = options.delegationTargets ?? []
   return render(
     text,
     {
@@ -209,24 +212,48 @@ export function renderMarkdown(
           />
         )
       },
+      mentionTokens: text.includes("@")
+        ? [
+            ...targets.map((target) => target.label ?? ""),
+            ...agents.map((agent) => agent.name),
+          ]
+        : undefined,
       renderMention: (name, key) => {
-        const matched = agents.find(
-          (a) => a.name.toLowerCase() === name.toLowerCase(),
+        const token = name.toLowerCase()
+        const target = targets.find(
+          (item) => item.label?.toLowerCase() === token,
         )
+        const matched =
+          target?.kind === "engine"
+            ? {
+                kind: "engine" as const,
+                name: target.label ?? name,
+                providerId: target.providerId,
+              }
+            : agents.find((agent) =>
+                target
+                  ? agent.id === target.agentProfileId
+                  : agent.name.toLowerCase() === token,
+              )
         if (!matched) return null
         const tone = toneForAgent(matched.providerId)
         return (
           <span
             className="inline-flex items-center gap-1 rounded-[5px] py-[1px] pl-1 pr-1.5 align-[-2px] text-[12px] font-medium"
+            data-mention-kind={matched.kind}
+            data-provider-id={matched.providerId}
             key={key}
             style={{ background: tone.bg, color: tone.fg }}
           >
-            <AgentAvatar
-              avatar={matched.avatar}
-              name={matched.name}
-              providerId={matched.providerId}
-              size="xs"
-            />
+            {matched.kind === "engine" ? (
+              <AgentIcon
+                agentId={matched.providerId}
+                label={matched.name}
+                size={13}
+              />
+            ) : (
+              <AgentAvatar {...matched} size="xs" />
+            )}
             {matched.name}
           </span>
         )

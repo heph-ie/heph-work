@@ -1,4 +1,4 @@
-import type { AgentProfile } from "@heph/protocol"
+import type { AgentProfile, HostToolsPolicy } from "@heph/protocol"
 import {
   Button,
   ConfirmDialog,
@@ -9,6 +9,7 @@ import {
   isImeCompositionKey,
   Select,
   SettingsCard,
+  SettingsRow,
   Switch,
   Textarea,
 } from "@heph/ui"
@@ -24,11 +25,18 @@ import {
   accessLevelLabel,
   readDefaultAccessLevel,
   readDefaultHostToolsPolicy,
+  writeDefaultAccessLevel,
+  writeDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
-import { PRESET_LABELS, upsertEntity } from "../lib/project-helpers.js"
-import { useEngineIds } from "../lib/useEngineIds.js"
+import {
+  DEFAULT_PRESET_PRIORITY,
+  engineLabel,
+  upsertEntity,
+} from "../lib/project-helpers.js"
+import { useEnginePresets } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Policy } from "./AgentLaunchSettings.js"
+import { AgentIcon } from "../primitives/AgentIcon.js"
+import { PermissionDefault, Policy } from "./AgentLaunchSettings.js"
 
 type ProfileAction = "archive" | "unarchive" | "remove"
 
@@ -37,8 +45,10 @@ export function SettingsAgentsView() {
   const [showArchived, setShowArchived] = useState(false)
   const workspaces = useStore(stores.workspace)
   const profiles = Map.groupBy(
-    useStore(stores.agent).filter((a) => showArchived || !a.archivedAt),
-    (agent) => agent.workspaceId,
+    useStore(stores.agent).filter(
+      (a) => a.kind !== "engine" && (showArchived || !a.archivedAt),
+    ),
+    (agent) => agent.workspaceId ?? undefined,
   )
   const globals = profiles.get(undefined) ?? []
   const [editor, setEditor] = useState<AgentProfile | "create">()
@@ -78,7 +88,7 @@ export function SettingsAgentsView() {
     const action = agent.archivedAt ? "unarchive" : "archive"
     const Icon = agent.archivedAt ? ArchiveRestore : Archive
     const summary = [
-      PRESET_LABELS[agent.providerId] ?? agent.providerId,
+      engineLabel({ id: agent.providerId }),
       agent.defaultModel ?? t.cliDefaultOption,
       accessLevelLabel(agent.permissionPolicy, t),
     ].join(" · ")
@@ -155,7 +165,7 @@ export function SettingsAgentsView() {
           </div>
         }
       >
-        {!globals.length && (
+        {!profiles.size && (
           <div className="px-4 py-8 text-center text-ink-muted">
             {t.noAgents}
           </div>
@@ -172,6 +182,7 @@ export function SettingsAgentsView() {
           )
         )
       })}
+      <RoleDefaults />
       {editor && (
         <AgentEditor
           agent={editor === "create" ? undefined : editor}
@@ -229,7 +240,10 @@ function AgentEditor({
 }) {
   const { client, stores, t, preferences } = useApp()
   const formId = useId()
-  const engines = useEngineIds(false)
+  const presets = useEnginePresets(false)
+  const engines = presets.length
+    ? presets.map((engine) => engine.id)
+    : DEFAULT_PRESET_PRIORITY
   const [name, setName] = useState(agent?.name ?? "")
   const [description, setDescription] = useState(agent?.description ?? "")
   const [systemPrompt, setPrompt] = useState(agent?.systemPrompt ?? "")
@@ -358,7 +372,16 @@ function AgentEditor({
               value={providerId}
               options={[...new Set([...engines, providerId])].map((value) => ({
                 value,
-                label: PRESET_LABELS[value] ?? value,
+                label: engineLabel(
+                  presets.find((engine) => engine.id === value) ?? {
+                    id: value,
+                  },
+                ),
+                icon: (
+                  <span aria-hidden>
+                    <AgentIcon agentId={value} size={16} />
+                  </span>
+                ),
               }))}
               onChange={(id) => {
                 if (id === providerId) return
@@ -421,5 +444,54 @@ function AgentEditor({
         )}
       </form>
     </Dialog>
+  )
+}
+
+function RoleDefaults() {
+  const { t } = useApp()
+  const [level, setLevel] = useState(readDefaultAccessLevel)
+  return (
+    <details>
+      <summary className="cursor-pointer text-label text-ink-secondary">
+        {t.roleDefaults}
+      </summary>
+      <SettingsCard>
+        <PermissionDefault
+          level={level}
+          testId="default-permission-policy"
+          onChange={(next) => {
+            writeDefaultAccessLevel(next)
+            setLevel(next)
+          }}
+        />
+        <HostToolsDefault />
+      </SettingsCard>
+    </details>
+  )
+}
+function HostToolsDefault() {
+  const { t } = useApp()
+  const [tools, setTools] = useState(readDefaultHostToolsPolicy)
+  const toolsOptions = [
+    { value: "agent", label: t.hostToolsAgent },
+    { value: "host", label: t.hostToolsHost },
+  ] as const
+
+  return (
+    <SettingsRow
+      label={t.defaultHostToolsPolicy}
+      description={t.hostToolsPolicyDesc}
+    >
+      <Select<HostToolsPolicy>
+        testId="default-host-tools-policy"
+        ariaLabel={t.defaultHostToolsPolicy}
+        options={toolsOptions}
+        value={tools}
+        onChange={(next) => {
+          writeDefaultHostToolsPolicy(next)
+          setTools(next)
+        }}
+      />
+    </SettingsRow>
   )
 }

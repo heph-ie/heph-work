@@ -23,6 +23,7 @@ afterEach(() => {
 
 const createdAt = "2026-12-24T00:00:00Z"
 const agent = {
+  kind: "role" as const,
   id: "lead",
   name: "Lead",
   providerId: "codex",
@@ -54,11 +55,18 @@ function mount(
       if (request) return request
       switch (method) {
         case "acp.probePresets":
-          return [{ id: "codex", available: true }]
+          return []
         case "worktree.inspect":
           return { isGit: true }
-        case "agent.create":
-          return { ...params, id: "created", createdAt }
+        case "agent.ensureEngine":
+          return {
+            ...params,
+            kind: "engine",
+            id: `engine:${params.providerId}`,
+            name: "Codex",
+            permissionPolicy: "ask",
+            createdAt,
+          }
         case "channel.create":
           return { ...params, id: `channel-${++channel}`, maxAutoHops: 5 }
         case "thread.create":
@@ -193,17 +201,20 @@ it("retries with current profile permissions without restoring a stale agent", a
 
 it("keeps a materialized preset's access limit when retrying after channel creation fails", async () => {
   const { call } = mount((method) => {
+    if (method === "acp.probePresets")
+      return Promise.resolve([{ id: "codex", available: true }])
     if (method === "channel.create")
       return Promise.reject(new Error("Channel unavailable"))
   })
   fireEvent.click(screen.getByTestId("start-agent-picker"))
-  fireEvent.click(await screen.findByText("Codex", { selector: "span" }))
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Codex", pressed: true }),
+  )
   send("Review")
   await screen.findByRole("alert")
-  expect(call).toHaveBeenCalledWith(
-    "agent.create",
-    expect.objectContaining({ permissionPolicy: "ask" }),
-  )
+  expect(call).toHaveBeenCalledWith("agent.ensureEngine", {
+    providerId: "codex",
+  })
   fireEvent.click(screen.getByTestId("composer-permissions-chip"))
   expect(screen.getByTestId("composer-access-option-ask")).toBeTruthy()
   expect(screen.queryByTestId("composer-access-option-full_access")).toBeNull()
@@ -361,6 +372,10 @@ it("forwards a selected CLI chip to the first DM turn without adding a member", 
         { id: "claude-code", label: "Claude Code", available: true },
       ])
   })
+  fireEvent.click(screen.getByTestId("start-agent-picker"))
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Lead", pressed: false }),
+  )
   fireEvent.change(screen.getByTestId("composer-input"), {
     target: { value: "让@cc" },
   })
@@ -423,3 +438,147 @@ it.each(["before", "after"])(
     expect(uploadAttachment).toHaveBeenCalledTimes(1)
   },
 )
+
+it("lists available engines once, omits empty role sections and uses engine defaults before first launch", async () => {
+  const { call, stores } = mount((method) => {
+    if (method === "acp.probePresets")
+      return Promise.resolve([
+        {
+          id: "custom",
+          label: "Local Pilot",
+          available: true,
+          permissionPolicy: "readonly",
+          defaultModel: "fast",
+          defaultConfigOptions: { reasoning_effort: "high" },
+        },
+        { id: "claude-code", available: true },
+        { id: "offline", available: false },
+        { id: "disabled", available: true, enabled: false },
+      ])
+    if (method === "acp.describeOptions")
+      return Promise.resolve({
+        models: {
+          currentModelId: "base",
+          availableModels: [{ modelId: "base" }, { modelId: "fast" }],
+        },
+        configOptions: [
+          {
+            id: "reasoning_effort",
+            currentValue: "low",
+            options: [{ value: "low" }, { value: "high" }],
+          },
+        ],
+      })
+    if (method === "agent.ensureEngine")
+      return Promise.resolve({
+        ...agent,
+        id: "engine:custom",
+        kind: "engine",
+        name: "Local Pilot",
+        providerId: "custom",
+        permissionPolicy: "readonly",
+      })
+  })
+  act(() =>
+    stores.agent.set(() => [
+      {
+        ...agent,
+        kind: "engine",
+        id: "engine-alpha-claude-code.ask",
+        name: "Claude Code",
+        providerId: "claude-code",
+      },
+    ]),
+  )
+  const picker = await screen.findByTestId("start-agent-picker")
+  expect(picker.textContent).toContain("Claude Code")
+  expect(picker.querySelector('[data-avatar-kind="engine"] svg')).toBeTruthy()
+  fireEvent.click(picker)
+  expect(screen.getByText("CLI Engines")).toBeTruthy()
+  expect(screen.queryByText("Roles")).toBeNull()
+  expect(screen.queryByText(/offline|disabled/)).toBeNull()
+  expect(
+    screen.getAllByRole("button", { name: "Claude Code", pressed: true }),
+  ).toHaveLength(1)
+  fireEvent.click(
+    screen.getByRole("button", { name: "Local Pilot", pressed: false }),
+  )
+  expect(
+    screen.getByTestId("composer-permissions-chip").dataset.accessValue,
+  ).toBe("readonly")
+  await waitFor(() =>
+    expect(
+      screen.getByTestId("composer-options-trigger").textContent,
+    ).toContain("fast"),
+  )
+  expect(call).not.toHaveBeenCalledWith("agent.ensureEngine", expect.anything())
+  send("Review")
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "channels.postHumanMessage",
+      expect.objectContaining({
+        executionConfig: {
+          model: "fast",
+          configOptions: { reasoning_effort: "high" },
+        },
+      }),
+    ),
+  )
+  expect(call).toHaveBeenCalledWith("agent.ensureEngine", {
+    providerId: "custom",
+  })
+  expect(call).toHaveBeenCalledWith(
+    "channel.create",
+    expect.objectContaining({
+      leadAgentId: "engine:custom",
+      memberAgentIds: ["engine:custom"],
+    }),
+  )
+  expect(call).not.toHaveBeenCalledWith("agent.create", expect.anything())
+})
+
+it("adds a role to an engine-led team without including a delegation identity", async () => {
+  const { call, stores } = mount((method) =>
+    method === "acp.probePresets"
+      ? Promise.resolve([{ id: "codex", available: true }])
+      : undefined,
+  )
+  act(() =>
+    stores.agent.set(() => [
+      agent,
+      {
+        ...agent,
+        kind: "engine",
+        id: "engine-alpha-codex.readonly",
+        name: "Narrowed",
+      },
+      { ...agent, id: "elsewhere", name: "Elsewhere", workspaceId: "beta" },
+      { ...agent, id: "old", name: "Archived", archivedAt: createdAt },
+    ]),
+  )
+  fireEvent.click(screen.getByTestId("start-agent-picker"))
+  await screen.findByRole("button", { name: "Codex", pressed: true })
+  expect(screen.getByText("Roles")).toBeTruthy()
+  expect(screen.queryByText(/Narrowed|Elsewhere|Archived/)).toBeNull()
+  fireEvent.click(screen.getByLabelText("Teammates Lead"))
+  send("Review")
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "channel.create",
+      expect.objectContaining({
+        leadAgentId: "engine:codex",
+        kind: "channel",
+        memberAgentIds: ["engine:codex", "lead"],
+      }),
+    ),
+  )
+})
+
+it("links to engine settings if no engine or role is available", () => {
+  const { stores, nav, call } = mount()
+  act(() => stores.agent.set(() => []))
+  expect(screen.queryByTestId("start-agent-picker")).toBeNull()
+  fireEvent.click(screen.getByRole("button", { name: "CLI Engines" }))
+  expect(nav.route.getSnapshot()).toEqual({ kind: "settings-acp-agents" })
+  expect(call).not.toHaveBeenCalledWith("agent.ensureEngine", expect.anything())
+})

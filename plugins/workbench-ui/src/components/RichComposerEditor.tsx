@@ -1,4 +1,7 @@
-import type { ExplicitDelegationTarget } from "@heph/protocol"
+import type {
+  AgentAvatar as AgentAvatarModel,
+  ExplicitDelegationTarget,
+} from "@heph/protocol"
 import { type Editor, Node } from "@tiptap/core"
 import type { Node as DocNode } from "@tiptap/pm/model"
 import {
@@ -18,6 +21,7 @@ import {
   useState,
 } from "react"
 import { isImeCompositionKey } from "../lib/ime.js"
+import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 
 export interface ChipAttrs {
@@ -27,12 +31,14 @@ export interface ChipAttrs {
   label: string
   token: string
   path?: string
+  avatar?: AgentAvatarModel
   providerId?: string
   artifactId?: string
 }
 
 function Chip({ node, selected }: NodeViewProps) {
-  const { kind, source, label, path, providerId } = node.attrs as ChipAttrs
+  const { kind, source, label, path, providerId, avatar } =
+    node.attrs as ChipAttrs
   return (
     <NodeViewWrapper
       as="span"
@@ -43,7 +49,7 @@ function Chip({ node, selected }: NodeViewProps) {
     >
       {kind === "command" ? (
         <span
-          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-px font-mono text-[12px] font-medium ${source === "skill" ? "bg-status-warn text-status-warn-fg shadow-[inset_0_0_0_0.5px_rgba(183,127,112,0.28)]" : source === "mcp" ? "bg-status-done text-status-done-fg shadow-[inset_0_0_0_0.5px_rgba(122,138,113,0.28)]" : "bg-accent-soft text-accent-text shadow-[inset_0_0_0_0.5px_rgba(104,103,137,0.28)]"}`}
+          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-px font-mono text-[12px] font-medium shadow-hairline ${source === "skill" ? "bg-status-warn text-status-warn-fg" : source === "mcp" ? "bg-status-done text-status-done-fg" : "bg-accent-soft text-accent-text"}`}
         >
           {source === "mcp" && (
             <Plug
@@ -56,13 +62,24 @@ function Chip({ node, selected }: NodeViewProps) {
           /{label}
         </span>
       ) : kind === "agent" || kind === "engine" ? (
-        <span className="inline-flex items-center gap-1 rounded-[5px] bg-accent-soft px-1.5 py-[1px] text-[13px] font-medium text-accent-text shadow-[inset_0_0_0_0.5px_rgba(104,103,137,0.28)]">
-          <AgentIcon agentId={providerId ?? label} size="12" />@{label}
+        <span className="inline-flex items-center gap-1 rounded-[5px] bg-accent-soft px-1.5 py-[1px] text-[13px] font-medium text-accent-text shadow-hairline">
+          {kind === "agent" ? (
+            <AgentAvatar
+              kind="role"
+              avatar={avatar}
+              name={label}
+              providerId={providerId ?? label}
+              size="xs"
+            />
+          ) : (
+            <AgentIcon agentId={providerId ?? label} label={label} size={12} />
+          )}
+          @{label}
         </span>
       ) : (
         <span
           title={path || label}
-          className="inline-flex items-center gap-1 rounded-[5px] bg-status-run px-1.5 py-[1px] font-mono text-[12px] font-medium text-status-run-fg shadow-[inset_0_0_0_0.5px_rgba(120,151,152,0.28)]"
+          className="inline-flex items-center gap-1 rounded-[5px] bg-status-run px-1.5 py-[1px] font-mono text-[12px] font-medium text-status-run-fg shadow-hairline"
         >
           <FileText
             aria-hidden
@@ -91,6 +108,7 @@ const mentionChip = Node.create({
       label: { default: "" },
       token: { default: "" },
       path: { default: null },
+      avatar: { default: null },
       providerId: { default: null },
       artifactId: { default: null },
     }
@@ -159,30 +177,29 @@ export interface ComposerMentions {
   delegationTargets?: ExplicitDelegationTarget[]
 }
 
-function readMentions(
-  doc: DocNode,
-  members: readonly string[],
-): ComposerMentions {
-  const ids = new Set<string>()
+function readMentions(doc: DocNode, leadAgentId?: string): ComposerMentions {
+  let mentionsLead = false
   const targets = new Map<string, ExplicitDelegationTarget>()
   doc.descendants((node) => {
     if (node.type.name !== "mentionChip") return
     const { kind, id, label } = node.attrs as ChipAttrs
     if (kind === "agent") {
-      if (members.includes(id)) ids.add(id)
+      if (id === leadAgentId) mentionsLead = true
       else targets.set(`agent:${id}`, { kind, agentProfileId: id, label })
     } else if (kind === "engine") {
       targets.set(`engine:${id}`, { kind, providerId: id, label })
     }
   })
   return {
-    ...(ids.size ? { mentionedAgentIds: [...ids] } : {}),
+    ...(mentionsLead && leadAgentId
+      ? { mentionedAgentIds: [leadAgentId] }
+      : {}),
     ...(targets.size ? { delegationTargets: [...targets.values()] } : {}),
   }
 }
 
 export interface RichComposerHandle {
-  getMentions(members: readonly string[]): ComposerMentions
+  getMentions(leadAgentId?: string): ComposerMentions
   getText(): string
   setText(text: string): void
   appendText(text: string): void
@@ -325,8 +342,8 @@ export function RichComposerEditor({ ref, ...props }: Props) {
       editor.view.focus()
     }
     return {
-      getMentions: (members) =>
-        editor ? readMentions(editor.state.doc, members) : {},
+      getMentions: (leadAgentId) =>
+        editor ? readMentions(editor.state.doc, leadAgentId) : {},
       getText: () => (editor ? serializeDoc(editor.state.doc) : ""),
       getTextBeforeCaret: () =>
         editor

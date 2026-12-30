@@ -6,7 +6,7 @@ import type {
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../../app-context.js"
 import { useStore, useUiSlots } from "../../hooks.js"
-import { PRESET_LABELS } from "../../lib/project-helpers.js"
+import { engineLabel } from "../../lib/project-helpers.js"
 import { useEnginePresets } from "../../lib/useEngineIds.js"
 import { RpcCallError } from "../../rpc-client.js"
 
@@ -19,7 +19,6 @@ interface AgentMention {
   label: string
   avatar?: AgentAvatarModel
   permissionPolicy: PermissionPolicy
-  isMember: boolean
   model?: string
 }
 
@@ -50,7 +49,7 @@ const mentionPattern = /(?<![\w@])@([\p{L}\p{N}\p{M}_./ -]*)$/u
 export function mentionSection(candidate: MentionCandidate) {
   if (candidate.kind === "file") return "files"
   if (candidate.kind === "engine") return "mentionEngines"
-  return candidate.isMember ? "mentionMembers" : "mentionGlobalAgents"
+  return "mentionRoles"
 }
 
 export interface SlashCandidate extends AcpCommandInfo {
@@ -66,13 +65,11 @@ interface McpServer {
 
 export function useComposerAutocomplete({
   activeAgents,
-  activeMemberIds,
   threadId,
   workspaceId,
   availableCommands,
 }: {
   activeAgents: readonly AgentProfile[]
-  activeMemberIds: readonly string[]
   threadId: string
   workspaceId: string
   availableCommands?: AcpCommandInfo[]
@@ -171,39 +168,29 @@ export function useComposerAutocomplete({
     function matches(...fields: (string | undefined)[]) {
       return fields.some((field) => field?.toLowerCase().includes(needle))
     }
-    const members: AgentMention[] = []
-    const globalAgents: AgentMention[] = []
+    const roles: AgentMention[] = []
     for (const agent of activeAgents) {
+      if (agent.kind === "engine") continue
       if (!matches(agent.name, agent.providerId, agent.description)) continue
-      const isMember = activeMemberIds.includes(agent.id)
-      const group = isMember ? members : globalAgents
-      group.push({
+      roles.push({
         kind: "agent",
         id: agent.id,
         providerId: agent.providerId,
         label: agent.name,
         avatar: agent.avatar,
         permissionPolicy: agent.permissionPolicy,
-        isMember,
         model: agent.defaultModel,
       })
     }
     const engines: EngineMention[] = []
     for (const preset of presets) {
       const id = preset.id
-      const label = preset.label || PRESET_LABELS[id] || id
+      const label = engineLabel(preset)
       if (matches(label, id) || engineAliases[id] === needle)
         engines.push({ kind: "engine", id, providerId: id, label })
     }
-    return [...members, ...globalAgents, ...engines, ...fileMentions]
-  }, [
-    activeAgents,
-    activeMemberIds,
-    dismissed,
-    fileMentions,
-    mentionQuery,
-    presets,
-  ])
+    return [...engines, ...roles, ...fileMentions]
+  }, [activeAgents, dismissed, fileMentions, mentionQuery, presets])
 
   const [pluginCommands, setPluginCommands] = useState<AcpCommandInfo[]>([])
   const commandRequest = useRef<Promise<AcpCommandInfo[]> | null>(null)

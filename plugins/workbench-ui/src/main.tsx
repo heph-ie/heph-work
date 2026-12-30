@@ -25,6 +25,7 @@ import {
 } from "./lib/project-helpers.js"
 import { initialRoute, settingsRoute } from "./nav.js"
 import { consumePluginRestart } from "./plugin-restart.js"
+import { AgentAvatar } from "./primitives/AgentAvatar.js"
 import { createScopedRpcClient, DaemonRpcClient } from "./rpc-client.js"
 import {
   createStore,
@@ -266,6 +267,22 @@ export async function loadClientPlugins(
               bottomPanel: scoped(bottomPanel),
               workbench: Object.freeze(scoped(workbench)),
               ui: {
+                agentAvatar: (agent) => {
+                  check()
+                  return (
+                    <span aria-hidden="true" className="inline-flex">
+                      <AgentAvatar
+                        {...agent}
+                        size="sm"
+                        uploadedAvatarUrl={
+                          agent.avatar?.kind === "uploaded"
+                            ? client.avatarUrl(agent.avatar.avatarId)
+                            : undefined
+                        }
+                      />
+                    </span>
+                  )
+                },
                 list: (kind) => ctx.ui.get(kind),
                 subscribe: (listener) =>
                   own(() =>

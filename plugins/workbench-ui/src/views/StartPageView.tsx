@@ -1,9 +1,10 @@
-import type {
-  AgentProfile,
-  Channel,
-  Thread,
-  Workspace,
-  Worktree,
+import {
+  type AgentProfile,
+  type Channel,
+  isAgentAvailable,
+  type Thread,
+  type Workspace,
+  type Worktree,
 } from "@heph/protocol"
 import { Button, Input, isImeCompositionKey, useAsyncResource } from "@heph/ui"
 import { ChevronDown, Folder, GitBranch } from "lucide-react"
@@ -16,59 +17,25 @@ import {
 import { SheetHeader } from "../components/SheetHeader.js"
 import { useStore } from "../hooks.js"
 import {
-  readDefaultAccessLevel,
-  readDefaultHostToolsPolicy,
-} from "../lib/permissions.js"
-import {
   deriveConversationTitle,
+  engineLabel,
   findWorkspaceChannels,
-  isActiveAgent,
-  PRESET_LABELS,
   resolveDefaultPresetId,
-  uniqueEngineName,
   upsertEntity,
 } from "../lib/project-helpers.js"
 import { startDraftReducer } from "../lib/ui-lifecycles.js"
-import { useEngineIds } from "../lib/useEngineIds.js"
+import { type EnginePreset, useEnginePresets } from "../lib/useEngineIds.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 
-type DraftAgentCandidate =
-  | ({ kind: "existing"; agentId: string } & Pick<
-      AgentProfile,
-      "name" | "providerId" | "avatar"
-    >)
-  | { kind: "preset"; providerId: string; name: string }
+type DraftAgentCandidate = Pick<
+  AgentProfile,
+  "id" | "name" | "providerId" | "avatar" | "kind"
+>
 
-function keyOf(c: DraftAgentCandidate) {
-  return c.kind === "existing" ? `agent:${c.agentId}` : `preset:${c.providerId}`
+function avatar(candidate: DraftAgentCandidate) {
+  return <AgentAvatar key={candidate.id} {...candidate} size="xs" />
 }
-function existingCandidate(agent: AgentProfile): DraftAgentCandidate {
-  return {
-    kind: "existing",
-    agentId: agent.id,
-    name: agent.name,
-    providerId: agent.providerId,
-    avatar: agent.avatar,
-  }
-}
-function preset(providerId: string): DraftAgentCandidate {
-  return {
-    kind: "preset",
-    providerId,
-    name: providerId === "claude-code" ? "claude" : providerId,
-  }
-}
-function avatar(c: DraftAgentCandidate) {
-  return (
-    <AgentAvatar
-      key={keyOf(c)}
-      size="xs"
-      name={c.name}
-      providerId={c.providerId}
-      avatar={c.kind === "preset" ? undefined : c.avatar}
-    />
-  )
-}
+
 interface Progress {
   channel?: Channel
   thread?: Thread
@@ -94,7 +61,7 @@ export function StartPageView({
   const workspaces = useStore(stores.workspace)
   const workspace =
     workspaces.find((w) => w.id === workspaceId) ?? workspaces[0]
-  const available = useEngineIds()
+  const available = useEnginePresets()
   const [open, setOpen] = useState(false)
   const [draftId, setDraftId] = useState(0)
   return (
@@ -188,32 +155,38 @@ function ProjectDraft({
 }: {
   projectSwitcher: (submitting: boolean) => ReactNode
   workspace: Workspace
-  available: readonly string[]
+  available: readonly EnginePreset[]
   onDiscard: () => void
 }) {
   const { client, stores, t, navigate, preferences, toast } = useApp()
   const draftRef = useRef<HTMLDivElement>(null)
   const [phase, dispatch] = useReducer(startDraftReducer, "editing")
   const workspaceId = workspace.id
-  const profiles = useStore(stores.agent).filter(
-    (a) => !a.workspaceId || a.workspaceId === workspaceId,
+  const roles = useStore(stores.agent).filter(
+    (a) => a.kind !== "engine" && isAgentAvailable(a, workspaceId),
   )
-  const agents = profiles.filter(isActiveAgent)
   const { mainChannel } = findWorkspaceChannels(
     useStore(stores.channel),
     workspaceId,
   )
-  const existing = agents.map(existingCandidate)
+  const engines = available.map((preset) => ({
+    kind: "engine" as const,
+    id: `engine:${preset.id}`,
+    providerId: preset.id,
+    name: engineLabel(preset),
+  }))
   const preferred = preferences.defaultAgentPresetId
+  const defaultId = resolveDefaultPresetId(
+    preferred,
+    available.map((p) => p.id),
+  )
   const initial =
-    existing.find((a) => a.providerId === preferred) ??
-    existing.find(
-      (a) => a.kind === "existing" && a.agentId === mainChannel?.leadAgentId,
-    ) ??
-    existing[0] ??
-    preset(resolveDefaultPresetId(preferred, available))
+    engines.find((a) => a.providerId === preferred) ??
+    [...engines, ...roles].find((a) => a.id === mainChannel?.leadAgentId) ??
+    engines.find((a) => a.providerId === defaultId) ??
+    roles[0]
   const [selection, setSelection] = useState<DraftAgentCandidate[]>()
-  const selectedCandidates = selection ?? [initial]
+  const selectedCandidates = selection ?? (initial ? [initial] : [])
   const lead = selectedCandidates[0]
   const [open, setOpen] = useState(false)
   const [useWorktree, setUseWorktree] = useState(false)
@@ -241,27 +214,20 @@ function ProjectDraft({
       ...retry,
       uploads: new Map(retry?.uploads),
     }
-    const resolved = [...selectedCandidates]
     try {
       const team: AgentProfile[] = []
-      for (const [index, candidate] of selectedCandidates.entries()) {
-        if (candidate.kind === "existing") {
-          const agent = agents.find((a) => a.id === candidate.agentId)
+      for (const candidate of selectedCandidates) {
+        if (candidate.kind !== "engine") {
+          const agent = roles.find((a) => a.id === candidate.id)
           if (!agent) throw new Error(t.noActiveAgents)
           team.push(agent)
           continue
         }
-        const agent = await client.call<AgentProfile>("agent.create", {
-          workspaceId,
-          name: uniqueEngineName(candidate.name, profiles),
+        const agent = await client.call<AgentProfile>("agent.ensureEngine", {
           providerId: candidate.providerId,
-          permissionPolicy:
-            candidate === lead ? payload.accessLevel : readDefaultAccessLevel(),
-          hostToolsPolicy: readDefaultHostToolsPolicy(),
         })
         if (expired()) return
         stores.agent.set((prev) => upsertEntity(prev, agent))
-        resolved[index] = existingCandidate(agent)
         team.push(agent)
       }
       const leader = team[0]
@@ -381,7 +347,6 @@ function ProjectDraft({
       dispatch({ type: "posted" })
     } catch (error) {
       if (expired()) return
-      setSelection(resolved)
       setRetry(progress)
       dispatch({ type: "failed", channelCreated: !!progress.channel })
       throw error
@@ -396,38 +361,26 @@ function ProjectDraft({
           {label}
         </div>
         {items.map((c) => {
-          const key = keyOf(c)
-          const selected = selectedCandidates.some((a) => keyOf(a) === key)
-          const isLead = key === keyOf(lead)
-          const others = selectedCandidates.filter((a) => keyOf(a) !== key)
+          const key = c.id
+          const selected = selectedCandidates.some((a) => a.id === key)
+          const isLead = key === lead.id
+          const others = selectedCandidates.filter((a) => a.id !== key)
           return (
             <div key={key} className="flex items-center">
               <button
                 type="button"
+                aria-label={c.name}
                 aria-pressed={isLead}
                 className={`${row} aria-pressed:bg-subtle`}
                 onClick={() => {
-                  setSelection(
-                    c.kind === "preset"
-                      ? [c]
-                      : [
-                          c,
-                          ...selectedCandidates
-                            .slice(1)
-                            .filter((a) => keyOf(a) !== key),
-                        ],
-                  )
+                  setSelection([c, ...others.filter((a) => a.id !== lead.id)])
                   setOpen(false)
                 }}
               >
                 {avatar(c)}
-                <span className="truncate">
-                  {c.kind === "preset"
-                    ? (PRESET_LABELS[c.providerId] ?? c.providerId)
-                    : c.name}
-                </span>
+                <span className="truncate">{c.name}</span>
               </button>
-              {c.kind !== "preset" && !isLead && (
+              {!isLead && (
                 <button
                   type="button"
                   className="size-7 cursor-pointer rounded-md text-ink-secondary transition-colors hover:bg-hover"
@@ -444,6 +397,19 @@ function ProjectDraft({
             </div>
           )
         })}
+      </>
+    )
+  }
+  if (!lead) {
+    return (
+      <>
+        {projectSwitcher(false)}
+        <Button
+          variant="ghost"
+          onClick={() => navigate({ kind: "settings-acp-agents" })}
+        >
+          {t.agentsPermissions}
+        </Button>
       </>
     )
   }
@@ -477,8 +443,8 @@ function ProjectDraft({
       </button>
       {open && (
         <div className={`${menu} right-0 top-full mt-1.5`}>
-          {section(t.agentLibrary, existing)}
-          {section(t.agentsPermissions, available.map(preset))}
+          {section(t.mentionEngines, engines)}
+          {section(t.mentionRoles, roles)}
         </div>
       )}
     </fieldset>
@@ -550,12 +516,13 @@ function ProjectDraft({
         threadId=""
         workspaceId={workspaceId}
         workspacePath={workspace.rootPath}
-        memberAgentIds={selectedCandidates.flatMap((a) =>
-          a.kind === "existing" ? [a.agentId] : [],
-        )}
-        leadAgentId={lead.kind === "existing" ? lead.agentId : undefined}
-        draftProviderId={lead.providerId}
-        draftCandidateKey={keyOf(lead)}
+        memberAgentIds={selectedCandidates.map((a) => a.id)}
+        leadAgentId={lead.id}
+        draftEngine={
+          lead.kind === "engine"
+            ? available.find((p) => p.id === lead.providerId)
+            : undefined
+        }
         onSubmitDraft={submit}
         draftFooterSlot={toggle}
       />

@@ -264,7 +264,16 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
 
     const daemonPid = () =>
       JSON.parse(readFileSync(path.join(home, "daemon.json"), "utf8")).pid
+    const lockPath = path.join(home, "daemon.lock")
+    const lock = () => JSON.parse(readFileSync(lockPath, "utf8"))
     const before = daemonPid()
+    const original = lock()
+    expect(original).toMatchObject({
+      ownerKind: "desktop-managed",
+      pid: before,
+      port,
+      daemonInstanceId: expect.any(String),
+    })
     await settings.click()
     await byId("nav-settings-plugins").click()
     await byId("install-plugin-button").click()
@@ -278,6 +287,8 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
       byId("restart-daemon-button").click(),
     ])
     expect(daemonPid()).not.toBe(before)
+    expect(lock().daemonInstanceId).not.toBe(original.daemonInstanceId)
+    expect(lock().pid).toBe(daemonPid())
     await expect(byId("plugins-detail-panel")).toContainText(
       "heph.sample-native",
     )
@@ -308,9 +319,10 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
       if (i) await closeWindow()
       await expect.poll(visible).toEqual([false])
       expect(daemonPid()).toBe(runningPid)
-      await desktopApp.evaluate(({ app }) => {
-        app.emit("activate", {}, false)
-      })
+      await desktopApp.evaluate(({ app }, second) => {
+        if (second) app.emit("second-instance", {}, [], "", {})
+        else app.emit("activate", {}, false)
+      }, i === 1)
       await expect.poll(visible).toEqual([true])
     }
     await app.close()
@@ -326,6 +338,7 @@ test("macOS desktop window chrome, drawers and persistent preferences", async ()
         }
       })
       .toBe(false)
+    expect(existsSync(lockPath)).toBe(false)
   } finally {
     try {
       await app?.close()

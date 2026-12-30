@@ -20,10 +20,16 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
   const mutation = useKeyedMutation()
   const pending = mutation.isPending("board")
   const error = mutation.error === undefined ? "" : String(mutation.error)
-  async function mutate(method: string, params: unknown) {
+  async function mutate(
+    method: string,
+    params: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
+  ) {
     const saved = await mutation
       .run("board", async () => {
-        await ctx.rpc.call(method, params)
+        await ctx.rpc.call(
+          method,
+          typeof params === "function" ? await params() : params,
+        )
         return true
       })
       .catch(() => false)

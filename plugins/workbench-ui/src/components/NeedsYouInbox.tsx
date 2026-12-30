@@ -1,8 +1,4 @@
-import type {
-  AgentAvatar as AgentAvatarModel,
-  DecisionGate,
-  NormalizedGateOption,
-} from "@heph/protocol"
+import type { DecisionGate, NormalizedGateOption } from "@heph/protocol"
 import { acpPermissionOptions, normalizeGateOption } from "@heph/protocol"
 import { EmptyState, formatErrorMessage } from "@heph/ui"
 import {
@@ -216,17 +212,17 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         : undefined
       const agent =
         (turn ? labels.get(turn.agentProfileId) : undefined) ??
+        (thread?.activeAgentProfileId
+          ? labels.get(thread.activeAgentProfileId)
+          : undefined) ??
         (channel ? labels.get(channel.leadAgentId) : undefined) ??
         agents.find((ag) => ag.workspaceId === gate.workspaceId)
 
-      const agentInfo: {
-        name: string
-        providerId: string
-        avatar?: AgentAvatarModel
-      } = {
-        name: agent?.name ?? channel?.name ?? "Agent",
-        providerId: agent?.providerId ?? "claude-code",
-        avatar: agent?.avatar,
+      const agentInfo = agent ?? {
+        name: channel?.name ?? "Agent",
+        providerId: "claude-code",
+        kind: "role" as const,
+        avatar: undefined,
       }
 
       const worktree = thread?.worktreeId
@@ -833,6 +829,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         <div className="flex h-[46px] shrink-0 items-center justify-between gap-3 border-b border-hairline px-7">
           <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-muted">
             <AgentAvatar
+              kind={focusedMeta?.agent.kind}
               avatar={focusedMeta?.agent.avatar}
               name={focusedMeta?.agent.name ?? "Agent"}
               providerId={focusedMeta?.agent.providerId ?? "claude-code"}
