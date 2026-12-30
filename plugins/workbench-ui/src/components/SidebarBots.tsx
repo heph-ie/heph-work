@@ -85,7 +85,7 @@ export function SidebarBots() {
         return (
           <div
             key={bot.id}
-            className={`group flex h-9 items-center gap-1 rounded-lg pl-2.5 pr-1 hover:bg-hover has-[[aria-expanded=true]]:bg-hover ${active ? "bg-active text-ink-primary" : ""}`}
+            className={`group relative flex h-9 items-center rounded-lg pl-2.5 pr-2 hover:bg-hover has-[[aria-expanded=true]]:bg-hover ${active ? "bg-active text-ink-primary" : ""}`}
           >
             <button
               type="button"
@@ -105,40 +105,44 @@ export function SidebarBots() {
                 />
               )}
               {summary && (
-                <BotActivityBadge
-                  humanGateCount={summary.humanGateCount}
-                  busy={summary.busy}
-                />
+                <span className="ml-auto inline-flex shrink-0 items-center group-hover:invisible group-focus-within:invisible group-has-[[aria-expanded=true]]:invisible [@media(hover:none)]:mr-6 [@media(hover:none)]:visible!">
+                  <BotActivityBadge
+                    humanGateCount={summary.humanGateCount}
+                    busy={summary.busy}
+                  />
+                </span>
               )}
             </button>
-            <DropdownMenu
-              trigger={<Ellipsis aria-hidden size={15} />}
-              align="right"
-              triggerTestId={`sidebar-bot-menu-${bot.id}`}
-              ariaLabel={`${t.moreActions} ${bot.name}`}
-              triggerClassName="size-6 rounded text-ink-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 hover:bg-active [@media(hover:none)]:opacity-100"
-              items={[
-                {
-                  id: "new-chat",
-                  label: t.newChat,
-                  icon: <Plus aria-hidden size={14} />,
-                  onSelect: () => void newChat(bot.id),
-                },
-                botPinItem(bot),
-                {
-                  id: "edit",
-                  label: t.editAgent,
-                  icon: <Pencil aria-hidden size={14} />,
-                  onSelect: () => setEditor(bot),
-                },
-                {
-                  id: "archive",
-                  label: t.archiveAgent,
-                  icon: <Archive aria-hidden size={14} />,
-                  onSelect: () => void archive(bot.id),
-                },
-              ]}
-            />
+            <div className="absolute right-1">
+              <DropdownMenu
+                trigger={<Ellipsis aria-hidden size={15} />}
+                align="right"
+                triggerTestId={`sidebar-bot-menu-${bot.id}`}
+                ariaLabel={`${t.moreActions} ${bot.name}`}
+                triggerClassName="size-6 rounded text-ink-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 hover:bg-active [@media(hover:none)]:opacity-100"
+                items={[
+                  {
+                    id: "new-chat",
+                    label: t.newChat,
+                    icon: <Plus aria-hidden size={14} />,
+                    onSelect: () => void newChat(bot.id),
+                  },
+                  botPinItem(bot),
+                  {
+                    id: "edit",
+                    label: t.editAgent,
+                    icon: <Pencil aria-hidden size={14} />,
+                    onSelect: () => setEditor(bot),
+                  },
+                  {
+                    id: "archive",
+                    label: t.archiveAgent,
+                    icon: <Archive aria-hidden size={14} />,
+                    onSelect: () => void archive(bot.id),
+                  },
+                ]}
+              />
+            </div>
           </div>
         )
       })}

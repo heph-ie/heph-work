@@ -715,7 +715,7 @@ export function Sidebar({
                 )
                 return (
                   <div className="flex flex-col gap-0.5" key={ws.id}>
-                    <div className="group flex h-[32px] items-center gap-1 rounded-[8px] pl-1.5 pr-1 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
+                    <div className="group relative flex h-[32px] items-center rounded-[8px] pl-1.5 pr-2 hover:bg-hover has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
                       {renaming === ws.id ? (
                         <InlineRenameInput
                           title={ws.name}
@@ -743,6 +743,7 @@ export function Sidebar({
                           className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-[13.5px] font-medium text-ink-primary"
                           data-testid={`project-toggle-${ws.id}`}
                           onClick={() => toggleProject(ws.id)}
+                          title={ws.name}
                           type="button"
                         >
                           <ChevronRight
@@ -754,83 +755,103 @@ export function Sidebar({
                             strokeWidth={1.75}
                           />
                           <span className="truncate">{ws.name}</span>
-                          {badge}
+                          {!expanded && badge && (
+                            <span className="ml-auto inline-flex shrink-0 items-center group-hover:invisible group-focus-within:invisible group-has-[[aria-haspopup='menu'][aria-expanded='true']]:invisible [@media(hover:none)]:mr-11 [@media(hover:none)]:visible!">
+                              {badge}
+                            </span>
+                          )}
                         </button>
                       )}
 
-                      <button
-                        aria-label={t.newThread}
-                        className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100"
-                        data-testid={`add-thread-${ws.id}`}
-                        onClick={() =>
-                          navigate({ kind: "start", workspaceId: ws.id })
-                        }
-                        title={t.newThread}
-                        type="button"
-                      >
-                        +
-                      </button>
+                      {renaming !== ws.id && (
+                        <div className="absolute right-1 flex items-center gap-0.5 rounded-md pl-1 group-hover:bg-hover group-focus-within:bg-hover group-has-[[aria-haspopup='menu'][aria-expanded='true']]:bg-hover">
+                          <button
+                            aria-label={t.newThread}
+                            className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-ink-muted opacity-0 transition-[opacity,background-color,color] hover:bg-active hover:text-ink-primary group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+                            data-testid={`add-thread-${ws.id}`}
+                            onClick={() =>
+                              navigate({ kind: "start", workspaceId: ws.id })
+                            }
+                            title={t.newThread}
+                            type="button"
+                          >
+                            +
+                          </button>
 
-                      {more(`project-more-${ws.id}`, [
-                        {
-                          id: "new-thread",
-                          label: t.newThread,
-                          icon: (
-                            <Plus aria-hidden size={14} strokeWidth={1.75} />
-                          ),
-                          onSelect: () =>
-                            navigate({ kind: "start", workspaceId: ws.id }),
-                        },
-                        {
-                          id: "rename",
-                          label: t.renameProject,
-                          icon: (
-                            <Pencil aria-hidden size={14} strokeWidth={1.75} />
-                          ),
-                          onSelect: () => setRenaming(ws.id),
-                        },
-                        {
-                          id: "archive-finished",
-                          label: labels.finished,
-                          disabled: !candidates.length,
-                          onSelect: () => void archiveFinished(candidates),
-                        },
-                        ...projectMenuItems.flatMap((slot) =>
-                          slot
-                            .getItems({
-                              workspaceId: ws.id,
-                              rootPath: ws.rootPath,
-                              threadId:
-                                activeWorkspaceId === ws.id &&
-                                route?.kind === "channel"
-                                  ? (route.threadId ??
-                                    mainRootThreadId(
-                                      visibleThreads,
-                                      route.channelId,
-                                    ))
-                                  : undefined,
-                            })
-                            .map((item, index) => ({
-                              ...item,
-                              separatorBefore: index === 0,
-                              id: `${slot.id}:${item.id}`,
+                          {more(`project-more-${ws.id}`, [
+                            {
+                              id: "new-thread",
+                              label: t.newThread,
+                              icon: (
+                                <Plus
+                                  aria-hidden
+                                  size={14}
+                                  strokeWidth={1.75}
+                                />
+                              ),
                               onSelect: () =>
-                                void Promise.resolve()
-                                  .then(() => item.onSelect())
-                                  .catch(report),
-                            })),
-                        ),
-                        {
-                          id: "remove",
-                          label: t.removeProject,
-                          icon: (
-                            <Trash2 aria-hidden size={14} strokeWidth={1.75} />
-                          ),
-                          destructive: true,
-                          separatorBefore: true,
-                          onSelect: () => void removeProject(ws),
-                        },
-                      ])}
+                                navigate({ kind: "start", workspaceId: ws.id }),
+                            },
+                            {
+                              id: "rename",
+                              label: t.renameProject,
+                              icon: (
+                                <Pencil
+                                  aria-hidden
+                                  size={14}
+                                  strokeWidth={1.75}
+                                />
+                              ),
+                              onSelect: () => setRenaming(ws.id),
+                            },
+                            {
+                              id: "archive-finished",
+                              label: labels.finished,
+                              disabled: !candidates.length,
+                              onSelect: () => void archiveFinished(candidates),
+                            },
+                            ...projectMenuItems.flatMap((slot) =>
+                              slot
+                                .getItems({
+                                  workspaceId: ws.id,
+                                  rootPath: ws.rootPath,
+                                  threadId:
+                                    activeWorkspaceId === ws.id &&
+                                    route?.kind === "channel"
+                                      ? (route.threadId ??
+                                        mainRootThreadId(
+                                          visibleThreads,
+                                          route.channelId,
+                                        ))
+                                      : undefined,
+                                })
+                                .map((item, index) => ({
+                                  ...item,
+                                  separatorBefore: index === 0,
+                                  id: `${slot.id}:${item.id}`,
+                                  onSelect: () =>
+                                    void Promise.resolve()
+                                      .then(() => item.onSelect())
+                                      .catch(report),
+                                })),
+                            ),
+                            {
+                              id: "remove",
+                              label: t.removeProject,
+                              icon: (
+                                <Trash2
+                                  aria-hidden
+                                  size={14}
+                                  strokeWidth={1.75}
+                                />
+                              ),
+                              destructive: true,
+                              separatorBefore: true,
+                              onSelect: () => void removeProject(ws),
+                            },
+                          ])}
+                        </div>
+                      )}
                     </div>
 
                     {expanded ? (
@@ -1075,6 +1096,7 @@ export function Sidebar({
                     {runs && (
                       <ProjectBotRuns
                         projectId={ws.id}
+                        projectName={ws.name}
                         visible={expanded}
                         tasks={runs.tasks}
                         badge={badge}

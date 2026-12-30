@@ -15,6 +15,7 @@ import { createClientKernel } from "../client-kernel.js"
 import { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { InlineConversationTitle } from "./InlineConversationTitle.js"
+import { displayRunTitle } from "./ProjectBotRuns.js"
 import { Sidebar } from "./Sidebar.js"
 
 afterEach(cleanup)
@@ -585,11 +586,17 @@ it("shows only attached cross-project runs, prioritizes live runs and opens the 
       task,
     ]),
   )
-  const toggle = screen.getByTestId("project-bot-runs-toggle-w")
-  expect(toggle.getAttribute("aria-expanded")).toBe("false")
+  const toggle = () => screen.getByTestId("project-bot-runs-toggle-w")
+  expect(toggle().getAttribute("aria-expanded")).toBe("false")
   expect(screen.queryByTestId("project-bot-runs-list-w")).toBeNull()
-  for (const element of [header, toggle])
-    expect(within(element).getByTitle("Running")).toBeTruthy()
+  // Expanded project shows the aggregated dot on the collapsed Bot runs toggle, not twice on the project header.
+  expect(within(header).queryByTitle("Running")).toBeNull()
+  expect(within(toggle()).getByTitle("Running")).toBeTruthy()
+  // Collapsing the project moves the aggregated dot up to the project header.
+  fireEvent.click(header)
+  expect(within(header).getByTitle("Running")).toBeTruthy()
+  fireEvent.click(header)
+  expect(within(header).queryByTitle("Running")).toBeNull()
   act(() =>
     stores.gate.set(() => [
       {
@@ -604,12 +611,13 @@ it("shows only attached cross-project runs, prioritizes live runs and opens the 
       },
     ]),
   )
-  for (const element of [header, toggle]) {
-    expect(within(element).queryByTitle("Running")).toBeNull()
-    expect(within(element).getByTitle("Needs you").textContent).toBe("1")
-  }
-  fireEvent.click(toggle)
+  expect(within(toggle()).queryByTitle("Running")).toBeNull()
+  expect(within(toggle()).getByTitle("Needs you").textContent).toBe("1")
+  fireEvent.click(toggle())
+  // Once Bot runs is expanded, the toggle hides its duplicate badge in favor of individual rows.
+  expect(within(toggle()).queryByTitle("Needs you")).toBeNull()
   fireEvent.click(header)
+  expect(within(header).getByTitle("Needs you").textContent).toBe("1")
   fireEvent.click(header)
   const list = within(screen.getByTestId("project-bot-runs-list-w"))
   const runs = () => list.getAllByTestId(/^project-bot-run-/)
@@ -653,4 +661,18 @@ it("shows only attached cross-project runs, prioritizes live runs and opens the 
     stores.delegatedTask.set(() => [{ ...task, detachedAt: createdAt }]),
   )
   expect(screen.queryByText("Bot runs")).toBeNull()
+})
+
+it("strips a redundant project name prefix from cross-project Bot run titles", () => {
+  expect(
+    displayRunTitle("chameleon-dynamics 代码审查", "chameleon-dynamics"),
+  ).toBe("代码审查")
+  expect(displayRunTitle("Sample Repo: Review README", "Sample repo")).toBe(
+    "Review README",
+  )
+  expect(displayRunTitle("Sample repo — Audit", "Sample repo")).toBe("Audit")
+  expect(displayRunTitle("Sample repo", "Sample repo")).toBe("Sample repo")
+  expect(displayRunTitle("Sample repository check", "Sample repo")).toBe(
+    "Sample repository check",
+  )
 })

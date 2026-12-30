@@ -13,6 +13,17 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 
 const limit = 8
 
+export function displayRunTitle(title: string, projectName?: string): string {
+  const trimmed = title.trim()
+  const prefix = projectName?.trim()
+  if (!trimmed || !prefix) return trimmed
+  if (!trimmed.toLowerCase().startsWith(prefix.toLowerCase())) return trimmed
+  const rest = trimmed.slice(prefix.length)
+  if (!rest || !/^[\s:：\-–—/|·]+/.test(rest)) return trimmed
+  const stripped = rest.replace(/^[\s:：\-–—/|·]+/, "").trim()
+  return stripped || trimmed
+}
+
 export function groupProjectRuns(tasks: readonly DelegatedTask[]) {
   const groups = new Map<string, { tasks: DelegatedTask[]; busy: boolean }>()
   for (const task of tasks) {
@@ -37,11 +48,13 @@ export function groupProjectRuns(tasks: readonly DelegatedTask[]) {
 
 export function ProjectBotRuns({
   projectId,
+  projectName,
   visible,
   tasks,
   badge,
 }: {
   projectId: string
+  projectName?: string
   visible: boolean
   tasks: readonly DelegatedTask[]
   badge: ReactNode
@@ -68,7 +81,7 @@ export function ProjectBotRuns({
         <span className="rounded bg-subtle px-1 text-ink-muted tabular-nums">
           ({tasks.length})
         </span>
-        {badge}
+        {!open && badge}
       </button>
       {open && (
         <div
@@ -76,7 +89,7 @@ export function ProjectBotRuns({
           data-testid={`project-bot-runs-list-${projectId}`}
         >
           {(all ? tasks : tasks.slice(0, limit)).map((task) => (
-            <RunRow key={task.id} task={task} />
+            <RunRow key={task.id} task={task} projectName={projectName} />
           ))}
           {tasks.length > limit && (
             <button
@@ -93,7 +106,13 @@ export function ProjectBotRuns({
   )
 }
 
-function RunRow({ task }: { task: DelegatedTask }) {
+function RunRow({
+  task,
+  projectName,
+}: {
+  task: DelegatedTask
+  projectName?: string
+}) {
   const { stores, t, navigate, setInspector } = useApp()
   const activity = useActivityInput()
   const parent = activity.threads.get(task.parentThreadId)
@@ -146,7 +165,9 @@ function RunRow({ task }: { task: DelegatedTask }) {
       title={task.title}
     >
       {agent && <AgentAvatar {...agent} size="xs" />}
-      <span className="min-w-0 flex-1 truncate">{task.title}</span>
+      <span className="min-w-0 flex-1 truncate">
+        {displayRunTitle(task.title, projectName)}
+      </span>
       {origin && (
         <span className="max-w-[35%] truncate rounded bg-subtle px-1 text-ink-secondary">
           {origin.name}
