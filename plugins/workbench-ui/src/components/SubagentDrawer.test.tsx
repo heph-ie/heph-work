@@ -760,3 +760,25 @@ it("keeps each child’s context in its own row, tab and selected header", async
   expect(drawer.querySelectorAll('[data-context-percent="30"]')).toHaveLength(2)
   expect(drawer.querySelector('[data-context-percent="10"]')).toBeNull()
 })
+
+it("keeps saved tabs through an empty remount and delayed provider history", () => {
+  const { stores, ui } = setup()
+  act(() => stores.turnEvent.set(() => [event(provider)]))
+  select(/Background search/)
+  select(/Write/)
+  fireEvent.click(screen.getByTestId("inspector-rail-files"))
+  act(() => {
+    stores.delegatedTask.set(() => [])
+    stores.turnEvent.set(() => [])
+  })
+  act(() => ui.inspector.close())
+  expect(tabs()).toHaveLength(0)
+  act(() => stores.delegatedTask.set(() => [first, second]))
+  expect(tabs().map((tab) => tab.title)).toEqual([first.title, second.title])
+  expect(activeTab()?.title).toBe(first.title)
+  fireEvent.click(
+    screen.getByRole("button", { name: `${en.close} ${second.title}` }),
+  )
+  act(() => stores.turnEvent.set(() => [event(provider)]))
+  expect(tabs().map((tab) => tab.title)).toEqual([first.title, provider.title])
+})

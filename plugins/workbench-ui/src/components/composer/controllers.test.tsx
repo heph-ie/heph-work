@@ -1019,3 +1019,141 @@ it("retains staged uploads after a host slash command", async () => {
     expect.objectContaining({ attachmentArtifactIds: ["image"] }),
   )
 })
+
+it("keeps the active mention across async reorder and falls back after removal", async () => {
+  const { type, stores, input } = setup(async () => [])
+  act(() =>
+    stores.agent.set(([agent]) => [
+      agent,
+      { ...agent, id: "second", name: "Second" },
+    ]),
+  )
+  type("@")
+  const menu = screen.getByTestId("mention-menu")
+  const second = screen.getByTestId("mention-agent-second")
+  fireEvent.mouseEnter(second)
+  await act(async () => {
+    await Promise.resolve()
+    stores.agent.set(([first, other]) => [other, first])
+  })
+  expect(input.getAttribute("aria-controls")).toBe(menu.id)
+  expect(input.getAttribute("aria-expanded")).toBe("true")
+  expect(input.getAttribute("aria-activedescendant")).toBe(second.id)
+  expect(second.getAttribute("aria-selected")).toBe("true")
+  act(() => stores.agent.set((agents) => agents.slice(1)))
+  expect(input.getAttribute("aria-activedescendant")).toBe(
+    screen.getByTestId("mention-agent-agent").id,
+  )
+  fireEvent.keyDown(input, { key: "Escape" })
+  expect(input.getAttribute("aria-expanded")).toBe("false")
+  expect(input.hasAttribute("aria-controls")).toBe(false)
+  expect(input.hasAttribute("aria-activedescendant")).toBe(false)
+})
+
+it("queues a distinct image-only draft while the first post is pending", async () => {
+  const pending = Promise.withResolvers()
+  const sent: unknown[] = []
+  const { stores, input, send } = setup(
+    async (method, params) => {
+      if (method !== "channels.postHumanMessage") return []
+      sent.push(params)
+      return sent.length === 1 ? pending.promise : { outcome: "queued" }
+    },
+    async (file) => ({ id: file.name }),
+  )
+  for (const name of ["first.png", "second.png"]) {
+    await act(async () => {
+      fireEvent.paste(input, {
+        clipboardData: {
+          files: [new File(["image"], name, { type: "image/png" })],
+        },
+      })
+    })
+    await act(async () => send())
+    if (sent.length === 1) act(() => stores.turn.set(() => [runningTurn]))
+  }
+  expect(sent).toMatchObject([
+    { attachmentArtifactIds: ["first.png"] },
+    { attachmentArtifactIds: ["second.png"], deliveryMode: "queue" },
+  ])
+  await act(async () => pending.resolve({ outcome: "dispatched" }))
+})
+
+it("retains recovery through typing and another send until explicit dismissal", async () => {
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const { input, type, send, stores } = posts(first.promise, second.promise)
+  type("original")
+  send()
+  act(() => stores.turn.set(() => [runningTurn]))
+  type("follow-up")
+  send()
+  type("new draft")
+  await act(async () => first.reject(new Error("first failed")))
+  type("still editing")
+  expect(screen.queryByTestId("composer-error")).toBeNull()
+  expect(screen.getByTitle("first failed").textContent).toBe(en.restoreDraft)
+  await act(async () => second.reject(new Error("second failed")))
+  fireEvent.click(screen.getByRole("button", { name: en.close }))
+  expect(input.textContent).toBe("still editing")
+  expect(screen.getByText("second failed")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: en.restoreDraft }))
+  expect(input.textContent).toBe("follow-up")
+  expect(screen.queryByTestId("composer-error")).toBeNull()
+})
+
+it("leaves a new thread's edited draft alone on late acknowledgement", async () => {
+  const pending = Promise.withResolvers()
+  const { input, type, send, switchThread } = posts(pending.promise)
+  type("first thread")
+  send()
+  switchThread()
+  type("new thread")
+  await act(async () => pending.resolve({ outcome: "dispatched" }))
+  expect(input.textContent).toBe("new thread")
+  switchThread("thread")
+  expect(input.textContent).toBe("")
+})
+
+it("accepts the original active slash option after delayed plugin discovery", async () => {
+  const discovery = Promise.withResolvers()
+  const { input, type } = setup(async (method) =>
+    method === "commands.list" ? discovery.promise : [],
+  )
+  type("/")
+  const clear = screen.getByRole("option", { name: /\/clear/ })
+  await act(async () => discovery.resolve([{ name: "discovered" }]))
+  expect(screen.getAllByRole("option")[0].textContent).toContain("/discovered")
+  expect(input.getAttribute("aria-activedescendant")).toBe(clear.id)
+  fireEvent.keyDown(input, { key: "Tab" })
+  expect(input.textContent).toBe("")
+})
+
+it("can restore an auto-filled failure after typing without duplicating images", async () => {
+  const sent: unknown[] = []
+  const { input, type, send } = setup(
+    async (method, params) => {
+      if (method !== "channels.postHumanMessage") return []
+      sent.push(params)
+      if (sent.length === 1) throw new Error("offline")
+      return { outcome: "dispatched" }
+    },
+    async () => ({ id: "image" }),
+  )
+  type("original")
+  await act(async () => {
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [new File(["img"], "photo.png", { type: "image/png" })],
+      },
+    })
+  })
+  await act(async () => send())
+  expect(input.textContent).toBe("original")
+  type("changed")
+  fireEvent.click(screen.getByRole("button", { name: en.restoreDraft }))
+  expect(input.textContent).toBe("original")
+  await act(async () => send())
+  expect(sent[1]).toEqual(sent[0])
+  expect(screen.queryByTestId("composer-error")).toBeNull()
+})

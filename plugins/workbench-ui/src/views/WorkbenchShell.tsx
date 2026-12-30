@@ -17,7 +17,9 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react"
@@ -49,6 +51,11 @@ import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { dictionaryFor } from "../i18n/index.js"
 import { isMacDesktop } from "../lib/desktop.js"
+import {
+  type InspectorSurface,
+  initialInspector,
+  inspectorReducer,
+} from "../lib/inspector-lifecycle.js"
 import { useNotifications } from "../lib/notifications.js"
 import {
   findWorkspaceChannels,
@@ -186,67 +193,41 @@ function ShellContent() {
   )
   const [inspectorDragging, setInspectorDragging] = useState(false)
   const pluginInspector = usePluginInspector()
-  const currentInspector = useMemo(
+  const currentInspector = useMemo<InspectorSurface | null>(
     () =>
-      inspector || pluginInspector ? { inspector, pluginInspector } : null,
+      pluginInspector
+        ? { kind: "plugin", selection: pluginInspector }
+        : inspector,
     [inspector, pluginInspector],
   )
-  const [renderedInspector, setRenderedInspector] = useState(currentInspector)
+  const [transition, dispatchInspector] = useReducer(
+    inspectorReducer,
+    currentInspector,
+    initialInspector,
+  )
+  const { phase, generation } = transition
   const inspectorOpen = currentInspector !== null
-  const [inspectorSettled, setInspectorSettled] = useState(inspectorOpen)
+  // Project selections immediately. Only a closing slot keeps its previous pane.
+  const activeInspector = currentInspector ?? transition.surface
   const scrollRef = useRef<{ scrollToEntry(id: string): void }>(null)
   const inspectorSlotRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (currentInspector) setRenderedInspector(currentInspector)
+  useLayoutEffect(() => {
+    dispatchInspector({ type: "select", surface: currentInspector })
   }, [currentInspector])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (phase !== "opening" && phase !== "closing") return
     const el = inspectorSlotRef.current
     const durationMs = el
       ? Number.parseFloat(getComputedStyle(el).transitionDuration) * 1000
       : 0
-    const hasTransition = Number.isFinite(durationMs) && durationMs > 0
-
-    if (inspectorOpen) {
-      if (!hasTransition || !el) {
-        setInspectorSettled(true)
-        return
-      }
-      setInspectorSettled(false)
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        setInspectorSettled(true)
-      }
-      const onTransitionEnd = (event: TransitionEvent) => {
-        if (event.target === el && event.propertyName === "width") {
-          finish()
-        }
-      }
-      el.addEventListener("transitionend", onTransitionEnd)
-      const fallback = window.setTimeout(finish, Math.ceil(durationMs) + 60)
-      return () => {
-        el.removeEventListener("transitionend", onTransitionEnd)
-        window.clearTimeout(fallback)
-      }
-    }
-
-    setInspectorSettled(false)
-    if (!hasTransition || !el) {
-      setRenderedInspector(null)
+    const finish = () => dispatchInspector({ type: "settled", generation })
+    if (!el || !Number.isFinite(durationMs) || durationMs <= 0) {
+      finish()
       return
     }
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      setRenderedInspector(null)
-    }
     const onTransitionEnd = (event: TransitionEvent) => {
-      if (event.target === el && event.propertyName === "width") {
-        finish()
-      }
+      if (event.target === el && event.propertyName === "width") finish()
     }
     el.addEventListener("transitionend", onTransitionEnd)
     const fallback = window.setTimeout(finish, Math.ceil(durationMs) + 60)
@@ -254,9 +235,7 @@ function ShellContent() {
       el.removeEventListener("transitionend", onTransitionEnd)
       window.clearTimeout(fallback)
     }
-  }, [inspectorOpen])
-
-  const activeInspector = currentInspector ?? renderedInspector
+  }, [phase, generation])
 
   const [createEntityModal, setCreateEntityModal] =
     useState<CreateEntityMode | null>(null)
@@ -413,19 +392,23 @@ function ShellContent() {
   }, [channels, threads, firstProject])
 
   const mainViews = useUiSlots(ui, "mainView")
+  // Main-view plugins overlay the current route, which remains available
+  // for workspace context and Back. Resolve one destination for the canvas.
+  const slot = mainViews.find((view) => view.id === slotMainViewId)
+  const canvas = slot ? { kind: "main-view" as const, slot } : route
   const isThreadRoute = route?.kind === "channel"
   const snapshot = useWorkbenchSnapshot()
   const commands = useUiSlots(ui, "command")
   const bindings = useUiSlots(ui, "keybinding")
   const sidebarItems = useUiSlots(ui, "sidebarItem")
   const sidebarItem =
-    route?.kind === "sidebar-item"
-      ? sidebarItems.find((item) => item.id === route.itemId)
+    canvas?.kind === "sidebar-item"
+      ? sidebarItems.find((item) => item.id === canvas.itemId)
       : undefined
   const panels = useUiSlots(ui, "settingsPanel")
   const settingsPanel =
-    route?.kind === "settings-plugin-panel"
-      ? panels.find((panel) => panel.id === route.panelId)
+    canvas?.kind === "settings-plugin-panel"
+      ? panels.find((panel) => panel.id === canvas.panelId)
       : undefined
 
   useEffect(
@@ -648,8 +631,6 @@ function ShellContent() {
     }
   }, [commandMenuOpen, bindings, isThreadRoute, setCommandMenuOpen])
 
-  const slotMainView = mainViews.find((view) => view.id === slotMainViewId)
-
   if (gate.phase === "onboarding") {
     return (
       <>
@@ -726,11 +707,11 @@ function ShellContent() {
                 : "flex min-h-0 flex-1 flex-col overflow-hidden"
             }
           >
-            {slotMainView ? (
+            {canvas?.kind === "main-view" ? (
               <SlotMainView
-                mount={slotMainView.mount}
+                mount={canvas.slot.mount}
                 onBack={() => setSlotMainViewId(null)}
-                title={slotMainView.getLabel?.() ?? slotMainView.title}
+                title={canvas.slot.getLabel?.() ?? canvas.slot.title}
               />
             ) : sidebarItem?.mount ? (
               <SlotMainView
@@ -762,46 +743,48 @@ function ShellContent() {
               >
                 <SlotMount key={settingsPanel.id} mount={settingsPanel.mount} />
               </SettingsPage>
-            ) : route?.kind === "settings-plugin-panel" ? (
+            ) : canvas?.kind === "settings-plugin-panel" ? (
               <SettingsPluginsView
                 key={daemon.endpoint?.url}
                 initialTab="plugins"
               />
-            ) : route?.kind === "needs-you" ? (
+            ) : canvas?.kind === "needs-you" ? (
               <NeedsYouInbox onClose={() => navigate(fallbackRoute())} />
-            ) : route?.kind === "start" ||
-              (route === null && workspaces.length > 0) ? (
+            ) : canvas?.kind === "start" ||
+              (canvas === null && workspaces.length > 0) ? (
               <StartPageView
                 workspaceId={
-                  route?.kind === "start" ? route.workspaceId : firstProject?.id
+                  canvas?.kind === "start"
+                    ? canvas.workspaceId
+                    : firstProject?.id
                 }
                 onOpenCreateProject={() => setCreateProjectOpen(true)}
               />
-            ) : route?.kind === "channel" ? (
+            ) : canvas?.kind === "channel" ? (
               <ChannelThreadView
                 scrollRef={scrollRef}
-                channelId={route.channelId}
+                channelId={canvas.channelId}
                 onOpenCreateThread={(workspaceId) =>
                   navigate({ kind: "start", workspaceId })
                 }
-                threadId={route.threadId}
+                threadId={canvas.threadId}
               />
-            ) : route?.kind === "settings-preferences" ? (
+            ) : canvas?.kind === "settings-preferences" ? (
               <SettingsPreferencesView />
-            ) : route?.kind === "settings-agents" ? (
+            ) : canvas?.kind === "settings-agents" ? (
               <SettingsAgentsView />
-            ) : route?.kind === "settings-acp-agents" ? (
+            ) : canvas?.kind === "settings-acp-agents" ? (
               <SettingsAcpAgentsView />
-            ) : route?.kind === "settings-workspaces" ? (
+            ) : canvas?.kind === "settings-workspaces" ? (
               <SettingsWorkspacesView />
-            ) : route?.kind === "settings-daemon" ? (
+            ) : canvas?.kind === "settings-daemon" ? (
               <SettingsDaemonView />
-            ) : route?.kind === "settings-plugins" ? (
+            ) : canvas?.kind === "settings-plugins" ? (
               <SettingsPluginsView
-                key={JSON.stringify([daemon.endpoint?.url, route.initialTab])}
-                restart={route.restart}
+                key={JSON.stringify([daemon.endpoint?.url, canvas.initialTab])}
+                restart={canvas.restart}
                 initialTab={
-                  route.restart?.pluginsTab ?? route.initialTab ?? "plugins"
+                  canvas.restart?.pluginsTab ?? canvas.initialTab ?? "plugins"
                 }
               />
             ) : (
@@ -830,7 +813,7 @@ function ShellContent() {
           aria-hidden={!inspectorOpen || undefined}
           className={`${inspectorDragging ? "transition-none select-none" : "panel-slide-x"} flex h-full shrink-0 ${
             inspectorOpen
-              ? inspectorSettled
+              ? phase === "visible"
                 ? "ml-2 overflow-visible opacity-100"
                 : "ml-2 overflow-x-clip overflow-y-visible opacity-100"
               : activeInspector !== null
@@ -846,8 +829,14 @@ function ShellContent() {
           {activeInspector !== null ? (
             <ResizableInspector
               onJump={(id) => scrollRef.current?.scrollToEntry(id)}
-              inspector={activeInspector.inspector}
-              pluginInspector={activeInspector.pluginInspector}
+              inspector={
+                activeInspector.kind === "plugin" ? null : activeInspector
+              }
+              pluginInspector={
+                activeInspector.kind === "plugin"
+                  ? activeInspector.selection
+                  : null
+              }
               onClose={() => setInspector(null)}
               onDraggingChange={setInspectorDragging}
               onWidthChange={setInspectorWidth}

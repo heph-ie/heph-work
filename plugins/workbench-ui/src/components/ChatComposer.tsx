@@ -1,4 +1,3 @@
-import type { ComposerContextInput } from "@heph/plugin-sdk/client"
 import {
   isAgentAvailable,
   isProjectAllowedForBot,
@@ -46,7 +45,6 @@ import { useThreadActivity } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import type { CommandResultMessage } from "../stores.js"
 import { BackgroundStrip } from "./BackgroundStrip.js"
 import { ComposerContextChip } from "./ComposerContextChip.js"
 import { ComposerImageThumbnails } from "./ComposerImageThumbnails.js"
@@ -54,6 +52,17 @@ import {
   ComposerOptionsPopover,
   ComposerPermissionsChip,
 } from "./ComposerOptionsPopover.js"
+import { ComposerOptionRow } from "./composer/ComposerOptionRow.js"
+import {
+  acceptsDrop,
+  composeMessage,
+  draftContext,
+  isContextInput,
+  readDroppedText,
+  workspaceFileType,
+} from "./composer/composer-content.js"
+import { executeCommand } from "./composer/execute-command.js"
+import { candidateId } from "./composer/useComposerMenuState.js"
 import { QueueStrip } from "./QueueStrip.js"
 import {
   type ComposerMentions,
@@ -73,7 +82,6 @@ import {
   useComposerAutocomplete,
 } from "./composer/useComposerAutocomplete.js"
 import {
-  type DraftContext,
   type FirstMessageRetry,
   useComposerDraft,
 } from "./composer/useComposerDraft.js"
@@ -105,12 +113,7 @@ function AccessLevelIcon({ level }: { level: AccessLevel }): ReactNode {
   }
 }
 
-let commandResultId = 0
 let nextContextId = 0
-
-function revealSelection(node: HTMLButtonElement | null) {
-  node?.scrollIntoView?.({ block: "nearest" })
-}
 
 export interface DraftSubmitPayload extends ComposerMentions {
   recover: (message: string, first: FirstMessageRetry) => void
@@ -120,87 +123,6 @@ export interface DraftSubmitPayload extends ComposerMentions {
   accessLevel: AccessLevel
   modelId?: string
   configOptions?: Record<string, string>
-}
-
-const workspaceFileType = "application/x-heph-workspace-file"
-
-function acceptsDrop(data: DataTransfer) {
-  return (
-    data.types?.includes(workspaceFileType) ||
-    data.types?.includes("Files") ||
-    data.files?.length
-  )
-}
-
-async function readDroppedText(file: File) {
-  if (file.size > 256 * 1024) throw Error("File too large")
-  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result as ArrayBuffer)
-    reader.onerror = reader.onabort = reject
-    reader.readAsArrayBuffer(file)
-  })
-  // Reject embedded control bytes even when the data is valid UTF-8.
-  if (
-    new Uint8Array(bytes).some(
-      (byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 13,
-    )
-  ) {
-    throw Error("Binary file")
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes)
-}
-
-function isContextInput(value: unknown): value is ComposerContextInput {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const { title, subtitle, kind, text, note, files, target, submit } =
-    value as Partial<ComposerContextInput>
-  return (
-    typeof title === "string" &&
-    title.trim() !== "" &&
-    (note === undefined || typeof note === "string") &&
-    (subtitle === undefined || typeof subtitle === "string") &&
-    (kind === undefined ||
-      ["element", "pdf", "file", "generic"].includes(kind)) &&
-    (submit === undefined || typeof submit === "boolean") &&
-    typeof text === "string" &&
-    text.trim() !== "" &&
-    (files === undefined ||
-      (Array.isArray(files) &&
-        Array.from(files).every((file) => file instanceof File))) &&
-    (target === undefined ||
-      (target !== null &&
-        typeof target === "object" &&
-        !Array.isArray(target) &&
-        typeof target.workspaceId === "string" &&
-        target.workspaceId.trim() !== "" &&
-        (target.threadId === undefined ||
-          (typeof target.threadId === "string" &&
-            target.threadId.trim() !== ""))))
-  )
-}
-
-function draftContext(id: string, payload: ComposerContextInput): DraftContext {
-  const { title, subtitle, kind, text } = payload
-  let note = payload.note?.trim()
-  // Older element selections prepend the annotation to the first heading.
-  if (!note && kind === "element" && !text.startsWith("## Picked element")) {
-    const heading = text.search(/\n\n## Picked elements?\n/)
-    if (heading > 0) note = text.slice(0, heading).trim()
-  }
-  const metadata =
-    note && text.startsWith(`${note}\n\n`) ? text.slice(note.length + 2) : text
-  return { id, title, subtitle, kind, note, text: metadata }
-}
-
-function quoteContext({ title, text }: DraftContext) {
-  // Keep embedded Markdown and @mentions inside the reference, including in the title.
-  const content = `${title}\n${text}`
-  let length = 3
-  for (const run of content.matchAll(/`+/g))
-    length = Math.max(length, run[0].length + 1)
-  const fence = "`".repeat(length)
-  return `${fence}quoted_reference\n${content}\n${fence}`
 }
 
 export function ChatComposer({
@@ -239,6 +161,7 @@ export function ChatComposer({
   placeholder?: string
   compact?: boolean
 }) {
+  const app = useApp()
   const {
     client,
     stores,
@@ -249,7 +172,7 @@ export function ChatComposer({
     t,
     openDiff,
     setInspector,
-  } = useApp()
+  } = app
   const actions = useUiSlots(ui, "composerAction")
   const agents = useStore(stores.agent)
   const memberSessions = useStore(stores.memberSession)
@@ -269,7 +192,7 @@ export function ChatComposer({
     body,
     setBody,
     fileIds,
-    setFileIds,
+    setChips,
     attachments,
     setAttachments,
     contexts,
@@ -281,10 +204,12 @@ export function ChatComposer({
     deliveryChoice,
     setProjectId,
     sending,
-    sendInFlight,
+    hasPendingSend,
     beginSend,
     captureDraft,
     restoreDraft,
+    recoveryError,
+    dismissRecovery,
     restoreQueueEdit,
     recoveredEdit,
     takeRecoveredEdit,
@@ -430,8 +355,7 @@ export function ChatComposer({
     commandRequest,
     mentionCandidates,
     slashCandidates,
-    index: selectedIndex,
-    setIndex,
+    menu,
     setBefore,
     handleCompletionKey,
   } = useComposerAutocomplete({
@@ -513,6 +437,20 @@ export function ChatComposer({
     editorRef.current?.focus()
   }
 
+  function submissionMentions() {
+    const mentions =
+      editorRef.current?.getMentions(leadAgentId ?? targetAgent?.id) ?? {}
+    // DM and subagent deliveries always address their single lead.
+    if (
+      isSubagent ||
+      (!draftMode &&
+        stores.channel.getSnapshot().find((c) => c.id === channelId)?.kind !==
+          "channel")
+    )
+      delete mentions.mentionedAgentIds
+    return mentions
+  }
+
   async function submit(contextId?: string, ids: (string | undefined)[] = []) {
     if (
       contextId &&
@@ -527,16 +465,7 @@ export function ChatComposer({
     if ((trimmed === "" && !staged) || uploading || noteBlocked) {
       return
     }
-    const mentions =
-      editorRef.current?.getMentions(leadAgentId ?? targetAgent?.id) ?? {}
-    // DM and subagent deliveries always address their single lead.
-    if (
-      isSubagent ||
-      (!draftMode &&
-        stores.channel.getSnapshot().find((c) => c.id === channelId)?.kind !==
-          "channel")
-    )
-      delete mentions.mentionedAgentIds
+    const mentions = submissionMentions()
     const {
       requestId,
       recover,
@@ -545,17 +474,10 @@ export function ChatComposer({
       unchanged,
       executionConfig,
     } = captureDraft(rawBody, mentions, targetWorkspaceId)
-    const notes = new Set(
-      contexts.flatMap(({ note }) =>
-        note && !trimmed.includes(note) ? [note] : [],
-      ),
-    )
-    const messageBody = [trimmed, ...notes, ...contexts.map(quoteContext)]
-      .filter(Boolean)
-      .join("\n\n")
+    const messageBody = composeMessage(trimmed, contexts)
     const sentAttachments = attachments
     const sentFileIds = [...fileIds]
-    const finishSend = beginSend(rawBody)
+    const finishSend = beginSend(requestId, rawBody, mentions)
     if (!finishSend) return
     try {
       setComposerError(null)
@@ -626,61 +548,19 @@ export function ChatComposer({
       ]
       if (command) {
         editorRef.current?.clear(true)
-        const result = await client.call<{
-          ok: boolean
-          text?: string
-          card?: CommandResultMessage["card"]
-          error?: string
-        }>("commands.execute", {
+        await executeCommand(app, {
           name: command.name,
           args: trimmed.slice(command.name.length + 1).trim(),
           channelId,
-          threadId: threadId || undefined,
+          threadId,
           workspaceId,
         })
-        if (
-          client.endpointGeneration !== generation ||
-          stores.daemon.getSnapshot().endpoint?.url !== endpoint
-        )
-          return
-        if (result.ok === false || result.error) {
-          throw new Error(result.error || t.requestFailed)
-        }
-        const body =
-          result.text || JSON.stringify(result.card?.payload, null, 2) || t.done
-        if (!threadId) {
-          toast.show({ title: body, tone: "done" })
-          return
-        }
-        const sequence = stores.message
-          .getSnapshot()
-          .reduce(
-            (last, m) =>
-              m.threadId === threadId ? Math.max(last, m.sequence) : last,
-            0,
-          )
-        const message: CommandResultMessage = {
-          id: `local-command-${++commandResultId}`,
-          threadId,
-          sequence,
-          authorType: "system",
-          authorLabel: `/${command.name}`,
-          body,
-          hopCount: 0,
-          createdAt: new Date().toISOString(),
-          card: result.card ?? {
-            kind: "command",
-            name: command.name,
-            payload: result.text,
-          },
-        }
-        stores.commandResult.set((items) => [...items, message])
         return
       }
       editorRef.current?.clear()
       setBody("")
       setBefore("")
-      setFileIds(new Set())
+      setChips(new Set(), {})
       setAttachments((current) =>
         current.filter((a) => !sentAttachments.includes(a)),
       )
@@ -815,7 +695,11 @@ export function ChatComposer({
   // Read the committed draft after uploads. Removing a chip or switching
   // composers while an upload is pending must invalidate direct submission.
   const readDraft = () => ({
-    visit: generation === client.endpointGeneration ? visit : null,
+    visit:
+      generation === client.endpointGeneration &&
+      stores.daemon.getSnapshot().endpoint?.url === endpoint
+        ? visit
+        : null,
     deliveryMode,
     deliveryChoice,
     targetWorkspaceId,
@@ -849,7 +733,7 @@ export function ChatComposer({
         ) {
           return targetMismatch()
         }
-        if (sendInFlight.getSnapshot().length) return { attached: false }
+        if (hasPendingSend()) return { attached: false }
         const initial = direct ? currentDraft.current?.() : undefined
         const id = String(++nextContextId)
         const stage = () => {
@@ -903,7 +787,7 @@ export function ChatComposer({
     }
   }, [
     isSubagent,
-    sendInFlight,
+    hasPendingSend,
     ui,
     uploadFile,
     workspaceId,
@@ -1137,14 +1021,12 @@ export function ChatComposer({
           )}
           {mentionCandidates.length > 0 ? (
             <div
+              id={menu.menuId}
               className={menuSurface}
               data-testid="mention-menu"
               role="listbox"
             >
               {mentionCandidates.map((mention, index) => {
-                const selected =
-                  index ===
-                  Math.min(selectedIndex, mentionCandidates.length - 1)
                 const section = mentionSection(mention)
                 const brandId =
                   mention.kind === "file"
@@ -1166,26 +1048,16 @@ export function ChatComposer({
                           .filter(Boolean)
                           .join(" · ")
                 return (
-                  <Fragment key={`${mention.kind}:${mention.id}`}>
+                  <Fragment key={candidateId(mention)}>
                     {(index === 0 ||
                       mentionSection(mentionCandidates[index - 1]) !==
                         section) && (
                       <div className={menuHeading}>{t[section]}</div>
                     )}
-                    <button
-                      aria-selected={selected}
-                      className={`flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
-                        selected
-                          ? "bg-hover text-ink-primary"
-                          : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
-                      }`}
+                    <ComposerOptionRow
+                      {...menu.optionProps(mention)}
                       data-testid={`mention-${mention.kind}-${mention.id}`}
-                      ref={selected ? revealSelection : undefined}
-                      onMouseDown={(event) => event.preventDefault()}
                       onClick={() => applyMention(mention)}
-                      onMouseEnter={() => setIndex(index)}
-                      role="option"
-                      type="button"
                     >
                       {mention.kind === "agent" && (
                         <AgentAvatar
@@ -1218,38 +1090,28 @@ export function ChatComposer({
                           {hint}
                         </span>
                       )}
-                    </button>
+                    </ComposerOptionRow>
                   </Fragment>
                 )
               })}
             </div>
           ) : slashCandidates.length > 0 ? (
             <div
+              id={menu.menuId}
               className={menuSurface}
               data-testid="slash-menu"
               role="listbox"
             >
               {slashCandidates.map((cmd, index) => {
-                const selected =
-                  index === Math.min(selectedIndex, slashCandidates.length - 1)
                 return (
-                  <Fragment key={`${cmd.source}:${cmd.name}`}>
+                  <Fragment key={candidateId(cmd)}>
                     {slashCandidates[index - 1]?.source !== cmd.source && (
                       <div className={menuHeading}>{cmd.group}</div>
                     )}
-                    <button
-                      aria-selected={selected}
-                      className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
-                        selected
-                          ? "bg-hover text-ink-primary"
-                          : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
-                      }`}
-                      ref={selected ? revealSelection : undefined}
-                      onMouseDown={(event) => event.preventDefault()}
+                    <ComposerOptionRow
+                      {...menu.optionProps(cmd)}
+                      spread
                       onClick={() => applySlashCommand(cmd)}
-                      onMouseEnter={() => setIndex(index)}
-                      role="option"
-                      type="button"
                     >
                       <span className="shrink-0 font-mono font-medium text-ink-primary">
                         /{cmd.name}
@@ -1264,7 +1126,7 @@ export function ChatComposer({
                           {cmd.description}
                         </span>
                       ) : null}
-                    </button>
+                    </ComposerOptionRow>
                   </Fragment>
                 )
               })}
@@ -1356,27 +1218,40 @@ export function ChatComposer({
                 role="alert"
               >
                 {composerError}
-                {restoreDraft && (
-                  <button
-                    className="ml-2 cursor-pointer underline"
-                    type="button"
-                    onClick={restoreDraft}
-                  >
-                    {t.restoreDraft}
-                  </button>
-                )}
               </div>
             ) : null}
 
+            {restoreDraft && (
+              <div className="text-xs text-ink-secondary">
+                <button
+                  className="cursor-pointer underline"
+                  type="button"
+                  title={recoveryError}
+                  onClick={restoreDraft}
+                >
+                  {t.restoreDraft}
+                </button>
+                <button
+                  type="button"
+                  className="ml-2 cursor-pointer underline"
+                  onClick={dismissRecovery}
+                >
+                  {t.close}
+                </button>
+              </div>
+            )}
+
             <RichComposerEditor
+              menuId={menu.menuId}
+              activeOptionId={menu.activeOptionId}
               ref={editorRef}
               placeholder={placeholder ?? t.composerPlaceholder}
               onChipsChange={(ids, hasMentions) => {
-                setFileIds(ids)
+                setChips(ids, submissionMentions())
                 setHasMentions(hasMentions)
               }}
               onChange={(text, prefix) => {
-                if (text !== body && !restoreDraft) setComposerError(null)
+                if (text !== body) setComposerError(null)
                 setBody(text)
                 setBefore(prefix)
               }}

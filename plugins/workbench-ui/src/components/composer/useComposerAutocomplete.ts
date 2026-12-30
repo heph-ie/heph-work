@@ -10,6 +10,7 @@ import { engineLabel } from "../../lib/project-helpers.js"
 import { useEnginePresets } from "../../lib/useEngineIds.js"
 import type { SlashSource } from "../../primitives/SlashCommandPill.js"
 import { RpcCallError } from "../../rpc-client.js"
+import { useComposerMenuState } from "./useComposerMenuState.js"
 import type { AcpCommandInfo } from "./useComposerSessionMeta.js"
 
 interface AgentMention {
@@ -76,11 +77,10 @@ export function useComposerAutocomplete({
 }) {
   const { client, t, stores, ui } = useApp()
   const generation = client.endpointGeneration
-  const [index, setIndex] = useState(0)
   const [dismissed, setDismissed] = useState(false)
   const [before, setPrefix] = useState("")
   function setBefore(text: string) {
-    setIndex(0)
+    menu.reset()
     setDismissed(false)
     setPrefix(text)
   }
@@ -331,6 +331,10 @@ export function useComposerAutocomplete({
     )
   }, [before, catalog, dismissed, slashQuery])
 
+  const menu = useComposerMenuState(
+    mentionCandidates.length ? mentionCandidates : slashCandidates,
+  )
+
   function handleCompletionKey(
     event: KeyboardEvent,
     applyMention: (entry: MentionCandidate) => void,
@@ -341,16 +345,14 @@ export function useComposerAutocomplete({
     switch (event.key) {
       case "ArrowDown":
       case "ArrowUp":
-        setIndex(
-          (i) => (i + count + (event.key === "ArrowDown" ? 1 : -1)) % count,
-        )
+        menu.move(event.key === "ArrowDown" ? 1 : -1)
         break
       case "Escape":
         setDismissed(true)
         break
       case "Enter":
       case "Tab": {
-        const selected = Math.min(index, count - 1)
+        const selected = menu.index
         if (mentionCandidates.length) applyMention(mentionCandidates[selected])
         else applySlash(slashCandidates[selected])
         break
@@ -367,8 +369,7 @@ export function useComposerAutocomplete({
     commandRequest,
     mentionCandidates,
     slashCandidates,
-    index,
-    setIndex,
+    menu,
     setBefore,
     handleCompletionKey,
   }

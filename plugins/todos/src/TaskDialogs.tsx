@@ -2,6 +2,7 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
+import { openThread } from "@heph/plugin-sdk/client"
 import {
   executionAgentChoices,
   probeEngines,
@@ -32,7 +33,7 @@ import {
 import { Pencil, Plus } from "lucide-react"
 import { useLayoutEffect, useRef, useState } from "react"
 import { PriorityIcon, type TaskProps } from "./TaskCard.js"
-import { Badge, type CreateDraft, openThread } from "./view.js"
+import { Badge, type CreateDraft } from "./view.js"
 
 import "./editor.css"
 
@@ -260,6 +261,8 @@ export function Editor({
     <Dialog
       open
       size="lg"
+      flush
+      compactFooter
       title={
         <span className="htd-editor-heading">
           <span className="htd-editor-icon">
@@ -464,7 +467,7 @@ export function TaskDialog({
   return (
     <Dialog
       {...common}
-      size="lg"
+      size={560}
       title={t("Task details", "任务详情")}
       footer={
         <div className="htd-footer">

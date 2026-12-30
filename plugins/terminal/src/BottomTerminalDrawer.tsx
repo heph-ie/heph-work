@@ -2,9 +2,9 @@ import type {
   HephClientContext,
   ReadonlyWorkbenchSnapshot,
 } from "@heph/plugin-sdk/client"
-import { Button } from "@heph/ui"
+import { Button, useTabStripReducer } from "@heph/ui"
 import { ChevronDown, Plus, Terminal, X } from "lucide-react"
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useEffect, useRef, useSyncExternalStore } from "react"
 import { TerminalDrawer } from "./TerminalDrawer.js"
 
 export const labels = {
@@ -33,7 +33,7 @@ type Target = {
   cwd: string
   title: string
 }
-type Tab = Target & { id: string }
+type Tab = Target & { key: string }
 
 export function terminalTarget(s: ReadonlyWorkbenchSnapshot): Target | null {
   const thread = s.activeThread
@@ -79,19 +79,21 @@ export function BottomTerminalDrawer({
     bottomPanel.isOpen(panelId),
   )
   const t = labels[snapshot.locale]
-  const [tabs, setTabs] = useState<Tab[]>([])
-  const [activeId, select] = useState("")
+  const {
+    tabs,
+    active,
+    select,
+    open: openTab,
+    close: closeTab,
+  } = useTabStripReducer<Tab>(false, "previous")
   const sequence = useRef(0)
-  const active = tabs.find((tab) => tab.id === activeId) ?? tabs[0]
 
   function add(target: Target) {
     let title = target.title
     let n = tabs.length + 1
     while (!title || tabs.some((tab) => tab.title === title))
       title = `Shell ${n++}`
-    const tab = { ...target, title, id: `term_${++sequence.current}` }
-    setTabs([...tabs, tab])
-    select(tab.id)
+    openTab({ ...target, title, key: `term_${++sequence.current}` })
     onTabsChange(true)
   }
 
@@ -107,18 +109,16 @@ export function BottomTerminalDrawer({
     const matches = (tab: Tab) =>
       tab.threadId === target.threadId && tab.cwd === target.cwd
     const existing = active && matches(active) ? active : tabs.find(matches)
-    if (existing) select(existing.id)
+    if (existing) select(existing.key)
     else add(target)
   })
 
-  function close(tab: Tab) {
-    const remaining = tabs.filter((item) => item !== tab)
-    setTabs(remaining)
-    if (!remaining.length) {
+  function close(index: number) {
+    closeTab(index)
+    if (tabs.length === 1) {
       onTabsChange(false)
       bottomPanel.close()
-    } else if (active === tab)
-      select(remaining[Math.max(0, tabs.indexOf(tab) - 1)].id)
+    }
   }
   if (!active) return null
   const visible = open && !!snapshot.activeChannelId
@@ -130,14 +130,14 @@ export function BottomTerminalDrawer({
     >
       <div className="ht-strip">
         <div className="ht-tabs" role="tablist" aria-label={t.terminal}>
-          {tabs.map((tab) => (
-            <div key={tab.id} className="ht-tab" data-active={tab === active}>
+          {tabs.map((tab, index) => (
+            <div key={tab.key} className="ht-tab" data-active={tab === active}>
               <button
                 type="button"
                 role="tab"
                 aria-selected={tab === active}
-                data-testid={`terminal-tab-${tab.id}`}
-                onClick={() => select(tab.id)}
+                data-testid={`terminal-tab-${tab.key}`}
+                onClick={() => select(tab.key)}
               >
                 <Terminal aria-hidden size={12} strokeWidth={1.75} />
                 <span>{tab.title}</span>
@@ -146,8 +146,8 @@ export function BottomTerminalDrawer({
                 type="button"
                 className="ht-close"
                 aria-label={t.close}
-                data-testid={`terminal-tab-close-${tab.id}`}
-                onClick={() => close(tab)}
+                data-testid={`terminal-tab-close-${tab.key}`}
+                onClick={() => close(index)}
               >
                 <X aria-hidden size={10} strokeWidth={1.75} />
               </button>
@@ -178,7 +178,7 @@ export function BottomTerminalDrawer({
       </div>
       {tabs.map((tab) => (
         <TerminalDrawer
-          key={tab.id}
+          key={tab.key}
           ctx={ctx}
           snapshot={snapshot}
           active={tab === active}

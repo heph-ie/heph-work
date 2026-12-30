@@ -1,6 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { Button } from "@heph/ui"
-import { ChevronDown, ChevronRight, Copy, FileCode2, Undo2 } from "lucide-react"
+import { Button, CopyButton } from "@heph/ui"
+import { ChevronDown, ChevronRight, FileCode2, Undo2 } from "lucide-react"
 import type { DiffLabels } from "./diff-labels.js"
 import type { DiscardReview } from "./git-actions.js"
 import type { ParsedDiffFile } from "./parsed-diff.js"
@@ -35,15 +35,6 @@ export function DiffFileHeader({
   setDiscard: (review: DiscardReview) => void
 }) {
   const { toast } = ctx
-  async function copyPath(path: string) {
-    try {
-      await navigator.clipboard.writeText(path)
-      toast.show({ title: t.copied, tone: "done" })
-    } catch (error) {
-      toast.show({ title: t.failed, description: String(error), tone: "fail" })
-    }
-  }
-
   return (
     <div className="hgd-header">
       <button
@@ -89,15 +80,19 @@ export function DiffFileHeader({
       >
         <FileCode2 size={14} />
       </Button>
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        title={t.copyPath}
-        aria-label={`${t.copyPath} ${file.path}`}
-        onClick={() => void copyPath(file.path)}
-      >
-        <Copy size={14} />
-      </Button>
+      <CopyButton
+        value={file.path}
+        label={t.copyPath}
+        ariaLabel={`${t.copyPath} ${file.path}`}
+        onCopied={() => toast.show({ title: t.copied, tone: "done" })}
+        onError={(error) =>
+          toast.show({
+            title: t.failed,
+            description: String(error),
+            tone: "fail",
+          })
+        }
+      />
       {kind !== "commit" && kind !== "staged" && (
         <Button
           size="icon-sm"

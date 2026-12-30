@@ -80,6 +80,28 @@ export const STREAM_BOTTOM_SHOW_PILL_PX = 48
 export const STREAM_BOTTOM_REARM_PX = 4
 export const STREAM_PILL_SHOW_DEBOUNCE_MS = 150
 
+export type ScrollAdjustment =
+  | { kind: "restore"; anchor: Anchor }
+  | { kind: "prepend"; top: number; height: number }
+  | { kind: "new_turn"; entryId?: string }
+  | { kind: "follow_end" }
+  | { kind: "none" }
+
+const priority = {
+  restore: 4,
+  prepend: 3,
+  new_turn: 2,
+  follow_end: 1,
+  none: 0,
+}
+
+export function prioritizeScroll(
+  pending: ScrollAdjustment,
+  next: ScrollAdjustment,
+): ScrollAdjustment {
+  return priority[next.kind] >= priority[pending.kind] ? next : pending
+}
+
 type ScrollMode =
   | { kind: "following" }
   | {
@@ -153,13 +175,17 @@ export function useStreamScroll({
     const container =
       viewport.closest<HTMLElement>("[data-thread-container]") ?? viewport
     const storage = trackAnchor(key)
-    let restore = initial.anchor
-    if (!restore) storage.clear()
+    let pending: ScrollAdjustment = initial.anchor
+      ? { kind: "restore", anchor: initial.anchor }
+      : { kind: "none" }
+    if (!initial.anchor) storage.clear()
+    const request = (next: ScrollAdjustment) => {
+      pending = prioritizeScroll(pending, next)
+      return pending === next
+    }
     let position: ScrollMode = { kind: "following" }
     let focusedRow: string | undefined
     let anchor: Anchor | undefined
-    let pendingEntry: string | undefined
-    let prepend: { top: number; height: number } | undefined
     let readingUp = false
     let touchY: number | undefined
     let frame = 0
@@ -216,7 +242,6 @@ export function useStreamScroll({
       setView({ initial, mode: next, focusedId: focusedRow })
     }
     const detach = (index = latest.current.startIndex) => {
-      restore = undefined
       const { entries: rows, activityKey } = latest.current
       transition({
         ...(position.kind === "detached"
@@ -231,44 +256,46 @@ export function useStreamScroll({
     }
     const loadEarlier = () => {
       const start = latest.current.startIndex
-      if (!start || prepend) return
+      if (!start || pending.kind === "prepend") return
+      if (
+        !request({
+          kind: "prepend",
+          top: viewport.scrollTop,
+          height: viewport.scrollHeight,
+        })
+      )
+        return
       readingUp = false
-      prepend = { top: viewport.scrollTop, height: viewport.scrollHeight }
       detach(Math.max(0, start - PAGE_SIZE))
     }
     const follow = () => {
       readingUp = false
       anchor = undefined
-      restore = undefined
-      pendingEntry = undefined
-      prepend = undefined
       storage.clear()
       transition({ kind: "following" })
     }
     const pin = () => {
-      if (position.kind !== "following") return
       if (viewport === content)
         content.lastElementChild?.scrollIntoView?.({ block: "end" })
-      else
+      else if (distance() !== 0)
         viewport.scrollTop = Math.max(
           0,
           viewport.scrollHeight - viewport.clientHeight,
         )
-      remember()
     }
     const jumpToBottom = () => {
+      if (!request({ kind: "new_turn" })) return
       follow()
-      pin()
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
-        pin()
-        frame = requestAnimationFrame(pin)
+        layout()
+        frame = requestAnimationFrame(() => layout())
       })
     }
     const scrollToEntry = (id: string) => {
       const index = latest.current.entries.findIndex((row) => row.id === id)
       if (index < 0) return
-      pendingEntry = id
+      if (!request({ kind: "new_turn", entryId: id })) return
       readingUp = false
       detach(Math.min(index, latest.current.startIndex))
     }
@@ -295,30 +322,48 @@ export function useStreamScroll({
         } else if (readingUp && viewport.scrollTop <= 1) loadEarlier()
       }
     }
-    const layout = () => {
+    const layout = (committed = false) => {
       // React layout may run before a pending native scroll event.
-      if (!restore && !prepend && !pendingEntry) detectMovement()
-      if (restore) {
-        if (!latest.current.entries.length) return
-        const row = rowById(restore.entryId)
-        if (row) {
-          viewport.scrollTop += offset(row) - restore.offset
-          detach()
-        } else follow()
+      if (pending.kind === "none") {
+        detectMovement()
+        // A gesture detected here can itself schedule a history commit.
+        committed = false
       }
-      if (position.kind === "following") {
-        pin()
+      const adjustment = prioritizeScroll(pending, {
+        kind: position.kind === "following" ? "follow_end" : "none",
+      })
+      // A resize or image load can arrive before React mounts the new rows.
+      if (adjustment.kind === "restore" && !latest.current.entries.length)
         return
-      }
-      if (prepend) {
-        viewport.scrollTop =
-          prepend.top + viewport.scrollHeight - prepend.height
-        prepend = undefined
-      }
-      if (pendingEntry) {
-        const row = rowById(pendingEntry)
-        pendingEntry = undefined
-        if (row) {
+      if (
+        !committed &&
+        (adjustment.kind === "prepend" || adjustment.kind === "new_turn")
+      )
+        return
+      pending = { kind: "none" }
+      switch (adjustment.kind) {
+        case "restore": {
+          const row = rowById(adjustment.anchor.entryId)
+          if (row) {
+            viewport.scrollTop += offset(row) - adjustment.anchor.offset
+            detach()
+          } else {
+            follow()
+            pin()
+          }
+          break
+        }
+        case "prepend":
+          viewport.scrollTop =
+            adjustment.top + viewport.scrollHeight - adjustment.height
+          break
+        case "new_turn": {
+          if (adjustment.entryId === undefined) {
+            pin()
+            break
+          }
+          const row = rowById(adjustment.entryId)
+          if (!row) break
           row.scrollIntoView?.({
             block: "start",
             behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")
@@ -330,7 +375,13 @@ export function useStreamScroll({
           highlighted = row
           row.dataset.highlighted = "true"
           highlightTimer = window.setTimeout(clearHighlight, 1200)
+          break
         }
+        case "follow_end":
+          pin()
+          break
+        case "none":
+          break
       }
       remember()
     }
@@ -412,14 +463,20 @@ export function useStreamScroll({
       focusedRow = id
       setView({ initial, mode: position, focusedId: id })
     }
-    controller.current = { layout, jumpToBottom, loadEarlier, scrollToEntry }
+    const reflow = () => layout()
+    controller.current = {
+      layout: () => layout(true),
+      jumpToBottom,
+      loadEarlier,
+      scrollToEntry,
+    }
     const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(layout)
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reflow)
     if (viewport !== content) observer?.observe(viewport)
     observer?.observe(content)
     const listeners = new AbortController()
     const options = { signal: listeners.signal, passive: true }
-    content.addEventListener("load", layout, { ...options, capture: true })
+    content.addEventListener("load", reflow, { ...options, capture: true })
     content.addEventListener("focusin", focus, options)
     content.addEventListener("focusout", focus, options)
     viewport.addEventListener("scroll", scroll, options)

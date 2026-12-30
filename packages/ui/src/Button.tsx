@@ -1,3 +1,4 @@
+import type { LucideIcon } from "lucide-react"
 import type { ButtonHTMLAttributes, ReactNode } from "react"
 
 export type ButtonVariant =
@@ -95,4 +96,32 @@ export interface IconButtonProps extends Omit<ButtonProps, "size"> {
 
 export function IconButton({ size = "icon", ...props }: IconButtonProps) {
   return <Button size={size} {...props} />
+}
+
+export function IconAction({
+  label,
+  icon: Icon,
+  run,
+  disabled,
+  expanded,
+}: {
+  label: string
+  icon: LucideIcon
+  run: () => void
+  disabled?: boolean
+  expanded?: boolean
+}) {
+  return (
+    <IconButton
+      size="icon-sm"
+      variant="ghost"
+      title={label}
+      aria-label={label}
+      aria-expanded={expanded}
+      disabled={disabled}
+      onClick={run}
+    >
+      <Icon size={15} aria-hidden />
+    </IconButton>
+  )
 }

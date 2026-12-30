@@ -22,7 +22,9 @@ export interface DialogProps {
   description?: ReactNode
   children: ReactNode
   footer?: ReactNode
-  size?: "sm" | "md" | "lg"
+  size?: "sm" | "md" | "lg" | "xl" | number
+  flush?: boolean
+  compactFooter?: boolean
   closeLabel?: string
   /** Controls the close button, Escape and backdrop dismissal. */
   dismissible?: boolean
@@ -32,7 +34,12 @@ export interface DialogProps {
 
 export type DrawerProps = DialogProps
 
-const widths = { sm: 420, md: 480, lg: 560 }
+const widths = {
+  sm: 420,
+  md: 480,
+  lg: "min(760px, calc(100vw - 32px))",
+  xl: "min(960px, calc(100vw - 32px))",
+}
 const focusable =
   'a[href], button, input:not([type="hidden"]), textarea, select, [tabindex], [contenteditable="true"]'
 
@@ -44,6 +51,8 @@ function Modal({
   children,
   footer,
   size = "md",
+  flush = false,
+  compactFooter = false,
   closeLabel = "Close",
   dismissible = true,
   drawer,
@@ -120,10 +129,12 @@ function Modal({
         aria-labelledby={titleId}
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
-        style={{ width: widths[size] }}
+        style={{ width: typeof size === "number" ? size : widths[size] }}
         className={`flex max-h-full max-w-full flex-col bg-surface text-ui text-ink-primary shadow-[var(--shadow-dialog)] outline-none ${drawer ? "h-full" : "rounded-[var(--r-sheet)]"}`}
       >
-        <header className="flex items-start justify-between gap-4 p-5">
+        <header
+          className={`flex justify-between gap-4 px-5 ${flush ? "items-center py-3.5" : "items-start py-5"}`}
+        >
           <div className="min-w-0">
             <h2 id={titleId} className="text-subtitle font-semibold">
               {title}
@@ -144,12 +155,16 @@ function Modal({
           </IconButton>
         </header>
         {children != null && (
-          <div className="min-h-0 flex-auto overflow-y-auto overscroll-contain px-5 pb-5">
+          <div
+            className={`min-h-0 flex-auto overflow-y-auto overscroll-contain ${flush ? "" : "px-5 pb-5"}`}
+          >
             {children}
           </div>
         )}
         {footer && (
-          <footer className="flex items-center justify-end gap-2 border-t border-hairline px-5 py-4">
+          <footer
+            className={`flex items-center justify-end gap-2 border-hairline px-5 ${compactFooter ? "border-t-[0.5px] py-3.5" : "border-t py-4"}`}
+          >
             {footer}
           </footer>
         )}

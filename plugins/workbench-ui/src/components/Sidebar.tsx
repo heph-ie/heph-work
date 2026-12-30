@@ -9,6 +9,7 @@ import {
   DropdownMenu,
   type DropdownMenuItem,
   formatErrorMessage,
+  Popover,
 } from "@heph/ui"
 import {
   ArrowLeft,
@@ -30,7 +31,6 @@ import {
   UserPlus,
 } from "lucide-react"
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
-import { createPortal } from "react-dom"
 import {
   SIDEBAR_COMPACT_THRESHOLD,
   SIDEBAR_WIDTH_DEFAULT,
@@ -188,8 +188,7 @@ export function Sidebar({
   const [editing, setEditing] = useState<string | null>(null)
   const [quickAdd, setQuickAdd] = useState<{
     id: string
-    left: number
-    top: number
+    triggerRef: { current: HTMLButtonElement }
   } | null>(null)
   const isCompact = sidebarWidth < SIDEBAR_COMPACT_THRESHOLD
   const { dragging: draggingSidebar, gripProps } = useWidthResize({
@@ -339,6 +338,7 @@ export function Sidebar({
     }
   }
   function openRow(row: SidebarRow) {
+    setQuickAdd(null)
     navigate({
       kind: "channel",
       channelId: row.channel.id,
@@ -955,28 +955,9 @@ export function Sidebar({
                                     onSelect: () => {
                                       const row = rowButtons.current.get(key)
                                       if (!row) return
-                                      const rect = row.getBoundingClientRect()
                                       setQuickAdd({
                                         id,
-                                        left: Math.max(
-                                          4,
-                                          Math.min(
-                                            rect.right - 24,
-                                            window.innerWidth - 284,
-                                          ),
-                                        ),
-                                        top: Math.max(
-                                          4,
-                                          Math.min(
-                                            rect.bottom,
-                                            window.innerHeight -
-                                              Math.min(
-                                                420,
-                                                window.innerHeight * 0.7,
-                                              ) -
-                                              4,
-                                          ),
-                                        ),
+                                        triggerRef: { current: row },
                                       })
                                     },
                                   },
@@ -1065,24 +1046,21 @@ export function Sidebar({
                                   items={items}
                                 />
                               )}
-                              {!nested &&
-                                quickAdd?.id === id &&
-                                createPortal(
-                                  <div
-                                    className="fixed z-50"
-                                    style={{
-                                      left: quickAdd.left,
-                                      top: quickAdd.top,
-                                    }}
-                                  >
-                                    <QuickAddAgentPopover
-                                      channel={channel}
-                                      className=""
-                                      onClose={() => setQuickAdd(null)}
-                                    />
-                                  </div>,
-                                  document.body,
-                                )}
+                              {!nested && quickAdd?.id === id && (
+                                <Popover
+                                  className="rounded-[var(--r-lg)] shadow-popover"
+                                  open
+                                  triggerRef={quickAdd.triggerRef}
+                                  gap={0}
+                                  anchorEndInset={24}
+                                  onClose={() => setQuickAdd(null)}
+                                >
+                                  <QuickAddAgentPopover
+                                    channel={channel}
+                                    onClose={() => setQuickAdd(null)}
+                                  />
+                                </Popover>
+                              )}
                             </div>
                           )
                         })}

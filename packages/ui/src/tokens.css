@@ -167,7 +167,9 @@
 @theme static {
   --text-caption: 11px;
   --text-label: 12px;
+  --text-compact: 13px;
   --text-ui: 13.5px;
+  --text-heading: 14px;
   --text-body: 14.5px;
   --text-subtitle: 16px;
   --text-title: 20px;
@@ -236,6 +238,7 @@
   --shadow-popover: var(--shadow-popover);
 
   --radius-sm: var(--r-sm);
+  --radius-option: 7px;
   --radius-md: var(--r-md);
   --radius-sheet: var(--r-sheet);
   --radius-composer: var(--r-composer);

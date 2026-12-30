@@ -1,6 +1,12 @@
 import type { AgentProfile, Channel, Thread } from "@heph/protocol"
-import { formatErrorMessage, isImeCompositionKey, Select } from "@heph/ui"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import {
+  formatErrorMessage,
+  isImeCompositionKey,
+  Popover,
+  Select,
+  useKeyedMutation,
+} from "@heph/ui"
+import { useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
@@ -21,63 +27,24 @@ import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 
 const panel =
-  "z-50 max-h-[min(420px,70vh)] w-[280px] overflow-y-auto rounded-[12px] border border-hairline bg-surface p-2 text-left text-xs font-normal text-ink-primary shadow-popover"
+  "z-50 max-h-[min(420px,70vh)] w-[280px] overflow-y-auto rounded-[var(--r-lg)] border border-hairline bg-surface p-2 text-left text-xs font-normal text-ink-primary"
 const row =
   "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-hover disabled:cursor-default disabled:opacity-50"
-const label = "px-2 py-1.5 text-[11px] font-medium text-ink-secondary"
+const label = "px-2 py-1.5 text-caption font-medium text-ink-secondary"
 const field = "min-w-0 rounded-md border border-hairline bg-surface px-2 py-1.5"
 const circle =
   "relative -ml-1.5 inline-flex size-[26px] cursor-pointer items-center justify-center rounded-full bg-surface ring-2 ring-surface transition-transform duration-150 first:ml-0 hover:z-20 hover:-translate-y-0.5"
 
-function useDismiss(close?: () => void) {
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!close) return
-    function outside(e: MouseEvent) {
-      const root = ref.current
-      if (!(e.target instanceof Node) || root?.contains(e.target)) return
-      // The Select listbox is portalled outside the team popover.
-      const menuId = root
-        ?.querySelector('[role="combobox"]')
-        ?.getAttribute("aria-controls")
-      if (menuId && document.getElementById(menuId)?.contains(e.target)) return
-      close?.()
-    }
-    function handleEscape(e: KeyboardEvent) {
-      if (e.key === "Escape" && !e.defaultPrevented && !isImeCompositionKey(e))
-        close?.()
-    }
-    document.addEventListener("mousedown", outside)
-    document.addEventListener("keydown", handleEscape)
-    return () => {
-      document.removeEventListener("mousedown", outside)
-      document.removeEventListener("keydown", handleEscape)
-    }
-  }, [close])
-  return ref
-}
-
-function useAction() {
+function useTeamMutation() {
   const { toast } = useApp()
-  const running = useRef(false)
-  const [busy, setBusy] = useState(false)
-  async function run(action: () => Promise<void>) {
-    if (running.current) return
-    running.current = true
-    setBusy(true)
-    try {
-      await action()
-    } catch (error) {
-      toast.show({
-        title: formatErrorMessage(error),
-        tone: "fail",
-      })
-    } finally {
-      running.current = false
-      setBusy(false)
-    }
+  const mutation = useKeyedMutation()
+  return {
+    busy: mutation.isPending("team"),
+    run: (action: () => Promise<void>) =>
+      mutation.run("team", action).catch((error) => {
+        toast.show({ title: formatErrorMessage(error), tone: "fail" })
+      }),
   }
-  return { busy, run }
 }
 
 function useActiveRoles(workspaceId: string) {
@@ -93,17 +60,12 @@ function useActiveRoles(workspaceId: string) {
 export function QuickAddAgentPopover({
   channel,
   onClose,
-  className = "absolute right-0 top-full mt-2",
-  standalone = true,
 }: {
   channel: Channel
   onClose: () => void
-  className?: string
-  standalone?: boolean
 }) {
   const { client, stores, t, toast } = useApp()
-  const ref = useDismiss(standalone ? onClose : undefined)
-  const { busy, run } = useAction()
+  const { busy, run } = useTeamMutation()
   const engines = useEnginePresets()
   const available = useActiveRoles(channel.workspaceId).filter(
     (a) => !channel.memberAgentIds.includes(a.id),
@@ -161,11 +123,7 @@ export function QuickAddAgentPopover({
   }
 
   return (
-    <div
-      ref={ref}
-      data-testid="quick-add-agent-popover"
-      className={`${panel} ${className}`}
-    >
+    <div data-testid="quick-add-agent-popover" className={panel}>
       <fieldset disabled={busy} className="min-w-0">
         {engines.length > 0 && (
           <div className={label}>{t.agentsPermissions}</div>
@@ -304,32 +262,14 @@ export function ConversationTeamStack({
   const { client, stores, t, navigate } = useApp()
   const generation = client.endpointGeneration
   const roles = useActiveRoles(channel.workspaceId)
-  const { busy, run } = useAction()
+  const { busy, run } = useTeamMutation()
   const leadId = thread?.activeAgentProfileId ?? channel.leadAgentId
   const members = useStore(stores.agent)
     .filter((a) => isActiveAgent(a) && channel.memberAgentIds.includes(a.id))
     .sort((a, b) => Number(b.id === leadId) - Number(a.id === leadId))
   const [open, setOpen] = useState<{ id: string } | "add" | null>(null)
   const close = () => setOpen(null)
-  const ref = useDismiss(open ? close : undefined)
-  // The header scrolls horizontally. Keep menus outside its clipping area.
-  const popup = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    if (!open) return
-    function place() {
-      const rect = ref.current?.getBoundingClientRect()
-      if (!rect || !popup.current) return
-      popup.current.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 288))}px`
-      popup.current.style.top = `${rect.bottom + 8}px`
-    }
-    place()
-    window.addEventListener("resize", place)
-    document.addEventListener("scroll", place, true)
-    return () => {
-      window.removeEventListener("resize", place)
-      document.removeEventListener("scroll", place, true)
-    }
-  }, [open, ref])
+  const ref = useRef<HTMLDivElement>(null)
   const agent = members.find((a) => open && open !== "add" && a.id === open.id)
   const isLead = agent?.id === leadId
   const usage = useContextUsage(thread?.id, agent?.id)
@@ -416,180 +356,176 @@ export function ConversationTeamStack({
       >
         +
       </button>
-      {open && (
-        <div ref={popup} className="fixed z-50">
-          {open === "add" && (
-            <QuickAddAgentPopover
-              channel={channel}
-              onClose={close}
-              standalone={false}
-              className=""
-            />
-          )}
-          {agent && (
-            <div role="menu" aria-label={agent.name} className={panel}>
-              <div className="flex items-center gap-2 p-2">
-                <AgentAvatar {...agent} />
-                <div className="min-w-0">
-                  <div className="truncate font-medium">
-                    {agent.name}{" "}
-                    {isLead && (
-                      <span className="rounded bg-accent/10 px-1 text-accent-text">
-                        {t.lead}
-                      </span>
-                    )}
-                  </div>
+      <Popover
+        className="rounded-[var(--r-lg)] shadow-popover"
+        open={!!open}
+        triggerRef={ref}
+        onClose={close}
+        gap={8}
+      >
+        {open === "add" && (
+          <QuickAddAgentPopover channel={channel} onClose={close} />
+        )}
+        {agent && (
+          <div role="menu" aria-label={agent.name} className={panel}>
+            <div className="flex items-center gap-2 p-2">
+              <AgentAvatar {...agent} />
+              <div className="min-w-0">
+                <div className="truncate font-medium">
+                  {agent.name}{" "}
+                  {isLead && (
+                    <span className="rounded bg-accent/10 px-1 text-accent-text">
+                      {t.lead}
+                    </span>
+                  )}
                 </div>
               </div>
-              {usage && (
-                <div className="flex justify-between gap-2 px-2 pb-2 text-ink-secondary">
-                  <span>{t.contextLabel}</span>
-                  <span className="tabular-nums">
-                    {formatContextUsage(usage)}
-                  </span>
-                </div>
-              )}
-              {agent.description && (
-                <p className="break-words px-2 pb-2 text-ink-secondary">
-                  {agent.description}
-                </p>
-              )}
-              {!isLead && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={busy}
-                  className={row}
-                  onClick={() =>
-                    switchLead(
-                      thread && agent.kind === "engine"
-                        ? { providerId: agent.providerId }
-                        : { agentProfileId: agent.id },
+            </div>
+            {usage && (
+              <div className="flex justify-between gap-2 px-2 pb-2 text-ink-secondary">
+                <span>{t.contextLabel}</span>
+                <span className="tabular-nums">
+                  {formatContextUsage(usage)}
+                </span>
+              </div>
+            )}
+            {agent.description && (
+              <p className="break-words px-2 pb-2 text-ink-secondary">
+                {agent.description}
+              </p>
+            )}
+            {!isLead && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                className={row}
+                onClick={() =>
+                  switchLead(
+                    thread && agent.kind === "engine"
+                      ? { providerId: agent.providerId }
+                      : { agentProfileId: agent.id },
+                  )
+                }
+              >
+                {t.setLead}
+              </button>
+            )}
+            <div className="flex items-center justify-between gap-2 p-2">
+              {t.accessLevel}
+              <Select
+                ariaLabel={t.accessLevel}
+                size="sm"
+                className="min-w-0"
+                disabled={
+                  busy || (agent.kind === "engine" && !!agent.workspaceId)
+                }
+                value={
+                  levels.includes(agent.permissionPolicy)
+                    ? agent.permissionPolicy
+                    : (ceiling ?? agent.permissionPolicy)
+                }
+                options={levels.map((value) => ({
+                  value,
+                  label: accessLevelLabel(value, t),
+                }))}
+                onChange={(permissionPolicy) => {
+                  void run(async () => {
+                    const updated = await updateAgentAccess(
+                      client,
+                      agent,
+                      permissionPolicy,
                     )
-                  }
+                    if (generation !== client.endpointGeneration) return
+                    stores.agent.set((prev) => upsertEntity(prev, updated))
+                  })
+                }}
+              />
+            </div>
+            {!isLead ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={
+                  busy ||
+                  agent.id === channel.leadAgentId ||
+                  channel.memberAgentIds.length <= 1
+                }
+                className={`${row} text-status-fail-fg`}
+                onClick={() => removeMember(agent.id)}
+              >
+                {t.removeFromThread}
+              </button>
+            ) : (
+              <>
+                <div
+                  role="listbox"
+                  aria-label={t.switchLead}
+                  className="mt-1 border-t border-hairline pt-1"
                 >
-                  {t.setLead}
-                </button>
-              )}
-              <div className="flex items-center justify-between gap-2 p-2">
-                {t.accessLevel}
-                <Select
-                  ariaLabel={t.accessLevel}
-                  size="sm"
-                  className="min-w-0"
-                  disabled={
-                    busy || (agent.kind === "engine" && !!agent.workspaceId)
-                  }
-                  value={
-                    levels.includes(agent.permissionPolicy)
-                      ? agent.permissionPolicy
-                      : (ceiling ?? agent.permissionPolicy)
-                  }
-                  options={levels.map((value) => ({
-                    value,
-                    label: accessLevelLabel(value, t),
-                  }))}
-                  onChange={(permissionPolicy) => {
-                    void run(async () => {
-                      const updated = await updateAgentAccess(
-                        client,
-                        agent,
-                        permissionPolicy,
-                      )
-                      if (generation !== client.endpointGeneration) return
-                      stores.agent.set((prev) => upsertEntity(prev, updated))
-                    })
-                  }}
-                />
-              </div>
-              {!isLead ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={
-                    busy ||
-                    agent.id === channel.leadAgentId ||
-                    channel.memberAgentIds.length <= 1
-                  }
-                  className={`${row} text-status-fail-fg`}
-                  onClick={() => removeMember(agent.id)}
-                >
-                  {t.removeFromThread}
-                </button>
-              ) : (
-                <>
-                  <div
-                    role="listbox"
-                    aria-label={t.switchLead}
-                    className="mt-1 border-t border-hairline pt-1"
-                  >
-                    {engines.length > 0 && (
-                      <div className={label}>{t.agentsPermissions}</div>
-                    )}
-                    {engines.map((engine) => {
-                      const selected =
-                        agent.kind === "engine" &&
-                        agent.providerId === engine.id
-                      return (
-                        <button
-                          key={engine.id}
-                          type="button"
-                          role="option"
-                          aria-label={engineLabel(engine)}
-                          data-value={`engine:${engine.id}`}
-                          aria-selected={selected}
-                          disabled={busy || selected}
-                          className={row}
-                          onClick={() => switchLead({ providerId: engine.id })}
-                        >
-                          <AgentIcon agentId={engine.id} size="16" />
-                          <span className="truncate">
-                            {engineLabel(engine)}
-                          </span>
-                          {selected && <span aria-hidden>✓</span>}
-                        </button>
-                      )
-                    })}
-                    {thread && roles.length > 0 && (
-                      <div className={label}>{t.agents}</div>
-                    )}
-                    {(thread ? roles : members).map((a) => (
+                  {engines.length > 0 && (
+                    <div className={label}>{t.agentsPermissions}</div>
+                  )}
+                  {engines.map((engine) => {
+                    const selected =
+                      agent.kind === "engine" && agent.providerId === engine.id
+                    return (
                       <button
-                        key={a.id}
+                        key={engine.id}
                         type="button"
                         role="option"
-                        aria-label={a.name}
-                        data-value={a.id}
-                        aria-selected={a.id === leadId}
-                        disabled={busy || a.id === leadId}
+                        aria-label={engineLabel(engine)}
+                        data-value={`engine:${engine.id}`}
+                        aria-selected={selected}
+                        disabled={busy || selected}
                         className={row}
-                        onClick={() => switchLead({ agentProfileId: a.id })}
+                        onClick={() => switchLead({ providerId: engine.id })}
                       >
-                        <AgentAvatar {...a} size="sm" />
-                        <span className="truncate">{a.name}</span>
-                        {a.id === leadId && <span aria-hidden>✓</span>}
+                        <AgentIcon agentId={engine.id} size="16" />
+                        <span className="truncate">{engineLabel(engine)}</span>
+                        {selected && <span aria-hidden>✓</span>}
                       </button>
-                    ))}
-                  </div>
-                  <div className="mt-1 border-t border-hairline pt-1">
+                    )
+                  })}
+                  {thread && roles.length > 0 && (
+                    <div className={label}>{t.agents}</div>
+                  )}
+                  {(thread ? roles : members).map((a) => (
                     <button
+                      key={a.id}
                       type="button"
-                      role="menuitem"
-                      className={`${row} text-accent-text`}
-                      onClick={() => {
-                        close()
-                        navigate({ kind: "settings-agents" })
-                      }}
+                      role="option"
+                      aria-label={a.name}
+                      data-value={a.id}
+                      aria-selected={a.id === leadId}
+                      disabled={busy || a.id === leadId}
+                      className={row}
+                      onClick={() => switchLead({ agentProfileId: a.id })}
                     >
-                      + {t.manageRoles}
+                      <AgentAvatar {...a} size="sm" />
+                      <span className="truncate">{a.name}</span>
+                      {a.id === leadId && <span aria-hidden>✓</span>}
                     </button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+                  ))}
+                </div>
+                <div className="mt-1 border-t border-hairline pt-1">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`${row} text-accent-text`}
+                    onClick={() => {
+                      close()
+                      navigate({ kind: "settings-agents" })
+                    }}
+                  >
+                    + {t.manageRoles}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Popover>
     </div>
   )
 }

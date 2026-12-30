@@ -333,7 +333,7 @@ export function GlobalSearchModal({
   return (
     <Modal
       open
-      size="lg"
+      size={560}
       title={labels.title}
       closeLabel={t.close}
       onClose={onClose}

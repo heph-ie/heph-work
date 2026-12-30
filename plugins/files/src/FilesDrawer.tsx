@@ -3,7 +3,12 @@ import {
   type HephClientContext,
 } from "@heph/plugin-sdk/client"
 import type { WorkspaceDirEntry, WorkspaceFileContent } from "@heph/protocol"
-import { formatByteSize, InspectorTabs, isImeCompositionKey } from "@heph/ui"
+import {
+  formatByteSize,
+  InspectorTabs,
+  isImeCompositionKey,
+  useTabStripReducer,
+} from "@heph/ui"
 import {
   AtSign,
   ChevronDown,
@@ -252,18 +257,20 @@ function BrowserPane({
 }) {
   const client = ctx.rpc
   const labels = messages[locale]
-  const [openTabs, setOpenTabs] = useState<FileTab[]>([])
-  const [selected, setSelected] = useState<string>()
-  const activeTab = openTabs.find((tab) => tab.path === selected)
+  const {
+    tabs: openTabs,
+    active: activeTab,
+    open,
+    select,
+    close,
+  } = useTabStripReducer<{ key: string; line?: number }>("replace")
 
-  const openFile = useCallback((path: string, line?: number) => {
-    setOpenTabs((tabs) => {
-      const next = { path, line }
-      if (!tabs.some((tab) => tab.path === path)) return [...tabs, next]
-      return tabs.map((tab) => (tab.path === path ? next : tab))
-    })
-    setSelected(path)
-  }, [])
+  const openFile = useCallback(
+    (path: string, line?: number) => {
+      open({ key: path, line })
+    },
+    [open],
+  )
 
   useEffect(() => {
     if (consumed.current === selection) return
@@ -284,13 +291,6 @@ function BrowserPane({
         typeof target?.line === "number" ? target.line : resource?.line,
       )
   }, [selection, consumed, params, openFile, workspaceId, threadId])
-
-  function closeTab(index: number) {
-    if (openTabs[index]?.path === selected) {
-      setSelected((openTabs[index + 1] ?? openTabs[index - 1])?.path)
-    }
-    setOpenTabs(openTabs.filter((_, i) => i !== index))
-  }
 
   const tree = useDirectoryTree(client, workspaceId, threadId)
 
@@ -442,7 +442,7 @@ function BrowserPane({
         overviewTestId="files-tab-tree"
         itemTestId="files-tab-item"
         closeLabel={labels.closeTab}
-        tabs={openTabs.map(({ path }) => {
+        tabs={openTabs.map(({ key: path }) => {
           const name = path.split("/").at(-1) ?? path
           return {
             key: path,
@@ -451,18 +451,19 @@ function BrowserPane({
             icon: <FileIcon name={name} />,
           }
         })}
-        selected={activeTab?.path}
-        onSelect={setSelected}
-        onClose={closeTab}
+        selected={activeTab?.key}
+        onSelect={select}
+        onClose={close}
       />
       {activeTab ? (
         <Preview
           ctx={ctx}
           locale={locale}
-          key={activeTab.path}
+          key={activeTab.key}
           workspaceId={workspaceId}
           threadId={threadId}
-          {...activeTab}
+          path={activeTab.key}
+          line={activeTab.line}
         />
       ) : (
         <>

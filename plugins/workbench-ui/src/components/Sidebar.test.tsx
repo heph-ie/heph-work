@@ -154,7 +154,17 @@ function choose(trigger: string, name: string) {
 function rows() {
   return screen.getAllByTestId(/^nav-channel-/).map((row) => row.title)
 }
-it("anchors Quick Add to the chosen channel after a reorder with its menu open", () => {
+it("anchors Quick Add to the chosen channel after a reorder with its menu open", async ({
+  onTestFinished,
+}) => {
+  // jsdom's zero-sized viewport would force Floating UI to shift to the edge.
+  const viewport = document.documentElement
+  const width = vi.spyOn(viewport, "clientWidth", "get").mockReturnValue(1024)
+  const height = vi.spyOn(viewport, "clientHeight", "get").mockReturnValue(768)
+  onTestFinished(() => {
+    width.mockRestore()
+    height.mockRestore()
+  })
   const { stores } = setup()
   const row = screen.getByTestId("nav-channel-b")
   fireEvent.click(screen.getByTestId("channel-more-b"))
@@ -169,7 +179,7 @@ it("anchors Quick Add to the chosen channel after a reorder with its menu open",
   row.getBoundingClientRect = () => new DOMRect(12, 70, 220, 32)
   fireEvent.click(screen.getByRole("menuitem", { name: "Add agent" }))
   const anchor = screen.getByTestId("quick-add-agent-popover").parentElement
-  expect(anchor?.style.left).toBe("208px")
+  await waitFor(() => expect(anchor?.style.left).toBe("208px"))
   expect(anchor?.style.top).toBe("102px")
 })
 it.each([

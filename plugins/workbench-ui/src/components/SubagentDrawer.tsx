@@ -28,6 +28,7 @@ import {
 } from "../lib/delegation-roster.js"
 import { providerText } from "../lib/provider-text.js"
 import {
+  reconcileTabs,
   rememberTabs,
   subagentKey,
   subagentTabs,
@@ -63,7 +64,7 @@ export function SubagentDrawer(props: SubagentDrawerProps) {
 
 function ParentDrawer(props: SubagentDrawerProps) {
   const { parentThreadId, providers, channelId, workspaceId } = props
-  const { stores, t, setInspector } = useApp()
+  const { stores, t, setInspector, hydrated } = useApp()
   const activity = useActivityInput()
   const labels = useAgentLabels()
   const parentChannel =
@@ -192,23 +193,31 @@ function ParentDrawer(props: SubagentDrawerProps) {
   const byKey = new Map(items.map((item) => [item.key, item]))
   const selected = subagentKey(props)
   const active = selected ? byKey.get(selected) : undefined
-  const [saved, setSaved] = useState(
-    () => subagentTabs(stores, parentThreadId)?.keys ?? [],
-  )
-  const keys = saved.filter((key) => byKey.has(key))
-  if (active && !keys.includes(active.key)) keys.push(active.key)
-  if (keys.length !== saved.length || keys.some((key, i) => key !== saved[i]))
-    setSaved(keys)
-  const missing = selected && !active
+  const [saved, setSaved] = useState(() => ({
+    keys: subagentTabs(stores, parentThreadId)?.keys ?? [],
+    managedReady: false,
+    providerReady: false,
+  }))
+  const roster = reconcileTabs(saved, byKey, selected, hydrated)
+  const ready =
+    props.origin === "provider" ? roster.providerReady : roster.managedReady
+  const missing = ready && selected && !active
   useLayoutEffect(() => {
+    if (saved !== roster) setSaved(roster)
     if (missing) setInspector(list)
-  }, [missing, setInspector, list])
+  }, [saved, roster, missing, setInspector, list])
   useLayoutEffect(() => {
-    rememberTabs(stores, parentThreadId, { keys: saved, active: active?.route })
-  }, [stores, parentThreadId, saved, active])
-  const tabs = keys.flatMap((key) => byKey.get(key) ?? [])
+    rememberTabs(stores, parentThreadId, {
+      keys: roster.keys,
+      active: active?.route ?? (selected && !ready ? props : undefined),
+    })
+  }, [stores, parentThreadId, roster.keys, active, selected, ready, props])
+  const tabs = roster.keys.flatMap((key) => byKey.get(key) ?? [])
   function closeTab(index: number) {
-    setSaved(keys.filter((_, i) => i !== index))
+    setSaved({
+      ...roster,
+      keys: roster.keys.filter((key) => key !== tabs[index]?.key),
+    })
     if (active === tabs[index])
       setInspector((tabs[index + 1] ?? tabs[index - 1])?.route ?? list)
   }

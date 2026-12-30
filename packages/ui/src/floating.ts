@@ -7,7 +7,12 @@ import {
   shift,
   size,
 } from "@floating-ui/dom"
-import { type RefObject, useCallback, useLayoutEffect } from "react"
+import {
+  type RefObject,
+  useCallback,
+  useEffectEvent,
+  useLayoutEffect,
+} from "react"
 import { isImeCompositionKey } from "./ime.js"
 
 export interface FloatingLayerOptions {
@@ -19,13 +24,25 @@ export interface FloatingLayerOptions {
   onClose: () => void
   placement?: Placement
   gap?: number
+  /** For vertical menus, anchor the start edge this far inside the trigger end. */
+  anchorEndInset?: number
   minWidth?: number
   matchTriggerWidth?: boolean
   maxHeight?: number
   restoreFocus?: boolean
 }
 
-const layers = new Set<HTMLElement>()
+const layers = new Map<HTMLElement, RefObject<HTMLElement | null>>()
+
+// A portal is logically inside every layer that contains its trigger.
+function inside(layer: HTMLElement, path: EventTarget[]): boolean {
+  if (path.includes(layer)) return true
+  for (const [trigger, child] of layers) {
+    if (child.current && layer.contains(trigger) && inside(child.current, path))
+      return true
+  }
+  return false
+}
 
 /** Positions a portalled layer. Call close(false) for Tab or a trigger toggle. */
 export function useFloatingLayer({
@@ -36,6 +53,7 @@ export function useFloatingLayer({
   onClose,
   placement = "bottom-start",
   gap = 6,
+  anchorEndInset,
   minWidth,
   matchTriggerWidth = false,
   maxHeight,
@@ -49,31 +67,32 @@ export function useFloatingLayer({
     [onClose, restoreFocus, triggerRef],
   )
 
+  const dismiss = useEffectEvent(close)
   const active = open || pending
   useLayoutEffect(() => {
     const trigger = triggerRef.current
     if (!active || !trigger) return
-    layers.add(trigger)
+    layers.set(trigger, layerRef)
     const doc = trigger.ownerDocument
     const outside = (event: MouseEvent) => {
       const path = event.composedPath()
       if (
         !path.includes(trigger) &&
-        !(layerRef.current && path.includes(layerRef.current))
+        !(layerRef.current && inside(layerRef.current, path))
       )
-        close(false)
+        dismiss(false)
     }
     function handleEscape(event: KeyboardEvent) {
       if (
         event.key !== "Escape" ||
         event.defaultPrevented ||
         isImeCompositionKey(event) ||
-        Array.from(layers).at(-1) !== trigger
+        Array.from(layers.keys()).at(-1) !== trigger
       )
         return
       event.preventDefault()
       event.stopPropagation()
-      close()
+      dismiss()
     }
     doc.addEventListener("pointerdown", outside, true)
     doc.addEventListener("mousedown", outside, true)
@@ -84,7 +103,7 @@ export function useFloatingLayer({
       doc.removeEventListener("mousedown", outside, true)
       doc.removeEventListener("keydown", handleEscape, true)
     }
-  }, [active, triggerRef, layerRef, close])
+  }, [active, triggerRef, layerRef])
 
   useLayoutEffect(() => {
     const trigger = triggerRef.current
@@ -103,7 +122,13 @@ export function useFloatingLayer({
         strategy: "fixed",
         placement,
         middleware: [
-          offset(gap),
+          offset(({ rects }) => ({
+            mainAxis: gap,
+            crossAxis:
+              anchorEndInset === undefined
+                ? 0
+                : rects.reference.width - anchorEndInset,
+          })),
           flip({ padding }),
           shift({ padding }),
           size({
@@ -138,6 +163,7 @@ export function useFloatingLayer({
     triggerRef,
     layerRef,
     gap,
+    anchorEndInset,
     placement,
     minWidth,
     matchTriggerWidth,

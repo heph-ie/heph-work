@@ -387,7 +387,7 @@ export function BotEditorDialog({
     <Dialog
       open
       title={agent ? t.editAgent : t.newAgent}
-      size="lg"
+      size={560}
       closeLabel={t.close}
       dismissible={!saving}
       onClose={close}

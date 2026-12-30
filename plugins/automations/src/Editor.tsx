@@ -293,7 +293,8 @@ export function Editor({
   return (
     <Dialog
       open
-      size="lg"
+      size="xl"
+      flush
       title={
         item
           ? t("Edit automation", "编辑自动化")

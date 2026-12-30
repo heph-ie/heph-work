@@ -54,20 +54,6 @@
   flex-shrink: 0;
 }
 
-[data-heph-modal]:has(> div > .htd-editor) {
-  min-width: min(760px, calc(100vw - 32px));
-}
-:where([data-heph-modal]) > div:has(> .htd-editor) {
-  padding: 0;
-}
-[data-heph-modal]:has(> div > .htd-editor) > header {
-  padding-block: 14px;
-  align-items: center;
-}
-[data-heph-modal] > footer:has(> .htd-editor-footer) {
-  border-top: 0.5px solid var(--border-hairline);
-  padding-block: 14px;
-}
 .htd-editor-heading,
 .htd-editor-footer,
 .htd-editor-footer > span,

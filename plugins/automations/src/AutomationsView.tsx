@@ -1,6 +1,13 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
+import { openThread } from "@heph/plugin-sdk/client"
 import type { Automation, AutomationRun } from "@heph/protocol"
-import { Button, SegmentedControl, Switch, useAsyncResource } from "@heph/ui"
+import {
+  Button,
+  IconAction,
+  SegmentedControl,
+  Switch,
+  useAsyncResource,
+} from "@heph/ui"
 import {
   ArrowUpRight,
   Clock,
@@ -13,14 +20,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useState } from "react"
 import { Editor, scheduleLabel } from "./Editor.js"
 import { type AutomationTemplate, templates } from "./templates.js"
-import {
-  Action,
-  Badge,
-  Metadata,
-  openThread,
-  type Translate,
-  useView,
-} from "./view.js"
+import { Badge, Metadata, type Translate, useView } from "./view.js"
 
 function relative(iso: string, t: Translate) {
   const minutes = (Date.parse(iso) - Date.now()) / 60000
@@ -257,19 +257,19 @@ export function AutomationsView({
             </div>
             {row.lastStatus && <Badge status={row.lastStatus} t={t} />}
             <div className="ha-actions">
-              <Action
+              <IconAction
                 label={t("Run now", "立即运行")}
                 icon={Play}
                 disabled={isPending(row.id)}
                 run={() => void mutate("automations.runNow", { id: row.id })}
               />
-              <Action
+              <IconAction
                 label={t("Edit", "编辑")}
                 icon={Pencil}
                 disabled={isPending(row.id)}
                 run={() => openEditor({ itemId: row.id })}
               />
-              <Action
+              <IconAction
                 label={t("History", "历史记录")}
                 icon={History}
                 expanded={expanded === row.id}
@@ -277,7 +277,7 @@ export function AutomationsView({
                   setExpanded(expanded === row.id ? undefined : row.id)
                 }
               />
-              <Action
+              <IconAction
                 label={t("Delete", "删除")}
                 icon={Trash2}
                 disabled={isPending(row.id)}

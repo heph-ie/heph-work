@@ -28,3 +28,40 @@ export function subagentKey(route: SubagentInspector) {
     ? `provider:${providerKey(route.provider)}`
     : `heph:${route.taskId}`
 }
+
+export type TabRoster = {
+  keys: string[]
+  managedReady: boolean
+  providerReady: boolean
+}
+
+// The snapshot and lazy provider history arrive independently. Once a
+// source has populated, an empty update from it can represent a deletion.
+export function reconcileTabs(
+  saved: TabRoster,
+  roster: ReadonlyMap<string, unknown>,
+  selected: string | undefined,
+  hydrated: boolean,
+): TabRoster {
+  const available = Array.from(roster.keys())
+  const managedReady =
+    hydrated &&
+    (saved.managedReady || available.some((key) => key.startsWith("heph:")))
+  const providerReady =
+    hydrated &&
+    (saved.providerReady ||
+      available.some((key) => key.startsWith("provider:")))
+  const keys = saved.keys.filter(
+    (key) =>
+      roster.has(key) ||
+      !(key.startsWith("provider:") ? providerReady : managedReady),
+  )
+  if (selected && roster.has(selected) && !keys.includes(selected))
+    keys.push(selected)
+  return saved.managedReady === managedReady &&
+    saved.providerReady === providerReady &&
+    keys.length === saved.keys.length &&
+    keys.every((key, i) => key === saved.keys[i])
+    ? saved
+    : { keys, managedReady, providerReady }
+}

@@ -114,7 +114,7 @@ export function AgentNativeConfig({
       <Dialog
         open={open}
         onClose={close}
-        size="lg"
+        size={560}
         title={t.nativeConfigFile}
         closeLabel={t.close}
       >

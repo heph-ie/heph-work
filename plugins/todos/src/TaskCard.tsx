@@ -1,4 +1,5 @@
 import type { WorkTodo } from "@heph/protocol"
+import { IconAction } from "@heph/ui"
 import {
   ArrowUpRight,
   Check,
@@ -8,7 +9,7 @@ import {
   User,
 } from "lucide-react"
 import type { ReactNode } from "react"
-import { Action, Badge, type useView } from "./view.js"
+import { Badge, type useView } from "./view.js"
 
 export type TaskAction =
   "detail" | "run" | "thread" | "done" | "delete" | "edit"
@@ -138,7 +139,7 @@ export function TaskCard({
           )}
           <div className="htd-actions">
             {item.assigneeKind === "agent" && status !== "running" && (
-              <Action
+              <IconAction
                 icon={Play}
                 label={t("Run", "运行")}
                 disabled={pending}
@@ -146,14 +147,14 @@ export function TaskCard({
               />
             )}
             {(item.threadId || item.sourceThreadId) && (
-              <Action
+              <IconAction
                 icon={ArrowUpRight}
                 label={t("Open thread", "打开会话")}
                 run={() => act("thread")}
               />
             )}
             {status === "review" && (
-              <Action
+              <IconAction
                 icon={Check}
                 label={t("Mark done", "标记完成")}
                 disabled={pending}
@@ -161,7 +162,7 @@ export function TaskCard({
               />
             )}
             {list && (
-              <Action
+              <IconAction
                 icon={Trash2}
                 label={t("Delete", "删除")}
                 disabled={

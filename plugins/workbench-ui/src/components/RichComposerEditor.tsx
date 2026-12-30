@@ -207,6 +207,8 @@ export interface RichComposerHandle {
 }
 
 interface Props {
+  menuId?: string
+  activeOptionId?: string
   ref: Ref<RichComposerHandle>
   placeholder: string
   onChange(text: string, before: string): void
@@ -229,6 +231,14 @@ export function RichComposerEditor({ ref, ...props }: Props) {
         placeholder: props.placeholder,
         role: "textbox",
         "aria-multiline": "true",
+        "aria-autocomplete": "list",
+        "aria-expanded": String(Boolean(props.activeOptionId)),
+        ...(props.activeOptionId && props.menuId
+          ? {
+              "aria-controls": props.menuId,
+              "aria-activedescendant": props.activeOptionId,
+            }
+          : {}),
         class:
           "max-h-[160px] min-h-[40px] w-full overflow-y-auto whitespace-pre-wrap text-[14.5px] leading-[1.55] text-ink-primary outline-none",
       },

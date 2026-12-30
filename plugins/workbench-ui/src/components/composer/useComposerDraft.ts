@@ -8,6 +8,7 @@ import type {
   ComposerMentions,
   RichComposerHandle,
 } from "../RichComposerEditor.js"
+import { createSendAttempts } from "./send-attempts.js"
 
 export type DraftContext = Pick<
   ComposerContextInput,
@@ -23,17 +24,6 @@ interface UploadedAttachment {
   artifactId?: string
 }
 
-interface PendingSend {
-  note: boolean
-  text: string
-  activeTurnId?: string
-}
-
-interface DraftError {
-  message: string
-  restore?: () => void
-}
-
 export interface FirstMessageRetry {
   threadId: string
   artifactIds: string[]
@@ -46,8 +36,9 @@ function emptyDraft() {
     snapshot: null as ReturnType<RichComposerHandle["getSnapshot"]>,
     body: createStore(""),
     fileIds: createStore(new Set<string>()),
-    error: createStore<DraftError | null>(null),
-    sendInFlight: createStore<PendingSend[]>([]),
+    error: createStore<string | null>(null),
+    attempts: createSendAttempts(),
+    mentions: createStore<ComposerMentions>({}),
     retry: null as {
       payload: string
       requestId: string
@@ -82,8 +73,9 @@ export function useComposerDraft(
   const { stores, client } = useApp()
   const daemon = useStore(stores.daemon)
   const generation = client.endpointGeneration
+  const endpoint = daemon.endpoint?.url ?? client.url
   const draftKey = (id: string, mode: boolean) =>
-    JSON.stringify([daemon.endpoint?.url ?? client.url, workspaceId, id, mode])
+    JSON.stringify([endpoint, workspaceId, id, mode])
   const key = draftKey(threadId, draftMode)
   const cacheDraft = !!threadId && !draftMode
   const { draft, visit } = useMemo(
@@ -120,13 +112,20 @@ export function useComposerDraft(
   const body = useStore(draft.body)
   const error = useStore(draft.error)
   const fileIds = useStore(draft.fileIds)
-  const pending = useStore(draft.sendInFlight)
+  const mentions = useStore(draft.mentions)
+  const attempts = useStore(draft.attempts.state)
+  const recovery = Array.from(attempts.entries()).find(
+    ([, attempt]) => attempt.status === "recoverable",
+  )
+  const recoverable =
+    recovery?.[1].status === "recoverable" ? recovery[1] : undefined
   function setBody(text: string) {
     if (text !== draft.body.getSnapshot()) draft.retry = null
     draft.body.set(() => text)
   }
-  function setFileIds(ids: Set<string>) {
+  function setChips(ids: Set<string>, mentions: ComposerMentions) {
     draft.fileIds.set(() => ids)
+    draft.mentions.set(() => mentions)
   }
 
   const forgetEmptyDraft = useCallback(() => {
@@ -135,8 +134,7 @@ export function useComposerDraft(
       !draft.editor &&
       !draft.body.getSnapshot() &&
       draft.deliveryChoice.getSnapshot().projectId === undefined &&
-      !draft.error.getSnapshot()?.restore &&
-      !draft.sendInFlight.getSnapshot().length &&
+      !draft.attempts.state.getSnapshot().size &&
       !draft.queueEdits.getSnapshot().length &&
       !draft.attachments.getSnapshot().length &&
       !draft.contexts.getSnapshot().length &&
@@ -205,33 +203,36 @@ export function useComposerDraft(
 
   const setComposerError = useCallback(
     (message: string | null) => {
-      draft.error.set(() => (message === null ? null : { message }))
+      draft.error.set(() => message)
     },
     [draft],
   )
 
-  // The initial RPC may wait for the whole turn. Once the turn starts,
-  // allow a distinct follow-up, but serialize queue sends until acknowledged.
-  function blocked(sends: PendingSend[], text: string) {
-    return sends.some(
-      (send) =>
-        send.note ||
-        send.text === text.trim() ||
-        (noteTurn === undefined &&
-          (!activeTurnId || send.activeTurnId === activeTurnId)),
-    )
+  function identity(text: string, mentions: ComposerMentions) {
+    return JSON.stringify([
+      text.trim(),
+      mentions,
+      [...fileIds],
+      attachments.map((a) => a.id),
+      contexts.map((c) => c.id),
+    ])
   }
-  function beginSend(text: string) {
-    const sends = draft.sendInFlight
-    if (blocked(sends.getSnapshot(), text)) return
-    const attempt = {
-      text: text.trim(),
-      note: noteTurn !== undefined,
+  function beginSend(
+    requestId: string,
+    text: string,
+    mentions: ComposerMentions,
+  ) {
+    const key = identity(text, mentions)
+    const note = noteTurn !== undefined
+    if (draft.attempts.blocked(key, note, activeTurnId)) return
+    draft.attempts.update(requestId, {
+      status: "pending",
+      identity: key,
+      note,
       activeTurnId,
-    }
-    sends.set((current) => [...current, attempt])
+    })
     return () => {
-      sends.set((current) => current.filter((send) => send !== attempt))
+      draft.attempts.finish(requestId)
       forgetEmptyDraft()
     }
   }
@@ -269,7 +270,11 @@ export function useComposerDraft(
       draft.deliveryChoice.set(() => submittedChoice)
     }
     function recover(message: string, first?: FirstMessageRetry) {
-      if (generation !== client.endpointGeneration) return
+      if (
+        generation !== client.endpointGeneration ||
+        (stores.daemon.getSnapshot().endpoint?.url ?? client.url) !== endpoint
+      )
+        return
       let target = draft
       if (first) {
         const entries = savedDrafts(stores, generation) ?? new Map()
@@ -279,7 +284,7 @@ export function useComposerDraft(
         drafts.set(stores, { generation, entries })
       }
 
-      function restore() {
+      function applySnapshot() {
         const editor = target.editor
         if (!editor) target.snapshot = snapshot ?? null
         else if (snapshot) editor.restoreSnapshot(snapshot)
@@ -296,7 +301,9 @@ export function useComposerDraft(
           ...attachments.map((a, i) =>
             first ? { ...a, artifactId: first.artifactIds[i] } : a,
           ),
-          ...current.filter((a) => !attachments.includes(a)),
+          ...current.filter(
+            (a) => !attachments.some((sent) => sent.id === a.id),
+          ),
         ])
         target.retry = {
           payload,
@@ -314,12 +321,18 @@ export function useComposerDraft(
           target.deliveryChoice.getSnapshot().turnId
         : (text && (text !== rawBody || !unchanged())) ||
           target.deliveryChoice.getSnapshot() !== submittedChoice
-      if (changed) {
-        target.error.set(() => ({ message, restore }))
-        return
-      }
-      restore()
-      target.error.set(() => ({ message }))
+      // Auto-fill an untouched editor for immediate retry. Keep the snapshot
+      // until explicit restoration, dismissal or resubmission of that request.
+      target.attempts.update(requestId, {
+        status: "recoverable",
+        error: message,
+        restore() {
+          applySnapshot()
+          target.attempts.dismiss(requestId)
+        },
+      })
+      if (!changed) applySnapshot()
+      target.error.set(() => message)
     }
     function confirm() {
       if (draft.retry?.requestId === requestId) draft.retry = null
@@ -338,23 +351,34 @@ export function useComposerDraft(
     generation,
     deliveryChoice,
     setProjectId,
-    sending: blocked(pending, body),
-    sendInFlight: draft.sendInFlight,
+    sending:
+      attempts.size > 0 &&
+      draft.attempts.blocked(
+        identity(body, mentions),
+        noteTurn !== undefined,
+        activeTurnId,
+      ),
+    hasPendingSend: draft.attempts.hasPending,
     beginSend,
     editorRef,
     getUploadEditor,
     body,
     setBody,
     fileIds,
-    setFileIds,
+    setChips,
     attachments,
     setAttachments,
     contexts,
     setContexts,
-    composerError: error?.message ?? null,
+    composerError: error,
+    recoveryError: recoverable?.error,
+    dismissRecovery: () => {
+      if (recovery) draft.attempts.dismiss(recovery[0])
+      if (error === recoverable?.error) setComposerError(null)
+    },
     setComposerError,
     captureDraft,
-    restoreDraft: error?.restore,
+    restoreDraft: recoverable?.restore,
     restoreQueueEdit,
     recoveredEdit,
     takeRecoveredEdit,

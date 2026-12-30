@@ -4,7 +4,11 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { Profiler, useLayoutEffect, useRef } from "react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createWorkbenchStores } from "../stores.js"
-import { useStreamScroll } from "./useStreamScroll.js"
+import {
+  prioritizeScroll,
+  type ScrollAdjustment,
+  useStreamScroll,
+} from "./useStreamScroll.js"
 
 const history = (size: number) =>
   Array.from({ length: size }, (_, i) => ({
@@ -709,3 +713,38 @@ it.each([0.94, 1.07])(
     expect(position).toBeCloseTo(20 - 28 * scale)
   },
 )
+
+it("arbitrates adjustments independently of arrival order", () => {
+  const ordered: ScrollAdjustment[] = [
+    { kind: "restore", anchor: { entryId: "1", offset: 3 } },
+    { kind: "prepend", top: 100, height: 400 },
+    { kind: "new_turn", entryId: "2" },
+    { kind: "follow_end" },
+    { kind: "none" },
+  ]
+  for (const [index, higher] of ordered.entries()) {
+    for (const lower of ordered.slice(index + 1)) {
+      expect(prioritizeScroll(lower, higher)).toBe(higher)
+      expect(prioritizeScroll(higher, lower)).toBe(higher)
+    }
+  }
+  const latest = { kind: "new_turn", entryId: "3" } as const
+  expect(prioritizeScroll(ordered[2], latest)).toBe(latest)
+})
+
+it("applies only prepend when navigation and image load race a history commit", () => {
+  render(<Stream entries={history(160)} />)
+  scrollTo(12)
+  const earlier = screen.getByText("Earlier")
+  const navigate = screen.getByText("Go to first prompt")
+  act(() => {
+    earlier.click()
+    navigate.click()
+    fireEvent.load(screen.getByAltText("preview"))
+  })
+  expect(host().scrollTop).toBe(3212)
+  expect(host().querySelector("[data-highlighted]")).toBeNull()
+  resize()
+  expect(host().scrollTop).toBe(3212)
+  expect(host().querySelector("[data-highlighted]")).toBeNull()
+})

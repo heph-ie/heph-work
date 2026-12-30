@@ -12,7 +12,9 @@ import {
   CommandMenu,
   ConfirmDialog,
   ConfirmProvider,
+  CopyButton,
   createToastController,
+  Dialog,
   Toaster,
   useConfirm,
 } from "./index.js"
@@ -140,4 +142,51 @@ it("accepts Enter only outside IME composition on the focused dialog", async () 
   fireEvent.keyDown(dialog, { key: "Enter" })
   expect(screen.queryByRole("dialog")).toBeNull()
   expect(await answer).toBe(true)
+})
+
+it.each(["lg", "xl"] as const)(
+  "removes body padding only when %s dialogs request flush",
+  (size) => {
+    const dialog = (flush: boolean) => (
+      <Dialog open title="Editor" size={size} flush={flush} onClose={vi.fn()}>
+        <span>Body</span>
+      </Dialog>
+    )
+    const { rerender } = render(dialog(true))
+    const body = screen.getByText("Body").parentElement
+    expect(body?.classList.contains("px-5")).toBe(false)
+    rerender(dialog(false))
+    expect(body?.classList.contains("px-5")).toBe(true)
+  },
+)
+
+it("reports clipboard failures and limits copy feedback to the copied value", async ({
+  onTestFinished,
+}) => {
+  const writeText = vi
+    .fn()
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error("denied"))
+  vi.stubGlobal("navigator", { clipboard: { writeText } })
+  onTestFinished(() => {
+    vi.unstubAllGlobals()
+  })
+  const failed = vi.fn()
+  const button = (value: string) => (
+    <CopyButton
+      label="Copy"
+      value={value}
+      copiedLabel="Copied"
+      onError={failed}
+    />
+  )
+  const { rerender } = render(button("one"))
+  fireEvent.click(screen.getByRole("button", { name: "Copy" }))
+  await screen.findByRole("button", { name: "Copied" })
+  expect(writeText).toHaveBeenCalledWith("one")
+  rerender(button("two"))
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }))
+  })
+  expect(failed).toHaveBeenCalledOnce()
 })

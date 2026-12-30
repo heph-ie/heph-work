@@ -208,7 +208,7 @@ export function SessionImportModal({
   return (
     <Dialog
       open
-      size="lg"
+      size={560}
       onClose={() => {
         if (!busy) close()
       }}

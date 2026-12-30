@@ -2,6 +2,7 @@ import {
   Button,
   Dialog,
   EmptyState,
+  ErrorBoundary,
   Field,
   formatErrorMessage,
   Input,
@@ -15,7 +16,7 @@ import {
   useKeyedMutation,
 } from "@heph/ui"
 import { ArrowLeft, Plus, Trash2 } from "lucide-react"
-import { Component, type ReactNode, useEffect, useRef, useState } from "react"
+import { type ReactNode, useEffect, useRef, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
 import type { UiSlotRegistry } from "../client-kernel.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
@@ -38,21 +39,6 @@ import { PluginKindBadge, SettingsDiscoverTab } from "./SettingsDiscoverTab.js"
 export type PluginsViewTab = "plugins" | "discover" | "mcp"
 
 type ManagerTab = PluginsViewTab | `extension:${string}`
-
-class ContributionBoundary extends Component<{
-  children: ReactNode
-  fallback?: ReactNode
-}> {
-  state = { failed: false }
-  static getDerivedStateFromError() {
-    return { failed: true }
-  }
-  render() {
-    return this.state.failed
-      ? (this.props.fallback ?? null)
-      : this.props.children
-  }
-}
 
 function Contribution({ render }: { render: () => ReactNode }) {
   return render()
@@ -380,12 +366,9 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
         tab === "plugins" ? (
           <>
             {actions.map((spec) => (
-              <ContributionBoundary
-                key={spec.id}
-                fallback={t.pluginClientError}
-              >
+              <ErrorBoundary key={spec.id} fallback={t.pluginClientError}>
                 <Contribution render={spec.render} />
-              </ContributionBoundary>
+              </ErrorBoundary>
             ))}
             <Button
               size="sm"
@@ -417,7 +400,7 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
               value: `extension:${spec.id}` as const,
               label: tabLabel(spec),
               icon: spec.icon != null && (
-                <ContributionBoundary>{spec.icon}</ContributionBoundary>
+                <ErrorBoundary>{spec.icon}</ErrorBoundary>
               ),
             })),
           ]}
@@ -659,9 +642,9 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
       ) : null}
 
       {activeTab ? (
-        <ContributionBoundary key={activeTab.id} fallback={t.pluginClientError}>
+        <ErrorBoundary key={activeTab.id} fallback={t.pluginClientError}>
           <Contribution render={activeTab.render} />
-        </ContributionBoundary>
+        </ErrorBoundary>
       ) : tab === "discover" ? (
         <SettingsDiscoverTab
           initialState={discover.current}
@@ -892,14 +875,14 @@ function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
                     </Button>
                   ))}
                   {sections.map((spec) => (
-                    <ContributionBoundary
+                    <ErrorBoundary
                       key={JSON.stringify([selectedPlugin.id, spec.id])}
                       fallback={t.pluginClientError}
                     >
                       <Contribution
                         render={() => spec.render(selectedPlugin)}
                       />
-                    </ContributionBoundary>
+                    </ErrorBoundary>
                   ))}
                   {!selectedPlugin.bundled &&
                     !selectedPlugin.id.startsWith("@core/") && (

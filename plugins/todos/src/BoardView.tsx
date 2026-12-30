@@ -1,4 +1,5 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
+import { openThread } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
 import { isProjectWorkspace } from "@heph/protocol"
 import { Button, SegmentedControl, Select, useAsyncResource } from "@heph/ui"
@@ -20,7 +21,7 @@ import {
 } from "react"
 import { type TaskAction, TaskCard } from "./TaskCard.js"
 import { Editor, TaskDialog } from "./TaskDialogs.js"
-import { type CreateDraft, openThread, useView } from "./view.js"
+import { type CreateDraft, useView } from "./view.js"
 
 const ranks = { high: 0, normal: 1, low: 2 }
 function lane(status: WorkTodoStatus) {

@@ -1,15 +1,3 @@
-/* The shared dialog caps its inline width at 560px. Keep its focus trap,
-   scroll container, footer and dismissal behavior. */
-[data-heph-modal]:has(> div > .ha-editor) {
-  min-width: min(960px, calc(100vw - 32px));
-}
-:where([data-heph-modal]) > div:has(> .ha-editor) {
-  padding: 0;
-}
-[data-heph-modal]:has(> div > .ha-editor) > header {
-  padding-block: 14px;
-  align-items: center;
-}
 .ha-editor {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 288px;

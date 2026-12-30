@@ -2,12 +2,10 @@ import type { HephClientContext } from "@heph/plugin-sdk/client"
 import type { WorkTodo, WorkTodoStatus } from "@heph/protocol"
 import {
   createTranslator,
-  IconButton,
   StatusBadge,
   type StatusKind,
   useKeyedMutation,
 } from "@heph/ui"
-import type { LucideIcon } from "lucide-react"
 import { useSyncExternalStore } from "react"
 
 type Translate = ReturnType<typeof createTranslator>
@@ -38,30 +36,6 @@ export function useView(ctx: HephClientContext, refresh: () => void) {
   }
   return { ctx, snapshot, t, pending, mutate, error }
 }
-export function Action({
-  label,
-  icon: Icon,
-  run,
-  disabled,
-}: {
-  label: string
-  icon: LucideIcon
-  run: () => void
-  disabled?: boolean
-}) {
-  return (
-    <IconButton
-      size="icon-sm"
-      variant="ghost"
-      title={label}
-      aria-label={label}
-      disabled={disabled}
-      onClick={run}
-    >
-      <Icon size={15} aria-hidden />
-    </IconButton>
-  )
-}
 
 export type CreateDraft = Partial<
   Pick<
@@ -86,17 +60,4 @@ export function Badge({ status, t }: { status: WorkTodoStatus; t: Translate }) {
   return (
     <StatusBadge kind={statuses[status][0]} label={statusLabel(status, t)} />
   )
-}
-
-export async function openThread(
-  ctx: HephClientContext,
-  item: { channelId?: string; threadId?: string },
-) {
-  if (!item.channelId || !item.threadId) return
-  try {
-    await ctx.actions.invoke("workbench.hydrate")
-    ctx.nav.openThread(item.channelId, item.threadId)
-  } catch (e) {
-    ctx.toast.show({ tone: "fail", title: String(e) })
-  }
 }

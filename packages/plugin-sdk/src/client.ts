@@ -705,3 +705,16 @@ export function decodeWorkspaceFileUri(
     return null
   }
 }
+
+export async function openThread(
+  ctx: HephClientContext,
+  item: { channelId?: string; threadId?: string },
+) {
+  if (!item.channelId || !item.threadId) return
+  try {
+    await ctx.actions.invoke("workbench.hydrate")
+    ctx.nav.openThread(item.channelId, item.threadId)
+  } catch (e) {
+    ctx.toast.show({ tone: "fail", title: String(e) })
+  }
+}

@@ -68,7 +68,7 @@ export function DesktopCloseDialog() {
   return (
     <Dialog
       open
-      size="lg"
+      size={560}
       title={labels.title}
       description={labels.description}
       closeLabel={t.close}
