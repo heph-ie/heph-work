@@ -147,6 +147,25 @@ async function commitInput(
   return { worktreePath, message, mode, expectedSnapshot: snapshotFingerprint }
 }
 describe("Git delivery", () => {
+  it("loads historical file counts independently from the immutable patch", async () => {
+    const { repo, call } = await delivery()
+    const sha = (await git(repo, ["rev-parse", "HEAD"])).trim()
+    const path = "src/app.ts"
+    tmpFile(repo, path, "working copy")
+    await expect(
+      call("commitDiff", { sha, summaryOnly: true }),
+    ).resolves.toEqual({
+      sha,
+      files: [{ path, added: 1, deleted: 0 }],
+    })
+    await expect(call("commitDiff", { sha, path })).resolves.toMatchObject({
+      sha,
+      diff: expect.stringContaining("+export const v = 1"),
+    })
+    await expect(call("commitDiff", { summaryOnly: true })).rejects.toThrow(
+      /SHA/,
+    )
+  })
   it("rejects committing during an active writer turn", async () => {
     const { repo, scope, call } = await delivery()
     tmpFile(repo, "src/app.ts", "changed")

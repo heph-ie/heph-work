@@ -227,6 +227,7 @@ test("P0-02 discard rejects a stale review and refreshes the visible diff", asyn
   await page.getByTestId(`nav-channel-${seed.dmChannelIds.claude}`).click()
   const review = rpcResponse(page, "worktree.diff")
   await page.getByTestId("inspector-toggle-button").click()
+  await page.getByTestId("git-review-all").click()
   const diff = page.getByTestId("diff-drawer")
   await expect(diff.getByText("revision one", { exact: true })).toBeVisible()
   await diff.getByLabel("Discard changes README.md").click()

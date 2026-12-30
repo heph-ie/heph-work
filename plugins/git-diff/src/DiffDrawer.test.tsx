@@ -13,7 +13,8 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { type Annotation, annotationsFor } from "./annotations-store.js"
 import register from "./client.js"
-import { DiffDrawer, parseDiffFiles } from "./DiffDrawer.js"
+import { DiffDocument, parseDiffFiles } from "./DiffDocument.js"
+import { DiffDrawer } from "./DiffDrawer.js"
 
 const worktreePath = "/repo/worktrees/topic"
 const show = vi.fn()
@@ -47,6 +48,10 @@ const ctx = {
 } as unknown as HephClientContext
 register(ctx)
 const status = {
+  conflicts: [],
+  clean: false,
+  dirty: true,
+  changedFiles: 3,
   branch: "topic",
   upstream: "origin/topic",
   ahead: 2,
@@ -140,7 +145,7 @@ function renderedDiff(index = 0) {
     [index]?.shadowRoot?.querySelector("pre[data-diff]")
 }
 function drawer() {
-  render(<DiffDrawer embedded ctx={ctx} worktreePath={worktreePath} />)
+  render(<DiffDocument embedded ctx={ctx} worktreePath={worktreePath} />)
 }
 const click = (name: string) =>
   fireEvent.click(screen.getByRole("button", { name }))
@@ -577,7 +582,7 @@ it("uses the delivered revision and restores a concurrent edit on send conflict"
 
 it("falls back to draft insertion when attachment is unavailable", async () => {
   render(
-    <DiffDrawer
+    <DiffDocument
       embedded
       ctx={{ ...ctx, hasAction: (name) => name === "composer.insertText" }}
       worktreePath={worktreePath}
@@ -636,6 +641,7 @@ it.each([undefined, "/pinned"])(
           slots.inspectorTab?.mount(container, { worktreePath: path }) ??
           undefined
       })
+      fireEvent.click(await screen.findByTestId("git-review-all"))
       const theme = () =>
         container
           .querySelector("diffs-container")
@@ -652,7 +658,8 @@ it.each([undefined, "/pinned"])(
         }
         for (const listener of listeners) listener()
       })
-      expect(screen.getByTestId("diff-file-tree-toggle").title).toBe(
+      if (!path) fireEvent.click(await screen.findByTestId("git-review-all"))
+      expect((await screen.findByTestId("diff-file-tree-toggle")).title).toBe(
         "变更文件树",
       )
       await waitFor(() => expect(theme()).toContain("color-scheme: dark"))
@@ -721,4 +728,79 @@ it("keeps failed submissions and concurrent edits open", async () => {
   })
   expect(screen.getByText("changed")).toBeTruthy()
   expect(screen.queryByText("Sent")).toBeNull()
+})
+
+it("deduplicates file tabs, keeps a draft and returns to Git after closing the last document", async () => {
+  render(<DiffDrawer ctx={ctx} worktreePath={worktreePath} embedded />)
+  const draft = await screen.findByLabelText("Commit message")
+  fireEvent.change(draft, { target: { value: "Fix parser" } })
+  for (let i = 0; i < 2; i++) {
+    fireEvent.click(screen.getByTitle("a.ts"))
+    expect(screen.getAllByTestId("git-document")).toHaveLength(1)
+    expect(call).toHaveBeenCalledWith("worktree.diff", {
+      worktreePath,
+      path: "a.ts",
+      kind: "unstaged",
+    })
+    fireEvent.click(screen.getByTestId("git-overview"))
+    expect(
+      (screen.getByLabelText("Commit message") as HTMLTextAreaElement).value,
+    ).toBe("Fix parser")
+  }
+  fireEvent.click(screen.getByTestId("git-review-all"))
+  expect(screen.getAllByTestId("git-document")).toHaveLength(2)
+  click("Close Review all")
+  expect(screen.getByTestId("git-document").getAttribute("aria-pressed")).toBe(
+    "true",
+  )
+  click("Close a.ts · Changes")
+  expect(screen.getByTestId("git-overview").getAttribute("aria-pressed")).toBe(
+    "true",
+  )
+})
+
+it("refreshes only the subscribed tree and releases sockets on scope changes and unmount", async () => {
+  const sockets: {
+    close: ReturnType<typeof vi.fn>
+    onmessage?: (event: { data: string }) => void
+  }[] = []
+  const open = vi.fn(() => {
+    const socket = { close: vi.fn() }
+    sockets.push(socket)
+    return socket
+  })
+  let state = { ...snapshot, activeWorkspaceId: "w", activeThreadId: "t" }
+  const client = {
+    ...ctx,
+    ws: { open },
+    workbench: { ...ctx.workbench, getSnapshot: () => state },
+  } as unknown as HephClientContext
+  const { unmount } = render(
+    <DiffDrawer ctx={client} worktreePath={worktreePath} embedded />,
+  )
+  await screen.findByTestId("git-review-all")
+  expect(open).toHaveBeenCalledWith("/api/git/watch", {
+    workspaceId: "w",
+    threadId: "t",
+  })
+  const notify = (threadId: string) =>
+    sockets[0].onmessage?.({
+      data: JSON.stringify({ type: "git.changed", workspaceId: "w", threadId }),
+    })
+  const reads = () =>
+    call.mock.calls.filter(([method]) => method === "worktree.status").length
+  await act(async () => notify("other"))
+  expect(reads()).toBe(1)
+  await act(async () => notify("t"))
+  expect(reads()).toBe(2)
+  await act(async () => {
+    state = { ...state, activeThreadId: "other" }
+    for (const listener of listeners) listener()
+  })
+  expect(sockets[0].close).toHaveBeenCalledOnce()
+  expect(reads()).toBe(3)
+  await act(async () => notify("t"))
+  expect(reads()).toBe(3)
+  unmount()
+  expect(sockets[1].close).toHaveBeenCalledOnce()
 })

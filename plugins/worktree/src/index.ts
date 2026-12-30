@@ -3,6 +3,7 @@ import { join } from "node:path"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.artifacts` are known on the host context.
 import type { HostContext } from "@heph/kernel"
+import { getGitStatus } from "@heph/node-kit/git"
 import type { ProjectConfigSummary } from "@heph/protocol"
 import type { EffectHandler } from "@heph/store"
 import type { Context } from "cordis"
@@ -16,7 +17,6 @@ import {
 } from "./branches.js"
 import { type CheckpointOutcome, revertCheckpoint } from "./checkpoint.js"
 import { registerClone } from "./clone.js"
-import * as actions from "./git-actions.js"
 import { registerInspection } from "./inspect.js"
 import { parseProjectConfig } from "./project-config.js"
 import { readWorktreeInclude } from "./worktree-include.js"
@@ -174,9 +174,14 @@ export class WorktreeService extends Service {
       inputSchema: statusInput,
       handler: async (raw: unknown) => {
         const params = statusInput.parse(raw)
-        return "worktreeId" in params
-          ? this.manager.getWorktreeStatus(params.worktreeId)
-          : actions.status({ worktreePath: (await gitRoot(host, params)).path })
+        if ("worktreeId" in params)
+          return this.manager.getWorktreeStatus(params.worktreeId)
+        const root = await gitRoot(host, params)
+        return {
+          ...(await getGitStatus(root.path)),
+          activeWriter:
+            root.activeWriter === true || host.locks.isLocked(root.path),
+        }
       },
     })
     this.ctx.rpc.register({

@@ -44,6 +44,7 @@ const unstashInput = z.object({
 const mergeInput = z.object({
   sourceRef: name,
   expectedSourceSha: oid,
+  expectedTargetBranch: name.optional(),
   strategy: z.enum(["ff-only", "merge", "no-ff", "squash"]),
 })
 
@@ -181,7 +182,8 @@ async function unstash(dir: string, raw: unknown) {
 }
 
 async function mergeBranch(dir: string, raw: unknown) {
-  const { sourceRef, expectedSourceSha, strategy } = mergeInput.parse(raw)
+  const { sourceRef, expectedSourceSha, expectedTargetBranch, strategy } =
+    mergeInput.parse(raw)
   await runGit(dir, ["check-ref-format", "--allow-onelevel", sourceRef])
   const sourceSha = (
     await runGit(dir, [
@@ -194,6 +196,8 @@ async function mergeBranch(dir: string, raw: unknown) {
   if (sourceSha !== expectedSourceSha)
     return { ok: false, code: "STALE_REVIEW", actualSourceSha: sourceSha }
   const status = await getGitStatus(dir)
+  if (expectedTargetBranch && status.branch !== expectedTargetBranch)
+    return { ok: false, code: "STALE_REVIEW" }
   if (status.dirty || status.detached || status.unborn)
     throw new Error("Merge requires a clean checked-out branch")
   const flags = {

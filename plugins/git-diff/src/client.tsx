@@ -6,16 +6,33 @@ import { FileDiff } from "lucide-react"
 import { useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { DiffDrawer } from "./DiffDrawer.js"
+import { activeGitPath } from "./useGitSnapshot.js"
 import "./diff.css"
 
-function Changes({ ctx, path }: { ctx: HephClientContext; path?: string }) {
+function Changes({
+  ctx,
+  path,
+  workspaceId,
+  threadId,
+}: {
+  ctx: HephClientContext
+  path?: string
+  workspaceId?: string
+  threadId?: string
+}) {
   const { workbench } = ctx
   const worktreePath = useSyncExternalStore(
     workbench.subscribe,
-    () => path ?? workbench.getSnapshot().activeWorktreePath,
+    () => path ?? activeGitPath(ctx),
   )
   return worktreePath ? (
-    <DiffDrawer ctx={ctx} worktreePath={worktreePath} embedded />
+    <DiffDrawer
+      ctx={ctx}
+      worktreePath={worktreePath}
+      workspaceId={workspaceId}
+      threadId={threadId}
+      embedded
+    />
   ) : null
 }
 
@@ -24,7 +41,7 @@ export default defineClientPlugin((ctx: HephClientContext) => {
   const chinese = () => workbench.getSnapshot().locale === "zh-CN"
   const open = () =>
     ctx.inspector.openTab("diff", {
-      worktreePath: workbench.getSnapshot().activeWorktreePath ?? undefined,
+      worktreePath: activeGitPath(ctx) ?? undefined,
     })
   ui.register("inspectorTab", {
     id: "heph.git-diff/diff",
@@ -45,6 +62,14 @@ export default defineClientPlugin((ctx: HephClientContext) => {
       root.render(
         <Changes
           ctx={ctx}
+          workspaceId={
+            typeof params?.workspaceId === "string"
+              ? params.workspaceId
+              : undefined
+          }
+          threadId={
+            typeof params?.threadId === "string" ? params.threadId : undefined
+          }
           path={typeof path === "string" ? path : undefined}
         />,
       )

@@ -204,6 +204,10 @@ async function counts(dir: string, cached: boolean) {
     ],
     readOnly,
   )
+  return parseGitNumstat(stdout)
+}
+
+export function parseGitNumstat(stdout: string) {
   const map = new Map<string, { added: number; deleted: number }>()
   const rows = stdout.split("\0")
   for (let i = 0; i < rows.length - 1; i++) {

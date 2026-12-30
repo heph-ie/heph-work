@@ -6,6 +6,7 @@ import { createHostContext } from "@heph/kernel"
 import type { TextGenerationRequest } from "@heph/plugin-sdk/host"
 import { openStore } from "@heph/store"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
+import { AgentConfigStore } from "./agent-config-store.js"
 import { AcpRuntimeService, type ResolvedPreset } from "./index.js"
 import { TextGenerationService } from "./text-generation.js"
 
@@ -107,19 +108,102 @@ it("returns bounded PR title and body from assistant text alone", async () => {
   ).rejects.toThrow("Invalid change request draft")
 })
 
-it("rejects unverified presets, unavailable readonly mode, and oversized input", async () => {
-  const unverified = new TextGenerationService()
-  await expect(unverified.generate(input)).rejects.toThrow("Verified")
-  const unsafe = preset()
-  unsafe.args = [fixture, "--prompt-log", log]
-  const service = new TextGenerationService([unsafe])
+it("uses enabled installed binaries and honors the requested provider and live overrides", async () => {
+  const store = openStore(":memory:")
+  const ctx = createHostContext({ store, profile: "headless", homeDir: home })
+  const agents = new AgentConfigStore(home)
+  const config = {
+    overrides: {
+      "claude-code": { command: join(home, "missing") },
+      codex: { command: process.execPath, enabled: false },
+      opencode: {
+        command: process.execPath,
+        args: [fixture, "--scenario", "permission"],
+      },
+      antigravity: { command: process.execPath, args: preset().args },
+    },
+    customAgents: [],
+  }
+  agents.save(config)
+  const runtime = new AcpRuntimeService(ctx, { verifiedDraftingPresets: [] })
+  try {
+    const service = runtime.textGeneration
+    // This adapter does not advertise modes. Permission requests still fail closed.
+    await expect(service.generate(input)).resolves.toMatchObject({
+      message: "permission:cancelled",
+    })
+    await expect(
+      service.generate({ ...input, providerId: "antigravity" }),
+    ).resolves.toMatchObject({ message: "hello from mock" })
+    expect(read().currentModeId).toBe("read-only")
+    agents.save({
+      ...config,
+      overrides: { ...config.overrides, antigravity: { enabled: false } },
+    })
+    for (const providerId of [
+      "antigravity",
+      "codex",
+      "claude-code",
+      "missing",
+    ]) {
+      await expect(service.generate({ ...input, providerId })).rejects.toThrow(
+        "unavailable",
+      )
+    }
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+it("requests readonly config and refuses to prompt when the adapter fails to confirm it", async () => {
+  const configured = (...args: string[]) =>
+    new TextGenerationService([
+      {
+        ...preset(),
+        args: [
+          fixture,
+          "--scenario",
+          "draft-config",
+          "--prompt-log",
+          log,
+          ...args,
+        ],
+      },
+    ])
+  await expect(
+    configured("--empty-config-reply", "true").generate(input),
+  ).rejects.toThrow("Readonly")
+  expect(existsSync(log)).toBe(false)
+  await expect(configured().generate(input)).resolves.toMatchObject({
+    message: "premium plan",
+  })
+})
+
+it("keeps the verified list exclusive and enforces byte budgets", async () => {
+  const resolve = vi.fn(async () => preset())
+  const service = new TextGenerationService(
+    [preset("--reply-note", "界".repeat(5500))],
+    resolve,
+  )
   await expect(
     service.generate({ ...input, providerId: "other" }),
-  ).rejects.toThrow("Verified")
-  await expect(service.generate(input)).rejects.toThrow("Readonly")
+  ).rejects.toThrow("unavailable")
   await expect(
     service.generate({ ...input, diffExcerpt: "🌿".repeat(6200) }),
   ).rejects.toThrow("budget")
+  expect(existsSync(log)).toBe(false)
+  await expect(service.generate(input)).rejects.toThrow("output too long")
+  expect(resolve).not.toHaveBeenCalled()
+  expect(existsSync(read().cwd)).toBe(false)
+})
+
+it("does not launch a session after cancellation during preset resolution", async () => {
+  const pending = Promise.withResolvers<ResolvedPreset>()
+  const service = new TextGenerationService([], () => pending.promise)
+  const draft = service.generate(input)
+  controller.abort()
+  pending.resolve(preset())
+  await expect(draft).rejects.toMatchObject({ name: "AbortError" })
   expect(existsSync(log)).toBe(false)
 })
 

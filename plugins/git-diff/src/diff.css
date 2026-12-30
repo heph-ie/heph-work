@@ -274,3 +274,17 @@
 .hgd-resolution span:last-child {
   color: var(--ink-primary);
 }
+.hgd-overview-pane:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.hgd-sha {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  background: var(--bg-tray);
+  padding: 1px 4px;
+  border-radius: 4px;
+}

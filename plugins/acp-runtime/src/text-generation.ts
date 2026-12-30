@@ -36,18 +36,15 @@ function draftingPrompt(input: TextGenerationRequest) {
 async function restrict({ connection, session, meta }: TransientSession) {
   const sessionId = session.sessionId
   const patch = selectPolicyModePatch("readonly", meta)
-  let mode =
-    meta.modes?.currentModeId ??
-    meta.configOptions.find(
-      (opt) => opt.category === "mode" || opt.id === "mode",
-    )?.currentValue
-  if (patch?.modeId) {
+  // Some ACP adapters expose no readonly option. The transient session
+  // denies permissions and exposes no host tools regardless of mode support.
+  if (!patch) return
+  if (patch.modeId) {
     await connection.agent.request("session/set_mode", {
       sessionId,
       modeId: patch.modeId,
     })
-    mode = patch.modeId
-  } else if (patch?.configId) {
+  } else if (patch.configId) {
     const result = await connection.agent.request<
       Record<string, unknown>,
       Record<string, unknown>
@@ -56,12 +53,12 @@ async function restrict({ connection, session, meta }: TransientSession) {
       configId: patch.configId,
       value: patch.value,
     })
-    mode = parseConfigOptions(result.configOptions).find(
+    const mode = parseConfigOptions(result.configOptions).find(
       (o) => o.id === patch.configId,
     )?.currentValue
+    if (!mode || !isReadonlyModeId(mode))
+      throw new Error("Readonly drafting mode unavailable")
   }
-  if (!mode || !isReadonlyModeId(mode))
-    throw new Error("Readonly drafting mode unavailable")
 }
 
 async function collectText(
@@ -101,18 +98,17 @@ export class TextGenerationService {
   private readonly shutdown = new AbortController()
   private readonly pending = new Set<Promise<GeneratedText>>()
 
-  constructor(private readonly verified: readonly ResolvedPreset[] = []) {}
+  constructor(
+    private readonly verified: readonly ResolvedPreset[] = [],
+    private readonly resolveInstalled?: (
+      providerId?: string,
+    ) => Promise<ResolvedPreset | undefined>,
+  ) {}
 
   async generate(input: TextGenerationRequest): Promise<GeneratedText> {
-    const preset =
-      input.providerId === undefined
-        ? this.verified[0]
-        : this.verified.find((p) => p.presetId === input.providerId)
-    if (!preset || !isAbsolute(preset.command) || preset.channel !== "binary")
-      throw new Error("Verified drafting preset unavailable")
     const signal = AbortSignal.any([input.signal, this.shutdown.signal])
     signal.throwIfAborted()
-    const task = this.draft(preset, input, signal)
+    const task = this.draft(input, signal)
     this.pending.add(task)
     try {
       const draft = await task
@@ -124,11 +120,19 @@ export class TextGenerationService {
   }
 
   private async draft(
-    preset: ResolvedPreset,
     input: TextGenerationRequest,
     signal: AbortSignal,
   ): Promise<GeneratedText> {
     const prompt = draftingPrompt(input)
+    const preset = this.verified.length
+      ? this.verified.find(
+          (p) =>
+            input.providerId === undefined || p.presetId === input.providerId,
+        )
+      : await this.resolveInstalled?.(input.providerId)
+    signal.throwIfAborted()
+    if (!preset || !isAbsolute(preset.command) || preset.channel !== "binary")
+      throw new Error("ACP drafting preset unavailable")
     const cwd = await mkdtemp(join(tmpdir(), "heph-draft-"))
     try {
       const commit = input.purpose === "git-commit"

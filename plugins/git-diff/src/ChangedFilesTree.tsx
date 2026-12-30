@@ -1,13 +1,20 @@
 import { ChevronRight, Folder } from "lucide-react"
 import { type ReactNode, useMemo } from "react"
-import type { ParsedDiffFile } from "./DiffDrawer.js"
+
+interface TreeFile {
+  path: string
+  status?: string
+  added?: number
+  removed?: number
+  deleted?: number
+}
 
 interface Directory {
   folders: Map<string, Directory>
-  entries: { name: string; file: ParsedDiffFile; index: number }[]
+  entries: { name: string; file: TreeFile; index: number }[]
 }
 
-function buildTree(files: ParsedDiffFile[]) {
+function buildTree(files: TreeFile[]) {
   const root: Directory = { folders: new Map(), entries: [] }
   files.forEach((file, index) => {
     const parts = file.path.split("/")
@@ -31,10 +38,12 @@ export function ChangedFilesTree({
   files,
   untracked,
   onJump,
+  actions,
 }: {
   label: string
-  files: ParsedDiffFile[]
-  untracked: Set<string>
+  files: TreeFile[]
+  untracked?: Set<string>
+  actions?: (path: string) => ReactNode
   onJump: (index: number) => void
 }) {
   const root = useMemo(() => buildTree(files), [files])
@@ -52,20 +61,28 @@ export function ChangedFilesTree({
           </details>
         ))}
         {dir.entries.map(({ name, file, index }) => (
-          <button
-            key={`${file.path}:${index}`}
-            type="button"
-            title={file.path}
-            className="hgd-entry"
-            onClick={() => onJump(index)}
-          >
-            <span className="hgd-name">{name}</span>
-            <span className="hgd-muted">
-              {untracked.has(file.path) ? "U" : "M"}
-            </span>
-            <span className="hgd-added">+{file.added}</span>
-            <span className="hgd-removed">-{file.removed}</span>
-          </button>
+          <div className="hgd-file-row" key={`${file.path}:${index}`}>
+            <button
+              type="button"
+              title={file.path}
+              className="hgd-entry"
+              onClick={() => onJump(index)}
+            >
+              <span className="hgd-name">{name}</span>
+              <span className="hgd-muted">
+                {untracked?.has(file.path) ? "U" : (file.status ?? "M")}
+              </span>
+              {file.added !== undefined && (
+                <>
+                  <span className="hgd-added">+{file.added}</span>
+                  <span className="hgd-removed">
+                    -{file.removed ?? file.deleted}
+                  </span>
+                </>
+              )}
+            </button>
+            {actions?.(file.path)}
+          </div>
         ))}
       </>
     )

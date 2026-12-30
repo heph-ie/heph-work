@@ -345,12 +345,20 @@ it("keeps a sidebar diff mounted on activity and shares explicit popover refresh
   call.mockResolvedValue({ ...inspection, additions: 12 })
   await advance()
   expect(screen.getByText("+12")).toBeTruthy()
+  const callsFor = (method: string) =>
+    call.mock.calls.filter(([name]) => name === method)
+  call.mockImplementation(async (method) =>
+    method === "worktree.branches"
+      ? { current: "live", local: [], remote: [] }
+      : { ...inspection, additions: 17 },
+  )
   fireEvent.click(screen.getByRole("button", { name: "分支与工作树" }))
   expect(screen.getByText(/live 01234567/)).toBeTruthy()
-  expect(call).toHaveBeenCalledTimes(2)
-  call.mockResolvedValue({ ...inspection, additions: 17 })
+  expect(callsFor("worktree.inspect")).toHaveLength(2)
+  expect(callsFor("worktree.branches")).toHaveLength(1)
   fireEvent.click(screen.getByRole("button", { name: "刷新" }))
   await advance()
   expect(screen.getByText("+17")).toBeTruthy()
-  expect(call).toHaveBeenCalledTimes(3)
+  expect(callsFor("worktree.inspect")).toHaveLength(3)
+  expect(callsFor("worktree.branches")).toHaveLength(2)
 })

@@ -179,6 +179,14 @@ it("merges only the reviewed SHA and rejects dirty targets", async () => {
   await git("commit", "--allow-empty", "-m", "feature")
   const sha = await git("rev-parse", "HEAD")
   await git("checkout", "main")
+  expect(
+    await sync("mergeBranch", {
+      expectedSourceSha: sha,
+      sourceRef: "feature",
+      expectedTargetBranch: "another",
+      strategy: "merge",
+    }),
+  ).toMatchObject({ ok: false, code: "STALE_REVIEW" })
   const merge = (expectedSourceSha: string) =>
     sync("mergeBranch", {
       expectedSourceSha,

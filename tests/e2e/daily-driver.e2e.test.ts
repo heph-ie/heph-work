@@ -166,6 +166,16 @@ test("review, discard and revert with recoverable safety snapshot", async ({
     "aria-selected",
     "true",
   )
+  const inspector = id("diff-inspector")
+  await expect(inspector.getByLabel("AI Generate Commit Message")).toBeEnabled()
+  await inspector.getByTitle("README.md", { exact: true }).click()
+  await expect(id("git-document")).toContainText("README.md")
+  await expect(id("diff-drawer").locator("pre[data-diff]")).toHaveAttribute(
+    "data-overflow",
+    "wrap",
+  )
+  await id("git-overview").click()
+  await page.getByTestId("git-review-all").click()
   const review = id("diff-drawer")
   await expect(review).toContainText("README.md")
   const addition = review.getByText("delivered", { exact: true })
@@ -203,6 +213,7 @@ test("review, discard and revert with recoverable safety snapshot", async ({
   await review.getByLabel("Open in Files README.md").click()
   await expect(id("inspector-files-panel")).toContainText("delivered")
   await id("inspector-rail-diff").click()
+  await id("git-review-all").click()
   await review.getByLabel("Discard changes README.md").click()
   await page
     .getByRole("dialog")

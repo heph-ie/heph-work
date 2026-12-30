@@ -15,7 +15,8 @@ import {
   type AnnotationsStore,
   rangeLabel,
 } from "./annotations-store.js"
-import type { DiffLabels, ParsedDiffFile } from "./DiffDrawer.js"
+import type { DiffLabels } from "./diff-labels.js"
+import type { ParsedDiffFile } from "./parsed-diff.js"
 
 const css = `
 :host {
@@ -51,6 +52,8 @@ function focusComment(input: HTMLTextAreaElement | null) {
 
 export default function RichDiff({
   file,
+  comparisonKind,
+  revision,
   diffStyle,
   wrap,
   themeType,
@@ -58,6 +61,8 @@ export default function RichDiff({
   store,
   notes,
 }: {
+  comparisonKind: Annotation["comparisonKind"]
+  revision?: Pick<Annotation, "leftFingerprint" | "rightFingerprint">
   labels: DiffLabels
   store: AnnotationsStore
   notes: readonly Annotation[]
@@ -81,7 +86,14 @@ export default function RichDiff({
     if (!draft?.body.trim()) return
     if (draft.original)
       store.update(draft.original.id, draft.body, draft.original)
-    else store.add({ ...draft, filePath: file.path })
+    else
+      store.add({
+        ...draft,
+        filePath: file.path,
+        comparisonKind,
+        leftFingerprint: revision?.leftFingerprint,
+        rightFingerprint: revision?.rightFingerprint,
+      })
     setDraft(null)
   }
   const rows: DiffLineAnnotation<Annotation | null>[] = notes

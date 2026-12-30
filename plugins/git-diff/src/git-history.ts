@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto"
 import { isAbsolute } from "node:path"
-import { gitLogFormat, gitObjectId, parseGitLog, runGit } from "@heph/node-kit"
+import {
+  gitLogFormat,
+  gitObjectId,
+  parseGitLog,
+  parseGitNumstat,
+  runGit,
+} from "@heph/node-kit"
 import { z } from "zod"
 
 const field = z
@@ -15,6 +21,7 @@ export const historyInput = z.object({
   cursor: z.string().min(1).max(128).optional(),
   limit: z.number().int().min(1).max(200).default(50),
   author: field.refine((s) => !s.includes("\n")).optional(),
+  search: field.refine((s) => !s.includes("\n")).optional(),
   path: field
     .refine((s) => !isAbsolute(s) && !s.split(/[\\/]/).includes(".."))
     .optional(),
@@ -45,11 +52,11 @@ export async function resolveTip(root: string, ref: string) {
 }
 
 export async function getGitHistory(root: string, raw: unknown) {
-  const { ref, author, path, limit, cursor } = historyInput.parse(raw)
+  const { ref, author, search, path, limit, cursor } = historyInput.parse(raw)
   // Bind the offset to a single worktree and filtered traversal. A branch
   // moving between pages must not shift the commits seen by the client.
   const query = createHash("sha256")
-    .update(JSON.stringify([root, ref, author, path]))
+    .update(JSON.stringify([root, ref, author, search, path]))
     .digest("base64url")
   let pinnedSha: string | null
   let offset = 0
@@ -78,7 +85,10 @@ export async function getGitHistory(root: string, raw: unknown) {
     `--format=${gitLogFormat}`,
     `--skip=${offset}`,
     `--max-count=${limit + 1}`,
-    ...(author ? ["--fixed-strings", `--author=${author}`] : []),
+    "--fixed-strings",
+    "--regexp-ignore-case",
+    ...(author ? [`--author=${author}`] : []),
+    ...(search ? [`--grep=${search}`] : []),
     pinnedSha,
     "--",
     ...(path ? [path] : []),
@@ -87,4 +97,34 @@ export async function getGitHistory(root: string, raw: unknown) {
   const nextCursor =
     commits.length > limit ? `${pinnedSha}:${offset + limit}:${query}` : null
   return { pinnedSha, commits: commits.slice(0, limit), nextCursor }
+}
+
+// The timeline only needs counts. Avoid building a full patch and capturing
+// every binary image before the user has selected a document.
+export async function getCommitFiles(root: string, sha?: string) {
+  if (!sha || !gitObjectId.test(sha))
+    throw new Error("A full commit SHA is required")
+  const { stdout } = await runGit(
+    root,
+    [
+      "diff-tree",
+      "-r",
+      "--root",
+      "--diff-merges=first-parent",
+      "--no-commit-id",
+      "--numstat",
+      "-z",
+      "--find-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      sha,
+      "--",
+    ],
+    { rawMachineOutput: true },
+  )
+  const files = Array.from(parseGitNumstat(stdout), ([path, changes]) => ({
+    path,
+    ...changes,
+  }))
+  return { sha, files }
 }

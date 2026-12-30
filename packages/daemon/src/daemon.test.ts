@@ -1467,12 +1467,17 @@ describe("bundled profile assembly", () => {
       workspaceName: "test",
     })
     expect(clone.error).toMatchObject({ data: { code: "SECRET_UNAVAILABLE" } })
-    const disabled = await rpcCall(daemon, "worktree.generateCommitMessage", {
-      ...scope,
-      requestId: "draft",
-    })
-    expect(disabled.error?.message).toContain(
-      "Verified drafting preset unavailable",
+    const unavailable = await rpcCall(
+      daemon,
+      "worktree.generateCommitMessage",
+      {
+        ...scope,
+        requestId: "draft",
+        providerId: "missing-provider",
+      },
+    )
+    expect(unavailable.error?.message).toContain(
+      "ACP drafting preset unavailable",
     )
   })
 

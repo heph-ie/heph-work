@@ -46,6 +46,15 @@ const git = {
   locked: true,
   activeWriterThreadId: "child",
 }
+const branches = {
+  current: "release",
+  local: [
+    { name: "release", worktreePath: "/repo" },
+    { name: "feature", worktreePath: null },
+    { name: "occupied", worktreePath: "/other" },
+  ],
+  remote: [{ name: "origin/feature", sha: "0123456789" }],
+}
 function mount(node: React.ReactNode, call: ReturnType<typeof vi.fn>) {
   render(
     <AppProvider
@@ -58,6 +67,7 @@ function mount(node: React.ReactNode, call: ReturnType<typeof vi.fn>) {
 }
 it("inspects on demand, shows branch drift and locks, and isolates from the live commit", async () => {
   const call = vi.fn(async (method: string) => {
+    if (method === "worktree.branches") return branches
     if (method === "worktree.inspect") return git
     if (method === "worktree.isolate")
       return {
@@ -97,7 +107,9 @@ it("retries an inspection failure in place and keeps the last branch on refresh 
     .fn()
     .mockRejectedValueOnce(new Error("Git busy"))
     .mockResolvedValueOnce(git)
+    .mockResolvedValueOnce(branches)
     .mockRejectedValueOnce(new Error("Offline"))
+    .mockResolvedValue(branches)
   mount(
     <WorktreeBranchPopover thread={thread} path="/repo" title="Fix" />,
     call,
@@ -134,6 +146,7 @@ async function beginIsolation() {
     worktree: typeof tree
   }>()
   const call = vi.fn(async (method: string) => {
+    if (method === "worktree.branches") return branches
     if (method === "worktree.inspect") return git
     if (method === "worktree.isolate") return checkout.promise
     throw Error(method)
@@ -177,6 +190,7 @@ it.each([new Error("Bad commit"), new TransportError("Lost connection")])(
     expect(screen.getByText(new RegExp(error.message))).toBeTruthy()
     expect(call.mock.calls.map(([method]) => method)).toEqual([
       "worktree.inspect",
+      "worktree.branches",
       "worktree.isolate",
     ])
   },
@@ -281,3 +295,121 @@ it.each([undefined, "child"])(
     )
   },
 )
+
+const scope = { workspaceId: thread.workspaceId, threadId: thread.id }
+async function openPicker(managed = false, locked = false) {
+  let current = branches.current
+  const call = vi.fn(async (method: string) => {
+    if (method === "worktree.inspect")
+      return { ...git, branch: current, locked, activeWriterThreadId: null }
+    if (method === "worktree.checkout") current = "feature"
+    return { ...branches, current }
+  })
+  mount(
+    <WorktreeBranchPopover
+      thread={thread}
+      tree={managed ? tree : undefined}
+      path={managed ? tree.path : "/repo"}
+      title="Fix"
+    />,
+    call,
+  )
+  fireEvent.click(screen.getByLabelText("Branch and worktree"))
+  await screen.findByText("feature")
+  expect(call).toHaveBeenCalledWith("worktree.branches", scope)
+  return call
+}
+
+it("filters both groups and switches only an available local branch against the inspected HEAD", async () => {
+  const call = await openPicker()
+  const current = screen.getByRole("button", { name: "release" })
+  expect(current.getAttribute("aria-current")).toBe("true")
+  fireEvent.click(current)
+  fireEvent.click(screen.getByTitle("In use · /other"))
+  fireEvent.click(screen.getByText("origin/feature"))
+  expect(call).not.toHaveBeenCalledWith("worktree.checkout", expect.anything())
+  const search = screen.getByRole("searchbox")
+  fireEvent.change(search, { target: { value: "FeAt" } })
+  expect(screen.queryByText("occupied")).toBeNull()
+  expect(screen.getByText("origin/feature")).toBeTruthy()
+  fireEvent.click(screen.getByText("feature"))
+  expect(call).toHaveBeenCalledWith("worktree.checkout", {
+    ...scope,
+    branch: "feature",
+    expectedHead: git.headSha,
+  })
+  await screen.findByText(/feature 01234567/)
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("button", { name: "feature" })
+        .getAttribute("aria-current"),
+    ).toBe("true"),
+  )
+})
+
+it.each([true, false])(
+  "creates from the reviewed commit after IME and respects managed checkout (%s)",
+  async (managed) => {
+    const call = await openPicker(managed)
+    if (managed) {
+      fireEvent.click(screen.getByText("feature"))
+      expect(call).not.toHaveBeenCalledWith(
+        "worktree.checkout",
+        expect.anything(),
+      )
+      expect(screen.getByText(en.branchPopover.managed)).toBeTruthy()
+    }
+    fireEvent.click(screen.getByLabelText("Create branch"))
+    const edit = screen.getByLabelText("Branch name")
+    fireEvent.change(edit, { target: { value: "feature" } })
+    fireEvent.keyDown(edit, { key: "Enter" })
+    fireEvent.change(edit, { target: { value: " 新功能 " } })
+    fireEvent.keyDown(edit, { key: "Enter", keyCode: 229 })
+    fireEvent.keyDown(edit, { key: "Enter", isComposing: true })
+    fireEvent.keyDown(edit, { key: "Process" })
+    expect(call).not.toHaveBeenCalledWith(
+      "worktree.createBranch",
+      expect.anything(),
+    )
+    fireEvent.keyDown(edit, { key: "Enter" })
+    await screen.findByRole("searchbox")
+    expect(call).toHaveBeenCalledWith("worktree.createBranch", {
+      ...scope,
+      name: "新功能",
+      startRef: git.headSha,
+      checkout: !managed,
+    })
+  },
+)
+
+it("allows browsing with a writer lock while guarding both mutations", async () => {
+  const call = await openPicker(false, true)
+  fireEvent.click(screen.getByText("feature"))
+  fireEvent.click(screen.getByLabelText("Create branch"))
+  expect(screen.queryByLabelText("Branch name")).toBeNull()
+  expect(call).toHaveBeenCalledTimes(2)
+})
+
+it("keeps isolation available after a branch listing error and retries both reads", async () => {
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce(git)
+    .mockRejectedValueOnce(new Error("Branch listing failed"))
+    .mockResolvedValueOnce(git)
+    .mockResolvedValueOnce(branches)
+  mount(
+    <WorktreeBranchPopover thread={thread} path="/repo" title="Fix" />,
+    call,
+  )
+  fireEvent.click(screen.getByLabelText("Branch and worktree"))
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Branch listing failed",
+  )
+  expect(
+    screen.getByText(en.branchPopover.isolate).closest("button")?.disabled,
+  ).toBe(false)
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
+  expect(await screen.findByText("feature")).toBeTruthy()
+  expect(screen.queryByRole("alert")).toBeNull()
+})

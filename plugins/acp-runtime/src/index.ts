@@ -229,6 +229,7 @@ export class AcpRuntimeService extends Service {
     this.agents = new AgentConfigStore(this.homeDir)
     this.textGeneration = new TextGenerationService(
       config.verifiedDraftingPresets,
+      (providerId) => this.resolveDraftingPreset(providerId),
     )
     this.defaults = config.presetOverrides ?? {}
     // SessionPool retains this map and looks up each provider at launch.
@@ -317,6 +318,29 @@ export class AcpRuntimeService extends Service {
       customPresets: settings.customPresets,
     })
   }
+
+  private async resolveDraftingPreset(
+    providerId?: string,
+  ): Promise<ResolvedPreset | undefined> {
+    const settings = this.settings()
+    const binary = (await this.probes(settings)).find(
+      (probe) =>
+        (providerId === undefined || probe.id === providerId) &&
+        probe.enabled !== false &&
+        probe.available &&
+        probe.channel === "binary",
+    )
+    if (!binary?.resolvedPath) return
+    // Keep the normal launch environment and arguments, pinning the executable
+    // to the installed path even when the command came from a user override.
+    const preset = await resolvePreset(binary.id, settings.overrides, {
+      extraDirs: extraBinaryDirs(this.homeDir),
+      customPresets: settings.customPresets,
+    })
+    if (preset.channel !== "binary" && preset.channel !== "registry") return
+    return { ...preset, channel: "binary", command: binary.resolvedPath }
+  }
+
   private async listAgents() {
     const settings = this.settings()
     return (await this.probes(settings)).map((probe) => {

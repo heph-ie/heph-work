@@ -74,6 +74,7 @@ it("drafts the index on unborn HEAD and tracked edits without untracked data", a
   })
   const staged = generate.mock.calls[0][0]
   expect(staged.locale).toBe("zh-CN")
+  expect(staged.providerId).toBeUndefined()
   expect(staged.diffExcerpt).toContain("+baseline")
   expect(staged.diffExcerpt).not.toMatch(/unstaged|CANARY/)
   await commit({ mode: "tracked" })
@@ -112,11 +113,17 @@ it("drafts only the committed change from a branch pair's merge base", async () 
   await write("app.ts", "other side\n")
   await git("commit", "-am", "diverge")
   await write("app.ts", "unstaged\n")
-  await expect(change({ headBranch: "feature" })).resolves.toMatchObject({
+  await expect(
+    change({ headBranch: "feature", providerId: "codex", modelId: "small" }),
+  ).resolves.toMatchObject({
     kind: "change-request",
     title: "App",
   })
   const { diffExcerpt } = generate.mock.calls[0][0]
+  expect(generate.mock.calls[0][0]).toMatchObject({
+    providerId: "codex",
+    modelId: "small",
+  })
   expect(diffExcerpt).toContain("-baseline")
   expect(diffExcerpt).toContain("+feature")
   expect(diffExcerpt).not.toMatch(/other side|unstaged|\ufffd/)

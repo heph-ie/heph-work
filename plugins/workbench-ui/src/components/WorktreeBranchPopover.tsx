@@ -6,6 +6,7 @@ import { createPortal } from "react-dom"
 import { useApp } from "../app-context.js"
 import { upsertEntity } from "../lib/project-helpers.js"
 import { useWorktreeInspectionResource } from "../lib/useWorktreeInspection.js"
+import { BranchPicker } from "./BranchPicker.js"
 import { WorktreeRemovalDialog } from "./WorktreeRemovalDialog.js"
 
 export function WorktreeBranchPopover({
@@ -27,6 +28,8 @@ export function WorktreeBranchPopover({
   const [open, setOpen] = useState(false)
   const [review, setReview] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [switching, setSwitching] = useState(false)
+  const [revision, setRevision] = useState(0)
   const { workspaceId, channelId } = thread
   const activeThread = useRef<string | null>(null)
   useLayoutEffect(() => {
@@ -57,7 +60,52 @@ export function WorktreeBranchPopover({
   )
   const info = inspection.data
   const drift = tree && info && tree.branch !== info.branch
-  const canIsolate = !!info?.headSha && !inspection.pending && !inspection.error
+  const managed = !!(tree || thread.worktreeId)
+  const busy = !!(
+    creating ||
+    switching ||
+    inspection.pending ||
+    inspection.error
+  )
+  const canIsolate = !!info?.headSha && !busy
+  const blocked = busy || !!info?.locked || !!info?.activeWriterThreadId
+  function refresh() {
+    setRevision((value) => value + 1)
+    inspection.refresh()
+  }
+  async function selectBranch(name: string, create: boolean) {
+    if (!info || blocked || (!create && managed)) return false
+    const scope = { workspaceId, threadId: thread.id }
+    const generation = client.endpointGeneration
+    setSwitching(true)
+    try {
+      if (create) {
+        await client.call("worktree.createBranch", {
+          ...scope,
+          name,
+          startRef: info.headSha,
+          checkout: !managed,
+        })
+      } else {
+        await client.call("worktree.checkout", {
+          ...scope,
+          branch: name,
+          expectedHead: info.headSha || null,
+        })
+      }
+      return (
+        generation === client.endpointGeneration &&
+        activeThread.current === thread.id
+      )
+    } catch (cause) {
+      if (generation === client.endpointGeneration)
+        toast.show({ title: String(cause), tone: "fail" })
+      return false
+    } finally {
+      setSwitching(false)
+      if (generation === client.endpointGeneration) refresh()
+    }
+  }
   const terminal = ui
     ?.get("bottomPanel")
     .find((item) => item.id === "heph.terminal")
@@ -170,12 +218,29 @@ export function WorktreeBranchPopover({
                 {labels.locked} · {info.activeWriterThreadId}
               </p>
             )}
-            <div className="flex flex-wrap gap-1 border-t border-hairline pt-2">
+            {info?.isGit && (
+              <BranchPicker
+                key={JSON.stringify([
+                  client.endpointGeneration,
+                  workspaceId,
+                  thread.id,
+                  tree?.id,
+                ])}
+                workspaceId={workspaceId}
+                threadId={thread.id}
+                managed={managed}
+                disabled={blocked}
+                revision={revision}
+                canCreate={!!info.headSha}
+                onSelect={selectBranch}
+              />
+            )}
+            <div className="flex flex-wrap gap-1 pt-1">
               <Button
                 variant="ghost"
                 size="sm"
-                loading={inspection.pending}
-                onClick={inspection.refresh}
+                loading={inspection.pending || switching}
+                onClick={refresh}
               >
                 {inspection.error ? t.retry : t.refresh}
               </Button>
@@ -232,6 +297,7 @@ export function WorktreeBranchPopover({
                 <Button
                   size="sm"
                   variant="destructive"
+                  disabled={switching || creating}
                   onClick={() => {
                     close()
                     setReview(true)

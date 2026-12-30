@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runGit } from "@heph/node-kit"
 import { expect, it, onTestFinished } from "vitest"
-import { getGitHistory, historyInput } from "./git-history.js"
+import { getCommitFiles, getGitHistory, historyInput } from "./git-history.js"
 
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "heph-history-"))
@@ -77,4 +77,47 @@ it("uses literal path and author filtering and rejects invalid input", async () 
     { cursor: "--all" },
   ])
     await expect(getGitHistory(dir, input)).rejects.toThrow()
+})
+
+it("searches literal messages before pagination and binds cursors to filters", async () => {
+  const { dir, commit } = await fixture()
+  const first = await commit("Fix [API]")
+  const second = await commit("change [api]")
+  await commit("other")
+  const result = await getGitHistory(dir, {
+    author: "alice",
+    search: "[api]",
+    limit: 1,
+  })
+  expect(result.commits.map((c) => c.sha)).toEqual([second])
+  const cursor = result.nextCursor
+  expect(cursor).toBeTruthy()
+  expect(
+    (
+      await getGitHistory(dir, { author: "alice", search: "[api]", cursor })
+    ).commits.map((c) => c.sha),
+  ).toEqual([first])
+  await expect(
+    getGitHistory(dir, { author: "alice", search: "other", cursor }),
+  ).rejects.toThrow(/cursor/)
+})
+
+it("returns numstat summaries for roots, renames and first-parent merge diffs", async () => {
+  const { dir, git, commit } = await fixture()
+  const path = "tab\tfile.txt"
+  await writeFile(join(dir, path), "one\ntwo\n")
+  await git("add", "--", path)
+  const root = await commit("root")
+  expect((await getCommitFiles(dir, root)).files).toEqual([
+    { path, added: 2, deleted: 0 },
+  ])
+  await git("switch", "-c", "topic")
+  await git("mv", "--", path, "renamed")
+  await commit("rename")
+  await git("switch", "main")
+  await git("merge", "--no-ff", "-m", "merge", "topic")
+  expect(
+    (await getCommitFiles(dir, await git("rev-parse", "HEAD"))).files,
+  ).toEqual([{ path: "renamed", added: 0, deleted: 0 }])
+  await expect(getCommitFiles(dir, "--all")).rejects.toThrow()
 })

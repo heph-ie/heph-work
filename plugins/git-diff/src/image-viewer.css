@@ -1,0 +1,94 @@
+.hgd-image {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  font: 12px / 1.5 var(--font-sans);
+}
+.hgd-image-grid,
+.hgd-image figcaption {
+  width: 100%;
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 10px;
+}
+.hgd-image-layer {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  max-height: 60vh;
+  width: 100%;
+  overflow: hidden;
+  user-select: none;
+}
+.hgd-image-layer img {
+  object-fit: contain;
+}
+.hgd-image-grid[data-pair="true"] .hgd-image-layer,
+.hgd-image-grid[data-pair="false"] {
+  background:
+    repeating-conic-gradient(var(--bg-active) 0 25%, transparent 0 50%) 0 0 /
+    16px 16px;
+  border-radius: var(--r-sm);
+  box-shadow: var(--shadow-hairline);
+}
+.hgd-image-grid[data-pair="false"] > * {
+  grid-area: 1 / 1;
+}
+.hgd-image-curtain {
+  position: relative;
+  cursor: ew-resize;
+  overflow: hidden;
+}
+.hgd-image-curtain:focus-within {
+  outline: 2px solid var(--ink-primary);
+}
+.hgd-image-curtain input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+  touch-action: none;
+}
+.hgd-image-curtain span {
+  position: absolute;
+  height: 100%;
+  width: 1px;
+  background: var(--ink-primary);
+  box-shadow: 0 0 0 1px var(--bg-surface);
+}
+.hgd-image-curtain span::before {
+  content: "↔";
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  width: 24px;
+  line-height: 24px;
+  text-align: center;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pill);
+}
+.hgd-image figcaption {
+  text-align: center;
+}
+.hgd-image figcaption span {
+  display: block;
+  color: var(--ink-muted);
+  font: 11px / 1.5 var(--font-mono);
+}
+.hgd-image label,
+.hgd-image [role="alert"] {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.hgd-image label input {
+  accent-color: var(--ink-primary);
+}

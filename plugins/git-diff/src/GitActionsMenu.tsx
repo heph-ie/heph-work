@@ -1,0 +1,316 @@
+import type { HephClientContext } from "@heph/plugin-sdk/client"
+import { Button, Dialog, DropdownMenu, Select } from "@heph/ui"
+import { Ellipsis, LoaderCircle } from "lucide-react"
+import { useRef, useState } from "react"
+import { useCommitDraft } from "./useCommitDraft.js"
+import type { GitScope, GitStatus } from "./useGitSnapshot.js"
+import "./commit.css"
+
+interface Branch {
+  name: string
+  sha: string
+}
+interface Choice {
+  value: string
+  label: string
+  sha: string
+}
+interface Props {
+  ctx: HephClientContext
+  scope: GitScope
+  status: GitStatus
+  disabled?: boolean
+  onRefresh: () => void
+}
+
+export function useGitActions({
+  ctx,
+  scope,
+  status,
+  onRefresh,
+  disabled: pending,
+}: Props) {
+  const zh = ctx.workbench.getSnapshot().locale === "zh-CN"
+  const [error, setError] = useState("")
+  const [retryBranch, setRetryBranch] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  const running = useRef(false)
+  const mode = status.staged.length ? "staged" : "tracked"
+  const count =
+    mode === "staged" ? status.staged.length : status.unstaged.length
+  const draft = useCommitDraft(ctx, scope, mode, status.snapshotFingerprint)
+  const blocked = status.activeWriter
+    ? zh
+      ? "Agent 正在写入，请等待本轮结束"
+      : "Wait for the active writer turn to finish"
+    : status.conflicts?.length
+      ? zh
+        ? "请先解决合并冲突"
+        : "Resolve merge conflicts first"
+      : !count
+        ? zh
+          ? "点击 + 暂存未跟踪文件"
+          : "Click + to stage untracked files first"
+        : ""
+  const disabled =
+    !!pending || busy || !!status.activeWriter || draft.started !== undefined
+  const canCommit = !disabled && !blocked && !!draft.message.trim()
+  async function run(action: () => Promise<void>) {
+    if (disabled || running.current) return
+    running.current = true
+    setBusy(true)
+    setError("")
+    try {
+      await action()
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error))
+    } finally {
+      running.current = false
+      setBusy(false)
+      onRefresh()
+    }
+  }
+
+  async function invoke(method: string, options: object = {}) {
+    const result = await ctx.rpc.call<{
+      ok: boolean
+      code?: string
+      error?: string
+    }>(`worktree.${method}`, { ...scope, ...options })
+    if (!result.ok) {
+      if (result.code === "STALE_REVIEW")
+        throw new Error(
+          zh
+            ? "内容已变化，请重新检查"
+            : "Changes detected. Review the refreshed snapshot.",
+        )
+      throw new Error(result.error ?? result.code ?? method)
+    }
+  }
+
+  async function push() {
+    try {
+      await invoke("push", { branch: status.branch })
+      setRetryBranch(undefined)
+    } catch (error) {
+      setRetryBranch(status.branch)
+      throw error
+    }
+  }
+
+  function commit(andPush = false) {
+    if (!canCommit) return
+    void run(async () => {
+      await invoke("commit", {
+        mode,
+        message: draft.message.trim(),
+        expectedSnapshot: status.snapshotFingerprint,
+      })
+      draft.edit("")
+      if (andPush) await push()
+    })
+  }
+
+  return {
+    ctx,
+    scope,
+    status,
+    zh,
+    mode,
+    count,
+    draft,
+    busy,
+    disabled,
+    blocked,
+    canCommit,
+    commit,
+    run,
+    invoke,
+    push,
+    error,
+    retry: !!retryBranch && retryBranch === status.branch,
+  }
+}
+
+export type GitActions = ReturnType<typeof useGitActions>
+
+export function GitActionFeedback({ actions }: { actions: GitActions }) {
+  const { error, retry, run, push, zh, disabled } = actions
+  if (!error && !retry) return null
+  return (
+    <div role="alert" className="hgd-action-error">
+      <span>{error || (zh ? "推送失败" : "Push failed")}</span>
+      {retry && (
+        <Button size="sm" disabled={disabled} onClick={() => void run(push)}>
+          {zh ? "重试推送" : "Retry Push"}
+        </Button>
+      )}
+    </div>
+  )
+}
+
+export function GitActionsMenu({ actions }: { actions: GitActions }) {
+  const {
+    ctx,
+    scope,
+    status,
+    zh,
+    canCommit,
+    commit,
+    busy,
+    disabled,
+    run,
+    invoke,
+    push,
+  } = actions
+  const [choices, setChoices] = useState<Choice[]>([])
+  const [selected, setSelected] = useState("")
+  const [target, setTarget] = useState("")
+  const source = choices.find((choice) => choice.value === selected)
+  const noMerge =
+    status.dirty || status.unborn || status.detached || !scope.workspaceId
+
+  async function prepareMerge() {
+    const { workspaceId, threadId } = scope
+    const { local, remote } = await ctx.rpc.call<{
+      local: Branch[]
+      remote: Branch[]
+    }>("worktree.branches", { workspaceId, threadId })
+    const choices = [
+      ...local
+        .filter((b) => b.name !== status.branch)
+        .map((b) => ({
+          value: `refs/heads/${b.name}`,
+          label: b.name,
+          sha: b.sha,
+        })),
+      ...remote.map((b) => ({
+        value: `refs/remotes/${b.name}`,
+        label: b.name,
+        sha: b.sha,
+      })),
+    ]
+    if (!choices.length)
+      throw new Error(
+        zh ? "没有可合并的分支" : "No branches available to merge",
+      )
+    setChoices(choices)
+    setSelected(choices[0].value)
+    setTarget(status.branch)
+  }
+
+  async function applyStash() {
+    const [latest] = await ctx.rpc.call<{ stashOid: string }[]>(
+      "worktree.stashList",
+      scope,
+    )
+    if (!latest)
+      throw new Error(zh ? "没有可应用的贮藏" : "No stashes available")
+    await invoke("unstash", { mode: "apply", stashOid: latest.stashOid })
+  }
+
+  return (
+    <>
+      <DropdownMenu
+        ariaLabel={zh ? "Git 操作" : "Git actions"}
+        align="right"
+        triggerClassName="hgd-action-trigger"
+        trigger={
+          busy ? (
+            <LoaderCircle className="hgd-spin" size={15} />
+          ) : (
+            <Ellipsis size={16} />
+          )
+        }
+        items={[
+          {
+            id: "commitPush",
+            label: zh ? "提交并推送" : "Commit & Push",
+            disabled: !canCommit || status.detached,
+            onSelect: () => commit(true),
+          },
+          {
+            id: "pull",
+            label: zh ? "拉取（仅快进）" : "Pull (ff-only)",
+            disabled: disabled || status.detached,
+            separatorBefore: true,
+            onSelect: () =>
+              void run(() => invoke("pull", { strategy: "ff-only" })),
+          },
+          {
+            id: "push",
+            label: zh ? "推送" : "Push",
+            disabled: disabled || status.detached || status.unborn,
+            onSelect: () => void run(push),
+          },
+          {
+            id: "fetch",
+            label: zh ? "获取" : "Fetch",
+            disabled,
+            onSelect: () => void run(() => invoke("fetch")),
+          },
+          {
+            id: "stash",
+            label: zh ? "贮藏" : "Stash",
+            separatorBefore: true,
+            disabled: disabled || !actions.count || status.unborn,
+            onSelect: () => void run(() => invoke("stash")),
+          },
+          {
+            id: "unstash",
+            label: zh ? "应用最近的贮藏" : "Unstash (Apply)",
+            disabled,
+            onSelect: () => void run(applyStash),
+          },
+          {
+            id: "merge",
+            label: zh ? "合并" : "Merge",
+            disabled: disabled || noMerge,
+            onSelect: () => void run(prepareMerge),
+          },
+        ]}
+      />
+      {source && (
+        <Dialog
+          open
+          size="sm"
+          title={zh ? `合并到 ${target}` : `Merge into ${target}`}
+          closeLabel={zh ? "关闭" : "Close"}
+          onClose={() => setChoices([])}
+          footer={
+            <>
+              <Button onClick={() => setChoices([])}>
+                {zh ? "取消" : "Cancel"}
+              </Button>
+              <Button
+                variant="ink"
+                disabled={disabled || noMerge || status.branch !== target}
+                onClick={() => {
+                  setChoices([])
+                  void run(() =>
+                    invoke("mergeBranch", {
+                      sourceRef: source.value,
+                      expectedSourceSha: source.sha,
+                      expectedTargetBranch: target,
+                      strategy: "merge",
+                    }),
+                  )
+                }}
+              >
+                {zh ? "确认合并" : "Confirm merge"}
+              </Button>
+            </>
+          }
+        >
+          <Select
+            ariaLabel={zh ? "来源分支" : "Source branch"}
+            value={selected}
+            options={choices}
+            onChange={setSelected}
+          />
+          <code className="hgd-muted"> {source.sha.slice(0, 8)}</code>
+        </Dialog>
+      )}
+    </>
+  )
+}

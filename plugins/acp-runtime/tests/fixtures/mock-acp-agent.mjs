@@ -94,13 +94,18 @@ function configOptions() {
     {
       id: "effort",
       type: "select",
-      category: scenario === "unsafe" ? "mode" : "thought_level",
+      category:
+        scenario === "unsafe" || scenario === "draft-config"
+          ? "mode"
+          : "thought_level",
       name: "Effort",
       currentValue: effort,
       options:
-        model === "small"
-          ? choices("low", "high", "rejected")
-          : choices("high"),
+        scenario === "draft-config"
+          ? choices("high", "plan")
+          : model === "small"
+            ? choices("low", "high", "rejected")
+            : choices("high"),
     },
   ]
 }
@@ -171,7 +176,11 @@ rl.on("line", (line) => {
             ],
           },
         })
-      } else if (scenario === "config" || scenario === "unsafe") {
+      } else if (
+        scenario === "config" ||
+        scenario === "unsafe" ||
+        scenario === "draft-config"
+      ) {
         respond(msg.id, { sessionId, configOptions: configOptions() })
       } else if (scenario === "legacy") {
         respond(msg.id, {
@@ -404,6 +413,7 @@ async function runScenario(msg, selected = scenario) {
       return runScenario(msg, "default")
     }
     case "config":
+    case "draft-config":
     case "legacy":
       if (arg("hold-config", "false") === "true" && model === "premium") {
         const update = (update) =>

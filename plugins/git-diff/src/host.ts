@@ -5,7 +5,7 @@ import { registerAnnotations } from "./annotations-host.js"
 import { diffOptions, getReviewSnapshot } from "./diff.js"
 import { registerGeneration } from "./generation.js"
 import * as actions from "./git-actions.js"
-import { getGitHistory } from "./git-history.js"
+import { getCommitFiles, getGitHistory } from "./git-history.js"
 import { mutateGit, resolveGitScope } from "./git-scope.js"
 import { runSync, syncMethods } from "./git-sync.js"
 import { registerGitWatch } from "./git-watch.js"
@@ -38,6 +38,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   const disposeGeneration = registerGeneration(ctx)
   const disposeWatch = registerGitWatch(ctx)
   const diffInput = diffOptions.extend({
+    summaryOnly: z.boolean().optional(),
     baseRef: text
       .refine((ref) => !ref.startsWith("-") && !ref.includes("\0"))
       .optional(),
@@ -48,7 +49,11 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       handler: async (raw) => {
         const params = diffInput.parse(raw)
         const root = await resolveGitScope(ctx, raw)
-        if (method === "commitDiff") params.kind = "commit"
+        if (method === "commitDiff") {
+          if (params.summaryOnly)
+            return getCommitFiles(root.rootPath, params.sha)
+          params.kind = "commit"
+        }
         return getReviewSnapshot(
           root.rootPath,
           params.baseRef ?? root.baseRef ?? "HEAD",
