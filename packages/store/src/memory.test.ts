@@ -42,7 +42,7 @@ const day = 86_400_000
 
 it("v20 enforces owner checks, cascades and nullable links", () => {
   const { store, agentProfileId, workspaceId, memory, suggestion } = fixture()
-  expect(store.sql("PRAGMA user_version").get()?.user_version).toBe(20)
+  expect(store.sql("PRAGMA user_version").get()?.user_version).toBe(21)
   const { thread } = store.agents.openHome(agentProfileId, "/bot")
   const sourceThreadId = thread.id
   const personal = store.memories.save({ ...memory, sourceThreadId })

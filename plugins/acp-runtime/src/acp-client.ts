@@ -12,6 +12,7 @@ import {
   ndJsonStream,
 } from "@agentclientprotocol/sdk"
 import type {
+  ContextUsage,
   DecisionGate,
   ExecutionConfig,
   HostToolsPolicy,
@@ -924,7 +925,7 @@ class TurnCompaction {
 
   constructor(
     private readonly manual: boolean,
-    initialTokens?: number,
+    private readonly initialTokens?: number,
   ) {
     this.beforeTokens = initialTokens
   }
@@ -979,6 +980,10 @@ class TurnCompaction {
 
   result(stopReason: string): PromptResult["compaction"] {
     if (!this.manual && !this.summaries.size) return undefined
+    // Manual compaction may report an intermediate summarization peak.
+    const beforeTokens = this.manual
+      ? (this.initialTokens ?? this.beforeTokens)
+      : this.beforeTokens
     const summary =
       this.completedId === undefined
         ? undefined
@@ -990,10 +995,9 @@ class TurnCompaction {
         (this.manual && !this.summaries.size && stopReason === "end_turn"),
       trigger: this.manual ? "manual" : "auto",
       ...(summary ? { summary } : {}),
-      ...(this.beforeTokens !== undefined
-        ? { beforeTokens: this.beforeTokens }
-        : {}),
-      ...(this.afterTokens !== undefined
+      ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+      ...(this.afterTokens !== undefined &&
+      (beforeTokens === undefined || this.afterTokens < beforeTokens)
         ? { afterTokens: this.afterTokens }
         : {}),
     }
@@ -1010,7 +1014,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   readonly store: HephStore
   sessionMeta: AcpSessionMeta
 
-  private contextTokens?: number
+  private contextUsage?: ContextUsage
   private readonly textParts: string[] = []
   private pendingUpdate?: ReturnType<ActiveSession["nextUpdate"]>
 
@@ -1026,6 +1030,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     spec: AcpSessionSpec,
     store: HephStore,
     onMetaChange?: (meta: AcpSessionMeta) => void,
+    private readonly onContextUsage?: (usage: ContextUsage) => void,
   ) {
     super()
     this.child = child
@@ -1035,6 +1040,24 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     this.spec = spec
     this.store = store
     this.onMetaChange = onMetaChange
+    if (
+      spec.threadId &&
+      spec.agentProfileId &&
+      spec.resumeSessionId === this.acpSessionId
+    ) {
+      const member = store.memberSessions.getByThreadAgent(
+        spec.threadId,
+        spec.agentProfileId,
+      )
+      if (
+        member?.acpSessionId === this.acpSessionId &&
+        member.contextUsage &&
+        !member.needsSessionReset
+      ) {
+        const { used, size } = member.contextUsage
+        this.contextUsage = { used, size }
+      }
+    }
     this.sessionMeta = extractSessionMetaFromNewSession(
       spec.preset.presetId,
       session.newSessionResponse,
@@ -1291,16 +1314,41 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       }
       case "plan":
         return { kind: "plan_step", payload: update }
-      case "usage_update":
-        if (
+      case "usage_update": {
+        const used =
           typeof update.used === "number" &&
           Number.isSafeInteger(update.used) &&
           update.used >= 0
+            ? update.used
+            : undefined
+        const nextSize =
+          update.size === null
+            ? undefined
+            : typeof update.size === "number" &&
+                Number.isSafeInteger(update.size) &&
+                update.size > 0
+              ? update.size
+              : this.contextUsage?.size
+        if (used !== undefined) {
+          const nextUsage: ContextUsage =
+            nextSize !== undefined ? { used, size: nextSize } : { used }
+          this.contextUsage = nextUsage
+          this.onContextUsage?.(nextUsage)
+          compaction?.usage(used)
+        } else if (
+          this.contextUsage &&
+          update.size !== undefined &&
+          nextSize !== this.contextUsage.size
         ) {
-          this.contextTokens = update.used
-          compaction?.usage(update.used)
+          const nextUsage: ContextUsage =
+            nextSize !== undefined
+              ? { used: this.contextUsage.used, size: nextSize }
+              : { used: this.contextUsage.used }
+          this.contextUsage = nextUsage
+          this.onContextUsage?.(nextUsage)
         }
         return undefined
+      }
       case "compaction_update":
       case "compaction_summary_chunk":
       case "session_info_update":
@@ -1643,7 +1691,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         first?.type === "text" &&
         typeof first.text === "string" &&
         /^\/compact(?:\s|$)/i.test(first.text),
-      this.contextTokens,
+      this.contextUsage?.used,
     )
     try {
       const promptPromise = this.session.prompt(hydratedBlocks as never)
@@ -1718,6 +1766,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     return {
       stopReason,
       ...(compacted ? { compaction: compacted } : {}),
+      ...(this.contextUsage ? { contextUsage: this.contextUsage } : {}),
       turnId: opts.turnId,
       text: this.drainText(),
       ...(tokenUsage !== undefined ? { tokenUsage } : {}),

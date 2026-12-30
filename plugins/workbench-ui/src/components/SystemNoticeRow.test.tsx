@@ -128,6 +128,15 @@ it.each(["en", "zh-CN"] as const)(
         summary: "Keep the test fixtures",
       },
       { kind: "context_compacted", trigger: "auto", afterTokens: 100 },
+      ...[52700, 45300].map(
+        (afterTokens): MessageNotice => ({
+          kind: "context_compacted",
+          trigger: "manual",
+          command: "/compact",
+          beforeTokens: 45300,
+          afterTokens,
+        }),
+      ),
     ]
     stores.message.set(() =>
       notices.map((notice, i) => ({
@@ -149,6 +158,11 @@ it.each(["en", "zh-CN"] as const)(
     expect(screen.getByTestId("compaction-notice-1").textContent).toBe(
       t.contextCompactedAuto,
     )
+    for (const id of [2, 3]) {
+      expect(screen.getByTestId(`compaction-notice-${id}`).textContent).toBe(
+        t.contextCompacted,
+      )
+    }
     const button = screen.getByRole("button")
     expect(button.getAttribute("aria-expanded")).toBe("false")
     expect(row.textContent).not.toContain("Keep the test fixtures")

@@ -1,6 +1,7 @@
 import type {
   AcpCapabilities,
   AcpPermissionOption,
+  ContextUsage,
   PermissionPolicy,
   PromptBlock,
   Turn,
@@ -67,6 +68,7 @@ export interface PromptResult {
   turnId?: string
   text: string
   tokenUsage?: Turn["tokenUsage"]
+  contextUsage?: ContextUsage
   durationMs: number
   compaction?: {
     compacted: boolean

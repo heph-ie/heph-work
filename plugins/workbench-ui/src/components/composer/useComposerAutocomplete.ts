@@ -8,8 +8,8 @@ import { useApp } from "../../app-context.js"
 import { useStore, useUiSlots } from "../../hooks.js"
 import { engineLabel } from "../../lib/project-helpers.js"
 import { useEnginePresets } from "../../lib/useEngineIds.js"
+import type { SlashSource } from "../../primitives/SlashCommandPill.js"
 import { RpcCallError } from "../../rpc-client.js"
-
 import type { AcpCommandInfo } from "./useComposerSessionMeta.js"
 
 interface AgentMention {
@@ -53,7 +53,7 @@ export function mentionSection(candidate: MentionCandidate) {
 }
 
 export interface SlashCandidate extends AcpCommandInfo {
-  source: "agent" | "skill" | "mcp" | "workbench" | "plugin"
+  source: SlashSource | "workbench"
   group: string
 }
 
@@ -262,9 +262,7 @@ export function useComposerAutocomplete({
     }
   }, [client, generation, workspaceId])
 
-  const slashCandidates = useMemo<SlashCandidate[]>(() => {
-    if (slashQuery === null || dismissed) return []
-    const needle = slashQuery.toLowerCase()
+  const catalog = useMemo<SlashCandidate[]>(() => {
     const candidates: SlashCandidate[] = []
     function add(
       source: SlashCandidate["source"],
@@ -273,20 +271,13 @@ export function useComposerAutocomplete({
     ) {
       for (const { name: rawName, description, inputHint } of commands) {
         const name = source === "agent" ? rawName.replace(/^\//, "") : rawName
-        if (
-          name.toLowerCase().includes(needle) ||
-          description?.toLowerCase().includes(needle)
-        ) {
-          candidates.push({ source, group, name, description, inputHint })
-        }
+        candidates.push({ source, group, name, description, inputHint })
       }
     }
-    if (before.trimStart().startsWith("/") && !/\s/.test(before.trimStart())) {
-      add("plugin", t.skills.commandsGroupLabel, [
-        ...clientCommands.values(),
-        ...pluginCommands.filter(({ name }) => !clientCommands.has(name)),
-      ])
-    }
+    add("plugin", t.skills.commandsGroupLabel, [
+      ...clientCommands.values(),
+      ...pluginCommands.filter(({ name }) => !clientCommands.has(name)),
+    ])
     add("agent", t.slashGroupAgent, availableCommands ?? [])
     add("skill", t.skills.groupLabel, installedSkills)
     add(
@@ -302,16 +293,43 @@ export function useComposerAutocomplete({
     ])
     return candidates
   }, [
-    slashQuery,
-    before,
     pluginCommands,
     clientCommands,
-    dismissed,
     availableCommands,
     installedSkills,
     mcpServers,
     t,
   ])
+
+  // Share discovery with the stream, including manually typed commands.
+  useEffect(() => {
+    const sources = new Map<string, SlashSource>()
+    for (const { name, source } of catalog) {
+      const key = name.toLowerCase()
+      if (source !== "workbench" && !sources.has(key)) sources.set(key, source)
+    }
+    stores.slashCatalogs.set((prev) => new Map(prev).set(threadId, sources))
+    return () =>
+      stores.slashCatalogs.set((prev) => {
+        if (prev.get(threadId) !== sources) return prev
+        const next = new Map(prev)
+        next.delete(threadId)
+        return next
+      })
+  }, [catalog, stores, threadId])
+
+  const slashCandidates = useMemo(() => {
+    if (slashQuery === null || dismissed) return []
+    const needle = slashQuery.toLowerCase()
+    const leading =
+      before.trimStart().startsWith("/") && !/\s/.test(before.trimStart())
+    return catalog.filter(
+      ({ source, name, description }) =>
+        (source !== "plugin" || leading) &&
+        (name.toLowerCase().includes(needle) ||
+          description?.toLowerCase().includes(needle)),
+    )
+  }, [before, catalog, dismissed, slashQuery])
 
   function handleCompletionKey(
     event: KeyboardEvent,

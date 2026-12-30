@@ -249,6 +249,7 @@ it("upgrades a populated v13 database copy and retains human delegation through 
        ALTER TABLE turns DROP COLUMN compaction_cursor;
        DROP INDEX idx_outbox_retention;
        ALTER TABLE outbox_effects DROP COLUMN settled_at;
+       ALTER TABLE member_sessions DROP COLUMN context_usage;
        PRAGMA user_version=13`,
     )
     store.db.prepare("VACUUM INTO ?").run(path)

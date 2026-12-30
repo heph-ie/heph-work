@@ -66,6 +66,22 @@ function ContextNotice({
   )
 }
 
+export function CompactingContextRow() {
+  const { t } = useApp()
+  return (
+    <ContextNotice testId="compaction-progress">
+      <Minimize2
+        aria-hidden
+        className="shrink-0 motion-safe:animate-pulse"
+        size={14}
+      />
+      <span aria-live="polite" className="truncate">
+        {t.contextCompacting}
+      </span>
+    </ContextNotice>
+  )
+}
+
 function HandoffNotice({
   messageId,
   threadId,
@@ -143,11 +159,14 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
             ? t.contextCompactedAuto
             : t.contextCompacted}
         </span>
-        {beforeTokens !== undefined && afterTokens !== undefined && (
-          <span className={`${chip} font-mono`}>
-            {compactTokenCount(beforeTokens)} → {compactTokenCount(afterTokens)}
-          </span>
-        )}
+        {beforeTokens !== undefined &&
+          afterTokens !== undefined &&
+          afterTokens < beforeTokens && (
+            <span className={`${chip} font-mono`}>
+              {compactTokenCount(beforeTokens)} →{" "}
+              {compactTokenCount(afterTokens)}
+            </span>
+          )}
       </ContextNotice>
     )
   }

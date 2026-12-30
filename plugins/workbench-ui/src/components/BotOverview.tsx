@@ -11,6 +11,7 @@ import { CircleDot, Clock, ListTodo, Pencil } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
 import { isLive, rosterRows } from "../lib/delegation-roster.js"
 import { accessLevelLabel } from "../lib/permissions.js"
 import { upsertEntity } from "../lib/project-helpers.js"
@@ -26,7 +27,14 @@ import { RosterRow } from "./DelegationRoster.js"
 import { MemorySection } from "./MemorySection.js"
 import { overviewLink, Section } from "./OverviewSection.js"
 
-function BotSummary({ bot }: { bot: AgentProfile }) {
+function BotSummary({
+  bot,
+  threadId,
+}: {
+  bot: AgentProfile
+  threadId: string
+}) {
+  const usage = useContextUsage(threadId, bot.id)
   const { stores, t } = useApp()
   const project = useStore(stores.workspace).find(
     (ws) =>
@@ -51,7 +59,7 @@ function BotSummary({ bot }: { bot: AgentProfile }) {
   return (
     <div className="space-y-3 py-4">
       <div className="flex items-center gap-2.5">
-        <AgentAvatar {...bot} size="lg" />
+        <AgentAvatar {...bot} size="lg" contextUsage={usage} />
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold text-ink-primary">
             {bot.name}
@@ -77,6 +85,14 @@ function BotSummary({ bot }: { bot: AgentProfile }) {
         <dd className="flex items-center gap-1.5 text-ink-primary">
           {engine(bot.providerId, bot.defaultModel)}
         </dd>
+        {usage && (
+          <>
+            <dt>{t.contextLabel}</dt>
+            <dd className="tabular-nums text-ink-secondary">
+              {formatContextUsage(usage)}
+            </dd>
+          </>
+        )}
         {bot.botConfig?.codeWork === "workers" ? (
           <>
             <dt>{t.workAgent}</dt>
@@ -198,9 +214,11 @@ function Assignments({ agentId }: { agentId: string }) {
 
 export function BotOverview({
   bot,
+  threadId,
   workspaceId,
 }: {
   bot: AgentProfile
+  threadId: string
   workspaceId: string
 }) {
   const { t, stores, navigate, client } = useApp()
@@ -222,7 +240,7 @@ export function BotOverview({
   const now = useNow(rows.some(isLive))
   return (
     <div data-testid="bot-overview">
-      <BotSummary bot={bot} />
+      <BotSummary bot={bot} threadId={threadId} />
       {humanGates.length > 0 && (
         <Section title={t.needsYou} count={humanGates.length}>
           {humanGates.map((gate) => {

@@ -24,6 +24,7 @@ import {
 import { useMemo, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
 import {
   delegatedTaskStatusMeta,
   resolveRunPresentation,
@@ -253,6 +254,52 @@ function OpenActions({
   ))
 }
 
+function MemberSummary({
+  agent,
+  lead,
+  threadId,
+  turns,
+}: {
+  agent: AgentProfile
+  lead: boolean
+  threadId: string
+  turns: readonly Turn[]
+}) {
+  const { t } = useApp()
+  const usage = useContextUsage(threadId, agent.id)
+  const model =
+    turns.findLast(
+      (tr) => tr.agentProfileId === agent.id && tr.tokenUsage?.modelId,
+    )?.tokenUsage?.modelId ??
+    agent.defaultModel ??
+    agent.providerId
+  return (
+    <div className="flex items-center gap-2.5">
+      <AgentAvatar {...agent} size="sm" contextUsage={usage} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="max-w-1/3 truncate font-medium text-ink-primary">
+            {agent.name}
+          </span>
+          {lead && <span className="text-ink-muted">{t.lead}</span>}
+          <span title={model} className="ml-auto truncate">
+            {model}
+          </span>
+          <span className="shrink-0 text-ink-muted">
+            {accessLevelLabel(agent.permissionPolicy, t)}
+          </span>
+        </div>
+        {usage && (
+          <p className="tabular-nums text-ink-muted">
+            <span className="sr-only">{t.contextLabel} </span>
+            {formatContextUsage(usage)}
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function ThreadOverview({
   threadId,
   onJump,
@@ -335,7 +382,11 @@ export function ThreadOverview({
       className="min-h-0 flex-1 overflow-y-auto px-4 text-xs text-ink-secondary"
     >
       {bot ? (
-        <BotOverview bot={bot} workspaceId={thread.workspaceId} />
+        <BotOverview
+          bot={bot}
+          threadId={threadId}
+          workspaceId={thread.workspaceId}
+        />
       ) : (
         <div data-testid="overview-meta" className="space-y-2.5 py-4">
           {path && (
@@ -366,28 +417,14 @@ export function ThreadOverview({
           {members.map((id) => {
             const agent = labels.get(id)
             if (!agent) return null
-            const model =
-              turns.findLast(
-                (tr) => tr.agentProfileId === id && tr.tokenUsage?.modelId,
-              )?.tokenUsage?.modelId ??
-              agent.defaultModel ??
-              agent.providerId
             return (
-              <div key={id} className="flex items-center gap-2">
-                <AgentAvatar {...agent} size="sm" />
-                <span className="max-w-1/3 truncate font-medium text-ink-primary">
-                  {agent.name}
-                </span>
-                {id === leadId && (
-                  <span className="text-ink-muted">{t.lead}</span>
-                )}
-                <span title={model} className="ml-auto truncate">
-                  {model}
-                </span>
-                <span className="shrink-0 text-ink-muted">
-                  {accessLevelLabel(agent.permissionPolicy, t)}
-                </span>
-              </div>
+              <MemberSummary
+                key={id}
+                agent={agent}
+                lead={id === leadId}
+                threadId={threadId}
+                turns={turns}
+              />
             )
           })}
           <p className="tabular-nums text-ink-muted">

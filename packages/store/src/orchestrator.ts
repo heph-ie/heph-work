@@ -17,6 +17,7 @@ import {
   ContextHandoffDeliveryStatusSchema,
   ContextHandoffSchema,
   ContextHandoffStrategySchema,
+  ContextUsageSchema,
   type DecisionGate,
   DecisionGateSchema,
   type DelegatedQuestion,
@@ -231,6 +232,7 @@ export function mapMemberSession(row: Row): MemberSession {
     stoppedThroughSequence: Number(row.stopped_through_sequence),
     pendingForkPrefix: opt(row.pending_fork_prefix),
     needsSessionReset: Number(row.needs_session_reset) === 1,
+    contextUsage: jparse<MemberSession["contextUsage"]>(row.context_usage),
     appliedPersonaHash: opt(row.applied_persona_hash),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -646,6 +648,10 @@ const CommandSchemas = [
     lastSeenSequence: z.number().int().min(0).optional(),
     stoppedThroughSequence: z.number().int().min(0).optional(),
     pendingForkPrefix: z.string().optional(),
+  }),
+  cmd("member_session.update_context_usage", {
+    memberSessionId: z.string().min(1),
+    contextUsage: ContextUsageSchema,
   }),
   cmd("member_session.remove", { id: z.string().min(1) }),
   cmd("member_session.markPendingForkPrefix", {
@@ -2373,6 +2379,11 @@ export class Orchestrator {
           const current = mapMemberSession(existingRow as Row)
           session = MemberSessionSchema.parse({
             ...current,
+            contextUsage:
+              command.acpSessionId !== undefined &&
+              command.acpSessionId !== current.acpSessionId
+                ? undefined
+                : current.contextUsage,
             ...(command.acpSessionId !== undefined
               ? { acpSessionId: command.acpSessionId }
               : {}),
@@ -2404,7 +2415,7 @@ export class Orchestrator {
           this.sql(
             `UPDATE member_sessions
                SET acp_session_id = ?, status = ?, last_seen_sequence = ?,
-                   stopped_through_sequence = ?, pending_fork_prefix = ?,
+                   stopped_through_sequence = ?, pending_fork_prefix = ?, context_usage = ?,
                    updated_at = ?
              WHERE id = ?`,
           ).run(
@@ -2413,6 +2424,7 @@ export class Orchestrator {
             session.lastSeenSequence,
             session.stoppedThroughSequence,
             session.pendingForkPrefix ?? null,
+            jstr(session.contextUsage),
             session.updatedAt,
             session.id,
           )
@@ -2449,6 +2461,35 @@ export class Orchestrator {
           events: [
             this.event("member_session.upserted", thread.workspaceId, {
               memberSession: session,
+            }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "member_session.update_context_usage": {
+        const current = this.mustMemberSession(command.memberSessionId)
+        const { used, size } = command.contextUsage
+        if (
+          current.contextUsage?.used === used &&
+          current.contextUsage.size === size
+        )
+          return {
+            value: current,
+            events: [],
+            effects: this.effectsOf(command),
+          }
+        const thread = this.mustThread(current.threadId)
+        const updatedAt = now()
+        const contextUsage = { ...command.contextUsage, updatedAt }
+        this.sql(
+          "UPDATE member_sessions SET context_usage = ?, updated_at = ? WHERE id = ?",
+        ).run(jstr(contextUsage), updatedAt, current.id)
+        const memberSession = { ...current, contextUsage, updatedAt }
+        return {
+          value: memberSession,
+          events: [
+            this.event("member_session.upserted", thread.workspaceId, {
+              memberSession,
             }),
           ],
           effects: this.effectsOf(command),
@@ -2516,9 +2557,15 @@ export class Orchestrator {
         // Preserve any independent reset requested while the prompt was running.
         this.sql(
           `UPDATE member_sessions SET applied_persona_hash = NULL,
+             context_usage = CASE WHEN ? AND needs_session_reset THEN NULL ELSE context_usage END,
              needs_session_reset = CASE WHEN ? THEN 0 ELSE needs_session_reset END,
              updated_at = ? WHERE id = ?`,
-        ).run(Number(command.resetFulfilled), now(), current.id)
+        ).run(
+          Number(command.resetFulfilled),
+          Number(command.resetFulfilled),
+          now(),
+          current.id,
+        )
         const session = this.mustMemberSession(current.id)
         return {
           value: session,
@@ -2542,6 +2589,7 @@ export class Orchestrator {
         this.sql(
           `UPDATE member_sessions
              SET needs_session_reset = 0,
+                 context_usage = CASE WHEN needs_session_reset THEN NULL ELSE context_usage END,
                  applied_persona_hash = ?,
                  updated_at = ?
            WHERE id = ?`,

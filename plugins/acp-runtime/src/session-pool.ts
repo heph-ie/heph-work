@@ -739,6 +739,17 @@ export class SessionPool {
         spec,
         this.store,
         onMetaChange,
+        (usage) => {
+          const { threadId, agentProfileId } = opts
+          if (!threadId || !agentProfileId || !this.entries.has(handleId))
+            return
+          const member = this.store.memberSessions.getByThreadAgent(
+            threadId,
+            agentProfileId,
+          )
+          if (member?.acpSessionId === session.sessionId)
+            this.store.memberSessions.updateContextUsage(member.id, usage)
+        },
       )
       let cachedMeta: AcpSessionMeta | undefined
       if (

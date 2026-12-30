@@ -3423,6 +3423,14 @@ export class ChannelBusEngine implements CollabEnginePort {
                 personaHash,
               )
             }
+            // Fulfilling a pending reset clears the previous measurement.
+            // Retain any sample reported by the fresh session itself.
+            if (needsReset && result.contextUsage) {
+              this.store.memberSessions.updateContextUsage(
+                activeSession.id,
+                result.contextUsage,
+              )
+            }
           }),
         )
         settledTurn = this.store.turns.get(turn.id)

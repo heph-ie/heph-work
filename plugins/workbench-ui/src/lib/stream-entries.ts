@@ -12,7 +12,8 @@ export type StreamEntry = {
 } & (
   | ({ kind: "assistant"; trigger?: Message; source?: Message } & Reply)
   | { kind: "command"; message: CommandResultMessage }
-  | { kind: "human" | "notice"; message: Message }
+  | { kind: "human"; message: Message; compacted?: boolean }
+  | { kind: "notice"; message: Message }
 )
 
 // A streaming turn and its eventual message share a single semantic entry.
@@ -69,7 +70,7 @@ export function projectTimeline(
     if (
       direct?.authorType === "human" &&
       compactedRequests.has(direct.id) &&
-      turn.status === "completed" &&
+      (turn.status === "completed" || turn.status === "running") &&
       !turn.completedReply?.trim()
     ) {
       emptyCompactions.add(turn.id)
@@ -201,6 +202,7 @@ export function projectTimeline(
           ...row,
           kind: "human",
           message,
+          compacted: compactedRequests.has(message.id),
           block: { kind: "prose", speaker: "human" },
         })
       else assistant({ message, turn: turnByMessageId.get(message.id) })

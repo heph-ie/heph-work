@@ -428,6 +428,35 @@ function botHome() {
   return result
 }
 
+it.each([
+  ["overview-meta", setup],
+  ["bot-overview", botHome],
+] as const)("tracks the active thread's live context in %s", (id, create) => {
+  const { stores, show } = create()
+  stores.turn.set(() => [])
+  const session = {
+    id: "s",
+    threadId: thread.id,
+    agentProfileId: "Ada",
+    status: "idle" as const,
+    lastSeenSequence: 0,
+    stoppedThroughSequence: 0,
+    createdAt,
+    updatedAt: createdAt,
+    contextUsage: { used: 62400, size: 200000, updatedAt: createdAt },
+  }
+  stores.memberSession.set(() => [
+    { ...session, id: "other", threadId: "side" },
+  ])
+  show()
+  const panel = screen.getByTestId(id)
+  expect(panel.querySelector("[data-context-percent]")).toBeNull()
+  act(() => stores.memberSession.set((prev) => [...prev, session]))
+  expect(panel.querySelectorAll('[data-context-percent="31"]')).toHaveLength(1)
+  expect(panel.textContent).toContain("31% · 62.4k / 200k")
+  expect(panel.textContent).toContain(en.contextLabel)
+})
+
 it("shows saved skills and only a valid default project in Bot summary", () => {
   const { stores, show } = botHome()
   stores.agent.set((agents) =>

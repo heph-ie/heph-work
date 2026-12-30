@@ -337,3 +337,37 @@ it("switches an existing engine member by provider from its avatar", async () =>
   })
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
 })
+
+it("updates each team ring and the selected member's context readout independently", () => {
+  const { stores } = renderApp(
+    <ConversationTeamStack channel={channel} thread={thread} />,
+  )
+  act(() =>
+    stores.memberSession.set(() =>
+      channel.memberAgentIds.map((agentProfileId, index) => ({
+        id: agentProfileId,
+        threadId: thread.id,
+        agentProfileId,
+        status: "idle" as const,
+        lastSeenSequence: 0,
+        stoppedThroughSequence: 0,
+        createdAt,
+        updatedAt: createdAt,
+        contextUsage: {
+          used: index ? 62400 : 2000,
+          size: 200000,
+          updatedAt: createdAt,
+        },
+      })),
+    ),
+  )
+  const grace = screen.getByRole("button", { name: /Grace/ })
+  expect(grace.querySelector('[data-context-percent="31"]')).toBeTruthy()
+  expect(
+    screen
+      .getByTestId("lead-switcher")
+      .querySelector('[data-context-percent="1"]'),
+  ).toBeTruthy()
+  fireEvent.click(grace)
+  expect(screen.getByRole("menu").textContent).toContain("31% · 62.4k / 200k")
+})

@@ -48,6 +48,7 @@ import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { type StreamCommands, useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
+import type { SlashSource } from "../primitives/SlashCommandPill.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { type MessageCard, readIndexedGroup } from "../stores.js"
 import { DelegationRoster, useDelegationRosters } from "./DelegationRoster.js"
@@ -61,6 +62,7 @@ import {
 } from "./MessageActions.js"
 import { SlotMount } from "./SlotMount.js"
 import {
+  CompactingContextRow,
   compactTokenCount,
   noticeClass,
   SystemNoticeRow,
@@ -509,6 +511,20 @@ const AssistantRow = memo(function AssistantRow({
     running &&
     !segments.length &&
     !turnEvents.some((e) => e.kind === "tool_call" || e.kind === "tool_result")
+  if (
+    initial &&
+    !message &&
+    turn?.status === "running" &&
+    !turn.artifactIds?.length &&
+    !gates.length &&
+    !isSubagent &&
+    trigger?.authorType === "human" &&
+    !trigger.artifactIds?.length &&
+    !trigger.attachments?.length &&
+    !trigger.delegationTargets?.length &&
+    /^\s*\/compact(?:\s|$)/i.test(trigger.body)
+  )
+    return <CompactingContextRow />
   // Providers can request permission without emitting a tool call.
   const needsReceipts =
     turn &&
@@ -751,6 +767,8 @@ const AssistantRow = memo(function AssistantRow({
 })
 
 const HumanMessageRow = memo(function HumanMessageRow({
+  slashName,
+  slashSource,
   workspaceId,
   channelId,
   markdownOptions,
@@ -762,7 +780,8 @@ const HumanMessageRow = memo(function HumanMessageRow({
   channelId?: string
   markdownOptions: MarkdownOptions
   artifacts: readonly ArtifactRef[]
-
+  slashName?: string
+  slashSource?: SlashSource
   message: Message
   agents: readonly AgentProfile[]
 }) {
@@ -783,6 +802,10 @@ const HumanMessageRow = memo(function HumanMessageRow({
   const seen = new Set<string>()
   const renderedBody = renderMarkdown(message.body, agents, message.id, {
     ...markdownOptions,
+    slashCommand:
+      slashSource && slashName
+        ? { name: slashName, source: slashSource }
+        : undefined,
     delegationTargets: message.delegationTargets,
     onLocalImage: (path) => seen.add(path),
   })
@@ -882,6 +905,7 @@ export function TurnStream({
   const { stores, t, streamWidth, setStreamWidth, ui, client } = useApp()
   const renderers = useUiSlots(ui, "messageRenderer")
   const commands = useStore(stores.commandResult)
+  const slashSources = useStore(stores.slashCatalogs).get(threadId)
   const storedGates = useStore(stores.gate)
   const gates = suppliedGates ?? storedGates
   const workspaces = useStore(stores.workspace)
@@ -1143,9 +1167,18 @@ export function TurnStream({
           </div>
         )
       }
-      case "human":
+      case "human": {
+        const name = /^\/([^\s/]+)(?=\s|$)/.exec(entry.message.body)?.[1]
         return (
           <HumanMessageRow
+            slashName={name}
+            slashSource={
+              name
+                ? entry.compacted
+                  ? "agent"
+                  : slashSources?.get(name.toLowerCase())
+                : undefined
+            }
             message={entry.message}
             agents={agents}
             artifacts={artifacts}
@@ -1154,6 +1187,7 @@ export function TurnStream({
             channelId={channelId}
           />
         )
+      }
       case "assistant": {
         const { turn, source, message } = entry
         const events = turn

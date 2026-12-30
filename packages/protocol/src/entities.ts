@@ -281,6 +281,12 @@ export const ThreadSchema = z.object({
 })
 export type Thread = z.infer<typeof ThreadSchema>
 
+export const ContextUsageSchema = z.object({
+  used: z.number().int().nonnegative(),
+  size: z.number().int().positive().optional(),
+})
+export type ContextUsage = z.infer<typeof ContextUsageSchema>
+
 export const MemberSessionSchema = z.object({
   id: z.string().min(1),
   threadId: z.string().min(1),
@@ -291,6 +297,7 @@ export const MemberSessionSchema = z.object({
   stoppedThroughSequence: z.number().int().min(0).default(0),
   pendingForkPrefix: z.string().optional(),
   needsSessionReset: z.boolean().optional(),
+  contextUsage: ContextUsageSchema.extend({ updatedAt: z.string() }).optional(),
   appliedPersonaHash: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),

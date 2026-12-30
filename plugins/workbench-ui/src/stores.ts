@@ -25,6 +25,7 @@ import type { Locale } from "./i18n/index.js"
 import { providerForEvent } from "./lib/provider-subagents.js"
 import { removeThreadAnchors } from "./lib/stream-anchors.js"
 import { indexActivity } from "./lib/thread-activity.js"
+import type { SlashSource } from "./primitives/SlashCommandPill.js"
 import { createTurnHistory } from "./turn-history.js"
 
 export type WorkbenchEvent =
@@ -240,6 +241,8 @@ export function removeById<T extends { id: string }>(
   return Object.freeze(list.toSpliced(index, 1))
 }
 
+type SlashCatalogs = ReadonlyMap<string, ReadonlyMap<string, SlashSource>>
+
 /**
  * Event-driven projections of the daemon's canonical graph. Entities
  * hydrate from `DaemonEventEnvelope`s (snapshots are embedded in event
@@ -277,6 +280,7 @@ export interface WorkbenchStores {
   providerEventsByThreadId: TimelineIndex<TurnEvent>
   /** Explicit segment choices survive row windowing and inspector switches. */
   workLogDisclosure: Map<string, boolean>
+  slashCatalogs: Store<SlashCatalogs>
   commandResult: Store<readonly CommandResultMessage[]>
   message: Store<readonly Message[]>
   turn: Store<readonly Turn[]>
@@ -314,6 +318,7 @@ export function createWorkbenchStores(): WorkbenchStores {
   const thread = createStore<readonly Thread[]>(EMPTY_ENTITIES)
   const memberSession = createStore<readonly MemberSession[]>(EMPTY_ENTITIES)
   const contextHandoff = createStore<readonly ContextHandoff[]>(EMPTY_ENTITIES)
+  const slashCatalogs = createStore<SlashCatalogs>(new Map())
   const commandResult =
     createStore<readonly CommandResultMessage[]>(EMPTY_ENTITIES)
   const message = createStore<readonly Message[]>(EMPTY_ENTITIES)
@@ -756,6 +761,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     thread.set(() => EMPTY_ENTITIES)
     memberSession.set(() => EMPTY_ENTITIES)
     contextHandoff.set(() => EMPTY_ENTITIES)
+    slashCatalogs.set(() => new Map())
     commandResult.set(() => EMPTY_ENTITIES)
     message.set(() => EMPTY_ENTITIES)
     turn.set(() => EMPTY_ENTITIES)
@@ -795,6 +801,7 @@ export function createWorkbenchStores(): WorkbenchStores {
     overviewEventsByTurnId,
     providerEventsByThreadId,
     workLogDisclosure,
+    slashCatalogs,
     commandResult,
     message,
     turn,

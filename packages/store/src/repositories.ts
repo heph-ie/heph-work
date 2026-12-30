@@ -5,6 +5,7 @@ import type {
   ArtifactRef,
   Channel,
   ContextHandoff,
+  ContextUsage,
   DecisionGate,
   DelegatedQuestion,
   DelegatedTask,
@@ -631,6 +632,17 @@ export class MemberSessionsRepo {
     return this.store.orchestrator.dispatch<MemberSession>({
       type: "member_session.upsert",
       ...input,
+    }).value
+  }
+
+  updateContextUsage(
+    memberSessionId: string,
+    contextUsage: ContextUsage,
+  ): MemberSession {
+    return this.store.orchestrator.dispatch<MemberSession>({
+      type: "member_session.update_context_usage",
+      memberSessionId,
+      contextUsage,
     }).value
   }
 

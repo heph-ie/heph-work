@@ -841,7 +841,11 @@ it("hides only silent manual compaction and leaves the next reply with its own t
     },
   ])
   show()
-  expect(screen.getByTestId("human-msg-m1").textContent).toContain("/compact")
+  expect(
+    screen
+      .getByTestId("human-msg-m1")
+      .querySelector('[data-slash-command="compact"]')?.textContent,
+  ).toBe("/compact")
   expect(screen.getByTestId("compaction-notice-m2").textContent).toContain(
     "Context compacted",
   )
@@ -894,4 +898,92 @@ it("preserves a provider reply to /compact and an unrelated empty turn", () => {
     "Retained tests",
   )
   expect(screen.getByTestId("turn-other")).toBeTruthy()
+})
+
+it("replaces running /compact progress with the manual notice without a ghost reply", () => {
+  const { stores, show } = setup("dm")
+  stores.message.set(() => [message(1, "human", "/compact keep tests")])
+  stores.turn.set(() => [{ ...turn, status: "running" }])
+  show()
+  expect(screen.getByTestId("human-msg-m1").textContent).toContain("/compact")
+  expect(screen.getByTestId("compaction-progress").textContent).toBe(
+    "Compacting context…",
+  )
+  expect(screen.queryByTestId("turn-turn")).toBeNull()
+  act(() =>
+    stores.message.set((prev) => [
+      ...prev,
+      {
+        ...message(2, "system", ""),
+        rootRequestId: "m1",
+        notice: {
+          kind: "context_compacted",
+          trigger: "manual",
+          command: "/compact",
+        },
+      },
+    ]),
+  )
+  expect(screen.queryByTestId("compaction-progress")).toBeNull()
+  expect(screen.getByTestId("compaction-notice-m2")).toBeTruthy()
+  act(() => stores.turn.set(() => [{ ...turn, completedReply: "" }]))
+  expect(screen.queryByTestId("turn-turn")).toBeNull()
+  expect(screen.getByTestId("compaction-notice-m2")).toBeTruthy()
+})
+
+it("styles advertised leading commands and copies the raw prompt", async () => {
+  const { stores, show, call } = setup()
+  const body = "/compact **retain** @Ada"
+  call.mockImplementation(async (method) => {
+    if (method === "acp.getSessionMeta")
+      return {
+        availableCommands: ["/compact", "Users", "etc"].map((name) => ({
+          name,
+        })),
+      }
+    if (method === "skills.list") return [{ name: "review" }]
+    if (method === "mcp.list") return [{ id: "docs" }]
+    return []
+  })
+  stores.message.set(() =>
+    [
+      body,
+      "/review",
+      "/mcp:docs",
+      "/Users/foo/bar",
+      "/etc/hosts",
+      "See /compact",
+      "/unknown",
+      "/compact/foo",
+    ].map((text, index) => message(index + 1, "human", text)),
+  )
+  const copy = vi.fn()
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: copy },
+    configurable: true,
+  })
+  try {
+    const { container } = show(true)
+    await screen.findByText("/compact", { selector: "[data-slash-command]" })
+    const pills = container.querySelectorAll("[data-slash-command]")
+    expect(Array.from(pills, (p) => p.textContent)).toEqual([
+      "/compact",
+      "/review",
+      "/mcp:docs",
+    ])
+    expect(pills[0].classList.contains("bg-accent-soft")).toBe(true)
+    expect(pills[1].classList.contains("bg-status-warn")).toBe(true)
+    expect(pills[2].classList.contains("bg-status-done")).toBe(true)
+    expect(pills[2].querySelector("svg")).toBeTruthy()
+    const row = screen.getByTestId("human-msg-m1")
+    expect(row.textContent).toContain("/compact retain Ada")
+    await act(async () =>
+      fireEvent.click(within(row).getByRole("button", { name: "Copy" })),
+    )
+    expect(copy).toHaveBeenCalledWith(body)
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original)
+    else Reflect.deleteProperty(navigator, "clipboard")
+  }
 })

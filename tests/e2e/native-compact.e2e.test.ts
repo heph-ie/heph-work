@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { expect, test } from "./fixtures/wave8.js"
+import { controlled, expect, test } from "./fixtures/wave8.js"
 
 test("native /compact stays silent and restores persona on the same live ACP session", async ({
   page,
@@ -29,6 +29,12 @@ test("native /compact stays silent and restores persona on the same live ACP ses
   await send.click()
   await expect(replies).toHaveCount(2)
 
+  const ring = page
+    .getByTestId(/^(conversation-team-stack|bot-home-header)$/)
+    .locator("[data-context-percent]")
+  await expect(ring).toBeVisible()
+  await expect(ring).toHaveAttribute("data-context-percent", "42")
+
   await input.fill("/com")
   const command = page.getByTestId("slash-menu").getByRole("option", {
     name: /\/compact/,
@@ -40,12 +46,14 @@ test("native /compact stays silent and restores persona on the same live ACP ses
   const notice = page.getByTestId(/^compaction-notice-/)
   await expect(notice).toContainText("Context compacted")
   await expect(notice).toContainText("42.1k → 11.4k")
-  await expect(
-    page
-      .getByTestId(/^human-msg-/)
-      .last()
-      .getByText("/compact", { exact: true }),
-  ).toBeVisible()
+  const pill = page
+    .getByTestId(/^human-msg-/)
+    .last()
+    .locator('[data-slash-command="compact"]')
+  await expect(pill).toBeVisible()
+  await expect(pill).toHaveText("/compact")
+  await expect(pill).toHaveClass(/bg-accent-soft/)
+  await expect(ring).toHaveAttribute("data-context-percent", "11")
   const turns = await daemon.rpc<{ id: string; status: string }[]>(
     "turn.listByThread",
     { threadId: seed.dmThreadIds.claude },
@@ -83,4 +91,33 @@ test("native /compact stays silent and restores persona on the same live ACP ses
     "Heph Work owns persistent workspace orchestration",
   )
   expect(next.prompt[0].text).toContain("Resume review")
+})
+
+test("context usage updates during a live turn and survives reload", async ({
+  page,
+  root,
+  boot,
+}) => {
+  const stream = controlled(root)
+  const { seed } = await boot({ presets: { "claude-code": stream.preset } })
+  const channel = page.getByTestId(`nav-channel-${seed.dmChannelIds.claude}`)
+  await channel.click()
+  await page.getByTestId("composer-input").fill("Review the changes")
+  await page.getByTestId("composer-send").click()
+  await expect(page.getByText("working", { exact: true })).toBeVisible()
+  const ring = page
+    .getByTestId(/^(conversation-team-stack|bot-home-header)$/)
+    .locator("[data-context-percent]")
+  for (const percent of [31, 72]) {
+    stream.update({
+      sessionUpdate: "usage_update",
+      used: percent * 2000,
+      size: 200000,
+    })
+    await expect(ring).toHaveAttribute("data-context-percent", String(percent))
+  }
+  stream.finish()
+  await page.reload()
+  await channel.click()
+  await expect(ring).toHaveAttribute("data-context-percent", "72")
 })

@@ -29,6 +29,7 @@ const stores = {
   delegatedTask: [],
   turnHistory: { observe: vi.fn() },
   overviewEventsByTurnId: new Map(),
+  slashCatalogs: new Map(),
   providerEventsByThreadId: createStore(new Map()),
   message: [] as unknown[],
   turn: [] as unknown[],

@@ -42,7 +42,7 @@ import { Button } from "../primitives/Button.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
 import type { SubagentInspector } from "../routes.js"
 import { ChatComposer } from "./ChatComposer.js"
-import { RosterRow } from "./DelegationRoster.js"
+import { RosterRow, SubagentAvatar } from "./DelegationRoster.js"
 import { PendingApprovalDock } from "./PendingApprovalDock.js"
 import { StreamViewport } from "./StreamViewport.js"
 import { TurnStream } from "./TurnStream.js"
@@ -168,7 +168,14 @@ function ParentDrawer(props: SubagentDrawerProps) {
           </span>
         </span>
       ),
-      icon: run.agent ? <AgentAvatar {...run.agent} size="xs" /> : null,
+      icon: run.agent ? (
+        <SubagentAvatar
+          {...run.agent}
+          tab
+          threadId={task?.childThreadId}
+          agentProfileId={run.agent.id}
+        />
+      ) : null,
       suffix: tone ? (
         <span
           title={badge?.label ?? row.label}
@@ -406,7 +413,13 @@ function ManagedSubagent({
     <>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-3.5 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          {agent && <AgentAvatar {...agent} size="sm" />}
+          {agent && (
+            <SubagentAvatar
+              {...agent}
+              threadId={childThreadId}
+              agentProfileId={agent.id}
+            />
+          )}
           <div className="min-w-0 flex-1">
             <div
               className="flex min-w-0 flex-wrap items-center gap-1.5"

@@ -163,3 +163,42 @@ it.each(["archive", "delete"])(
     }
   },
 )
+
+it("shows usage for the active chat on hover without blurring the composer", async () => {
+  const { nav, stores } = setup()
+  const client = new DaemonRpcClient({
+    endpoint: { url: "https://example.test", token: "test" },
+  })
+  stores.memberSession.set(() =>
+    [home, side].map(({ id }, index) => ({
+      id,
+      agentProfileId: bot.id,
+      threadId: id,
+      status: "idle" as const,
+      lastSeenSequence: 0,
+      stoppedThroughSequence: 0,
+      createdAt,
+      updatedAt: createdAt,
+      contextUsage: {
+        used: index ? 62400 : 2000,
+        size: 200000,
+        updatedAt: createdAt,
+      },
+    })),
+  )
+  render(
+    <AppProvider client={client} nav={nav} stores={stores} initialLocale="en">
+      <BotHomeHeader bot={bot} threads={result.threads} threadId={side.id} />
+      <textarea />
+    </AppProvider>,
+  )
+  const composer = screen.getByRole("textbox")
+  composer.focus()
+  const trigger = screen.getByRole("button", { name: "Context" })
+  fireEvent.mouseEnter(trigger)
+  expect((await screen.findByRole("tooltip")).textContent).toContain(
+    "31% · 62.4k / 200k",
+  )
+  expect(document.activeElement).toBe(composer)
+  expect(fireEvent.mouseDown(trigger)).toBe(false)
+})

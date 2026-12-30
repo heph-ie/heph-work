@@ -6,6 +6,7 @@ import type {
 } from "@heph/protocol"
 import { memo, useMemo } from "react"
 import { useOptionalApp } from "../app-context.js"
+import type { ContextUsageInfo } from "../lib/context-usage.js"
 import { AgentIcon } from "./AgentIcon.js"
 
 export const MORANDI_AVATAR_TONES: readonly MorandiAvatarTone[] = [
@@ -90,7 +91,60 @@ export interface AgentAvatarProps {
   size?: AgentAvatarSize
   /** Cutout ring color matching the surrounding container background. */
   ringBg?: string
+  contextUsage?: ContextUsageInfo
   className?: string
+}
+
+const ringColors = {
+  normal: "var(--status-run-dot)",
+  warn: "var(--status-warn-dot)",
+  critical: "var(--status-fail-dot)",
+}
+
+function ContextRing({
+  size,
+  usage,
+}: {
+  size: AgentAvatarSize
+  usage?: ContextUsageInfo
+}) {
+  if (size === "xs" || !usage || usage.used <= 0 || usage.size <= 0) return null
+  // The centerline is 3px beyond the avatar, leaving 2px inside the stroke.
+  const diameter = SIZE_SPECS[size].px + 8
+  const center = diameter / 2
+  const radius = center - 1
+  const length = 2 * Math.PI * radius
+  return (
+    <svg
+      aria-hidden="true"
+      className="pointer-events-none absolute"
+      style={{ inset: -4 }}
+      data-context-percent={usage.percent}
+      width={diameter}
+      height={diameter}
+      fill="none"
+      strokeWidth={2}
+    >
+      <circle
+        cx={center}
+        cy={center}
+        r={radius}
+        stroke="var(--border-hairline)"
+        strokeOpacity={0.5}
+      />
+      <circle
+        className="transition-[stroke-dashoffset] duration-300 motion-reduce:transition-none"
+        cx={center}
+        cy={center}
+        r={radius}
+        transform={`rotate(-90 ${center} ${center})`}
+        stroke={ringColors[usage.tone]}
+        strokeLinecap="round"
+        strokeDasharray={length}
+        strokeDashoffset={length * (1 - usage.ratio)}
+      />
+    </svg>
+  )
 }
 
 export const AgentAvatar = memo(function AgentAvatar(props: AgentAvatarProps) {
@@ -100,7 +154,7 @@ export const AgentAvatar = memo(function AgentAvatar(props: AgentAvatarProps) {
   const { px } = SIZE_SPECS[size]
   return (
     <span
-      className={`inline-flex shrink-0 select-none items-center justify-center rounded-full bg-subtle ${className}`}
+      className={`relative inline-flex shrink-0 select-none items-center justify-center rounded-full bg-subtle ${className}`}
       data-avatar-kind="engine"
       data-size={size}
       data-testid="agent-avatar"
@@ -110,6 +164,7 @@ export const AgentAvatar = memo(function AgentAvatar(props: AgentAvatarProps) {
         boxShadow: "0 0 0 0.5px var(--border-hairline)",
       }}
     >
+      <ContextRing size={size} usage={props.contextUsage} />
       <AgentIcon
         agentId={providerId}
         label={name}
@@ -127,6 +182,7 @@ export const AgentAvatar = memo(function AgentAvatar(props: AgentAvatarProps) {
 function RoleAvatar({
   avatar,
   uploadedAvatarUrl,
+  contextUsage,
   providerId,
   name,
   size = "md",
@@ -175,6 +231,7 @@ function RoleAvatar({
           src={src}
         />
       </span>
+      <ContextRing size={size} usage={contextUsage} />
       {size !== "xs" ? (
         <span
           className="absolute flex items-center justify-center overflow-hidden rounded-full"

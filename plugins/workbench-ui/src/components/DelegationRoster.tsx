@@ -1,4 +1,5 @@
 import type { DelegatedTask, ProviderSubagent, Worktree } from "@heph/protocol"
+import { Tooltip } from "@heph/ui"
 import {
   ChevronDown,
   FileDiff,
@@ -11,6 +12,7 @@ import {
 import { useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
 import {
   type ChildWorktreeCardData,
   isLive,
@@ -33,7 +35,10 @@ import { useTurnHistory } from "../lib/useProviderSubagents.js"
 import { useStopExecution } from "../lib/useStopExecution.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
-import { AgentAvatar } from "../primitives/AgentAvatar.js"
+import {
+  AgentAvatar,
+  type AgentAvatarProps,
+} from "../primitives/AgentAvatar.js"
 import { Button } from "../primitives/Button.js"
 import { StatusBadge } from "../primitives/StatusBadge.js"
 
@@ -176,6 +181,31 @@ export function DelegationRoster({
         </button>
       )}
     </div>
+  )
+}
+
+export function SubagentAvatar({
+  threadId,
+  agentProfileId,
+  tab,
+  ...avatar
+}: AgentAvatarProps & {
+  threadId?: string
+  agentProfileId?: string
+  tab?: boolean
+}) {
+  const { t } = useApp()
+  const usage = useContextUsage(threadId, agentProfileId)
+  if (!usage) return <AgentAvatar {...avatar} size={tab ? "xs" : "sm"} />
+  return (
+    <Tooltip content={`${t.contextLabel} · ${formatContextUsage(usage)}`}>
+      <span
+        title=""
+        className={`relative z-10 inline-flex ${tab ? "mr-0.5" : ""}`}
+      >
+        <AgentAvatar {...avatar} size="sm" contextUsage={usage} />
+      </span>
+    </Tooltip>
   )
 }
 
@@ -341,26 +371,34 @@ export function RosterRow({
       className="relative min-w-0 border-b-[0.5px] border-hairline px-3 py-1.5 text-[12.5px] last:border-b-0 hover:bg-subtle @max-[340px]:px-2"
     >
       <div className="flex min-w-0 items-center gap-1.5 @max-[340px]:gap-1">
-        {agent ? (
-          <AgentAvatar {...agent} size="sm" />
-        ) : card ? (
-          <AgentAvatar
-            kind={card.agentKind}
-            name={name}
-            avatar={card.avatar}
-            providerId={card.agentId}
-            size="sm"
-          />
-        ) : null}
         <button
           type="button"
           onClick={inspect}
           disabled={!!card && !channelId}
           data-testid={overview ? "subagent-list-row" : undefined}
-          className="min-w-0 flex-1 cursor-pointer truncate text-left font-medium text-ink-primary after:absolute after:inset-0 disabled:cursor-default"
+          aria-label={title}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left font-medium text-ink-primary after:absolute after:inset-0 disabled:cursor-default"
           title={title}
         >
-          {title}
+          {agent ? (
+            <SubagentAvatar
+              {...agent}
+              threadId={threadId}
+              agentProfileId={agent.id}
+            />
+          ) : card ? (
+            <SubagentAvatar
+              threadId={threadId}
+              agentProfileId={
+                turn?.agentProfileId ?? thread?.activeAgentProfileId
+              }
+              kind={card.agentKind}
+              name={name}
+              avatar={card.avatar}
+              providerId={card.agentId}
+            />
+          ) : null}
+          <span className="truncate">{title}</span>
         </button>
         <span
           role="img"

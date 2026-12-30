@@ -10,11 +10,16 @@ import { ChevronDown, FileText } from "lucide-react"
 import { type ReactNode, useState } from "react"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
+import {
+  SlashCommandPill,
+  type SlashSource,
+} from "../primitives/SlashCommandPill.js"
 import { dispatchOpenWorkspaceFile } from "./ui-events.js"
 
 export { type MarkdownLabels, stripMarkdown } from "@heph/ui"
 
 export interface MarkdownOptions extends MarkdownLabels {
+  slashCommand?: { name: string; source: SlashSource }
   delegationTargets?: readonly ExplicitDelegationTarget[]
   labels?: MarkdownLabels
   basePath?: string
@@ -193,6 +198,10 @@ export function renderMarkdown(
   return render(
     text,
     {
+      leadingToken: options.slashCommand && {
+        text: `/${options.slashCommand.name}`,
+        node: <SlashCommandPill {...options.slashCommand} />,
+      },
       labels: options.labels ?? options,
       resolveFile: workspaceLink,
       onOpenFile: dispatchOpenWorkspaceFile,

@@ -10,6 +10,7 @@ export interface MarkdownRendererOptions {
   resolveFile: (url: string) => string | null
   onOpenFile: (path: string, line?: number) => void
   renderImage: (url: string, alt: string, key: string) => ReactNode
+  leadingToken?: { text: string; node: ReactNode }
   mentionTokens?: readonly string[]
   renderMention?: (name: string, key: string) => ReactNode
   renderQuote?: (lines: string[], key: string) => ReactNode
@@ -618,6 +619,12 @@ export function renderMarkdown(
     }
 
     // Paragraph (consecutive non-special lines)
+    const token =
+      i === 0 &&
+      options.leadingToken &&
+      text.startsWith(options.leadingToken.text)
+        ? options.leadingToken
+        : undefined
     const paraLines: string[] = []
     while (i < lines.length) {
       const cur = lines[i]
@@ -642,7 +649,11 @@ export function renderMarkdown(
         className="whitespace-pre-wrap break-words text-[14px] leading-[1.62]"
         key={`${keyPrefix}-p-${blockIdx}`}
       >
-        {inline(paraLines.join("\n"), `${keyPrefix}-pi-${blockIdx}`)}
+        {token?.node}
+        {inline(
+          paraLines.join("\n").slice(token?.text.length ?? 0),
+          `${keyPrefix}-pi-${blockIdx}`,
+        )}
       </div>,
     )
     blockIdx += 1

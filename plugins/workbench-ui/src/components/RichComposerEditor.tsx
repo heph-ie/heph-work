@@ -12,7 +12,7 @@ import {
   useEditor,
 } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
-import { FileText, Plug } from "lucide-react"
+import { FileText } from "lucide-react"
 import {
   type Ref,
   useEffect,
@@ -23,10 +23,14 @@ import {
 import { isImeCompositionKey } from "../lib/ime.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
+import {
+  SlashCommandPill,
+  type SlashSource,
+} from "../primitives/SlashCommandPill.js"
 
 export interface ChipAttrs {
   kind: "agent" | "engine" | "file" | "command"
-  source?: "agent" | "skill" | "mcp" | "plugin"
+  source?: SlashSource
   id: string
   label: string
   token: string
@@ -48,19 +52,7 @@ function Chip({ node, selected }: NodeViewProps) {
       style={{ outline: selected ? "1px solid var(--accent-bg)" : undefined }}
     >
       {kind === "command" ? (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-px font-mono text-[12px] font-medium shadow-hairline ${source === "skill" ? "bg-status-warn text-status-warn-fg" : source === "mcp" ? "bg-status-done text-status-done-fg" : "bg-accent-soft text-accent-text"}`}
-        >
-          {source === "mcp" && (
-            <Plug
-              aria-hidden
-              className="shrink-0"
-              size={12}
-              strokeWidth={1.75}
-            />
-          )}
-          /{label}
-        </span>
+        <SlashCommandPill name={label} source={source} />
       ) : kind === "agent" || kind === "engine" ? (
         <span className="inline-flex items-center gap-1 rounded-[5px] bg-accent-soft px-1.5 py-[1px] text-[13px] font-medium text-accent-text shadow-hairline">
           {kind === "agent" ? (

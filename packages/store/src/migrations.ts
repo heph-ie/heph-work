@@ -918,6 +918,10 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    // v21. Latest ACP context window measurement for each member.
+    sql: "ALTER TABLE member_sessions ADD COLUMN context_usage TEXT;",
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

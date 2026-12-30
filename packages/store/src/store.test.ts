@@ -496,6 +496,61 @@ describe("@heph/store", () => {
     expect(() => store.turns.claimHandoff("turn_missing")).toThrow(/not found/i)
   })
 
+  it("migrates, deduplicates and resets per-member ACP context usage", () => {
+    const { store, ws, ch, ag } = setup()
+    const thread = store.threads.create({
+      channelId: ch.id,
+      workspaceId: ws.id,
+    })
+    const key = { threadId: thread.id, agentProfileId: ag.id }
+    const session = store.memberSessions.upsert({
+      ...key,
+      acpSessionId: "first",
+    })
+    store.db.exec(
+      "ALTER TABLE member_sessions DROP COLUMN context_usage; PRAGMA user_version = 20;",
+    )
+    runMigrations(store.db)
+    expect(store.memberSessions.get(session.id)?.contextUsage).toBeUndefined()
+    const events: StoreDomainEvent[] = []
+    store.events.subscribe((event) => events.push(event))
+    const usage = { used: 62400, size: 200000 }
+    const updated = store.memberSessions.updateContextUsage(session.id, usage)
+    expect(updated.contextUsage).toEqual({
+      ...usage,
+      updatedAt: expect.any(String),
+    })
+    expect(store.memberSessions.get(session.id)).toEqual(updated)
+    expect(store.memberSessions.updateContextUsage(session.id, usage)).toEqual(
+      updated,
+    )
+    expect(events).toMatchObject([
+      { type: "member_session.upserted", payload: { memberSession: updated } },
+    ])
+    expect(() =>
+      store.memberSessions.updateContextUsage(session.id, { used: 1, size: 0 }),
+    ).toThrow()
+    expect(
+      store.memberSessions.upsert({ ...key, acpSessionId: "first" })
+        .contextUsage,
+    ).toEqual(updated.contextUsage)
+    expect(
+      store.memberSessions.clearAppliedPersona(session.id).contextUsage,
+    ).toEqual(updated.contextUsage)
+    expect(
+      store.memberSessions.upsert({ ...key, acpSessionId: "second" })
+        .contextUsage,
+    ).toBeUndefined()
+    expect(store.memberSessions.get(session.id)?.contextUsage).toBeUndefined()
+    store.memberSessions.updateContextUsage(session.id, { used: 500 })
+    store.agents.update(ag.id, { systemPrompt: "New persona" })
+    expect(
+      store.memberSessions.markPersonaApplied(thread.id, ag.id, "new")
+        .contextUsage,
+    ).toBeUndefined()
+    store.close()
+  })
+
   it("upserts member sessions in place once turns reference them", () => {
     const { store, ws, ag, ch } = setup()
     const thread = store.threads.create({
@@ -1254,7 +1309,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 20,
+        user_version: 21,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1934,7 +1989,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 20,
+        user_version: 21,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
@@ -3092,6 +3147,7 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
     ALTER TABLE turns DROP COLUMN compaction_cursor;
     DROP INDEX idx_outbox_retention;
     ALTER TABLE outbox_effects DROP COLUMN settled_at;
+    ALTER TABLE member_sessions DROP COLUMN context_usage;
     PRAGMA user_version = 10;
   `
 

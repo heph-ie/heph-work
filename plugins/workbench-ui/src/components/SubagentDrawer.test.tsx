@@ -713,3 +713,50 @@ it("shows engine and role identities in each tab and the selected run header", (
     "Delegated · Reviewer",
   )
 })
+
+it("keeps each child’s context in its own row, tab and selected header", async () => {
+  const { stores } = setup()
+  act(() => {
+    stores.agent.set(() => [
+      {
+        id: "agent",
+        name: "Claude Code",
+        providerId: "claude-code",
+        kind: "engine",
+        permissionPolicy: "ask",
+        createdAt,
+      },
+    ])
+    stores.memberSession.set(() =>
+      ["parent", "a", "b"].map((threadId, index) => ({
+        id: `session-${threadId}`,
+        threadId,
+        agentProfileId: "agent",
+        status: "idle" as const,
+        lastSeenSequence: 0,
+        stoppedThroughSequence: 0,
+        contextUsage: {
+          used: (index + 1) * 1000,
+          size: 10000,
+          updatedAt: createdAt,
+        },
+        createdAt,
+        updatedAt: createdAt,
+      })),
+    )
+  })
+  const drawer = screen.getByTestId("subagent-drawer")
+  expect(drawer.querySelectorAll('[data-context-percent="20"]')).toHaveLength(2)
+  fireEvent.click(overview())
+  expect(
+    row(/Review/).querySelector('[data-context-percent="20"]'),
+  ).toBeTruthy()
+  const avatar = row(/Write/).querySelector('[data-context-percent="30"]')
+  if (!avatar) throw new Error("Missing context in Write row")
+  fireEvent.mouseEnter(avatar)
+  expect((await screen.findByRole("tooltip")).textContent).toContain("30%")
+  fireEvent.click(row(/Write/))
+  expect(activeTab()?.querySelector('[data-context-percent="30"]')).toBeTruthy()
+  expect(drawer.querySelectorAll('[data-context-percent="30"]')).toHaveLength(2)
+  expect(drawer.querySelector('[data-context-percent="10"]')).toBeNull()
+})

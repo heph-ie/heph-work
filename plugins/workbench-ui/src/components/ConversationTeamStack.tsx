@@ -3,6 +3,7 @@ import { formatErrorMessage, Select } from "@heph/ui"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
   ACCESS_LEVELS,
@@ -247,6 +248,53 @@ export function QuickAddAgentPopover({
   )
 }
 
+function TeamMember({
+  agent,
+  threadId,
+  lead,
+  expanded,
+  onToggle,
+}: {
+  agent: AgentProfile
+  threadId?: string
+  lead: boolean
+  expanded: boolean
+  onToggle: () => void
+}) {
+  const { t } = useApp()
+  const usage = useContextUsage(threadId, agent.id)
+  const title = [
+    agent.name,
+    lead ? t.lead : null,
+    accessLevelLabel(agent.permissionPolicy, t),
+  ]
+    .filter(Boolean)
+    .join(" · ")
+  return (
+    <button
+      type="button"
+      data-testid={lead ? "lead-switcher" : undefined}
+      data-value={agent.id}
+      title={
+        usage
+          ? `${title} · ${t.contextLabel} ${formatContextUsage(usage)}`
+          : title
+      }
+      aria-label={title}
+      aria-expanded={expanded}
+      className={`${circle} ${lead && !usage ? "z-10 outline outline-1 outline-accent/70" : ""}`}
+      onClick={onToggle}
+    >
+      <AgentAvatar
+        {...agent}
+        contextUsage={usage}
+        size={usage ? "sm" : "md"}
+        className={usage ? undefined : "!size-[26px] rounded-full"}
+      />
+    </button>
+  )
+}
+
 export function ConversationTeamStack({
   channel,
   thread,
@@ -285,6 +333,7 @@ export function ConversationTeamStack({
   }, [open, ref])
   const agent = members.find((a) => open && open !== "add" && a.id === open.id)
   const isLead = agent?.id === leadId
+  const usage = useContextUsage(thread?.id, agent?.id)
 
   const engines = useEnginePresets(true, !!thread && !!isLead)
   const ceiling = thread?.permissionPolicyCeiling
@@ -334,33 +383,18 @@ export function ConversationTeamStack({
     <div
       ref={ref}
       data-testid="conversation-team-stack"
-      className="relative flex shrink-0 items-center"
+      className="relative flex shrink-0 items-center has-[[data-context-percent]]:gap-3 has-[[data-context-percent]]:p-1"
     >
-      {members.slice(0, 5).map((a) => {
-        const lead = a.id === leadId
-        const title = [
-          a.name,
-          lead ? t.lead : null,
-          accessLevelLabel(a.permissionPolicy, t),
-        ]
-          .filter(Boolean)
-          .join(" · ")
-        return (
-          <button
-            type="button"
-            key={a.id}
-            data-testid={lead ? "lead-switcher" : undefined}
-            data-value={a.id}
-            title={title}
-            aria-label={title}
-            aria-expanded={agent === a}
-            className={`${circle} ${lead ? "z-10 outline outline-1 outline-accent/70" : ""}`}
-            onClick={() => setOpen(agent === a ? null : { id: a.id })}
-          >
-            <AgentAvatar {...a} className="!size-[26px] rounded-full" />
-          </button>
-        )
-      })}
+      {members.slice(0, 5).map((member) => (
+        <TeamMember
+          key={member.id}
+          agent={member}
+          threadId={thread?.id}
+          lead={member.id === leadId}
+          expanded={agent === member}
+          onToggle={() => setOpen(agent === member ? null : { id: member.id })}
+        />
+      ))}
       {members.length > 5 && (
         <button
           type="button"
@@ -408,6 +442,14 @@ export function ConversationTeamStack({
                   </div>
                 </div>
               </div>
+              {usage && (
+                <div className="flex justify-between gap-2 px-2 pb-2 text-ink-secondary">
+                  <span>{t.contextLabel}</span>
+                  <span className="tabular-nums">
+                    {formatContextUsage(usage)}
+                  </span>
+                </div>
+              )}
               {agent.description && (
                 <p className="break-words px-2 pb-2 text-ink-secondary">
                   {agent.description}

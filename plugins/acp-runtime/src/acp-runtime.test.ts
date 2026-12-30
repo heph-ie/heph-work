@@ -197,7 +197,7 @@ describe("@core/acp-runtime", () => {
         } else if (method === "session/prompt") {
           const text = params.prompt[0].text
           const updates = text.startsWith("/compact")
-            ? [{ sessionUpdate: "usage_update", used: 11400, size: 100000 }]
+            ? [{ sessionUpdate: "usage_update", used: text === "/compact peak" ? 52700 : 11400, size: 100000 }]
             : JSON.parse(text)
           updates.forEach(notify)
           send({ id, result: { stopReason: "end_turn" } })
@@ -241,7 +241,15 @@ describe("@core/acp-runtime", () => {
       used,
       size: 100000,
     })
-    expect((await prompt([usage(42100)])).compaction).toBeUndefined()
+    const initial = await prompt([usage(42100)])
+    expect(initial.compaction).toBeUndefined()
+    expect(initial.contextUsage).toEqual({ used: 42100, size: 100000 })
+    const memberUsage = () =>
+      rig.store.memberSessions.getByThreadAgent(
+        rig.threadId,
+        rig.agentProfileId,
+      )?.contextUsage
+    expect(memberUsage()).toMatchObject({ used: 42100, size: 100000 })
     expect(await prompt("/compact keep tests")).toMatchObject({
       text: "",
       stopReason: "end_turn",
@@ -252,6 +260,15 @@ describe("@core/acp-runtime", () => {
         afterTokens: 11400,
       },
     })
+    expect(memberUsage()).toMatchObject({ used: 11400, size: 100000 })
+    await prompt([usage(45300)])
+    const peak = await prompt("/compact peak")
+    expect(peak.compaction).toEqual({
+      compacted: true,
+      trigger: "manual",
+      beforeTokens: 45300,
+    })
+    expect(peak.contextUsage).toEqual({ used: 52700, size: 100000 })
     const standard = {
       sessionUpdate: "compaction_update",
       compactionId: "first",
