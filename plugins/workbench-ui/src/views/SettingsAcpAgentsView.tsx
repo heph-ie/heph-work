@@ -3,15 +3,18 @@ import {
   Button,
   Dialog,
   Field,
+  formatErrorMessage,
   Input,
   Select,
   SettingsCard,
   SettingsRow,
   Switch,
+  useAsyncResource,
+  useKeyedMutation,
 } from "@heph/ui"
 import { ChevronRight, Plus, RefreshCw } from "lucide-react"
-import { useCallback, useEffect, useState } from "react"
-import { useApp } from "../app-context.js"
+import { useState } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { CopyButton } from "../components/CopyButton.js"
 import { SettingsPage } from "../components/SettingsPage.js"
 import {
@@ -62,19 +65,20 @@ const muted = "text-xs text-ink-secondary"
 
 function useAction() {
   const [busy, setBusy] = useState("")
-  const [error, setError] = useState("")
+  const action = useKeyedMutation()
   async function run(name: string, task: () => Promise<void>) {
-    setBusy(name)
-    setError("")
-    try {
-      await task()
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setBusy("")
-    }
+    await action
+      .run("agent", async () => {
+        setBusy(name)
+        await task()
+      })
+      .catch(() => {}) // The action exposes its error below.
   }
-  return { busy, error, run }
+  return {
+    busy: action.isPending("agent") ? busy : "",
+    error: action.error === undefined ? "" : formatErrorMessage(action.error),
+    run,
+  }
 }
 function Dot({ tone }: { tone: string }) {
   return (
@@ -86,33 +90,28 @@ function Dot({ tone }: { tone: string }) {
   )
 }
 export function SettingsAcpAgentsView() {
+  const generation = useEndpointGeneration()
+  return <Agents key={generation} />
+}
+function Agents() {
   const { client, t, preferences, updatePreferences } = useApp()
-  const [agents, setAgents] = useState<Agent[]>([])
+  const key = client.endpointGeneration
   const [selected, select] = useState("")
   const [adding, setAdding] = useState(false)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState("")
-  const refresh = useCallback(
-    async (preferred?: string) => {
-      setLoading(true)
-      setError("")
-      try {
-        // listAgentsConfig includes a fresh executable probe for every engine.
-        const result = await client.call<Agent[]>("acp.listAgentsConfig")
-        const list = Array.isArray(result) ? result : []
-        setAgents(list)
-        if (preferred) select(preferred)
-      } catch (e) {
-        setError(String(e))
-      } finally {
-        setLoading(false)
-      }
-    },
-    [client],
+  const resource = useAsyncResource(
+    () => client.call<Agent[]>("acp.listAgentsConfig"),
+    { key },
   )
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
+  const agents = Array.isArray(resource.data) ? resource.data : []
+  const loading =
+    resource.status === "loading" || resource.status === "refreshing"
+  const error =
+    resource.status === "failed" ? formatErrorMessage(resource.error) : ""
+  async function refresh(preferred?: string) {
+    if (key !== client.endpointGeneration) return
+    if (preferred) select(preferred)
+    await resource.refresh()
+  }
   const available = agents.filter((a) => a.enabled && a.available)
   const defaultId = available.length
     ? resolveDefaultPresetId(

@@ -25,14 +25,13 @@ class WatchPool {
   ) {
     let entry = this.entries.get(key)
     if (!entry) {
-      const listeners = new Set<Listener>()
+      const listeners = new Set<Listener>([listener])
       const stop = start((removed) => {
         for (const notify of listeners) notify(removed)
       })
       entry = { listeners, stop }
       this.entries.set(key, entry)
-    }
-    entry.listeners.add(listener)
+    } else entry.listeners.add(listener)
     return () => {
       if (!entry.listeners.delete(listener) || entry.listeners.size) return
       entry.stop()
@@ -217,26 +216,42 @@ export function registerGitWatch(ctx: Pick<HephHostContext, "http" | "rpc">) {
       resolveGitCommonDir(root),
     ])
     if (disposed || ws.readyState !== WebSocket.OPEN) return
-    const release = trees.connect(
-      root,
-      (removed) => {
-        if (ws.readyState !== WebSocket.OPEN) return
-        if (removed) {
-          release()
-          ws.close(1001, "Worktree unavailable")
-        } else if (!ws.bufferedAmount)
-          ws.send(JSON.stringify({ type: "git.changed", ...scope }))
-      },
-      (notify) => watchTree(root, gitDir, common, shared, notify),
+    let retry: NodeJS.Timeout | undefined
+    const changed: Listener = (removed) => {
+      if (disposed || ws.readyState !== WebSocket.OPEN) return
+      if (removed) {
+        ws.close(1001, "Worktree unavailable")
+        return
+      }
+      if (retry) return
+      if (ws.bufferedAmount) {
+        retry = setTimeout(() => {
+          retry = undefined
+          changed(false)
+        }, 100)
+        return
+      }
+      ws.send(JSON.stringify({ type: "git.changed", ...scope }))
+    }
+    const release = trees.connect(root, changed, (notify) =>
+      watchTree(root, gitDir, common, shared, notify),
     )
-    ws.once("close", release)
-    ws.send(JSON.stringify({ type: "git.ready", ...scope }))
+    ws.once("close", () => {
+      clearTimeout(retry)
+      release()
+    })
+    if (ws.readyState === WebSocket.OPEN)
+      ws.send(JSON.stringify({ type: "git.ready", ...scope }))
   }
 
   ctx.http.register({
     kind: "ws",
     path: "/api/git/watch",
     handler(req, socket, head) {
+      if (disposed) {
+        socket.destroy()
+        return
+      }
       const { searchParams } = new URL(req.url ?? "/", "http://localhost")
       server.handleUpgrade(
         req as IncomingMessage,

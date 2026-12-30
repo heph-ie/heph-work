@@ -37,6 +37,7 @@ import {
   resolveExecutablePath,
 } from "./index.js"
 import { enrichedPath, extraBinaryDirs } from "./presets.js"
+import * as transient from "./transient-session.js"
 
 const FIXTURE = fileURLToPath(
   new URL("../tests/fixtures/mock-acp-agent.mjs", import.meta.url),
@@ -2766,6 +2767,50 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await svc.dispose()
   })
 
+  it("isolates discovery and failure backoff by checkout and agent revision", async () => {
+    const rig = await buildRig()
+    const svc = makeService(rig, mockOverrides([]))
+    const thread = rig.store.threads.get(rig.threadId)
+    if (!thread) throw new Error("missing thread")
+    const second = rig.store.threads.create({
+      channelId: thread.channelId,
+      workspaceId: rig.workspaceId,
+      repoPath: rig.cwd,
+    })
+    const probe = vi
+      .spyOn(transient, "probeTransientAcpSession")
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValue({
+        providerId: "mock",
+        modes: null,
+        models: null,
+        configOptions: [],
+        availableCommands: [{ name: "review" }],
+      })
+    try {
+      const first = {
+        threadId: rig.threadId,
+        agentProfileId: rig.agentProfileId,
+        hydrate: true,
+      }
+      const other = { ...first, threadId: second.id }
+      expect(await svc.getSessionMeta(first)).toBeNull()
+      expect(await svc.getSessionMeta(first)).toBeNull()
+      expect(
+        (await svc.getSessionMeta(other))?.availableCommands[0]?.name,
+      ).toBe("review")
+      expect(await svc.getSessionMeta(first)).toBeNull()
+      expect(probe).toHaveBeenCalledTimes(2)
+      rig.store.agents.update(rig.agentProfileId, { defaultModel: "new-model" })
+      expect(await svc.getSessionMeta({ ...other, hydrate: false })).toBeNull()
+      expect(await svc.getSessionMeta(first)).not.toBeNull()
+      expect(probe).toHaveBeenCalledTimes(3)
+    } finally {
+      probe.mockRestore()
+      await svc.dispose()
+    }
+  })
+
   it("preserves cached metadata and enforces readonly mode on empty cold session/load", async () => {
     const rig = await buildRig()
     const scriptDir = tmpDir("heph-acp-cold-load-meta-")
@@ -2859,7 +2904,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 
     const handle = await svc.openSession({
       providerId: "mock-cold-ro",
-      cwd: rig.cwd,
+      // Match the discovery probe's checkout for this sparse session/load.
+      cwd: rig.store.workspaces.get(rig.workspaceId)?.rootPath ?? rig.cwd,
       permissionPolicy: "readonly",
       resumeSessionId: "sess-cold-ro",
       workspaceId: rig.workspaceId,

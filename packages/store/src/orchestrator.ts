@@ -393,6 +393,13 @@ export type EffectRequest = {
 
 export type OutboxRecord = EffectRequest & { id: string }
 
+/** No handler ran. Keep the effect replayable on the next startup. */
+export class EffectUnavailableError extends Error {
+  constructor(kind: string) {
+    super(`No registered handler for effect "${kind}"`)
+  }
+}
+
 export type EffectHandler = (effect: OutboxRecord) => Promise<void>
 
 export interface CommitResult<T> {
@@ -459,6 +466,7 @@ const CommandSchemas = [
   cmd("outbox.settle", {
     id: z.string().min(1),
     claimId: z.string().min(1),
+    unavailable: z.boolean().optional(),
     error: z.string().optional(),
   }),
   cmd("workspace.delete", { workspaceId: z.string().min(1) }),
@@ -1087,13 +1095,21 @@ export class Orchestrator {
         })
         if (!claimId) return
         let error: string | undefined
+        let unavailable = false
         try {
           await handler(effect)
         } catch (cause) {
+          unavailable = cause instanceof EffectUnavailableError
           error = cause instanceof Error ? cause.message : String(cause)
         }
         if (pool.state !== "closed" && this.db.isOpen) {
-          this.dispatch({ type: "outbox.settle", id, claimId, error })
+          this.dispatch({
+            type: "outbox.settle",
+            id,
+            claimId,
+            error,
+            unavailable,
+          })
         }
       })
       .catch((error) => {
@@ -1142,19 +1158,27 @@ export class Orchestrator {
           "SELECT status FROM outbox_effects WHERE id = ? AND claim_id = ?",
         ).get(id, claimId)
         if (!row) return { value: false, events: [], effects: [] }
-        const failed = error !== undefined
+        const failed = !command.unavailable && error !== undefined
         const next = transitionOutbox(row.status as OutboxStatus, {
-          type: failed ? "fail" : "succeed",
+          type: command.unavailable
+            ? "unavailable"
+            : failed
+              ? "fail"
+              : "succeed",
         })
         if (next.kind === "rejected") throw new Error(next.reason)
         if (next.kind === "ignored")
           return { value: false, events: [], effects: [] }
         const { changes } = this.sql(`UPDATE outbox_effects
-          SET status = ?, attempts = attempts + ?, last_error = ?
+          SET status = ?, attempts = attempts + ?, last_error = ?,
+              claim_id = CASE WHEN ? THEN NULL ELSE claim_id END,
+              dispatched_at = CASE WHEN ? THEN NULL ELSE dispatched_at END
           WHERE id = ? AND claim_id = ? AND status = 'dispatched'`).run(
           next.state,
           Number(failed),
           error ?? null,
+          Number(next.state === "pending"),
+          Number(next.state === "pending"),
           id,
           claimId,
         )

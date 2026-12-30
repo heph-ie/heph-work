@@ -1,7 +1,9 @@
 import {
+  type AgentToolCallerContext,
   type AgentToolSpec,
   defineAgentTool,
   type HephHostContext,
+  type PreparedAgentAction,
   requireExecutionAgent,
 } from "@heph/plugin-sdk/host"
 import {
@@ -232,7 +234,10 @@ interface Operations {
 // Keep direct SDK callers on the same validation and execution path.
 function prepared<T extends z.ZodType>(
   schema: T,
-  prepare: NonNullable<AgentToolSpec<z.output<T>>["prepare"]>,
+  prepare: (
+    input: z.output<T>,
+    caller: AgentToolCallerContext,
+  ) => PreparedAgentAction | Promise<PreparedAgentAction>,
 ) {
   const callbacks: Pick<
     AgentToolSpec<z.output<T>>,

@@ -5,6 +5,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -130,6 +131,25 @@ it("creates and switches local branches, rejects stale HEAD, forged paths, write
   ).rejects.toThrow(/managed child/)
   root.worktreeId = undefined
   expect(await checkout()).toMatchObject({ current: "main" })
+})
+
+it("resolves linked branch occupancy through a symlinked Git registration", async () => {
+  const { git, homeDir, repo, root, call } = await setup()
+  const child = join(homeDir, "child")
+  const alias = join(homeDir, "alias")
+  await git("worktree", "add", "-b", "other", child)
+  await symlink(child, alias, "junction")
+  await writeFile(
+    join(repo, ".git", "worktrees", "child", "gitdir"),
+    `${join(alias, ".git")}\n`,
+  )
+  root.rootPath = child
+  expect(await call("branches")).toMatchObject({
+    current: "other",
+    local: expect.arrayContaining([
+      expect.objectContaining({ name: "other", worktreePath: child }),
+    ]),
+  })
 })
 
 it("lists occupied linked worktrees, remote tracking and distinct scrubbed fetch/push endpoints", async () => {

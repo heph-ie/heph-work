@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
-import type { DaemonLauncher } from "./daemon-launcher.js"
+import { type DaemonLauncher, SHUTDOWN_TIMEOUT_MS } from "./daemon-launcher.js"
 
 type Preventable = { preventDefault(): void }
 
@@ -30,7 +30,7 @@ export class QuitController {
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new Error("Daemon stop timed out")),
-            18_000,
+            SHUTDOWN_TIMEOUT_MS,
           )
         }),
       ])

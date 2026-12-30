@@ -10,6 +10,7 @@ export type OutboxAction =
   | { type: "dispatch" }
   | { type: "succeed" }
   | { type: "fail" }
+  | { type: "unavailable" }
   | { type: "recover_stale" }
 export function transitionOutbox(
   status: OutboxStatus,
@@ -26,6 +27,7 @@ export function transitionOutbox(
     case "fail":
       next = "failed"
       break
+    case "unavailable":
     case "recover_stale":
       next = "pending"
       break

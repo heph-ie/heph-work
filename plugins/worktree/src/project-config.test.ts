@@ -15,7 +15,12 @@ import { dirname, join } from "node:path"
 import { createHostContext } from "@heph/kernel"
 import { openStore } from "@heph/store"
 import { describe, expect, it, onTestFinished } from "vitest"
-import { runGit, WorktreeManager, WorktreePlugin } from "./index.js"
+import {
+  managedWorktreePath,
+  runGit,
+  WorktreeManager,
+  WorktreePlugin,
+} from "./index.js"
 import { parseProjectConfig, runWorktreeHook } from "./project-config.js"
 import {
   applySharedDirectories,
@@ -257,6 +262,101 @@ describe("project config", () => {
     for (const output of [result.stdout, result.stderr]) {
       expect(output.length).toBeGreaterThan(0)
       expect(output.length).toBeLessThan(100000)
+    }
+  })
+
+  it("reconciles file preparation after an interrupted git worktree add", async () => {
+    const root = await repository({
+      setup: "test -f .env && touch initialized",
+    })
+    write(root, ".env", "local")
+    write(root, ".worktreeinclude", ".env")
+    const { store, input } = workspace(root)
+    const worktreesRoot = directory()
+    const path = managedWorktreePath(root, input.threadId, worktreesRoot)
+    await runGit(root, [
+      "worktree",
+      "add",
+      "-b",
+      `heph/${input.threadId}`,
+      path,
+    ])
+    const manager = new WorktreeManager(store, { worktreesRoot })
+    const tree = await manager.createForThread(input)
+    expect(tree.path).toBe(path)
+    expect(readFileSync(join(path, ".env"), "utf8")).toBe("local")
+    expect(existsSync(join(path, "initialized"))).toBe(true)
+  })
+
+  it.each(["async", "wait"])(
+    "drains %s setup on plugin disposal and never replays an interrupted hook",
+    async (setupPolicy) => {
+      const root = await repository({
+        setupPolicy,
+        setup: 'echo $$ > "$HEPH_ROOT_PATH/pid"; sleep 30',
+      })
+      const { store, input } = workspace(root)
+      const homeDir = directory()
+      write(homeDir, "test.cordis.patch.yml", "plugins: {}\n")
+      const ctx = createHostContext({
+        store,
+        homeDir,
+        profilesDir: homeDir,
+        profile: "test",
+      })
+      const fiber = ctx.plugin(WorktreePlugin)
+      await fiber.settle()
+      const manager = ctx.worktree.manager
+      const worktreesRoot = join(homeDir, "worktrees")
+      const path = managedWorktreePath(root, input.threadId, worktreesRoot)
+      const alias = join(homeDir, "alias")
+      const provision = manager.createForThread(input).then(
+        (tree) => tree.path,
+        (error) => String(error),
+      )
+      const pidFile = join(root, "pid")
+      try {
+        await expect
+          .poll(() => existsSync(pidFile), { timeout: 4000 })
+          .toBe(true)
+        if (setupPolicy === "async") expect(await provision).toBe(path)
+        symlinkSync(path, alias)
+        expect((await manager.inspectConsumers(alias)).blockers).toContain(
+          "setup",
+        )
+      } finally {
+        await fiber.dispose()
+      }
+      const pid = Number(readFileSync(pidFile, "utf8").trim())
+      expect(() => process.kill(pid, 0)).toThrow()
+      expect((await manager.inspectConsumers(alias)).blockers).toEqual([])
+      if (setupPolicy === "wait") {
+        expect(await provision).toMatch(/disposed/)
+        expect(store.worktrees.list()).toEqual([])
+        const restarted = new WorktreeManager(store, { worktreesRoot })
+        await expect(restarted.createForThread(input)).rejects.toThrow(
+          /Interrupted setup/,
+        )
+      }
+    },
+  )
+
+  it("waits for async setup termination before running settle on forced removal", async () => {
+    const root = await repository({
+      setupPolicy: "async",
+      setup: 'echo $$ > "$HEPH_ROOT_PATH/pid"; sleep 30',
+      settle:
+        'if ! kill -0 "$(cat "$HEPH_ROOT_PATH/pid")" 2>/dev/null; then touch "$HEPH_ROOT_PATH/drained"; fi',
+    })
+    const { store, input } = workspace(root)
+    const manager = new WorktreeManager(store, { worktreesRoot: directory() })
+    try {
+      const tree = await manager.createForThread(input)
+      await expect.poll(() => existsSync(join(root, "pid"))).toBe(true)
+      await manager.removeWorktree(tree.id, { force: true })
+      expect(existsSync(join(root, "drained"))).toBe(true)
+    } finally {
+      await manager.dispose()
     }
   })
 

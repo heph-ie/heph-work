@@ -3,6 +3,7 @@ import { join } from "node:path"
 // Type-only: loads the kernel's `declare module "cordis"` augmentation so
 // `ctx.store` / `ctx.artifacts` are known on the host context.
 import type { HostContext } from "@heph/kernel"
+import { gitObjectId } from "@heph/node-kit"
 import { getGitStatus } from "@heph/node-kit/git"
 import type { ProjectConfigSummary } from "@heph/protocol"
 import type { EffectHandler } from "@heph/store"
@@ -95,6 +96,7 @@ export class WorktreeService extends Service {
           .parse(settings)
       },
     })
+    this.ctx.effect(() => () => this.manager.dispose(), "worktree.dispose")
     registerInspection(host, this.manager)
     registerBranches(host)
     registerClone(host)
@@ -136,7 +138,7 @@ export class WorktreeService extends Service {
     const isolate = z.object({
       sourceThreadId: z.string().min(1),
       title: z.string().min(1),
-      baseRef: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+      baseRef: z.string().regex(gitObjectId),
     })
     host.rpc.register({
       method: "worktree.isolate",

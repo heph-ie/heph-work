@@ -3,6 +3,7 @@ import { act, cleanup, renderHook } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   createTranslator,
+  formatErrorMessage,
   useAsyncResource,
   useKeyedMutation,
 } from "./index.js"
@@ -143,4 +144,35 @@ it("discards late mutation successes and failures after unmount", async () => {
   const stale = vi.fn()
   await run("a", stale)
   expect(stale).not.toHaveBeenCalled()
+})
+
+it("aborts superseded loads on refresh, key change, disable and unmount", () => {
+  const signals: AbortSignal[] = []
+  const { result, rerender, unmount } = renderHook(
+    ({ key, enabled }) =>
+      useAsyncResource(
+        ({ signal }) => {
+          signals.push(signal)
+          return new Promise<never>((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason))
+          })
+        },
+        { key, enabled },
+      ),
+    { initialProps: { key: "a", enabled: true } },
+  )
+  act(() => {
+    void result.current.refresh()
+  })
+  rerender({ key: "b", enabled: true })
+  rerender({ key: "b", enabled: false })
+  rerender({ key: "b", enabled: true })
+  expect(signals.map((s) => s.aborted)).toEqual([true, true, true, false])
+  unmount()
+  expect(signals.every((s) => s.aborted)).toBe(true)
+})
+
+it("formats errors and non-Error rejections", () => {
+  expect(formatErrorMessage(new Error("offline"))).toBe("offline")
+  expect(formatErrorMessage("timeout")).toBe("timeout")
 })

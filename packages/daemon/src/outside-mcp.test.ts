@@ -141,6 +141,26 @@ it("serves newline-delimited MCP with silent notifications and parse error recov
   ])
 })
 
+it("includes the selected agent guard in outside MCP post admission", async () => {
+  const agent = daemon.store.agents.listByWorkspace(workspaceId)[0]
+  daemon.ctx.rpc.register({
+    method: "channels.postHumanMessage",
+    inputSchema: z.object({ expectedAgentId: z.literal(agent.id) }),
+    handler: async () => ({
+      messageId: "guarded",
+      queued: true,
+      dispatchedTurns: [],
+    }),
+  })
+  expect(
+    await call("heph_post_message", {
+      workspaceId,
+      agentProfileId: agent.id,
+      body: "review",
+    }),
+  ).toMatchObject({ messageId: "guarded" })
+})
+
 it("negotiates March MCP, reports status, and limits thread history", async () => {
   expect(
     await handle(request("initialize", { protocolVersion: "2025-03-26" })),

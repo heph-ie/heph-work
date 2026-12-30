@@ -152,7 +152,13 @@ it.each(["cancel", "switch", "unmount"])(
   async (reason) => {
     const draft = Promise.withResolvers<{ message: string }>()
     call.mockReturnValueOnce(draft.promise)
-    const view = render(<Harness />)
+    const view = render(
+      <Harness
+        snapshotFingerprint={
+          reason === "unmount" ? "" : clean.snapshotFingerprint
+        }
+      />,
+    )
     click("AI Generate Commit Message")
     const { requestId } = call.mock.calls[0][1] as { requestId: string }
     if (reason === "cancel") click("Cancel generation")
@@ -169,12 +175,18 @@ it.each(["cancel", "switch", "unmount"])(
 
 it("retries only the failed push after commit leaves a clean tree", async () => {
   call
-    .mockResolvedValueOnce({ ok: true })
+    .mockResolvedValueOnce({ ok: true, sha: "new-sha" })
     .mockResolvedValueOnce({ ok: false, error: "offline" })
   const view = render(<Harness />)
   edit("fix")
   menu("Commit & Push")
   await screen.findByText("offline")
+  expect(call).toHaveBeenCalledWith("worktree.push", {
+    ...scope,
+    branch: clean.branch,
+    expectedBranch: clean.branch,
+    expectedHead: "new-sha",
+  })
   view.rerender(<Harness {...clean} />)
   click("Retry Push")
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
@@ -202,6 +214,8 @@ it("pulls ff-only and applies the newest stash by immutable oid", async () => {
   expect(call).toHaveBeenCalledWith("worktree.pull", {
     ...scope,
     strategy: "ff-only",
+    expectedBranch: clean.branch,
+    expectedHead: clean.headSha,
   })
   call.mockResolvedValueOnce([{ stashOid: "latest" }, { stashOid: "old" }])
   menu("Unstash (Apply)")
@@ -235,4 +249,36 @@ it("merges only after confirmation and pins the selected source and destination"
       strategy: "merge",
     }),
   )
+})
+
+it.each([{ snapshotFingerprint: "next" }, { staged: [change] }])(
+  "invalidates only generated drafts on %o",
+  async (next) => {
+    call.mockResolvedValueOnce({ message: "generated" })
+    const view = render(<Harness />)
+    click("AI Generate Commit Message")
+    await waitFor(() => expect(message().value).toBe("generated"))
+    view.rerender(<Harness {...next} />)
+    expect(message().value).toBe("")
+    edit("manual")
+    view.rerender(<Harness />)
+    expect(message().value).toBe("manual")
+  },
+)
+
+it("clears a failed push retry when another action succeeds", async () => {
+  call.mockResolvedValueOnce({ ok: false, error: "offline" })
+  render(<Harness />)
+  menu("Push")
+  await screen.findByText("Retry Push")
+  menu("Fetch")
+  await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2))
+  expect(screen.queryByRole("alert")).toBeNull()
+})
+
+it("reports authentication errors without suggesting a merge", async () => {
+  call.mockResolvedValueOnce({ ok: false, code: "AUTH_INVALID" })
+  render(<Harness />)
+  menu("Push")
+  expect(await screen.findByText("Reconnect your Git account.")).toBeTruthy()
 })

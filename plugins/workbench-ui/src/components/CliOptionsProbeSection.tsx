@@ -1,6 +1,7 @@
 import { isReasoningOptionId } from "@heph/protocol"
-import { useEffect, useMemo, useRef, useState } from "react"
-import { useApp } from "../app-context.js"
+import { useAsyncResource } from "@heph/ui"
+import { useLayoutEffect, useMemo, useRef } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { Select, type SelectOption } from "../primitives/Select.js"
 
 import {
@@ -64,64 +65,41 @@ export function CliOptionsProbeSection({
   testIdPrefix = "cli-options",
 }: CliOptionsProbeSectionProps) {
   const { client, t } = useApp()
-  const [probed, setProbed] = useState<AcpDescribeOptionsResult | null>(null)
-  const [status, setStatus] = useState<
-    "idle" | "loading" | "ready" | "unavailable"
-  >("idle")
-  const requestCounterRef = useRef(0)
-  const lastProviderKeyRef = useRef("")
+  const generation = useEndpointGeneration()
+  const key = JSON.stringify([generation, providerId, cwd, enabled])
+  const { data, status, refresh } = useAsyncResource(
+    async ({ signal }) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, PROBE_DEBOUNCE_MS)
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer)
+            reject(signal.reason)
+          },
+          { once: true },
+        )
+      })
+      signal.throwIfAborted()
+      const res = await client.call<unknown>("acp.describeOptions", {
+        providerId,
+        ...(cwd ? { cwd } : {}),
+        ...(modelId ? { modelId } : {}),
+      })
+      return isDescribeResult(res) && res.available ? res : null
+    },
+    { key, enabled: enabled && !!providerId },
+  )
 
-  useEffect(() => {
-    if (!enabled || !providerId) {
-      return
-    }
-    const providerKey = `${providerId}\0${cwd ?? ""}`
-    const providerChanged = lastProviderKeyRef.current !== providerKey
-    lastProviderKeyRef.current = providerKey
-    if (providerChanged) {
-      setProbed(null)
-    }
+  // Refresh in place when changing the model so the options remain usable.
+  const previous = useRef({ key, modelId })
+  useLayoutEffect(() => {
+    if (previous.current.key === key && previous.current.modelId !== modelId)
+      void refresh()
+    previous.current = { key, modelId }
+  }, [key, modelId, refresh])
 
-    const requestId = requestCounterRef.current + 1
-    requestCounterRef.current = requestId
-    setStatus((prev) =>
-      providerChanged || prev !== "ready" ? "loading" : prev,
-    )
-
-    const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const res = await client.call<unknown>("acp.describeOptions", {
-            providerId,
-            ...(cwd ? { cwd } : {}),
-            ...(modelId ? { modelId } : {}),
-          })
-          if (requestCounterRef.current !== requestId) {
-            return
-          }
-          if (!isDescribeResult(res) || !res.available) {
-            setProbed(null)
-            setStatus("unavailable")
-            return
-          }
-          setProbed(res)
-          setStatus("ready")
-        } catch {
-          if (requestCounterRef.current !== requestId) {
-            return
-          }
-          setProbed(null)
-          setStatus("unavailable")
-        }
-      })()
-    }, PROBE_DEBOUNCE_MS)
-
-    return () => {
-      clearTimeout(timer)
-      requestCounterRef.current += 1
-    }
-  }, [client, cwd, enabled, modelId, providerId])
-
+  const probed = status === "failed" ? null : data
   const modelOptions = useMemo<SelectOption<string>[]>(() => {
     const items: Array<{ value: string; label: string }> = []
     if (probed) {

@@ -329,6 +329,10 @@ function ProjectDraft({
       // Dispatch the turn without awaiting completion: `channels.postHumanMessage`
       // resolves only after the full ACP turn finishes, so we navigate into the
       // live conversation immediately to stream output and surface any gates.
+      const executionConfig =
+        payload.modelId || payload.configOptions
+          ? { model: payload.modelId, configOptions: payload.configOptions }
+          : undefined
       void client
         .call("channels.postHumanMessage", {
           threadId: thread.id,
@@ -341,25 +345,30 @@ function ProjectDraft({
             : {}),
           body: payload.body || payload.files.map((f) => f.name).join(", "),
           deliveryMode: "auto",
-          ...(payload.modelId || payload.configOptions
-            ? {
-                executionConfig: {
-                  model: payload.modelId,
-                  configOptions: payload.configOptions,
-                },
-              }
-            : {}),
+          ...(executionConfig ? { executionConfig } : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),
         })
         .catch((cause: unknown) => {
           if (expired()) return
-          toast.show({
-            title:
-              cause instanceof Error && cause.message.trim().length > 0
-                ? cause.message
-                : t.requestFailed,
-            tone: "fail",
-          })
+          const message =
+            cause instanceof Error && cause.message.trim().length > 0
+              ? cause.message
+              : t.requestFailed
+          // A later ACP failure must not resurrect an admitted message.
+          if (
+            !stores.messageDeliveries
+              .getSnapshot()
+              .some(
+                (d) =>
+                  d.threadId === thread.id && d.requestId === payload.requestId,
+              )
+          )
+            payload.recover(message, {
+              threadId: thread.id,
+              artifactIds: attachmentArtifactIds,
+              executionConfig,
+            })
+          toast.show({ title: message, tone: "fail" })
         })
       // A submitted draft can finish after the user switched projects.
       if (!draftRef.current) return

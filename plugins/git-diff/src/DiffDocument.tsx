@@ -1,5 +1,10 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { Button, StatusBadge } from "@heph/ui"
+import {
+  Button,
+  formatErrorMessage,
+  StatusBadge,
+  useKeyedMutation,
+} from "@heph/ui"
 import { GitBranch, Trash2 } from "lucide-react"
 import {
   type FocusEvent,
@@ -83,8 +88,7 @@ function Review({
     status,
     files,
     error,
-    busy,
-    setBusy,
+    busy: loading,
     reviews,
     revisions,
     images,
@@ -93,6 +97,8 @@ function Review({
     expandedKeys,
     setExpandedKeys,
   } = useReviewSnapshot(client, store, worktreePath, target, refreshKey)
+  const discardMutation = useKeyedMutation()
+  const busy = loading || discardMutation.isPending("discard")
   const untracked = useMemo(
     () =>
       new Set(
@@ -130,26 +136,31 @@ function Review({
     })
   }
 
-  async function discardFile(file: DiscardReview) {
+  function discardFile(file: DiscardReview) {
     if (busy) return
     setDiscard(null)
-    setBusy(true)
-    try {
-      const result = await client.call<{ ok: boolean; code?: string }>(
-        "worktree.discard",
-        { worktreePath, files: [file] },
-      )
-      if (!result.ok)
-        throw new Error(
-          result.code === "STALE_REVIEW" ? t.staleDiscard : t.failed,
+    void discardMutation.run("discard", async () => {
+      try {
+        const result = await client.call<{ ok: boolean; code?: string }>(
+          "worktree.discard",
+          { worktreePath, files: [file] },
         )
-      toast.show({ title: t.discard, tone: "done" })
-    } catch (error) {
-      toast.show({ title: t.failed, description: String(error), tone: "fail" })
-    } finally {
-      refresh()
-      onRefresh?.()
-    }
+        if (!result.ok)
+          throw new Error(
+            result.code === "STALE_REVIEW" ? t.staleDiscard : t.failed,
+          )
+        toast.show({ title: t.discard, tone: "done" })
+      } catch (error) {
+        toast.show({
+          title: t.failed,
+          description: formatErrorMessage(error),
+          tone: "fail",
+        })
+      } finally {
+        if (onRefresh) onRefresh()
+        else await refresh()
+      }
+    })
   }
 
   const allExpanded = fileKeys.every((key) => expandedKeys.has(key))

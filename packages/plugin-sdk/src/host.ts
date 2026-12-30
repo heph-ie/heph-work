@@ -133,6 +133,9 @@ export interface PreparedAgentAction {
   execute: () => unknown | Promise<unknown>
 }
 
+export type AgentToolPreparation =
+  PreparedAgentAction | { ok: false; code: string; execute?: never }
+
 export interface AgentToolSpec<Input = unknown> {
   /** Globally unique snake_case tool name, such as `todo_create`. */
   name: string
@@ -152,7 +155,7 @@ export interface AgentToolSpec<Input = unknown> {
   prepare?: (
     input: Input,
     caller: AgentToolCallerContext,
-  ) => PreparedAgentAction | Promise<PreparedAgentAction>
+  ) => AgentToolPreparation | Promise<AgentToolPreparation>
   /** Return a summary to request confirmation below full access. */
   confirmSummary?: (
     input: Input,
@@ -172,12 +175,21 @@ type ParsedAgentTool<Input, CallbackInput = Input> = Omit<
   "parseInput"
 > & { parseInput: (raw: unknown) => Input }
 
+/** MCP input schemas are embedded in the protocol envelope. */
+export function mcpInputSchema(schema: Record<string, unknown>) {
+  const { $schema, ...input } = schema
+  return input
+}
+
 /** The host parses once before calling any callback with the same input.
  * Only the heterogeneous registry needs to erase that input type. */
 export function defineAgentTool<Input>(
   spec: ParsedAgentTool<Input>,
 ): ParsedAgentTool<Input, unknown> {
-  return spec as ParsedAgentTool<Input, unknown>
+  return {
+    ...spec,
+    inputJsonSchema: mcpInputSchema(spec.inputJsonSchema),
+  } as ParsedAgentTool<Input, unknown>
 }
 
 export type RegisteredAgentTool = AgentToolSpec & { readonly pluginId: string }
@@ -217,6 +229,8 @@ export interface GitCredentialProvider {
 }
 
 export type GitCredentialRegistry = Registry<GitCredentialProvider>
+
+export { type GitSyncCode, GitTransportCodeSchema } from "@heph/protocol"
 
 export interface GitTransport {
   run(

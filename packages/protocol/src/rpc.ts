@@ -82,9 +82,26 @@ export type PostHumanMessageResult = {
   delivery?: import("./delivery.js").MessageDelivery
   dispatchedTurns: Turn[]
   spawnedChildThreads: Thread[]
+  failedDelegationTargetIds?: string[]
 } & (
   | { outcome: "dispatched"; queued: false; turnId: string }
   | { outcome: "queued"; queued: true; turnId?: never }
   | { outcome: "noted"; queued: false; turnId?: string }
   | { outcome: "steered"; queued: false; turnId?: string }
 )
+
+export const GitTransportCodeSchema = z.enum([
+  "ACCOUNT_AMBIGUOUS",
+  "ACCOUNT_MISSING",
+  "AUTH_INVALID",
+  "SECRET_UNAVAILABLE",
+  "NON_FAST_FORWARD",
+  "INVALID_REMOTE",
+  "REMOTE_REWRITTEN",
+  "TIMEOUT",
+  "CANCELLED",
+  "GIT_FAILED",
+])
+
+export type GitTransportCode = z.infer<typeof GitTransportCodeSchema>
+export type GitSyncCode = GitTransportCode | "STALE_REVIEW" | "UNKNOWN_REMOTE"

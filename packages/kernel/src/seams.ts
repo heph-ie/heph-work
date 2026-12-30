@@ -2,24 +2,32 @@ import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
 import type {
   AgentToolSpec,
+  ArtifactAttachInput,
   ClientPluginEntry,
+  CommandExecutionInput,
+  CommandExecutionResult,
+  CommandSpec,
+  GateHook,
   GitCredentialMatch,
   GitCredentialProvider,
   GitCredentialRegistry,
   GitCredentialRequest,
   GitTransport,
   HttpRouteResponse,
+  McpServerSpec,
   PluginStorage,
   RegisteredAgentTool,
+  RpcMethodSpec as SdkRpcMethodSpec,
 } from "@heph/plugin-sdk/host"
-import type {
-  ArtifactRef,
-  PluginRuntimeHealth,
-  StoreDomainEvent,
-} from "@heph/protocol"
-import type { HephStore, OutboxRecord } from "@heph/store"
+import { mcpInputSchema } from "@heph/plugin-sdk/host"
+import type { ArtifactRef, PluginRuntimeHealth } from "@heph/protocol"
+import {
+  EffectUnavailableError,
+  type HephStore,
+  type OutboxRecord,
+} from "@heph/store"
 import { Context, Service } from "cordis"
-import { type ZodType, z } from "zod"
+import { z } from "zod"
 import type { PathWriteLock } from "./write-lock.js"
 
 export type Logger = (message: string, error?: unknown) => void
@@ -34,7 +42,16 @@ export const defaultLogger: Logger = (message, error) => {
   console.error(`[heph-work] ${message}${detail ? `: ${detail}` : ""}`)
 }
 
-export type { ClientPluginEntry, HttpRouteResponse }
+export type {
+  ArtifactAttachInput,
+  ClientPluginEntry,
+  CommandExecutionInput,
+  CommandExecutionResult,
+  CommandSpec,
+  GateHook,
+  HttpRouteResponse,
+  McpServerSpec,
+}
 
 export type HttpRequestHandler = (
   req: IncomingMessage,
@@ -189,13 +206,9 @@ export class HttpRouteRegistryService extends Service {
   }
 }
 
-export interface RpcMethodSpec {
+export interface RpcMethodSpec extends SdkRpcMethodSpec {
   /** Only available via host dispatch, never via the external transport. */
   internal?: boolean
-  method: string
-  /** Optional zod schema validated against `params` at dispatch time. */
-  inputSchema?: ZodType
-  handler: (params: unknown) => unknown | Promise<unknown>
 }
 
 export class RpcMethodNotFoundError extends Error {
@@ -225,7 +238,9 @@ export class EffectRegistryService extends Service {
     )
   }
   async dispatch(effect: OutboxRecord): Promise<void> {
-    await this.handlers.get(effect.kind)?.(effect)
+    const handler = this.handlers.get(effect.kind)
+    if (!handler) throw new EffectUnavailableError(effect.kind)
+    await handler(effect)
   }
 }
 
@@ -276,30 +291,6 @@ export class RpcRegistryService extends Service {
       })
     return await spec.handler(input ? input.data : params)
   }
-}
-
-export interface CommandExecutionInput {
-  args: string
-  channelId?: string
-  threadId?: string
-  workspaceId?: string
-}
-
-export interface CommandExecutionResult {
-  ok: boolean
-  text?: string
-  card?: { kind: "command"; name: string; payload: unknown }
-  error?: string
-}
-
-export interface CommandSpec {
-  name: string
-  description: string
-  usage?: string
-  pluginId?: string
-  handler(
-    input: CommandExecutionInput,
-  ): Promise<CommandExecutionResult> | CommandExecutionResult
 }
 
 function commandName(name: string): string {
@@ -389,6 +380,7 @@ export class AgentToolRegistryService extends Service {
     const tool = Object.freeze({
       ...spec,
       pluginId,
+      inputJsonSchema: mcpInputSchema(spec.inputJsonSchema),
       routing: toolRouting.parse(spec.routing),
     })
     const { name } = tool
@@ -476,15 +468,6 @@ export class GitCredentialRegistryService
     request.signal.throwIfAborted()
     return match
   }
-}
-
-export interface McpServerSpec {
-  id: string
-  command: string
-  args?: string[]
-  env?: Record<string, string>
-  /** Unset means the spec applies to every workspace. */
-  workspaceId?: string
 }
 
 interface McpLayers {
@@ -577,16 +560,6 @@ export class McpRegistryService extends Service {
   }
 }
 
-export interface ArtifactAttachInput {
-  workspaceId: string
-  threadId: string
-  turnId?: string
-  kind: string
-  label: string
-  uri: string
-  metadata?: unknown
-}
-
 /** Thin seam over the persisted artifact repository. */
 export class ArtifactService extends Service {
   private readonly store: HephStore
@@ -604,8 +577,6 @@ export class ArtifactService extends Service {
     return this.store.artifacts.listByThread(threadId)
   }
 }
-
-export type GateHook = (event: StoreDomainEvent) => void | Promise<void>
 
 /**
  * Observers-only gate seam. Hooks fire on gate lifecycle domain events;

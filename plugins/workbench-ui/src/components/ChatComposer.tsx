@@ -68,6 +68,7 @@ import {
 } from "./composer/useComposerAutocomplete.js"
 import {
   type DraftContext,
+  type FirstMessageRetry,
   useComposerDraft,
 } from "./composer/useComposerDraft.js"
 import { useComposerSessionMeta } from "./composer/useComposerSessionMeta.js"
@@ -106,6 +107,7 @@ function revealSelection(node: HTMLButtonElement | null) {
 }
 
 export interface DraftSubmitPayload extends ComposerMentions {
+  recover: (message: string, first: FirstMessageRetry) => void
   requestId: string
   body: string
   files: File[]
@@ -318,7 +320,7 @@ export function ChatComposer({
     sending ||
     readingFiles > 0 ||
     (!draftMode && attachments.some((a) => !a.artifactId))
-  const staged = contexts.length > 0 || (draftMode && attachments.length > 0)
+  const staged = contexts.length > 0 || attachments.length > 0
   const { stop, stopping, stopTitle, canStop } = useStopExecution(threadId)
   const showStop = !draftMode && !isSubagent && (canStop || stopping)
   const [hasMentions, setHasMentions] = useState(false)
@@ -510,10 +512,14 @@ export function ChatComposer({
           "channel")
     )
       delete mentions.mentionedAgentIds
-    const { requestId, recover, confirm, resetNote, unchanged } = captureDraft(
-      rawBody,
-      mentions,
-    )
+    const {
+      requestId,
+      recover,
+      confirm,
+      resetNote,
+      unchanged,
+      executionConfig,
+    } = captureDraft(rawBody, mentions)
     const notes = new Set(
       contexts.flatMap(({ note }) =>
         note && !trimmed.includes(note) ? [note] : [],
@@ -531,9 +537,7 @@ export function ChatComposer({
       const name = contextId || note ? undefined : /^\/(\S+)/.exec(trimmed)?.[1]
       const local = name && clientCommands.get(name)
       if (local) {
-        editorRef.current?.clear()
-        setBody("")
-        setBefore("")
+        editorRef.current?.clear(true)
         const result: unknown = await local.run({
           args: trimmed.slice(local.name.length + 1).trim(),
           workspaceId: workspaceId || null,
@@ -578,6 +582,7 @@ export function ChatComposer({
         if (!onSubmitDraft) throw new Error(t.requestFailed)
         await onSubmitDraft({
           ...mentions,
+          recover,
           requestId,
           body: messageBody,
           files: sentAttachments.map((a) => a.file),
@@ -593,16 +598,8 @@ export function ChatComposer({
         ...sentFileIds,
         ...sentAttachments.flatMap((a) => (a.artifactId ? [a.artifactId] : [])),
       ]
-      editorRef.current?.clear()
-      setBody("")
-      setBefore("")
-      setFileIds(new Set())
-      setAttachments((current) =>
-        current.filter(
-          (a) => !sentAttachments.includes(a) || (command && a.contextId),
-        ),
-      )
       if (command) {
+        editorRef.current?.clear(true)
         const result = await client.call<{
           ok: boolean
           text?: string
@@ -654,6 +651,13 @@ export function ChatComposer({
         stores.commandResult.set((items) => [...items, message])
         return
       }
+      editorRef.current?.clear()
+      setBody("")
+      setBefore("")
+      setFileIds(new Set())
+      setAttachments((current) =>
+        current.filter((a) => !sentAttachments.includes(a)),
+      )
       if (contexts.length)
         setContexts((current) => current.filter((c) => !contexts.includes(c)))
       if (!draftMode) {
@@ -665,7 +669,9 @@ export function ChatComposer({
           ...mentions,
           threadId,
           requestId,
-          body: messageBody,
+          body:
+            messageBody || sentAttachments.map((a) => a.file.name).join(", "),
+          ...(executionConfig ? { executionConfig } : {}),
           deliveryMode,
           ...(note ? { expectedTurnId: noteTurn } : {}),
           ...(attachmentArtifactIds.length ? { attachmentArtifactIds } : {}),

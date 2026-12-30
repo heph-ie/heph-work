@@ -413,3 +413,103 @@ it("keeps isolation available after a branch listing error and retries both read
   expect(await screen.findByText("feature")).toBeTruthy()
   expect(screen.queryByRole("alert")).toBeNull()
 })
+
+it("keeps the branch list visible during refresh", async () => {
+  const pending = Promise.withResolvers<typeof branches>()
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce(git)
+    .mockResolvedValueOnce(branches)
+    .mockResolvedValueOnce(git)
+    .mockReturnValueOnce(pending.promise)
+  mount(
+    <WorktreeBranchPopover thread={thread} path="/repo" title="Fix" />,
+    call,
+  )
+  fireEvent.click(screen.getByLabelText("Branch and worktree"))
+  const feature = await screen.findByText("feature")
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
+  await waitFor(() => expect(call).toHaveBeenCalledTimes(4))
+  expect(screen.getByText("feature")).toBe(feature)
+  await act(async () => pending.resolve({ ...branches, local: [] }))
+  expect(screen.queryByText("feature")).toBeNull()
+})
+
+it("rechecks only remaining trees after a partial removal failure", async () => {
+  const clean = {
+    canRemove: true,
+    blockers: [],
+    threadIds: [],
+    activeTaskIds: [],
+    pendingGateIds: [],
+    activeTurnIds: [],
+    queuedDeliveryIds: [],
+    untrackedCount: 0,
+    dirtyCount: 0,
+    unpushedCount: 0,
+  }
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce(clean)
+    .mockResolvedValueOnce(clean)
+    .mockResolvedValueOnce(clean)
+    .mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(clean)
+    .mockRejectedValueOnce(new Error("locked"))
+    .mockResolvedValue(clean)
+  const close = vi.fn()
+  mount(
+    <WorktreeRemovalDialog
+      trees={[tree, { ...tree, id: "remaining" }]}
+      onClose={close}
+    />,
+    call,
+  )
+  await screen.findByTestId("worktree-confirm-wt")
+  fireEvent.click(screen.getByText(en.confirmRemove))
+  await waitFor(() =>
+    expect(screen.queryByTestId("worktree-confirm-wt")).toBeNull(),
+  )
+  expect(screen.getByTestId("worktree-confirm-remaining")).toBeTruthy()
+  expect(call.mock.calls.slice(6)).toEqual([
+    ["worktree.inspectRemoval", { worktreeId: "remaining" }],
+  ])
+  fireEvent.click(screen.getByText(en.confirmRemove))
+  await waitFor(() => expect(close).toHaveBeenCalledOnce())
+  expect(
+    call.mock.calls
+      .filter(([method]) => method === "worktree.remove")
+      .map(([, args]) => args.worktreeId),
+  ).toEqual(["wt", "remaining", "remaining"])
+})
+
+it("closes removal review when the displayed checkout changes", async () => {
+  const call = vi.fn(async (method: string) => {
+    if (method === "worktree.inspect") return git
+    if (method === "worktree.branches") return branches
+    return new Promise(() => {})
+  })
+  const stores = createWorkbenchStores()
+  const client = { call } as unknown as DaemonRpcClient
+  const popover = (id: string) => (
+    <AppProvider stores={stores} client={client}>
+      <WorktreeBranchPopover
+        thread={thread}
+        tree={{ ...tree, id }}
+        path={tree.path}
+        title="Fix"
+      />
+    </AppProvider>
+  )
+  const view = render(popover(tree.id))
+  fireEvent.click(screen.getByLabelText("Branch and worktree"))
+  await screen.findByText("feature")
+  fireEvent.click(screen.getByText(en.branchPopover.remove))
+  expect(screen.getByText(en.confirmRemove)).toBeTruthy()
+  view.rerender(popover("other"))
+  view.rerender(popover(tree.id))
+  expect(screen.queryByText(en.confirmRemove)).toBeNull()
+  expect(
+    call.mock.calls.filter(([method]) => method === "worktree.inspectRemoval"),
+  ).toHaveLength(1)
+})

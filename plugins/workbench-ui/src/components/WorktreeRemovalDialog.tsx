@@ -1,6 +1,6 @@
 import type { Worktree } from "@heph/protocol"
-import { Button, Dialog, useAsyncResource } from "@heph/ui"
-import { useState } from "react"
+import { Button, Dialog, formatErrorMessage, useAsyncResource } from "@heph/ui"
+import { useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { removeEntity } from "../lib/project-helpers.js"
@@ -35,13 +35,16 @@ export function WorktreeRemovalDialog({
   const labels: Record<string, string> = worktreeRemoval.labels
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const removed = useRef(new Set<string>())
   const inspect = (worktreeId: string) =>
     client.call<Impact>("worktree.inspectRemoval", { worktreeId })
   const review = useAsyncResource(
     async () => {
       const results = []
-      for (const tree of trees)
+      for (const tree of trees) {
+        if (removed.current.has(tree.id)) continue
         results.push({ tree, impact: await inspect(tree.id) })
+      }
       return results
     },
     { key: trees.map((w) => w.id).join("\0") },
@@ -72,12 +75,14 @@ export function WorktreeRemovalDialog({
           worktreeId: tree.id,
           expectedThreadIds: impact.threadIds,
         })
+        removed.current.add(tree.id)
         stores.worktree.set((prev) => removeEntity(prev, tree.id))
       }
       onClose()
     } catch (cause) {
-      setError(String(cause))
-      toast.show({ tone: "fail", title: String(cause) })
+      const message = formatErrorMessage(cause)
+      setError(message)
+      toast.show({ tone: "fail", title: message })
       await review.refresh()
     } finally {
       setBusy(false)
@@ -117,7 +122,7 @@ export function WorktreeRemovalDialog({
         </p>
       )}
       {review.status === "failed" ? (
-        <p role="alert">{String(review.error)}</p>
+        <p role="alert">{formatErrorMessage(review.error)}</p>
       ) : !review.data ? (
         t.loading
       ) : (

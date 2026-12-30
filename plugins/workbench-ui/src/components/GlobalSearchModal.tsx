@@ -1,8 +1,9 @@
-import { type CommandItem, Dialog as Modal } from "@heph/ui"
+import { type CommandItem, Dialog as Modal, useAsyncResource } from "@heph/ui"
 import { FileText, Folder } from "lucide-react"
-import { Fragment, type ReactNode, useEffect, useMemo, useState } from "react"
-import { useApp } from "../app-context.js"
+import { Fragment, type ReactNode, useMemo, useState } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { delay } from "../lib/delay.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import {
@@ -28,32 +29,30 @@ function highlight(text: string, query: string) {
 type FileHit = { path: string; name: string; dir: string }
 type Row = { id: string; section: string; run: () => void; content: ReactNode }
 
-function useSearch<T>(request: (() => Promise<readonly T[]>) | null) {
-  const [results, setResults] = useState<readonly T[]>([])
-  const [status, setStatus] = useState<"pending" | "error" | "idle">("idle")
-  useEffect(() => {
-    setResults([])
-    setStatus(request ? "pending" : "idle")
-    if (!request) return
-    let current = true
-    const timer = setTimeout(() => {
-      request()
-        .then((data) => {
-          if (current) {
-            setResults(data)
-            setStatus("idle")
-          }
-        })
-        .catch(() => {
-          if (current) setStatus("error")
-        })
-    }, 180)
-    return () => {
-      current = false
-      clearTimeout(timer)
-    }
-  }, [request])
-  return { results, status }
+function useSearch<T>(
+  key: readonly unknown[],
+  enabled: boolean,
+  request: () => Promise<readonly T[]>,
+) {
+  const { client } = useApp()
+  const generation = useEndpointGeneration()
+  const search = useAsyncResource(
+    async ({ signal }) => {
+      await delay(180, signal)
+      if (signal.aborted || generation !== client.endpointGeneration) return []
+      return request()
+    },
+    { key: JSON.stringify([generation, key]), enabled },
+  )
+  return {
+    results: search.data ?? [],
+    status:
+      search.status === "failed"
+        ? "error"
+        : search.status === "loading"
+          ? "pending"
+          : "idle",
+  }
 }
 
 function matches(text: string, query: string) {
@@ -112,31 +111,22 @@ export function GlobalSearchModal({
   const threadId = route?.kind === "channel" ? route.threadId : undefined
   const [selection, setSelection] = useState<string>()
   const messages = useSearch(
-    useMemo(
-      () =>
-        !mode && query
-          ? () =>
-              client
-                .messageSearch({ query, workspaceId, limit: 30 })
-                .then((result) => result.hits ?? [])
-          : null,
-      [client, mode, query, workspaceId],
-    ),
+    [query, workspaceId],
+    !mode && !!query,
+    async () =>
+      (await client.messageSearch({ query, workspaceId, limit: 30 })).hits ??
+      [],
   )
   const files = useSearch(
-    useMemo(
-      () =>
-        activeWorkspaceId && (mode === "#" || (!mode && query))
-          ? () =>
-              client.call<FileHit[]>("workspace.searchFiles", {
-                workspaceId: activeWorkspaceId,
-                threadId,
-                query,
-                limit: mode ? 50 : 6,
-              })
-          : null,
-      [activeWorkspaceId, threadId, client, mode, query],
-    ),
+    [activeWorkspaceId, threadId, query, mode],
+    !!activeWorkspaceId && (mode === "#" || (!mode && !!query)),
+    () =>
+      client.call<FileHit[]>("workspace.searchFiles", {
+        workspaceId: activeWorkspaceId,
+        threadId,
+        query,
+        limit: mode ? 50 : 6,
+      }),
   )
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)

@@ -1,4 +1,4 @@
-import { Button } from "@heph/ui"
+import { Button, formatErrorMessage } from "@heph/ui"
 import { ChevronDown, ChevronRight, Minus, Plus, Undo2 } from "lucide-react"
 import { memo, useState } from "react"
 import { ChangedFilesTree } from "./ChangedFilesTree.js"
@@ -78,7 +78,7 @@ export const ChangesPanel = memo(function ChangesPanel({
     } catch (error) {
       ctx.toast.show({
         title: zh ? "Git 操作失败" : "Git action failed",
-        description: error instanceof Error ? error.message : String(error),
+        description: formatErrorMessage(error),
         tone: "fail",
       })
     } finally {

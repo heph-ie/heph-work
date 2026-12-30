@@ -4,14 +4,17 @@ import {
   Dialog,
   EmptyState,
   Field,
+  formatErrorMessage,
   Input,
   Select,
   StatusBadge,
   SurfaceCard,
+  useAsyncResource,
+  useKeyedMutation,
 } from "@heph/ui"
 import { RefreshCw, Trash2 } from "lucide-react"
 import { type KeyboardEvent, useEffect, useState } from "react"
-import { useApp } from "../app-context.js"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import type { DiscoverState } from "../plugin-restart.js"
 import type { PluginInstallTarget } from "../rpc-client.js"
@@ -122,6 +125,11 @@ function guardIme(event: KeyboardEvent<HTMLInputElement>) {
 }
 
 export function SettingsDiscoverTab(props: DiscoverProps) {
+  const generation = useEndpointGeneration()
+  return <Discover key={generation} {...props} />
+}
+
+function Discover(props: DiscoverProps) {
   const { client, t } = useApp()
   const [limit, setLimit] = useState(pageSize)
   const [state, setState] = useState<DiscoverState>(
@@ -142,41 +150,38 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
   }
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [inspected, setInspected] = useState<Inspection>()
-  const [catalog, setCatalog] = useState<Catalog>()
-  const [error, setError] = useState("")
+  const [inspections, setInspections] = useState(
+    new Map<CatalogEntry, Inspection>(),
+  )
   const [request, setRequest] = useState({
     query: query.trim(),
     refresh: false,
   })
   function refresh() {
+    setLimit(pageSize)
+    setInspections(new Map())
+    setInspected(undefined)
     setRequest({ query: query.trim(), refresh: true })
   }
   useEffect(() => {
     if (query.trim() === request.query) return
-    const timer = setTimeout(
-      () => setRequest({ query: query.trim(), refresh: false }),
-      180,
-    )
+    const timer = setTimeout(() => {
+      setInspections(new Map())
+      setRequest({ query: query.trim(), refresh: false })
+    }, 180)
     return () => clearTimeout(timer)
   }, [query, request.query])
-  useEffect(() => {
-    let cancelled = false
-    setLimit(pageSize)
-    setCatalog(undefined)
-    setError("")
-    client
-      .call<Catalog>("plugin.discover", request)
-      .then((result) => {
-        if (!cancelled) setCatalog(result)
-      })
-      .catch((cause) => {
-        if (!cancelled) setError(String(cause))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [client, request])
+  const resource = useAsyncResource(
+    () => client.call<Catalog>("plugin.discover", request),
+    { key: request },
+  )
+  const catalog = resource.data
+  const error =
+    resource.status === "failed" ? formatErrorMessage(resource.error) : ""
   const entries = catalog?.entries ?? []
+  function inspectionFor(entry: CatalogEntry) {
+    return inspections.get(entry) ?? entry.inspection
+  }
   const categories = [
     ...new Set(
       entries.flatMap((entry) => (entry.category ? [entry.category] : [])),
@@ -184,15 +189,7 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
   ]
   function updateInspection(entry: CatalogEntry, inspection: Inspection) {
     setInspected(inspection)
-    setCatalog(
-      (current) =>
-        current && {
-          ...current,
-          entries: current.entries.map((row) =>
-            row === entry ? { ...row, inspection } : row,
-          ),
-        },
-    )
+    setInspections((current) => new Map(current).set(entry, inspection))
   }
   // Keep the just-opened diagnosis visible even if it reports incompatibility.
   // Reapplying the filter uses the new assessment.
@@ -200,9 +197,9 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
   const visible = entries.filter(
     (entry) =>
       (!selectedCategory || entry.category === selectedCategory) &&
-      ((inspected && inspected === entry.inspection) ||
+      ((inspected && inspected === inspectionFor(entry)) ||
         matchesFilter(
-          entry.inspection?.assessment.level ??
+          inspectionFor(entry)?.assessment.level ??
             entry.assessment?.level ??
             "unverified",
           filter,
@@ -325,6 +322,7 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
             entry.npm,
           ])}
           entry={entry}
+          inspection={inspectionFor(entry)}
           onInspect={(inspection) => updateInspection(entry, inspection)}
           {...props}
         />
@@ -353,21 +351,43 @@ export function SettingsDiscoverTab(props: DiscoverProps) {
 
 function PluginCard({
   entry,
+  inspection,
   installed,
   blocked,
   onInstall,
   onInspect,
 }: DiscoverProps & {
   entry: CatalogEntry
+  inspection?: Inspection
   onInspect: (inspection: Inspection) => void
 }) {
   const { client, t, locale } = useApp()
-  const { inspection } = entry
   const [expanded, setExpanded] = useState(false)
-  const [error, setError] = useState("")
-  const [phase, setPhase] = useState<"checking" | "installing">()
-  const busy = !!phase
   const { id, npm, repo } = entry
+  const preflight = useAsyncResource(
+    () =>
+      client.call<Inspection>("plugin.inspectRemote", {
+        id,
+        npm,
+        repo,
+        ref: entry.ref,
+        path: entry.path,
+      }),
+    { key: entry, enabled: expanded && !inspection },
+  )
+  useEffect(() => {
+    if (preflight.data && !inspection) onInspect(preflight.data)
+  }, [preflight.data, inspection, onInspect])
+  const installAction = useKeyedMutation()
+  const checking = preflight.status === "loading"
+  const installing = installAction.isPending("install")
+  const busy = checking || installing
+  const error =
+    preflight.status === "failed"
+      ? formatErrorMessage(preflight.error)
+      : installAction.error !== undefined
+        ? formatErrorMessage(installAction.error)
+        : ""
   const summary = inspection?.manifestSummary
   const assessment: Assessment = inspection?.assessment ??
     entry.assessment ?? { level: "unverified" }
@@ -409,42 +429,24 @@ function PluginCard({
   )
   const permissions = assessment.permissions ?? entry.permissions
   const canConfirm = expanded && inspection && level !== "unsupported"
-  async function inspect() {
-    setPhase("checking")
-    setError("")
-    try {
-      const result =
-        inspection ??
-        (await client.call<Inspection>("plugin.inspectRemote", {
-          id,
-          npm,
-          repo,
-          ref: entry.ref,
-          path: entry.path,
-        }))
+  function inspect() {
+    if (preflight.status === "failed") void preflight.refresh()
+    else {
       setExpanded(true)
-      onInspect(result)
-    } catch (cause) {
-      setError(String(cause))
-    } finally {
-      setPhase(undefined)
+      if (inspection) onInspect(inspection)
     }
   }
   async function install() {
     if (!canConfirm || busy || blocked) return
-    setPhase("installing")
-    setError("")
-    try {
-      if (repo && !npm)
-        await onInstall({ repo, ref: entry.ref, path: entry.path })
-      else if (assessment.recommendedSpec)
-        await onInstall({ spec: assessment.recommendedSpec })
-      else throw new Error(t.requestFailed)
-    } catch (cause) {
-      setError(String(cause))
-    } finally {
-      setPhase(undefined)
-    }
+    await installAction
+      .run("install", async () => {
+        if (repo && !npm)
+          await onInstall({ repo, ref: entry.ref, path: entry.path })
+        else if (assessment.recommendedSpec)
+          await onInstall({ spec: assessment.recommendedSpec })
+        else throw new Error(t.requestFailed)
+      })
+      .catch(() => {}) // Render the mutation error in this card.
   }
   return (
     <SurfaceCard className="grid min-w-0 gap-3 p-4 text-[13px]">
@@ -478,8 +480,10 @@ function PluginCard({
             size="sm"
             variant="ghost"
             disabled={busy}
-            aria-expanded={expanded}
-            onClick={() => (expanded ? setExpanded(false) : void inspect())}
+            aria-expanded={!!inspection && expanded}
+            onClick={() =>
+              expanded && inspection ? setExpanded(false) : inspect()
+            }
           >
             {busy && (plugin || entry.installed)
               ? t.pluginChecking
@@ -495,10 +499,10 @@ function PluginCard({
                 size="sm"
                 variant="primary"
                 disabled={blocked || busy || !spec || level === "unsupported"}
-                onClick={() => void inspect()}
+                onClick={inspect}
               >
                 <span aria-live="polite">
-                  {phase === "checking" ? t.pluginChecking : t.install}
+                  {checking ? t.pluginChecking : t.install}
                 </span>
               </Button>
             )
@@ -568,9 +572,7 @@ function PluginCard({
               disabled={busy || blocked}
               onClick={() => void install()}
             >
-              {phase === "installing"
-                ? t.pluginInstalling
-                : t.confirmPluginInstall}
+              {installing ? t.pluginInstalling : t.confirmPluginInstall}
             </Button>
           )}
         </section>
@@ -602,48 +604,38 @@ function SourcesDialog({
   onChange: () => void
 }) {
   const { client, t } = useApp()
-  const [sources, setSources] = useState<Source[]>([])
   const [url, setUrl] = useState("")
-  const [busy, setBusy] = useState(true)
-  const [error, setError] = useState("")
-
-  useEffect(() => {
-    let cancelled = false
-    client
-      .call<Source[]>("plugin.sources.list")
-      .then((rows) => {
-        if (!cancelled) setSources(rows)
-      })
-      .catch((cause) => {
-        if (!cancelled) setError(String(cause))
-      })
-      .finally(() => {
-        if (!cancelled) setBusy(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [client])
+  const key = client.endpointGeneration
+  const resource = useAsyncResource(
+    () => client.call<Source[]>("plugin.sources.list"),
+    { key },
+  )
+  const sources = resource.data ?? []
+  const mutation = useKeyedMutation()
+  const busy = resource.status === "loading" || mutation.isPending("sources")
+  const error =
+    mutation.error !== undefined
+      ? formatErrorMessage(mutation.error)
+      : resource.status === "failed"
+        ? formatErrorMessage(resource.error)
+        : ""
   async function mutate(id?: string) {
     if (busy) return
-    setBusy(true)
-    setError("")
-    try {
-      if (id) await client.call("plugin.sources.remove", { id })
-      else {
-        await client.call("plugin.sources.add", {
-          name: new URL(url.trim()).host,
-          url: url.trim(),
-        })
-        setUrl("")
-      }
-      onChange()
-      setSources(await client.call<Source[]>("plugin.sources.list"))
-    } catch (cause) {
-      setError(String(cause))
-    } finally {
-      setBusy(false)
-    }
+    await mutation
+      .run("sources", async () => {
+        if (id) await client.call("plugin.sources.remove", { id })
+        else {
+          await client.call("plugin.sources.add", {
+            name: new URL(url.trim()).host,
+            url: url.trim(),
+          })
+          setUrl("")
+        }
+        if (key !== client.endpointGeneration) return
+        onChange()
+        await resource.refresh()
+      })
+      .catch(() => {}) // Render the mutation error in this dialog.
   }
   return (
     <Dialog

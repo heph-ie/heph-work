@@ -1,20 +1,23 @@
 import {
   Button,
   Field,
+  formatErrorMessage,
   Input,
   SegmentedControl,
   SettingsCard,
   SettingsRow,
   StatusBadge,
   type StatusKind,
+  useAsyncResource,
+  useKeyedMutation,
 } from "@heph/ui"
 import { ChevronRight, RefreshCw, RotateCw } from "lucide-react"
-import { type ReactNode, useCallback, useState } from "react"
-import { useApp } from "../app-context.js"
+import { type ReactNode, useState } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { CopyButton } from "../components/CopyButton.js"
 import { SettingsPage } from "../components/SettingsPage.js"
 import { useStore } from "../hooks.js"
-import { useAsyncResource } from "../lib/async-resource.js"
+import { delay } from "../lib/delay.js"
 import { getDesktopBridge } from "../lib/desktop.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
@@ -24,19 +27,27 @@ import { showSettingsSaved } from "./settings-saved.js"
 
 export function SettingsDaemonView() {
   const { stores, t, client } = useApp()
-  const [restarting, setRestarting] = useState(false)
-  const [error, setError] = useState("")
-  async function restart() {
-    setRestarting(true)
-    setError("")
-    try {
-      if (!(await requestDaemonRestart(client, daemon.endpoint?.url)))
-        setError(t.manualRestart)
-    } catch (cause) {
-      setError(String(cause))
-    } finally {
-      setRestarting(false)
-    }
+  const generation = useEndpointGeneration()
+  const mutation = useKeyedMutation<number>()
+  const restarting = mutation.isPending(generation)
+  const [failure, setFailure] = useState<{
+    generation: number
+    message: string
+  }>()
+  const error =
+    failure?.generation === generation ? failure?.message : undefined
+  function restart() {
+    return mutation.run(generation, async () => {
+      setFailure(undefined)
+      try {
+        if (
+          (await requestDaemonRestart(client, daemon.endpoint?.url)) === false
+        )
+          setFailure({ generation, message: t.manualRestart })
+      } catch (cause) {
+        setFailure({ generation, message: formatErrorMessage(cause) })
+      }
+    })
   }
   const daemon = useStore(stores.daemon)
   const [switcherOpen, setSwitcherOpen] = useState(false)
@@ -133,8 +144,8 @@ export function SettingsDaemonView() {
           <DaemonConnectionForm onSaved={() => setSwitcherOpen(false)} />
         )}
       </SettingsCard>
-      <Guardrails key={daemon.endpoint?.url} />
-      <Storage key={`storage-${daemon.endpoint?.url}`} />
+      <Guardrails key={generation} />
+      <Storage key={`storage-${generation}`} />
       <SettingsCard title={t.daemonDiagnostics}>
         <Disclosure label={t.daemonLogs} key={daemon.endpoint?.url}>
           <LogBox />
@@ -200,10 +211,8 @@ function Disclosure({
 function DataPaths() {
   const { client, t } = useApp()
   const paths = useAsyncResource(
-    useCallback(
-      () => client.call<{ homeDir: string; dbPath: string }>("daemon.info"),
-      [client],
-    ),
+    () => client.call<{ homeDir: string; dbPath: string }>("daemon.info"),
+    { key: client.endpointGeneration },
   )
   if (paths.status === "failed")
     return <LoadFailure error={paths.error} retry={paths.refresh} />
@@ -239,7 +248,7 @@ function LoadFailure({
       role="alert"
       className="flex items-center justify-between gap-2 px-4 py-3 text-status-fail-fg"
     >
-      <span className="break-all">{String(error)}</span>
+      <span className="break-all">{formatErrorMessage(error)}</span>
       <Button size="sm" onClick={() => void retry()}>
         {t.retry}
       </Button>
@@ -250,9 +259,9 @@ function LoadFailure({
 function Storage() {
   const confirm = useDangerConfirm()
   const { client, t } = useApp()
-  const stats = useAsyncResource(
-    useCallback(() => client.call<Stats>("storage.stats"), [client]),
-  )
+  const stats = useAsyncResource(() => client.call<Stats>("storage.stats"), {
+    key: client.endpointGeneration,
+  })
   const [feedback, setFeedback] = useState("")
   const [busy, setBusy] = useState(false)
   async function clear(all: boolean) {
@@ -270,7 +279,7 @@ function Storage() {
       setFeedback(t.storageFreed(size(freedBytes)))
       await stats.refresh()
     } catch (error) {
-      setFeedback(String(error))
+      setFeedback(formatErrorMessage(error))
     } finally {
       setBusy(false)
     }
@@ -336,13 +345,15 @@ function Storage() {
 function LogBox() {
   const { client, t } = useApp()
   const [level, setLevel] = useState<"all" | "warn" | "error">("all")
+  const generation = useEndpointGeneration()
   const logs = useAsyncResource(
-    useCallback(async () => {
+    async () => {
       const data = await client.call<{ entries: Entry[] }>("daemon.logs", {
         level,
       })
       return data?.entries ?? []
-    }, [client, level]),
+    },
+    { key: `${generation}:${level}` },
   )
   const colors = {
     info: "bg-subtle text-ink-secondary",
@@ -378,7 +389,7 @@ function LogBox() {
           className="flex items-center justify-between gap-2 text-status-fail-fg"
         >
           <span className="break-words">
-            {t.daemonLogsFailed} · {String(logs.error)}
+            {t.daemonLogsFailed} · {formatErrorMessage(logs.error)}
           </span>
           <Button size="sm" onClick={() => void logs.refresh()}>
             {t.retry}
@@ -480,6 +491,11 @@ export async function requestDaemonRestart(
   client: DaemonRpcClient,
   endpoint?: string,
 ) {
+  const generation = client.endpointGeneration
+  const signal = client.endpointSignal
+  const expired = () =>
+    signal?.aborted || generation !== client.endpointGeneration
+  if (expired()) return
   const bridge = getDesktopBridge()
   if (
     bridge?.restartDaemon &&
@@ -488,37 +504,44 @@ export async function requestDaemonRestart(
     const resume = client.pauseForRestart()
     try {
       await bridge.restartDaemon()
+      if (expired()) return
       return true
     } catch (error) {
+      if (expired()) return
       resume()
       throw error
     }
   }
-  const result = await client.call<{ restarting: boolean; pid?: number }>(
-    "daemon.restart",
-    {},
-  )
+  let result: { restarting: boolean; pid?: number }
+  try {
+    result = await client.call<typeof result>("daemon.restart", {})
+  } catch (error) {
+    if (expired()) return
+    throw error
+  }
+  if (expired()) return
   if (result.restarting && result.pid) {
     // One health probe loop owns reconnection while the server replaces itself.
     const resume = client.pauseForRestart()
     const deadline = Date.now() + 60_000
-    let delay = 1500
+    let interval = 1500
     while (Date.now() + 500 < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, delay))
-      delay = 500
-      let timer: ReturnType<typeof setTimeout> | undefined
+      await delay(interval, signal)
+      if (expired()) return
+      interval = 500
+      const probe = new AbortController()
       try {
         const health = await Promise.race([
           client.call<{ status?: string; pid?: number }>("daemon.health"),
-          new Promise<null>((resolve) => {
-            timer = setTimeout(
-              () => resolve(null),
-              Math.min(2000, deadline - Date.now()),
-            )
-          }),
+          delay(
+            Math.min(2000, deadline - Date.now()),
+            AbortSignal.any([signal, probe.signal]),
+          ),
         ])
+        if (expired()) return
         if (
-          health?.status === "ok" &&
+          health &&
+          health.status === "ok" &&
           health.pid &&
           health.pid !== result.pid
         ) {
@@ -526,9 +549,10 @@ export async function requestDaemonRestart(
           return true
         }
       } catch {
+        if (expired()) return
         // The endpoint may be unavailable while heph-workd starts.
       } finally {
-        clearTimeout(timer)
+        probe.abort()
       }
     }
     resume()
@@ -544,7 +568,7 @@ const defaults = {
 function Guardrails() {
   const { client, t } = useApp()
   const settings = useAsyncResource(
-    useCallback(async () => {
+    async () => {
       const { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes } =
         await client.call<typeof defaults>("settings.get")
       if (
@@ -554,7 +578,8 @@ function Guardrails() {
       )
         throw new Error(t.requestFailed)
       return { idleTimeoutMinutes, maxAutoHops, gateTimeoutMinutes }
-    }, [client, t.requestFailed]),
+    },
+    { key: client.endpointGeneration },
   )
   const [draft, setValues] = useState<typeof defaults>()
   const [saved, setSaved] = useState<typeof defaults>()
@@ -572,7 +597,7 @@ function Guardrails() {
       setValues(undefined)
       setFeedback("")
     } catch (error) {
-      setFeedback(String(error))
+      setFeedback(formatErrorMessage(error))
     } finally {
       setBusy(false)
     }

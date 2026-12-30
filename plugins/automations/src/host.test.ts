@@ -717,7 +717,7 @@ it("rechecks an agent archived while automation approval was pending", async () 
     request,
     caller,
   )
-  if (!approval) throw new Error("Missing approval")
+  if (!approval?.execute) throw new Error("Missing approval")
   agents[0].archivedAt = "2026-12-01"
   await expect(approval.execute()).rejects.toThrow(/active agent/)
   expect(items).toHaveLength(0)
@@ -733,7 +733,7 @@ it("reviews model, options and fast schedules, then lists overrides without secr
     configOptions: { effort: "low" },
   }
   const approval = await create.prepare?.(input, caller)
-  if (!approval) throw new Error("Missing approval")
+  if (!approval?.execute) throw new Error("Missing approval")
   expect(approval.confirm?.detail).toContain("Runs every 1 min")
   expect(approval.confirm?.detail).toContain("Model: small")
   expect(approval.confirm?.detail).toContain("effort: low")
@@ -772,7 +772,7 @@ it("shows only effective changes, binds reviewed options and clears overrides on
     intervalMinutes: 2,
   }
   const prepared = await update.prepare?.({ id, patch }, caller)
-  if (!prepared) throw new Error("Missing approval")
+  if (!prepared?.execute) throw new Error("Missing approval")
   const detail = prepared.confirm?.detail
   expect(detail).toContain("Model: Default → mini")
   expect(detail).toContain("effort: Default → low")
@@ -840,7 +840,7 @@ it("rejects invalid updates, foreign or archived agents, and stale revisions", a
       { id, patch: { agentProfileId: "reviewer" } },
       caller,
     )
-    if (!prepared) throw new Error("Missing approval")
+    if (!prepared?.execute) throw new Error("Missing approval")
     items[0] = { ...items[0], ...patch }
     await expect(prepared.execute()).rejects.toThrow(/changed during approval/)
   }
@@ -924,7 +924,8 @@ it("rejects stale approvals for edits including action-only changes", async () =
       caller,
     )
     const run = await findTool("automation_run_now").prepare?.({ id }, caller)
-    if (!toggle || !run) throw new Error("missing prepared tools")
+    if (!toggle?.execute || !run?.execute)
+      throw new Error("missing prepared tools")
     await call("automations.update", { id, patch })
     await expect(toggle.execute()).rejects.toThrow(/changed during approval/)
     await expect(run.execute()).rejects.toThrow(/changed during approval/)
@@ -939,7 +940,7 @@ it("creates exactly the reviewed automation when the input is mutated", async ()
   const create = findTool("automation_create")
   const input = create.parseInput?.(request) as typeof request
   const prepared = await create.prepare?.(input, caller)
-  if (!prepared) throw new Error("missing preparation")
+  if (!prepared?.execute) throw new Error("missing preparation")
   input.prompt = "changed"
   await prepared.execute()
   expect(items[0].prompt).toBe(request.prompt)

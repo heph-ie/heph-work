@@ -1,5 +1,12 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { Button, Dialog, DropdownMenu, Select } from "@heph/ui"
+import type { GitSyncCode } from "@heph/plugin-sdk/host"
+import {
+  Button,
+  Dialog,
+  DropdownMenu,
+  formatErrorMessage,
+  Select,
+} from "@heph/ui"
 import { Ellipsis, LoaderCircle } from "lucide-react"
 import { useRef, useState } from "react"
 import { useCommitDraft } from "./useCommitDraft.js"
@@ -21,6 +28,36 @@ interface Props {
   status: GitStatus
   disabled?: boolean
   onRefresh: () => void
+}
+
+const syncErrors: Record<GitSyncCode, [string, string]> = {
+  ACCOUNT_AMBIGUOUS: ["Select a Git account.", "请选择 Git 账户。"],
+  ACCOUNT_MISSING: ["Connect a Git account.", "请连接 Git 账户。"],
+  AUTH_INVALID: ["Reconnect your Git account.", "请重新连接 Git 账户。"],
+  SECRET_UNAVAILABLE: [
+    "Check access to your Git credentials.",
+    "请检查 Git 凭据的访问权限。",
+  ],
+  NON_FAST_FORWARD: [
+    "Fetch and review diverging branches.",
+    "请抓取并检查分叉的分支。",
+  ],
+  INVALID_REMOTE: ["Check the Git remote address.", "请检查 Git 远端地址。"],
+  UNKNOWN_REMOTE: ["Configure a Git remote.", "请配置 Git 远端。"],
+  REMOTE_REWRITTEN: [
+    "Review Git URL rewrite rules.",
+    "请检查 Git 地址重写规则。",
+  ],
+  TIMEOUT: [
+    "Timed out. Check remote state before retrying.",
+    "操作超时，请核实远端状态后再重试。",
+  ],
+  CANCELLED: ["Git operation cancelled.", "Git 操作已取消。"],
+  GIT_FAILED: ["Git operation failed.", "Git 操作失败。"],
+  STALE_REVIEW: [
+    "Changes detected. Review the refreshed snapshot.",
+    "内容已变化，请重新检查",
+  ],
 }
 
 export function useGitActions({
@@ -55,15 +92,16 @@ export function useGitActions({
   const disabled =
     !!pending || busy || !!status.activeWriter || draft.started !== undefined
   const canCommit = !disabled && !blocked && !!draft.message.trim()
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<unknown>) {
     if (disabled || running.current) return
     running.current = true
     setBusy(true)
+    setRetryBranch(undefined)
     setError("")
     try {
       await action()
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error))
+      setError(formatErrorMessage(error))
     } finally {
       running.current = false
       setBusy(false)
@@ -74,24 +112,25 @@ export function useGitActions({
   async function invoke(method: string, options: object = {}) {
     const result = await ctx.rpc.call<{
       ok: boolean
+      sha?: string
       code?: string
       error?: string
     }>(`worktree.${method}`, { ...scope, ...options })
     if (!result.ok) {
-      if (result.code === "STALE_REVIEW")
-        throw new Error(
-          zh
-            ? "内容已变化，请重新检查"
-            : "Changes detected. Review the refreshed snapshot.",
-        )
+      if (result.code && Object.hasOwn(syncErrors, result.code))
+        throw new Error(syncErrors[result.code as GitSyncCode][zh ? 1 : 0])
       throw new Error(result.error ?? result.code ?? method)
     }
+    return result
   }
 
-  async function push() {
+  async function push(head = status.headSha ?? undefined) {
     try {
-      await invoke("push", { branch: status.branch })
-      setRetryBranch(undefined)
+      await invoke("push", {
+        branch: status.branch,
+        expectedBranch: status.branch,
+        expectedHead: head,
+      })
     } catch (error) {
       setRetryBranch(status.branch)
       throw error
@@ -101,13 +140,13 @@ export function useGitActions({
   function commit(andPush = false) {
     if (!canCommit) return
     void run(async () => {
-      await invoke("commit", {
+      const result = await invoke("commit", {
         mode,
         message: draft.message.trim(),
         expectedSnapshot: status.snapshotFingerprint,
       })
       draft.edit("")
-      if (andPush) await push()
+      if (andPush) await push(result.sha)
     })
   }
 
@@ -235,7 +274,13 @@ export function GitActionsMenu({ actions }: { actions: GitActions }) {
             disabled: disabled || status.detached,
             separatorBefore: true,
             onSelect: () =>
-              void run(() => invoke("pull", { strategy: "ff-only" })),
+              void run(() =>
+                invoke("pull", {
+                  strategy: "ff-only",
+                  expectedBranch: status.branch,
+                  expectedHead: status.headSha ?? undefined,
+                }),
+              ),
           },
           {
             id: "push",

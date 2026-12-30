@@ -4,6 +4,7 @@ import type {
   HephClientContext,
   InspectorTabSpec,
 } from "@heph/plugin-sdk/client"
+import { formatErrorMessage } from "@heph/ui"
 
 export function matchResourcePattern(
   pattern: string,
@@ -109,7 +110,7 @@ export function createActionBus(onAvailabilityChange?: () => void): ActionBus {
         return {
           status: "failed",
           code: "action_failed",
-          message: error instanceof Error ? error.message : String(error),
+          message: formatErrorMessage(error),
         }
       }
     },

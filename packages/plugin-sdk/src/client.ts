@@ -263,19 +263,19 @@ interface PluginManagerContribution extends UiSlotBase {
   pluginId: string
 }
 
-interface PluginManagerAction extends PluginManagerContribution {
+interface PluginManagerAction<Node> extends PluginManagerContribution {
   label?: string
   getLabel?: () => string
-  render(): unknown
+  render(): Node
 }
 
-interface PluginManagerTab extends PluginManagerAction {
+interface PluginManagerTab<Node> extends PluginManagerAction<Node> {
   label: string
-  icon?: unknown
+  icon?: Node
 }
 
-interface PluginManagerDetailSection extends PluginManagerContribution {
-  render(plugin: HostPluginEntry): unknown
+interface PluginManagerDetailSection<Node> extends PluginManagerContribution {
+  render(plugin: HostPluginEntry): Node
 }
 
 /**
@@ -283,10 +283,10 @@ interface PluginManagerDetailSection extends PluginManagerContribution {
  * `composerAction` / `messageRenderer`) extend this
  * interface via module augmentation instead of changing the service.
  */
-export interface UiSlotRegistry {
-  pluginManagerTab: PluginManagerTab
-  pluginManagerDetailSection: PluginManagerDetailSection
-  pluginManagerAction: PluginManagerAction
+export interface UiSlotRegistry<Node = unknown> {
+  pluginManagerTab: PluginManagerTab<Node>
+  pluginManagerDetailSection: PluginManagerDetailSection<Node>
+  pluginManagerAction: PluginManagerAction<Node>
   overlay: OverlaySpec
   settingsPanel: SettingsPanelSpec
   sidebarItem: SidebarItemSpec
@@ -311,7 +311,7 @@ export interface UiSlotRegistry {
         >
       >
       events: readonly Readonly<TurnEvent>[]
-    }) => unknown
+    }) => Node
   }
   messageRenderer: MessageRendererSpec
 }

@@ -120,6 +120,34 @@ it("fails closed on missing secrets, conflicting headers, embedded credentials a
   ).rejects.toMatchObject({ code: "REMOTE_REWRITTEN" })
 })
 
+it("requires an explicit separator even when the remote matches the verb", async () => {
+  await git("remote", "add", "fetch", url)
+  const resolve = vi.fn(async () => matched)
+  await expect(
+    new GitTransportService({ resolve }).run(cwd, ["fetch", "origin"], {
+      ...options,
+      remote: "fetch",
+    }),
+  ).rejects.toMatchObject({ code: "INVALID_REMOTE" })
+  expect(resolve).not.toHaveBeenCalled()
+})
+
+it("absorbs a late provider rejection after abort", async () => {
+  const controller = new AbortController()
+  const pending = Promise.withResolvers<GitCredentialMatch>()
+  const transport = new GitTransportService({
+    resolve: () => {
+      controller.abort()
+      return pending.promise
+    },
+  })
+  await expect(
+    transport.run(cwd, args, { ...options, signal: controller.signal }),
+  ).rejects.toMatchObject({ code: "CANCELLED" })
+  pending.reject(new Error("late failure"))
+  await new Promise((resolve) => setImmediate(resolve))
+})
+
 it("aborts a delayed provider and never reads a late lease", async () => {
   const { promise, resolve } = Promise.withResolvers<GitCredentialMatch>()
   const readSecret = vi.fn(async () => canary)

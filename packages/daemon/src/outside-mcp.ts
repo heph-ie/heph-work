@@ -6,6 +6,7 @@ import {
   boundUtf8Envelope,
   utf8Prefix,
 } from "@heph/node-kit/utf8"
+import { mcpInputSchema } from "@heph/plugin-sdk/host"
 import {
   type Automation,
   AutomationIsolationSchema,
@@ -71,7 +72,7 @@ function tool<T extends z.ZodObject>(
   format: (text: string, input: z.output<T>) => string = (text) =>
     boundSerializedJson(text, maxBytes),
 ) {
-  const { $schema, ...inputSchema } = z.toJSONSchema(schema, { io: "input" })
+  const inputSchema = mcpInputSchema(z.toJSONSchema(schema, { io: "input" }))
   return {
     definition: { name, description, inputSchema },
     call: async (args: unknown, client: DaemonClient) => {

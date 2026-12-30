@@ -28,16 +28,21 @@ async function prepareThread(
   if (!options.prompt.trim())
     throw new Error("Provide a prompt with -p or stdin.")
   let thread: Thread | undefined
+  let expectedAgentId: string | undefined
   let workspace: Workspace
   if (options.thread !== undefined) {
     // Thread ids are globally unique. Allow -t even outside the workspace.
     const snapshot = await client.rpc<{
+      channels: Channel[]
       threads: Thread[]
       workspaces: Workspace[]
     }>("workbench.snapshot", {}, signal)
     thread = snapshot.threads.find((t) => t.id === options.thread)
     const owner = snapshot.workspaces.find((w) => w.id === thread?.workspaceId)
     if (!thread || !owner) throw new Error("Thread not found.")
+    expectedAgentId =
+      thread.activeAgentProfileId ??
+      snapshot.channels.find((c) => c.id === thread?.channelId)?.leadAgentId
     workspace =
       options.workspace === undefined
         ? owner
@@ -51,6 +56,7 @@ async function prepareThread(
   if (!thread || options.agent !== undefined) {
     const agent = await resolveAgent(client, workspaceId, options.agent, signal)
     if (!agent) throw new Error("Select an available agent with -a <agent-id>.")
+    expectedAgentId = agent.id
     if (!thread) {
       const title = options.prompt.trim().split("\n", 1)[0].slice(0, 80)
       const channel = await client.rpc<Channel>(
@@ -93,28 +99,31 @@ async function prepareThread(
       signal,
     )
   }
-  return thread
+  if (!expectedAgentId) throw new Error("Thread has no execution agent.")
+  return { thread, expectedAgentId }
 }
 
 function dispatch(
   client: DaemonClient,
   threadId: string,
+  expectedAgentId: string,
   body: string,
   authorName?: string,
   signal?: AbortSignal,
 ) {
   return client.rpc<PostHumanMessageResult>(
     "channels.postHumanMessage",
-    { threadId, body, authorName, deliveryMode: "queue" },
+    { threadId, expectedAgentId, body, authorName, deliveryMode: "queue" },
     signal,
   )
 }
 
 export async function postMessage(client: DaemonClient, options: PostOptions) {
-  const thread = await prepareThread(client, options)
+  const { thread, expectedAgentId } = await prepareThread(client, options)
   const { messageId, queued, dispatchedTurns } = await dispatch(
     client,
     thread.id,
+    expectedAgentId,
     options.prompt,
     undefined,
     AbortSignal.timeout(600_000),
@@ -155,7 +164,11 @@ export async function runPrompt(
   let turnId: string | undefined
   let unsubscribe: (() => void) | undefined
   try {
-    const thread = await prepareThread(client, options, signal)
+    const { thread, expectedAgentId } = await prepareThread(
+      client,
+      options,
+      signal,
+    )
     threadId = thread.id
     // The daemon can hold the POST until completion. Correlate its live
     // message before the response arrives, even for identical queued prompts.
@@ -218,7 +231,7 @@ export async function runPrompt(
     signal.addEventListener("abort", () => settled.reject(signal.reason), {
       once: true,
     })
-    dispatch(client, threadId, options.prompt, author, signal)
+    dispatch(client, threadId, expectedAgentId, options.prompt, author, signal)
       .then((result) => {
         messageId = result.messageId
         observeDelivery(result.delivery)

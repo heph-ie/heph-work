@@ -188,7 +188,7 @@ export interface RichComposerHandle {
   appendText(text: string): void
   getSnapshot(): ReturnType<Editor["getJSON"]> | null
   restoreSnapshot(snapshot: ReturnType<Editor["getJSON"]> | null): void
-  clear(): void
+  clear(keepUploads?: boolean): void
   focus(): void
   insertChip(attrs: ChipAttrs): void
   replaceQueryBeforeCaret(triggerChar: string, attrs?: ChipAttrs): void
@@ -344,9 +344,22 @@ export function RichComposerEditor({ ref, ...props }: Props) {
         editor.commands.setContent(snapshot, { emitUpdate: true })
         setEmpty(editor.isEmpty)
       },
-      clear: () => {
-        editor?.commands.clearContent(true)
-        setEmpty(true)
+      clear: (keepUploads) => {
+        if (!editor) return
+        const files: ReturnType<DocNode["toJSON"]>[] = []
+        if (keepUploads) {
+          editor.state.doc.descendants((node) => {
+            if (node.type.name === "mentionChip" && node.attrs.artifactId)
+              files.push(node.toJSON())
+          })
+        }
+        if (files.length) {
+          editor.commands.setContent({
+            type: "doc",
+            content: [{ type: "paragraph", content: files }],
+          })
+        } else editor.commands.clearContent(true)
+        setEmpty(editor.isEmpty)
       },
       focus: () => editor?.view.focus(),
       insertChip: (attrs) => insert(attrs),

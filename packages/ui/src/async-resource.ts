@@ -1,5 +1,9 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react"
 
+export function formatErrorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
 export type Resource<T> =
   | { status: "idle" | "loading"; data?: undefined; error?: undefined }
   | { status: "ready" | "refreshing"; data: T; error?: undefined }
@@ -13,7 +17,7 @@ interface ResourceOptions {
 
 /** Change key to select a new resource. Inline loaders use the latest closure. */
 export function useAsyncResource<T>(
-  load: () => Promise<T>,
+  load: (context: { signal: AbortSignal }) => Promise<T>,
   { key, pollMs, enabled = true }: ResourceOptions = {},
 ) {
   const identity = useRef(key)
@@ -30,19 +34,20 @@ export function useAsyncResource<T>(
     identity.current = key
     if (!enabled) return
     let generation = 0
+    let controller: AbortController | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     let active: Promise<void> | undefined
     let queued: Promise<void> | undefined
     const polling = pollMs !== undefined && pollMs > 0
 
-    async function fetchData(id: number) {
+    async function fetchData(id: number, signal: AbortSignal) {
       setState((prev) =>
         prev.data === undefined
           ? { status: "loading" }
           : { status: "refreshing", data: prev.data },
       )
       try {
-        const data = await loader.current()
+        const data = await loader.current({ signal })
         if (id === generation) setState({ status: "ready", data })
       } catch (error) {
         if (id === generation)
@@ -53,7 +58,9 @@ export function useAsyncResource<T>(
     function start(): Promise<void> {
       clearTimeout(timer)
       const id = ++generation
-      active = fetchData(id).then(() => {
+      controller?.abort()
+      controller = new AbortController()
+      active = fetchData(id, controller.signal).then(() => {
         if (id !== generation) return
         active = undefined
         if (polling) timer = setTimeout(start, pollMs)
@@ -78,6 +85,7 @@ export function useAsyncResource<T>(
       generation++
       clearTimeout(timer)
       request.current = undefined
+      controller?.abort()
     }
   }, [enabled, key, pollMs])
   const refresh = useCallback(

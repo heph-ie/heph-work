@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { lstatSync, realpathSync } from "node:fs"
+import { lstatSync, realpathSync, unlinkSync, writeFileSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
 import { basename, dirname, isAbsolute, resolve } from "node:path"
 import {
@@ -8,6 +8,8 @@ import {
 } from "@heph/node-kit/fs"
 import {
   GitError,
+  listGitWorktrees,
+  resolveCommitSha,
   resolveGitCommonDir,
   resolveGitToplevel,
   runGit,
@@ -138,7 +140,7 @@ async function canResume(
           "--ignored",
         ])
       ).stdout === "" &&
-      (await runGit(path, ["rev-parse", "HEAD"])).stdout.trim() === base &&
+      (await resolveCommitSha(path)) === base &&
       (await runGit(path, ["branch", "--show-current"])).stdout.trim() ===
         branch
     )
@@ -220,6 +222,7 @@ export class WorktreeManager {
     id: string,
     prepare: () => Promise<CreateForThreadInput> | IsolateInput,
   ) {
+    if (this.disposed) throw new Error("Worktree manager disposed")
     this.store.orchestrator.assertThreadAcceptingWork(id)
     // Register synchronously so deletion waits for scope checks as well as Git.
     const job = this.waitForProvisioning([id]).then(async () =>
@@ -269,33 +272,32 @@ export class WorktreeManager {
       const top = await resolveGitToplevel(repo)
       if ((await resolveGitCommonDir(top)) !== common)
         throw new Error("Source repository changed")
-      const baseRef = (
-        await runGit(top, [
-          "rev-parse",
-          "--verify",
-          "--end-of-options",
-          `${input.baseRef ?? "HEAD"}^{commit}`,
-        ])
-      ).stdout.trim()
+      const baseRef = await resolveCommitSha(top, input.baseRef)
 
       const settings = await this.options.getSettings?.()
       const prefix =
         normalizeWorktreeBranchPrefix(settings?.worktreeBranchPrefix ?? "") ??
         DEFAULT_WORKTREE_BRANCH_PREFIX
-      const registered = (
-        await runGit(top, ["worktree", "list", "--porcelain", "-z"])
-      ).stdout.split("\0")
-      const primary = registered[0].slice("worktree ".length)
+      const registered = (await listGitWorktrees(top)).map((tree) => tree.path)
+      const primary = registered[0]
+      // A clean Git status cannot tell us whether a hook already ran. This
+      // marker covers the non-idempotent phase through publication, including
+      // fallback paths selected after a collision.
+      const marker = `${path}.setup-running`
+      if (entry(marker))
+        throw new Error(
+          `Interrupted setup: review the checkout recorded in ${marker} before removing the marker`,
+        )
       let slug = checkoutId
       let branch = prefix + slug
       path = this.managedPath(workspace.rootPath, slug)
       if (
-        !registered.includes(`worktree ${path}`) ||
+        !registered.includes(path) ||
         !(await canResume(path, common, branch, baseRef))
       ) {
         while (
           entry(path) ||
-          registered.includes(`worktree ${path}`) ||
+          registered.includes(path) ||
           this.activeWorktreeForTop(path)
         ) {
           slug = `${checkoutId}-${randomUUID()}`
@@ -305,50 +307,95 @@ export class WorktreeManager {
         if (realpathSync(dirname(path)) !== dirname(path))
           throw new Error("Invalid managed root")
         branch = await this.addWorktree(top, path, prefix + slug, baseRef)
-        await this.prepare(primary, path, workspace.name)
       }
 
       if (this.managedPath(workspace.rootPath, slug) !== path)
         throw new Error("Managed worktree path changed")
       const identity = checkoutIdentity(path)
       if (!identity) throw new Error("Invalid managed checkout")
-      // Publish the checkout and its binding together after all Git I/O.
-      return this.store.orchestrator.transaction(() => {
-        const worktree = this.store.worktrees.create({
-          workspaceId,
-          repoPath: primary,
-          path,
-          branch,
-          baseRef,
-          checkoutIdentity: identity,
+      // Reconcile file preparation even for an interrupted, clean checkout.
+      await this.prepare(primary, path)
+      const verifyCheckout = (current = checkoutIdentity(path)) => {
+        if (
+          current !== identity ||
+          this.managedPath(workspace.rootPath, slug) !== path
+        )
+          throw new Error("Managed worktree path changed")
+      }
+      let marked = false
+      try {
+        await this.hook("setup", primary, path, workspace.name, (current) => {
+          verifyCheckout(current)
+          writeFileSync(marker, path, { flag: "wx", mode: 0o600 })
+          marked = true
         })
-        if ("threadId" in input) {
-          return {
-            thread: this.store.threads.bindWorktree(id, worktree.id),
-            worktree,
+        if (this.disposed) throw new Error("Worktree manager disposed")
+        verifyCheckout()
+        // Publish the checkout and its binding together after all Git I/O.
+        const result = this.store.orchestrator.transaction(() => {
+          const worktree = this.store.worktrees.create({
+            workspaceId,
+            repoPath: primary,
+            path,
+            branch,
+            baseRef,
+            checkoutIdentity: identity,
+          })
+          if ("threadId" in input) {
+            return {
+              thread: this.store.threads.bindWorktree(id, worktree.id),
+              worktree,
+            }
           }
-        }
-        const source = this.store.threads.get(id)
-        if (!source || checkoutPath(this.store, workspace, source) !== repo)
-          throw new Error("Source checkout changed")
-        const sibling = this.store.threads.create({
-          preallocatedThreadId: checkoutId,
-          workspaceId,
-          channelId: source.channelId,
-          title: input.title,
-          activeAgentProfileId: source.activeAgentProfileId,
-          permissionPolicyCeiling: source.permissionPolicyCeiling,
-          worktreeId: worktree.id,
-          repoPath: worktree.path,
+          const source = this.store.threads.get(id)
+          if (!source || checkoutPath(this.store, workspace, source) !== repo)
+            throw new Error("Source checkout changed")
+          const sibling = this.store.threads.create({
+            preallocatedThreadId: checkoutId,
+            workspaceId,
+            channelId: source.channelId,
+            title: input.title,
+            activeAgentProfileId: source.activeAgentProfileId,
+            permissionPolicyCeiling: source.permissionPolicyCeiling,
+            worktreeId: worktree.id,
+            repoPath: worktree.path,
+          })
+          return { thread: sibling, worktree }
         })
-        return { thread: sibling, worktree }
-      })
+        if (marked)
+          await this.bestEffort("clear setup marker", async () =>
+            unlinkSync(marker),
+          )
+        return result
+      } catch (error) {
+        await this.stopSetup(identity)
+        throw error
+      }
     })
   }
 
-  private readonly setups = new Map<string, AbortController>()
+  private disposed = false
+  private readonly setups = new Map<
+    string,
+    { controller: AbortController; done: Promise<unknown> }
+  >()
+
+  private async stopSetup(identity: string) {
+    const job = this.setups.get(identity)
+    job?.controller.abort()
+    await job?.done
+  }
+
+  async dispose() {
+    this.disposed = true
+    await Promise.all(
+      [...this.setups.keys()].map((identity) => this.stopSetup(identity)),
+    )
+  }
 
   async inspectConsumers(path: string) {
+    path = canonical(path)
+    const identity = checkoutIdentity(path)
     const terminals = (await this.options.getTerminals?.()) ?? []
     const activeTerminalIds = terminals
       .filter(({ cwd }) =>
@@ -358,7 +405,7 @@ export class WorktreeManager {
     return {
       activeTerminalIds,
       blockers: [
-        ...(this.setups.has(path) ? ["setup"] : []),
+        ...(identity && this.setups.has(identity) ? ["setup"] : []),
         ...(activeTerminalIds.length ? ["terminals"] : []),
       ],
     }
@@ -377,7 +424,7 @@ export class WorktreeManager {
     }
   }
 
-  private async prepare(root: string, path: string, name: string) {
+  private async prepare(root: string, path: string) {
     await this.bestEffort("sharedDirectories", async () => {
       const primary = parseProjectConfig(root)
       for (const warning of primary.warnings) this.warn(warning)
@@ -390,7 +437,6 @@ export class WorktreeManager {
       const result = await applyWorktreeInclude(root, path)
       for (const warning of result.warnings) this.warn(warning)
     })
-    await this.bestEffort("setup", () => this.hook("setup", root, path, name))
   }
 
   private async hook(
@@ -398,6 +444,7 @@ export class WorktreeManager {
     root: string,
     path: string,
     name: string,
+    beforeSetup?: (identity: string) => void,
   ) {
     const project = parseProjectConfig(kind === "setup" ? path : root)
     for (const warning of project.warnings) this.warn(warning)
@@ -413,22 +460,23 @@ export class WorktreeManager {
       HEPH_WORKTREE_PATH: path,
       HEPH_WORKSPACE_NAME: name,
     }
-    if (kind === "setup" && config?.setupPolicy === "async") {
-      const controller = new AbortController()
-      this.setups.set(path, controller)
-      void runWorktreeHook(script, env, path, 180_000, controller.signal)
-        .catch((error) => {
-          if (!controller.signal.aborted) this.warn(`setup: ${String(error)}`)
-        })
-        .finally(() => this.setups.delete(path))
-    } else {
-      await runWorktreeHook(
-        script,
-        env,
-        path,
-        kind === "setup" ? 180_000 : 60_000,
-      )
+    if (kind === "settle") {
+      await runWorktreeHook(script, env, path, 60_000)
+      return
     }
+    if (this.disposed) throw new Error("Worktree manager disposed")
+    const identity = checkoutIdentity(path)
+    if (!identity || this.setups.has(identity))
+      throw new Error("Invalid or busy setup checkout")
+    beforeSetup?.(identity)
+    const controller = new AbortController()
+    const done = runWorktreeHook(script, env, path, 180_000, controller.signal)
+      .catch((error) => {
+        if (!controller.signal.aborted) this.warn(`setup: ${String(error)}`)
+      })
+      .finally(() => this.setups.delete(identity))
+    this.setups.set(identity, { controller, done })
+    if (config?.setupPolicy !== "async") await done
   }
 
   /** Prefers the configured prefix plus thread ID; falls back to a unique branch when the
@@ -642,17 +690,13 @@ export class WorktreeManager {
     } else {
       await verify()
     }
+    if (identity) await this.stopSetup(identity)
     if (!initial) return { kind: "already_absent" }
     if (this.activeWorktreeForTop(target)) return { kind: "path_reused" }
-    this.setups.get(target)?.abort()
     await this.bestEffort("settle", async () => {
-      const list = await runGit(row.repoPath, [
-        "worktree",
-        "list",
-        "--porcelain",
-        "-z",
-      ])
-      const primary = list.stdout.split("\0", 1)[0].slice("worktree ".length)
+      const primary = (await listGitWorktrees(row.repoPath))[0].path
+      if (checkoutIdentity(target) !== identity)
+        throw new Error("Worktree ownership changed")
       await this.hook("settle", primary, target, workspace.name)
     })
     // Keep the orphan reviewable if the post-hook inspection fails or

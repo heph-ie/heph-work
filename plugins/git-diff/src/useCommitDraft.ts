@@ -1,5 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { formatErrorMessage } from "@heph/ui"
+import { useCallback, useLayoutEffect, useRef, useState } from "react"
 import type { GitScope } from "./useGitSnapshot.js"
 
 export function useCommitDraft(
@@ -8,7 +9,12 @@ export function useCommitDraft(
   mode: "staged" | "tracked",
   fingerprint: string,
 ) {
-  const [message, setMessage] = useState("")
+  const { worktreePath } = scope
+  const [draft, setDraft] = useState<{
+    worktreePath: string
+    message: string
+    generated?: { fingerprint: string; mode: typeof mode }
+  }>()
   const [error, setError] = useState("")
   const [started, setStarted] = useState<number>()
   const request = useRef<string | undefined>(undefined)
@@ -23,10 +29,21 @@ export function useCommitDraft(
       .catch(() => {})
   }, [ctx.rpc])
 
-  // A draft belongs to exactly one snapshot, even if the file count is unchanged.
-  useEffect(() => {
-    if (fingerprint) return cancel
-  }, [cancel, fingerprint])
+  // Manual edits survive refreshes within the same checkout.
+  useLayoutEffect(() => {
+    setDraft((previous) => {
+      if (previous?.worktreePath !== worktreePath) return
+      const source = previous.generated
+      if (
+        source &&
+        (source.mode !== mode || source.fingerprint !== fingerprint)
+      )
+        return
+      return previous
+    })
+    setError("")
+    return cancel
+  }, [cancel, worktreePath, mode, fingerprint])
 
   async function generate() {
     if (request.current) return
@@ -46,10 +63,9 @@ export function useCommitDraft(
         },
       )
       if (request.current === requestId && edits.current === revision)
-        setMessage(message)
+        setDraft({ worktreePath, message, generated: { fingerprint, mode } })
     } catch (error) {
-      if (request.current === requestId)
-        setError(error instanceof Error ? error.message : String(error))
+      if (request.current === requestId) setError(formatErrorMessage(error))
     } finally {
       if (request.current === requestId) {
         request.current = undefined
@@ -60,9 +76,16 @@ export function useCommitDraft(
 
   function edit(value: string) {
     edits.current++
-    setMessage(value)
+    setDraft({ worktreePath, message: value })
     setError("")
   }
 
-  return { message, edit, generate, started, cancel, error }
+  return {
+    message: draft?.message ?? "",
+    edit,
+    generate,
+    started,
+    cancel,
+    error,
+  }
 }

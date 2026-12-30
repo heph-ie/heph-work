@@ -470,7 +470,7 @@ it("passes one transformed input to every agent tool callback", async () => {
     name: "sample_tool",
     description: "Read a number",
     risk: "read",
-    inputJsonSchema: { type: "string" },
+    inputJsonSchema: z.toJSONSchema(z.string()),
     parseInput(raw) {
       calls++
       return z.string().transform(Number).parse(raw)
@@ -489,10 +489,11 @@ it("passes one transformed input to every agent tool callback", async () => {
     },
   })
   const caller = {} as AgentToolCallerContext
+  expect(tool.inputJsonSchema).toEqual({ type: "string" })
   const parsed = tool.parseInput("10")
   expectTypeOf(parsed).toEqualTypeOf<number>()
   expect(await tool.confirmSummary?.(parsed, caller)).toEqual({ title: "10.0" })
-  expect((await tool.prepare?.(parsed, caller))?.execute()).toBe(11)
+  expect((await tool.prepare?.(parsed, caller))?.execute?.()).toBe(11)
   expect(await tool.handler(parsed, caller)).toBe(12)
   expect(calls).toBe(1)
   expect(() => tool.parseInput(10)).toThrow()

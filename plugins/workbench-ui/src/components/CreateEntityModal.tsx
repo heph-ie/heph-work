@@ -3,6 +3,7 @@ import {
   Button,
   Dialog,
   Field,
+  formatErrorMessage,
   Input,
   isImeCompositionKey,
   Select,
@@ -178,7 +179,7 @@ export function CreateEntityModal({
         onClose()
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(formatErrorMessage(cause))
     } finally {
       setSubmitting(false)
     }

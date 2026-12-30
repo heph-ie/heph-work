@@ -793,14 +793,49 @@ it("refreshes only the subscribed tree and releases sockets on scope changes and
   expect(reads()).toBe(1)
   await act(async () => notify("t"))
   expect(reads()).toBe(2)
+  const draft = screen.getByLabelText<HTMLTextAreaElement>("Commit message")
+  fireEvent.change(draft, { target: { value: "manual" } })
+  fireEvent.click(screen.getByTitle("a.ts"))
   await act(async () => {
     state = { ...state, activeThreadId: "other" }
     for (const listener of listeners) listener()
   })
+  expect(screen.getByTestId("git-document")).toBeTruthy()
+  expect(
+    screen.getByLabelText<HTMLTextAreaElement>("Commit message").value,
+  ).toBe("manual")
   expect(sockets[0].close).toHaveBeenCalledOnce()
   expect(reads()).toBe(3)
   await act(async () => notify("t"))
   expect(reads()).toBe(3)
   unmount()
   expect(sockets[1].close).toHaveBeenCalledOnce()
+})
+
+it("backs off failed watch connections and cancels retry on unmount", async () => {
+  vi.useFakeTimers()
+  try {
+    const open = vi.fn(() => {
+      throw new Error("offline")
+    })
+    const client = { ...ctx, ws: { open } }
+    const view = render(
+      <DiffDrawer
+        ctx={client}
+        worktreePath={worktreePath}
+        workspaceId="w"
+        embedded
+      />,
+    )
+    expect(open).toHaveBeenCalledTimes(1)
+    await act(async () => vi.advanceTimersByTimeAsync(2999))
+    expect(open).toHaveBeenCalledTimes(2)
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(open).toHaveBeenCalledTimes(3)
+    view.unmount()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(open).toHaveBeenCalledTimes(3)
+  } finally {
+    vi.useRealTimers()
+  }
 })

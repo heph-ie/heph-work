@@ -606,3 +606,12 @@ export function usePluginInspector() {
     () => controller?.getState() ?? null,
   )
 }
+
+/** Also invalidates resources on a same-URL credential switch. */
+export function useEndpointGeneration() {
+  const { stores, client } = useApp()
+  return useSyncExternalStore(
+    stores.daemon.subscribe,
+    () => client.endpointGeneration,
+  )
+}

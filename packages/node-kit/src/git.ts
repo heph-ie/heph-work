@@ -10,9 +10,10 @@ import {
   utimes,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { resolve } from "node:path"
+import { dirname, resolve } from "node:path"
 import { promisify } from "node:util"
 
+import { gitObjectId } from "./git-history.js"
 import { fingerprintStatus, parsePorcelainStatusV2 } from "./git-status.js"
 
 export {
@@ -71,21 +72,21 @@ function sanitizeGitOutput(text: string) {
     )
 }
 
+const missingRepository = "fatal: not a git repository (or any "
+
 // Never copy arguments, hook output, or an execFile exception into an error.
 // Callers only need a few well-known Git diagnostics to classify failures.
 function diagnostic(stderr: string) {
   if (!stderr) return ""
-  const missing = "fatal: not a git repository (or any "
-  if (stderr.startsWith(missing))
-    return `${missing}of the parent directories): .git`
+  if (stderr.startsWith(missingRepository))
+    return `${missingRepository}of the parent directories): .git`
   const known =
     /not a git repository|already exists|not a working tree|No such file or directory|not possible to fast-forward|non-fast-forward|fetch first|authentication failed|could not read (?:Username|Password)|returned error: (?:401|403)|permission denied|would be overwritten|untracked working tree files|local changes|modified or untracked files|nothing to commit/i
   return stderr.match(known)?.[0] ?? "Git command failed"
 }
 
 export async function readGitBlob(cwd: string, oid: string): Promise<Buffer> {
-  if (!/^(?:[\da-f]{40}|[\da-f]{64})$/i.test(oid))
-    throw new Error("Invalid blob OID")
+  if (!gitObjectId.test(oid.toLowerCase())) throw new Error("Invalid blob OID")
   try {
     const { stdout } = await execFileAsync(
       "git",
@@ -144,7 +145,10 @@ export async function runGit(
       stderr?: string
       stdout?: string
     }
-    const detail = diagnostic(failure.stderr ?? "")
+    const detail =
+      args[0] === "commit" && /^nothing to commit\b/m.test(failure.stdout ?? "")
+        ? "nothing to commit"
+        : diagnostic(failure.stderr ?? "")
     const command =
       /^(?:ls-files|commit|rev-parse|cat-file|worktree|diff|checkout|merge|status|branch|switch|reset|restore|add|stash|log)$/.test(
         args[0],
@@ -177,8 +181,27 @@ async function discover(cwd: string, flag: string) {
   })
   return realpath(resolve(cwd, stdout.replace(/\r?\n$/, "")))
 }
-export function resolveGitToplevel(cwd: string) {
-  return discover(cwd, "--show-toplevel")
+export async function resolveGitToplevel(cwd: string) {
+  try {
+    return await discover(cwd, "--show-toplevel")
+  } catch (error) {
+    if (!isNonGitError(error)) throw error
+    // Git can report a missing repository while .git is only partly
+    // populated. Never authorize shared writers on that diagnostic alone.
+    let dir = await realpath(cwd)
+    for (;;) {
+      const marker = await lstat(resolve(dir, ".git")).catch((cause) => {
+        if (!missing(cause)) throw cause
+      })
+      if (marker)
+        throw new Error("git rev-parse failed: incomplete checkout", {
+          cause: error,
+        })
+      const parent = dirname(dir)
+      if (dir === parent) throw error
+      dir = parent
+    }
+  }
 }
 export async function requireGitRoot(dir: string) {
   const top = await resolveGitToplevel(dir)
@@ -191,6 +214,77 @@ export function resolveGitCommonDir(cwd: string) {
 }
 
 const readOnly = { rawMachineOutput: true, env: { GIT_OPTIONAL_LOCKS: "0" } }
+
+export async function listGitWorktrees(cwd: string) {
+  const { stdout } = await runGit(
+    cwd,
+    ["worktree", "list", "--porcelain", "-z"],
+    readOnly,
+  )
+  const records = stdout.split("\0\0")
+  if (records.pop() !== "" || !records.length)
+    throw new Error("Incomplete Git worktree list")
+  return Promise.all(
+    records.map(async (record) => {
+      const [first, ...fields] = record.split("\0")
+      if (!first.startsWith("worktree "))
+        throw new Error("Invalid Git worktree record")
+      const raw = first.slice("worktree ".length)
+      const path = await realpath(raw).catch((error) => {
+        // Git retains registrations for missing, prunable checkouts.
+        if (!missing(error)) throw error
+        return raw
+      })
+      const value = (prefix: string) =>
+        fields.find((field) => field.startsWith(prefix))?.slice(prefix.length)
+      return {
+        path,
+        branch: value("branch refs/heads/"),
+        head: value("HEAD "),
+        locked: fields.some(
+          (field) => field === "locked" || field.startsWith("locked "),
+        ),
+      }
+    }),
+  )
+}
+
+export async function resolveCommitSha(
+  cwd: string,
+  ref = "HEAD",
+  options: GitOptions = {},
+) {
+  const { stdout } = await runGit(
+    cwd,
+    ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
+    options,
+  )
+  const sha = stdout.trim()
+  if (!gitObjectId.test(sha)) throw new Error("Invalid Git revision")
+  return sha
+}
+
+export async function readTrackedStatus(cwd: string, options: GitOptions = {}) {
+  const { stdout } = await runGit(
+    cwd,
+    ["status", "--porcelain=v2", "-z", "--branch", "-uno"],
+    { ...options, env: { ...options.env, ...readOnly.env } },
+  )
+  return parsePorcelainStatusV2(stdout)
+}
+
+export async function isUnbornHead(cwd: string, options: GitOptions = {}) {
+  return (await readTrackedStatus(cwd, options)).unborn
+}
+
+export async function emptyTreeHash(cwd: string, options: GitOptions = {}) {
+  const { stdout } = await runGit(
+    cwd,
+    ["hash-object", "-t", "tree", "--stdin"],
+    { ...options, stdin: "" },
+  )
+  return stdout.trim()
+}
 
 async function counts(dir: string, cached: boolean) {
   const { stdout } = await runGit(
@@ -497,12 +591,13 @@ export async function withScratchIndex<T>(
   }
 }
 
-/** Only a failed repository probe permits a shared-root fallback. */
+/** A broken gitdir link also reports "not a git repository". Only an
+ * explicit absence in the current directory and its parents is safe. */
 export function isNonGitError(error: unknown): boolean {
   return (
     error instanceof GitError &&
     error.args[0] === "rev-parse" &&
     error.args[1] === "--show-toplevel" &&
-    error.stderr.includes("not a git repository")
+    error.stderr.startsWith(missingRepository)
   )
 }

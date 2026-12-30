@@ -1,6 +1,7 @@
+import { formatErrorMessage, useAsyncResource } from "@heph/ui"
 import { ArrowUp, Folder, FolderOpen } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
-import { useApp } from "../app-context.js"
+import { useEffect, useState } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
 import { Button } from "../primitives/Button.js"
 
@@ -49,74 +50,39 @@ export function DirectoryPicker({
   const { client, t } = useApp()
   const [open, setOpen] = useState(false)
   const [browsePath, setBrowsePath] = useState("")
-  const [listing, setListing] = useState<DirectoryListResult | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  const reqIdRef = useRef(0)
-  const mountedRef = useRef(true)
+  const generation = useEndpointGeneration()
+  const resource = useAsyncResource(
+    () =>
+      client.call<DirectoryListResult>("fs.listDirs", {
+        path: browsePath || undefined,
+      }),
+    {
+      key: JSON.stringify([generation, browsePath]),
+      enabled: open && !disabled,
+    },
+  )
+  const listing = resource.data
+  const loading =
+    resource.status === "loading" || resource.status === "refreshing"
+  const error =
+    resource.status === "failed"
+      ? formatErrorMessage(resource.error) || t.requestFailed
+      : null
 
   useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      reqIdRef.current += 1
-    }
-  }, [])
-
-  useEffect(() => {
-    if (disabled && open) {
-      setOpen(false)
-      reqIdRef.current += 1
-      setLoading(false)
-    }
-  }, [disabled, open])
-
-  async function loadDir(targetPath: string) {
-    const reqId = reqIdRef.current + 1
-    reqIdRef.current = reqId
-    setBrowsePath(targetPath)
-    setLoading(true)
-    setError(null)
-    try {
-      const result = await client.call<DirectoryListResult>("fs.listDirs", {
-        path: targetPath || undefined,
-      })
-      if (!mountedRef.current || reqIdRef.current !== reqId) {
-        return
-      }
-      setListing(result)
-      setBrowsePath(result.currentPath)
-    } catch (cause) {
-      if (!mountedRef.current || reqIdRef.current !== reqId) {
-        return
-      }
-      setError(cause instanceof Error ? cause.message : t.requestFailed)
-    } finally {
-      if (mountedRef.current && reqIdRef.current === reqId) {
-        setLoading(false)
-      }
-    }
-  }
+    if (disabled) setOpen(false)
+  }, [disabled])
 
   function toggleBrowse() {
-    if (disabled) {
-      return
-    }
-    if (open) {
-      reqIdRef.current += 1
-      setOpen(false)
-      setLoading(false)
-      return
-    }
-    setOpen(true)
-    void loadDir(value.trim())
+    if (disabled) return
+    if (!open) setBrowsePath(value.trim())
+    setOpen(!open)
   }
 
   function handleSelectDir(dir: DirectoryEntry) {
     onChange(dir.path)
     onSuggestName?.(dir.name)
-    void loadDir(dir.path)
+    setBrowsePath(dir.path)
   }
 
   return (
@@ -179,7 +145,7 @@ export function DirectoryPicker({
                 disabled={loading}
                 onClick={() => {
                   if (listing.parentPath !== null) {
-                    void loadDir(listing.parentPath)
+                    setBrowsePath(listing.parentPath)
                   }
                 }}
                 size="icon-sm"
@@ -200,7 +166,7 @@ export function DirectoryPicker({
                   data-testid="dir-picker-retry"
                   disabled={loading}
                   onClick={() => {
-                    void loadDir(browsePath)
+                    void resource.refresh()
                   }}
                   size="sm"
                   variant="ghost"

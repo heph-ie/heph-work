@@ -279,6 +279,7 @@ it("validates all outbox transitions including restart recovery", () => {
     dispatch: "dispatched",
     succeed: "done",
     fail: "failed",
+    unavailable: "pending",
     recover_stale: "pending",
   } as const
   for (const status of Object.values(targets) as OutboxStatus[]) {

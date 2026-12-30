@@ -202,19 +202,6 @@ export function recoverStaleDelegations(
   const cancelledTaskIds: string[] = []
   const cancelledQuestionIds: string[] = []
   for (const task of active) {
-    store.delegatedTasks.update(task.id, {
-      status: "cancelled",
-      completionWake: "none",
-      errorMessage: "Daemon restarted before delegated task finished",
-    })
-    cancelledTaskIds.push(task.id)
-    for (const question of store.delegatedQuestions.listPendingByChild(
-      task.childThreadId,
-    )) {
-      if (store.delegatedQuestions.cancel(question.id)) {
-        cancelledQuestionIds.push(question.id)
-      }
-    }
     const group = byParent.get(task.parentThreadId) ?? []
     group.push(task)
     byParent.set(task.parentThreadId, group)
@@ -222,22 +209,39 @@ export function recoverStaleDelegations(
 
   const notifiedParentThreadIds: string[] = []
   for (const [parentThreadId, tasks] of byParent) {
-    if (!store.threads.get(parentThreadId)) continue
-    const omitted = tasks.length - MAX_RESTART_NOTE_ENTRIES
-    const body = [
-      "Note: the daemon restarted before these delegated tasks finished. They were cancelled and will not report back on their own:",
-      ...tasks
-        .slice(0, MAX_RESTART_NOTE_ENTRIES)
-        .map((task) => `- (task ${task.id}) ${wakeData(task)}`),
-      ...(omitted > 0 ? [`- and ${omitted} more`] : []),
-    ].join("\n")
-    store.messages.append({
-      threadId: parentThreadId,
-      authorType: "system",
-      authorLabel: "system",
-      body,
+    store.orchestrator.transaction(() => {
+      for (const task of tasks) {
+        store.delegatedTasks.update(task.id, {
+          status: "cancelled",
+          completionWake: "none",
+          errorMessage: "Daemon restarted before delegated task finished",
+        })
+        cancelledTaskIds.push(task.id)
+        for (const question of store.delegatedQuestions.listPendingByChild(
+          task.childThreadId,
+        )) {
+          if (store.delegatedQuestions.cancel(question.id)) {
+            cancelledQuestionIds.push(question.id)
+          }
+        }
+      }
+      if (!store.threads.get(parentThreadId)) return
+      const omitted = tasks.length - MAX_RESTART_NOTE_ENTRIES
+      const body = [
+        "Note: the daemon restarted before these delegated tasks finished. They were cancelled and will not report back on their own:",
+        ...tasks
+          .slice(0, MAX_RESTART_NOTE_ENTRIES)
+          .map((task) => `- (task ${task.id}) ${wakeData(task)}`),
+        ...(omitted > 0 ? [`- and ${omitted} more`] : []),
+      ].join("\n")
+      store.messages.append({
+        threadId: parentThreadId,
+        authorType: "system",
+        authorLabel: "system",
+        body,
+      })
+      notifiedParentThreadIds.push(parentThreadId)
     })
-    notifiedParentThreadIds.push(parentThreadId)
   }
   return {
     cancelledTaskIds,

@@ -3,23 +3,19 @@ import {
   Dialog,
   EmptyState,
   Field,
+  formatErrorMessage,
   Input,
   SegmentedControl,
   StatusBadge,
   SurfaceCard,
   Switch,
   Textarea,
+  useAsyncResource,
+  useKeyedMutation,
 } from "@heph/ui"
 import { ArrowLeft, Plus, Trash2 } from "lucide-react"
-import {
-  Component,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react"
-import { useApp } from "../app-context.js"
+import { Component, type ReactNode, useEffect, useRef, useState } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import type { UiSlotRegistry } from "../client-kernel.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
 import { SettingsPage } from "../components/SettingsPage.js"
@@ -79,13 +75,18 @@ interface McpServerEntry {
   workspaceId?: string
 }
 
-export function SettingsPluginsView({
-  initialTab = "plugins",
-  restart,
-}: {
+interface PluginsViewProps {
   restart?: PluginRestartContext
   initialTab?: PluginsViewTab
-}) {
+}
+
+export function SettingsPluginsView(props: PluginsViewProps) {
+  // Clear endpoint-owned edits (including MCP credentials) on switch.
+  const generation = useEndpointGeneration()
+  return <PluginManager key={generation} {...props} />
+}
+
+function PluginManager({ initialTab = "plugins", restart }: PluginsViewProps) {
   const {
     client,
     stores,
@@ -109,105 +110,58 @@ export function SettingsPluginsView({
   useEffect(() => {
     if (tab.startsWith("extension:") && !activeTab) setTab("plugins")
   }, [tab, activeTab])
-  const [hostPlugins, setHostPlugins] = useState<HostPluginEntry[] | null>(null)
-  const [mcpServers, setMcpServers] = useState<McpServerEntry[] | null>(null)
+  const key = client.endpointGeneration
+  const plugins = useAsyncResource(
+    async () => {
+      const rows = await client.call<HostPluginEntry[]>("plugin.list")
+      return Array.isArray(rows) ? rows : []
+    },
+    { key },
+  )
+  const servers = useAsyncResource(
+    async () => publicServers(await client.call<McpServerEntry[]>("mcp.list")),
+    { key },
+  )
+  const hostPlugins = plugins.data ?? (plugins.status === "failed" ? [] : null)
+  const mcpServers = servers.data ?? (servers.status === "failed" ? [] : null)
   const [selectedId, setSelectedId] = useState<string | null>(
     restart?.selectedPluginId ?? null,
   )
-  const [errors, setErrors] = useState<Partial<Record<PluginsViewTab, string>>>(
-    {},
-  )
+  const [mcpError, setMcpError] = useState("")
+  const [pluginError, setPluginError] = useState("")
+  const errors = {
+    plugins:
+      pluginError ||
+      (plugins.status === "failed" && formatErrorMessage(plugins.error)),
+    mcp:
+      mcpError ||
+      (servers.status === "failed" && formatErrorMessage(servers.error)),
+  }
 
   useEffect(() => {
     setTab(initialTab)
     setSelectedId(restart?.selectedPluginId ?? null)
   }, [initialTab, restart])
 
-  const setTabError = useCallback(
-    (target: PluginsViewTab, message: string | null) => {
-      setErrors((prev) => {
-        if (message === null) {
-          if (!(target in prev)) {
-            return prev
-          }
-          const next = { ...prev }
-          delete next[target]
-          return next
-        }
-        return { ...prev, [target]: message }
-      })
-    },
-    [],
-  )
-
-  useEffect(() => {
-    let cancelled = false
-    setErrors({})
-    void Promise.all([
-      client
-        .call<HostPluginEntry[]>("plugin.list")
-        .then((res) => ({
-          ok: true as const,
-          data: Array.isArray(res) ? res : [],
-        }))
-        .catch((cause: unknown) => ({
-          ok: false as const,
-          message: cause instanceof Error ? cause.message : String(cause),
-        })),
-      client
-        .call<McpServerEntry[]>("mcp.list")
-        .then((res) => ({
-          ok: true as const,
-          data: publicServers(res),
-        }))
-        .catch((cause: unknown) => ({
-          ok: false as const,
-          message: cause instanceof Error ? cause.message : String(cause),
-        })),
-    ]).then(([pluginsResult, mcpResult]) => {
-      if (cancelled) {
-        return
-      }
-      const nextErrors: Partial<Record<PluginsViewTab, string>> = {}
-      if (pluginsResult.ok) {
-        setHostPlugins(pluginsResult.data)
-      } else {
-        setHostPlugins([])
-        nextErrors.plugins = pluginsResult.message
-      }
-      if (mcpResult.ok) {
-        setMcpServers(mcpResult.data)
-      } else {
-        setMcpServers([])
-        nextErrors.mcp = mcpResult.message
-      }
-      setErrors(nextErrors)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [client])
-
   const [dirty, setDirty] = useState(false)
   const [adding, setAdding] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const mutation = useKeyedMutation()
+  const busy = mutation.isPending("mcp")
   async function mutate(
     method: "mcp.upsert" | "mcp.delete",
     params: Record<string, unknown>,
   ) {
-    setBusy(true)
-    setTabError("mcp", null)
-    try {
-      await client.call(method, params)
-      if (method === "mcp.upsert") setAdding(false)
-      setMcpServers(
-        publicServers(await client.call<McpServerEntry[]>("mcp.list")),
-      )
-    } catch (error) {
-      setTabError("mcp", String(error))
-    } finally {
-      setBusy(false)
-    }
+    return mutation.run("mcp", async () => {
+      setMcpError("")
+      try {
+        await client.call(method, params)
+        if (key !== client.endpointGeneration) return
+        if (method === "mcp.upsert") setAdding(false)
+        await servers.refresh()
+      } catch (error) {
+        setMcpError(formatErrorMessage(error))
+      }
+    })
   }
   function add(form: HTMLFormElement) {
     const data = new FormData(form)
@@ -218,7 +172,7 @@ export function SettingsPluginsView({
     if (
       lines.some((line) => !line.split("=")[0]?.trim() || !line.includes("="))
     ) {
-      setTabError("mcp", t.mcpServerEnv)
+      setMcpError(t.mcpServerEnv)
       return
     }
     const env = Object.fromEntries(
@@ -238,64 +192,73 @@ export function SettingsPluginsView({
   const [spec, setSpec] = useState("")
   const [installError, setInstallError] = useState("")
   const picker = useRef<HTMLDivElement>(null)
-  const [pluginBusy, setPluginBusy] = useState(false)
   const [pendingRestartBanner, setPendingRestartBanner] = useState(false)
   const [restarting, setRestarting] = useState(false)
-  const blocked = pluginBusy || restarting
+  const blocked = mutation.isPending("plugins")
+  const pluginBusy = blocked && !restarting
 
   async function changePlugin(
     method: "plugin.install" | "plugin.setEnabled" | "plugin.remove",
     params: PluginInstallTarget | { id: string; enabled?: boolean },
   ) {
-    if (blocked) return
-    setPluginBusy(true)
-    setTabError("plugins", null)
-    setInstallError("")
-    try {
-      const result = await client.call<PluginChangeResult>(method, params)
-      if (result.requiresRestart !== false) setPendingRestartBanner(true)
-      if (method === "plugin.install") {
-        setInstallOpen(false)
-        setSelectedId(result.id)
-      }
-      if (method === "plugin.remove") setSelectedId(null)
+    return mutation.run("plugins", async () => {
+      setPluginError("")
+      setInstallError("")
       try {
-        await Promise.all([
-          client.call<HostPluginEntry[]>("plugin.list").then(setHostPlugins),
-          result.requiresRestart === false && refreshColorThemes(),
-        ])
+        const result = await client.call<PluginChangeResult>(method, params)
+        if (key !== client.endpointGeneration) return
+        if (result.requiresRestart !== false) setPendingRestartBanner(true)
+        if (method === "plugin.install") {
+          setInstallOpen(false)
+          setSelectedId(result.id)
+        }
+        if (method === "plugin.remove") setSelectedId(null)
+        try {
+          await Promise.all([
+            plugins.refresh(),
+            result.requiresRestart === false && refreshColorThemes(),
+          ])
+        } catch (error) {
+          setPluginError(formatErrorMessage(error))
+        }
       } catch (error) {
-        setTabError("plugins", String(error))
+        if (method === "plugin.install" && tab === "discover") throw error
+        if (method === "plugin.install")
+          setInstallError(formatErrorMessage(error))
+        else setPluginError(formatErrorMessage(error))
       }
-    } catch (error) {
-      if (method === "plugin.install" && tab === "discover") throw error
-      if (method === "plugin.install") setInstallError(String(error))
-      else setTabError("plugins", String(error))
-    } finally {
-      setPluginBusy(false)
-    }
+    })
   }
 
   async function restartDaemon() {
-    setRestarting(true)
-    setTabError("plugins", null)
-    try {
-      const endpoint = stores.daemon.getSnapshot().endpoint
-      savePluginRestart({
-        endpoint: endpoint?.url,
-        pluginsTab: tab === "discover" && !selectedId ? "discover" : "plugins",
-        selectedPluginId: selectedPlugin?.id ?? selectedId,
-        discover: discover.current,
-      })
-      if (await requestDaemonRestart(client, endpoint?.url)) return
-      savePluginRestart(null)
-      setTabError("plugins", t.manualRestart)
-    } catch (error) {
-      savePluginRestart(null)
-      setTabError("plugins", String(error))
-    } finally {
-      setRestarting(false)
-    }
+    return mutation.run("plugins", async () => {
+      const signal = client.endpointSignal
+      const clearRestart = () => savePluginRestart(null)
+      signal?.addEventListener("abort", clearRestart, { once: true })
+      setRestarting(true)
+      setPluginError("")
+      try {
+        const endpoint = stores.daemon.getSnapshot().endpoint
+        savePluginRestart({
+          endpoint: endpoint?.url,
+          pluginsTab:
+            tab === "discover" && !selectedId ? "discover" : "plugins",
+          selectedPluginId: selectedPlugin?.id ?? selectedId,
+          discover: discover.current,
+        })
+        if ((await requestDaemonRestart(client, endpoint?.url)) !== false)
+          return
+        clearRestart()
+        setPluginError(t.manualRestart)
+      } catch (error) {
+        if (key !== client.endpointGeneration) return
+        clearRestart()
+        setPluginError(formatErrorMessage(error))
+      } finally {
+        signal?.removeEventListener("abort", clearRestart)
+        setRestarting(false)
+      }
+    })
   }
 
   function clientError(plugin: HostPluginEntry) {
@@ -493,7 +456,7 @@ export function SettingsPluginsView({
                 disabled={busy}
                 onClick={() => {
                   setDirty(false)
-                  setTabError("mcp", null)
+                  setMcpError("")
                   setAdding(!adding)
                 }}
               >
@@ -553,7 +516,7 @@ export function SettingsPluginsView({
                     variant="ghost"
                     disabled={busy}
                     onClick={() => {
-                      setTabError("mcp", null)
+                      setMcpError("")
                       setAdding(false)
                     }}
                   >

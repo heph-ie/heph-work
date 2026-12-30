@@ -1,6 +1,6 @@
-import { Button, Input } from "@heph/ui"
+import { Button, formatErrorMessage, Input, useAsyncResource } from "@heph/ui"
 import { Check, Plus } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 
 interface Branches {
@@ -13,7 +13,7 @@ export function BranchPicker({
   workspaceId,
   threadId,
   managed,
-  disabled,
+  disabled: blocked,
   revision,
   canCreate,
   onSelect,
@@ -30,30 +30,22 @@ export function BranchPicker({
   const labels = t.branchPopover
   const [query, setQuery] = useState("")
   const [draft, setDraft] = useState<string>()
-  const [result, setResult] = useState<{
-    revision: number
-    branches?: Branches
-    error?: string
-  }>()
-  const { branches, error } = result?.revision === revision ? result : {}
+  const {
+    data: branches,
+    error,
+    refresh,
+    status,
+  } = useAsyncResource(
+    () => client.call<Branches>("worktree.branches", { workspaceId, threadId }),
+    { key: JSON.stringify([client.endpointGeneration, workspaceId, threadId]) },
+  )
+  const previousRevision = useRef(revision)
   useEffect(() => {
-    const generation = client.endpointGeneration
-    let active = true
-    const current = () => active && generation === client.endpointGeneration
-    void client
-      .call<Branches>("worktree.branches", { workspaceId, threadId })
-      .then(
-        (data) => {
-          if (current()) setResult({ revision, branches: data })
-        },
-        (cause) => {
-          if (current()) setResult({ revision, error: String(cause) })
-        },
-      )
-    return () => {
-      active = false
-    }
-  }, [client, workspaceId, threadId, revision])
+    if (previousRevision.current === revision) return
+    previousRevision.current = revision
+    void refresh()
+  }, [revision, refresh])
+  const disabled = blocked || status !== "ready"
 
   const matches = ({ name }: { name: string }) =>
     name.toLowerCase().includes(query.trim().toLowerCase())
@@ -126,9 +118,9 @@ export function BranchPicker({
           </div>
         </>
       )}
-      {error ? (
+      {status === "failed" ? (
         <p role="alert" className="break-words text-status-fail-fg">
-          {error}
+          {formatErrorMessage(error)}
         </p>
       ) : !branches ? (
         t.loading

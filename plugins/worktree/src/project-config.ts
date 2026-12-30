@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import {
   closeSync,
   constants,
@@ -117,17 +117,34 @@ export function runWorktreeHook(
       clearTimeout(timer)
       signal?.removeEventListener("abort", abort)
     }
+    let stopped: Error | undefined
     function stop(reason: string) {
+      stopped = new Error(reason)
       finish()
       try {
-        if (!windows && child.pid) process.kill(-child.pid, "SIGKILL")
-        else child.kill("SIGKILL")
+        if (windows && child.pid) {
+          execFile(
+            join(
+              process.env.SystemRoot ?? "C:\\Windows",
+              "System32",
+              "taskkill.exe",
+            ),
+            ["/pid", String(child.pid), "/t", "/f"],
+            {
+              windowsHide: true,
+              timeout: 5000,
+            },
+            (error) => {
+              if (error) child.kill("SIGKILL")
+            },
+          )
+        } else if (child.pid) process.kill(-child.pid, "SIGKILL")
       } catch {
         child.kill("SIGKILL")
       }
       child.stdout.destroy()
       child.stderr.destroy()
-      reject(new Error(reason))
+      // Keep ownership until close confirms that the child has exited.
     }
     const abort = () => stop("Hook cancelled")
     const timer = setTimeout(
@@ -141,7 +158,8 @@ export function runWorktreeHook(
     })
     child.once("close", (code, termination) => {
       finish()
-      if (code === 0) resolve(output)
+      if (stopped) reject(stopped)
+      else if (code === 0) resolve(output)
       else reject(new Error(`Hook exited with ${code ?? termination}`))
     })
   })

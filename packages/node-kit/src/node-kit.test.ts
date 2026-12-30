@@ -351,9 +351,12 @@ it("updates a changed gitlink without descending into the nested worktree", asyn
 
 it("classifies only an explicit non-repository probe failure", () => {
   const probe = ["rev-parse", "--show-toplevel"]
-  const failure = (args: string[], stderr = "fatal: not a git repository") =>
-    new GitError("failed", args, stderr, "")
+  const failure = (
+    args: string[],
+    stderr = "fatal: not a git repository (or any of the parent directories): .git",
+  ) => new GitError("failed", args, stderr, "")
   expect(isNonGitError(failure(probe))).toBe(true)
+  expect(isNonGitError(failure(probe, "not a git repository"))).toBe(false)
   expect(isNonGitError(failure(["checkout"]))).toBe(false)
   expect(isNonGitError(failure(probe, "permission denied"))).toBe(false)
   expect(isNonGitError(new Error("not a git repository"))).toBe(false)

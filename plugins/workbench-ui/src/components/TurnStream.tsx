@@ -7,7 +7,12 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
-import { Dialog as Modal, SurfaceCard, Tooltip } from "@heph/ui"
+import {
+  formatErrorMessage,
+  Dialog as Modal,
+  SurfaceCard,
+  Tooltip,
+} from "@heph/ui"
 import { ArrowDown, Coins, GitFork, RotateCcw } from "lucide-react"
 import {
   Component,
@@ -190,7 +195,7 @@ function CheckpointRevert({
       toast.show({
         tone: "fail",
         title: git.revertCheckpoint,
-        description: error instanceof Error ? error.message : String(error),
+        description: formatErrorMessage(error),
       })
     } finally {
       setPending(false)

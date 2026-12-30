@@ -1,6 +1,13 @@
 import type { ActiveSession, ClientConnection } from "@agentclientprotocol/sdk"
-import { KeyedSerialExecutor } from "@heph/node-kit"
-import type { HostToolsPolicy, PermissionPolicy } from "@heph/protocol"
+import {
+  canonicalizeExistingAncestor,
+  KeyedSerialExecutor,
+} from "@heph/node-kit"
+import type {
+  AgentProfile,
+  HostToolsPolicy,
+  PermissionPolicy,
+} from "@heph/protocol"
 import {
   type ExecutionConfig,
   ExecutionConfigSchema,
@@ -291,16 +298,17 @@ export interface OpenSessionOptions extends ExecutionConfig {
  */
 export class SessionPool {
   private readonly entries = new Map<string, PoolEntry>()
-  private readonly metaByThreadAgent = new Map<string, AcpSessionMeta>()
-  private readonly metaByProvider = new Map<string, AcpSessionMeta>()
+  private readonly metaByThreadAgent = new Map<
+    string,
+    { scope: string; meta: AcpSessionMeta }
+  >()
+  private readonly discovery = new Map<string, AcpSessionMeta>()
   private readonly preferredConfigByThreadAgent = new Map<
     string,
     PreferredSessionConfig
   >()
-  private readonly probingByProvider = new Map<
-    string,
-    Promise<AcpSessionMeta | null>
-  >()
+  private readonly probing = new Map<string, Promise<AcpSessionMeta | null>>()
+  private readonly sourceQueue = new KeyedSerialExecutor<string>()
   private readonly configQueueByKey = new KeyedSerialExecutor<string>()
   private readonly activeProbes = new Set<() => Promise<void>>()
   private readonly probeFailedUntil = new Map<string, number>()
@@ -434,6 +442,13 @@ export class SessionPool {
     opts: OpenSessionOptions,
     signal: AbortSignal,
   ): Promise<AcpSessionHandle> {
+    const scope = this.discoveryKey(
+      opts.providerId,
+      opts.cwd,
+      opts.agentProfileId
+        ? this.store.agents.get(opts.agentProfileId)
+        : undefined,
+    )
     // The ONE merge+validate site for MCP specs: registry fallback first,
     // explicit specs win by id, ids stay unique, every spec is validated
     // through the canonical `McpServerSpecSchema`, then mapped to the ACP v1
@@ -680,9 +695,11 @@ export class SessionPool {
           : undefined
       const onMetaChange = (meta: AcpSessionMeta) => {
         if (this.state !== "open") return
-        this.metaByProvider.set(opts.providerId, withoutSessionIds(meta))
         if (key) {
-          this.metaByThreadAgent.set(key, cloneSessionMeta(meta))
+          this.metaByThreadAgent.set(key, {
+            scope,
+            meta: cloneSessionMeta(meta),
+          })
         }
       }
       const conn = new AcpSessionConnection(
@@ -698,16 +715,13 @@ export class SessionPool {
         resumeSessionId !== undefined &&
         session.sessionId === resumeSessionId
       ) {
-        const cached = key ? this.metaByThreadAgent.get(key) : undefined
+        const cached = key
+          ? this.cachedSession(key, scope, resumeSessionId)
+          : undefined
         // A sparse load can omit the catalog needed to reapply defaults.
         // Never use another session's choices to admit an explicit request.
         const fallback =
-          cached?.providerId === opts.providerId &&
-          cached.acpSessionId === resumeSessionId
-            ? cached
-            : !explicit
-              ? this.metaByProvider.get(opts.providerId)
-              : undefined
+          cached ?? (explicit ? undefined : this.discovery.get(scope))
         if (fallback) {
           // Keep the cached objects identifiable until live updates replace
           // them. A displayed selection alone cannot verify a future request.
@@ -844,26 +858,35 @@ export class SessionPool {
     }
   }
 
+  private runOnSource<T>(handleId: string, operation: () => Promise<T>) {
+    return this.sourceQueue.run(handleId, () =>
+      this.pool.enqueue("acp", operation),
+    )
+  }
+
   /**
    * Native fork: `session/fork` on the source session's wire registers a
    * companion entry carrying the agent-assigned session id. Serialized
-   * on the `acp` lane so it cannot interleave with a prompt turn.
+   * per source handle, since the ACP lane allows concurrent jobs.
    */
   async forkSession(
     handleId: string,
-    opts: { cwd: string },
+    opts: { cwd: string; sourceCurrent?: () => boolean },
   ): Promise<AcpSessionHandle> {
-    return await this.pool.enqueue("acp", async () => {
+    return await this.runOnSource(handleId, async () => {
       const entry = this.entries.get(handleId)
       if (!entry) {
         throw new Error(`unknown acp session handle "${handleId}"`)
       }
-      if (entry.conn.closed) throw new Error("acp session is closed")
+      if (entry.conn.closed || opts.sourceCurrent?.() === false)
+        throw new Error("acp fork source changed")
       const forkedSessionId = await forkSessionOnConnection(
         entry.conn.connection,
         entry.handle.acpSessionId,
         opts.cwd,
       )
+      if (this.entries.get(handleId) !== entry || entry.conn.closed)
+        throw new Error("acp fork source closed")
       const handle: AcpSessionHandle = {
         handleId: newHandleId(),
         providerId: entry.handle.providerId,
@@ -912,7 +935,7 @@ export class SessionPool {
     const cancelled = Promise.withResolvers<never>()
     const cancel = () => cancelled.reject(new Error("acp prompt cancelled"))
     entry.queued.add(cancel)
-    const run = this.pool.enqueue("acp", async () => {
+    const run = this.runOnSource(handleId, async () => {
       const { conn, handle } = entry
       if (!entry.queued.delete(cancel) || conn.closed)
         throw new Error("acp prompt cancelled or session closed")
@@ -1080,9 +1103,58 @@ export class SessionPool {
       ...Array.from(this.closing.values(), ({ done }) => done),
       ...[...this.entries.keys()].map((id) => this.disposeHandle(id)),
       this.pool.shutdown(),
-      ...this.probingByProvider.values(),
+      ...this.probing.values(),
     ])
     this.state = "disposed"
+  }
+
+  private discoveryKey(providerId: string, cwd: string, agent?: AgentProfile) {
+    return JSON.stringify([
+      providerId,
+      canonicalizeExistingAncestor(cwd),
+      this.presetOverrides[providerId],
+      agent?.updatedAt,
+      agent?.permissionPolicy,
+      agent?.defaultModel,
+      agent?.defaultConfigOptions,
+    ])
+  }
+
+  private cachedSession(key: string, scope: string, sessionId?: string) {
+    const cached = this.metaByThreadAgent.get(key)
+    if (
+      sessionId &&
+      cached?.scope === scope &&
+      cached.meta.acpSessionId === sessionId
+    )
+      return cached.meta
+  }
+
+  private discoveryContext(threadId: string, agent: AgentProfile) {
+    const thread = this.store.threads.get(threadId)
+    const activeWorktree = thread?.worktreeId
+      ? this.store.worktrees.get(thread.worktreeId)
+      : undefined
+    const cwd =
+      (activeWorktree?.status === "active" ? activeWorktree.path : undefined) ??
+      thread?.repoPath ??
+      thread?.originCwd ??
+      (thread
+        ? this.store.workspaces.get(thread.workspaceId)?.rootPath
+        : undefined)
+    if (!cwd) return
+    const scope = this.discoveryKey(agent.providerId, cwd, agent)
+    const sessionId = this.store.memberSessions.getByThreadAgent(
+      threadId,
+      agent.id,
+    )?.acpSessionId
+    const cached =
+      this.cachedSession(
+        threadAgentKey(threadId, agent.id),
+        scope,
+        sessionId,
+      ) ?? this.discovery.get(scope)
+    return { cached, scope, cwd }
   }
 
   /**
@@ -1112,33 +1184,13 @@ export class SessionPool {
     if (live) {
       return cloneSessionMeta(live.sessionMeta)
     }
-    const cachedThread = this.metaByThreadAgent.get(key)
-    if (cachedThread) {
-      return this.mergeMetaWithPrefs(cachedThread, prefs)
-    }
-
-    const cachedProvider = agent
-      ? this.metaByProvider.get(agent.providerId)
-      : undefined
-    if (cachedProvider) {
-      return this.mergeMetaWithPrefs(cachedProvider, prefs)
-    }
-    if (opts.hydrate !== true || !agent) {
-      return null
-    }
-    const thread = this.store.threads.get(opts.threadId)
-    const activeWorktree = thread?.worktreeId
-      ? this.store.worktrees.get(thread.worktreeId)
-      : undefined
-    const cwd =
-      (activeWorktree?.status === "active" ? activeWorktree.path : undefined) ??
-      thread?.repoPath ??
-      thread?.originCwd ??
-      (thread
-        ? this.store.workspaces.get(thread.workspaceId)?.rootPath
-        : undefined)
-    if (!cwd) return null
-    const probed = await this.probeProviderMeta(agent.providerId, cwd)
+    if (!agent) return null
+    const context = this.discoveryContext(opts.threadId, agent)
+    if (!context) return null
+    const { cached, scope, cwd } = context
+    if (cached) return this.mergeMetaWithPrefs(cached, prefs)
+    if (opts.hydrate !== true) return null
+    const probed = await this.probeProviderMeta(agent.providerId, cwd, scope)
     if (!probed) return null
     return this.mergeMetaWithPrefs(probed, prefs)
   }
@@ -1196,8 +1248,7 @@ export class SessionPool {
     const agent = this.store.agents.get(opts.agentProfileId)
     const knownMeta =
       live?.sessionMeta ??
-      this.metaByThreadAgent.get(key) ??
-      (agent ? this.metaByProvider.get(agent.providerId) : undefined)
+      (agent ? this.discoveryContext(opts.threadId, agent)?.cached : undefined)
     if (
       agent?.permissionPolicy === "readonly" ||
       live?.spec.permissionPolicy === "readonly"
@@ -1275,9 +1326,7 @@ export class SessionPool {
       this.preferredConfigByThreadAgent.set(key, nextPrefs)
     }
     if (!knownMeta) return null
-    const merged = this.mergeMetaWithPrefs(knownMeta, nextPrefs)
-    this.metaByThreadAgent.set(key, cloneSessionMeta(merged))
-    return merged
+    return this.mergeMetaWithPrefs(knownMeta, nextPrefs)
   }
 
   private async enforcePolicyMode(
@@ -1355,12 +1404,13 @@ export class SessionPool {
   private probeProviderMeta(
     providerId: string,
     cwd: string,
+    scope: string,
   ): Promise<AcpSessionMeta | null> {
     if (this.state !== "open") return Promise.resolve(null)
-    if (Date.now() < (this.probeFailedUntil.get(providerId) ?? 0)) {
+    if (Date.now() < (this.probeFailedUntil.get(scope) ?? 0)) {
       return Promise.resolve(null)
     }
-    const existing = this.probingByProvider.get(providerId)
+    const existing = this.probing.get(scope)
     if (existing) return existing
     const promise = (async (): Promise<AcpSessionMeta | null> => {
       try {
@@ -1377,22 +1427,22 @@ export class SessionPool {
           }),
         )
         if (this.state !== "open") return null
-        this.probeFailedUntil.delete(providerId)
-        this.metaByProvider.set(providerId, cloneSessionMeta(meta))
+        this.probeFailedUntil.delete(scope)
+        this.discovery.set(scope, cloneSessionMeta(meta))
         return meta
       } catch {
         if (this.state === "open") {
           this.probeFailedUntil.set(
-            providerId,
+            scope,
             Date.now() + PROBE_FAILURE_BACKOFF_MS,
           )
         }
         return null
       } finally {
-        this.probingByProvider.delete(providerId)
+        this.probing.delete(scope)
       }
     })()
-    this.probingByProvider.set(providerId, promise)
+    this.probing.set(scope, promise)
     return promise
   }
 

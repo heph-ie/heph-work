@@ -101,7 +101,8 @@ export class TextGenerationService {
   constructor(
     private readonly verified: readonly ResolvedPreset[] = [],
     private readonly resolveInstalled?: (
-      providerId?: string,
+      providerId: string | undefined,
+      signal: AbortSignal,
     ) => Promise<ResolvedPreset | undefined>,
   ) {}
 
@@ -119,6 +120,26 @@ export class TextGenerationService {
     }
   }
 
+  private async installedPreset(
+    providerId: string | undefined,
+    signal: AbortSignal,
+  ) {
+    if (!this.resolveInstalled) return
+    const cancelled = Promise.withResolvers<never>()
+    const onAbort = () => cancelled.reject(signal.reason)
+    signal.throwIfAborted()
+    signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      const lookup = Promise.resolve().then(() => {
+        signal.throwIfAborted()
+        return this.resolveInstalled?.(providerId, signal)
+      })
+      return await Promise.race([lookup, cancelled.promise])
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+    }
+  }
+
   private async draft(
     input: TextGenerationRequest,
     signal: AbortSignal,
@@ -129,7 +150,7 @@ export class TextGenerationService {
           (p) =>
             input.providerId === undefined || p.presetId === input.providerId,
         )
-      : await this.resolveInstalled?.(input.providerId)
+      : await this.installedPreset(input.providerId, signal)
     signal.throwIfAborted()
     if (!preset || !isAbsolute(preset.command) || preset.channel !== "binary")
       throw new Error("ACP drafting preset unavailable")

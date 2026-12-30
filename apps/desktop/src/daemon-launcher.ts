@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process"
+import { type ChildProcess, execFileSync, spawn } from "node:child_process"
 import {
   closeSync,
   existsSync,
@@ -11,6 +11,7 @@ import {
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 /**
@@ -80,6 +81,12 @@ export function DesktopAttachmentReducer(
   return next
 }
 
+const RPC_TIMEOUT_MS = 2_000
+const BOOT_CHILD_GRACE_MS = 2_000
+const STOP_GRACE_MS = 10_000
+// Allow both ownership checks, child cleanup, and a final scheduling margin.
+export const SHUTDOWN_TIMEOUT_MS =
+  STOP_GRACE_MS + 2 * RPC_TIMEOUT_MS + BOOT_CHILD_GRACE_MS + 2_000
 const BOOT_TIMEOUT_MS = 60_000
 const POLL_INTERVAL_MS = 250
 const DEFAULT_PORT = 8787
@@ -230,8 +237,18 @@ export async function expectedFingerprint(
   return runtimeFingerprint(entry)
 }
 
-async function delay(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms))
+// During startup there is no verified daemon identity yet. Only signal
+// the direct child we spawned, never a PID from disk or a health response.
+async function terminateStartingChild(child: ChildProcess) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+  await new Promise<void>((resolve) => {
+    const force = setTimeout(() => child.kill("SIGKILL"), BOOT_CHILD_GRACE_MS)
+    child.once("exit", () => {
+      clearTimeout(force)
+      resolve()
+    })
+    child.kill("SIGTERM")
+  })
 }
 
 export class DaemonLauncher {
@@ -244,6 +261,8 @@ export class DaemonLauncher {
   #state: AttachmentState = "idle"
   #attaching?: Promise<DaemonAttachResult>
   #stopping?: Promise<void>
+  #boot?: AbortController
+  #startingChild?: ChildProcess
 
   #transition(next: AttachmentState): void {
     this.#state = DesktopAttachmentReducer(this.#state, next)
@@ -265,7 +284,11 @@ export class DaemonLauncher {
     return `http://${this.#opts.host}:${this.#opts.port}`
   }
 
-  async #rpc(token: string, method: "daemon.health" | "daemon.restart") {
+  async #rpc(
+    token: string,
+    method: "daemon.health" | "daemon.restart",
+    signal?: AbortSignal,
+  ) {
     const response = await this.#fetch(`${this.url}/api/rpc`, {
       method: "POST",
       headers: {
@@ -273,7 +296,9 @@ export class DaemonLauncher {
         authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ id: method, method, params: {} }),
-      signal: AbortSignal.timeout(2000),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT_MS)])
+        : AbortSignal.timeout(RPC_TIMEOUT_MS),
       redirect: "error",
     })
     if (!response.ok) throw new Error(`${method} failed (${response.status})`)
@@ -291,9 +316,12 @@ export class DaemonLauncher {
     return existsSync(file) ? readFileSync(file, "utf8").trim() : ""
   }
 
-  async #health(token: string): Promise<DaemonIdentity | undefined> {
+  async #health(
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<DaemonIdentity | undefined> {
     if (!token) return
-    const health = await this.#rpc(token, "daemon.health").catch(
+    const health = await this.#rpc(token, "daemon.health", signal).catch(
       () => undefined,
     )
     if (health?.status !== "ok") return
@@ -334,12 +362,16 @@ export class DaemonLauncher {
 
   async #attach(mode: "probing" | "switching"): Promise<DaemonAttachResult> {
     this.#transition(mode)
+    this.#boot = new AbortController()
+    const { signal } = this.#boot
     try {
-      const result = await this.#connect(mode)
+      const result = await this.#connect(mode, signal)
+      signal.throwIfAborted()
       // A build may be replaced during startup. Keep our own child eligible
       // for cleanup even if we subsequently refuse to show its UI.
       if (!result.reattached) this.#managedBuild = result.buildFingerprint
       const expected = await expectedFingerprint(this.#opts.daemonEntry)
+      signal.throwIfAborted()
       if (result.buildFingerprint !== expected) {
         throw new Error(
           `Daemon version mismatch (PID ${result.pid}). Finish any running tasks, quit the previous Heph Work daemon, then reopen this app.`,
@@ -352,37 +384,46 @@ export class DaemonLauncher {
       return result
     } catch (error) {
       this.#transition("failed")
+      if (this.#startingChild) await terminateStartingChild(this.#startingChild)
       throw error
     } finally {
+      this.#startingChild = undefined
+      this.#boot = undefined
       this.#attaching = undefined
     }
   }
 
-  async #connect(mode: "probing" | "switching"): Promise<DaemonAttachResult> {
+  async #connect(
+    mode: "probing" | "switching",
+    signal: AbortSignal,
+  ): Promise<DaemonAttachResult> {
     mkdirSync(this.#opts.homeDir, { recursive: true })
     let token = this.#token()
     let previousId: string | undefined
     let spawnedPid: number | undefined
     if (mode === "switching") {
       if (!token) throw new Error("Daemon token missing")
-      const previous = await this.#rpc(token, "daemon.restart")
+      const previous = await this.#rpc(token, "daemon.restart", signal)
       if (!previous?.restarting || !previous.daemonInstanceId) {
         throw new Error("Daemon did not confirm restart")
       }
       previousId = previous.daemonInstanceId
     } else {
-      const existing = await this.#health(token)
+      const existing = await this.#health(token, signal)
+      signal.throwIfAborted()
       if (existing)
         return { url: this.url, token, ...existing, reattached: true }
       this.#transition("spawning")
-      spawnedPid = this.#spawnDetached()
+      this.#startingChild = this.#spawnDetached()
+      spawnedPid = this.#startingChild.pid
     }
 
     const deadline = Date.now() + BOOT_TIMEOUT_MS
     while (Date.now() < deadline) {
-      await delay(POLL_INTERVAL_MS)
+      await delay(POLL_INTERVAL_MS, undefined, { signal })
       token = this.#token()
-      const health = await this.#health(token)
+      const health = await this.#health(token, signal)
+      signal.throwIfAborted()
       if (health && health.daemonInstanceId !== previousId) {
         return {
           url: this.url,
@@ -401,6 +442,7 @@ export class DaemonLauncher {
   }
 
   async #stop(): Promise<void> {
+    this.#boot?.abort()
     await this.#attaching?.catch(() => undefined)
     this.#transition("stopping")
     try {
@@ -455,7 +497,7 @@ export class DaemonLauncher {
     } catch {
       return
     }
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + STOP_GRACE_MS
     while (Date.now() < deadline) {
       await delay(POLL_INTERVAL_MS)
       if (!ownsLock()) {
@@ -473,7 +515,7 @@ export class DaemonLauncher {
     }
   }
 
-  #spawnDetached(): number | undefined {
+  #spawnDetached(): ChildProcess {
     const entry = this.#opts.daemonEntry ?? resolveDaemonEntry()
     const args = [
       entry,
@@ -502,7 +544,7 @@ export class DaemonLauncher {
         env: buildDaemonEnv(process.env),
       })
       child.unref()
-      return child.pid
+      return child
     } finally {
       if (logFd !== null) {
         closeSync(logFd)

@@ -110,9 +110,17 @@ export function isSafeCssTokenValue(value: string): boolean {
   return false
 }
 
-const id = z.string().regex(/^(?!.*\.\.)[a-z0-9][a-z0-9._-]{1,63}$/)
+// Keep the runtime and published schema equivalent without regex lookahead.
+function withoutDoubleDots(pattern: RegExp) {
+  return z
+    .string()
+    .regex(pattern)
+    .refine((value) => !value.includes(".."))
+    .meta({ not: { pattern: String.raw`\.\.` } })
+}
+const id = withoutDoubleDots(/^[a-z0-9][a-z0-9._-]{1,63}$/)
 const text = z.string().min(1)
-const path = z.string().regex(/^(?!.*\.\.)(?:\.\/)?[\w@.-]+(?:\/[\w@.-]+)*$/)
+const path = withoutDoubleDots(/^(?:\.\/)?[\w@.-]+(?:\/[\w@.-]+)*$/)
 const appearance = z.enum(["light", "dark"])
 const metadata = {
   id,

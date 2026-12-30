@@ -1,5 +1,5 @@
 import type { Channel, Thread, Workspace } from "@heph/protocol"
-import { Button } from "@heph/ui"
+import { Button, formatErrorMessage } from "@heph/ui"
 import {
   ArrowLeft,
   Blocks,
@@ -245,7 +245,7 @@ export function Sidebar({
 
   function report(error: unknown) {
     toast.show({
-      title: error instanceof Error ? error.message : String(error),
+      title: formatErrorMessage(error),
       tone: "fail",
     })
   }

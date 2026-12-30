@@ -1,6 +1,13 @@
 import { lstat } from "node:fs/promises"
 import { join } from "node:path"
-import { GitError, HARD_MAX_GIT_FILE_BYTES, runGit } from "@heph/node-kit/git"
+import {
+  emptyTreeHash,
+  GitError,
+  HARD_MAX_GIT_FILE_BYTES,
+  isUnbornHead,
+  resolveCommitSha,
+  runGit,
+} from "@heph/node-kit/git"
 import { utf8Prefix } from "@heph/node-kit/utf8"
 import type { HephHostContext } from "@heph/plugin-sdk/host"
 import { z } from "zod"
@@ -35,26 +42,24 @@ const privatePath =
 const sensitive =
   /-----BEGIN [^-]*PRIVATE KEY-----|(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|authorization|private[_-]?key)["']?\s*[:=]|bearer\s+\S+|(?:https?|ssh):\/\/[^/\s]+@|(?:gh[pousr]_|github_pat_|sk-|glpat-|xox[baprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}/i
 
-async function range(git: Git, draft: Draft) {
+async function range(
+  git: Git,
+  draft: Draft,
+  root: string,
+  signal: AbortSignal,
+) {
+  const options = { signal, env: { GIT_OPTIONAL_LOCKS: "0" } }
   if ("mode" in draft) {
     if (draft.mode === "staged") return ["--cached"]
-    const status = await git(["status", "--porcelain=v2", "--branch", "-uno"])
     return [
-      status.startsWith("# branch.oid (initial)")
-        ? (await git(["hash-object", "-t", "tree", "--stdin"], "")).trim()
+      (await isUnbornHead(root, options))
+        ? await emptyTreeHash(root, options)
         : "HEAD",
     ]
   }
   const resolve = async (name: string) => {
     await git(["check-ref-format", `refs/heads/${name}`])
-    return (
-      await git([
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        `${name}^{commit}`,
-      ])
-    ).trim()
+    return resolveCommitSha(root, name, options)
   }
   const base = await resolve(draft.baseBranch)
   const head = await resolve(draft.headBranch)
@@ -94,7 +99,7 @@ async function excerpt(root: string, draft: Draft, signal: AbortSignal) {
     "--no-color",
     "--no-renames",
     "--ignore-submodules=all",
-    ...(await range(git, draft)),
+    ...(await range(git, draft, root, signal)),
   ]
   const raw = await git([...args, "--raw", "--no-abbrev", "-z", "--"])
   const files: { path: string; ids: string[]; working: boolean }[] = []
@@ -153,8 +158,13 @@ async function excerpt(root: string, draft: Draft, signal: AbortSignal) {
     if (ignored.has(path) || !ids.every((id) => safe.has(id))) continue
     if (working) {
       if (!(await validPath(root, path))) continue
-      const stat = await lstat(join(root, path))
-      if (!stat.isFile() || stat.size >= HARD_MAX_GIT_FILE_BYTES) continue
+      const stat = await lstat(join(root, path)).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null
+          throw error
+        },
+      )
+      if (!stat?.isFile() || stat.size >= HARD_MAX_GIT_FILE_BYTES) continue
     }
     const patch = await git([
       "--literal-pathspecs",
@@ -192,9 +202,10 @@ export function registerGeneration(ctx: HephHostContext) {
     for (const current of active.values())
       if (current.requestId === requestId)
         throw new Error("Duplicate generation request")
-    active.get(purpose)?.controller.abort()
+    const key = `${draft.workspaceId}\0${draft.threadId ?? ""}\0${purpose}`
+    active.get(key)?.controller.abort()
     const controller = new AbortController()
-    active.set(purpose, { requestId, controller })
+    active.set(key, { requestId, controller })
     const signal = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(purpose === "git-commit" ? 30_000 : 60_000),
@@ -225,7 +236,7 @@ export function registerGeneration(ctx: HephHostContext) {
       signal.throwIfAborted()
       throw error
     } finally {
-      if (active.get(purpose)?.controller === controller) active.delete(purpose)
+      if (active.get(key)?.controller === controller) active.delete(key)
     }
   }
   ctx.rpc.register({

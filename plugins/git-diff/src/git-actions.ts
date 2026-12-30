@@ -4,8 +4,11 @@ import { join, win32 } from "node:path"
 import {
   getGitStatus,
   HARD_MAX_GIT_FILE_BYTES,
+  isUnbornHead,
+  listGitWorktrees,
   parsePorcelainStatusV2,
   requireGitRoot,
+  resolveCommitSha,
   runGit,
 } from "@heph/node-kit/git"
 
@@ -55,9 +58,7 @@ export async function stage({ worktreePath: dir, paths = [] }: Selection) {
 
 export async function unstage({ worktreePath: dir, paths = [] }: Selection) {
   await validatePaths(dir, paths)
-  const unborn = (
-    await runGit(dir, ["status", "--porcelain=v2", "--branch", "-uno"])
-  ).stdout.startsWith("# branch.oid (initial)")
+  const unborn = await isUnbornHead(dir)
   await runGit(dir, [
     "--literal-pathspecs",
     ...(unborn
@@ -129,7 +130,7 @@ export async function discardVersions(dir: string, paths: string[] = []) {
       if (status[1] !== "D") continue
     } else if (stat.isSymbolicLink()) {
       hash.update(await readlink(file, { encoding: "buffer" }))
-    } else if (stat.isFile() && stat.size < HARD_MAX_GIT_FILE_BYTES) {
+    } else if (stat.isFile() && stat.size <= HARD_MAX_GIT_FILE_BYTES) {
       hash.update(await readFile(file))
     } else continue
     versions.set(path, {
@@ -185,9 +186,7 @@ async function currentBranch(dir: string) {
   return (await runGit(dir, ["symbolic-ref", "--short", "HEAD"])).stdout.trim()
 }
 
-export async function head(dir: string) {
-  return (await runGit(dir, ["rev-parse", "HEAD"])).stdout.trim()
-}
+export const head = resolveCommitSha
 
 export async function commit({
   worktreePath: dir,
@@ -234,30 +233,19 @@ export async function commit({
   }
 }
 
-async function mainRecord(dir: string) {
-  return (await runGit(dir, ["worktree", "list", "--porcelain", "-z"])).stdout
-    .split("\0\0", 1)[0]
-    .split("\0")
-}
-
 export async function reviewTarget(top: string) {
-  const [path, commit, branch] = await mainRecord(top)
-  if (
-    !branch?.startsWith("branch refs/heads/") ||
-    (await realpath(path.slice("worktree ".length))) === top
-  )
-    return {}
+  const [main] = await listGitWorktrees(top)
+  if (!main.branch || !main.head || main.path === top) return {}
   return {
-    targetBranch: branch.slice("branch refs/heads/".length),
-    targetSha: commit.slice("HEAD ".length),
+    targetBranch: main.branch,
+    targetSha: main.head,
   }
 }
 
 export async function mainWorktree(dir: string) {
-  await requireGitRoot(dir)
-  const main = (await mainRecord(dir))[0].slice("worktree ".length)
-  if ((await realpath(main)) === (await realpath(dir)))
-    throw new Error("Expected a child worktree")
+  const top = await requireGitRoot(dir)
+  const [{ path: main }] = await listGitWorktrees(top)
+  if (main === top) throw new Error("Expected a child worktree")
   return requireGitRoot(main)
 }
 

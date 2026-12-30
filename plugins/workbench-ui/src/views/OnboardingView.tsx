@@ -1,4 +1,5 @@
 import type { Workspace } from "@heph/protocol"
+import { formatErrorMessage } from "@heph/ui"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
@@ -139,7 +140,7 @@ export function OnboardingView({
       navigate({ kind: "start", workspaceId: workspace.id })
       onDone()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(formatErrorMessage(cause))
     } finally {
       submittingRef.current = false
       setSubmitting(false)

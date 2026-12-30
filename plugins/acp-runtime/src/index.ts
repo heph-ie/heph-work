@@ -229,7 +229,7 @@ export class AcpRuntimeService extends Service {
     this.agents = new AgentConfigStore(this.homeDir)
     this.textGeneration = new TextGenerationService(
       config.verifiedDraftingPresets,
-      (providerId) => this.resolveDraftingPreset(providerId),
+      (providerId, signal) => this.resolveDraftingPreset(providerId, signal),
     )
     this.defaults = config.presetOverrides ?? {}
     // SessionPool retains this map and looks up each provider at launch.
@@ -320,7 +320,8 @@ export class AcpRuntimeService extends Service {
   }
 
   private async resolveDraftingPreset(
-    providerId?: string,
+    providerId: string | undefined,
+    signal: AbortSignal,
   ): Promise<ResolvedPreset | undefined> {
     const settings = this.settings()
     const binary = (await this.probes(settings)).find(
@@ -330,6 +331,7 @@ export class AcpRuntimeService extends Service {
         probe.available &&
         probe.channel === "binary",
     )
+    signal.throwIfAborted()
     if (!binary?.resolvedPath) return
     // Keep the normal launch environment and arguments, pinning the executable
     // to the installed path even when the command came from a user override.

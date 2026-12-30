@@ -79,12 +79,7 @@ export class PathWriteLock {
     ownerId: string,
     fn: () => Promise<T> | T,
   ): Promise<T> {
-    const release = await this.acquire(targetPath, ownerId)
-    try {
-      return await fn()
-    } finally {
-      release()
-    }
+    return this.withWriteLocks([targetPath], ownerId, fn)
   }
 
   /** Owner currently holding the lock for `targetPath`, if any. */

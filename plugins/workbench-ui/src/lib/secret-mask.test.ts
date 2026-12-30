@@ -18,6 +18,7 @@ const client = { call }
 const stores = createWorkbenchStores()
 vi.mock("../components/SheetHeader.js", () => ({ SheetHeader: () => null }))
 vi.mock("../app-context.js", () => ({
+  useEndpointGeneration: () => 0,
   useApp: () => ({
     client,
     stores,

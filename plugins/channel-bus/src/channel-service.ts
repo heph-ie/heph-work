@@ -4,10 +4,14 @@ import type {
   PromptResult,
   SendPromptOptions,
 } from "@core/acp-runtime"
-import { runGit, WorktreeService } from "@core/worktree"
+import { WorktreeService } from "@core/worktree"
 import type { HostContext } from "@heph/kernel"
 import { rootContext } from "@heph/kernel"
-import { KeyedSerialExecutor } from "@heph/node-kit"
+import {
+  isNonGitError,
+  KeyedSerialExecutor,
+  resolveGitToplevel,
+} from "@heph/node-kit"
 import {
   type AgentProfile,
   type Channel,
@@ -273,13 +277,25 @@ export function parseMentionTargets(
     .filter((agent): agent is AgentProfile => agent !== undefined)
 }
 
-async function isGitWorkspace(dir: string): Promise<boolean> {
+type RepositoryProbe =
+  | { kind: "git"; root: string }
+  | { kind: "nonGit" }
+  | { kind: "unavailable"; error: unknown }
+
+async function probeRepository(dir: string): Promise<RepositoryProbe> {
   try {
-    await runGit(dir, ["rev-parse", "--is-inside-work-tree"])
-    return true
-  } catch {
-    return false
+    return { kind: "git", root: await resolveGitToplevel(dir) }
+  } catch (error) {
+    return isNonGitError(error)
+      ? { kind: "nonGit" }
+      : { kind: "unavailable", error }
   }
+}
+
+async function writerIsolation(dir: string): Promise<DelegatedTaskIsolation> {
+  const probe = await probeRepository(dir)
+  if (probe.kind === "unavailable") throw probe.error
+  return probe.kind === "git" ? "worktree" : "shared"
 }
 
 function headLine(text: string, max = 60): string {
@@ -392,6 +408,12 @@ export class ChannelBusEngine implements CollabEnginePort {
 
   turnCeiling(id: string) {
     return this.activeTurnCeilingByTurnId.get(id)
+  }
+
+  liveHandle(handleId: string) {
+    return this.getAcp()
+      ?.listHandles()
+      .find((handle) => handle.handleId === handleId)
   }
 
   turnRole(id: string) {
@@ -665,6 +687,7 @@ export class ChannelBusEngine implements CollabEnginePort {
         throw new Error("Delivery target unavailable")
       const cwd = this.writableRoot(thread, workspace)
       const spawnedChildThreads: Thread[] = []
+      const failedDelegationTargetIds: string[] = []
       const turn = await this.dispatchTurn({
         thread,
         agent: lead,
@@ -674,6 +697,7 @@ export class ChannelBusEngine implements CollabEnginePort {
         ...(lead.permissionPolicy !== "readonly" ? { lockPath: cwd } : {}),
         rootRequestId: messageId,
         spawnedChildThreads,
+        failedDelegationTargetIds,
         requireApproval: delivery.requireApproval,
       })
       return {
@@ -684,6 +708,9 @@ export class ChannelBusEngine implements CollabEnginePort {
         queued: false,
         dispatchedTurns: [turn],
         spawnedChildThreads,
+        ...(failedDelegationTargetIds.length
+          ? { failedDelegationTargetIds }
+          : {}),
       }
     } catch (error) {
       await this.enqueue(threadId, () =>
@@ -864,8 +891,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     policy: PermissionPolicy,
   ): Promise<DelegatedTaskIsolation> {
     if (policy === "readonly" && requested !== "worktree") return "shared"
-    if (requested !== "shared")
-      return (await isGitWorkspace(path)) ? "worktree" : "shared"
+    if (requested !== "shared") return writerIsolation(path)
     // Register before awaiting Git so simultaneous requests both isolate.
     const probe = this.sharedWriterProbes.get(path) ?? {
       count: 0,
@@ -874,7 +900,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     this.sharedWriterProbes.set(path, probe)
     if (++probe.count > 1) probe.concurrent = true
     try {
-      if (!(await isGitWorkspace(path))) return "shared"
+      if ((await writerIsolation(path)) === "shared") return "shared"
       return probe.concurrent || this.options.writerOwner?.(path)
         ? "worktree"
         : "shared"
@@ -922,12 +948,12 @@ export class ChannelBusEngine implements CollabEnginePort {
    * isolation (Git worktree or shared path with PathWriteLock).
    */
   delegateTask(input: DelegateTaskInput): Promise<DelegatedTaskView> {
-    return this.startDelegation(input, false)
+    return this.startDelegation(input)
   }
 
   private async startDelegation(
     input: DelegateTaskInput,
-    humanFanout: boolean,
+    fanout?: { path: string; isolation: DelegatedTaskIsolation },
   ): Promise<DelegatedTaskView> {
     const parentThread = this.store.threads.get(input.parentThreadId)
     if (!parentThread) {
@@ -1044,13 +1070,16 @@ export class ChannelBusEngine implements CollabEnginePort {
       ...overrides,
     })
 
-    const isolation = await this.delegationIsolation(
-      parentRoot,
-      humanFanout && permissionPolicy !== "readonly"
-        ? "worktree"
-        : input.isolation,
-      permissionPolicy,
-    )
+    if (fanout && fanout.path !== parentRoot)
+      throw new Error("Fanout checkout changed")
+    const isolation =
+      fanout && permissionPolicy !== "readonly"
+        ? fanout.isolation
+        : await this.delegationIsolation(
+            parentRoot,
+            input.isolation,
+            permissionPolicy,
+          )
     if (isParentStopped()) return makeCancelledView()
     const reservation = await this.enqueue(parentThread.id, () => {
       if (isParentStopped()) return
@@ -1955,7 +1984,6 @@ export class ChannelBusEngine implements CollabEnginePort {
         latestTask.targetAgentProfileId,
         childThread.workspaceId,
       )
-      this.store.delegatedTasks.update(opts.taskId, { status: "running" })
       await this.dispatchTurn({
         thread: childThread,
         ceiling: latestTask.permissionPolicy,
@@ -2008,6 +2036,20 @@ export class ChannelBusEngine implements CollabEnginePort {
     }
   }
 
+  private blockedByParent(task: DelegatedTask): boolean {
+    if (task.isolation !== "shared" || task.permissionPolicy === "readonly")
+      return false
+    const child = this.store.threads.get(task.childThreadId)
+    const workspace = this.store.workspaces.get(task.workspaceId)
+    if (!child || !workspace) return false
+    const owner = this.options.writerOwner?.(
+      this.writableRoot(child, workspace),
+    )
+    return (
+      !!owner && this.store.turns.get(owner)?.threadId === task.parentThreadId
+    )
+  }
+
   private async awaitDelegatedTask(
     taskId: string,
     timeoutMs?: number,
@@ -2027,7 +2069,11 @@ export class ChannelBusEngine implements CollabEnginePort {
     if (isTerminalTaskStatus(current.status)) return initial
 
     let waitTimedOut = false
-    if (!initial.pendingQuestionId && !initial.pendingGateId) {
+    if (
+      !initial.pendingQuestionId &&
+      !initial.pendingGateId &&
+      !this.blockedByParent(current)
+    ) {
       try {
         await this.taskWaiters.wait(taskId, { timeoutMs: bounded })
       } catch (error) {
@@ -2290,6 +2336,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     rootRequestId?: string
     requireApproval?: boolean
     spawnedChildThreads?: Thread[]
+    failedDelegationTargetIds?: string[]
   }): Promise<Turn> {
     const acp = this.mustAcp()
     const { agent } = opts
@@ -2412,6 +2459,15 @@ export class ChannelBusEngine implements CollabEnginePort {
         return settledTurn as Turn
       }
       try {
+        if (start.delegated?.status === "queued") {
+          const task = this.store.delegatedTasks.get(start.delegated.id)
+          if (!task || task.status === "cancelled" || task.detachedAt)
+            throw new RetiredDispatch(
+              "Delegation retired while waiting for lock",
+            )
+          if (task.status === "queued")
+            this.store.delegatedTasks.update(task.id, { status: "running" })
+        }
         const storedAgent = this.store.agents.requireAvailable(
           agent.id,
           thread.workspaceId,
@@ -2442,7 +2498,10 @@ export class ChannelBusEngine implements CollabEnginePort {
         const fanout =
           targets.filter((a) => a.permissionPolicy !== "readonly").length >= 2
         if (fanout) {
-          const tasks = await Promise.all(
+          // Classify once before reserving any child. A probe failure must
+          // never turn a multi-writer request into a shared checkout.
+          const isolation = await writerIsolation(opts.cwd)
+          const tasks = await Promise.allSettled(
             targets.map((target) =>
               this.startDelegation(
                 {
@@ -2450,16 +2509,32 @@ export class ChannelBusEngine implements CollabEnginePort {
                   parentTurnId: turn.id,
                   parentAgentProfileId: agent.id,
                   targetAgent: target.id,
+                  clientRequestId: `fanout:${trigger.id}:${target.id}`,
                   task: trigger.body,
                   mode: "async",
                 },
-                true,
+                { path: opts.cwd, isolation },
               ),
             ),
           )
-          for (const task of tasks) {
-            const child = this.store.threads.get(task.childThreadId)
+          for (const [index, outcome] of tasks.entries()) {
+            if (outcome.status === "rejected") {
+              opts.failedDelegationTargetIds?.push(targets[index].id)
+              continue
+            }
+            const child = this.store.threads.get(outcome.value.childThreadId)
             if (child) opts.spawnedChildThreads?.push(child)
+          }
+          const failed = opts.failedDelegationTargetIds
+          if (failed?.length) {
+            this.store.messages.append({
+              threadId,
+              authorType: "system",
+              authorLabel: "system",
+              body: `Could not launch delegated assignments for agent IDs: ${failed.join(", ")}.`,
+            })
+            if (failed.length === targets.length)
+              throw new Error("All delegated assignments failed to launch")
           }
           this.store.agents.requireAvailable(agent.id, thread.workspaceId)
         }
@@ -2711,7 +2786,9 @@ export class ChannelBusEngine implements CollabEnginePort {
           const sections: string[] = []
           if (fanout) {
             sections.push(
-              "The mentioned agents already have isolated assignments. Coordinate their results as Lead without duplicating their work.",
+              opts.failedDelegationTargetIds?.length
+                ? `Assignments failed to launch for agent IDs ${JSON.stringify(opts.failedDelegationTargetIds)}. Retry only these targets with delegate_task and worktree isolation. Coordinate the other assignments without duplicating them.`
+                : "The mentioned agents already have isolated assignments. Coordinate their results as Lead without duplicating their work.",
             )
           } else if (isChannel && !isSubagent) {
             sections.push(
@@ -2880,60 +2957,65 @@ export class ChannelBusEngine implements CollabEnginePort {
           trigger.sequence,
           sameThreadCoveredTo,
         )
-        await this.enqueue(thread.id, () => {
-          const currentTurn = this.store.turns.get(turn.id)
-          if (
-            currentTurn?.status !== "running" &&
-            currentTurn?.status !== "waiting_gate"
-          )
-            return
-          for (const handoff of admitted) {
-            this.store.contextHandoffs.markDelivered(
-              handoff.id,
-              handle.acpSessionId,
-              turn.id,
+        const hydrated = result.stopReason === "end_turn"
+        await this.enqueue(thread.id, () =>
+          this.store.orchestrator.transaction(() => {
+            const currentTurn = this.store.turns.get(turn.id)
+            if (
+              currentTurn?.status !== "running" &&
+              currentTurn?.status !== "waiting_gate"
             )
-          }
-          const replyMessage = this.store.messages.append({
-            threadId: thread.id,
-            authorType: "agent",
-            authorLabel: activeAgent.name,
-            agentProfileId: activeAgent.id,
-            body: result.text,
-            rootRequestId,
-            hopCount: trigger.hopCount,
-          })
-          this.store.turns.complete({
-            turnId: turn.id,
-            completedReply: result.text,
-            ...(result.tokenUsage !== undefined
-              ? { tokenUsage: result.tokenUsage }
-              : {}),
-            durationMs: result.durationMs,
-            clearPendingForkPrefix:
-              activeSession.pendingForkPrefix || undefined,
-            // Skip our own reply only when contiguous with delivered history.
-            lastSeenSequence:
-              replyMessage.sequence === deliveredSequence + 1
-                ? replyMessage.sequence
-                : deliveredSequence,
-          })
-          const latestAgent = this.store.agents.get(activeAgent.id)
-          if (
-            shouldInjectPersona &&
-            latestAgent &&
-            (!isSubagent ||
-              this.store.threads.get(thread.id)?.relationshipToParent ===
-                "subagent") &&
-            personaConfigHash(latestAgent) === personaHash
-          ) {
-            this.store.memberSessions.markPersonaApplied(
-              thread.id,
-              activeAgent.id,
-              personaHash,
-            )
-          }
-        })
+              return
+            for (const handoff of hydrated ? admitted : []) {
+              this.store.contextHandoffs.markDelivered(
+                handoff.id,
+                handle.acpSessionId,
+                turn.id,
+              )
+            }
+            const replyMessage = this.store.messages.append({
+              threadId: thread.id,
+              authorType: "agent",
+              authorLabel: activeAgent.name,
+              agentProfileId: activeAgent.id,
+              body: result.text,
+              rootRequestId,
+              hopCount: trigger.hopCount,
+            })
+            this.store.turns.complete({
+              turnId: turn.id,
+              completedReply: result.text,
+              ...(result.tokenUsage !== undefined
+                ? { tokenUsage: result.tokenUsage }
+                : {}),
+              durationMs: result.durationMs,
+              clearPendingForkPrefix: hydrated
+                ? activeSession.pendingForkPrefix || undefined
+                : undefined,
+              // Skip our own reply only when contiguous with delivered history.
+              lastSeenSequence:
+                replyMessage.sequence === deliveredSequence + 1
+                  ? replyMessage.sequence
+                  : deliveredSequence,
+            })
+            const latestAgent = this.store.agents.get(activeAgent.id)
+            if (
+              hydrated &&
+              shouldInjectPersona &&
+              latestAgent &&
+              (!isSubagent ||
+                this.store.threads.get(thread.id)?.relationshipToParent ===
+                  "subagent") &&
+              personaConfigHash(latestAgent) === personaHash
+            ) {
+              this.store.memberSessions.markPersonaApplied(
+                thread.id,
+                activeAgent.id,
+                personaHash,
+              )
+            }
+          }),
+        )
         settledTurn = this.store.turns.get(turn.id)
       } finally {
         release?.()
@@ -3295,6 +3377,7 @@ export class ChannelBusService extends Service {
     this.registerSeams()
     this.ctx.effect(
       () => () => {
+        this.collab.dispose()
         this.engine.dispose()
         this.gates.dispose()
       },

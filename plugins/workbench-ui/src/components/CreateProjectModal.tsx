@@ -1,5 +1,5 @@
 import type { Workspace } from "@heph/protocol"
-import { Button, Dialog, Field, Input } from "@heph/ui"
+import { Button, Dialog, Field, formatErrorMessage, Input } from "@heph/ui"
 import { useEffect, useId, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { isImeCompositionKey } from "../lib/ime.js"
@@ -67,7 +67,7 @@ export function CreateProjectModal({ onClose }: { onClose: () => void }) {
       navigate({ kind: "start", workspaceId: workspace.id })
       onClose()
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause)
+      const message = formatErrorMessage(cause)
 
       setError(message)
     } finally {

@@ -34,6 +34,12 @@ interface DraftError {
   restore?: () => void
 }
 
+export interface FirstMessageRetry {
+  threadId: string
+  artifactIds: string[]
+  executionConfig?: { model?: string; configOptions?: Record<string, string> }
+}
+
 function emptyDraft() {
   return {
     editor: null as RichComposerHandle | null,
@@ -42,7 +48,11 @@ function emptyDraft() {
     fileIds: createStore(new Set<string>()),
     error: createStore<DraftError | null>(null),
     sendInFlight: createStore<PendingSend[]>([]),
-    retry: null as { payload: string; requestId: string } | null,
+    retry: null as {
+      payload: string
+      requestId: string
+      executionConfig?: FirstMessageRetry["executionConfig"]
+    } | null,
     deliveryChoice: createStore<{ turnId?: string }>({}),
     queueEdits: createStore<string[]>([]),
     attachments: createStore<UploadedAttachment[]>([]),
@@ -72,12 +82,9 @@ export function useComposerDraft(
   const { stores, client } = useApp()
   const daemon = useStore(stores.daemon)
   const generation = client.endpointGeneration
-  const key = JSON.stringify([
-    daemon.endpoint?.url ?? client.url,
-    workspaceId,
-    threadId,
-    draftMode,
-  ])
+  const draftKey = (id: string, mode: boolean) =>
+    JSON.stringify([daemon.endpoint?.url ?? client.url, workspaceId, id, mode])
+  const key = draftKey(threadId, draftMode)
   const cacheDraft = !!threadId && !draftMode
   const { draft, visit } = useMemo(
     () => ({
@@ -230,10 +237,8 @@ export function useComposerDraft(
       attachments.map((attachment) => attachment.id),
       contexts.map((context) => context.id),
     ])
-    const requestId =
-      draft.retry?.payload === payload
-        ? draft.retry.requestId
-        : generateRequestId()
+    const retry = draft.retry?.payload === payload ? draft.retry : null
+    const requestId = retry?.requestId ?? generateRequestId()
     const snapshot = editorRef.current?.getSnapshot()
     // Plain text can be identical after replacing a delegation chip with prose.
     function unchanged() {
@@ -250,42 +255,71 @@ export function useComposerDraft(
       submittedChoice = {}
       draft.deliveryChoice.set(() => submittedChoice)
     }
-    function restore() {
-      const editor = draft.editor
-      if (!editor) draft.snapshot = snapshot ?? null
-      else if (snapshot) editor.restoreSnapshot(snapshot)
-      else editor.setText(rawBody)
-      setBody(rawBody)
-      setNoteTurn(noteTurn)
-      setFileIds(fileIds)
-      if (contexts.length)
-        setContexts((current) => [
-          ...contexts,
-          ...current.filter((c) => !contexts.includes(c)),
+    function recover(message: string, first?: FirstMessageRetry) {
+      if (generation !== client.endpointGeneration) return
+      let target = draft
+      if (first) {
+        const entries = savedDrafts(stores, generation) ?? new Map()
+        const threadKey = draftKey(first.threadId, false)
+        target = entries.get(threadKey) ?? emptyDraft()
+        entries.set(threadKey, target)
+        drafts.set(stores, { generation, entries })
+      }
+
+      function restore() {
+        const editor = target.editor
+        if (!editor) target.snapshot = snapshot ?? null
+        else if (snapshot) editor.restoreSnapshot(snapshot)
+        else editor.setText(rawBody)
+        target.body.set(() => rawBody)
+        if (target.deliveryChoice.getSnapshot().turnId !== noteTurn)
+          target.deliveryChoice.set(() => ({ turnId: noteTurn }))
+        target.fileIds.set(() => fileIds)
+        if (contexts.length)
+          target.contexts.set((current) => [
+            ...contexts,
+            ...current.filter((c) => !contexts.includes(c)),
+          ])
+        target.attachments.set((current) => [
+          ...attachments.map((a, i) =>
+            first ? { ...a, artifactId: first.artifactIds[i] } : a,
+          ),
+          ...current.filter((a) => !attachments.includes(a)),
         ])
-      setAttachments((current) => [
-        ...attachments,
-        ...current.filter((a) => !attachments.includes(a)),
-      ])
-      draft.retry = { payload, requestId }
-      setComposerError(null)
-    }
-    function recover(message: string) {
-      const text = draft.body.getSnapshot()
-      if (
-        (text && (text !== rawBody || !unchanged())) ||
-        draft.deliveryChoice.getSnapshot() !== submittedChoice
-      ) {
-        draft.error.set(() => ({ message, restore }))
+        target.retry = {
+          payload,
+          requestId,
+          executionConfig: first?.executionConfig ?? retry?.executionConfig,
+        }
+        target.error.set(() => null)
+      }
+
+      const text = target.body.getSnapshot()
+      const changed = first
+        ? text ||
+          target.attachments.getSnapshot().length ||
+          target.contexts.getSnapshot().length ||
+          target.deliveryChoice.getSnapshot().turnId
+        : (text && (text !== rawBody || !unchanged())) ||
+          target.deliveryChoice.getSnapshot() !== submittedChoice
+      if (changed) {
+        target.error.set(() => ({ message, restore }))
         return
       }
       restore()
-      setComposerError(message)
+      target.error.set(() => ({ message }))
     }
     function confirm() {
       if (draft.retry?.requestId === requestId) draft.retry = null
     }
-    return { requestId, recover, confirm, resetNote, unchanged }
+    return {
+      requestId,
+      recover,
+      confirm,
+      resetNote,
+      unchanged,
+      executionConfig: retry?.executionConfig,
+    }
   }
   return {
     visit,

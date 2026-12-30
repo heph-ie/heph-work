@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, unlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, it } from "vitest"
@@ -31,6 +31,33 @@ it("orders overlapping lock sets, deduplicates aliases and releases on failure",
     await expect(first).rejects.toThrow("test mutation failed")
     await second
     expect(calls).toEqual(["first", "second"])
+    expect(locks.isLocked(a)).toBe(false)
+    expect(locks.isLocked(b)).toBe(false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it("rejects a single lock when its alias changed while waiting", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "single-lock-"))
+  const alias = join(dir, "alias")
+  const a = join(dir, "a")
+  const b = join(dir, "b")
+  try {
+    await mkdir(a)
+    await mkdir(b)
+    await symlink(a, alias, "junction")
+    const locks = new PathWriteLock()
+    const release = await locks.acquire(a, "first")
+    let ran = false
+    const queued = locks.withWriteLock(alias, "second", () => {
+      ran = true
+    })
+    await unlink(alias)
+    await symlink(b, alias, "junction")
+    release()
+    await expect(queued).rejects.toThrow("Write lock target changed")
+    expect(ran).toBe(false)
     expect(locks.isLocked(a)).toBe(false)
     expect(locks.isLocked(b)).toBe(false)
   } finally {

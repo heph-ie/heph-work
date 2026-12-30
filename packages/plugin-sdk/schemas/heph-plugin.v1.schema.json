@@ -4,7 +4,10 @@
   "properties": {
     "id": {
       "type": "string",
-      "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{1,63}$"
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+      "not": {
+        "pattern": "\\.\\."
+      }
     },
     "name": {
       "type": "string",
@@ -46,17 +49,26 @@
     },
     "host": {
       "type": "string",
-      "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+      "pattern": "^(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$",
+      "not": {
+        "pattern": "\\.\\."
+      }
     },
     "client": {
       "type": "string",
-      "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+      "pattern": "^(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$",
+      "not": {
+        "pattern": "\\.\\."
+      }
     },
     "styles": {
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+        "pattern": "^(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$",
+        "not": {
+          "pattern": "\\.\\."
+        }
       }
     },
     "themes": {
@@ -66,7 +78,10 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{1,63}$"
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+            "not": {
+              "pattern": "\\.\\."
+            }
           },
           "label": {
             "type": "string",
@@ -82,7 +97,10 @@
           },
           "pairId": {
             "type": "string",
-            "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{1,63}$"
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+            "not": {
+              "pattern": "\\.\\."
+            }
           },
           "pairLabel": {
             "type": "string",
@@ -94,7 +112,10 @@
           },
           "path": {
             "type": "string",
-            "pattern": "^(?!.*\\.\\.)(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$"
+            "pattern": "^(?:\\.\\/)?[\\w@.-]+(?:\\/[\\w@.-]+)*$",
+            "not": {
+              "pattern": "\\.\\."
+            }
           }
         },
         "required": ["id", "label", "appearance", "path"],

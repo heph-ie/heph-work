@@ -84,9 +84,13 @@ export interface PluginResolverOptions {
 
 export function packageDirs(root: string): string[] {
   if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return []
-  return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-    .map((entry) => path.resolve(root, entry.name))
+  return (
+    readdirSync(root, { withFileTypes: true })
+      // Managed revisions are private to profiles referencing their exact dir.
+      .filter((entry) => !/^\.(?:install|revision)-/.test(entry.name))
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map((entry) => path.resolve(root, entry.name))
+  )
 }
 
 export function resolvePluginDir(id: string, opts: PluginResolverOptions) {

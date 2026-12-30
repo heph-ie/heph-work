@@ -1,6 +1,7 @@
 @import "tailwindcss/theme.css" theme(inline reference);
 @source "./FilesDrawer.tsx";
 @source "./markdown.tsx";
+@source "../../../packages/ui/src/markdown.tsx";
 @theme inline reference {
   --color-surface: var(--bg-surface);
   --color-tray: var(--bg-tray);

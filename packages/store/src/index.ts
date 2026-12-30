@@ -9,6 +9,7 @@ export {
   type CommitResult,
   type EffectHandler,
   type EffectRequest,
+  EffectUnavailableError,
   EventHub,
   Orchestrator,
   type OutboxRecord,

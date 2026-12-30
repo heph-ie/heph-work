@@ -46,11 +46,13 @@ function setup(locale = "en") {
     workbench: { subscribe: () => () => {}, getSnapshot: () => state },
   } as unknown as HephClientContext
   const onOpen = vi.fn()
-  const panel = (refreshKey: number) => (
-    <HistoryPanel {...{ ctx, scope, onOpen, refreshKey }} />
+  const panel = (refreshKey: number, worktreePath = scope.worktreePath) => (
+    <HistoryPanel
+      {...{ ctx, scope: { ...scope, worktreePath }, onOpen, refreshKey }}
+    />
   )
   const { rerender } = render(panel(0))
-  return { onOpen, call, refresh: () => rerender(panel(1)) }
+  return { onOpen, call, refresh: (path?: string) => rerender(panel(1, path)) }
 }
 
 it("loads pinned pages, requests a summary on expansion and opens a file by full SHA", async () => {
@@ -104,5 +106,24 @@ it("filters by remote branch, author and message with a fresh traversal", async 
   expect(call).toHaveBeenCalledWith("worktree.branches", {
     workspaceId: "w",
     threadId: "t",
+  })
+})
+
+it("retains branch options during refresh and resets to HEAD on checkout change", async () => {
+  const { call, refresh } = setup()
+  await screen.findByText("Fix parser")
+  fireEvent.click(screen.getByRole("combobox"))
+  fireEvent.click(await screen.findByText("origin/topic"))
+  refresh()
+  expect(screen.getByRole("combobox").textContent).toContain("origin/topic")
+  expect(
+    call.mock.calls.filter(([method]) => method === "worktree.branches"),
+  ).toHaveLength(2)
+  refresh("/other")
+  await screen.findByText("Fix parser")
+  expect(call).toHaveBeenCalledWith("worktree.log", {
+    ...scope,
+    worktreePath: "/other",
+    ref: "HEAD",
   })
 })

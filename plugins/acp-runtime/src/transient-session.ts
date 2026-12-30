@@ -97,8 +97,10 @@ export async function runTransientSession<T>(
       connection.agent.notify("session/cancel", { sessionId }).catch(() => {})
   }
   signal.addEventListener("abort", onAbort, { once: true })
+  if (signal.aborted) onAbort()
   try {
     const task = (async () => {
+      signal.throwIfAborted()
       await connection.agent.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: {
@@ -106,9 +108,11 @@ export async function runTransientSession<T>(
           terminal: false,
         },
       })
+      signal.throwIfAborted()
       const session = await connection.agent
         .buildSession({ cwd: opts.cwd, mcpServers: [] })
         .start()
+      signal.throwIfAborted()
       sessionId = session.sessionId
       let meta = extractSessionMetaFromNewSession(
         opts.preset.presetId,
@@ -131,8 +135,11 @@ export async function runTransientSession<T>(
     ])
   } finally {
     signal.removeEventListener("abort", onAbort)
-    await close()
-    opts.activeProbes?.delete(close)
+    try {
+      await close()
+    } finally {
+      opts.activeProbes?.delete(close)
+    }
   }
 }
 

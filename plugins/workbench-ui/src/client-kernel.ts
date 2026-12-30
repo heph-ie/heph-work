@@ -1,18 +1,13 @@
 import type {
-  BottomPanelSpec,
-  ClientCommandSpec,
-  ClientSlashCommandSpec,
   HephClientContext,
   InspectorTabSpec,
-  KeybindingSpec,
-  ProjectMenuItemSpec,
   ReadonlyWorkbenchReader,
   ReadonlyWorkbenchSnapshot,
-  RightEdgeActionSpec,
+  UiSlotRegistry as SdkUiSlotRegistry,
+  UiSlotBase,
 } from "@heph/plugin-sdk/client"
 
 import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
-import type { Message, Turn, TurnEvent } from "@heph/protocol"
 import { resolveTerminalTheme } from "@heph/ui/theme"
 import type { Component, Context, Fiber } from "cordis"
 import { Context as CordisContext, Service } from "cordis"
@@ -28,8 +23,6 @@ import {
 } from "./lib/resource-registry.js"
 import { LayoutState, NavService } from "./nav.js"
 import { createToastController } from "./primitives/Toaster.js"
-import type { HostPluginEntry } from "./rpc-client.js"
-import type { MessageCard } from "./stores.js"
 import {
   createStore,
   createWorkbenchStores,
@@ -41,146 +34,23 @@ export type {
   BottomPanelSpec,
   ClientCommandSpec,
   ClientSlashCommandSpec,
+  ComposerActionSpec,
   InspectorTabSpec,
   KeybindingSpec,
+  MainViewSpec,
+  MessageRendererSpec,
+  OverlaySpec,
   ProjectMenuItemSpec,
   RightEdgeActionSpec,
-}
+  SettingsPanelSpec,
+  SidebarItemSpec,
+  TopbarPillSpec,
+  UiMount,
+  UiSlotBase,
+} from "@heph/plugin-sdk/client"
 
-/**
- * Mounts into a layout slot; returns an optional unmount cleanup. The
- * leading `void` is deliberate: a mount with nothing to clean up just
- * returns nothing.
- */
-// biome-ignore lint/suspicious/noConfusingVoidType: cleanup is optional by design
-export type UiMount = (container: HTMLElement) => void | (() => void)
-
-export interface UiSlotBase {
-  /** Unique within its slot kind; duplicates throw. */
-  id: string
-  /** Stable sort key within the kind; ties keep registration order. */
-  order?: number
-}
-
-interface LabeledSlot extends UiSlotBase {
-  iconMount?: UiMount
-  getLabel?: () => string
-}
-
-export interface OverlaySpec extends UiSlotBase {
-  chromeMode?: "shared-compact" | "full-bleed"
-  active?: Store<boolean>
-  mount: UiMount
-}
-
-export type SidebarItemSpec = LabeledSlot & {
-  title: string
-  icon?: string
-  onSelect?: () => void
-  mainViewId?: string
-  mount?: UiMount
-} & ({ mount: UiMount } | { mainViewId: string } | { onSelect: () => void })
-
-export interface TopbarPillSpec extends UiSlotBase {
-  label: string
-  active?: boolean
-  onToggle?: () => void
-}
-
-export interface MainViewSpec extends LabeledSlot {
-  title: string
-  mount: UiMount
-}
-
-/**
- * Composer tray action (extra button beside `+` / `Ask approval` in the
- * `ChatComposer` upper tray). `mount` renders into a small inline node.
- */
-export interface ComposerActionSpec extends UiSlotBase {
-  title: string
-  mount: UiMount
-}
-
-/**
- * Renders an agent body or a result card in the thread. A card carries
- * the command payload, summarized tool call, or artifact reference.
- */
-export interface MessageRendererSpec extends UiSlotBase {
-  /** Matches `Message.authorLabel`-scoped agents or `"*"` for any. */
-  agentId?: string
-  match?: Pick<MessageCard, "kind" | "name"> | { agentId: string }
-  render(
-    container: HTMLElement,
-    message: Message & { card?: MessageCard },
-  ): ReturnType<UiMount>
-}
-
-/**
- * Plugin-owned settings panel mounted on a dedicated Settings page.
- * Plugins provide a namespace to key their settings.
- */
-export interface SettingsPanelSpec extends LabeledSlot {
-  pluginId?: string
-  namespace: string
-  title: string
-  description?: string
-  mount: UiMount
-}
-
-interface PluginManagerContribution extends UiSlotBase {
-  pluginId: string
-}
-
-interface PluginManagerAction extends PluginManagerContribution {
-  label?: string
-  getLabel?: () => string
-  render(): React.ReactNode
-}
-
-interface PluginManagerTab extends PluginManagerAction {
-  label: string
-  icon?: React.ReactNode
-}
-
-interface PluginManagerDetailSection extends PluginManagerContribution {
-  render(plugin: HostPluginEntry): React.ReactNode
-}
-
-/**
- * Slot-kind registry. Plugins that need new surfaces (T12
- * `composerAction` / `messageRenderer`) extend this
- * interface via module augmentation instead of changing the service.
- */
-export interface UiSlotRegistry {
-  pluginManagerTab: PluginManagerTab
-  pluginManagerDetailSection: PluginManagerDetailSection
-  pluginManagerAction: PluginManagerAction
-  overlay: OverlaySpec
-  settingsPanel: SettingsPanelSpec
-  sidebarItem: SidebarItemSpec
-  topbarPill: TopbarPillSpec
-  mainView: MainViewSpec
-  inspectorTab: InspectorTabSpec
-  bottomPanel: BottomPanelSpec
-  rightEdgeAction: RightEdgeActionSpec
-  projectMenuItem: ProjectMenuItemSpec
-  command: ClientCommandSpec
-  keybinding: KeybindingSpec
-  slashCommand: ClientSlashCommandSpec
-  composerAction: ComposerActionSpec
-  turnTail: UiSlotBase & {
-    component: (props: {
-      turn: Readonly<
-        Pick<
-          Turn,
-          "id" | "threadId" | "status" | "triggerSequence" | "agentProfileId"
-        >
-      >
-      events: readonly Readonly<TurnEvent>[]
-    }) => React.ReactNode
-  }
-  messageRenderer: MessageRendererSpec
-}
+// The SDK leaves rendered nodes opaque so plugins can use any UI framework.
+export type UiSlotRegistry = SdkUiSlotRegistry<React.ReactNode>
 
 export type UiSlotKind = keyof UiSlotRegistry & string
 
@@ -318,17 +188,21 @@ export class UiService extends Service {
     this.registerSlot(kind, spec)
   }
 
-  registerPluginManagerTab(spec: PluginManagerTab): () => void {
+  registerPluginManagerTab(
+    spec: UiSlotRegistry["pluginManagerTab"],
+  ): () => void {
     return this.registerSlot("pluginManagerTab", spec)
   }
 
   registerPluginManagerDetailSection(
-    spec: PluginManagerDetailSection,
+    spec: UiSlotRegistry["pluginManagerDetailSection"],
   ): () => void {
     return this.registerSlot("pluginManagerDetailSection", spec)
   }
 
-  registerPluginManagerAction(spec: PluginManagerAction): () => void {
+  registerPluginManagerAction(
+    spec: UiSlotRegistry["pluginManagerAction"],
+  ): () => void {
     return this.registerSlot("pluginManagerAction", spec)
   }
 

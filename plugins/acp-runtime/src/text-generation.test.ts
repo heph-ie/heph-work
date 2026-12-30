@@ -199,11 +199,18 @@ it("keeps the verified list exclusive and enforces byte budgets", async () => {
 
 it("does not launch a session after cancellation during preset resolution", async () => {
   const pending = Promise.withResolvers<ResolvedPreset>()
-  const service = new TextGenerationService([], () => pending.promise)
+  const lookup = Promise.withResolvers<AbortSignal>()
+  const service = new TextGenerationService([], (_, signal) => {
+    lookup.resolve(signal)
+    return pending.promise
+  })
   const draft = service.generate(input)
+  const signal = await lookup.promise
   controller.abort()
-  pending.resolve(preset())
   await expect(draft).rejects.toMatchObject({ name: "AbortError" })
+  expect(signal.aborted).toBe(true)
+  await service.dispose()
+  pending.resolve(preset())
   expect(existsSync(log)).toBe(false)
 })
 

@@ -56,12 +56,15 @@ export type WorktreeCommitResult =
   | { ok: true; branch: string; sha: string; summary: string }
   | { ok: false; code: "STALE_REVIEW"; message: string }
 
-export interface WorktreePushResult {
-  ok: boolean
-  branch: string
-  remote?: string
-  error?: string
-}
+export type WorktreePushResult =
+  | { ok: true; branch: string; remote: string }
+  | {
+      ok: false
+      code: string
+      branch?: string
+      remote?: string
+      error?: string
+    }
 
 export interface WorktreeMergeResult {
   ok: boolean
@@ -468,6 +471,9 @@ export class DaemonRpcClient {
 
   worktreePush(input: {
     worktreePath: string
+    expectedBranch?: string
+    expectedHead?: string | null
+    expectedRemote?: string
     setUpstream?: boolean
   }): Promise<WorktreePushResult> {
     return this.call("worktree.push", input)

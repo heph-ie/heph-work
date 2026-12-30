@@ -1,7 +1,15 @@
-import { getGitStatus, runGit } from "@heph/node-kit/git"
-import type { HephHostContext } from "@heph/plugin-sdk/host"
+import { gitObjectId } from "@heph/node-kit"
+import {
+  getGitStatus,
+  readTrackedStatus,
+  resolveCommitSha,
+  runGit,
+} from "@heph/node-kit/git"
+import {
+  GitTransportCodeSchema,
+  type HephHostContext,
+} from "@heph/plugin-sdk/host"
 import { z } from "zod"
-import { head } from "./git-actions.js"
 
 export const syncMethods = [
   "fetch",
@@ -20,16 +28,21 @@ const name = z
   .string()
   .min(1)
   .regex(/^[^-\s:\0][^\s:\0]*$/)
-const oid = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
+const oid = z.string().regex(gitObjectId)
 const networkInput = z.object({
   remote: name.optional(),
   accountId: z.string().min(1).optional(),
 })
-const pullInput = networkInput.extend({
+const reviewedInput = networkInput.extend({
+  expectedBranch: name.optional(),
+  expectedHead: oid.nullable().optional(),
+  expectedRemote: name.optional(),
+})
+const pullInput = reviewedInput.extend({
   branch: name.optional(),
   strategy: z.literal("ff-only"),
 })
-const pushInput = networkInput.extend({
+const pushInput = reviewedInput.extend({
   branch: name.optional(),
   setUpstream: z.boolean().optional(),
 })
@@ -48,19 +61,6 @@ const mergeInput = z.object({
   strategy: z.enum(["ff-only", "merge", "no-ff", "squash"]),
 })
 
-const networkCodes = z.enum([
-  "ACCOUNT_AMBIGUOUS",
-  "ACCOUNT_MISSING",
-  "AUTH_INVALID",
-  "SECRET_UNAVAILABLE",
-  "NON_FAST_FORWARD",
-  "INVALID_REMOTE",
-  "REMOTE_REWRITTEN",
-  "TIMEOUT",
-  "CANCELLED",
-  "GIT_FAILED",
-])
-
 async function syncRemote(
   { gitTransport }: TransportContext,
   operation: "fetch" | "pull" | "push",
@@ -69,16 +69,33 @@ async function syncRemote(
   raw: unknown,
 ) {
   if (!gitTransport) throw new Error("Git transport unavailable")
-  const input = (
+  const input: z.infer<typeof reviewedInput> & {
+    branch?: string
+    setUpstream?: boolean
+  } = (
     operation === "pull"
       ? pullInput
       : operation === "push"
         ? pushInput
         : networkInput
   ).parse(raw)
-  const current = (
-    await runGit(dir, ["branch", "--show-current"])
-  ).stdout.trim()
+  const review =
+    input.expectedHead !== undefined ? await readTrackedStatus(dir) : undefined
+  const current = review
+    ? review.detached
+      ? ""
+      : review.branch
+    : (await runGit(dir, ["branch", "--show-current"])).stdout.trim()
+  const stale = { ok: false, code: "STALE_REVIEW" } as const
+  if (
+    (input.expectedBranch && input.expectedBranch !== current) ||
+    (review && input.expectedHead !== review.headSha) ||
+    (operation === "push" &&
+      (input.expectedBranch || input.expectedHead !== undefined) &&
+      input.branch &&
+      input.branch !== current)
+  )
+    return stale
   if (!current && operation !== "fetch")
     throw new Error("Select a local branch before synchronizing")
   const [pushRemote, upstreamRemote, upstreamRef] = current
@@ -96,10 +113,11 @@ async function syncRemote(
     input.remote ??
       ((operation === "push" && pushRemote) || upstreamRemote || "origin"),
   )
+  if (input.expectedRemote && input.expectedRemote !== remote) return stale
   const branch =
     operation === "fetch"
       ? undefined
-      : ("branch" in input && input.branch) ||
+      : input.branch ||
         (operation === "pull" &&
           remote === upstreamRemote &&
           upstreamRef?.replace(/^refs\/heads\//, "")) ||
@@ -109,7 +127,7 @@ async function syncRemote(
     args.push("--no-rebase", "--ff-only", "--no-autostash")
   if (operation === "push") {
     args.push("--no-follow-tags")
-    if ("setUpstream" in input && input.setUpstream) args.push("--set-upstream")
+    if (input.setUpstream) args.push("--set-upstream")
   }
   args.push("--", remote)
   if (branch) {
@@ -119,7 +137,8 @@ async function syncRemote(
   }
   // Never interpret a caller's remote string as a URL or filesystem path.
   const configured = (await runGit(dir, ["remote"])).stdout.split("\n")
-  if (!configured.includes(remote))
+  if (!configured.includes(remote)) {
+    if (input.expectedRemote) return stale
     return {
       ok: false,
       branch,
@@ -127,6 +146,7 @@ async function syncRemote(
       code: "UNKNOWN_REMOTE",
       error: "Remote not configured",
     }
+  }
   try {
     await gitTransport.run(dir, args, {
       operation,
@@ -136,9 +156,9 @@ async function syncRemote(
     })
     return { ok: true, branch, remote }
   } catch (failure) {
-    const code = networkCodes
-      .catch("GIT_FAILED")
-      .parse((failure as { code?: unknown } | null)?.code)
+    const code = GitTransportCodeSchema.catch("GIT_FAILED").parse(
+      (failure as { code?: unknown } | null)?.code,
+    )
     const error =
       code === "NON_FAST_FORWARD"
         ? "Branches have diverged. Review and merge the remote changes before retrying."
@@ -185,14 +205,7 @@ async function mergeBranch(dir: string, raw: unknown) {
   const { sourceRef, expectedSourceSha, expectedTargetBranch, strategy } =
     mergeInput.parse(raw)
   await runGit(dir, ["check-ref-format", "--allow-onelevel", sourceRef])
-  const sourceSha = (
-    await runGit(dir, [
-      "rev-parse",
-      "--verify",
-      "--end-of-options",
-      `${sourceRef}^{commit}`,
-    ])
-  ).stdout.trim()
+  const sourceSha = await resolveCommitSha(dir, sourceRef)
   if (sourceSha !== expectedSourceSha)
     return { ok: false, code: "STALE_REVIEW", actualSourceSha: sourceSha }
   const status = await getGitStatus(dir)
@@ -206,15 +219,24 @@ async function mergeBranch(dir: string, raw: unknown) {
     "no-ff": "--no-ff",
     squash: "--squash",
   }
-  await runGit(dir, [
-    "merge",
-    "--no-autostash",
-    "--no-edit",
-    "--no-overwrite-ignore",
-    flags[strategy],
-    sourceSha,
-  ])
-  return { ok: true, sourceSha, sha: await head(dir) }
+  try {
+    await runGit(dir, [
+      "merge",
+      "--no-autostash",
+      "--no-edit",
+      "--no-overwrite-ignore",
+      flags[strategy],
+      sourceSha,
+    ])
+    if (strategy === "squash" && (await getGitStatus(dir)).staged.length)
+      await runGit(dir, ["commit", "-m", `Squash merge ${sourceRef}`])
+  } catch (error) {
+    // Squash does not write MERGE_HEAD, so merge --abort cannot recover it.
+    if (strategy === "squash" && (await getGitStatus(dir)).dirty)
+      await runGit(dir, ["reset", "--merge", "HEAD"])
+    throw error
+  }
+  return { ok: true, sourceSha, sha: await resolveCommitSha(dir) }
 }
 
 /** Called after workspace resolution and acquisition of the shared Git locks. */

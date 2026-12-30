@@ -10,11 +10,12 @@ import type {
   GitCredentialRequest,
   GitTransport,
 } from "@heph/plugin-sdk/host"
+import type { GitTransportCode } from "@heph/protocol"
 
 type Options = Parameters<GitTransport["run"]>[2]
 
 export class GitTransportError extends Error {
-  constructor(readonly code: string) {
+  constructor(readonly code: GitTransportCode) {
     super(code)
   }
 }
@@ -183,8 +184,11 @@ async function endpointFor(cwd: string, options: Options, signal: AbortSignal) {
 async function bounded<T>(resolve: () => Promise<T>, signal: AbortSignal) {
   let abort: () => void = () => {}
   try {
+    signal.throwIfAborted()
+    const pending = resolve()
+    pending.catch(() => {})
     return await Promise.race([
-      resolve(),
+      pending,
       new Promise<never>((_, reject) => {
         abort = () => reject(new GitTransportError("SECRET_UNAVAILABLE"))
         signal.addEventListener("abort", abort, { once: true })
@@ -212,10 +216,12 @@ export class GitTransportService implements GitTransport {
       signal.throwIfAborted()
       const { operation, workspaceId, accountId } = options
       const target = options.url ?? options.remote
+      const sep = args.indexOf("--")
       if (
         !target ||
         args[0] !== operation ||
-        args[args.indexOf("--") + 1] !== target
+        sep < 1 ||
+        args[sep + 1] !== target
       )
         throw new GitTransportError("INVALID_REMOTE")
       const endpoint = await endpointFor(cwd, options, signal)

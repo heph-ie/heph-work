@@ -1,5 +1,5 @@
-import { type RefObject, useEffect, useSyncExternalStore } from "react"
-import { useApp } from "../app-context.js"
+import { type RefObject, useEffect } from "react"
+import { useApp, useEndpointGeneration } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createStore, type Store } from "../stores.js"
@@ -123,11 +123,8 @@ export function useWorktreeInspectionResource(
   },
 ) {
   const { anchor, revision, owner } = watch ?? {}
-  const { client, stores } = useApp()
-  const generation = useSyncExternalStore(
-    stores.daemon.subscribe,
-    () => client.endpointGeneration,
-  )
+  const { client } = useApp()
+  const generation = useEndpointGeneration()
   const cache = cacheFor(client, generation)
   const key = target && JSON.stringify(target)
   let entry = key ? cache.entries.get(key) : undefined
@@ -145,8 +142,12 @@ export function useWorktreeInspectionResource(
   const snapshot = useStore(entry?.snapshot ?? idle)
 
   function refresh() {
-    if (!entry || entry.running || client.endpointGeneration !== generation)
+    if (!entry || client.endpointGeneration !== generation) return
+    if (entry.running) {
+      entry.dirty = true
+      entry.freshUntil = 0
       return
+    }
     entry.snapshot.set(({ data }) => ({ data, pending: true }))
     void inspect(client, cache, entry)
   }

@@ -56,7 +56,7 @@ export function DiffDrawer({
       className={embedded ? "hgd-embedded" : "hgd-sheet"}
     >
       <Inspector
-        key={JSON.stringify(scope)}
+        key={worktreePath}
         ctx={ctx}
         scope={scope}
         turns={activeTurns?.map((turn) => turn.id).join(",") ?? ""}

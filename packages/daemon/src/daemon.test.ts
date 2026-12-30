@@ -2020,6 +2020,23 @@ describe("daemon plugin management", () => {
     },
   )
 
+  it("does not discover another profile's private plugin revision by id", async () => {
+    const homeDir = tmpDir("plugin-home-")
+    const opts = { homeDir, workspaceDir: tmpDir("workspace-") }
+    const dir = pluginFixture(
+      path.join(homeDir, "plugins", ".revision-abc"),
+      "widget",
+    )
+    writeFileSync(
+      path.join(dir, "index.js"),
+      "export default function widget() {}",
+    )
+    expect(await resolvePluginComponent("widget", opts)).toBeUndefined()
+    expect(await resolvePluginComponent("widget", { ...opts, dir })).toBeTypeOf(
+      "function",
+    )
+  })
+
   it("resolves explicit paths before workspace packages and scans managed package names", async () => {
     const homeDir = tmpDir("plugin-home-")
     const workspaceDir = tmpDir("workspace-")

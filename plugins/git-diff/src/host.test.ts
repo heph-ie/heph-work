@@ -147,6 +147,31 @@ async function commitInput(
   return { worktreePath, message, mode, expectedSnapshot: snapshotFingerprint }
 }
 describe("Git delivery", () => {
+  it.each(["pull", "push"])(
+    "revalidates %s after waiting for the checkout lock",
+    async (method) => {
+      const { repo, scope, call } = await delivery()
+      const release = await scope.locks.acquire(repo, "writer")
+      const acquire = vi.spyOn(scope.locks, "withWriteLocks")
+      const pending = call(method, {
+        expectedBranch: "main",
+        strategy: "ff-only",
+      })
+      try {
+        await vi.waitFor(() =>
+          expect(acquire).toHaveBeenCalledWith(
+            expect.arrayContaining([repo]),
+            `worktree.${method}`,
+            expect.any(Function),
+          ),
+        )
+        await git(repo, ["switch", "-c", "moved"])
+      } finally {
+        release()
+      }
+      expect(await pending).toEqual({ ok: false, code: "STALE_REVIEW" })
+    },
+  )
   it("loads historical file counts independently from the immutable patch", async () => {
     const { repo, call } = await delivery()
     const sha = (await git(repo, ["rev-parse", "HEAD"])).trim()

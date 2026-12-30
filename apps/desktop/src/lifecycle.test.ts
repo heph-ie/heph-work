@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -50,6 +50,38 @@ describe("Electron window/daemon lifecycle policy (BF-5)", () => {
     expect(app.quit).toHaveBeenCalledOnce()
     expect(await launcher.probeHealth(daemon.token)).toBe(false)
   })
+
+  it("cancels boot and reaps the detached child before quitting", async () => {
+    const homeDir = tmpHome()
+    const daemonEntry = path.join(homeDir, "slow.cjs")
+    const pidFile = path.join(homeDir, "started")
+    writeFileSync(
+      daemonEntry,
+      `
+      process.on("SIGTERM", () => {})
+      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+      setTimeout(() => process.exit(1), 30000)
+    `,
+    )
+    const launcher = new DaemonLauncher({ homeDir, daemonEntry })
+    launchers.push(launcher)
+    const startup = expect(launcher.ensureDaemon()).rejects.toMatchObject({
+      name: "AbortError",
+    })
+    const pid = await vi.waitFor(() => Number(readFileSync(pidFile, "utf8")), {
+      timeout: 5000,
+    })
+    expect(pid).toBeGreaterThan(1)
+    const app = { quit: vi.fn() }
+    await new QuitController(launcher, app).beforeQuit({
+      preventDefault: vi.fn(),
+    })
+    expect(app.quit).toHaveBeenCalledOnce()
+    expect(() => process.kill(pid, 0)).toThrow(
+      expect.objectContaining({ code: "ESRCH" }),
+    )
+    await startup
+  }, 12000)
 
   it("allows Electron to exit if shutdown stalls", async () => {
     vi.useFakeTimers()

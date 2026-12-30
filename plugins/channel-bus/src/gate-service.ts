@@ -1,6 +1,7 @@
 import type {
   AgentToolCallerContext,
   AgentToolConfirmPresentation,
+  RegisteredAgentTool,
 } from "@heph/plugin-sdk/host"
 import type { DecisionGate, StoreDomainEvent } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
@@ -35,6 +36,20 @@ export interface GateServiceOptions {
  * requests. Both paths share the same human-only resolution RPC.
  */
 export class GateService {
+  // The pool stops exposing a handle on disposal. Neither a new handle in
+  // the same thread nor a re-registered plugin can inherit a grant.
+  private grants = new WeakMap<object, WeakSet<RegisteredAgentTool>>()
+
+  hasGrant(owner: object, spec: RegisteredAgentTool) {
+    return this.grants.get(owner)?.has(spec) === true
+  }
+
+  grant(owner: object, spec: RegisteredAgentTool) {
+    const allowed = this.grants.get(owner) ?? new WeakSet<RegisteredAgentTool>()
+    allowed.add(spec)
+    this.grants.set(owner, allowed)
+  }
+
   private readonly store: HephStore
   private readonly pending = new ResolutionWaiter<unknown>(
     (id) => new GateCancelledError(id),
@@ -229,6 +244,7 @@ export class GateService {
 
   /** Rejects every still-pending question so no turn hangs on teardown. */
   dispose(): void {
+    this.grants = new WeakMap()
     this.unsubscribe()
     this.pending.dispose()
   }

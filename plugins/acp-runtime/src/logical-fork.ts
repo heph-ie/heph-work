@@ -237,12 +237,12 @@ export class ForkEngine {
         personaBlock,
       )
       if (native) {
-        this.clearPendingForkPrefix(
+        this.finishHydration(
           threadId,
           agentProfileId,
           native.acpSessionId,
+          personaHash,
         )
-        this.markPersonaAppliedSafe(threadId, agentProfileId, personaHash)
         return native
       }
     }
@@ -279,7 +279,13 @@ export class ForkEngine {
         blocks: [{ type: "text", text: hydrationText }],
       }
       try {
-        await this.pool.sendPrompt(handle.handleId, prompt)
+        const { stopReason } = await this.pool.sendPrompt(
+          handle.handleId,
+          prompt,
+        )
+        if (stopReason !== "end_turn") {
+          throw new Error(`Fork hydration incomplete: ${stopReason}`)
+        }
       } catch (error) {
         try {
           this.store.memberSessions.upsert({
@@ -294,8 +300,12 @@ export class ForkEngine {
         throw error
       }
     }
-    this.clearPendingForkPrefix(threadId, agentProfileId, handle.acpSessionId)
-    this.markPersonaAppliedSafe(threadId, agentProfileId, personaHash)
+    this.finishHydration(
+      threadId,
+      agentProfileId,
+      handle.acpSessionId,
+      personaHash,
+    )
     return handle
   }
 
@@ -333,11 +343,24 @@ export class ForkEngine {
     // Deterministic v1 rule: fork natively only at the parent session's
     // latest turn — mid-history points fall back to the Logical Fork.
     const forkTurn = this.store.turns.get(thread.forkFromTurnId)
-    if (!forkTurn || forkTurn.threadId !== thread.parentThreadId) {
+    if (
+      forkTurn?.status !== "completed" ||
+      forkTurn.threadId !== thread.parentThreadId
+    ) {
       return undefined
     }
-    const parentTurns = this.store.turns.listByThread(thread.parentThreadId)
-    if (parentTurns.at(-1)?.id !== forkTurn.id) return undefined
+    const parentId = thread.parentThreadId
+    const sourceCurrent = () => {
+      const row = this.store.memberSessions.getByThreadAgent(parentId, agent.id)
+      return (
+        this.pool.getHandle(parentHandle.handleId) === parentHandle &&
+        parentHandle.status === "connected" &&
+        row?.acpSessionId === parentRow.acpSessionId &&
+        !row?.needsSessionReset &&
+        this.store.turns.listByThread(parentId).at(-1)?.id === forkTurn.id
+      )
+    }
+    if (!sourceCurrent()) return undefined
     // B1: a runtime session/fork failure (JSON-RPC error or missing
     // sessionId) must fall back to the Logical Fork, never surface as a
     // thrown hydration error.
@@ -345,6 +368,7 @@ export class ForkEngine {
     try {
       companion = await this.pool.forkSession(parentHandle.handleId, {
         cwd: this.threadCwd(thread),
+        sourceCurrent,
       })
     } catch {
       return undefined
@@ -354,6 +378,10 @@ export class ForkEngine {
     // drop the companion from the pool. If the agent cannot resume the
     // forked session, fall back cleanly to the Logical Fork.
     try {
+      if (!sourceCurrent()) {
+        await this.pool.close(companion.handleId)
+        return undefined
+      }
       const handle = await this.openAgentSession(thread.id, agent, {
         resumeSessionId: companion.acpSessionId,
       })
@@ -386,13 +414,24 @@ export class ForkEngine {
     })
   }
 
-  /** B1: clear via `upsert` — `undefined` would mean "unchanged". */
-  private clearPendingForkPrefix(
+  private finishHydration(
     threadId: string,
     agentProfileId: string,
     acpSessionId: string,
+    personaHash: string,
   ): void {
-    try {
+    this.store.orchestrator.transaction(() => {
+      const agent = this.store.agents.get(agentProfileId)
+      const row = this.store.memberSessions.getByThreadAgent(
+        threadId,
+        agentProfileId,
+      )
+      if (
+        !agent ||
+        personaConfigHash(agent) !== personaHash ||
+        row?.acpSessionId !== acpSessionId
+      )
+        return
       this.store.memberSessions.upsert({
         threadId,
         agentProfileId,
@@ -400,29 +439,12 @@ export class ForkEngine {
         pendingForkPrefix: "",
         status: "idle",
       })
-    } catch {
-      // Same as above: never break hydration on member-row errors.
-    }
-  }
-
-  private markPersonaAppliedSafe(
-    threadId: string,
-    agentProfileId: string,
-    personaHash: string,
-  ): void {
-    try {
-      const latestAgent = this.store.agents.get(agentProfileId)
-      if (!latestAgent || personaConfigHash(latestAgent) !== personaHash) {
-        return
-      }
       this.store.memberSessions.markPersonaApplied(
         threadId,
         agentProfileId,
         personaHash,
       )
-    } catch {
-      // Same as above: never break hydration on member-row errors.
-    }
+    })
   }
 
   private threadCwd(thread: Thread): string {

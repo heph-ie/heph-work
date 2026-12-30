@@ -273,8 +273,13 @@ async function run(status: string, ...args: string[]) {
     "agent.list": [{ id: "a", name: "Alice" }],
     "channel.create": { id: "c" },
     "thread.create": thread,
+    "thread.switchAgent": {},
     "worktree.create": {},
-    "workbench.snapshot": { workspaces: [workspace], threads: [thread] },
+    "workbench.snapshot": {
+      workspaces: [workspace],
+      threads: [thread],
+      channels: [{ id: "c", leadAgentId: "old" }],
+    },
   }
   const headers: string[] = []
   const server = createServer(async (req, res) => {
@@ -414,6 +419,7 @@ it("prepares an isolated thread and combines piped input with the prompt", async
       params: {
         threadId: "t",
         deliveryMode: "queue",
+        expectedAgentId: "a",
         body: expect.stringContaining("Review"),
       },
     },
@@ -421,11 +427,27 @@ it("prepares an isolated thread and combines piped input with the prompt", async
   expect(calls.at(-1)?.params.body).toContain("diff --git")
 })
 
+it("binds dispatch to the requested agent even when switching an existing thread", async () => {
+  const { code, calls } = await run("completed", "-t", "t", "-a", "Alice")
+  expect(code).toBe(0)
+  expect(calls.slice(-2)).toMatchObject([
+    {
+      method: "thread.switchAgent",
+      params: { threadId: "t", agentProfileId: "a" },
+    },
+    {
+      method: "channels.postHumanMessage",
+      params: { threadId: "t", expectedAgentId: "a" },
+    },
+  ])
+})
+
 it.each(["completed", "failed", "cancelled"])(
   "streams only the target turn and summarizes %s",
   async (status) => {
     const { stdout, code, calls } = await run(status, "-t", "t", "--json")
     expect(calls.at(-1)?.params.body).toContain("diff --git")
+    expect(calls.at(-1)?.params.expectedAgentId).toBe("old")
     expect(code).toBe(status === "completed" ? 0 : 1)
     const lines = stdout
       .trim()

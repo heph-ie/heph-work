@@ -814,3 +814,37 @@ it("keeps retyped prose free of delegation when an earlier send fails", async ()
   await act(async () => send())
   expect(sent[1]).not.toHaveProperty("delegationTargets")
 })
+
+it("retains staged uploads after a host slash command", async () => {
+  const call = vi.fn(async (method: string, _params?: unknown) => {
+    if (method === "commands.list")
+      return [{ name: "lookup", description: "Lookup" }]
+    if (method === "commands.execute") return { ok: true, text: "Done" }
+    return []
+  })
+  const { type, send, stores } = setup(call, async () => ({ id: "image" }))
+  fireEvent.change(
+    document.querySelector('input[type="file"]') as HTMLInputElement,
+    {
+      target: {
+        files: [new File(["image"], "example.png", { type: "image/png" })],
+      },
+    },
+  )
+  type("/lookup")
+  await waitFor(() =>
+    expect(screen.getByTestId("composer-send").hasAttribute("disabled")).toBe(
+      false,
+    ),
+  )
+  send()
+  await waitFor(() =>
+    expect(stores.commandResult.getSnapshot()).toHaveLength(1),
+  )
+  type("review")
+  await act(async () => send())
+  expect(call).toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.objectContaining({ attachmentArtifactIds: ["image"] }),
+  )
+})

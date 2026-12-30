@@ -11,7 +11,7 @@ import type {
   Thread,
 } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   type ChannelAcpHost,
   ChannelBusEngine,
@@ -687,6 +687,18 @@ describe("Single-Lead routing & delegation engine", () => {
         })
       }
     }
+
+    const append = vi
+      .spyOn(rig.store.messages, "append")
+      .mockImplementationOnce(() => {
+        throw new Error("notice failed")
+      })
+    expect(() => recoverStaleDelegations(rig.store)).toThrow("notice failed")
+    append.mockRestore()
+    expect(rig.store.delegatedTasks.listActive()).toHaveLength(12)
+    expect(
+      rig.store.delegatedQuestions.listPendingByParent(rig.thread.id),
+    ).toHaveLength(1)
 
     const recovery = recoverStaleDelegations(rig.store)
     expect(recovery.cancelledTaskIds).toHaveLength(12)

@@ -9,6 +9,7 @@ import {
   Button,
   DropdownMenu,
   EmptyState,
+  formatErrorMessage,
   Input,
   SegmentedControl,
   SettingsCard,
@@ -39,7 +40,7 @@ type SetupPolicy = "auto" | "skip"
 function InlineError({ error }: { error: unknown }) {
   return (
     <span role="alert" className="wrap-anywhere text-label text-status-fail-fg">
-      {error instanceof Error ? error.message : String(error)}
+      {formatErrorMessage(error)}
     </span>
   )
 }

@@ -11,7 +11,7 @@ import { PathWriteLock } from "@core/worktree"
 import { createHostContext, type HostContext } from "@heph/kernel"
 import type { AgentProfile, Channel, Thread, Turn } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   type ChannelAcpHost,
   ChannelBusEngine,
@@ -1554,6 +1554,15 @@ describe("plugin tool permissions", () => {
     const rig = await makeRig({ permissionPolicy: policy })
     const { ChannelBusService } = await import("./channel-service.js")
     const service = new ChannelBusService(rig.ctx)
+    const handle = { handleId: "live" } as AcpSessionHandle
+    vi.spyOn(service.engine, "turnRole").mockReturnValue({
+      handleId: handle.handleId,
+      isSubagent: false,
+      canDelegate: true,
+    })
+    const liveHandle = vi
+      .spyOn(service.engine, "liveHandle")
+      .mockReturnValue(handle)
     const identity = {
       threadId: rig.thread.id,
       agentProfileId: rig.agents.claude.id,
@@ -1587,6 +1596,7 @@ describe("plugin tool permissions", () => {
       ...rig,
       service,
       identity,
+      liveHandle,
       getSignal: () => signal,
       calls: () => calls,
       invoke: (params: unknown = {}) =>
@@ -1739,6 +1749,105 @@ describe("plugin tool permissions", () => {
     expect(preparations).toBe(2)
     expect(executions).toBe(1)
   })
+  it("rejects permission downgrade during asynchronous preparation", async () => {
+    const rig = await setup("full_access", "confirm")
+    const turn = await seedTurn(rig, "claude")
+    const execute = vi.fn()
+    const pending = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    rig.ctx.agentTools.register(
+      {
+        name: "slow_tool",
+        description: "Slow",
+        risk: "confirm",
+        inputJsonSchema: { type: "object" },
+        prepare: async () => {
+          started.resolve()
+          await pending.promise
+          return { confirm: { title: "Confirm" }, execute }
+        },
+        handler: execute,
+      },
+      "demo",
+    )
+    const result = rig.service.collab.invokeTool("slow_tool", rig.identity, {})
+    await started.promise
+    rig.store.agents.update(rig.identity.agentProfileId, {
+      permissionPolicy: "ask",
+    })
+    pending.resolve()
+    await expect(result).rejects.toThrow(/no longer allowed/)
+    expect(execute).not.toHaveBeenCalled()
+    expect(
+      rig.store.turnEvents.listByTurn(turn.id).at(-1)?.payload,
+    ).toMatchObject({ outcome: "denied" })
+  })
+
+  it("rejects policy changes while an approval is pending", async () => {
+    const rig = await setup("accept_edits", "confirm")
+    await seedTurn(rig, "claude")
+    const result = rig.invoke()
+    await waitUntil(() => rig.store.gates.listPending().length === 1)
+    rig.store.agents.update(rig.identity.agentProfileId, {
+      permissionPolicy: "ask",
+    })
+    await rig.resolve("approved")
+    await expect(result).rejects.toThrow(/no longer allowed/)
+    expect(rig.calls()).toBe(0)
+  })
+
+  it.each(["prepare", "execute", "missing-review"])(
+    "reports %s failure without a gate",
+    async (phase) => {
+      const rig = await setup("ask", "confirm")
+      const turn = await seedTurn(rig, "claude")
+      const failure = { ok: false, code: "UNSUPPORTED_CAPABILITY" } as const
+      const execute = vi.fn(() => failure)
+      rig.ctx.agentTools.register(
+        {
+          name: "failed_tool",
+          description: "Failure",
+          risk: phase === "execute" ? "read" : "confirm",
+          inputJsonSchema: { type: "object" },
+          prepare: () =>
+            phase === "prepare" ? failure : { confirm: null, execute },
+          handler: execute,
+        },
+        "demo",
+      )
+      const bridge = await createCollabBridgeServer((name, params) =>
+        rig.service.collab.invokeTool(name, rig.identity, params),
+      )
+      const result = await bridge.callTool("failed_tool", {})
+      expect(result.isError).toBe(true)
+      expect(JSON.parse(result.content[0].text)).toMatchObject(
+        phase === "missing-review"
+          ? { ok: false, code: "PREPARATION_FAILED" }
+          : failure,
+      )
+      expect(execute).toHaveBeenCalledTimes(phase === "execute" ? 1 : 0)
+      expect(rig.store.gates.listPending()).toEqual([])
+      expect(
+        rig.store.turnEvents.listByTurn(turn.id).at(-1)?.payload,
+      ).toMatchObject({ outcome: "error", status: "failed" })
+    },
+  )
+
+  it("revokes session approval on handle disposal and replacement", async () => {
+    const rig = await setup("ask", "write")
+    await seedTurn(rig, "claude")
+    const first = rig.invoke()
+    await rig.resolve("approve_session")
+    await first
+    rig.liveHandle.mockReturnValue(undefined)
+    await expect(rig.invoke()).rejects.toThrow(/no longer active/)
+    rig.liveHandle.mockReturnValue({ handleId: "live" } as AcpSessionHandle)
+    const next = rig.invoke()
+    await rig.resolve("rejected")
+    await expect(next).resolves.toMatchObject({ rejected: true })
+    expect(rig.calls()).toBe(1)
+  })
+
   it("caches session approval but still gates escalated calls", async () => {
     const rig = await setup("ask", "write")
     await seedTurn(rig, "claude")

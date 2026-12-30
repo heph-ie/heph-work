@@ -4,7 +4,9 @@ import { readdir } from "node:fs/promises"
 import { join, sep } from "node:path"
 import type { HostContext } from "@heph/kernel"
 import {
+  listGitWorktrees,
   parsePorcelainStatusV2,
+  resolveCommitSha,
   resolveGitToplevel,
   runGit,
 } from "@heph/node-kit/git"
@@ -80,16 +82,7 @@ export async function inspectGit(tree: Worktree, removal = false) {
   // set. Only exclude commits we can positively resolve.
   const base =
     tree.baseRef && summary.headSha
-      ? await git(
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          "--end-of-options",
-          `${tree.baseRef}^{commit}`,
-        ).then(
-          (value) => value.trim(),
-          () => undefined,
-        )
+      ? await resolveCommitSha(tree.path, tree.baseRef).catch(() => undefined)
       : undefined
   const baseRef = base ? tree.baseRef : "HEAD"
   const [counts, stat, local, paths, index] = await Promise.all([
@@ -115,7 +108,7 @@ export async function inspectGit(tree: Worktree, removal = false) {
           "--",
         )
       : "0",
-    git("worktree", "list", "--porcelain", "-z"),
+    listGitWorktrees(tree.path),
     removal ? inspectIndex(tree.path) : { hiddenIndex: false, gitlinks: [] },
   ])
   const [behind, ahead] = counts.trim().split(/\s+/).map(Number)
@@ -144,19 +137,9 @@ export async function inspectGit(tree: Worktree, removal = false) {
     ownershipChanged:
       !!tree.checkoutIdentity &&
       tree.checkoutIdentity !== checkoutIdentity(tree.path),
-    gitLocked: paths
-      .split("\0\0")
-      .some(
-        (record) =>
-          record.startsWith(`worktree ${tree.path}\0`) &&
-          record
-            .split("\0")
-            .some((line) => line === "locked" || line.startsWith("locked ")),
-      ),
+    gitLocked: paths.some(({ path, locked }) => path === tree.path && locked),
     nestedWorktree:
-      paths
-        .split("\0")
-        .some((line) => line.startsWith(`worktree ${tree.path}${sep}`)) ||
+      paths.some(({ path }) => path.startsWith(tree.path + sep)) ||
       (await hasPopulatedGitlink(tree.path, index.gitlinks)),
   }
 }

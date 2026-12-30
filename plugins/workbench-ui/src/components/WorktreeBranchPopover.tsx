@@ -1,5 +1,5 @@
 import type { Thread, Worktree } from "@heph/protocol"
-import { Button, useFloatingLayer } from "@heph/ui"
+import { Button, formatErrorMessage, useFloatingLayer } from "@heph/ui"
 import { GitBranch } from "lucide-react"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
@@ -26,9 +26,9 @@ export function WorktreeBranchPopover({
   const triggerRef = useRef<HTMLSpanElement>(null)
   const layerRef = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
-  const [review, setReview] = useState(false)
-  const [creating, setCreating] = useState(false)
-  const [switching, setSwitching] = useState(false)
+  const [review, setReview] = useState<string>()
+  const [action, setAction] = useState<"isolate" | "switch">()
+  if (review !== undefined && review !== tree?.id) setReview(undefined)
   const [revision, setRevision] = useState(0)
   const { workspaceId, channelId } = thread
   const activeThread = useRef<string | null>(null)
@@ -61,12 +61,7 @@ export function WorktreeBranchPopover({
   const info = inspection.data
   const drift = tree && info && tree.branch !== info.branch
   const managed = !!(tree || thread.worktreeId)
-  const busy = !!(
-    creating ||
-    switching ||
-    inspection.pending ||
-    inspection.error
-  )
+  const busy = !!(action || inspection.pending || inspection.error)
   const canIsolate = !!info?.headSha && !busy
   const blocked = busy || !!info?.locked || !!info?.activeWriterThreadId
   function refresh() {
@@ -77,7 +72,7 @@ export function WorktreeBranchPopover({
     if (!info || blocked || (!create && managed)) return false
     const scope = { workspaceId, threadId: thread.id }
     const generation = client.endpointGeneration
-    setSwitching(true)
+    setAction("switch")
     try {
       if (create) {
         await client.call("worktree.createBranch", {
@@ -99,10 +94,10 @@ export function WorktreeBranchPopover({
       )
     } catch (cause) {
       if (generation === client.endpointGeneration)
-        toast.show({ title: String(cause), tone: "fail" })
+        toast.show({ title: formatErrorMessage(cause), tone: "fail" })
       return false
     } finally {
-      setSwitching(false)
+      setAction(undefined)
       if (generation === client.endpointGeneration) refresh()
     }
   }
@@ -114,13 +109,13 @@ export function WorktreeBranchPopover({
       await navigator.clipboard.writeText(value)
       toast.show({ title: t.copied, tone: "done" })
     } catch (cause) {
-      toast.show({ title: String(cause), tone: "fail" })
+      toast.show({ title: formatErrorMessage(cause), tone: "fail" })
     }
   }
   async function isolate() {
-    if (creating || !canIsolate || !info) return
+    if (!canIsolate || !info) return
     const generation = client.endpointGeneration
-    setCreating(true)
+    setAction("isolate")
     try {
       // Git preparation precedes the single transaction that publishes both
       // records. No unbound thread is visible even if the response is lost.
@@ -145,9 +140,9 @@ export function WorktreeBranchPopover({
       navigate({ kind: "channel", channelId, threadId: next.id })
     } catch (cause) {
       if (generation === client.endpointGeneration)
-        toast.show({ title: String(cause), tone: "fail" })
+        toast.show({ title: formatErrorMessage(cause), tone: "fail" })
     } finally {
-      setCreating(false)
+      setAction(undefined)
     }
   }
   return (
@@ -239,7 +234,7 @@ export function WorktreeBranchPopover({
               <Button
                 variant="ghost"
                 size="sm"
-                loading={inspection.pending || switching}
+                loading={inspection.pending || action === "switch"}
                 onClick={refresh}
               >
                 {inspection.error ? t.retry : t.refresh}
@@ -287,7 +282,7 @@ export function WorktreeBranchPopover({
               <Button
                 variant="ghost"
                 size="sm"
-                loading={creating}
+                loading={action === "isolate"}
                 disabled={!canIsolate}
                 onClick={() => void isolate()}
               >
@@ -297,10 +292,10 @@ export function WorktreeBranchPopover({
                 <Button
                   size="sm"
                   variant="destructive"
-                  disabled={switching || creating}
+                  disabled={!!action}
                   onClick={() => {
                     close()
-                    setReview(true)
+                    setReview(tree.id)
                   }}
                 >
                   {labels.remove}
@@ -310,10 +305,10 @@ export function WorktreeBranchPopover({
           </div>,
           document.body,
         )}
-      {review && tree && (
+      {tree && review === tree.id && (
         <WorktreeRemovalDialog
           trees={[tree]}
-          onClose={() => setReview(false)}
+          onClose={() => setReview(undefined)}
         />
       )}
     </>

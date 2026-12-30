@@ -9,6 +9,7 @@ import { createHostContext, type HostContext } from "@heph/kernel"
 import { personaConfigHash, type Turn } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { AcpSessionConnection } from "./acp-client.js"
 import { AcpRuntimeService } from "./index.js"
 import {
   buildForkPrefixContext,
@@ -298,6 +299,110 @@ describe("Unified Logical Fork engine", () => {
       expect(readTextLog(promptLog)).toEqual([])
     },
   )
+
+  it("retains the fork prefix and persona until an end_turn hydration", async () => {
+    const rig = await makeRig()
+    const agent = rig.store.agents.update(rig.claude.id, {
+      systemPrompt: "Persona",
+    })
+    const svc = makeService(rig.ctx, [])
+    const turn = seedTurn(rig.store, rig.thread.id, agent.id, 1, "seed")
+    const { thread: child } = await svc.forkThread({
+      threadId: rig.thread.id,
+      forkFromTurnId: turn.id,
+    })
+    const row = () =>
+      rig.store.memberSessions.getByThreadAgent(child.id, agent.id)
+    const prefix = row()?.pendingForkPrefix
+    vi.spyOn(svc.pool, "sendPrompt").mockResolvedValueOnce({
+      stopReason: "cancelled",
+      text: "",
+      durationMs: 1,
+    })
+    await expect(
+      svc.hydrateLazyForkSession(child.id, agent.id),
+    ).rejects.toThrow(/cancelled/)
+    expect(row()?.pendingForkPrefix).toBe(prefix)
+    expect(row()?.appliedPersonaHash).toBeUndefined()
+    await svc.hydrateLazyForkSession(child.id, agent.id)
+    expect(row()?.pendingForkPrefix).toBeFalsy()
+    expect(row()?.appliedPersonaHash).toBe(personaConfigHash(agent))
+  })
+
+  it("serializes native forks behind prompts on the source handle", async () => {
+    const rig = await makeRig()
+    const svc = makeService(rig.ctx, ["--supports-fork", "true"])
+    const parent = await svc.openSession({
+      providerId: "mock",
+      cwd: rig.rootPath,
+      permissionPolicy: "full_access",
+      store: rig.store,
+    })
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const run = vi
+      .spyOn(AcpSessionConnection.prototype, "runTurn")
+      .mockImplementationOnce(async () => {
+        started.resolve()
+        await release.promise
+        return { text: "", stopReason: "end_turn" }
+      })
+    const prompt = svc.pool.sendPrompt(parent.handleId, {
+      blocks: [{ type: "text", text: "hello" }],
+    })
+    await started.promise
+    const sourceCurrent = vi.fn(() => true)
+    const fork = svc.pool.forkSession(parent.handleId, {
+      cwd: rig.rootPath,
+      sourceCurrent,
+    })
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(sourceCurrent).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      run.mockRestore()
+      await Promise.all([prompt, fork])
+    }
+    expect(sourceCurrent).toHaveBeenCalled()
+  })
+
+  it("discards a native fork when the source advances during the operation", async () => {
+    const rig = await makeRig()
+    const log = path.join(rig.rootPath, "prompts.jsonl")
+    const svc = makeService(rig.ctx, [
+      "--supports-fork",
+      "true",
+      "--prompt-log",
+      log,
+    ])
+    const turn = seedTurn(rig.store, rig.thread.id, rig.claude.id, 1, "seed")
+    await svc.openSession({
+      providerId: "mock",
+      cwd: rig.rootPath,
+      permissionPolicy: "full_access",
+      store: rig.store,
+      workspaceId: rig.workspaceId,
+      threadId: rig.thread.id,
+      agentProfileId: rig.claude.id,
+    })
+    const { thread: child } = await svc.forkThread({
+      threadId: rig.thread.id,
+      forkFromTurnId: turn.id,
+    })
+    const fork = svc.pool.forkSession.bind(svc.pool)
+    vi.spyOn(svc.pool, "forkSession").mockImplementationOnce(
+      async (...args) => {
+        const companion = await fork(...args)
+        seedTurn(rig.store, rig.thread.id, rig.claude.id, 1, "newer history")
+        return companion
+      },
+    )
+    await svc.hydrateLazyForkSession(child.id, rig.claude.id)
+    expect(readTextLog(log)[0]).toContain("seed")
+    expect(readTextLog(log)[0]).not.toContain("newer history")
+    expect(svc.pool.listHandles()).toHaveLength(2)
+  })
 
   it("natively forks when the agent advertises sessionCapabilities.fork at the latest turn", async () => {
     const forkLog = path.join(tmpDir("heph-fork-log-"), "fork.jsonl")

@@ -1,6 +1,7 @@
 import type { GitStatus as NodeGitStatus } from "@heph/node-kit/git"
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { useCallback, useEffect, useState } from "react"
+import { formatErrorMessage, useAsyncResource } from "@heph/ui"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 export function activeGitPath(ctx: HephClientContext) {
   const state = ctx.workbench.getSnapshot()
@@ -26,45 +27,52 @@ export function useGitSnapshot(
   scope: GitScope,
   turns: string,
 ) {
-  const [status, setStatus] = useState<GitStatus>()
-  const [error, setError] = useState<string>()
-  const [refreshKey, setKey] = useState(0)
-  const refresh = useCallback(() => setKey((n) => n + 1), [])
   const { worktreePath, workspaceId, threadId } = scope
+  const status = useAsyncResource(
+    () => ctx.rpc.call<GitStatus>("worktree.status", { worktreePath }),
+    { key: worktreePath },
+  )
+  const [refreshKey, setKey] = useState(0)
+  const refresh = useCallback(() => {
+    setKey((n) => n + 1)
+    void status.refresh()
+  }, [status.refresh])
+  const revision = JSON.stringify([workspaceId, threadId, turns])
+  const previous = useRef(revision)
   useEffect(() => {
-    void turns
-    void refreshKey
-    let stale = false
-    const target = { worktreePath }
-    async function load() {
-      try {
-        const next = await ctx.rpc.call<GitStatus>("worktree.status", target)
-        if (stale) return
-        setStatus(next)
-        setError(undefined)
-      } catch (cause) {
-        if (!stale) setError(String(cause))
-      }
-    }
-    void load()
-    return () => {
-      stale = true
-    }
-  }, [ctx, worktreePath, refreshKey, turns])
+    if (previous.current === revision) return
+    previous.current = revision
+    refresh()
+  }, [revision, refresh])
 
   useEffect(() => {
     let socket: WebSocket | undefined
+    let retry: number | undefined
+    let delay = 1000
+    function scheduleRetry() {
+      if (!visible() || retry !== undefined) return
+      retry = window.setTimeout(() => {
+        retry = undefined
+        connect()
+      }, delay)
+      delay = Math.min(delay * 2, 30000)
+    }
     function visible() {
       return document.visibilityState !== "hidden"
     }
     function connect() {
-      if (!workspaceId || socket || !visible()) return
+      if (!workspaceId || socket || retry !== undefined || !visible()) return
       try {
         const ws = ctx.ws.open("/api/git/watch", {
           workspaceId,
           ...(threadId ? { threadId } : {}),
         })
         socket = ws
+        ws.onopen = () => {
+          if (socket !== ws) return
+          if (delay > 1000) refresh()
+          delay = 1000
+        }
         ws.onmessage = ({ data }) => {
           if (socket !== ws || !visible()) return
           try {
@@ -80,13 +88,18 @@ export function useGitSnapshot(
           }
         }
         ws.onclose = () => {
-          if (socket === ws) socket = undefined
+          if (socket !== ws) return
+          socket = undefined
+          scheduleRetry()
         }
       } catch {
-        /* Polling also covers disconnected remote daemons. */
+        scheduleRetry()
       }
     }
     function disconnect() {
+      window.clearTimeout(retry)
+      retry = undefined
+      delay = 1000
       const ws = socket
       socket = undefined
       ws?.close()
@@ -105,5 +118,11 @@ export function useGitSnapshot(
       disconnect()
     }
   }, [ctx, workspaceId, threadId, refresh])
-  return { status, error, refreshKey, refresh }
+  return {
+    status: status.data,
+    error:
+      status.status === "failed" ? formatErrorMessage(status.error) : undefined,
+    refreshKey,
+    refresh,
+  }
 }

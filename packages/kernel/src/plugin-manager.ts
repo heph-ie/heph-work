@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import {
   cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -183,8 +185,6 @@ export class PluginManager {
     const root = this.managedRoot()
     const temp = mkdtempSync(path.join(root, ".install-"))
     const stage = path.join(temp, "plugin")
-    const backup = path.join(temp, "previous")
-    let committed = false
     try {
       const relative =
         parsed.kind === "npm"
@@ -209,39 +209,20 @@ export class PluginManager {
         if (entry) resolveContainedPath(dir, entry, "workspace_regular_file")
       }
 
-      const target = path.join(
-        root,
-        parsed.kind === "npm" ? `.npm-${manifest.id}` : manifest.id,
-      )
-      const installed = path.join(target, relative)
-      const previous = lstatSync(target, { throwIfNoEntry: false })
-      if (previous) {
-        if (
-          !previous.isDirectory() ||
-          realpathSync(installed) !==
-            path.join(realpathSync(target), relative) ||
-          readNativeManifest(installed).id !== manifest.id
-        )
-          throw new Error("Unsafe plugin target")
-        renameSync(target, backup)
-      }
+      // Publish a complete, immutable revision before switching the profile.
+      const target = path.join(root, `.revision-${randomUUID()}`)
+      renameSync(stage, target)
       try {
-        renameSync(stage, target)
-        const result = this.record(spec, profile, options, {
-          dir: installed,
+        return this.record(spec, profile, options, {
+          dir: path.join(target, relative),
           manifest,
         })
-        committed = true
-        return result
       } catch (error) {
-        if (!existsSync(stage)) renameSync(target, stage)
-        if (previous) renameSync(backup, target)
+        rmSync(target, { recursive: true, force: true })
         throw error
       }
     } finally {
-      // Retain the previous installation if rollback itself failed.
-      if (committed || !existsSync(backup))
-        rmSync(temp, { recursive: true, force: true })
+      rmSync(temp, { recursive: true, force: true })
     }
   }
 
@@ -273,6 +254,7 @@ export class PluginManager {
       enabled,
     }
     this.writeOverlay(profile, tree)
+    if (existing && existing.dir !== dir) this.collectUnused(existing)
     return {
       id,
       dir,
@@ -384,11 +366,20 @@ export class PluginManager {
     }
     this.writeOverlay(profile, tree)
     const restart = requiresRestart(entry?.dir ?? bundledEntry?.dir)
-    if (entry) this.removeManagedDirectory(entry)
+    if (entry) this.collectUnused(entry)
     return {
       id,
       removed: entry !== undefined || bundledEntry !== undefined,
       requiresRestart: restart,
+    }
+  }
+
+  private collectUnused(entry: PluginEntry): void {
+    try {
+      this.removeManagedDirectory(entry)
+    } catch {
+      // The profile switch already committed. Keep the files if another
+      // profile cannot be inspected or the old revision is still in use.
     }
   }
 
@@ -411,7 +402,34 @@ export class PluginManager {
       typeof source === "string" &&
       source.startsWith("npm:") &&
       parts[1] === "node_modules"
-    rmSync(npm ? path.join(root, parts[0]) : path.resolve(dir), {
+    const target =
+      npm || parts[0].startsWith(".revision-")
+        ? path.join(root, parts[0])
+        : path.resolve(dir)
+    const canonical = realpathSync(target)
+    for (const folder of [
+      path.join(this.homeDir, "profiles"),
+      this.profilesDir,
+    ]) {
+      if (!existsSync(folder)) continue
+      for (const file of readdirSync(folder)) {
+        if (!file.endsWith(".cordis.patch.yml")) continue
+        const tree = normalizeTree(
+          parsePatchRaw(readFileSync(path.join(folder, file), "utf8")),
+        )
+        for (const plugin of Object.values(tree.plugins)) {
+          if (typeof plugin?.dir !== "string" || !existsSync(plugin.dir))
+            continue
+          const retained = realpathSync(plugin.dir)
+          if (
+            retained === canonical ||
+            retained.startsWith(canonical + path.sep)
+          )
+            return
+        }
+      }
+    }
+    rmSync(target, {
       recursive: true,
       force: true,
     })

@@ -4,6 +4,7 @@ import type {
   HephHostContext,
   RegisteredAgentTool,
 } from "@heph/plugin-sdk/host"
+import { mcpInputSchema } from "@heph/plugin-sdk/host"
 import {
   type DelegatedQuestion,
   type DelegatedTaskIsolation,
@@ -23,7 +24,7 @@ import type {
 import { GateCancelledError, type GateService } from "./gate-service.js"
 import { renderOrchestrationInstructions } from "./orchestration-instructions.js"
 import { clampPermissionPolicy } from "./permission-ceiling.js"
-import { boundToolResultJson } from "./tool-result.js"
+import { boundToolResultJson, isToolFailure } from "./tool-result.js"
 
 /** The canonical collaboration MCP server id. */
 export const COLLAB_MCP_SERVER_ID = "heph-collab"
@@ -221,10 +222,10 @@ const inputs = {
 } satisfies Record<CollabToolName, z.ZodObject>
 
 export const COLLAB_TOOL_INPUT_SCHEMAS = Object.fromEntries(
-  Object.entries(inputs).map(([name, schema]) => {
-    const { $schema, ...inputSchema } = z.toJSONSchema(schema, { io: "input" })
-    return [name, inputSchema]
-  }),
+  Object.entries(inputs).map(([name, schema]) => [
+    name,
+    mcpInputSchema(z.toJSONSchema(schema, { io: "input" })),
+  ]),
 ) as Record<CollabToolName, object>
 
 function parseInput<T extends z.ZodObject>(schema: T, params: unknown) {
@@ -254,6 +255,7 @@ export interface IssuedTurnRole {
 
 export interface CollabEnginePort {
   canDelegate?(threadId: string): boolean
+  liveHandle?(handleId: string): object | undefined
   turnRole?(turnId: string): IssuedTurnRole | undefined
   appendLedgerMessage(
     input: Parameters<HephStore["messages"]["append"]>[0],
@@ -1016,9 +1018,23 @@ export class CollabMcpRuntime {
     this.handlers = createCollabMcpHandlers(deps)
   }
 
-  private readonly grants = new WeakMap<RegisteredAgentTool, Set<string>>()
+  private disposed = false
+
+  dispose() {
+    this.disposed = true
+  }
+
+  private grantOwner(turnId: string) {
+    const engine = this.deps.engine
+    const id = engine.turnRole?.(turnId)?.handleId
+    if (!id) return
+    const handle = engine.liveHandle?.(id)
+    if (!handle) throw new Error("ACP session is no longer active")
+    return handle
+  }
 
   private session(identity: BridgeIdentity, discovery = false) {
+    if (this.disposed) throw new Error("Collaboration service disposed")
     const thread = this.deps.store.threads.get(identity.threadId)
     if (!thread) {
       throw new Error(`thread ${identity.threadId} not found`)
@@ -1184,12 +1200,18 @@ export class CollabMcpRuntime {
         throw new Error(
           `tool ${tool} is not allowed for this role or permission policy`,
         )
+      const owner = this.grantOwner(turnId)
       const ensureCurrent = () => {
         signal.throwIfAborted()
         if (this.deps.agentTools?.get(tool) !== spec)
           throw new Error("plugin tool unloaded")
         const current = this.session(identity)
-        if (current.turnId !== turnId || !eligible(spec, current)) {
+        if (
+          current.turnId !== turnId ||
+          current.permissionPolicy !== permissionPolicy ||
+          this.grantOwner(turnId) !== owner ||
+          !eligible(spec, current)
+        ) {
           status = "denied"
           throw new Error(`tool ${tool} is no longer allowed in this turn`)
         }
@@ -1200,25 +1222,22 @@ export class CollabMcpRuntime {
       const prepared = spec.prepare
         ? await spec.prepare(input, caller)
         : undefined
+      ensureCurrent()
+      if (isToolFailure(prepared)) return boundedResult(prepared)
+      if (spec.risk === "confirm" && prepared?.confirm === null)
+        return { ok: false, code: "PREPARATION_FAILED" }
       if (spec.prepare && typeof prepared?.execute !== "function")
         throw new Error("Invalid prepared agent action")
       if (permissionPolicy !== "full_access") {
         const summary = prepared
           ? prepared.confirm
           : await spec.confirmSummary?.(input, caller)
-        signal.throwIfAborted()
-        const key = JSON.stringify([
-          session.threadId,
-          session.agentProfileId,
-          session.isSubagent,
-          tool,
-        ])
-        const grants = this.grants.get(spec)
+        ensureCurrent()
+        const granted = owner && this.deps.gates.hasGrant(owner, spec)
         const confirm = spec.risk === "confirm" || !!summary
         const askWrite = spec.risk === "write" && permissionPolicy === "ask"
-        if (confirm || (askWrite && !grants?.has(key))) {
-          ensureCurrent()
-          const allowSessionOption = askWrite && !confirm
+        if (confirm || (askWrite && !granted)) {
+          const allowSessionOption = !!owner && askWrite && !confirm
           const { outcome, gateId } =
             await this.deps.gates.requestPluginPermission(caller, {
               pluginId: spec.pluginId,
@@ -1233,11 +1252,9 @@ export class CollabMcpRuntime {
             return { ok: false, rejected: true, reason: outcome }
           }
           approvedByGateId = gateId
-          if (allowSessionOption && outcome === "approve_session") {
+          if (owner && allowSessionOption && outcome === "approve_session") {
             ensureCurrent()
-            const allowed = this.grants.get(spec) ?? new Set<string>()
-            allowed.add(key)
-            this.grants.set(spec, allowed)
+            this.deps.gates.grant(owner, spec)
           }
         }
       }
@@ -1246,10 +1263,8 @@ export class CollabMcpRuntime {
         ? await prepared.execute()
         : await spec.handler(input, caller)
       signal.throwIfAborted()
-      const result = JSON.parse(
-        boundToolResultJson(JSON.stringify(output ?? {}), MCP_RESULT_MAX_BYTES),
-      )
-      status = "success"
+      const result = boundedResult(output)
+      status = isToolFailure(result) ? "error" : "success"
       return result
     } catch (error) {
       if (!signal.aborted) throw error
@@ -1303,6 +1318,16 @@ function eligible(
         scope === (caller.isSubagent ? "subagent" : "lead"))) &&
     (caller.permissionPolicy !== "readonly" || spec.risk === "read")
   )
+}
+
+function boundedResult(output: unknown) {
+  const serialized = JSON.stringify(output ?? {})
+  if (
+    isToolFailure(output) &&
+    Buffer.byteLength(serialized) > MCP_RESULT_MAX_BYTES
+  )
+    return { ok: false, code: "TOOL_ERROR", truncated: true }
+  return JSON.parse(boundToolResultJson(serialized, MCP_RESULT_MAX_BYTES))
 }
 
 function plainObject(raw: unknown) {

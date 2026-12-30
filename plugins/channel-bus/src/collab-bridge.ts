@@ -15,7 +15,7 @@ import {
   MCP_RESULT_MAX_BYTES,
   toolsForRole,
 } from "./collab-mcp.js"
-import { boundToolResultJson } from "./tool-result.js"
+import { boundToolResultJson, isToolFailure } from "./tool-result.js"
 
 export { MCP_RESULT_MAX_BYTES, toolsForRole }
 
@@ -71,6 +71,7 @@ export async function callCollabTool(
   )
   return {
     content: [{ type: "text", text: serialized }],
+    ...(isToolFailure(result) ? { isError: true } : {}),
   }
 }
 

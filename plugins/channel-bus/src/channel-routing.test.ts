@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import type { AcpSessionHandle, OpenSessionOptions } from "@core/acp-runtime"
@@ -331,6 +331,7 @@ function makeEngine(
     store: rig.store,
     listEngines: async () => [{ id: "claude-code", label: "Claude Code" }],
     getWorktree: () => fakeWt,
+    writerOwner: (dir) => fakeWt.lock.describe(dir),
     collab: { daemonUrl: "http://localhost", collabToken: "test" },
     getAcp: () => fakeAcp,
   }
@@ -624,6 +625,77 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(child?.text).not.toContain("delegate_task")
   })
 
+  it.each(["corrupt config", "broken link", "partial checkout"])(
+    "fails closed on a %s during writer fanout",
+    async (fault) => {
+      const repoPath =
+        fault === "corrupt config"
+          ? await tmpGitRepo()
+          : tmpDir("heph-broken-worktree-")
+      const rig = await makeRig({ repoPath })
+      const acp = makeFakeAcpWithCwd(rig.store)
+      const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+      if (fault === "corrupt config")
+        writeFileSync(path.join(repoPath, ".git", "config"), "[invalid")
+      else if (fault === "partial checkout")
+        mkdirSync(path.join(repoPath, ".git"))
+      else
+        writeFileSync(
+          path.join(repoPath, ".git"),
+          "gitdir: ./missing-checkout\n",
+        )
+      await expect(
+        engine.postHumanMessage({
+          threadId: rig.thread.id,
+          body: "@claude @codex write",
+        }),
+      ).rejects.toThrow("rev-parse failed")
+      expect(rig.store.delegatedTasks.listByParent(rig.thread.id)).toEqual([])
+      expect(acp.started).toEqual([])
+    },
+  )
+
+  it("reports partial fanout without losing the launched child", async () => {
+    const rig = await makeRig({ repoPath: await tmpGitRepo() })
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const wt = makeFakeWorktree(rig.store)
+    const engine = makeEngine(rig, acp, wt)
+    const create = wt.createForThread
+    wt.createForThread = async (input) => {
+      if (
+        rig.store.threads.get(input.threadId)?.activeAgentProfileId ===
+        rig.agents.codex.id
+      )
+        throw new Error("checkout failed")
+      return create(input)
+    }
+    const input = {
+      threadId: rig.thread.id,
+      body: "@claude @codex write",
+      requestId: crypto.randomUUID(),
+    }
+    const result = await engine.postHumanMessage(input)
+    expect(result.failedDelegationTargetIds).toEqual([rig.agents.codex.id])
+    expect(result.spawnedChildThreads).toHaveLength(1)
+    expect(result.spawnedChildThreads[0].activeAgentProfileId).toBe(
+      rig.agents.claude.id,
+    )
+    expect(
+      acp.prompts.some(
+        (p) =>
+          p.turnId === result.turnId && p.text.includes(rig.agents.codex.id),
+      ),
+    ).toBe(true)
+    await engine.postHumanMessage(input)
+    expect(wt.createCalls).toHaveLength(1)
+    await waitUntil(
+      () =>
+        rig.store.delegatedTasks.getByChildThread(
+          result.spawnedChildThreads[0].id,
+        )?.status === "completed",
+    )
+  })
+
   it("serializes a delegated writer with the active Lead writer in a non-Git workspace under the write lock", async () => {
     const rig = await makeRig({
       members: [{ name: "claude", lead: true }, { name: "codex" }],
@@ -645,9 +717,19 @@ describe("@core/channel-bus routing & quoted history", () => {
       parentAgentProfileId: rig.agents.claude.id,
       targetAgent: "codex",
       task: "write part two",
+      mode: "wait",
+      timeoutMs: 100,
     })
-    expect(delegated.isolation).toBe("shared")
+    expect(delegated).toMatchObject({
+      isolation: "shared",
+      status: "queued",
+      completionWake: "always",
+    })
+    expect(delegated.waitTimedOut).toBeUndefined()
     await wait(20)
+    expect(rig.store.delegatedTasks.get(delegated.taskId)?.status).toBe(
+      "queued",
+    )
     // codex must wait on the shared PathWriteLock while claude holds it.
     expect(fakeAcp.started).toEqual(["claude"])
 
@@ -1806,7 +1888,7 @@ it("preserves queued approval and targets and bounds child provenance", async ()
     true,
   )
 })
-it("delivers a pending fork prefix once", async () => {
+it("retries fork prefix and persona until the first end_turn", async () => {
   const rig = await makeRig()
   const acp = makeFakeAcpWithCwd(rig.store)
   const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
@@ -1817,9 +1899,24 @@ it("delivers a pending fork prefix once", async () => {
     status: "idle",
     pendingForkPrefix: "fork-secret",
   })
+  const send = acp.sendPrompt
+  acp.sendPrompt = async (...args) => ({
+    ...(await send(...args)),
+    stopReason: "cancelled",
+  })
+  await engine.postHumanMessage({ threadId, body: "interrupted" })
+  const session = () =>
+    rig.store.memberSessions.getByThreadAgent(threadId, rig.agents.claude.id)
+  expect(session()?.pendingForkPrefix).toBe("fork-secret")
+  expect(session()?.appliedPersonaHash).toBeFalsy()
+  acp.sendPrompt = send
   for (const body of ["first", "next"])
     await engine.postHumanMessage({ threadId, body })
+  expect(session()?.appliedPersonaHash).toBe(
+    personaConfigHash(rig.agents.claude),
+  )
   expect(acp.prompts.map((p) => p.text.includes("fork-secret"))).toEqual([
+    true,
     true,
     false,
   ])

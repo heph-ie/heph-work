@@ -2,8 +2,10 @@ import type { HostContext } from "@heph/kernel"
 import {
   gitObjectId,
   listGitRemotes,
-  parsePorcelainStatusV2,
+  listGitWorktrees,
+  readTrackedStatus,
   requireGitRoot,
+  resolveCommitSha,
   resolveGitCommonDir,
   runGit,
 } from "@heph/node-kit"
@@ -50,20 +52,14 @@ async function branches(dir: string) {
       "refs/heads",
       "refs/remotes",
     ),
-    git("worktree", "list", "--porcelain", "-z"),
+    listGitWorktrees(dir),
   ])
   const occupied = new Map<string, string>()
   let current: string | null = null
-  for (const record of worktrees.split("\0\0")) {
-    const [first, ...fields] = record.split("\0")
-    const branch = fields.find((field) =>
-      field.startsWith("branch refs/heads/"),
-    )
+  for (const { path, branch } of worktrees) {
     if (!branch) continue
-    const path = first.slice("worktree ".length)
-    const name = branch.slice("branch refs/heads/".length)
-    occupied.set(name, path)
-    if (path === dir) current = name
+    occupied.set(branch, path)
+    if (path === dir) current = branch
   }
   const local = [],
     remote = []
@@ -159,12 +155,7 @@ export function registerBranches(host: HostContext) {
         async (dir) => {
           // Validate the literal name. check-ref-format --branch expands @{-1}.
           await runGit(dir, ["check-ref-format", `refs/heads/${input.branch}`])
-          const { stdout } = await runGit(
-            dir,
-            ["status", "--porcelain=v2", "-z", "--branch", "-uno"],
-            { env: { GIT_OPTIONAL_LOCKS: "0" } },
-          )
-          if (parsePorcelainStatusV2(stdout).headSha !== input.expectedHead)
+          if ((await readTrackedStatus(dir)).headSha !== input.expectedHead)
             throw new Error("STALE_REVIEW: HEAD changed")
           await runGit(dir, ["switch", "--no-guess", "--", input.branch])
           return branches(dir)
@@ -184,13 +175,7 @@ export function registerBranches(host: HostContext) {
         input.checkout,
         async (dir) => {
           await runGit(dir, ["check-ref-format", `refs/heads/${input.name}`])
-          const { stdout } = await runGit(dir, [
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            `${input.startRef ?? "HEAD"}^{commit}`,
-          ])
-          const sha = stdout.trim()
+          const sha = await resolveCommitSha(dir, input.startRef)
           await runGit(
             dir,
             input.checkout

@@ -2,6 +2,7 @@ import type {
   AgentAvatar as AgentAvatarModel,
   MorandiAvatarTone,
 } from "@heph/protocol"
+import { formatErrorMessage } from "@heph/ui"
 import { Shuffle, Upload } from "lucide-react"
 import { type ChangeEvent, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
@@ -106,7 +107,7 @@ export function AvatarPicker({
         bgTone: activeTone,
       })
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(formatErrorMessage(cause))
     } finally {
       setUploading(false)
     }

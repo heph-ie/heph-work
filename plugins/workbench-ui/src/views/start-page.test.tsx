@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
+import { ChatComposer } from "../components/ChatComposer.js"
 import { NavService } from "../nav.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
@@ -91,6 +92,22 @@ function mount(
     endpoint,
     uploadAttachment,
     switchWorkspace: () => rerender(view("beta")),
+    openThread: () =>
+      rerender(
+        <AppProvider
+          client={client}
+          stores={stores}
+          nav={nav}
+          initialLocale="en"
+        >
+          <ChatComposer
+            workspaceId="alpha"
+            threadId="thread-1"
+            channelId="channel-1"
+            memberAgentIds={["lead"]}
+          />
+        </AppProvider>,
+      ),
   }
 }
 
@@ -365,3 +382,44 @@ it("forwards a selected CLI chip to the first DM turn without adding a member", 
     expect.objectContaining({ kind: "dm", memberAgentIds: ["lead"] }),
   )
 })
+
+it.each(["before", "after"])(
+  "recovers a first message and its uploads rejected %s the thread mounts",
+  async (timing) => {
+    const post = Promise.withResolvers<unknown>()
+    let first = true
+    const { call, nav, openThread, uploadAttachment } = mount((method) => {
+      if (method === "channels.postHumanMessage" && first) {
+        first = false
+        return post.promise
+      }
+    })
+    fireEvent.change(
+      document.querySelector('input[type="file"]') as HTMLInputElement,
+      {
+        target: { files: [new File(["a"], "report.txt")] },
+      },
+    )
+    send("Review report")
+    await waitFor(() =>
+      expect(nav.route.getSnapshot()).toMatchObject({ threadId: "thread-1" }),
+    )
+    if (timing === "after") openThread()
+    await act(async () => post.reject(new Error("Admission rejected")))
+    if (timing === "before") openThread()
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Admission rejected",
+    )
+    expect(screen.getByTestId("composer-input").textContent).toBe(
+      "Review report",
+    )
+    expect(screen.getByText(/report.txt/)).toBeTruthy()
+    await act(async () => fireEvent.click(screen.getByTestId("composer-send")))
+    const posts = call.mock.calls.filter(
+      ([method]) => method === "channels.postHumanMessage",
+    )
+    expect(posts).toHaveLength(2)
+    expect(posts[1][1]).toEqual(posts[0][1])
+    expect(uploadAttachment).toHaveBeenCalledTimes(1)
+  },
+)

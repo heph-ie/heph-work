@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react"
 import type { ReactNode } from "react"
@@ -128,4 +129,45 @@ it("updates team access and quick-add preset through portalled options", async (
   expect(
     screen.getByRole("combobox", { name: en.agentPreset }).textContent,
   ).toContain("Codex")
+})
+
+it("resumes a failed join with the existing preset agent", async () => {
+  const { call } = renderApp(<ConversationTeamStack channel={channel} />)
+  const agent = { ...lead, id: "new", name: "Helper" }
+  let fail = true
+  call.mockImplementation(async (method) => {
+    if (method === "agent.create") return agent
+    if (method === "channel.addMember") {
+      if (fail) {
+        fail = false
+        throw new Error("Join failed")
+      }
+      return {
+        ...channel,
+        memberAgentIds: [...channel.memberAgentIds, agent.id],
+      }
+    }
+    return []
+  })
+  fireEvent.click(screen.getByTestId("channel-add-agent-button"))
+  const picker = within(screen.getByTestId("quick-add-agent-popover"))
+  const button = picker.getByText("Codex", { selector: "button" })
+  fireEvent.click(button)
+  await picker.findByText("Helper")
+  await waitFor(() => expect(button.matches(":disabled")).toBe(false))
+  fireEvent.click(button)
+  await waitFor(() =>
+    expect(screen.queryByTestId("quick-add-agent-popover")).toBeNull(),
+  )
+  expect(
+    call.mock.calls.filter(([method]) => method === "agent.create"),
+  ).toHaveLength(1)
+  expect(
+    call.mock.calls.filter(([method]) => method === "channel.addMember"),
+  ).toEqual(
+    Array(2).fill([
+      "channel.addMember",
+      { channelId: channel.id, agentId: agent.id },
+    ]),
+  )
 })

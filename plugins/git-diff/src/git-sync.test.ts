@@ -203,3 +203,74 @@ it("merges only the reviewed SHA and rejects dirty targets", async () => {
   await git("restore", "tracked")
   expect(await merge(sha)).toMatchObject({ ok: true, sha })
 })
+
+it.each(["push", "pull"] as const)(
+  "rejects a stale %s target before transport dispatch",
+  async (operation) => {
+    const { git, sync, run } = await fixture()
+    await git(
+      "remote",
+      "add",
+      "origin",
+      "https://example.invalid/owner/project",
+    )
+    const review = {
+      expectedBranch: "main",
+      expectedRemote: "origin",
+      expectedHead: await git("rev-parse", "HEAD"),
+      strategy: "ff-only",
+    }
+    const stale = { ok: false, code: "STALE_REVIEW" }
+    await git("switch", "-c", "other")
+    expect(await sync(operation, review)).toEqual(stale)
+    await git("switch", "main")
+    await git("commit", "--allow-empty", "-m", "advance")
+    expect(await sync(operation, review)).toEqual(stale)
+    review.expectedHead = await git("rev-parse", "HEAD")
+    await git("remote", "rename", "origin", "renamed")
+    expect(await sync(operation, { ...review, remote: "renamed" })).toEqual(
+      stale,
+    )
+    expect(await sync(operation, review)).toEqual(stale)
+    expect(run).not.toHaveBeenCalled()
+    await git("remote", "rename", "renamed", "origin")
+    run.mockRejectedValueOnce({ code: "TIMEOUT" })
+    expect(await sync(operation, review)).toMatchObject({ code: "TIMEOUT" })
+    expect(run).toHaveBeenCalledTimes(1)
+  },
+)
+
+it.each([true, false])(
+  "leaves a clean tree after a squash (conflict=%s)",
+  async (conflict) => {
+    const { git, tracked, sync } = await fixture()
+    await git("switch", "-c", "feature")
+    writeFileSync(tracked, "feature")
+    await git("commit", "-am", "feature")
+    const expectedSourceSha = await git("rev-parse", "HEAD")
+    await git("switch", "main")
+    if (conflict) {
+      writeFileSync(tracked, "main")
+      await git("commit", "-am", "main")
+    }
+    const before = await git("rev-parse", "HEAD")
+    const result = sync("mergeBranch", {
+      sourceRef: "feature",
+      expectedSourceSha,
+      strategy: "squash",
+    })
+    if (conflict) {
+      await expect(result).rejects.toThrow()
+      expect(await git("rev-parse", "HEAD")).toBe(before)
+      expect(readFileSync(tracked, "utf8")).toBe("main")
+    } else {
+      expect(await result).toMatchObject({
+        ok: true,
+        sourceSha: expectedSourceSha,
+      })
+      expect(await git("rev-parse", "HEAD^")).toBe(before)
+      expect(await git("show", "HEAD:tracked")).toBe("feature")
+    }
+    expect(await git("status", "--porcelain")).toBe("")
+  },
+)

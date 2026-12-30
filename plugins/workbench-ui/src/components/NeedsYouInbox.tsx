@@ -4,7 +4,7 @@ import type {
   NormalizedGateOption,
 } from "@heph/protocol"
 import { acpPermissionOptions, normalizeGateOption } from "@heph/protocol"
-import { EmptyState } from "@heph/ui"
+import { EmptyState, formatErrorMessage } from "@heph/ui"
 import {
   Inbox,
   MessageSquare,
@@ -274,6 +274,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   const focusedIndex = focused
     ? filteredGates.findIndex((gate) => gate.id === focused.id)
     : -1
+  const inboxRef = useRef<HTMLDivElement>(null)
   const focusedIdRef = useRef<string | null>(null)
   focusedIdRef.current = focused?.id ?? null
 
@@ -335,7 +336,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
           advanceAfterResolve(gate.id)
         }
       } catch (cause: unknown) {
-        const message = cause instanceof Error ? cause.message : String(cause)
+        const message = formatErrorMessage(cause)
         if (focusedIdRef.current === gate.id) {
           setResolveError(message || t.failed)
         }
@@ -397,7 +398,29 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (isImeCompositionKey(event)) {
+      const gateId = focusedIdRef.current
+      if (event.defaultPrevented || isImeCompositionKey(event)) return
+      if (event.repeat) {
+        // Native button activation also repeats when Enter stays down.
+        if (
+          event.key === "Enter" &&
+          event.target instanceof HTMLButtonElement &&
+          inboxRef.current?.contains(event.target)
+        )
+          event.preventDefault()
+        return
+      }
+      if (
+        [event.target, document.activeElement].some(
+          (el) =>
+            el instanceof Element &&
+            el !== document.body &&
+            !inboxRef.current?.contains(el),
+        ) ||
+        document.querySelector(
+          'dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+        )
+      ) {
         return
       }
       if (
@@ -426,7 +449,12 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
         setFocusId(filteredGates[prevIndex]?.id ?? null)
         return
       }
-      if (!focused || tab !== "open" || focused.status !== "pending") {
+      if (
+        !focused ||
+        focused.id !== gateId ||
+        tab !== "open" ||
+        focused.status !== "pending"
+      ) {
         return
       }
       if (
@@ -599,6 +627,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
     return (
       <div
         className="flex min-h-0 flex-1 flex-col bg-surface"
+        ref={inboxRef}
         data-testid="needs-you-inbox"
       >
         <SheetHeader
@@ -675,6 +704,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="grid min-h-0 flex-1 grid-cols-[280px_1fr_280px] bg-surface"
+      ref={inboxRef}
       data-testid="needs-you-inbox"
     >
       {/* Left queue rail */}

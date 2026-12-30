@@ -16,7 +16,11 @@ interface HistoryProps {
   refreshKey: number
 }
 
-export function HistoryPanel({ ctx, scope, onOpen, refreshKey }: HistoryProps) {
+export function HistoryPanel(props: HistoryProps) {
+  return <History key={props.scope.worktreePath} {...props} />
+}
+
+function History({ ctx, scope, onOpen, refreshKey }: HistoryProps) {
   const { workspaceId, threadId } = scope
   const { locale } = useSyncExternalStore(
     ctx.workbench.subscribe,
@@ -33,7 +37,7 @@ export function HistoryPanel({ ctx, scope, onOpen, refreshKey }: HistoryProps) {
     () =>
       ctx.rpc.call<Branches>("worktree.branches", { workspaceId, threadId }),
     {
-      key: JSON.stringify([workspaceId, threadId, refreshKey]),
+      key: JSON.stringify([workspaceId, threadId, scope.worktreePath]),
       enabled: Boolean(workspaceId),
     },
   )
@@ -59,8 +63,9 @@ export function HistoryPanel({ ctx, scope, onOpen, refreshKey }: HistoryProps) {
   useEffect(() => {
     if (previousRefresh.current === refreshKey) return
     previousRefresh.current = refreshKey
+    void branches.refresh()
     void first.refresh()
-  }, [refreshKey, first.refresh])
+  }, [refreshKey, first.refresh, branches.refresh])
   const options = [{ value: "HEAD", label: zh ? "当前分支" : "Current branch" }]
   for (const branch of branches.data?.local ?? [])
     options.push({ value: `refs/heads/${branch.name}`, label: branch.name })

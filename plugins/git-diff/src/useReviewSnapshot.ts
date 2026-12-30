@@ -1,5 +1,6 @@
 import type { HephClientContext } from "@heph/plugin-sdk/client"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { formatErrorMessage, useAsyncResource } from "@heph/ui"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { AnnotationsStore } from "./annotations-store.js"
 import type { DiscardReview } from "./git-actions.js"
 import type { ImageDiff } from "./image-diff.js"
@@ -51,11 +52,6 @@ export function useReviewSnapshot(
   refreshKey: number,
 ) {
   const { kind, path, sha } = target ?? {}
-  const [review, setReview] = useState(() => snapshot({ diff: "" }, null))
-  const [busy, setBusy] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [tick, setTick] = useState(0)
-  const refresh = useCallback(() => setTick((n) => n + 1), [])
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const knownKeys = useRef(new Set<string>())
 
@@ -65,61 +61,60 @@ export function useReviewSnapshot(
     return () => window.removeEventListener("focus", refreshNotes)
   }, [store])
 
+  const review = useAsyncResource(
+    async () => {
+      void store.refresh()
+      const input = path
+        ? { worktreePath, kind, path, ...(sha ? { sha } : {}) }
+        : { worktreePath }
+      const [status, result] = await Promise.all([
+        path
+          ? null
+          : client
+              .call<WorktreeGitStatus>("worktree.status", { worktreePath })
+              .catch(() => null),
+        client.call<ReviewResult>(
+          kind === "commit" ? "worktree.commitDiff" : "worktree.diff",
+          input,
+        ),
+      ])
+      return snapshot(result, status, path)
+    },
+    { key: JSON.stringify([worktreePath, kind, path, sha]) },
+  )
+
   // A historical tab only needs another request when its image handles expire.
   const liveKey = kind === "commit" ? 0 : refreshKey
+  const previous = useRef(liveKey)
   useEffect(() => {
-    void tick
-    void liveKey
-    void store.refresh()
-    let cancelled = false
-    setBusy(true)
-    setError(null)
-    const input = path
-      ? { worktreePath, kind, path, ...(sha ? { sha } : {}) }
-      : { worktreePath }
-    void Promise.all([
-      path
-        ? null
-        : client
-            .call<WorktreeGitStatus>("worktree.status", { worktreePath })
-            .catch(() => null),
-      client.call<ReviewResult>(
-        kind === "commit" ? "worktree.commitDiff" : "worktree.diff",
-        input,
-      ),
-    ])
-      .then(([status, result]) => {
-        if (cancelled) return
-        const next = snapshot(result, status, path)
-        setReview(next)
-        const known = knownKeys.current
-        setExpandedKeys(
-          (previous) =>
-            new Set(
-              next.fileKeys.filter((key) =>
-                known.has(key) ? previous.has(key) : next.files.length <= 8,
-              ),
-            ),
-        )
-        knownKeys.current = new Set(next.fileKeys)
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled)
-          setError(cause instanceof Error ? cause.message : String(cause))
-      })
-      .finally(() => {
-        if (!cancelled) setBusy(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [client, store, worktreePath, path, kind, sha, tick, liveKey])
+    if (previous.current === liveKey) return
+    previous.current = liveKey
+    void review.refresh()
+  }, [liveKey, review.refresh])
+
+  useLayoutEffect(() => {
+    const next = review.data
+    if (!next) return
+    const known = knownKeys.current
+    setExpandedKeys(
+      (previous) =>
+        new Set(
+          next.fileKeys.filter((key) =>
+            known.has(key) ? previous.has(key) : next.files.length <= 8,
+          ),
+        ),
+    )
+    knownKeys.current = new Set(next.fileKeys)
+  }, [review.data])
+
   return {
-    ...review,
-    busy,
-    setBusy,
-    error,
-    refresh,
+    ...(review.data ?? snapshot({ diff: "" }, null)),
+    busy:
+      review.status === "idle" ||
+      review.status === "loading" ||
+      review.status === "refreshing",
+    error: review.status === "failed" ? formatErrorMessage(review.error) : null,
+    refresh: review.refresh,
     expandedKeys,
     setExpandedKeys,
   }

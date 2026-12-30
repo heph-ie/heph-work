@@ -1,5 +1,5 @@
 import type { AgentProfile, Channel, Thread } from "@heph/protocol"
-import { Select } from "@heph/ui"
+import { formatErrorMessage, Select } from "@heph/ui"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -59,18 +59,21 @@ function useDismiss(close?: () => void) {
 
 function useAction() {
   const { toast } = useApp()
+  const running = useRef(false)
   const [busy, setBusy] = useState(false)
   async function run(action: () => Promise<void>) {
-    if (busy) return
+    if (running.current) return
+    running.current = true
     setBusy(true)
     try {
       await action()
     } catch (error) {
       toast.show({
-        title: error instanceof Error ? error.message : String(error),
+        title: formatErrorMessage(error),
         tone: "fail",
       })
     } finally {
+      running.current = false
       setBusy(false)
     }
   }
@@ -102,17 +105,32 @@ export function QuickAddAgentPopover({
   const [name, setName] = useState("")
   const [selectedProvider, setProvider] = useState<string>()
   const providerId = selectedProvider ?? engines[0]
+  const pendingJoins = useRef(new Map<string, string>())
+  const generation = client.endpointGeneration
   async function add(agent: AgentProfile) {
     const updated = await client.call<Channel>("channel.addMember", {
       channelId: channel.id,
       agentId: agent.id,
     })
+    if (generation !== client.endpointGeneration) return
+    for (const [key, id] of pendingJoins.current) {
+      if (id === agent.id) pendingJoins.current.delete(key)
+    }
     stores.channel.set((prev) => upsertEntity(prev, updated))
     toast.show({ title: `✓ ${agent.name}` })
     onClose()
   }
 
   async function create(engineId?: string) {
+    const key = JSON.stringify([
+      generation,
+      channel.id,
+      engineId ?? providerId,
+      engineId ? null : name.trim(),
+    ])
+    const pending = pendingJoins.current.get(key)
+    const created = pending && available.find((agent) => agent.id === pending)
+    if (created) return add(created)
     const uniqueName = engineId
       ? uniqueEngineName(
           engineId === "claude-code" ? "claude" : engineId,
@@ -127,6 +145,8 @@ export function QuickAddAgentPopover({
       permissionPolicy: readDefaultAccessLevel(),
       hostToolsPolicy: readDefaultHostToolsPolicy(),
     })
+    if (generation !== client.endpointGeneration) return
+    pendingJoins.current.set(key, agent.id)
     stores.agent.set((prev) => upsertEntity(prev, agent))
     await add(agent)
   }

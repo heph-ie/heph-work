@@ -1,9 +1,10 @@
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { runGit } from "@heph/node-kit/git"
+import { HARD_MAX_GIT_FILE_BYTES, runGit } from "@heph/node-kit/git"
 import { afterEach, expect, it } from "vitest"
 import { getReviewSnapshot } from "./diff.js"
+import { discardVersions } from "./git-actions.js"
 import { ImageDiffStore } from "./image-diff.js"
 
 const roots: string[] = []
@@ -156,4 +157,11 @@ it("pins both staged image sides even after the working file changes", async () 
       `/api/git-image?side=after&handle=${result.images[0].handle}`,
     ),
   ).toMatchObject({ status: 200, body: bytes })
+})
+
+it("includes a discard token at exactly 5 MiB but skips larger files", async () => {
+  const { top, write } = await fixture()
+  await write("at", Buffer.alloc(HARD_MAX_GIT_FILE_BYTES))
+  await write("over", Buffer.alloc(HARD_MAX_GIT_FILE_BYTES + 1))
+  expect([...(await discardVersions(top)).keys()]).toEqual(["at"])
 })

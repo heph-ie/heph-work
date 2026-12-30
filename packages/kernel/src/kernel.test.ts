@@ -15,7 +15,7 @@ import type {
   GitCredentialRequest,
 } from "@heph/plugin-sdk/host"
 import { DecisionGateSchema } from "@heph/protocol"
-import { type HephStore, openStore } from "@heph/store"
+import { EffectWorkerPool, type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   createHostContext,
@@ -613,6 +613,57 @@ describe("@heph/kernel host context", () => {
     await ctx.dispose()
   })
 
+  it("keeps missing-handler effects pending until replay after registration", async () => {
+    const pool = new EffectWorkerPool()
+    const store = openStore(":memory:", {
+      workerPool: pool,
+      effectHandler: (effect): Promise<void> => ctx.effects.dispatch(effect),
+    })
+    const ctx: HostContext = createHostContext({
+      store,
+      profile: "headless",
+      homeDir: tmpDir("heph-home-"),
+      profilesDir: writeProfilesDir("headless", "plugins: {}\n"),
+    })
+    try {
+      store.orchestrator.dispatch({
+        type: "workspace.create",
+        name: "demo",
+        rootPath: "/tmp/demo",
+        effects: [{ lane: "worktree", kind: "cleanup", payload: {} }],
+      })
+      await pool.idle()
+      const pending = store.outbox.listPending()
+      expect(pending).toMatchObject([{ kind: "cleanup" }])
+      expect(
+        store
+          .sql("SELECT attempts, last_error, claim_id FROM outbox_effects")
+          .get(),
+      ).toMatchObject({
+        attempts: 0,
+        last_error: expect.stringContaining("cleanup"),
+        claim_id: null,
+      })
+      const calls: string[] = []
+      const fork = ctx.plugin((sub) =>
+        sub.effects.register("cleanup", (effect) => {
+          calls.push(effect.id)
+        }),
+      )
+      await fork
+      store.orchestrator.replayPending(pending)
+      await pool.idle()
+      expect(calls).toEqual([pending[0].id])
+      expect(
+        store.sql("SELECT status FROM outbox_effects").get(),
+      ).toMatchObject({ status: "done" })
+    } finally {
+      await pool.shutdown()
+      await ctx.dispose()
+      if (store.db.isOpen) store.db.close()
+    }
+  })
+
   it("auto-unregisters http/ws routes, rpc methods and mcp servers on fiber disposal", async () => {
     const store = openStore(":memory:")
     const profilesDir = writeProfilesDir("headless", "plugins: {}\n")
@@ -668,7 +719,7 @@ describe("@heph/kernel host context", () => {
     await fork.dispose()
     expect(ctx.http.has("GET", "/plugin/ping")).toBe(false)
     expect(ctx.http.hasWs("/plugin/ws")).toBe(false)
-    await ctx.effects.dispatch(effect)
+    await expect(ctx.effects.dispatch(effect)).rejects.toThrow(/cleanup/)
     expect(calls).toBe(1)
     expect(ctx.rpc.has("plugin.echo")).toBe(false)
     expect(ctx.mcpRegistry.listAll()).toEqual([])
@@ -895,10 +946,11 @@ ln -s demo "$7/plugins/link"
     process.env.PATH = bin + path.delimiter + previous
     try {
       const source = "github:org/example/plugins/demo@main"
-      const dir = path.join(homeDir, "plugins", "ocean")
-      expect(await manager.install(source, "test")).toMatchObject({
+      const installed = await manager.install(source, "test")
+      const dir = String(installed.dir)
+      expect(path.dirname(dir)).toBe(path.join(homeDir, "plugins"))
+      expect(installed).toMatchObject({
         id: "ocean",
-        dir,
         requiresRestart: false,
       })
       expect(existsSync(path.join(dir, "unrelated"))).toBe(false)
@@ -920,15 +972,15 @@ ln -s demo "$7/plugins/link"
           manager.install(repo, "test", { repo, ref: "main", path: subdir }),
         ).rejects.toThrow()
       expect(() => parsePluginSpec("github:org/example/../demo@main")).toThrow()
-      expect(
-        await manager.install(repo, "test", {
-          repo,
-          ref: "main",
-          path: "plugins/demo",
-        }),
-      ).toMatchObject({ dir, requiresRestart: false })
+      const next = await manager.install(repo, "test", {
+        repo,
+        ref: "main",
+        path: "plugins/demo",
+      })
+      expect(next.requiresRestart).toBe(false)
+      expect(next.dir).not.toBe(dir)
       writeFileSync(
-        path.join(dir, "heph-plugin.json"),
+        path.join(String(next.dir), "heph-plugin.json"),
         JSON.stringify({ ...manifest, client: "index.js" }),
       )
       expect(manager.setEnabled("ocean", false, "test").requiresRestart).toBe(
@@ -973,14 +1025,17 @@ touch npm-ran
     const previous = process.env.PATH
     process.env.PATH = bin + path.delimiter + previous
     try {
-      const marker = path.join(homeDir, "plugins", "demo", "npm-ran")
-      expect(await manager.install("github:org/empty", "test")).toMatchObject({
+      const first = await manager.install("github:org/empty", "test")
+      expect(first).toMatchObject({
         id: "demo",
         version: "1.0",
         requiresRestart: true,
       })
-      expect(existsSync(marker)).toBe(false)
-      expect(await manager.install("github:org/deps", "test")).toMatchObject({
+      expect(existsSync(path.join(String(first.dir), "npm-ran"))).toBe(false)
+      const updated = await manager.install("github:org/deps", "test")
+      expect(existsSync(String(first.dir))).toBe(false)
+      const marker = path.join(String(updated.dir), "npm-ran")
+      expect(updated).toMatchObject({
         id: "demo",
         version: "2.0",
         requiresRestart: true,
@@ -989,7 +1044,7 @@ touch npm-ran
       await expect(
         manager.install("github:org/broken", "test"),
       ).rejects.toThrow()
-      // A malformed overlay fails after the directory swap.
+      // A malformed overlay fails after publishing a new revision.
       writeFileSync(manager.overlayPath("broken"), "plugins: [")
       await expect(
         manager.install("github:org/empty", "broken"),
@@ -1055,7 +1110,10 @@ touch npm-ran
     writeFileSync(path.join(managed, "package.json"), manifest)
     await manager.install(managed, "test")
     expect(manager.listOverlay("test").demo.dir).toBe(managed)
+    await manager.install(managed, "web", { noEnable: true })
     manager.remove("demo", "test")
+    expect(existsSync(managed)).toBe(true)
+    manager.remove("demo", "web")
     expect(existsSync(managed)).toBe(false)
     const linked = path.join(homeDir, "plugins", "linked")
     symlinkSync(path.dirname(dir), linked, "dir")
@@ -1104,8 +1162,18 @@ echo '{"name":"@scope/demo","version":"1.0.0","heph":{"apiVersion":1,"name":"dem
       expect(manager.listOverlay("test")[result.id].source).toBe(
         "npm:@scope/demo@1",
       )
-      manager.remove(result.id, "test")
+      const web = await manager.install("npm:@scope/demo@1", "web")
+      expect(web.dir).not.toBe(dir)
+      const replacement = await manager.install("npm:@scope/demo@1", "test")
+      expect(replacement.dir).not.toBe(dir)
       expect(existsSync(prefix)).toBe(false)
+      expect(existsSync(String(web.dir))).toBe(true)
+      manager.remove(result.id, "test")
+      expect(existsSync(String(replacement.dir))).toBe(false)
+      expect(manager.listOverlay("web")[web.id].dir).toBe(web.dir)
+      expect(existsSync(path.join(String(web.dir), "index.js"))).toBe(true)
+      manager.remove(web.id, "web")
+      expect(existsSync(String(web.dir))).toBe(false)
     } finally {
       if (previous === undefined) delete process.env.PATH
       else process.env.PATH = previous

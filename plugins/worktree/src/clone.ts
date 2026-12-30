@@ -49,14 +49,17 @@ export function registerClone(host: HostContext) {
           const remote = await getGitRemote(temp, "origin")
           if (remote.fetch?.url !== source.url || remote.fetch.hasCredentials)
             throw new Error("Cloned remote does not match requested origin")
-          // Reserve exclusively immediately before rename. Even a newly
-          // created empty directory must never be overwritten by clone.
-          mkdirSync(target, { mode: 0o700 })
+          // Windows already refuses a directory rename onto any existing
+          // destination. POSIX needs an exclusive reservation for empty dirs.
+          const reserve = process.platform !== "win32"
+          if (reserve) mkdirSync(target, { mode: 0o700 })
+          else if (lstatSync(target, { throwIfNoEntry: false }))
+            throw new Error("EEXIST: Clone destination already exists")
           try {
             renameSync(temp, target)
             published = true
           } catch (error) {
-            rmdirSync(target)
+            if (reserve) rmdirSync(target)
             throw error
           }
           // Preserve the validated repository if workspace registration fails.

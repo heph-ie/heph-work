@@ -3,8 +3,10 @@ import { isAbsolute } from "node:path"
 import {
   gitLogFormat,
   gitObjectId,
+  isUnbornHead,
   parseGitLog,
   parseGitNumstat,
+  resolveCommitSha,
   runGit,
 } from "@heph/node-kit"
 import { z } from "zod"
@@ -29,24 +31,9 @@ export const historyInput = z.object({
 
 export async function resolveTip(root: string, ref: string) {
   try {
-    const { stdout } = await runGit(root, [
-      "rev-parse",
-      "--verify",
-      "--end-of-options",
-      `${ref}^{commit}`,
-    ])
-    const sha = stdout.trim()
-    if (!gitObjectId.test(sha)) throw new Error("Invalid Git revision")
-    return sha
+    return await resolveCommitSha(root, ref)
   } catch (error) {
-    if (ref === "HEAD") {
-      const { stdout } = await runGit(
-        root,
-        ["status", "--porcelain=v2", "-z", "--branch", "-uno"],
-        { env: { GIT_OPTIONAL_LOCKS: "0" } },
-      )
-      if (stdout.startsWith("# branch.oid (initial)\0")) return null
-    }
+    if (ref === "HEAD" && (await isUnbornHead(root))) return null
     throw error
   }
 }

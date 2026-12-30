@@ -1,5 +1,6 @@
 import * as sdk from "@heph/plugin-sdk/client"
 import * as ui from "@heph/ui"
+import { formatErrorMessage } from "@heph/ui"
 import * as icons from "lucide-react"
 import * as react from "react"
 import * as jsxRuntime from "react/jsx-runtime"
@@ -31,13 +32,6 @@ import {
   type WorkbenchStores,
 } from "./stores.js"
 import { WorkbenchShell } from "./views/WorkbenchShell.js"
-
-declare module "./client-kernel.js" {
-  interface UiSlotRegistry {
-    fileAction: sdk.FileActionSpec
-    filePreviewer: sdk.FilePreviewerSpec
-  }
-}
 
 export interface ClientFrontendRuntime {
   readonly sdk: typeof sdk
@@ -141,9 +135,10 @@ export async function loadClientPlugins(
       function report(error: unknown, id = entry.id) {
         if (!isCurrent()) return
         // Browser import errors can include the authenticated module URL.
-        const message = (
-          error instanceof Error ? error.message : String(error)
-        ).replace(/([?&]token=)[^&#\s]*/gi, "$1[redacted]")
+        const message = formatErrorMessage(error).replace(
+          /([?&]token=)[^&#\s]*/gi,
+          "$1[redacted]",
+        )
         console.warn(`client plugin "${id}" failed to mount`, message)
         stores.clientPluginErrors.set((prev) => ({
           ...prev,

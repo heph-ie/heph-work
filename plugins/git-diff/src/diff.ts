@@ -1,5 +1,6 @@
 import { gitObjectId } from "@heph/node-kit"
 import {
+  emptyTreeHash,
   HARD_MAX_GIT_FILE_BYTES,
   runGit,
   type ScratchOptions,
@@ -24,10 +25,6 @@ export const diffOptions = z.object({
 })
 type Comparison = z.infer<typeof diffOptions>
 
-async function emptyTree(top: string) {
-  return (await runGit(top, ["mktree"], { stdin: "" })).stdout.trim()
-}
-
 async function revisions(
   top: string,
   base: string,
@@ -49,20 +46,21 @@ async function revisions(
         throw new Error("Invalid commit or parent index")
       const parentSha = parents[parentIndex] ?? null
       return {
-        baseRef: parentSha ?? (await emptyTree(top)),
+        baseRef: parentSha ?? (await emptyTreeHash(top)),
         source: { tree: sha },
         parentSha,
       }
     }
     case "staged":
-      return { baseRef: headSha ?? (await emptyTree(top)), source: "index" }
+      return { baseRef: headSha ?? (await emptyTreeHash(top)), source: "index" }
     case "unstaged":
       return { baseRef: { index: true }, source: "tracked" }
     case "untracked":
-      return { baseRef: await emptyTree(top), source: "untracked" }
+      return { baseRef: await emptyTreeHash(top), source: "untracked" }
     default:
       return {
-        baseRef: base === "HEAD" ? (headSha ?? (await emptyTree(top))) : base,
+        baseRef:
+          base === "HEAD" ? (headSha ?? (await emptyTreeHash(top))) : base,
       }
   }
 }

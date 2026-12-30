@@ -295,3 +295,83 @@ it("restores Discover filters once and only for the restarting daemon", () => {
   expect(consumePluginRestart("http://other")).toBeUndefined()
   expect(consumePluginRestart(context.endpoint)).toBeUndefined()
 })
+
+it("keeps the post-save MCP list when the initial request resolves last", async () => {
+  const initial = Promise.withResolvers<unknown>()
+  const save = Promise.withResolvers<void>()
+  const list = vi
+    .fn()
+    .mockReturnValueOnce(initial.promise)
+    .mockResolvedValue([{ id: "new", command: "node" }])
+  const call = vi.fn(async (method: string) => {
+    if (method === "mcp.list") return list()
+    if (method === "mcp.upsert") return save.promise
+    return []
+  })
+  const { container } = render(
+    <AppProvider
+      client={{ call } as unknown as DaemonRpcClient}
+      stores={createWorkbenchStores()}
+      initialLocale="en"
+    >
+      <SettingsPluginsView initialTab="mcp" />
+    </AppProvider>,
+  )
+  click("add-mcp-server-button")
+  const form = container.querySelector("form") as HTMLFormElement
+  for (const [name, value] of Object.entries({ id: "new", command: "node" })) {
+    fireEvent.change(form.elements.namedItem(name) as HTMLInputElement, {
+      target: { value },
+    })
+  }
+  act(() => {
+    fireEvent.submit(form)
+    fireEvent.submit(form)
+  })
+  expect(
+    call.mock.calls.filter(([method]) => method === "mcp.upsert"),
+  ).toHaveLength(1)
+  await act(async () => save.resolve())
+  await screen.findByTestId("mcp-row-new")
+  await act(async () => initial.resolve([{ id: "old", command: "node" }]))
+  expect(screen.queryByTestId("mcp-row-old")).toBeNull()
+  expect(screen.getByTestId("mcp-row-new")).toBeTruthy()
+})
+
+it("drops pending plugin results and MCP credentials on endpoint switch", async () => {
+  const initial = Promise.withResolvers<unknown>()
+  const stores = createWorkbenchStores()
+  const endpoint = {
+    endpointGeneration: 0,
+    call: vi.fn(async (method: string) =>
+      method === "plugin.list"
+        ? endpoint.endpointGeneration === 0
+          ? initial.promise
+          : [user]
+        : [],
+    ),
+  }
+  render(
+    <AppProvider
+      client={endpoint as unknown as DaemonRpcClient}
+      stores={stores}
+      initialLocale="en"
+    >
+      <SettingsPluginsView initialTab="mcp" />
+    </AppProvider>,
+  )
+  click("add-mcp-server-button")
+  fireEvent.change(screen.getByRole("textbox", { name: /environment/i }), {
+    target: { value: "TOKEN=private" },
+  })
+  act(() => {
+    endpoint.endpointGeneration++
+    stores.daemon.set((current) => ({ ...current }))
+  })
+  expect(screen.queryByDisplayValue("TOKEN=private")).toBeNull()
+  fireEvent.click(screen.getByRole("tab", { name: "Installed" }))
+  await screen.findByTestId("plugin-row-sample")
+  await act(async () => initial.resolve([core]))
+  expect(screen.queryByTestId("plugin-row-core")).toBeNull()
+  expect(screen.getByTestId("plugin-row-sample")).toBeTruthy()
+})

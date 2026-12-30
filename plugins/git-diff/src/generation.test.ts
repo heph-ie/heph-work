@@ -61,7 +61,17 @@ async function fixture() {
     })
   const cancel = (id = requestId) =>
     invoke("cancelGeneration", { requestId: id })
-  return { dispose, generate, write, git, commit, change, cancel, dispatch }
+  return {
+    rootPath,
+    dispose,
+    generate,
+    write,
+    git,
+    commit,
+    change,
+    cancel,
+    dispatch,
+  }
 }
 
 it("drafts the index on unborn HEAD and tracked edits without untracked data", async () => {
@@ -179,3 +189,30 @@ it("refuses to return a draft after its workspace disappeared", async () => {
   })
   await expect(commit()).rejects.toThrow("Workspace unavailable")
 })
+
+it.each([{ workspaceId: "other" }, { threadId: "thread" }])(
+  "keeps a draft running when another scope generates (%o)",
+  async (scope) => {
+    const { rootPath, commit, generate, dispatch } = await fixture()
+    dispatch.mockImplementation(
+      async (_method: string, params?: { workspaceId: string }) => ({
+        workspaceId: params?.workspaceId ?? "ws",
+        rootPath,
+      }),
+    )
+    const deferred = Promise.withResolvers<GeneratedText>()
+    const started = Promise.withResolvers<void>()
+    generate.mockImplementationOnce(() => {
+      started.resolve()
+      return deferred.promise
+    })
+    const first = commit()
+    await Promise.race([started.promise, first])
+    await expect(
+      commit({ ...scope, requestId: "second" }),
+    ).resolves.toMatchObject({ message: "Updated app" })
+    expect(generate.mock.calls[0][0].signal.aborted).toBe(false)
+    deferred.resolve({ kind: "git-commit", message: "first" })
+    await expect(first).resolves.toMatchObject({ message: "first" })
+  },
+)

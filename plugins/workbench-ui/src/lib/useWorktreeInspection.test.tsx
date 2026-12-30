@@ -7,7 +7,10 @@ import { Sidebar } from "../components/Sidebar.js"
 import { WorktreeBranchPopover } from "../components/WorktreeBranchPopover.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
-import { useWorktreeInspection } from "./useWorktreeInspection.js"
+import {
+  useWorktreeInspection,
+  useWorktreeInspectionResource,
+} from "./useWorktreeInspection.js"
 
 afterEach(() => {
   cleanup()
@@ -361,4 +364,28 @@ it("keeps a sidebar diff mounted on activity and shares explicit popover refresh
   expect(screen.getByText("+17")).toBeTruthy()
   expect(callsFor("worktree.inspect")).toHaveLength(3)
   expect(callsFor("worktree.branches")).toHaveLength(2)
+})
+
+function Inspector() {
+  const { data, refresh } = useWorktreeInspectionResource({
+    worktreeId: tree.id,
+  })
+  return (
+    <button type="button" onClick={refresh}>
+      {data?.branch ?? "pending"}
+    </button>
+  )
+}
+
+it("coalesces explicit post-mutation refreshes during an inspection into a trailing read", async () => {
+  const { show, call } = setup()
+  const pending = Promise.withResolvers<typeof inspection>()
+  call.mockReturnValueOnce(pending.promise)
+  show(<Inspector />)
+  fireEvent.click(screen.getByText("pending"))
+  fireEvent.click(screen.getByText("pending"))
+  expect(call).toHaveBeenCalledTimes(1)
+  await act(async () => pending.resolve({ ...inspection, branch: "stale" }))
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(screen.getByText("live")).toBeTruthy()
 })

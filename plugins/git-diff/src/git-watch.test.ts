@@ -178,3 +178,32 @@ it("continues invalidating after native watch resource exhaustion", async () => 
     { timeout: 4000 },
   )
 }, 10000)
+
+it("coalesces changes until the socket drains", async () => {
+  const { subscribe } = await fixture()
+  const { events } = await subscribe()
+  const buffered = vi
+    .spyOn(WebSocket.prototype, "bufferedAmount", "get")
+    .mockReturnValue(1)
+  try {
+    change("/.git", "index")
+    await vi.waitFor(() =>
+      expect(buffered.mock.calls.length).toBeGreaterThanOrEqual(2),
+    )
+    expect(events).toEqual([])
+  } finally {
+    buffered.mockRestore()
+  }
+  await vi.waitFor(() =>
+    expect(events).toEqual([{ type: "git.changed", workspaceId: "project" }]),
+  )
+})
+
+it("destroys upgrades received after disposal", async () => {
+  const { connect, stop, dispatch } = await fixture()
+  stop()
+  const ws = connect("workspaceId=project")
+  await once(ws, "error")
+  expect(ws.readyState).not.toBe(WebSocket.OPEN)
+  expect(dispatch).not.toHaveBeenCalled()
+})

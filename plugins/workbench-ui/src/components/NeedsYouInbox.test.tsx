@@ -149,3 +149,51 @@ it("does not restore an old ACP gate after switching daemons during cancellation
   await act(async () => cancelled.resolve(true))
   expect(stores.gate.getSnapshot()).toEqual([])
 })
+
+it("approves only one of three pending gates when Enter is held", async () => {
+  const { call, stores } = setup([once])
+  const [first] = stores.gate.getSnapshot()
+  act(() =>
+    stores.gate.set(() => [
+      first,
+      { ...first, id: "second" },
+      { ...first, id: "third" },
+    ]),
+  )
+  call.mockImplementation(async (_, { gateId }) => ({
+    ...first,
+    id: gateId,
+    status: "resolved",
+  }))
+  for (const repeat of [false, true, true]) {
+    await act(async () =>
+      fireEvent.keyDown(document.body, { key: "Enter", repeat }),
+    )
+  }
+  expect(call).toHaveBeenCalledTimes(1)
+  expect(
+    stores.gate.getSnapshot().filter((g) => g.status === "pending"),
+  ).toHaveLength(2)
+  await act(async () => fireEvent.keyDown(document.body, { key: "Enter" }))
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(call.mock.calls[1][1].gateId).not.toBe(call.mock.calls[0][1].gateId)
+})
+
+it("leaves consumed keys and overlay shortcuts to their keyboard owner", async () => {
+  const { call } = setup([once])
+  const event = new KeyboardEvent("keydown", {
+    key: "Enter",
+    cancelable: true,
+    bubbles: true,
+  })
+  event.preventDefault()
+  fireEvent(document.body, event)
+  const dialog = render(<div role="dialog" tabIndex={-1} />)
+  const overlay = screen.getByRole("dialog")
+  overlay.focus()
+  await act(async () => fireEvent.keyDown(overlay, { key: "Enter" }))
+  overlay.blur()
+  await act(async () => fireEvent.keyDown(document.body, { key: "Enter" }))
+  dialog.unmount()
+  expect(call).not.toHaveBeenCalled()
+})
