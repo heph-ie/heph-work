@@ -1,3 +1,4 @@
+import { BotConfigSchema } from "@heph/protocol"
 import { expect, it, onTestFinished } from "vitest"
 import { openStore } from "./index.js"
 
@@ -252,11 +253,11 @@ it("persists Bot preferences independently from pinning", () => {
   const bot = store.agents.create({
     name: "Planner",
     providerId: "pi",
-    botConfig: { codeWork: "self" },
+    botConfig: BotConfigSchema.parse({}),
   })
-  expect(store.agents.get(bot.id)?.botConfig).toEqual({ codeWork: "self" })
+  expect(store.agents.get(bot.id)?.botConfig).toEqual(BotConfigSchema.parse({}))
   const botConfig = {
-    codeWork: "workers",
+    ...BotConfigSchema.parse({ codeWork: "workers" }),
     worker: {
       providerId: "codex",
       model: "gpt",
@@ -405,7 +406,10 @@ it("accepts only project defaults and delegation targets, clearing deleted targe
     repoPath: "/work",
   } as const
   for (const id of [workspace.id, "missing"]) {
-    const botConfig = { codeWork: "self", defaultWorkspaceId: id } as const
+    const botConfig = {
+      ...BotConfigSchema.parse({}),
+      defaultWorkspaceId: id,
+    } as const
     expect(() =>
       store.agents.create({ name: "Bot", providerId: "pi", botConfig }),
     ).toThrow(/workspace/)
@@ -424,7 +428,7 @@ it("accepts only project defaults and delegation targets, clearing deleted targe
     ).toThrow(/workspace/)
   }
   const botConfig = {
-    codeWork: "self" as const,
+    ...BotConfigSchema.parse({}),
     defaultWorkspaceId: workspaceId,
     skillNames: [" a ", "a"],
   }
@@ -472,7 +476,11 @@ it("resets sessions for a changed project or skill set, preserving reordered ski
   const reset = () => store.memberSessions.get(session.id)?.needsSessionReset
   const update = (skillNames: string[], defaultWorkspaceId?: string) =>
     store.agents.update(lead.id, {
-      botConfig: { codeWork: "self", skillNames, defaultWorkspaceId },
+      botConfig: {
+        ...BotConfigSchema.parse({}),
+        skillNames,
+        defaultWorkspaceId,
+      },
     })
   update(["a", "b"])
   expect(reset()).toBe(true)
@@ -481,4 +489,34 @@ it("resets sessions for a changed project or skill set, preserving reordered ski
   expect(reset()).toBe(false)
   update(["a", "b"], workspaceId)
   expect(reset()).toBe(true)
+})
+
+it("validates allowed and default Bot projects before committing profiles", () => {
+  const { store, workspaceId, lead } = fixture()
+  const { workspace: home } = store.agents.openHome(lead.id, "/home")
+  const selected = BotConfigSchema.parse({
+    projectAccess: "selected",
+    allowedWorkspaceIds: [workspaceId],
+    defaultWorkspaceId: workspaceId,
+  })
+  const events: string[] = []
+  store.events.subscribe(({ type }) => events.push(type))
+  for (const botConfig of [
+    { ...selected, projectAccess: "none" as const },
+    { ...selected, allowedWorkspaceIds: [] },
+    { ...selected, allowedWorkspaceIds: [workspaceId, "missing"] },
+    { ...selected, allowedWorkspaceIds: [workspaceId, home.id] },
+  ]) {
+    expect(() =>
+      store.agents.create({ name: "Bot", providerId: "pi", botConfig }),
+    ).toThrow(/workspace|access/)
+    expect(() => store.agents.update(lead.id, { botConfig })).toThrow(
+      /workspace|access/,
+    )
+  }
+  expect(events).toEqual([])
+  expect(store.agents.get(lead.id)?.botConfig).toBeUndefined()
+  expect(
+    store.agents.update(lead.id, { botConfig: selected }).botConfig,
+  ).toEqual(selected)
 })

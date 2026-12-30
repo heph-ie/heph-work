@@ -1,5 +1,7 @@
 /** @vitest-environment jsdom */
+
 import type { AgentProfile, BotHomeResult } from "@heph/protocol"
+import { BotConfigSchema } from "@heph/protocol"
 import {
   act,
   cleanup,
@@ -27,7 +29,10 @@ const bot: AgentProfile = {
   kind: "role",
   name: "Mira",
   providerId: "claude-code",
-  botConfig: { codeWork: "workers", worker: { providerId: "codex" } },
+  botConfig: {
+    ...BotConfigSchema.parse({ codeWork: "workers" }),
+    worker: { providerId: "codex" },
+  },
   permissionPolicy: "ask",
   createdAt,
 }

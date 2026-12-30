@@ -8,6 +8,8 @@ import {
   AgentProfileSchema,
   type ArtifactRef,
   ArtifactRefSchema,
+  BotCheckInStateSchema,
+  BotSuggestionSchema,
   botHomeWorkspaceId,
   type Channel,
   ChannelSchema,
@@ -31,11 +33,15 @@ import {
   engineLabel,
   GateOptionSchema,
   isAgentAvailable,
+  isBotProfile,
   isEngineAgent,
+  isProjectAllowedForBot,
   isProjectWorkspace,
   isTerminalDelegatedTaskStatus,
   type MemberSession,
   MemberSessionSchema,
+  MemoryEntrySchema,
+  MemorySaveInputSchema,
   type Message,
   MessageSchema,
   type OutboxStatus,
@@ -69,6 +75,13 @@ import {
   type EffectWorkerPool,
 } from "./effect-worker.js"
 import { compactSettledEvents } from "./maintenance.js"
+import {
+  applyMemoryChange,
+  createSuggestion,
+  expireSuggestions,
+  recordCheckIn,
+  resolveSuggestion,
+} from "./memory-commands.js"
 
 export function now(): string {
   return new Date().toISOString()
@@ -137,7 +150,9 @@ export function mapAgent(row: Row): AgentProfile {
     id: String(row.id),
     kind: row.kind as AgentProfile["kind"],
     pinnedAt: opt(row.pinned_at),
-    botConfig: jparse<AgentProfile["botConfig"]>(row.bot_config_json),
+    botConfig: AgentProfileSchema.shape.botConfig.parse(
+      jparse(row.bot_config_json),
+    ),
     workspaceId:
       opt(row.workspace_id) ?? (row.kind === "engine" ? null : undefined),
     defaultModel: opt(row.default_model),
@@ -509,6 +524,35 @@ const CommandSchemas = [
     defaultModel: AgentCreateSchema.shape.defaultModel,
     defaultConfigOptions: AgentCreateSchema.shape.defaultConfigOptions,
     hostToolsPolicy: AgentCreateSchema.shape.hostToolsPolicy,
+  }),
+  cmd("memory.save", {
+    ...MemorySaveInputSchema.shape,
+    sourceThreadId: MemoryEntrySchema.shape.sourceThreadId,
+    createdBy: MemoryEntrySchema.shape.createdBy,
+  }),
+  cmd("memory.forget", { id: MemoryEntrySchema.shape.id }),
+  cmd("memory.restore", { id: MemoryEntrySchema.shape.id }),
+  cmd("memory.delete", { id: MemoryEntrySchema.shape.id }),
+  cmd("bot_suggestion.create", {
+    agentProfileId: BotSuggestionSchema.shape.agentProfileId,
+    targetWorkspaceId: BotSuggestionSchema.shape.targetWorkspaceId,
+    sourceThreadId: BotSuggestionSchema.shape.sourceThreadId,
+    checkInRunId: BotSuggestionSchema.shape.checkInRunId,
+    title: BotSuggestionSchema.shape.title,
+    why: BotSuggestionSchema.shape.why,
+    ask: BotSuggestionSchema.shape.ask,
+  }),
+  cmd("bot_suggestion.resolve", {
+    id: BotSuggestionSchema.shape.id,
+    status: z.enum(["started", "dismissed", "expired"]),
+  }),
+  cmd("bot_suggestion.expire", {}),
+  cmd("bot_check_in.record", {
+    agentProfileId: BotCheckInStateSchema.shape.agentProfileId,
+    patch: BotCheckInStateSchema.omit({
+      agentProfileId: true,
+      updatedAt: true,
+    }).partial(),
   }),
   cmd("agent.create", AgentCreateSchema.shape),
   cmd("agent.update", {
@@ -1435,8 +1479,82 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
+      case "memory.save":
+      case "memory.forget":
+      case "memory.restore":
+      case "memory.delete": {
+        if (command.type === "memory.save") {
+          const { scope, agentProfileId, workspaceId } = command
+          if (scope === "bot") {
+            if (!agentProfileId || workspaceId)
+              throw new Error("Expected a Bot for Bot memory")
+            this.mustBot(agentProfileId)
+          } else {
+            if (!workspaceId || agentProfileId)
+              throw new Error("Expected a project for project memory")
+            this.validateProject(workspaceId)
+          }
+        }
+        const memoryEntry = applyMemoryChange(this, command)
+        const { id, workspaceId, agentProfileId } = memoryEntry
+        return {
+          value: memoryEntry,
+          events: [
+            command.type === "memory.delete"
+              ? this.event("memory_entry.deleted", workspaceId ?? "*", {
+                  id,
+                  workspaceId,
+                  agentProfileId,
+                })
+              : this.event("memory_entry.upserted", workspaceId ?? "*", {
+                  memoryEntry,
+                }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "bot_suggestion.create":
+      case "bot_suggestion.resolve": {
+        if (command.type === "bot_suggestion.create") {
+          const bot = this.mustBot(command.agentProfileId)
+          const id = command.targetWorkspaceId
+          this.validateProject(id)
+          if (id && !isProjectAllowedForBot(bot, id))
+            throw new Error(`Bot does not have access to project ${id}`)
+        }
+        const botSuggestion =
+          command.type === "bot_suggestion.create"
+            ? createSuggestion(this, command)
+            : resolveSuggestion(this, command)
+        return {
+          value: botSuggestion,
+          events: [
+            this.event("bot_suggestion.upserted", "*", { botSuggestion }),
+          ],
+          effects: this.effectsOf(command),
+        }
+      }
+      case "bot_suggestion.expire": {
+        const expired = expireSuggestions(this)
+        return {
+          value: expired,
+          events: expired.map((botSuggestion) =>
+            this.event("bot_suggestion.upserted", "*", { botSuggestion }),
+          ),
+          effects: this.effectsOf(command),
+        }
+      }
+      case "bot_check_in.record": {
+        this.mustBot(command.agentProfileId)
+        const botCheckIn = recordCheckIn(this, command)
+        return {
+          value: botCheckIn,
+          events: [this.event("bot_check_in.updated", "*", { botCheckIn })],
+          effects: this.effectsOf(command),
+        }
+      }
       case "agent.create": {
-        this.validateProject(command.botConfig?.defaultWorkspaceId)
+        this.validateBotConfig(command.botConfig)
         if (command.workspaceId) this.mustWorkspace(command.workspaceId)
         const timestamp = now()
         const agent = AgentProfileSchema.parse({
@@ -1476,7 +1594,7 @@ export class Orchestrator {
         }
       }
       case "agent.update": {
-        this.validateProject(command.botConfig?.defaultWorkspaceId)
+        this.validateBotConfig(command.botConfig)
         const current = this.mustAgent(command.id)
         if (isEngineAgent(current))
           throw new Error("Engine identities cannot be edited")
@@ -3502,6 +3620,23 @@ export class Orchestrator {
     if (["completed", "failed", "cancelled"].includes(turn.status)) {
       throw new Error(`turn already finished (${turn.status})`)
     }
+  }
+
+  private validateBotConfig(botConfig: AgentProfile["botConfig"]) {
+    if (!botConfig) return
+    for (const id of botConfig.allowedWorkspaceIds ?? [])
+      this.validateProject(id)
+    const id = botConfig.defaultWorkspaceId
+    this.validateProject(id)
+    if (id && !isProjectAllowedForBot({ kind: "role", botConfig }, id))
+      throw new Error(`Bot does not have access to default project ${id}`)
+  }
+
+  private mustBot(id: string) {
+    const agent = this.mustAgent(id)
+    if (!isBotProfile(agent) || agent.archivedAt)
+      throw new Error("Expected an active Bot")
+    return agent
   }
 
   private validateProject(id?: string): void {

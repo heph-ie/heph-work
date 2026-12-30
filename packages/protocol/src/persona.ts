@@ -164,6 +164,9 @@ export function personaConfigHash(
     agent.providerId,
     agent.permissionPolicy,
     agent.hostToolsPolicy ?? null,
+    agent.botConfig?.projectAccess ?? "all",
+    [...(agent.botConfig?.allowedWorkspaceIds ?? [])].sort(),
+    agent.botConfig?.memoryEnabled ?? false,
     ...(agent.botConfig?.defaultWorkspaceId ||
     agent.botConfig?.skillNames?.length
       ? [

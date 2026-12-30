@@ -17,6 +17,11 @@ import {
   WorkspaceSchema,
   WorktreeSchema,
 } from "./entities.js"
+import {
+  BotCheckInStateSchema,
+  BotSuggestionSchema,
+  MemoryEntrySchema,
+} from "./memory.js"
 
 const eventEnvelopeFields = {
   id: z.string().min(1),
@@ -52,6 +57,14 @@ export const StoreDomainEventSchema = z.discriminatedUnion("type", [
   event("agent_profile.added", { agentProfile: AgentProfileSchema }),
   event("agent_profile.updated", { agentProfile: AgentProfileSchema }),
   event("agent_profile.removed", { agentProfile: AgentProfileSchema }),
+  event("memory_entry.upserted", { memoryEntry: MemoryEntrySchema }),
+  event("memory_entry.deleted", {
+    id: z.string().min(1),
+    agentProfileId: z.string().min(1).optional(),
+    workspaceId: z.string().min(1).optional(),
+  }),
+  event("bot_suggestion.upserted", { botSuggestion: BotSuggestionSchema }),
+  event("bot_check_in.updated", { botCheckIn: BotCheckInStateSchema }),
   event("channel.created", { channel: ChannelSchema }),
   event("channel.updated", { channel: ChannelSchema }),
   event("channel.deleted", {

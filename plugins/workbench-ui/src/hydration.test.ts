@@ -418,3 +418,72 @@ it("evicts the least recently used completed history and keeps active turns", as
     thinking("1"),
   ])
 })
+
+it("reconciles Bot state at the snapshot fence and clears it on switch", async () => {
+  const stores = createWorkbenchStores()
+  const updatedAt = "2026-12-30T00:00:00.000Z"
+  const owner = { agentProfileId: "bot" }
+  const memoryEntry = {
+    ...owner,
+    id: "memory",
+    scope: "bot",
+    category: "fact",
+    title: "Name",
+    body: "Scout",
+    status: "active",
+    createdBy: "human",
+    createdAt: updatedAt,
+    updatedAt,
+  }
+  const botSuggestion = {
+    ...owner,
+    id: "suggestion",
+    title: "Review",
+    why: "New release",
+    ask: "Review changes",
+    dedupKey: "review",
+    status: "open",
+    createdAt: updatedAt,
+  }
+  const botCheckIn = { ...owner, updatedAt, lastStatus: "running" }
+  const call = vi.fn().mockResolvedValue({
+    ...snapshot,
+    memories: [memoryEntry],
+    botSuggestions: [botSuggestion],
+    botCheckIns: [botCheckIn],
+  })
+  const pending = hydrateStores({ call } as unknown as DaemonRpcClient, stores)
+  function send(seq: number, type: string, payload: unknown) {
+    stores.applyEnvelope({ ...event(seq), type, payload })
+  }
+  send(5, "memory_entry.deleted", { id: memoryEntry.id })
+  send(6, "memory_entry.upserted", {
+    memoryEntry: {
+      ...memoryEntry,
+      status: "forgotten",
+      forgottenAt: updatedAt,
+    },
+  })
+  send(7, "bot_check_in.updated", {
+    botCheckIn: { ...botCheckIn, lastStatus: "completed" },
+  })
+  await pending
+  expect(stores.memories.getSnapshot()).toMatchObject([{ status: "forgotten" }])
+  expect(stores.botCheckIns.getSnapshot()).toMatchObject([
+    { lastStatus: "completed" },
+  ])
+  expect(stores.botSuggestions.getSnapshot()).toEqual([botSuggestion])
+  send(8, "bot_suggestion.upserted", {
+    botSuggestion: { ...botSuggestion, status: "dismissed" },
+  })
+  send(9, "memory_entry.deleted", { id: memoryEntry.id, ...owner })
+  expect(stores.memories.getSnapshot()).toEqual([])
+  expect(stores.botSuggestions.getSnapshot()).toEqual([])
+  send(10, "bot_suggestion.upserted", {
+    botSuggestion: { ...botSuggestion, id: "new" },
+  })
+  expect(stores.botSuggestions.getSnapshot()).toHaveLength(1)
+  stores.resetEphemeral()
+  expect(stores.botCheckIns.getSnapshot()).toEqual([])
+  expect(stores.botSuggestions.getSnapshot()).toEqual([])
+})

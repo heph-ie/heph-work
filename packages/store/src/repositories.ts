@@ -45,6 +45,7 @@ import {
 } from "@heph/protocol"
 import { DeliveriesRepo } from "./deliveries.js"
 import type { EffectLane, EffectWorkerPool } from "./effect-worker.js"
+import { BotCheckInsRepo, BotSuggestionsRepo, MemoriesRepo } from "./memory.js"
 import {
   type EffectHandler,
   EventHub,
@@ -214,7 +215,14 @@ export class AgentsRepo {
         })
       const threads = store.threads
         .listByChannel(channel.id)
-        .filter((t) => !t.parentThreadId)
+        .filter(
+          (t) =>
+            !t.parentThreadId &&
+            !(
+              t.origin?.kind === "automation" &&
+              t.origin.sourceId === `bot-checkin:${agentId}`
+            ),
+        )
       const create = (title: string) => {
         const thread = store.threads.create({
           workspaceId,
@@ -1846,6 +1854,9 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
 }
 
 export class HephStore {
+  readonly memories: MemoriesRepo
+  readonly botSuggestions: BotSuggestionsRepo
+  readonly botCheckIns: BotCheckInsRepo
   readonly automations: AutomationsRepo
   readonly automationRuns: AutomationRunsRepo
   readonly todos: TodosRepo
@@ -1884,6 +1895,9 @@ export class HephStore {
     this.events = new EventHub()
     this.orchestrator = new Orchestrator(db, this.events, options)
     this.outbox = new OutboxRepo(this.orchestrator)
+    this.memories = new MemoriesRepo(this.orchestrator)
+    this.botSuggestions = new BotSuggestionsRepo(this.orchestrator)
+    this.botCheckIns = new BotCheckInsRepo(this.orchestrator)
     this.automations = new AutomationsRepo(this)
     this.automationRuns = new AutomationRunsRepo(this)
     this.todos = new TodosRepo(this)

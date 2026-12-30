@@ -6,9 +6,11 @@ export const overviewLink =
 export function Section({
   title,
   count,
+  action,
   children,
 }: {
   title: string
+  action?: ReactNode
   count?: string | number
   children: ReactNode
 }) {
@@ -27,6 +29,7 @@ export function Section({
         <span className="ml-auto text-xs tabular-nums text-ink-muted">
           {count}
         </span>
+        {action}
       </summary>
       {children}
     </details>

@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -45,6 +46,29 @@ it("prefers workspace skills across case differences", async () => {
   expect(await listInstalledSkills({ workspaceRoot, homeDir })).toEqual([
     { name: "Test", description: "", source: "workspace", path },
   ])
+})
+
+it("discovers Bot Home skills without following links outside the home", async () => {
+  const workspaceRoot = join(homeDir, "bots", "alpha")
+  const skills = join(workspaceRoot, "skills")
+  const path = install(join(skills, "brief"), "name: Brief")
+  const other = join(homeDir, "bots", "beta", "skills", "private")
+  install(other, "name: Private")
+  symlinkSync(other, join(skills, "escape"), "junction")
+  const result = await listInstalledSkills({
+    workspaceRoot,
+    homeDir,
+    canonicalPaths: true,
+  })
+  expect(result).toEqual([
+    {
+      name: "Brief",
+      description: "",
+      source: "workspace",
+      path: realpathSync(path),
+    },
+  ])
+  expect((await readSkillContent(result[0])).content).toContain("name: Brief")
 })
 
 it("uses the linked folder name and limits descriptions", async () => {

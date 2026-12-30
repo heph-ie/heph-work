@@ -1,5 +1,8 @@
 /** @vitest-environment jsdom */
-import type { Message, Turn, TurnEvent } from "@heph/protocol"
+
+import type { MemoryEntry, Message, Turn, TurnEvent } from "@heph/protocol"
+import { BotConfigSchema } from "@heph/protocol"
+import { Toaster } from "@heph/ui"
 import {
   act,
   cleanup,
@@ -58,8 +61,13 @@ function event(
   return { id: `e${sequence}`, turnId, sequence, kind, payload, createdAt }
 }
 function State() {
-  const { inspector, route } = useApp()
-  return <output>{JSON.stringify({ inspector, route })}</output>
+  const { inspector, route, toast } = useApp()
+  return (
+    <>
+      <output>{JSON.stringify({ inspector, route })}</output>
+      <Toaster controller={toast} />
+    </>
+  )
 }
 
 function setup() {
@@ -397,7 +405,7 @@ function botHome() {
             ...agent,
             description: "Project coordinator",
             botConfig: {
-              codeWork: "workers",
+              ...BotConfigSchema.parse({ codeWork: "workers" }),
               worker: { providerId: "claude-code", model: "sonnet" },
             },
           }
@@ -426,7 +434,7 @@ it("shows saved skills and only a valid default project in Bot summary", () => {
     agents.map((agent) => ({
       ...agent,
       botConfig: {
-        codeWork: "self",
+        ...BotConfigSchema.parse({}),
         defaultWorkspaceId: "project",
         skillNames: ["proofread", "review"],
       },
@@ -553,4 +561,165 @@ it("opens only active assignments owned by this Bot via the installed plugin act
   expect(
     screen.queryByText(/Other task|Finished|Paused|Other schedule/),
   ).toBeNull()
+})
+
+const memory: MemoryEntry = {
+  id: "note",
+  scope: "bot",
+  agentProfileId: "Ada",
+  category: "preference",
+  title: "Language",
+  body: "Reply in Chinese",
+  createdBy: "human",
+  status: "active",
+  createdAt,
+  updatedAt: createdAt,
+}
+
+async function click(element: HTMLElement) {
+  await act(async () => {
+    fireEvent.click(element)
+  })
+}
+
+it("enables Bot memory without overwriting the worker configuration", async () => {
+  const { show, call, stores } = botHome()
+  show()
+  expect(screen.queryByTestId("memory-bot-add")).toBeNull()
+  const bot = stores.agent.getSnapshot().find((a) => a.id === "Ada")
+  const botConfig = { ...bot?.botConfig, memoryEnabled: true }
+  call.mockResolvedValueOnce({ ...bot, botConfig })
+  await click(screen.getByText(en.memory.enable))
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: "Ada",
+    botConfig,
+  })
+  screen.getByTestId("memory-bot-add")
+})
+
+it("scopes project memories, guards IME Enter and trims inline saves", async () => {
+  const { show, call, stores } = botHome()
+  stores.memories.set(() => [memory])
+  stores.thread.set(() => [{ ...thread, workspaceId: "project" }])
+  show("zh-CN")
+  screen.getByText(zhCN.memory.project)
+  expect(screen.queryByText(memory.title)).toBeNull()
+  await click(screen.getByTestId("memory-project-add"))
+  for (const [id, value] of [
+    ["title", "测试"],
+    ["body", " pnpm test "],
+  ]) {
+    const input = screen.getByTestId(`memory-${id}`)
+    fireEvent.change(input, { target: { value } })
+    expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(
+      false,
+    )
+    expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229 })).toBe(false)
+    expect(fireEvent.keyDown(input, { key: "Process", code: "Enter" })).toBe(
+      false,
+    )
+    expect(fireEvent.keyDown(input, { key: "Process", code: "KeyA" })).toBe(
+      true,
+    )
+  }
+  expect(call).not.toHaveBeenCalledWith("memory.save", expect.anything())
+  await click(screen.getByTestId("memory-save"))
+  expect(call).toHaveBeenCalledWith("memory.save", {
+    scope: "project",
+    workspaceId: "project",
+    title: "测试",
+    body: "pnpm test",
+    category: "fact",
+  })
+})
+
+it("edits a scoped Bot memory and supports toast Undo after leaving Bot Home", async () => {
+  const { show, call, stores } = botHome()
+  stores.memories.set(() => [
+    memory,
+    { ...memory, id: "elsewhere", agentProfileId: "Bo", title: "Other Bot" },
+  ])
+  show()
+  expect(screen.queryByText("Other Bot")).toBeNull()
+  await click(screen.getByTestId("memory-edit-note"))
+  fireEvent.change(screen.getByTestId("memory-body"), {
+    target: { value: "English" },
+  })
+  await click(screen.getByTestId("memory-save"))
+  expect(call).toHaveBeenCalledWith("memory.save", {
+    scope: "bot",
+    agentProfileId: "Ada",
+    title: memory.title,
+    body: "English",
+    category: "preference",
+    id: memory.id,
+  })
+  await click(screen.getByTestId("memory-forget-note"))
+  expect(call).toHaveBeenCalledWith("memory.forget", { id: memory.id })
+  act(() => stores.thread.set(() => [{ ...thread, workspaceId: "project" }]))
+  await click(screen.getByRole("button", { name: en.memory.undo }))
+  expect(call).toHaveBeenCalledWith("memory.restore", { id: memory.id })
+})
+
+it("makes forgotten entries restorable and confirms permanent deletion", async () => {
+  const { show, call, stores } = botHome()
+  stores.memories.set(() => [
+    { ...memory, status: "forgotten", forgottenAt: createdAt },
+  ])
+  show()
+  expect(screen.queryByText(memory.title)).toBeNull()
+  await click(screen.getByTestId("memory-forgotten"))
+  await click(screen.getByText(en.memory.restore))
+  expect(call).toHaveBeenCalledWith("memory.restore", { id: memory.id })
+  await click(screen.getByText(en.memory.delete))
+  expect(call).not.toHaveBeenCalledWith("memory.delete", expect.anything())
+  await click(within(screen.getByRole("dialog")).getByText(en.memory.delete))
+  expect(call).toHaveBeenCalledWith("memory.delete", { id: memory.id })
+})
+
+it("checks now, dismisses and starts only open suggestions for this Bot", async () => {
+  const { show, call, stores } = botHome()
+  const suggestion = {
+    id: "one",
+    agentProfileId: "Ada",
+    title: "Review PR",
+    why: "Tests failed",
+    ask: "Check results",
+    targetWorkspaceId: "project",
+    status: "open" as const,
+    dedupKey: "one",
+    createdAt,
+  }
+  stores.botSuggestions.set(() => [
+    suggestion,
+    { ...suggestion, id: "two", title: "Review tests" },
+    { ...suggestion, id: "other", agentProfileId: "Bo" },
+    { ...suggestion, id: "closed", status: "started" },
+  ])
+  show()
+  screen.getByText(suggestion.title)
+  within(screen.getByTestId("bot-suggestion-one")).getByText("Lab")
+  await click(screen.getByTestId("bot-checkin-run-now"))
+  expect(call).toHaveBeenCalledWith("bot.checkIn.runNow", { agentId: "Ada" })
+  act(() =>
+    stores.botCheckIns.set(() => [
+      {
+        agentProfileId: "Ada",
+        lastStatus: "completed",
+        lastCheckedAt: createdAt,
+        updatedAt: createdAt,
+      },
+    ]),
+  )
+  screen.getByText(en.botSuggestions.completed, { exact: false })
+  await click(screen.getByTestId("bot-suggestion-dismiss-two"))
+  expect(call).toHaveBeenCalledWith("bot.suggestions.dismiss", {
+    suggestionId: "two",
+  })
+  call.mockResolvedValueOnce({ suggestion, channelId: "ch", threadId: "side" })
+  await click(screen.getByTestId("bot-suggestion-start-one"))
+  expect(call).toHaveBeenCalledWith("bot.suggestions.start", {
+    suggestionId: "one",
+  })
+  expect(screen.getByRole("status").textContent).toContain('"threadId":"side"')
 })

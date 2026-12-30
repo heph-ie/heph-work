@@ -13,6 +13,13 @@ export function toEnvelope(event: StoreDomainEvent): DaemonEventEnvelope {
   let threadId: string | undefined
   let turnId: string | undefined
   switch (event.type) {
+    // The source thread is provenance. These updates belong to the
+    // whole Bot or project, including views outside that conversation.
+    case "memory_entry.upserted":
+    case "memory_entry.deleted":
+    case "bot_suggestion.upserted":
+    case "bot_check_in.updated":
+      break
     case "acp.hold_changed":
       threadId = event.payload.hold.threadId
       break

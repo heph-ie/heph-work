@@ -906,6 +906,81 @@ it("creates, edits, archives, restores and deletes a global agent with native mo
   expect(call).toHaveBeenCalledWith("agent.remove", { agentId: "a" })
 })
 
+it("limits default projects, tracks reverted toggles and saves only changed Bot settings", async () => {
+  const stores = createWorkbenchStores()
+  stores.workspace.set(() =>
+    ["Lab", "Private"].map((id) => ({
+      kind: "project" as const,
+      id,
+      name: id,
+      rootPath: `/${id}`,
+      createdAt: scout.createdAt,
+    })),
+  )
+  stores.agent.set(() => [
+    {
+      ...scout,
+      botConfig: {
+        codeWork: "self",
+        projectAccess: "all",
+        memoryEnabled: false,
+        defaultWorkspaceId: "Private",
+      },
+    },
+  ])
+  const call = mount(
+    <SettingsAgentsView />,
+    stores,
+    vi.fn(async (method: string) => (method === "agent.update" ? scout : [])),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Edit Bot Scout" }))
+  const memory = screen.getByTestId("bot-memory-toggle")
+  const checks = screen.getByTestId("bot-checkins-toggle")
+  for (const toggle of [memory, checks]) {
+    expect(toggle.getAttribute("aria-checked")).toBe("false")
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    expect(screen.queryByRole("button", { name: en.save })).toBeNull()
+  }
+  const access = within(screen.getByTestId("bot-project-access"))
+  fireEvent.click(access.getByText(en.botNoProjects))
+  expect(screen.queryByTestId("bot-default-project-select")).toBeNull()
+  fireEvent.click(access.getByText(en.botSelectedProjects))
+  fireEvent.click(
+    within(screen.getByTestId("bot-allowed-projects")).getByText("Lab"),
+  )
+  const select = screen.getByTestId("bot-default-project-select")
+  expect(select.getAttribute("data-value")).toBe("")
+  fireEvent.click(select)
+  expect(screen.queryByRole("option", { name: "Private" })).toBeNull()
+  fireEvent.click(screen.getByRole("option", { name: "Lab" }))
+  fireEvent.click(memory)
+  fireEvent.click(checks)
+  fireEvent.click(screen.getByRole("combobox", { name: en.botCheckInInterval }))
+  fireEvent.click(screen.getByRole("option", { name: "30m" }))
+  fireEvent.click(screen.getByRole("switch", { name: en.botQuietHours }))
+  const start = screen.getByLabelText(en.botQuietStart)
+  fireEvent.change(start, { target: { value: "23:30" } })
+  expect(fireEvent.keyDown(start, { key: "Enter", keyCode: 229 })).toBe(false)
+  fireEvent.click(screen.getByRole("button", { name: en.save }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(call).toHaveBeenCalledWith("agent.update", {
+    agentId: scout.id,
+    botConfig: {
+      codeWork: "self",
+      projectAccess: "selected",
+      allowedWorkspaceIds: ["Lab"],
+      defaultWorkspaceId: "Lab",
+      memoryEnabled: true,
+      checkIns: {
+        enabled: true,
+        intervalMinutes: 30,
+        quietHours: { start: "23:30", end: "08:00" },
+      },
+    },
+  })
+})
+
 it("refreshes project skills, preserves unknown names and ignores reordered selections", async () => {
   const stores = createWorkbenchStores()
   const project = {
@@ -919,7 +994,15 @@ it("refreshes project skills, preserves unknown names and ignores reordered sele
     { ...project, kind: "bot_home", id: "home", name: "Home" },
   ])
   stores.agent.set(() => [
-    { ...scout, botConfig: { codeWork: "self", skillNames: ["old", "other"] } },
+    {
+      ...scout,
+      botConfig: {
+        codeWork: "self",
+        projectAccess: "all",
+        memoryEnabled: false,
+        skillNames: ["old", "other"],
+      },
+    },
   ])
   const call = mount(
     <SettingsAgentsView />,
@@ -949,6 +1032,8 @@ it("refreshes project skills, preserves unknown names and ignores reordered sele
     agentId: scout.id,
     botConfig: {
       codeWork: "self",
+      projectAccess: "all",
+      memoryEnabled: false,
       defaultWorkspaceId: "lab",
       skillNames: ["other", "old", "review"],
     },
@@ -971,6 +1056,8 @@ it("allows clearing project and saved skills without the skills plugin", async (
       ...scout,
       botConfig: {
         codeWork: "self",
+        projectAccess: "all",
+        memoryEnabled: false,
         defaultWorkspaceId: "lab",
         skillNames: ["missing"],
       },
@@ -996,7 +1083,7 @@ it("allows clearing project and saved skills without the skills plugin", async (
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
   expect(call).toHaveBeenCalledWith("agent.update", {
     agentId: scout.id,
-    botConfig: { codeWork: "self" },
+    botConfig: { codeWork: "self", projectAccess: "all", memoryEnabled: false },
   })
 })
 
@@ -1004,7 +1091,15 @@ it("limits pre-attached skills to 32 while allowing replacement", async () => {
   const stores = createWorkbenchStores()
   const skillNames = Array.from({ length: 32 }, (_, i) => `skill-${i}`)
   stores.agent.set(() => [
-    { ...scout, botConfig: { codeWork: "self", skillNames } },
+    {
+      ...scout,
+      botConfig: {
+        codeWork: "self",
+        projectAccess: "all",
+        memoryEnabled: false,
+        skillNames,
+      },
+    },
   ])
   mount(
     <SettingsAgentsView />,
@@ -1062,6 +1157,8 @@ it("saves worker defaults separately from the Bot's own CLI options", async () =
     agentId: scout.id,
     botConfig: {
       codeWork: "workers",
+      projectAccess: "all",
+      memoryEnabled: false,
       worker: {
         providerId: "pi",
         model: "worker-model",

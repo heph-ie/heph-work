@@ -75,6 +75,23 @@ export const BotWorkerConfigSchema = z.object({
 })
 export type BotWorkerConfig = z.infer<typeof BotWorkerConfigSchema>
 
+export const BotProjectAccessSchema = z.enum(["all", "selected", "none"])
+export type BotProjectAccess = z.infer<typeof BotProjectAccessSchema>
+
+export const BotQuietHoursSchema = z.object({
+  start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  timezone: z.string().trim().min(1).max(128).optional(),
+})
+export type BotQuietHours = z.infer<typeof BotQuietHoursSchema>
+
+export const BotCheckInConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  intervalMinutes: z.number().int().min(15).max(1440).default(60),
+  quietHours: BotQuietHoursSchema.optional(),
+})
+export type BotCheckInConfig = z.infer<typeof BotCheckInConfigSchema>
+
 export const BotConfigSchema = z.object({
   codeWork: z.enum(["self", "workers"]).default("self"),
   worker: BotWorkerConfigSchema.optional(),
@@ -84,6 +101,14 @@ export const BotConfigSchema = z.object({
     .max(32)
     .transform((names) => (names.length ? [...new Set(names)] : undefined))
     .optional(),
+  projectAccess: BotProjectAccessSchema.default("all"),
+  allowedWorkspaceIds: z
+    .array(z.string().min(1))
+    .max(64)
+    .transform((ids) => (ids.length ? [...new Set(ids)] : undefined))
+    .optional(),
+  memoryEnabled: z.boolean().default(false),
+  checkIns: BotCheckInConfigSchema.optional(),
 })
 export type BotConfig = z.infer<typeof BotConfigSchema>
 
@@ -110,6 +135,18 @@ export type AgentProfile = z.infer<typeof AgentProfileSchema>
 
 export function isBotProfile(agent?: Pick<AgentProfile, "kind">): boolean {
   return agent?.kind !== "engine"
+}
+
+export function isProjectAllowedForBot(
+  agent: Pick<AgentProfile, "kind" | "botConfig"> | undefined,
+  workspaceId: string,
+): boolean {
+  if (!isBotProfile(agent)) return true
+  const config = agent?.botConfig
+  if (config?.projectAccess === "selected") {
+    return config.allowedWorkspaceIds?.includes(workspaceId) ?? false
+  }
+  return config?.projectAccess !== "none"
 }
 
 export function isEngineAgent(agent?: Pick<AgentProfile, "kind">): boolean {

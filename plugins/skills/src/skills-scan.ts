@@ -54,7 +54,7 @@ export async function listInstalledSkills(
     ? await realpath(opts.workspaceRoot).catch(() => undefined)
     : undefined
   if (workspace && opts.workspaceRoot) {
-    for (const provider of [".agents", ".claude"]) {
+    for (const provider of [".agents", ".claude", ""]) {
       roots.push({
         dir: join(opts.workspaceRoot, provider, "skills"),
         source: "workspace",

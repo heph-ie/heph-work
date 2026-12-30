@@ -850,6 +850,74 @@ const MIGRATIONS: Migration[] = [
         ON delegated_tasks(target_workspace_id);
     `,
   },
+  {
+    // v20. Bot and project memory, suggested work and check-in state.
+    sql: `
+      CREATE TABLE memory_entries (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        agent_profile_id TEXT REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        source_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+        created_by TEXT NOT NULL CHECK (created_by IN ('human', 'agent')),
+        status TEXT NOT NULL CHECK (status IN ('active', 'forgotten')),
+        forgotten_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK (
+          (scope = 'bot' AND agent_profile_id IS NOT NULL AND workspace_id IS NULL)
+          OR
+          (scope = 'project' AND workspace_id IS NOT NULL AND agent_profile_id IS NULL)
+        )
+      );
+      CREATE INDEX idx_memory_entries_agent
+        ON memory_entries(agent_profile_id, status, updated_at DESC);
+      CREATE INDEX idx_memory_entries_workspace
+        ON memory_entries(workspace_id, status, updated_at DESC);
+      CREATE INDEX idx_memory_entries_source_thread
+        ON memory_entries(source_thread_id);
+
+      CREATE TABLE bot_suggestions (
+        id TEXT PRIMARY KEY,
+        agent_profile_id TEXT NOT NULL
+          REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        target_workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+        source_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+        check_in_run_id TEXT,
+        title TEXT NOT NULL,
+        why TEXT NOT NULL,
+        ask TEXT NOT NULL,
+        dedup_key TEXT NOT NULL,
+        status TEXT NOT NULL
+          CHECK (status IN ('open', 'started', 'dismissed', 'expired')),
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX idx_bot_suggestions_agent
+        ON bot_suggestions(agent_profile_id, dedup_key, status);
+      CREATE INDEX idx_bot_suggestions_target_workspace
+        ON bot_suggestions(target_workspace_id);
+      CREATE INDEX idx_bot_suggestions_source_thread
+        ON bot_suggestions(source_thread_id);
+      CREATE INDEX idx_bot_suggestions_run ON bot_suggestions(check_in_run_id);
+      CREATE INDEX idx_bot_suggestions_open
+        ON bot_suggestions(created_at) WHERE status = 'open';
+
+      CREATE TABLE bot_check_ins (
+        agent_profile_id TEXT PRIMARY KEY NOT NULL
+          REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        last_checked_at TEXT,
+        last_triggered_at TEXT,
+        last_status TEXT NOT NULL,
+        last_summary TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

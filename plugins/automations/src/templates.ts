@@ -1,8 +1,10 @@
 import {
   FileClock,
   GitPullRequest,
+  HeartPulse,
   type LucideIcon,
   PackageCheck,
+  Sunrise,
   TestTubeDiagonal,
 } from "lucide-react"
 import type { Translate } from "./view.js"
@@ -73,6 +75,34 @@ export function templates(t: Translate): AutomationTemplate[] {
       cronExpr: "0 */4 * * 1-5",
       schedule: t("Every 4 hours on weekdays", "工作日每 4 小时"),
       icon: GitPullRequest,
+    },
+    {
+      name: t("Morning Brief", "晨报汇总"),
+      description: t(
+        "Review overnight changes and today's priorities.",
+        "汇总夜间变更和今日重点。",
+      ),
+      prompt: t(
+        "Review recent changes and open tasks in this project. Summarize overnight progress, blockers and up to three priorities for today. Cite sources and leave tasks and files unchanged.",
+        "查看本项目近期变更和待办事项。总结夜间进展、阻碍和今天最重要的三项以内的工作。注明依据，不修改任务或文件。",
+      ),
+      cronExpr: "30 8 * * 1-5",
+      schedule: t("Weekdays 8:30", "工作日 8:30"),
+      icon: Sunrise,
+    },
+    {
+      name: t("Weekly Project Health", "每周项目体检"),
+      description: t(
+        "Spot recurring failures and stalled work.",
+        "找出反复出现的故障和停滞的工作。",
+      ),
+      prompt: t(
+        "Review this project's past week of tasks and checks. Identify recurring failures and stalled work, cite evidence and recommend one next step per issue. Leave tasks and files unchanged.",
+        "回顾本项目过去一周的任务和检查结果。列出反复出现的故障和停滞的工作，附上依据，并为每个问题建议一个后续行动。不修改任务或文件。",
+      ),
+      cronExpr: "0 16 * * 5",
+      schedule: t("Fridays 16:00", "每周五 16:00"),
+      icon: HeartPulse,
     },
   ]
 }

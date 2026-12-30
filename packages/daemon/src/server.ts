@@ -53,7 +53,13 @@ import {
   type BotHomeResult,
   BotNewChatInputSchema,
   BotOpenHomeInputSchema,
+  BotSuggestionActionInputSchema,
+  type BotSuggestionStartResult,
+  BotSuggestionsListInputSchema,
   EngineProbeSchema,
+  isProjectAllowedForBot,
+  MemoryListInputSchema,
+  MemorySaveInputSchema,
   PermissionPolicySchema,
   ThreadOriginSchema,
   type TurnEventsInput,
@@ -95,6 +101,8 @@ import {
   normalizeMimeType,
   saveAvatar,
 } from "./avatars.js"
+import { BotCheckIns } from "./bot-check-ins.js"
+import { createBotFiles } from "./bot-files.js"
 import {
   acquireDaemonLock,
   DAEMON_APP_VERSION,
@@ -163,7 +171,12 @@ const corePluginMetadata = new Map([
   ],
 ])
 
-function registerPersistenceRpc(ctx: HostContext, store: HephStore) {
+function registerPersistenceRpc(
+  ctx: HostContext,
+  store: HephStore,
+  openBotHome: (agentId: string) => BotHomeResult,
+  botCheckIns: BotCheckIns,
+) {
   function register<T>(
     method: string,
     inputSchema: z.ZodType<T>,
@@ -181,6 +194,81 @@ function registerPersistenceRpc(ctx: HostContext, store: HephStore) {
   const byId = z.strictObject({ id })
   const byThread = z.strictObject({ threadId: id })
   const byWorkspace = z.strictObject({ workspaceId: id.optional() })
+
+  register("memory.list", MemoryListInputSchema, (input) =>
+    store.memories.list(input),
+  )
+  register("memory.save", MemorySaveInputSchema, (input) =>
+    store.memories.save({ ...input, createdBy: "human" }),
+  )
+  register("memory.forget", byId, ({ id }) => store.memories.forget(id))
+  register("memory.restore", byId, ({ id }) => store.memories.restore(id))
+  register("memory.delete", byId, ({ id }) => store.memories.delete(id))
+
+  register(
+    "bot.suggestions.list",
+    BotSuggestionsListInputSchema.default({}),
+    (input) => {
+      store.botSuggestions.expire()
+      return store.botSuggestions.list(input)
+    },
+  )
+  register(
+    "bot.suggestions.dismiss",
+    BotSuggestionActionInputSchema,
+    ({ suggestionId }) =>
+      store.botSuggestions.resolve(suggestionId, "dismissed"),
+  )
+  register(
+    "bot.suggestions.start",
+    BotSuggestionActionInputSchema,
+    async ({ suggestionId }): Promise<BotSuggestionStartResult> => {
+      const item = store.botSuggestions.get(suggestionId)
+      if (item?.status !== "open") throw new Error("Suggestion is not open")
+      const { agentProfileId, targetWorkspaceId } = item
+      if (
+        targetWorkspaceId &&
+        !isProjectAllowedForBot(
+          store.agents.get(agentProfileId),
+          targetWorkspaceId,
+        )
+      ) {
+        throw new Error("Bot does not have access to project")
+      }
+      const { channel, thread } = openBotHome(agentProfileId)
+      // Channel admission resolves the suggestion in the same transaction
+      // as delivery enqueue, so a failed admission leaves it open.
+      await ctx.rpc.dispatch("channels.postHumanMessage", {
+        threadId: thread.id,
+        expectedAgentId: agentProfileId,
+        body: item.ask,
+        requestId: `bot-suggestion:${suggestionId}`,
+        suggestionId,
+        targetWorkspaceId,
+      })
+      const suggestion = store.botSuggestions.get(suggestionId)
+      if (suggestion?.status !== "started") {
+        throw new Error("Suggestion was not started")
+      }
+      return { suggestion, channelId: channel.id, threadId: thread.id }
+    },
+  )
+  register("bot.checkIn.status", BotOpenHomeInputSchema, ({ agentId }) => {
+    const agent = store.agents.get(agentId)
+    if (agent?.kind !== "role" || agent.archivedAt) {
+      throw new Error("Check-in requires an active Bot")
+    }
+    return (
+      store.botCheckIns.get(agentId) ?? {
+        agentProfileId: agentId,
+        lastStatus: "idle",
+        updatedAt: agent.createdAt,
+      }
+    )
+  })
+  register("bot.checkIn.runNow", BotOpenHomeInputSchema, ({ agentId }) =>
+    botCheckIns.runNow(agentId),
+  )
 
   register("usage.aggregate", UsageAggregateInputSchema.default({}), (input) =>
     store.usage.aggregate(input),
@@ -1150,6 +1238,29 @@ async function bootDaemon(
           daemonInstanceId,
           snapshotSeq,
           workspaces,
+          memories: store.memories
+            .listAll()
+            .filter(
+              (entry) =>
+                !workspaceId ||
+                entry.workspaceId === workspaceId ||
+                (entry.scope === "bot" &&
+                  entry.agentProfileId === workspaces[0]?.botAgentId),
+            ),
+          botSuggestions: store.botSuggestions
+            .list({})
+            .filter(
+              (item) =>
+                !workspaceId ||
+                item.agentProfileId === workspaces[0]?.botAgentId,
+            ),
+          botCheckIns: store.botCheckIns
+            .list()
+            .filter(
+              (item) =>
+                !workspaceId ||
+                item.agentProfileId === workspaces[0]?.botAgentId,
+            ),
           agentProfiles: workspaceId
             ? store.agents.listByWorkspace(workspaceId, {
                 includeArchived: true,
@@ -1663,7 +1774,9 @@ async function bootDaemon(
     handler: async () => ctx.clientPlugins.list(),
   })
   const hub = new WsHub(logger)
-  registerPersistenceRpc(ctx, store)
+  const botFiles = createBotFiles(store, opts.homeDir, logger)
+  const botCheckIns = new BotCheckIns(store, ctx.rpc, openBotHome, logger)
+  registerPersistenceRpc(ctx, store, openBotHome, botCheckIns)
   registerPluginManagement(ctx, opts, logger, hub, daemonInstanceId)
   ctx.rpc.register({
     method: "commands.list",
@@ -1756,7 +1869,9 @@ async function bootDaemon(
     }
     const rootPath = path.join(opts.homeDir, "bots", agent.id)
     mkdirSync(rootPath, { recursive: true, mode: 0o700 })
-    return store.agents.openHome(agent.id, rootPath, newChat)
+    const home = store.agents.openHome(agent.id, rootPath, newChat)
+    void botFiles.refresh(agent.id)
+    return home
   }
   ctx.rpc.register({
     method: "bot.openHome",
@@ -1964,6 +2079,7 @@ async function bootDaemon(
   }
   const unsubscribeEvents = store.events.subscribe((event) => {
     hub.publish(toEnvelope(event))
+    botFiles.onEvent(event)
   })
   // Node removes upgraded sockets from the HTTP server's connection
   // map, so `server.closeAllConnections()` cannot reach them — the
@@ -2498,6 +2614,7 @@ async function bootDaemon(
   }
 
   ready = true
+  botCheckIns.start()
   scheduleMaintenance()
   let stopPromise: Promise<void> | null = null
   function stop(): Promise<void> {
@@ -2513,6 +2630,7 @@ async function bootDaemon(
     }
   }
   async function closeTransport() {
+    await botCheckIns.stop()
     hub.close()
     for (const socket of upgradedSockets) {
       socket.destroy()
@@ -2524,6 +2642,7 @@ async function bootDaemon(
       })
     })
     unsubscribeEvents()
+    await botFiles.flush()
   }
 
   return {

@@ -31,6 +31,7 @@ import {
   type GateOption,
   isAgentAvailable,
   isBotProfile,
+  isProjectAllowedForBot,
   isProjectWorkspace,
   isTerminalDelegatedTaskStatus as isTerminalTaskStatus,
   type Message,
@@ -76,6 +77,8 @@ import {
 import { FeedbackPager, type SteeringSnapshot } from "./feedback.js"
 import { GateService } from "./gate-service.js"
 import { listEnabledEngines, registerInspectAgent } from "./inspect-agent.js"
+import { memoryPrompt } from "./memory-prompt.js"
+import { registerMemoryTools } from "./memory-tools.js"
 import {
   hashOrchestrationPolicy,
   renderOrchestrationInstructions,
@@ -85,6 +88,7 @@ import {
   PermissionEscalationError,
   resolveChildPermissionPolicy,
 } from "./permission-ceiling.js"
+import { allowsProject } from "./project-access.js"
 import {
   escapePromptTags,
   PROMPT_BYTE_CAP,
@@ -182,6 +186,7 @@ export interface PostHumanMessageInput {
   attachmentArtifactIds?: string[]
   mentionedAgentIds?: string[]
   targetWorkspaceId?: string
+  suggestionId?: string
   delegationTargets?: ExplicitDelegationTarget[]
 }
 
@@ -558,6 +563,13 @@ export class ChannelBusEngine implements CollabEnginePort {
     attemptId?: string,
   ): NonNullable<MessageDelivery["origin"]> {
     const origin = thread.origin
+    // A quiet check-in thread is reused across distinct scheduled attempts.
+    if (
+      attemptId &&
+      origin?.kind === "automation" &&
+      origin.sourceId?.startsWith("bot-checkin:")
+    )
+      return { kind: origin.kind, sourceId: origin.sourceId }
     if (
       !attemptId ||
       origin?.attemptId !== attemptId ||
@@ -627,7 +639,23 @@ export class ChannelBusEngine implements CollabEnginePort {
         if (!note && input.expectedTurnId)
           throw new Error("Expected turn requires a pull note")
         if (input.targetWorkspaceId !== undefined)
-          this.requireProject(input.targetWorkspaceId)
+          this.requireProject(input.targetWorkspaceId, thread.workspaceId, lead)
+        if (input.suggestionId) {
+          const suggestion = this.store.botSuggestions.get(input.suggestionId)
+          if (
+            suggestion?.status !== "open" ||
+            suggestion.agentProfileId !== lead.id ||
+            this.store.workspaces.get(thread.workspaceId)?.botAgentId !==
+              lead.id ||
+            suggestion.ask !== input.body ||
+            suggestion.targetWorkspaceId !== input.targetWorkspaceId ||
+            note ||
+            origin.kind !== "human"
+          )
+            throw new Error("Suggestion unavailable for this Bot Home")
+          // Resolving and enqueueing share the admission transaction.
+          this.store.botSuggestions.resolve(suggestion.id, "started")
+        }
         if (input.delegationTargets?.length) {
           if (origin.kind !== "human")
             throw new Error("Explicit delegation requires a human message")
@@ -1064,11 +1092,32 @@ export class ChannelBusEngine implements CollabEnginePort {
     return segments
   }
 
-  private requireProject(id: string): Workspace {
+  private requireProject(
+    id: string,
+    workspaceId: string,
+    ...agents: AgentProfile[]
+  ): Workspace {
     const project = this.project(id)
     if (!project)
       throw new Error("targetWorkspaceId must identify a registered project")
+    if (!allowsProject(this.store, id, workspaceId, ...agents))
+      throw new Error(`Bot does not have access to project ${id}`)
     return project
+  }
+
+  private defaultProject(
+    workspaceId: string,
+    agent: AgentProfile,
+    ...parents: AgentProfile[]
+  ) {
+    const id = agent.botConfig?.defaultWorkspaceId
+    if (
+      !id ||
+      !isBotProfile(agent) ||
+      !allowsProject(this.store, id, workspaceId, agent, ...parents)
+    )
+      return undefined
+    return this.project(id)
   }
 
   private async startDelegation(
@@ -1086,11 +1135,6 @@ export class ChannelBusEngine implements CollabEnginePort {
     if (!workspace) {
       throw new Error(`workspace ${parentThread.workspaceId} not found`)
     }
-
-    const explicitTarget =
-      input.targetWorkspaceId === undefined
-        ? undefined
-        : this.requireProject(input.targetWorkspaceId)
 
     const startStopEpoch = this.getStopEpoch(parentThread.id)
     if (
@@ -1148,6 +1192,15 @@ export class ChannelBusEngine implements CollabEnginePort {
         `target agent "${input.targetAgent}" not found in workspace`,
       )
 
+    const explicitTarget =
+      input.targetWorkspaceId === undefined
+        ? undefined
+        : this.requireProject(
+            input.targetWorkspaceId,
+            workspace.id,
+            parentActor,
+            profile,
+          )
     const coordinatorSelf =
       !input.targetEngine &&
       profile.id === parentActor.id &&
@@ -1181,8 +1234,8 @@ export class ChannelBusEngine implements CollabEnginePort {
     const projectOwner = coordinatorSelf ? parentActor : targetAgent
     const target =
       explicitTarget ??
-      (workspace.kind === "bot_home" && isBotProfile(projectOwner)
-        ? this.project(projectOwner.botConfig?.defaultWorkspaceId)
+      (workspace.kind === "bot_home"
+        ? this.defaultProject(workspace.id, projectOwner, parentActor)
         : undefined)
     const executionRoot =
       target?.rootPath ?? this.writableRoot(parentThread, workspace)
@@ -1227,8 +1280,16 @@ export class ChannelBusEngine implements CollabEnginePort {
     const reservation = await this.enqueue(parentThread.id, () => {
       if (isParentStopped()) return
       // The project could have been removed during engine discovery/Git I/O.
-      if (target && this.requireProject(target.id).rootPath !== executionRoot)
-        throw new Error("Target project changed during delegation")
+      if (target) {
+        const current = this.requireProject(
+          target.id,
+          workspace.id,
+          this.store.agents.requireAvailable(parentActor.id, workspace.id),
+          this.store.agents.requireAvailable(targetAgent.id, workspace.id),
+        )
+        if (current.rootPath !== executionRoot)
+          throw new Error("Target project changed during delegation")
+      }
       return this.store.delegatedTasks.reserve({
         workspaceId: parentThread.workspaceId,
         parentThreadId: parentThread.id,
@@ -2541,7 +2602,11 @@ export class ChannelBusEngine implements CollabEnginePort {
 
     const project =
       origin?.kind === "human" && delivery?.targetWorkspaceId
-        ? this.requireProject(delivery.targetWorkspaceId)
+        ? this.requireProject(
+            delivery.targetWorkspaceId,
+            opts.thread.workspaceId,
+            agent,
+          )
         : undefined
     const directive =
       origin?.kind === "human" && delivery?.delegationTargets?.length
@@ -2730,10 +2795,20 @@ export class ChannelBusEngine implements CollabEnginePort {
           this.store.turns.get(turn.id)?.status !== "running"
         )
           throw new Error("Thread stopped before opening a session")
+        const isBotHome =
+          this.store.workspaces.get(thread.workspaceId)?.kind === "bot_home"
+        const targetId = project?.id ?? start.delegated?.targetWorkspaceId
+        const effectiveProject = targetId
+          ? this.requireProject(targetId, thread.workspaceId, activeAgent)
+          : isBotHome && !isSubagent
+            ? this.defaultProject(thread.workspaceId, activeAgent)
+            : undefined
+        role.targetWorkspaceId = effectiveProject?.id
         const collab = this.getCollab()
         const { instructions } = collabPolicy(
           this.options,
           {
+            threadId: thread.id,
             workspaceId: thread.workspaceId,
             channelId: thread.channelId,
             agentProfileId: activeAgent.id,
@@ -2822,15 +2897,6 @@ export class ChannelBusEngine implements CollabEnginePort {
           !resumedLive ||
           needsReset ||
           activeSession.appliedPersonaHash !== personaHash
-        const isBotHome =
-          this.store.workspaces.get(thread.workspaceId)?.kind === "bot_home"
-        const effectiveProject =
-          project ??
-          (isSubagent
-            ? this.project(start.delegated?.targetWorkspaceId)
-            : isBotHome
-              ? this.project(activeAgent.botConfig?.defaultWorkspaceId)
-              : undefined)
         const names = activeAgent.botConfig?.skillNames
         const skills =
           shouldInjectPersona && names?.length
@@ -3063,6 +3129,9 @@ export class ChannelBusEngine implements CollabEnginePort {
           text:
             handle.mcpSkippedCount > 0
               ? renderOrchestrationInstructions({
+                  checkIn:
+                    thread.origin?.kind === "automation" &&
+                    thread.origin.sourceId === `bot-checkin:${activeAgent.id}`,
                   isSubagent,
                   isChannel,
                   botConfig: activeAgent.botConfig,
@@ -3073,6 +3142,32 @@ export class ChannelBusEngine implements CollabEnginePort {
                 })
               : instructions,
         })
+        if (shouldInjectPersona) {
+          if (
+            !isSubagent &&
+            isBotProfile(activeAgent) &&
+            activeAgent.botConfig?.memoryEnabled === true
+          )
+            segments.push({
+              kind: "handoff",
+              text: memoryPrompt(
+                this.store.memories.list({
+                  scope: "bot",
+                  agentProfileId: activeAgent.id,
+                }),
+              ),
+            })
+          const workspaceId =
+            effectiveProject?.id ??
+            (!isBotHome ? thread.workspaceId : undefined)
+          if (workspaceId && isProjectAllowedForBot(activeAgent, workspaceId))
+            segments.push({
+              kind: "handoff",
+              text: memoryPrompt(
+                this.store.memories.list({ scope: "project", workspaceId }),
+              ),
+            })
+        }
         segments.push(...skills)
         if (activeSession.pendingForkPrefix)
           segments.push({
@@ -3602,6 +3697,7 @@ export class ChannelBusService extends Service {
       recoverStaleDelegations(host.store)
     }
     registerInspectAgent(host)
+    registerMemoryTools(host, this.engine)
     const collabDeps: CollabMcpDeps = {
       agentTools: host.agentTools,
       audit: (record) => host.logger(JSON.stringify(record)),
@@ -3674,6 +3770,7 @@ export class ChannelBusService extends Service {
         attachmentArtifactIds: z.array(z.string().min(1)).optional(),
         mentionedAgentIds: z.array(z.string().min(1)).optional(),
         targetWorkspaceId: z.string().min(1).optional(),
+        suggestionId: id.optional(),
         delegationTargets: ExplicitDelegationTargetsSchema.optional(),
       }),
       handler: (params: unknown) => {

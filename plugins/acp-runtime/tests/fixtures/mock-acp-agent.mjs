@@ -1,7 +1,7 @@
 // Deterministic stdio ACP v1 agent used by @core/acp-runtime tests.
 // Scenarios are selected with CLI flags so every test drives the same
 // fixture:
-//   --scenario default|permission|slow|background|delegate-engine
+//   --scenario default|permission|slow|background|delegate-engine|check-in
 //   --permission-intent edit|execute   (toolCall.kind for `permission`)
 //   --supports-mcp true|false          (advertise mcpCapabilities)
 //   --supports-load true|false         (advertise loadSession)
@@ -156,7 +156,7 @@ rl.on("line", (line) => {
       })
       break
     case "session/new":
-      if (scenario === "delegate-engine")
+      if (scenario === "delegate-engine" || scenario === "check-in")
         collabServer = msg.params.mcpServers.find(
           (s) => s.name === "heph-collab",
         )
@@ -350,7 +350,7 @@ function controlledPrompt(msg) {
 
 // Simulate only the model's choice. Use the actual session-scoped stdio MCP
 // bridge and derive the target from the Lead's prompt, never the test input.
-async function delegateEngine(server, targetEngine, targetWorkspaceId) {
+async function callCollabTools(server, calls) {
   const bridge = spawn(server.command, server.args, {
     env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
     stdio: ["pipe", "pipe", "inherit"],
@@ -372,28 +372,17 @@ async function delegateEngine(server, targetEngine, targetWorkspaceId) {
       input: bridge.stdout,
     })) {
       const { id, result, error } = JSON.parse(line)
-      if (error || result?.isError)
-        throw new Error("Delegation MCP call failed")
-      if (id === 1) {
-        send({ method: "notifications/initialized" })
-        send({
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: "delegate_task",
-            arguments: {
-              targetEngine,
-              targetWorkspaceId,
-              task: "Review README",
-              isolation: "worktree",
-              mode: "async",
-            },
-          },
-        })
+      if (error || result?.isError) {
+        throw new Error(
+          `Collab MCP call failed: ${JSON.stringify(error ?? result.content)}`,
+        )
       }
-      if (id === 2) return
+      if (id === undefined) continue
+      if (id === 1) send({ method: "notifications/initialized" })
+      if (id > calls.length) return
+      send({ id: id + 1, method: "tools/call", params: calls[id - 1] })
     }
-    throw new Error("Bridge closed before delegation")
+    throw new Error("Bridge closed before completing MCP calls")
   } finally {
     bridge.stdin.end()
   }
@@ -401,6 +390,29 @@ async function delegateEngine(server, targetEngine, targetWorkspaceId) {
 
 async function runScenario(msg, selected = scenario) {
   switch (selected) {
+    case "check-in": {
+      const prompt = msg.params.prompt.map((block) => block.text).join("\n")
+      if (prompt.includes("checkInRunId")) {
+        const project = /^(?:Default project|Project target): (\{.*\})$/m.exec(
+          prompt,
+        )
+        await callCollabTools(
+          collabServer,
+          ["README", "CHANGELOG"].map((file) => ({
+            name: "bot_suggest",
+            arguments: {
+              title: `Review ${file}`,
+              why: "The next release needs updated documentation.",
+              ask: `Check ${file} for missing release instructions.`,
+              targetWorkspaceId: project
+                ? JSON.parse(project[1]).targetWorkspaceId
+                : undefined,
+            },
+          })),
+        )
+      }
+      return runScenario(msg, "default")
+    }
     case "delegate-engine": {
       const prompt = msg.params.prompt.map((block) => block.text).join("\n")
       const match = /^- delegate_task (\{"targetEngine":"[^"]+"\})/m.exec(
@@ -413,13 +425,21 @@ async function runScenario(msg, selected = scenario) {
       if (target && collabServer) {
         const server = collabServer
         collabServer = undefined
-        await delegateEngine(
-          server,
-          JSON.parse(target[1]).targetEngine,
-          workspace?.name && workspace.rootPath
-            ? workspace.targetWorkspaceId
-            : undefined,
-        )
+        await callCollabTools(server, [
+          {
+            name: "delegate_task",
+            arguments: {
+              targetEngine: JSON.parse(target[1]).targetEngine,
+              targetWorkspaceId:
+                workspace?.name && workspace.rootPath
+                  ? workspace.targetWorkspaceId
+                  : undefined,
+              task: "Review README",
+              isolation: "worktree",
+              mode: "async",
+            },
+          },
+        ])
       }
       return runScenario(msg, "default")
     }

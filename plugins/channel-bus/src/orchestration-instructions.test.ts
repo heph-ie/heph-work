@@ -1,3 +1,4 @@
+import { BotConfigSchema } from "@heph/protocol"
 import { expect, it } from "vitest"
 import {
   hashOrchestrationPolicy,
@@ -82,7 +83,7 @@ it("keeps optional Work Agent guidance scoped to the coordinating Lead", () => {
     ...dm,
     isBotHome: true,
     hasTeammates: true,
-    botConfig: { codeWork: "workers" as const },
+    botConfig: BotConfigSchema.parse({ codeWork: "workers" }),
   }
   const policy = render(home)
   expect(policy).toContain("Coordinator mode")
@@ -104,7 +105,10 @@ it("keeps optional Work Agent guidance scoped to the coordinating Lead", () => {
   const child = render({ ...home, isSubagent: true })
   expect(child).not.toMatch(/Coordinator mode|Bot Home|delegate_task/)
   expect(child).toContain("Use native Read")
-  const direct = render({ ...home, botConfig: { codeWork: "self" } })
+  const direct = render({
+    ...home,
+    botConfig: BotConfigSchema.parse({}),
+  })
   expect(direct).toContain('targetAgent: "self"')
   expect(render({ ...dm, hasTeammates: true })).toContain('targetAgent: "self"')
   expect(direct).toContain("targetWorkspaceId")

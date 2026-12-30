@@ -153,11 +153,11 @@ it("registers only the Automations sidebar, view and commands", async () => {
   expect(slots.command.map((c) => c.id)).toEqual([`${id}.open`, `${id}.new`])
 })
 
-it("offers four starters and opens a prefilled split editor with live preview", async () => {
+it("offers six starters and opens a prefilled split editor with live preview", async () => {
   const { mount, call, responses } = await fixture()
   responses["automations.capabilities"] = { canEnqueueTodo: true }
   await mount()
-  expect(document.querySelectorAll(".ha-card")).toHaveLength(4)
+  expect(document.querySelectorAll(".ha-card")).toHaveLength(6)
   fireEvent.click(screen.getByRole("button", { name: /Flaky Test Sweep/ }))
   const dialog = screen.getByRole("dialog")
   expect(dialog.querySelector(".ha-editor > .ha-author")).toBeTruthy()
@@ -184,6 +184,25 @@ it("offers four starters and opens a prefilled split editor with live preview", 
     ),
   )
 })
+
+it.each([
+  ["en", /Morning Brief/, /overnight progress/, "30 8 * * 1-5"],
+  ["zh-CN", /每周项目体检/, /附上依据/, "0 16 * * 5"],
+] as const)(
+  "offers a localized Bot summary in %s",
+  async (locale, name, prompt, cronExpr) => {
+    const { mount, call } = await fixture(locale)
+    await mount()
+    fireEvent.click(screen.getByRole("button", { name }))
+    screen.getByDisplayValue(prompt)
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "automations.previewNextRun",
+        expect.objectContaining({ cronExpr }),
+      ),
+    )
+  },
+)
 
 it("applies a template in place and blocks invalid schedules", async () => {
   const { mount, responses } = await fixture()

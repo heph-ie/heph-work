@@ -1,4 +1,9 @@
-import type { AgentProfile, Thread, Turn } from "@heph/protocol"
+import {
+  type AgentProfile,
+  isProjectWorkspace,
+  type Thread,
+  type Turn,
+} from "@heph/protocol"
 import {
   Button,
   ConfirmDialog,
@@ -35,6 +40,7 @@ import { useProviderSubagents } from "../lib/useProviderSubagents.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { readIndexedGroup } from "../stores.js"
 import { BotOverview } from "./BotOverview.js"
+import { MemorySection } from "./MemorySection.js"
 import { overviewLink as link, Section } from "./OverviewSection.js"
 import { SlotMount } from "./SlotMount.js"
 
@@ -389,6 +395,13 @@ export function ThreadOverview({
             {t.overviewTokens}
           </p>
         </div>
+      )}
+      {workspace && isProjectWorkspace(workspace) && (
+        <MemorySection
+          key={workspace.id}
+          scope="project"
+          workspaceId={workspace.id}
+        />
       )}
       <TurnDetails data={unlinked} {...scope} />
       {plan.length > 0 && (

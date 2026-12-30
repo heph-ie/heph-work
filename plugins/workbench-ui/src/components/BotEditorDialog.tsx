@@ -1,7 +1,10 @@
 import {
   type AgentProfile,
+  type BotCheckInConfig,
   type BotConfig,
+  type BotProjectAccess,
   type BotWorkerConfig,
+  isProjectAllowedForBot,
   isProjectWorkspace,
   type PermissionPolicy,
 } from "@heph/protocol"
@@ -13,6 +16,7 @@ import {
   isImeCompositionKey,
   SegmentedControl,
   Select,
+  Switch,
   Textarea,
   useAsyncResource,
 } from "@heph/ui"
@@ -50,6 +54,115 @@ function sameRecord(
   )
 }
 
+function sameSelection(a: string[] = [], b: string[] = []) {
+  return a.length === b.length && a.every((id) => b.includes(id))
+}
+
+function ChoicePills({
+  options,
+  selected,
+  onChange,
+  limit,
+}: {
+  options: { id: string; name: string; description?: string }[]
+  selected: string[]
+  onChange: (ids: string[]) => void
+  limit: number
+}) {
+  return (
+    <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto p-0.5">
+      {options.map(({ id, name, description }) => {
+        const active = selected.includes(id)
+        return (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={active}
+            title={description || name}
+            disabled={!active && selected.length >= limit}
+            className="max-w-full truncate rounded-full px-2 py-1 text-xs text-ink-secondary shadow-hairline hover:bg-subtle aria-pressed:bg-ink-primary aria-pressed:text-surface disabled:opacity-50"
+            onClick={() =>
+              onChange(
+                active
+                  ? selected.filter((item) => item !== id)
+                  : [...selected, id],
+              )
+            }
+          >
+            {name}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function CheckInSchedule({
+  value,
+  onChange,
+}: {
+  value: BotCheckInConfig
+  onChange: (next: BotCheckInConfig) => void
+}) {
+  const { t } = useApp()
+  const { intervalMinutes, quietHours } = value
+  const [savedHours, setSavedHours] = useState(
+    quietHours ?? { start: "22:00", end: "08:00" },
+  )
+  const intervals = new Set([15, 30, 60, 240, 1440, intervalMinutes])
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <Select
+        ariaLabel={t.botCheckInInterval}
+        value={String(intervalMinutes)}
+        options={[...intervals].map((minutes) => ({
+          value: String(minutes),
+          label: t.botIntervalLabel(minutes),
+        }))}
+        onChange={(next) =>
+          onChange({ ...value, intervalMinutes: Number(next) })
+        }
+      />
+      <div className="flex items-center gap-2 text-xs text-ink-secondary">
+        {t.botQuietHours}
+        <Switch
+          size="sm"
+          ariaLabel={t.botQuietHours}
+          checked={!!quietHours}
+          onChange={(enabled) => {
+            if (quietHours) setSavedHours(quietHours)
+            onChange({ ...value, quietHours: enabled ? savedHours : undefined })
+          }}
+        />
+      </div>
+      {quietHours && (
+        <div className="flex items-center gap-2">
+          {(["start", "end"] as const).map((key) => (
+            <Input
+              key={key}
+              type="time"
+              required
+              aria-label={key === "start" ? t.botQuietStart : t.botQuietEnd}
+              value={quietHours[key]}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  quietHours: { ...quietHours, [key]: e.target.value },
+                })
+              }
+            />
+          ))}
+          {quietHours.timezone && (
+            <span className="text-xs text-ink-muted">
+              {quietHours.timezone}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function BotSkillsPicker({
   workspaceId,
   saved,
@@ -76,35 +189,21 @@ function BotSkillsPicker({
   return (
     <fieldset data-testid="bot-skills-picker" className="min-w-0">
       <legend className="mb-1 text-xs text-ink-secondary">{t.botSkills}</legend>
-      <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto p-0.5">
-        {names.size === 0 && (
-          <span className="text-xs text-ink-muted">
-            {skills.status === "loading" ? t.loading : t.noSkillsAvailable}
-          </span>
-        )}
-        {[...names].map((name) => {
-          const active = selected.includes(name)
-          return (
-            <button
-              key={name}
-              type="button"
-              aria-pressed={active}
-              title={descriptions.get(name) || name}
-              disabled={!active && selected.length >= 32}
-              className="max-w-full truncate rounded-full px-2 py-1 text-xs text-ink-secondary shadow-hairline hover:bg-subtle aria-pressed:bg-ink-primary aria-pressed:text-surface disabled:opacity-50"
-              onClick={() =>
-                onChange(
-                  active
-                    ? selected.filter((item) => item !== name)
-                    : [...selected, name],
-                )
-              }
-            >
-              {name}
-            </button>
-          )
-        })}
-      </div>
+      {names.size === 0 && (
+        <span className="text-xs text-ink-muted">
+          {skills.status === "loading" ? t.loading : t.noSkillsAvailable}
+        </span>
+      )}
+      <ChoicePills
+        options={[...names].map((name) => ({
+          id: name,
+          name,
+          description: descriptions.get(name),
+        }))}
+        selected={selected}
+        onChange={onChange}
+        limit={32}
+      />
     </fieldset>
   )
 }
@@ -150,11 +249,38 @@ export function BotEditorDialog({
   const [worker, setWorker] = useState<BotWorkerConfig | undefined>(
     agent?.botConfig?.worker,
   )
-  const projects = useStore(stores.workspace).filter(isProjectWorkspace)
+  const workspaces = useStore(stores.workspace)
+  const projects = workspaces.filter(isProjectWorkspace)
   const [projectId, setProjectId] = useState(
     agent?.botConfig?.defaultWorkspaceId,
   )
-  const defaultWorkspaceId = projects.find((ws) => ws.id === projectId)?.id
+  const [projectAccess, setProjectAccess] = useState<BotProjectAccess>(
+    agent?.botConfig?.projectAccess ?? "all",
+  )
+  const [allowedIds, setAllowedIds] = useState(
+    agent?.botConfig?.allowedWorkspaceIds ?? [],
+  )
+  const [memoryEnabled, setMemoryEnabled] = useState(
+    agent?.botConfig?.memoryEnabled ?? false,
+  )
+  const [savedSchedule] = useState(agent?.botConfig?.checkIns)
+  const [checkIns, setCheckIns] = useState<BotCheckInConfig>(
+    savedSchedule ?? { enabled: false, intervalMinutes: 60 },
+  )
+  const allowedWorkspaceIds =
+    projectAccess === "selected"
+      ? projects.filter((ws) => allowedIds.includes(ws.id)).map((ws) => ws.id)
+      : undefined
+  const access = { codeWork, projectAccess, allowedWorkspaceIds, memoryEnabled }
+  const allowedProjects = projects.filter((ws) =>
+    isProjectAllowedForBot({ kind: "role", botConfig: access }, ws.id),
+  )
+  const defaultWorkspaceId = allowedProjects.find(
+    (ws) => ws.id === projectId,
+  )?.id
+  const botHome = workspaces.find(
+    (ws) => agent && ws.kind === "bot_home" && ws.botAgentId === agent.id,
+  )
   const [skillNames, setSkillNames] = useState(
     agent?.botConfig?.skillNames ?? [],
   )
@@ -181,7 +307,10 @@ export function BotEditorDialog({
   const fields = {
     name: name.trim(),
     botConfig: {
-      codeWork,
+      ...access,
+      checkIns: checkIns.enabled
+        ? checkIns
+        : savedSchedule && { ...savedSchedule, enabled: false },
       defaultWorkspaceId,
       skillNames: skillNames.length ? skillNames : undefined,
       worker: codeWork === "workers" ? worker : undefined,
@@ -213,15 +342,22 @@ export function BotEditorDialog({
     patch.defaultModel = fields.defaultModel
   if (!sameRecord(fields.defaultConfigOptions, initial.defaultConfigOptions))
     patch.defaultConfigOptions = fields.defaultConfigOptions
+  const schedule = fields.botConfig.checkIns
   const savedWorker = initial.botConfig.worker
   const nextWorker = fields.botConfig.worker
   if (
     codeWork !== initial.botConfig.codeWork ||
-    defaultWorkspaceId !== initial.botConfig.defaultWorkspaceId ||
-    skillNames.length !== (initial.botConfig.skillNames?.length ?? 0) ||
-    skillNames.some(
-      (skill) => !initial.botConfig.skillNames?.includes(skill),
+    projectAccess !== initial.botConfig.projectAccess ||
+    memoryEnabled !== initial.botConfig.memoryEnabled ||
+    !sameSelection(
+      allowedWorkspaceIds,
+      initial.botConfig.allowedWorkspaceIds,
     ) ||
+    schedule?.enabled !== savedSchedule?.enabled ||
+    schedule?.intervalMinutes !== savedSchedule?.intervalMinutes ||
+    !sameRecord(schedule?.quietHours, savedSchedule?.quietHours) ||
+    defaultWorkspaceId !== initial.botConfig.defaultWorkspaceId ||
+    !sameSelection(skillNames, initial.botConfig.skillNames) ||
     savedWorker?.providerId !== nextWorker?.providerId ||
     savedWorker?.model !== nextWorker?.model ||
     savedWorker?.permissionPolicy !== nextWorker?.permissionPolicy ||
@@ -357,25 +493,85 @@ export function BotEditorDialog({
             onChange={(e) => setPrompt(e.target.value)}
           />
         </Field>
-        <Field label={t.defaultProject}>
-          <Select
-            ariaLabel={t.defaultProject}
-            testId="bot-default-project-select"
-            variant="field"
-            value={defaultWorkspaceId ?? ""}
-            options={[
-              { value: "", label: t.noDefaultProject },
-              ...projects.map(({ id, name }) => ({ value: id, label: name })),
-            ]}
-            onChange={setProjectId}
-          />
-        </Field>
+        <div data-testid="bot-project-access">
+          <Field label={t.botProjectAccess}>
+            <SegmentedControl<BotProjectAccess>
+              ariaLabel={t.botProjectAccess}
+              value={projectAccess}
+              options={[
+                { value: "all", label: t.allProjects },
+                { value: "selected", label: t.botSelectedProjects },
+                { value: "none", label: t.botNoProjects },
+              ]}
+              onChange={(next) => {
+                setProjectAccess(next)
+                if (next === "none") setProjectId(undefined)
+              }}
+            />
+          </Field>
+        </div>
+        {projectAccess === "selected" && (
+          <div data-testid="bot-allowed-projects">
+            {projects.length === 0 && (
+              <span className="text-xs text-ink-muted">
+                {t.botNoProjectsAvailable}
+              </span>
+            )}
+            <ChoicePills
+              options={projects}
+              selected={allowedWorkspaceIds ?? []}
+              limit={64}
+              onChange={setAllowedIds}
+            />
+          </div>
+        )}
+        {projectAccess !== "none" && (
+          <Field label={t.defaultProject}>
+            <Select
+              ariaLabel={t.defaultProject}
+              testId="bot-default-project-select"
+              variant="field"
+              value={defaultWorkspaceId ?? ""}
+              options={[
+                { value: "", label: t.noDefaultProject },
+                ...allowedProjects.map(({ id, name }) => ({
+                  value: id,
+                  label: name,
+                })),
+              ]}
+              onChange={setProjectId}
+            />
+          </Field>
+        )}
         <BotSkillsPicker
-          workspaceId={defaultWorkspaceId}
+          workspaceId={defaultWorkspaceId ?? botHome?.id}
           saved={initial.botConfig.skillNames}
           selected={skillNames}
           onChange={setSkillNames}
         />
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-ink-secondary">
+          <div className="flex items-center gap-2">
+            {t.botMemoryToggle}
+            <Switch
+              ariaLabel={t.botMemoryToggle}
+              testId="bot-memory-toggle"
+              checked={memoryEnabled}
+              onChange={setMemoryEnabled}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            {t.botCheckInsToggle}
+            <Switch
+              ariaLabel={t.botCheckInsToggle}
+              testId="bot-checkins-toggle"
+              checked={checkIns.enabled}
+              onChange={(enabled) => setCheckIns({ ...checkIns, enabled })}
+            />
+          </div>
+        </div>
+        {checkIns.enabled && (
+          <CheckInSchedule value={checkIns} onChange={setCheckIns} />
+        )}
         <Field label={t.workMode}>
           <SegmentedControl<BotConfig["codeWork"]>
             ariaLabel={t.workMode}

@@ -1,6 +1,8 @@
 import type {
   AgentProfile,
   ArtifactRef,
+  BotCheckInState,
+  BotSuggestion,
   Channel,
   ContextHandoff,
   DaemonEventEnvelope,
@@ -8,6 +10,7 @@ import type {
   DelegatedQuestion,
   DelegatedTask,
   MemberSession,
+  MemoryEntry,
   Message,
   MessageDelivery,
   Thread,
@@ -281,6 +284,9 @@ export interface WorkbenchStores {
   gate: Store<readonly DecisionGate[]>
   worktree: Store<readonly Worktree[]>
   artifact: Store<readonly ArtifactRef[]>
+  memories: Store<readonly MemoryEntry[]>
+  botSuggestions: Store<readonly BotSuggestion[]>
+  botCheckIns: Store<readonly BotCheckInState[]>
   delegatedTask: Store<readonly DelegatedTask[]>
   delegatedQuestion: Store<readonly DelegatedQuestion[]>
   beginHydration(newSocket?: boolean): {
@@ -338,6 +344,9 @@ export function createWorkbenchStores(): WorkbenchStores {
   const messageDeliveries = createStore<readonly MessageDelivery[]>([])
   const activeHolds = createStore<readonly ThreadRuntimeHold[]>([])
   const stopping = createStore<readonly string[]>([])
+  const memories = createStore<readonly MemoryEntry[]>(EMPTY_ENTITIES)
+  const botSuggestions = createStore<readonly BotSuggestion[]>(EMPTY_ENTITIES)
+  const botCheckIns = createStore<readonly BotCheckInState[]>(EMPTY_ENTITIES)
   const delegatedTask = createStore<readonly DelegatedTask[]>(EMPTY_ENTITIES)
   const delegatedQuestion =
     createStore<readonly DelegatedQuestion[]>(EMPTY_ENTITIES)
@@ -479,6 +488,35 @@ export function createWorkbenchStores(): WorkbenchStores {
     }
     const { type, payload } = validated as { type: string; payload: unknown }
     switch (type) {
+      case "memory_entry.upserted": {
+        const { memoryEntry } = payload as { memoryEntry: MemoryEntry }
+        memories.set((prev) => upsertById(prev, memoryEntry))
+        return
+      }
+      case "memory_entry.deleted": {
+        const { id } = payload as { id: string }
+        memories.set((prev) => removeById(prev, id))
+        return
+      }
+      case "bot_suggestion.upserted": {
+        const { botSuggestion } = payload as { botSuggestion: BotSuggestion }
+        botSuggestions.set((prev) =>
+          botSuggestion.status === "open"
+            ? upsertById(prev, botSuggestion)
+            : removeById(prev, botSuggestion.id),
+        )
+        return
+      }
+      case "bot_check_in.updated": {
+        const { botCheckIn } = payload as { botCheckIn: BotCheckInState }
+        botCheckIns.set((prev) => [
+          ...prev.filter(
+            (row) => row.agentProfileId !== botCheckIn.agentProfileId,
+          ),
+          botCheckIn,
+        ])
+        return
+      }
       case "delivery.updated": {
         const { delivery } = payload as { delivery: MessageDelivery }
         messageDeliveries.set((prev) =>
@@ -511,6 +549,14 @@ export function createWorkbenchStores(): WorkbenchStores {
           ),
           workspaceId,
           true,
+        )
+        removeWhere(memories, belongs)
+        botSuggestions.set((items) =>
+          items.map((item) =>
+            item.targetWorkspaceId === workspaceId
+              ? { ...item, targetWorkspaceId: undefined }
+              : item,
+          ),
         )
         removeWhere(channel, belongs)
         removeWhere(agent, belongs)
@@ -553,6 +599,9 @@ export function createWorkbenchStores(): WorkbenchStores {
         // Tombstone carries the full snapshot (events.ts); the id rides
         // along inside it.
         const removed = (payload as { agentProfile: AgentProfile }).agentProfile
+        removeWhere(memories, (row) => row.agentProfileId === removed.id)
+        removeWhere(botSuggestions, (row) => row.agentProfileId === removed.id)
+        removeWhere(botCheckIns, (row) => row.agentProfileId === removed.id)
         agent.set((prev) => removeById(prev, removed.id))
         return
       }
@@ -717,6 +766,9 @@ export function createWorkbenchStores(): WorkbenchStores {
     activeHolds.set(() => [])
     messageDeliveries.set(() => [])
     stopping.set(() => [])
+    memories.set(() => EMPTY_ENTITIES)
+    botSuggestions.set(() => EMPTY_ENTITIES)
+    botCheckIns.set(() => EMPTY_ENTITIES)
     delegatedTask.set(() => EMPTY_ENTITIES)
     delegatedQuestion.set(() => EMPTY_ENTITIES)
   }
@@ -754,6 +806,9 @@ export function createWorkbenchStores(): WorkbenchStores {
     messageDeliveries,
     delegatedTask,
     delegatedQuestion,
+    memories,
+    botSuggestions,
+    botCheckIns,
     beginHydration,
     applyEnvelope,
     resetEphemeral,

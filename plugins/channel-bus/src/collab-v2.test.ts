@@ -9,6 +9,7 @@ import type {
   Thread,
   Turn,
 } from "@heph/protocol"
+import { BotConfigSchema } from "@heph/protocol"
 import { type HephStore, openStore } from "@heph/store"
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest"
 import {
@@ -30,6 +31,7 @@ import {
 } from "./collab-mcp.js"
 import { GateService } from "./gate-service.js"
 import { registerInspectAgent } from "./inspect-agent.js"
+import { registerMemoryTools } from "./memory-tools.js"
 import {
   clampPermissionPolicy,
   PermissionEscalationError,
@@ -664,11 +666,14 @@ describe("collab-mcp", () => {
     })
     const create = (name: string, botConfig?: AgentProfile["botConfig"]) =>
       store.agents.create({ name, providerId: "codex", botConfig })
-    const lead = create("Coordinator", { codeWork: "workers" })
+    const lead = create(
+      "Coordinator",
+      BotConfigSchema.parse({ codeWork: "workers" }),
+    )
     const home = store.agents.openHome(lead.id, tmpDir("heph-collab-home-"))
     const generalist = create("Generalist")
     const specialist = create("Writer", {
-      codeWork: "workers",
+      ...BotConfigSchema.parse({ codeWork: "workers" }),
       defaultWorkspaceId: project.id,
       skillNames: ["proofread", "translate"],
     })
@@ -1551,4 +1556,173 @@ it("inspects self or an active workspace agent with model-dependent safe options
       /unavailable/,
     )
   expect(handler).toHaveBeenCalledTimes(2)
+})
+
+describe("managed memory and suggestions", () => {
+  it("restricts active memories by ownership, access and issued role", async () => {
+    const rig = makeRig()
+    const { runtime, store, leadThread, lead, ctx, engine, workspaceId } = rig
+    registerMemoryTools(ctx, engine)
+    const caller = { threadId: leadThread.id, agentProfileId: lead.id }
+    const invoke = (tool: string, input = {}) =>
+      runtime.invokeTool(tool, caller, input)
+    const memory = { scope: "bot", title: "Updates", body: "Keep them short" }
+    startTurn(store, leadThread, lead)
+    await expect(invoke("memory_save", memory)).rejects.toThrow(/not enabled/)
+    expect(runtime.listTools(caller).instructions).not.toContain("memory_save")
+    store.agents.update(lead.id, {
+      botConfig: {
+        codeWork: "self",
+        memoryEnabled: true,
+        projectAccess: "selected",
+        allowedWorkspaceIds: [workspaceId],
+      },
+    })
+    expect(runtime.listTools(caller).instructions).toContain("memory_save")
+    const blocked = { targetWorkspaceId: rig.otherWorkspaceThread.workspaceId }
+    await expect(invoke("memory_list", blocked)).rejects.toThrow(/access/)
+    await expect(
+      invoke("memory_save", { ...memory, scope: "project", ...blocked }),
+    ).rejects.toThrow(/access/)
+    await expect(
+      invoke("memory_save", { ...memory, body: "token=abcdefghijklmnop" }),
+    ).rejects.toThrow(/secret/)
+    await invoke("memory_save", memory)
+    await invoke("memory_save", { ...memory, scope: "project" })
+    const [entry] = store.memories.list({
+      scope: "bot",
+      agentProfileId: lead.id,
+    })
+    expect(entry).toMatchObject({
+      ...memory,
+      createdBy: "agent",
+      sourceThreadId: leadThread.id,
+    })
+    await expect(invoke("memory_list")).resolves.toMatchObject({
+      _untrustedData: true,
+      memories: [entry, { scope: "project" }],
+    })
+
+    linkDelegatedTask(rig)
+    startTurn(store, rig.subagentThread, rig.worker)
+    const worker = {
+      threadId: rig.subagentThread.id,
+      agentProfileId: rig.worker.id,
+    }
+    await expect(
+      runtime.invokeTool("memory_list", worker, {}),
+    ).resolves.toMatchObject({
+      memories: [{ scope: "project" }],
+    })
+    await expect(
+      runtime.invokeTool("memory_list", worker, blocked),
+    ).rejects.toThrow(/access/)
+    for (const tool of ["memory_save", "memory_forget", "bot_suggest"])
+      await expect(runtime.invokeTool(tool, worker, {})).rejects.toThrow(
+        /not allowed/,
+      )
+    const foreign = store.memories.save({
+      ...memory,
+      scope: "bot",
+      agentProfileId: rig.worker.id,
+      createdBy: "human",
+    })
+    await expect(invoke("memory_forget", { id: foreign.id })).rejects.toThrow(
+      /unavailable/,
+    )
+    await invoke("memory_forget", { id: entry.id })
+    await expect(invoke("memory_save", memory)).rejects.toThrow(/forgotten/i)
+    await expect(
+      invoke("memory_list", { scope: "bot" }),
+    ).resolves.toMatchObject({ memories: [] })
+  })
+
+  it("rejects suggestions from a bare engine Lead", async () => {
+    const { runtime, store, leadThread, lead, ctx, engine } = makeRig()
+    registerMemoryTools(ctx, engine)
+    startTurn(store, leadThread, lead)
+    // Channels reject engine Leads at creation. Exercise the tool guard independently.
+    const get = store.agents.get.bind(store.agents)
+    vi.spyOn(store.agents, "get").mockImplementation((id) =>
+      id === lead.id ? { ...lead, kind: "engine" } : get(id),
+    )
+    await expect(
+      runtime.invokeTool(
+        "bot_suggest",
+        { threadId: leadThread.id, agentProfileId: lead.id },
+        { title: "Docs", why: "Release pending", ask: "Review it" },
+      ),
+    ).rejects.toThrow(/active Bot Lead/)
+    expect(store.botSuggestions.list()).toEqual([])
+  })
+
+  it.each(["ask", "readonly"] as const)(
+    "%s Bot Leads suggest without approval and respect check-in bounds",
+    async (permissionPolicy) => {
+      const { runtime, store, lead, ctx, engine, workspaceId, channel } =
+        makeRig()
+      registerMemoryTools(ctx, engine)
+      store.agents.update(lead.id, {
+        permissionPolicy,
+        botConfig: {
+          codeWork: "self",
+          projectAccess: "none",
+          memoryEnabled: false,
+        },
+      })
+      const thread = store.threads.create({
+        channelId: channel.id,
+        workspaceId,
+        title: "Check-in",
+        origin: { kind: "automation", sourceId: `bot-checkin:${lead.id}` },
+      })
+      const caller = { threadId: thread.id, agentProfileId: lead.id }
+      const turn = startTurn(store, thread, lead)
+      expect(runtime.listTools(caller).tools.map(({ name }) => name)).toEqual([
+        "list_team_agents",
+        "bot_suggest",
+      ])
+      for (const tool of ["delegate_task", "memory_save"])
+        await expect(runtime.invokeTool(tool, caller, {})).rejects.toThrow(
+          /not allowed/,
+        )
+      await expect(
+        runtime.invokeTool("list_team_agents", caller, {}),
+      ).resolves.toMatchObject({ projects: [] })
+      const suggest = (title: string, extra = {}) =>
+        runtime.invokeTool("bot_suggest", caller, {
+          title,
+          why: "Release pending",
+          ask: "Review it",
+          ...extra,
+        })
+      await expect(
+        suggest("foo", { ask: "Bearer abcdefghijklmno" }),
+      ).rejects.toThrow(/secret/)
+      await expect(
+        suggest("foo", { targetWorkspaceId: workspaceId }),
+      ).rejects.toThrow()
+      await expect(
+        suggest("foo", { checkInRunId: "spoofed" }),
+      ).rejects.toThrow()
+      for (const title of ["Docs", "Build", "CI"])
+        await expect(suggest(title)).resolves.toMatchObject({
+          title,
+          checkInRunId: turn.triggerMessageId,
+        })
+      await expect(suggest("Roadmap")).rejects.toThrow(/3/)
+      expect(store.gates.listPending(workspaceId)).toEqual([])
+      const suggestions = store.botSuggestions.list()
+      expect(suggestions).toHaveLength(3)
+      store.botSuggestions.resolve(suggestions[0].id, "dismissed")
+      store.turns.complete({ turnId: turn.id })
+      startTurn(store, thread, lead)
+      await expect(suggest(suggestions[0].title.toLowerCase())).rejects.toThrow(
+        /dismissed/,
+      )
+      await expect(suggest("Roadmap")).resolves.toMatchObject({
+        title: "Roadmap",
+      })
+    },
+  )
 })

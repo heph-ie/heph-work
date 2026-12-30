@@ -194,6 +194,8 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
   const names = async (name: string) =>
     (await discover(identity(name))).tools.map((t) => t.name)
   const reads = [
+    "bot_suggest",
+    "memory_list",
     "todo_list",
     "todo_get",
     "diff_list_annotations",
@@ -208,6 +210,8 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
     "workspace_search_messages",
   ]
   const mutations = [
+    "memory_save",
+    "memory_forget",
     "todo_create",
     "todo_start",
     "todo_add_note",
@@ -227,6 +231,9 @@ test("lead discovers bundled tools and readonly cannot discover or invoke mutati
     /automation_\*|todo_\*/,
   )
   await startTurn("reader")
+  for (const name of ["memory_save", "memory_forget"]) {
+    await expect(invoke(name, {}, "reader")).rejects.toThrow(/not allowed/)
+  }
   expect(await invoke("todo_list", {}, "reader")).toEqual([])
   await expect(
     invoke("todo_create", { title: "Forbidden" }, "reader"),

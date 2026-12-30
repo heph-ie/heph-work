@@ -13,6 +13,7 @@ import {
   type GateOption,
   GateOptionSchema,
   isBotProfile,
+  isProjectAllowedForBot,
   isProjectWorkspace,
   type Message,
   type PermissionPolicy,
@@ -253,6 +254,7 @@ export interface CollabSessionContext {
 }
 
 export interface IssuedTurnRole {
+  targetWorkspaceId?: string
   isSubagent: boolean
   canDelegate: boolean
   handleId?: string
@@ -497,9 +499,20 @@ async function listTeamAgents(
   ctx: CollabSessionContext,
 ): Promise<unknown> {
   requireRole(ctx, "list_team_agents")
+  const caller = deps.store.agents.get(ctx.agentProfileId)
+  const ownerId = deps.store.workspaces.get(ctx.workspaceId)?.botAgentId
+  const owner =
+    ownerId && ownerId !== caller?.id
+      ? deps.store.agents.get(ownerId)
+      : undefined
   const projects = deps.store.workspaces
     .list()
     .filter(isProjectWorkspace)
+    .filter(
+      (ws) =>
+        isProjectAllowedForBot(caller, ws.id) &&
+        isProjectAllowedForBot(owner, ws.id),
+    )
     .map(({ id, name, rootPath }) => ({ id, name, rootPath }))
   const byId = new Map(projects.map((project) => [project.id, project]))
   const agents = deps.store.agents
@@ -985,9 +998,23 @@ function sessionTools(caller: {
   isSubagent: boolean
   canDelegate?: boolean
   detached?: boolean
+  checkIn?: boolean
 }) {
   const tools = toolsForRole(caller.isSubagent, caller.canDelegate)
+  if (caller.checkIn) return tools.filter((tool) => tool === "list_team_agents")
   return caller.detached ? tools.filter((tool) => tool !== "ask_parent") : tools
+}
+
+function isCheckIn(
+  store: HephStore,
+  threadId: string | undefined,
+  agentId: string,
+) {
+  const origin = threadId ? store.threads.get(threadId)?.origin : undefined
+  return (
+    origin?.kind === "automation" &&
+    origin.sourceId === `bot-checkin:${agentId}`
+  )
 }
 
 export function collabPolicy(
@@ -999,15 +1026,17 @@ export function collabPolicy(
     | "agentProfileId"
     | "isSubagent"
     | "permissionPolicy"
-  > & { canDelegate?: boolean; detached?: boolean },
+  > & { canDelegate?: boolean; detached?: boolean; threadId?: string },
   mcpAttached: boolean,
 ) {
-  const core = sessionTools(caller)
+  const checkIn = isCheckIn(deps.store, caller.threadId, caller.agentProfileId)
+  const core = sessionTools({ ...caller, checkIn })
   const plugins = (deps.agentTools?.list() ?? []).filter((spec) =>
-    eligible(spec, caller),
+    eligible(spec, { ...caller, checkIn }),
   )
   const instructions = renderOrchestrationInstructions({
     mcpAttached,
+    checkIn,
     botConfig: deps.store.agents.get(caller.agentProfileId)?.botConfig,
     isBotHome:
       deps.store.workspaces.get(caller.workspaceId)?.kind === "bot_home",
@@ -1129,6 +1158,7 @@ export class CollabMcpRuntime {
       agentProfileId: actor.id,
       isSubagent: isSubagent || detached,
       detached,
+      checkIn: isCheckIn(this.deps.store, thread.id, actor.id),
       canDelegate:
         (issued?.canDelegate ?? true) &&
         (this.deps.engine.canDelegate?.(thread.id) ?? !isSubagent),
@@ -1324,8 +1354,10 @@ function eligible(
   spec: RegisteredAgentTool,
   caller: Pick<AgentToolCallerContext, "isSubagent" | "permissionPolicy"> & {
     detached?: boolean
+    checkIn?: boolean
   },
 ) {
+  if (caller.checkIn && spec.name !== "bot_suggest") return false
   const scope = spec.roleScope ?? "all"
   return (
     (scope === "all" ||

@@ -138,6 +138,48 @@ it("scopes project targets to Bot Home drafts and skips removed projects", async
   expect(sent[1]).not.toHaveProperty("targetWorkspaceId")
 })
 
+it("drops a selected draft target when project access is revoked", async () => {
+  const { stores, sent, type, send } = posts()
+  const project = {
+    id: "project",
+    kind: "project" as const,
+    name: "Demo",
+    rootPath: "/repo",
+    createdAt: runningTurn.createdAt,
+  }
+  act(() =>
+    stores.workspace.set(() => [
+      { ...project, id: "ws", kind: "bot_home", botAgentId: "agent" },
+      project,
+      { ...project, id: "private", name: "Private" },
+    ]),
+  )
+  const access = (projectAccess: "selected" | "none") =>
+    act(() =>
+      stores.agent.set(([agent]) => [
+        {
+          ...agent,
+          kind: "role",
+          botConfig: {
+            codeWork: "self",
+            projectAccess,
+            memoryEnabled: false,
+            allowedWorkspaceIds: [project.id],
+          },
+        },
+      ]),
+    )
+  access("selected")
+  fireEvent.click(screen.getByTestId("composer-project-target"))
+  expect(screen.queryByRole("option", { name: /Private/ })).toBeNull()
+  fireEvent.click(screen.getByRole("option", { name: /Demo/ }))
+  type("Check the build")
+  access("none")
+  expect(screen.queryByTestId("composer-project-target")).toBeNull()
+  await act(async () => send())
+  expect(sent[0]).not.toHaveProperty("targetWorkspaceId")
+})
+
 it("follows a valid Bot default until overridden or cleared in a draft", async () => {
   const { stores, sent, type, send, switchThread } = posts()
   const home = {
@@ -160,7 +202,15 @@ it("follows a valid Bot default until overridden or cleared in a draft", async (
   const setDefault = (defaultWorkspaceId: string) =>
     act(() =>
       stores.agent.set(([agent]) => [
-        { ...agent, botConfig: { codeWork: "self", defaultWorkspaceId } },
+        {
+          ...agent,
+          botConfig: {
+            codeWork: "self",
+            projectAccess: "all",
+            memoryEnabled: false,
+            defaultWorkspaceId,
+          },
+        },
       ]),
     )
   const target = () => screen.getByRole("combobox", { name: en.targetProject })

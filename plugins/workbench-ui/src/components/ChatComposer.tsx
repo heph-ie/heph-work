@@ -1,5 +1,9 @@
 import type { ComposerContextInput } from "@heph/plugin-sdk/client"
-import { isAgentAvailable, isProjectWorkspace } from "@heph/protocol"
+import {
+  isAgentAvailable,
+  isProjectAllowedForBot,
+  isProjectWorkspace,
+} from "@heph/protocol"
 import {
   ArrowUp,
   Eye,
@@ -291,14 +295,15 @@ export function ChatComposer({
   const home = workspaces.find(
     (item) => item.id === workspaceId && item.kind === "bot_home",
   )
+  const homeBot = home && agents.find((agent) => agent.id === home.botAgentId)
   const projects = useMemo(() => {
     if (home && !draftMode && !isSubagent)
-      return workspaces.filter(isProjectWorkspace)
-  }, [workspaces, home, draftMode, isSubagent])
-  const defaultProjectId = home
-    ? agents.find((agent) => agent.id === home.botAgentId)?.botConfig
-        ?.defaultWorkspaceId
-    : undefined
+      return workspaces.filter(
+        (ws) =>
+          isProjectWorkspace(ws) && isProjectAllowedForBot(homeBot, ws.id),
+      )
+  }, [workspaces, home, homeBot, draftMode, isSubagent])
+  const defaultProjectId = homeBot?.botConfig?.defaultWorkspaceId
   // An empty string records an explicit clear for this draft.
   const defaultProject = projects?.find((item) => item.id === defaultProjectId)
   const targetWorkspaceId =
@@ -1481,7 +1486,7 @@ export function ChatComposer({
             </div>
           </div>
         </fieldset>
-        {projects && !note ? (
+        {projects && homeBot?.botConfig?.projectAccess !== "none" && !note ? (
           <div className="px-2.5 pt-1.5">
             <Select
               ariaLabel={t.targetProject}
@@ -1496,7 +1501,11 @@ export function ChatComposer({
               options={[
                 {
                   value: "",
-                  label: defaultProject ? t.noProject : t.allProjects,
+                  label:
+                    defaultProject ||
+                    homeBot?.botConfig?.projectAccess === "selected"
+                      ? t.noProject
+                      : t.allProjects,
                 },
                 ...projects.map(({ id, name, rootPath }) => ({
                   value: id,

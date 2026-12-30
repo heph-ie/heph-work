@@ -2,6 +2,7 @@ import {
   type AgentProfile,
   type Automation,
   engineLabel,
+  isProjectAllowedForBot,
   isProjectWorkspace,
   type WorkTodo,
 } from "@heph/protocol"
@@ -12,6 +13,7 @@ import { useApp, useEndpointGeneration } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { isLive, rosterRows } from "../lib/delegation-roster.js"
 import { accessLevelLabel } from "../lib/permissions.js"
+import { upsertEntity } from "../lib/project-helpers.js"
 import { homeThreadIds, selectThreadActivity } from "../lib/thread-activity.js"
 import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useNow } from "../lib/useNow.js"
@@ -19,14 +21,18 @@ import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import { BotEditorDialog } from "./BotEditorDialog.js"
+import { BotSuggestionsSection } from "./BotSuggestionsSection.js"
 import { RosterRow } from "./DelegationRoster.js"
+import { MemorySection } from "./MemorySection.js"
 import { overviewLink, Section } from "./OverviewSection.js"
 
 function BotSummary({ bot }: { bot: AgentProfile }) {
   const { stores, t } = useApp()
   const project = useStore(stores.workspace).find(
     (ws) =>
-      ws.id === bot.botConfig?.defaultWorkspaceId && isProjectWorkspace(ws),
+      ws.id === bot.botConfig?.defaultWorkspaceId &&
+      isProjectWorkspace(ws) &&
+      isProjectAllowedForBot(bot, ws.id),
   )
   const skills = bot.botConfig?.skillNames
   const [editing, setEditing] = useState(false)
@@ -197,7 +203,7 @@ export function BotOverview({
   bot: AgentProfile
   workspaceId: string
 }) {
-  const { t, stores, navigate } = useApp()
+  const { t, stores, navigate, client } = useApp()
   const activity = useActivityInput()
   const labels = useAgentLabels()
   const trees = useStore(stores.worktree)
@@ -250,6 +256,20 @@ export function BotOverview({
           })}
         </Section>
       )}
+      <BotSuggestionsSection key={bot.id} bot={bot} />
+      <MemorySection
+        key={`memory-${bot.id}`}
+        scope="bot"
+        agentProfileId={bot.id}
+        enabled={bot.botConfig?.memoryEnabled === true}
+        onEnable={async () => {
+          const updated = await client.call<AgentProfile>("agent.update", {
+            agentId: bot.id,
+            botConfig: { ...bot.botConfig, memoryEnabled: true },
+          })
+          stores.agent.set((prev) => upsertEntity(prev, updated))
+        }}
+      />
       {rows.length > 0 && (
         <Section title={t.botRecentWork} count={rows.length}>
           <ul className="@container">

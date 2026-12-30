@@ -8,6 +8,7 @@ import {
   AutomationRunPatchSchema,
   AutomationRunSchema,
   AutomationSchema,
+  BotConfigSchema,
   ChannelSchema,
   ContextHandoffDeliveryStatusSchema,
   ContextHandoffSchema,
@@ -837,20 +838,20 @@ describe("@heph/protocol avatars, templates, persona fields & gate options", () 
     expect(personaConfigHash(cosmeticVariant)).toBe(h0)
 
     expect(
-      personaConfigHash({ ...base, botConfig: { codeWork: "self" } }),
+      personaConfigHash({ ...base, botConfig: BotConfigSchema.parse({}) }),
     ).toBe(h0)
     const coordinator = personaConfigHash({
       ...base,
-      botConfig: { codeWork: "workers" },
+      botConfig: BotConfigSchema.parse({ codeWork: "workers" }),
     })
     expect(coordinator).not.toBe(h0)
     expect(
       personaConfigHash({
         ...base,
-        botConfig: {
+        botConfig: BotConfigSchema.parse({
           codeWork: "workers",
           worker: { providerId: "codex" },
-        },
+        }),
       }),
     ).not.toBe(coordinator)
 

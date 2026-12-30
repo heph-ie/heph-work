@@ -26,6 +26,7 @@ import {
   DaemonEventEnvelopeSchema,
   DecisionGateSchema,
   isProjectWorkspace,
+  MemoryEntrySchema,
   type PluginRuntimeHealth,
   type TurnEventsPage,
   WorkTodoSchema,
@@ -1259,6 +1260,83 @@ async function rpc(
   expect(payload.error).toBeUndefined()
   return payload.result
 }
+
+describe("Bot memory and suggestion RPCs", () => {
+  it("round-trips scoped human memories and rejects forged authors", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId } = createGraph(daemon.store)
+    const bot = daemon.store.agents.create({ name: "Bot", providerId: "codex" })
+    for (const target of [
+      { scope: "bot", agentProfileId: bot.id },
+      { scope: "project", workspaceId },
+    ]) {
+      const input = { ...target, title: "Language", body: "English" }
+      const forged = await rpcCall(daemon, "memory.save", {
+        ...input,
+        createdBy: "agent",
+      })
+      expect(forged.error?.code).toBe(-32602)
+      const entry = MemoryEntrySchema.parse(
+        await rpc(daemon, "memory.save", input),
+      )
+      expect(entry).toMatchObject({ ...input, createdBy: "human" })
+      const key = { id: entry.id }
+      await rpc(daemon, "memory.save", { ...input, ...key, body: "Chinese" })
+      await rpc(daemon, "memory.forget", key)
+      expect(await rpc(daemon, "memory.list", target)).toEqual([])
+      const history = { ...target, includeForgotten: true }
+      expect(await rpc(daemon, "memory.list", history)).toMatchObject([
+        { ...key, status: "forgotten", body: "Chinese" },
+      ])
+      await rpc(daemon, "memory.restore", key)
+      expect(await rpc(daemon, "memory.list", target)).toMatchObject([
+        { ...key, status: "active" },
+      ])
+      await rpc(daemon, "memory.forget", key)
+      await rpc(daemon, "memory.delete", key)
+      expect(await rpc(daemon, "memory.list", history)).toEqual([])
+    }
+  })
+
+  it("keeps suggestions open on failed admission and rejects revoked projects", async () => {
+    const daemon = await startTestDaemon()
+    const { workspaceId } = createGraph(daemon.store)
+    const bot = daemon.store.agents.create({ name: "Bot", providerId: "codex" })
+    const agent = { agentId: bot.id }
+    expect(await rpc(daemon, "bot.checkIn.status", agent)).toMatchObject({
+      agentProfileId: bot.id,
+      lastStatus: "idle",
+    })
+    const item = daemon.store.botSuggestions.create({
+      agentProfileId: bot.id,
+      title: "Check tests",
+      why: "Tests failed",
+      ask: "Investigate failures",
+      targetWorkspaceId: workspaceId,
+    })
+    const key = { suggestionId: item.id }
+    // This daemon has no channel plugin.
+    expect(
+      (await rpcCall(daemon, "bot.suggestions.start", key)).error,
+    ).toBeDefined()
+    expect(await rpc(daemon, "bot.suggestions.list")).toEqual([item])
+    await rpc(daemon, "agent.update", {
+      ...agent,
+      botConfig: { projectAccess: "none" },
+    })
+    expect(
+      (await rpcCall(daemon, "bot.suggestions.start", key)).error?.message,
+    ).toContain("does not have access")
+    expect(await rpc(daemon, "bot.suggestions.dismiss", key)).toMatchObject({
+      id: item.id,
+      status: "dismissed",
+    })
+    expect(await rpc(daemon, "bot.suggestions.list")).toEqual([])
+    expect(
+      await rpc(daemon, "bot.suggestions.list", { includeResolved: true }),
+    ).toMatchObject([{ id: item.id, status: "dismissed" }])
+  })
+})
 
 describe("automation, to-do and usage persistence RPCs", () => {
   it.each(["automations", "todos", "usage"])(
@@ -3013,7 +3091,11 @@ describe("@heph/daemon persona & membership RPCs", () => {
       agentProfiles: expect.arrayContaining([
         expect.objectContaining({
           id: bot.id,
-          botConfig,
+          botConfig: {
+            ...botConfig,
+            projectAccess: "all",
+            memoryEnabled: false,
+          },
           pinnedAt: pinned.pinnedAt,
         }),
       ]),

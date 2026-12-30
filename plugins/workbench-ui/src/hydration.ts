@@ -1,12 +1,15 @@
 import type {
   AgentProfile,
   ArtifactRef,
+  BotCheckInState,
+  BotSuggestion,
   Channel,
   ContextHandoff,
   DecisionGate,
   DelegatedQuestion,
   DelegatedTask,
   MemberSession,
+  MemoryEntry,
   Message,
   MessageDelivery,
   Thread,
@@ -24,6 +27,9 @@ interface Snapshot {
   daemonInstanceId: string
   snapshotSeq: number
   workspaces: Workspace[]
+  memories: MemoryEntry[]
+  botSuggestions: BotSuggestion[]
+  botCheckIns: BotCheckInState[]
   agentProfiles: AgentProfile[]
   channels: Channel[]
   threads: Thread[]
@@ -89,6 +95,11 @@ export async function hydrateStores(
     await hydrateActivity(client, stores, snapshot.threads, current, snapshot)
     if (!current()) return
     stores.workspace.set(() => Object.freeze(snapshot.workspaces))
+    stores.memories.set(() => Object.freeze(snapshot.memories ?? []))
+    stores.botSuggestions.set(() =>
+      Object.freeze(snapshot.botSuggestions ?? []),
+    )
+    stores.botCheckIns.set(() => Object.freeze(snapshot.botCheckIns ?? []))
     stores.agent.set(() => Object.freeze(snapshot.agentProfiles))
     stores.channel.set(() => Object.freeze(snapshot.channels))
     stores.thread.set(() => Object.freeze(snapshot.threads))

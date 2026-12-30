@@ -7,6 +7,7 @@ import type {
   TurnEvent,
   Workspace,
 } from "./entities.js"
+import { type BotSuggestion, MemoryEntrySchema } from "./memory.js"
 
 export const BotOpenHomeInputSchema = z.object({
   agentId: z.string().min(1),
@@ -22,6 +23,42 @@ export interface BotHomeResult {
   channel: Channel
   thread: Thread
   threads: Thread[]
+}
+
+const memoryTarget = MemoryEntrySchema.pick({
+  scope: true,
+  agentProfileId: true,
+  workspaceId: true,
+})
+  .strict()
+  .refine(
+    ({ scope, agentProfileId, workspaceId }) =>
+      scope === "bot"
+        ? !!agentProfileId && !workspaceId
+        : !!workspaceId && !agentProfileId,
+    "Provide exactly one matching Bot or project ID",
+  )
+
+export const MemoryListInputSchema = memoryTarget.safeExtend({
+  includeForgotten: z.boolean().optional(),
+})
+export const MemorySaveInputSchema = memoryTarget.safeExtend({
+  id: MemoryEntrySchema.shape.id.optional(),
+  category: MemoryEntrySchema.shape.category.optional(),
+  title: MemoryEntrySchema.shape.title,
+  body: MemoryEntrySchema.shape.body,
+})
+export const BotSuggestionsListInputSchema = z.strictObject({
+  agentProfileId: z.string().min(1).optional(),
+  includeResolved: z.boolean().optional(),
+})
+export const BotSuggestionActionInputSchema = z.strictObject({
+  suggestionId: z.string().min(1),
+})
+export interface BotSuggestionStartResult {
+  suggestion: BotSuggestion
+  channelId: string
+  threadId: string
 }
 
 /**
