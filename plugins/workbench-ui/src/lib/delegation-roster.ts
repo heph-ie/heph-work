@@ -196,8 +196,14 @@ export function rosterRows(
       endedAt: provider.updatedAt,
     })
   }
+  return rows
+}
+
+export function prioritizeRows(rows: RosterEntry[]) {
   if (rows.length > 3)
-    rows.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))
+    return rows.toSorted(
+      (a, b) => order.indexOf(a.kind) - order.indexOf(b.kind),
+    )
   return rows
 }
 

@@ -8,6 +8,7 @@ import {
   delegatedTaskStatusMeta,
   isLive,
   managedActivity,
+  prioritizeRows,
   resolveSubagentWorktree,
   rosterRows,
 } from "../lib/delegation-roster.js"
@@ -61,12 +62,14 @@ function ParentDrawer(props: SubagentDrawerProps) {
   )
   const rows = useMemo(
     () =>
-      rosterRows(
-        tasks,
-        [],
-        providers.filter((p) => p.parentThreadId === parentThreadId),
-        activity,
-        t,
+      prioritizeRows(
+        rosterRows(
+          tasks,
+          [],
+          providers.filter((p) => p.parentThreadId === parentThreadId),
+          activity,
+          t,
+        ),
       ),
     [tasks, providers, parentThreadId, activity, t],
   )

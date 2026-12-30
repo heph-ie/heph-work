@@ -54,7 +54,7 @@ import { Button } from "../primitives/Button.js"
 import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { type MessageCard, readIndexedGroup } from "../stores.js"
-import { DelegationRoster, useDelegationRoster } from "./DelegationRoster.js"
+import { DelegationRoster, useDelegationRosters } from "./DelegationRoster.js"
 import { HandoffStrip } from "./HandoffStrip.js"
 import {
   CopyMessage,
@@ -1326,38 +1326,32 @@ export function TurnStream({
       ),
     [threadTurns, turnEvents],
   )
-  const roster = useDelegationRoster(threadId, {
-    tasks: delegatedTasks,
-    cards: childCards,
-    providers,
-  })
-  const entries = useMemo(() => {
-    const visible = new Set(
-      roster.visible.flatMap(({ task }) => (task ? [task.id] : [])),
-    )
-    if (!visible.size) return timeline
-    return timeline.filter(
-      ({ message }) =>
-        message?.notice?.kind !== "delegation_started" ||
-        !visible.has(message.notice.taskId),
-    )
-  }, [timeline, roster.visible])
   const { detached, newReplies, jumpToBottom, startIndex, loadEarlier } =
     useStreamScroll({
       contentRef: streamContainerRef,
       daemonId: daemon.endpoint?.url ?? client?.url ?? "local",
       workspaceId: workspaceId ?? "",
       threadId,
-      entries,
+      entries: timeline,
       activityKey: `${eventCount}:${delegatedTasks.length}:${providers.length}`,
     })
-  const visibleEntries = entries.slice(startIndex)
-  const assigned = new Set(
-    [...delegatedTasks, ...providers].map((task) => task.parentTurnId),
+  const { rosters, visibleTasks } = useDelegationRosters(
+    threadId,
+    {
+      tasks: delegatedTasks,
+      cards: childCards,
+      providers,
+    },
+    timeline,
+    startIndex,
   )
-  const rosterIndex = visibleEntries.findLastIndex(
-    (row) => row.kind === "assistant" && row.turn && assigned.has(row.turn.id),
-  )
+  const visibleEntries = timeline
+    .slice(startIndex)
+    .filter(
+      ({ message }) =>
+        message?.notice?.kind !== "delegation_started" ||
+        !visibleTasks.has(message.notice.taskId),
+    )
   function renderEntry(entry: StreamEntry, showIdentity: boolean) {
     switch (entry.kind) {
       case "command": {
@@ -1459,16 +1453,28 @@ export function TurnStream({
     }
   }
 
-  // The roster can move when a new parent turn delegates. Keep its React
-  // identity independent of that turn so manual expansion survives.
-  const rows = visibleEntries.map((entry, i) => {
+  function renderRoster(id?: string) {
+    const roster = rosters.get(id)
+    return (
+      roster && (
+        <div className="mt-1" key={id ? `roster:${id}` : "fallback"}>
+          <DelegationRoster
+            roster={roster}
+            workspaceId={workspaceId}
+            channelId={channelId}
+          />
+        </div>
+      )
+    )
+  }
+  const rows = visibleEntries.flatMap((entry, i) => {
     const previous = visibleEntries[i - 1]?.block ?? null
     const sameSpeaker =
       previous?.kind === "prose" &&
       entry.block.kind === "prose" &&
       previous.speaker === entry.block.speaker &&
       !(entry.kind === "assistant" && entry.source)
-    return (
+    return [
       <div
         key={entry.id}
         data-entry-key={entry.id}
@@ -1476,21 +1482,10 @@ export function TurnStream({
         style={{ marginTop: streamSpacing(previous, entry.block) }}
       >
         {renderEntry(entry, !sameSpeaker)}
-      </div>
-    )
-  })
-  if (roster.rows.length)
-    rows.splice(
-      rosterIndex < 0 ? rows.length : rosterIndex + 1,
-      0,
-      <div className="mt-1" key={`roster:${threadId}`}>
-        <DelegationRoster
-          roster={roster}
-          workspaceId={workspaceId}
-          channelId={channelId}
-        />
       </div>,
-    )
+      entry.kind === "assistant" && entry.turn && renderRoster(entry.turn.id),
+    ]
+  })
 
   return (
     <div className={compact ? "" : "w-full px-8"}>
@@ -1549,7 +1544,11 @@ export function TurnStream({
             {t.loadEarlier}
           </button>
         )}
+        {Array.from(rosters.values()).map(
+          (roster) => roster.hidden && renderRoster(roster.parentTurnId),
+        )}
         {rows}
+        {renderRoster()}
         <ArtifactDiffChips
           chips={threadCheckpoints}
           worktreePath={worktreePath}

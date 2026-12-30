@@ -397,7 +397,87 @@ it("labels bare engines from the system delegation notice even after detachment"
   expect(stores.agent.getSnapshot().map((a) => a.id)).toEqual(["Ada", "Bo"])
 })
 
-it("shows a single mixed roster, hides only its exact started notice and keeps a reply triggered by that notice", () => {
+function stack(parentTurnId?: string) {
+  const matches = screen
+    .getAllByTestId("delegated-task-stack")
+    .filter((element) => element.dataset.parentTurnId === parentTurnId)
+  expect(matches).toHaveLength(1)
+  return matches[0]
+}
+
+function laterTurn(sequence: number): Turn {
+  return {
+    ...turn,
+    id: "later",
+    triggerSequence: sequence,
+    triggerMessageId: `m${sequence}`,
+  }
+}
+
+it("places each pair of delegated tasks directly below its own reply", () => {
+  const { stores, show } = setup()
+  stores.message.set(() => [
+    message(1, "human", "First"),
+    message(2, "Ada", "First reply"),
+    started(3, "a"),
+    message(4, "human", "Second"),
+    message(5, "Ada", "Second reply"),
+    started(6, "c"),
+  ])
+  stores.turn.set(() => [turn, laterTurn(4)])
+  stores.delegatedTask.set(() => [
+    { ...task("a"), status: "completed" },
+    { ...task("b"), status: "completed" },
+    { ...task("c"), parentTurnId: "later" },
+    { ...task("d"), parentTurnId: "later" },
+  ])
+  show()
+  expect(screen.getAllByTestId("delegated-task-stack")).toHaveLength(2)
+  for (const [id, a, b] of [
+    ["turn", "a", "b"],
+    ["later", "c", "d"],
+  ]) {
+    const roster = stack(id)
+    const entry = screen.getByTestId(`turn-${id}`).closest("[data-entry-key]")
+    expect(entry?.nextElementSibling?.contains(roster)).toBe(true)
+    expect(within(roster).getAllByRole("listitem")).toHaveLength(2)
+    expect(within(roster).getByTestId(`delegated-task-row-${a}`)).toBeTruthy()
+    expect(within(roster).getByTestId(`delegated-task-row-${b}`)).toBeTruthy()
+  }
+  expect(screen.queryByText(/Started [ac]/)).toBeNull()
+})
+
+it("surfaces only live work from hidden turns until earlier history loads", () => {
+  const { stores, show } = setup()
+  stores.message.set(() => [
+    ...Array.from({ length: 100 }, (_, i) =>
+      message(i + 1, i % 2 ? "Ada" : "human", `Entry ${i + 1}`),
+    ),
+    started(101, "old"),
+    started(102, "live"),
+  ])
+  stores.turn.set(() => [turn, laterTurn(99)])
+  stores.delegatedTask.set(() => [
+    { ...task("old"), status: "completed" },
+    task("live"),
+    { ...task("new"), parentTurnId: "later" },
+  ])
+  show()
+  expect(screen.queryByTestId("turn-turn")).toBeNull()
+  expect(screen.queryByText("Review old")).toBeNull()
+  expect(screen.getByText(/Started old/)).toBeTruthy()
+  expect(screen.getByText("Review live")).toBeTruthy()
+  expect(screen.queryByText(/Started live/)).toBeNull()
+  expect(within(stack("later")).getAllByRole("listitem")).toHaveLength(1)
+  expect(within(stack("later")).getByText("Review new")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier" }))
+  expect(within(stack(turn.id)).getByText("Review old")).toBeTruthy()
+  expect(within(stack(turn.id)).getByText("Review live")).toBeTruthy()
+  expect(screen.queryByText(/Started old/)).toBeNull()
+  expect(screen.getAllByTestId("delegated-task-stack")).toHaveLength(2)
+})
+
+it("keeps providers with their parent, separates orphan work and preserves replies triggered by hidden notices", () => {
   const { stores, show } = setup()
   const managed = task("test")
   stores.thread.set((prev) => [
@@ -419,7 +499,12 @@ it("shows a single mixed roster, hides only its exact started notice and keeps a
       createdAt,
     },
   ])
-  stores.delegatedTask.set(() => [managed])
+  stores.delegatedTask.set(() => [
+    managed,
+    { ...task("next"), parentTurnId: "after" },
+    { ...task("missing"), parentTurnId: "absent" },
+    { ...task("unscoped"), parentTurnId: undefined },
+  ])
   stores.message.set(() => [
     message(1, "human", "Run tests"),
     message(2, "Ada", "Delegating"),
@@ -481,10 +566,14 @@ it("shows a single mixed roster, hides only its exact started notice and keeps a
     },
   ])
   show()
-  const roster = screen.getByTestId("delegated-task-stack")
-  expect(within(roster).getAllByRole("listitem")).toHaveLength(3)
+  const roster = stack(turn.id)
+  expect(within(roster).getAllByRole("listitem")).toHaveLength(2)
+  expect(within(stack("after")).getByText("Review next")).toBeTruthy()
+  const fallback = within(stack())
+  expect(fallback.getByText("Review missing")).toBeTruthy()
+  expect(fallback.getByText("Review unscoped")).toBeTruthy()
   expect(within(roster).getByText("Review test")).toBeTruthy()
-  expect(within(roster).getByText("Existing checkout")).toBeTruthy()
+  expect(fallback.getByText("Existing checkout")).toBeTruthy()
   expect(within(roster).getByText("Native search")).toBeTruthy()
   expect(screen.queryByTestId("tool-trace-turn")).toBeNull()
   expect(document.querySelector('[data-entry-key="m3"]')).toBeNull()
@@ -529,7 +618,7 @@ it("collapses the parent roster on returning from a detached child", () => {
   ).toHaveLength(4)
 })
 
-it("preserves explicit roster expansion as work moves to the newest parent turn and restores hidden notices on collapse", () => {
+it("preserves independent expansion across new turns and restores hidden notices on collapse", () => {
   const { stores, client } = setup()
   const tasks = ["a", "b", "c", "d"].map(task)
   stores.delegatedTask.set(() => tasks)
@@ -563,16 +652,19 @@ it("preserves explicit roster expansion as work moves to the newest parent turn 
   fireEvent.click(screen.getByRole("button", { name: "Show all 4" }))
   expect(screen.queryByText(/Started d/)).toBeNull()
   act(() => {
-    stores.turn.set((previous) => [
-      ...previous,
-      { ...turn, id: "later", triggerMessageId: "m6", triggerSequence: 6 },
-    ])
+    stores.turn.set((previous) => [...previous, laterTurn(6)])
     stores.delegatedTask.set((previous) => [
       ...previous,
-      { ...task("e"), parentTurnId: "later" },
+      ...["e", "f", "g", "h"].map((id) => ({
+        ...task(id),
+        parentTurnId: "later",
+      })),
     ])
   })
-  const header = screen.getByTestId("delegation-roster-summary")
+  const header = within(stack(turn.id)).getByTestId("delegation-roster-summary")
+  const later = within(stack("later")).getByTestId("delegation-roster-summary")
+  expect(later.getAttribute("aria-expanded")).toBe("false")
+  fireEvent.click(later)
   expect(header.getAttribute("aria-expanded")).toBe("true")
   expect(screen.queryByText(/Started d/)).toBeNull()
   act(() =>
@@ -580,10 +672,10 @@ it("preserves explicit roster expansion as work moves to the newest parent turn 
       previous.map((task) => ({ ...task, status: "completed" })),
     ),
   )
-  expect(
-    within(screen.getByTestId("delegated-task-stack")).getAllByRole("listitem"),
-  ).toHaveLength(5)
+  expect(within(stack(turn.id)).getAllByRole("listitem")).toHaveLength(4)
   fireEvent.click(header)
+  expect(later.getAttribute("aria-expanded")).toBe("true")
+  expect(within(stack("later")).getAllByRole("listitem")).toHaveLength(4)
   expect(screen.getByText(/Started d/)).toBeTruthy()
   expect(screen.getByText(/Started a/)).toBeTruthy()
   expect(duplicates).toEqual([])

@@ -105,6 +105,8 @@ async function threadTurns(
 interface DelegatedTaskRow {
   id: string
   parentThreadId: string
+  parentTurnId?: string
+  title: string
   childThreadId: string
   targetAgentProfileId: string
   status: string
@@ -117,6 +119,27 @@ async function listDelegations(): Promise<DelegatedTaskRow[]> {
   return await rpcCall(daemon.url, "delegation.list", {
     parentThreadId: seed.channel.threadId,
   })
+}
+
+// Each fixture turn delegates at most two tasks, even when the thread has five.
+async function expectTurnRosters(tasks: DelegatedTaskRow[]) {
+  const turns = new Set(tasks.map((task) => task.parentTurnId))
+  await expect(page.getByTestId("delegated-task-stack")).toHaveCount(turns.size)
+  await expect(page.getByTestId("delegation-roster-summary")).toHaveCount(0)
+  for (const turn of turns) {
+    if (!turn) throw new Error("Expected a parent turn for each delegation")
+    const stack = page.locator(
+      `[data-testid="delegated-task-stack"][data-parent-turn-id="${turn}"]`,
+    )
+    const group = tasks.filter((task) => task.parentTurnId === turn)
+    await expect(stack.getByTestId(/^delegated-task-row-/)).toHaveCount(
+      group.length,
+    )
+    for (const task of group)
+      await expect(
+        stack.getByTestId(`delegated-task-row-${task.id}`),
+      ).toBeVisible()
+  }
 }
 
 async function openRootChannelThread(): Promise<void> {
@@ -411,10 +434,7 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
   )
 
   // Open the interactive SubagentDrawer, inspect child reply, steer directly.
-  const rosterSummary = page.getByTestId("delegation-roster-summary")
-  await expect(rosterSummary).toHaveAttribute("aria-expanded", "false")
-  await rosterSummary.click()
-  await expect(rosterSummary).toHaveAttribute("aria-expanded", "true")
+  await expectTurnRosters(await listDelegations())
   await page.getByTestId(`delegated-task-open-${codexTask.taskId}`).click()
   const drawer = page.getByTestId("subagent-drawer")
   await expect(drawer).toBeVisible()
@@ -516,7 +536,7 @@ test("Channel: delegated writers isolate worktrees, stay hidden in sidebar, bubb
     30_000,
     "runner child completed",
   )
-  await expect(rosterSummary).toHaveAttribute("aria-expanded", "true")
+  await expectTurnRosters(await listDelegations())
   await rpcCall(daemon.url, "channels.stopThread", {
     threadId: seed.channel.threadId,
   })
@@ -681,15 +701,22 @@ test("Reload: delegated tasks, turns, and terminal drawer survive reload", async
   await expect(page.getByTestId("sidebar-settings-button")).toBeVisible()
   await openRootChannelThread()
 
-  const rows = page.locator('[data-testid^="delegated-task-row-"]')
-  const summary = page.getByTestId("delegation-roster-summary")
-  await expect(summary).toHaveAttribute("aria-expanded", "false")
-  await expect(summary).toContainText(`${before.length} concurrent subagents`)
-  await expect(rows).toHaveCount(0)
-  await summary.click()
-  await expect(rows).toHaveCount(before.length)
-  for (const { id } of before)
-    await expect(page.getByTestId(`delegated-task-row-${id}`)).toBeVisible()
+  await expectTurnRosters(before)
+
+  // Opening rows from different turns switches tabs in the same inspector.
+  const drawer = page.getByTestId("subagent-drawer")
+  const tabs = drawer.getByTestId("subagent-tab-item")
+  for (const title of ["Slow Runner Audit", "Cancellable Slow Child"]) {
+    const task = before.find((row) => row.title === title)
+    if (!task) throw new Error(`Expected task ${title}`)
+    await page.getByTestId(`delegated-task-open-${task.id}`).click()
+    await expect(tabs.filter({ hasText: title })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    )
+  }
+  await expect(tabs).toHaveCount(2)
+  await page.getByTestId("inspector-close").click()
 
   // Bottom terminal drawer attaches cleanly to daemon-owned PTY on the parent thread.
   await page.getByTestId("inspector-terminal-button").click()
@@ -740,12 +767,7 @@ test("Detach promotes the selected child in the sidebar and removes it from the 
     .poll(async () => (await listDelegations()).map((t) => t.id))
     .toEqual(tasks.filter((t) => t.id !== child.id).map((t) => t.id))
   await openRootChannelThread()
-  const summary = page.getByTestId("delegation-roster-summary")
-  await expect(summary).toHaveAttribute("aria-expanded", "false")
-  await summary.click()
-  await expect(
-    page.locator('[data-testid^="delegated-task-row-"]'),
-  ).toHaveCount(tasks.length - 1)
+  await expectTurnRosters(tasks.filter((task) => task.id !== child.id))
   await expect(page.getByTestId(`delegated-task-row-${child.id}`)).toHaveCount(
     0,
   )

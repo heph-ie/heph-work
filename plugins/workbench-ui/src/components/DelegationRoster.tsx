@@ -15,12 +15,14 @@ import {
   isLive,
   latestStep,
   oneLine,
+  prioritizeRows,
   type RosterEntry,
   resolveSubagentWorktree,
   rosterRows,
   rosterSummary,
 } from "../lib/delegation-roster.js"
 import { formatDurationMs } from "../lib/format.js"
+import type { StreamEntry } from "../lib/stream-entries.js"
 import { isDelegatedTaskActive } from "../lib/thread-activity.js"
 import { type AgentLabel, useAgentLabels } from "../lib/useAgentLabels.js"
 import { useDetachSubagent } from "../lib/useDetachSubagent.js"
@@ -42,37 +44,79 @@ export interface RosterInput {
 
 // The timeline and the list must agree on visible assignments in the same
 // render, including immediately after expansion or a priority change.
-export function useDelegationRoster(
+type GroupKey = string | undefined
+
+export function useDelegationRosters(
   threadId: string,
   { tasks = empty, cards = empty, providers = empty }: RosterInput,
+  timeline: readonly StreamEntry[],
+  startIndex: number,
 ) {
   const { t } = useApp()
   const input = useActivityInput()
-  // TurnStream stays mounted across navigation. Expansion belongs to one
-  // visit, even when a detached child leads back to the same parent.
   const visit = useMemo(() => Symbol(threadId), [threadId])
-  const [expandedVisit, setExpandedVisit] = useState<symbol>()
-  const expanded = expandedVisit === visit
+  const [state, setState] = useState({ visit, keys: new Set<GroupKey>() })
   const rows = useMemo(
     () => rosterRows(tasks, cards, providers, input, t),
     [tasks, cards, providers, input, t],
   )
-  const grouped = rows.length > 3
-  const visible = useMemo(
-    () =>
-      grouped && !expanded ? rows.slice(0, rows.some(isLive) ? 3 : 0) : rows,
-    [grouped, expanded, rows],
-  )
-  const toggle = () => setExpandedVisit(expanded ? undefined : visit)
-  return { rows, visible, grouped, expanded, toggle }
+  return useMemo(() => {
+    const turns = new Map<string, number>()
+    timeline.forEach((entry, i) => {
+      if (entry.kind === "assistant" && entry.turn) turns.set(entry.turn.id, i)
+    })
+    const groups = Map.groupBy(rows, ({ task, provider }) => {
+      const id = task?.parentTurnId ?? provider?.parentTurnId
+      return id && turns.has(id) ? id : undefined
+    })
+    const visibleTasks = new Set<string>()
+    const rosters = new Map<GroupKey, Roster>()
+    for (const [id, group] of groups) {
+      const hidden = (turns.get(id ?? "") ?? startIndex) < startIndex
+      const rows = prioritizeRows(hidden ? group.filter(isLive) : group)
+      if (!rows.length) continue
+      // Keep live work above the window until its parent is loaded.
+      const grouped = !hidden && rows.length > 3
+      const expanded = state.visit === visit && state.keys.has(id)
+      const visible =
+        grouped && !expanded ? rows.slice(0, rows.some(isLive) ? 3 : 0) : rows
+      for (const { task } of visible) if (task) visibleTasks.add(task.id)
+      const toggle = () =>
+        setState((previous) => {
+          const keys = new Set(previous.visit === visit ? previous.keys : [])
+          if (!keys.delete(id)) keys.add(id)
+          return { visit, keys }
+        })
+      rosters.set(id, {
+        parentTurnId: id,
+        hidden,
+        rows,
+        visible,
+        grouped,
+        expanded,
+        toggle,
+      })
+    }
+    return { rosters, visibleTasks }
+  }, [rows, timeline, startIndex, state, visit])
+}
+
+interface Roster {
+  parentTurnId?: string
+  hidden: boolean
+  rows: RosterEntry[]
+  visible: RosterEntry[]
+  grouped: boolean
+  expanded: boolean
+  toggle: () => void
 }
 
 export function DelegationRoster({
-  roster: { rows, visible, grouped, expanded, toggle },
+  roster: { parentTurnId, rows, visible, grouped, expanded, toggle },
   channelId,
   workspaceId,
 }: {
-  roster: ReturnType<typeof useDelegationRoster>
+  roster: Roster
   channelId?: string
   workspaceId?: string
 }) {
@@ -85,6 +129,7 @@ export function DelegationRoster({
     <div
       className="@container my-1 min-w-0 overflow-hidden rounded-[10px] bg-surface shadow-hairline"
       data-testid="delegated-task-stack"
+      data-parent-turn-id={parentTurnId}
     >
       {grouped && (
         <button

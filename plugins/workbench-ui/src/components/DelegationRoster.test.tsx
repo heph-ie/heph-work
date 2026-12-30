@@ -24,7 +24,7 @@ import { createWorkbenchStores } from "../stores.js"
 import {
   DelegationRoster,
   type RosterInput,
-  useDelegationRoster,
+  useDelegationRosters,
 } from "./DelegationRoster.js"
 
 afterEach(() => {
@@ -88,7 +88,9 @@ function Probe() {
   )
 }
 function Roster(input: RosterInput) {
-  const roster = useDelegationRoster(parentThreadId, input)
+  const { rosters } = useDelegationRosters(parentThreadId, input, [], 0)
+  const roster = rosters.get(undefined)
+  if (!roster) return null
   return (
     <DelegationRoster
       roster={roster}
