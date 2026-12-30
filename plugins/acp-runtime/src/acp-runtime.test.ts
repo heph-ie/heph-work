@@ -174,6 +174,172 @@ afterEach(async () => {
 })
 
 describe("@core/acp-runtime", () => {
+  it("tracks advertised commands and provider compaction lifecycles across turns", async () => {
+    const rig = await buildRig()
+    const script = path.join(rig.cwd, "compaction.mjs")
+    writeFileSync(
+      script,
+      `
+      import { createInterface } from "node:readline"
+      const sessionId = "live"
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }))
+      const notify = update => send({ method: "session/update", params: { sessionId, update } })
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { method, params, id } = JSON.parse(line)
+        if (method === "initialize") {
+          if (!params.clientCapabilities.session?.compaction) process.exit(1)
+          send({ id, result: { protocolVersion: 1, agentCapabilities: {} } })
+        } else if (method === "session/new") {
+          notify({ sessionUpdate: "available_commands_update", availableCommands: [
+            { name: "compact", description: "Compact history", input: { hint: "<scope>" } },
+          ] })
+          send({ id, result: { sessionId } })
+        } else if (method === "session/prompt") {
+          const text = params.prompt[0].text
+          const updates = text.startsWith("/compact")
+            ? [{ sessionUpdate: "usage_update", used: 11400, size: 100000 }]
+            : JSON.parse(text)
+          updates.forEach(notify)
+          send({ id, result: { stopReason: "end_turn" } })
+        } else if (id !== undefined) send({ id, result: {} })
+      }
+    `,
+    )
+    const svc = makeService(
+      rig,
+      {
+        mock: { command: process.execPath, args: [script] },
+      },
+      { idleTimeoutMs: 10_000 },
+    )
+    const scope = { threadId: rig.threadId, agentProfileId: rig.agentProfileId }
+    const handle = await svc.openSession({
+      ...scope,
+      providerId: "mock",
+      cwd: rig.cwd,
+      permissionPolicy: "ask",
+      store: rig.store,
+    })
+    expect(handle.availableCommands).toEqual([
+      { name: "compact", description: "Compact history", inputHint: "<scope>" },
+    ])
+    expect((await svc.getSessionMeta(scope))?.availableCommands).toEqual(
+      handle.availableCommands,
+    )
+    const prompt = (updates: unknown[] | string) =>
+      svc.sendPrompt(handle.handleId, {
+        blocks: [
+          {
+            type: "text",
+            text:
+              typeof updates === "string" ? updates : JSON.stringify(updates),
+          },
+        ],
+      })
+    const usage = (used: number) => ({
+      sessionUpdate: "usage_update",
+      used,
+      size: 100000,
+    })
+    expect((await prompt([usage(42100)])).compaction).toBeUndefined()
+    expect(await prompt("/compact keep tests")).toMatchObject({
+      text: "",
+      stopReason: "end_turn",
+      compaction: {
+        compacted: true,
+        trigger: "manual",
+        beforeTokens: 42100,
+        afterTokens: 11400,
+      },
+    })
+    const standard = {
+      sessionUpdate: "compaction_update",
+      compactionId: "first",
+    }
+    const chunk = (text: string) => ({
+      sessionUpdate: "compaction_summary_chunk",
+      compactionId: "first",
+      content: { type: "text", text },
+    })
+    const result = await prompt([
+      usage(45000),
+      { ...standard, status: "in_progress" },
+      chunk("Saved "),
+      chunk("context"),
+      { ...standard, status: "completed" },
+      usage(8000),
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "answer" },
+      },
+    ])
+    expect(result).toMatchObject({
+      text: "answer",
+      compaction: {
+        compacted: true,
+        trigger: "auto",
+        summary: "Saved context",
+        beforeTokens: 45000,
+        afterTokens: 8000,
+      },
+    })
+    const replacement = await prompt([
+      chunk("draft"),
+      {
+        ...standard,
+        status: "completed",
+        summary: [{ type: "text", text: "final" }],
+      },
+    ])
+    expect(replacement.compaction).toEqual({
+      compacted: true,
+      trigger: "auto",
+      summary: "final",
+      beforeTokens: 8000,
+    })
+    const openCode = (status: string) => ({
+      sessionUpdate: "session_info_update",
+      _meta: {
+        "opencode/compaction": { messageId: "msg", status, reason: "auto" },
+      },
+    })
+    const legacy = await prompt([
+      openCode("started"),
+      openCode("completed"),
+      usage(0),
+    ])
+    expect(legacy.compaction).toEqual({
+      compacted: true,
+      trigger: "auto",
+      beforeTokens: 8000,
+      afterTokens: 0,
+    })
+    const completedOnly = await prompt([
+      usage(20000),
+      openCode("completed"),
+      usage(1000),
+    ])
+    expect(completedOnly.compaction).toMatchObject({
+      beforeTokens: 20000,
+      afterTokens: 1000,
+    })
+    expect((await prompt([openCode("failed")])).compaction?.compacted).toBe(
+      false,
+    )
+    expect(
+      (await prompt([chunk("partial"), { ...standard, status: "cancelled" }]))
+        .compaction?.compacted,
+    ).toBe(false)
+    expect(
+      (
+        await prompt([
+          { sessionUpdate: "available_commands_update", availableCommands: [] },
+        ])
+      ).compaction,
+    ).toBeUndefined()
+    expect(handle.availableCommands).toEqual([])
+  })
+
   it.each([
     ["config", "low"],
     ["legacy", "high"],

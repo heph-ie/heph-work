@@ -5431,6 +5431,16 @@ describe("Wave 1 & 2 polish and interactive features", () => {
     const stores = createWorkbenchStores()
     seedStores(stores, { channelKind: "channel" })
     const client = mockClient()
+    const listeners = new Set<
+      Parameters<DaemonRpcClient["subscribeEvents"]>[0]
+    >()
+    client.subscribeEvents = (listener) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    }
+    let advertised = false
     client.call.mockImplementation(async (method: string) => {
       if (method === "acp.getSessionMeta") {
         return {
@@ -5448,10 +5458,16 @@ describe("Wave 1 & 2 polish and interactive features", () => {
               { id: "code", name: "Code" },
             ],
           },
-          availableCommands: [
-            { name: "review", description: "Review diff" },
-            { name: "plan", description: "Plan work" },
-          ],
+          availableCommands: advertised
+            ? [
+                {
+                  name: "/review",
+                  description: "Review diff",
+                  inputHint: "<path>",
+                },
+                { name: "plan", description: "Plan work" },
+              ]
+            : [],
         }
       }
       if (method === "workspace.listFiles") {
@@ -5531,7 +5547,23 @@ describe("Wave 1 & 2 polish and interactive features", () => {
 
     // Slash command autocomplete populates from availableCommands.
     fireEvent.change(editor, { target: { value: "/re" } })
-    expect(screen.getByTestId("slash-menu").textContent).toContain("/review")
+    expect(screen.queryByText("/review")).toBeNull()
+    advertised = true
+    await act(async () => {
+      for (const listener of listeners)
+        listener({
+          id: "commands",
+          seq: 1,
+          workspaceId: "ws_1",
+          createdAt: NOW,
+          type: "acp.commands_changed",
+          payload: { threadId: "th_1", agentProfileId: "ag_1" },
+        })
+    })
+    const menu = await screen.findByTestId("slash-menu")
+    expect(menu.textContent).toContain("/review")
+    expect(menu.textContent).toContain("Review diff")
+    expect(menu.textContent).toContain("<path>")
     fireEvent.click(screen.getByRole("option", { name: /\/review/ }))
     expect(editor.value).toBe("/review ")
   })

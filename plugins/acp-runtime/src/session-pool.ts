@@ -552,7 +552,21 @@ export class SessionPool {
         server.env.push({ name, value })
     }
     const target: { current?: AcpSessionConnection } = {}
-    const app = createAcpApp(target)
+    // Commands may arrive while idle or even before session/new resolves.
+    // Observe them here so a first slash command need not wait for a prompt.
+    let pendingCommands:
+      | { sessionId: string; update: Record<string, unknown> }
+      | undefined
+    const app = createAcpApp(target).onNotification(
+      "session/update",
+      ({ params }) => {
+        const { sessionId, update } = params
+        if (update.sessionUpdate !== "available_commands_update") return
+        if (!target.current) pendingCommands = { sessionId, update }
+        else if (target.current.acpSessionId === sessionId)
+          target.current.mapUpdate(update)
+      },
+    )
     const { child, connection } = spawnAcpConnection(app, preset, opts.cwd)
     const abort = () => void closeAcpTransport(child, connection)
     signal.addEventListener("abort", abort, { once: true })
@@ -563,6 +577,7 @@ export class SessionPool {
       const init = await agent.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: {
+          session: { compaction: {} },
           // hostToolsPolicy: only offer host-side fs/terminal execution
           // when the profile opts in; otherwise the CLI keeps its own
           // sandboxed tools (Red Line #5).
@@ -693,6 +708,20 @@ export class SessionPool {
         opts.threadId && opts.agentProfileId
           ? threadAgentKey(opts.threadId, opts.agentProfileId)
           : undefined
+      let lastCommands = "[]"
+      const publishCommands = (meta: AcpSessionMeta) => {
+        const { threadId, agentProfileId } = opts
+        if (!threadId || !agentProfileId || !this.entries.has(handleId)) return
+        const commands = JSON.stringify(meta.availableCommands)
+        if (commands === lastCommands || !this.store.threads.get(threadId))
+          return
+        lastCommands = commands
+        this.store.orchestrator.dispatch({
+          type: "acp.commands_changed",
+          threadId,
+          agentProfileId,
+        })
+      }
       const onMetaChange = (meta: AcpSessionMeta) => {
         if (this.state !== "open") return
         if (key) {
@@ -700,6 +729,7 @@ export class SessionPool {
             scope,
             meta: cloneSessionMeta(meta),
           })
+          publishCommands(meta)
         }
       }
       const conn = new AcpSessionConnection(
@@ -733,7 +763,10 @@ export class SessionPool {
         }
       }
       target.current = conn
-      onMetaChange(conn.sessionMeta)
+      if (pendingCommands?.sessionId === session.sessionId)
+        conn.mapUpdate(pendingCommands.update)
+      else onMetaChange(conn.sessionMeta)
+      pendingCommands = undefined
       let userOverrodeMode = false
       if (key) {
         const prefs = this.preferredConfigByThreadAgent.get(key)
@@ -787,6 +820,14 @@ export class SessionPool {
         handleId,
         providerId: opts.providerId,
         acpSessionId: session.sessionId,
+        get availableCommands() {
+          // Discovery metadata may populate the menu, but only a live
+          // advertisement authorizes bypassing the normal prompt wrappers.
+          const commands = conn.sessionMeta.availableCommands
+          return commands === cachedMeta?.availableCommands
+            ? []
+            : commands.map((command) => ({ ...command }))
+        },
         workspaceId: opts.workspaceId,
         threadId: opts.threadId,
         permissionPolicy: opts.permissionPolicy,
@@ -812,6 +853,7 @@ export class SessionPool {
       conn.registerLive()
       this.observeHold(conn)
       this.entries.set(handleId, entry)
+      publishCommands(conn.sessionMeta)
       if (opts.threadId !== undefined && opts.agentProfileId !== undefined) {
         for (const [otherId, other] of this.entries) {
           if (

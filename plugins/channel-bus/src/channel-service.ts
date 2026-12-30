@@ -1,4 +1,5 @@
 import type {
+  AcpAvailableCommand,
   AcpSessionHandle,
   OpenSessionOptions,
   PromptResult,
@@ -310,6 +311,39 @@ export function parseMentionTargets(
   return extractMentions(body, new Set(byName.keys()))
     .map((name) => byName.get(name))
     .filter((agent): agent is AgentProfile => agent !== undefined)
+}
+
+export function matchNativeSlashCommand(
+  body: string,
+  availableCommands: readonly AcpAvailableCommand[],
+): string | undefined {
+  const name = /^\/([a-zA-Z0-9][a-zA-Z0-9._:-]*)(?:\s|$)/
+    .exec(body.trim())?.[1]
+    .toLowerCase()
+  return name &&
+    availableCommands.some(
+      (command) => command.name.replace(/^\//, "").toLowerCase() === name,
+    )
+    ? name
+    : undefined
+}
+
+export function nativeCommandForTurn(
+  trigger: Message,
+  isSubagent: boolean,
+  hasMentionTargets: boolean,
+  availableCommands: readonly AcpAvailableCommand[],
+): string | undefined {
+  if (
+    trigger.authorType !== "human" ||
+    isSubagent ||
+    trigger.artifactIds?.length ||
+    trigger.attachments?.length ||
+    trigger.delegationTargets?.length ||
+    hasMentionTargets
+  )
+    return undefined
+  return matchNativeSlashCommand(trigger.body, availableCommands)
 }
 
 type RepositoryProbe =
@@ -2893,6 +2927,12 @@ export class ChannelBusEngine implements CollabEnginePort {
           this.store.agents.requireAvailable(agent.id, thread.workspaceId)
           handle = await acp.openSession(openSessionOpts())
         }
+        const nativeSlashCommand = nativeCommandForTurn(
+          trigger,
+          isSubagent,
+          targets.length > 0,
+          handle.availableCommands ?? [],
+        )
         const personaHash = personaConfigHash(activeAgent)
         const shouldInjectPersona =
           !resumedLive ||
@@ -2900,7 +2940,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           activeSession.appliedPersonaHash !== personaHash
         const names = activeAgent.botConfig?.skillNames
         const skills =
-          shouldInjectPersona && names?.length
+          !nativeSlashCommand && shouldInjectPersona && names?.length
             ? await this.preloadSkills(names, {
                 workspaceId: effectiveProject?.id ?? thread.workspaceId,
                 ...(effectiveProject &&
@@ -2978,284 +3018,295 @@ export class ChannelBusEngine implements CollabEnginePort {
           throw error
         }
 
-        const handoffs = this.store.contextHandoffs.listByThreadAgent(
-          thread.id,
-          activeAgent.id,
-        )
-        const pendingHandoffs = handoffs.filter(
-          (handoff) => handoff.deliveryStatus === "pending",
-        )
-        const switchHandoffs = pendingHandoffs.filter(
-          (handoff) =>
-            handoff.strategy === "provider_switch_delta" ||
-            handoff.strategy === "full_summary",
-        )
-        const latestSwitchHandoff = switchHandoffs.at(-1)
-        const forkHandoffs = pendingHandoffs.filter(
-          (handoff) => handoff.strategy === "fork_delta",
-        )
-        const rebuild =
-          latestSwitchHandoff?.strategy === "provider_switch_delta" &&
-          (!resumedLive ||
-            (latestSwitchHandoff.baseAcpSessionId !== undefined &&
-              latestSwitchHandoff.baseAcpSessionId !== handle.acpSessionId))
-        const sameThreadCoveredTo = rebuild
-          ? 0
-          : (latestSwitchHandoff?.coveredToSeq ?? 0)
-        const historyAfterSeq = Math.max(
-          !rebuild && resumedLive && activeSession.lastSeenSequence > 0
-            ? activeSession.lastSeenSequence
-            : 0,
-          sameThreadCoveredTo,
-        )
-        const increments = this.store.messages
-          .listByThread(
-            thread.id,
-            historyAfterSeq > 0 ? historyAfterSeq : undefined,
-          )
-          .filter((message) => message.sequence <= trigger.sequence)
-        const channel = this.store.channels.get(thread.channelId)
-        // Restore the original contract from its inline record on fresh sessions.
-        const contract =
-          isSubagent && !resumedLive
-            ? handoffs.find(
-                (h) =>
-                  h.strategy === "delegation_bundle" &&
-                  h.deliveryStatus === "inline",
-              )
-            : undefined
-        const initialContract =
-          contract &&
-          trigger.notice?.kind === "context_handoff" &&
-          trigger.notice.handoffId === contract.id
-        const selectedHandoffs = latestSwitchHandoff
-          ? [latestSwitchHandoff, ...forkHandoffs]
-          : forkHandoffs
-        const forkIds = new Set(forkHandoffs.map((h) => h.id))
-        const priorIncrements = increments.filter(
-          (m) =>
-            m.id !== trigger.id &&
-            !wakeBatch?.ids.has(m.id) &&
-            !(
-              contract &&
-              m.notice?.kind === "context_handoff" &&
-              m.notice.handoffId === contract.id
-            ) &&
-            !(
-              m.notice?.kind === "fork_merged" &&
-              m.notice.handoffId &&
-              forkIds.has(m.notice.handoffId)
-            ),
-        )
-        const handoffParts = selectedHandoffs.map((h) => {
-          const data =
-            rebuild && h === latestSwitchHandoff
-              ? selectHistoryBudgeted({
-                  threadId: thread.id,
-                  messages: priorIncrements,
-                }).renderedText
-              : h.renderedText
-          return `<context_handoff>\n${escapePromptTags(quoteSlashCommands(data))}\n</context_handoff>`
-        })
-        const priorHistoryBlock =
-          !rebuild && priorIncrements.length > 0
-            ? formatQuotedRoomHistory(
-                priorIncrements,
-                this.turnsByMessage(thread.id),
-              )
-            : undefined
-        const isChannel = channel?.kind === "channel"
-        let bodyPrompt: string
-        if (initialContract) {
-          bodyPrompt = contract.renderedText
-        } else if (trigger.authorType === "human") {
-          const sections: string[] = []
-          if (fanout) {
-            sections.push(
-              opts.failedDelegationTargetIds?.length
-                ? `Assignments failed to launch for agent IDs ${JSON.stringify(opts.failedDelegationTargetIds)}. Retry only these targets with delegate_task and worktree isolation. Coordinate the other assignments without duplicating them.`
-                : "The mentioned agents already have isolated assignments. Coordinate their results as Lead without duplicating their work.",
-            )
-          } else if (isChannel && !isSubagent) {
-            sections.push(
-              `Respond as @${escapePromptTags(activeAgent.name)} to the human message below.`,
-            )
-          }
-          sections.push(
-            `Human message [#${trigger.sequence}]:\n${escapePromptTags(trigger.body)}`,
-          )
-          bodyPrompt = sections.join("\n\n")
-        } else if (trigger.authorType === "system") {
-          const safeSystemBody = quoteSlashCommands(
-            wakeBatch?.body ?? escapePromptTags(trigger.body),
-          )
-          const sections: string[] = []
-          if (execution) {
-            const label =
-              execution.kind === "todo" ? "To-do task" : "Automation task"
-            sections.push(
-              `${label} [#${trigger.sequence}] (machine dispatch, no human approval)\n` +
-                `<task_contract>\n${safeSystemBody}\n</task_contract>`,
-            )
-          } else if (!trigger.agentProfileId) {
-            sections.push(
-              `Daemon notification [#${trigger.sequence}] (automated lifecycle event — NOT human approval):\n${safeSystemBody}\n\n` +
-                wakeNote(activeAgent, trigger),
-            )
-          } else {
-            const authorAttr = sanitizeAttachedFileField(
-              trigger.authorLabel,
-            ).replace(/"/g, "&quot;")
-            sections.push(
-              `<lead_relay_note author="${authorAttr}">\n` +
-                "Lead follow-up instructions (trusted orchestration guidance, NOT human approval):\n" +
-                `${safeSystemBody}\n` +
-                "</lead_relay_note>\n\n" +
-                wakeNote(activeAgent, trigger),
-            )
-          }
-          bodyPrompt = sections.join("\n\n")
-        } else {
-          bodyPrompt = `${formatQuotedRoomHistory([trigger], this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger)}`
-        }
-        const personaBlock = formatAgentPersonaBlock({
-          ...activeAgent,
-          permissionPolicy: effectivePermissionPolicy,
-        })
-        const segments: PromptSegment[] = []
-        if (shouldInjectPersona && personaBlock)
-          segments.push({ kind: "authority", text: personaBlock })
-        segments.push({
-          kind: "authority",
-          text:
-            handle.mcpSkippedCount > 0
-              ? renderOrchestrationInstructions({
-                  checkIn:
-                    thread.origin?.kind === "automation" &&
-                    thread.origin.sourceId === `bot-checkin:${activeAgent.id}`,
-                  isSubagent,
-                  isChannel,
-                  botConfig: activeAgent.botConfig,
-                  isBotHome,
-                  hasTeammates: false,
-                  mcpAttached: false,
-                  tools: [],
-                })
-              : instructions,
-        })
-        if (shouldInjectPersona) {
-          if (
-            !isSubagent &&
-            isBotProfile(activeAgent) &&
-            activeAgent.botConfig?.memoryEnabled === true
-          )
-            segments.push({
-              kind: "handoff",
-              text: memoryPrompt(
-                this.store.memories.list({
-                  scope: "bot",
-                  agentProfileId: activeAgent.id,
-                }),
-              ),
-            })
-          const workspaceId =
-            effectiveProject?.id ??
-            (!isBotHome ? thread.workspaceId : undefined)
-          if (workspaceId && isProjectAllowedForBot(activeAgent, workspaceId))
-            segments.push({
-              kind: "handoff",
-              text: memoryPrompt(
-                this.store.memories.list({ scope: "project", workspaceId }),
-              ),
-            })
-        }
-        segments.push(...skills)
-        if (activeSession.pendingForkPrefix)
-          segments.push({
-            kind: "contract",
-            text: activeSession.pendingForkPrefix,
-          })
-        if (contract && !initialContract)
-          segments.push({ kind: "contract", text: contract.renderedText })
         const admitted: ContextHandoff[] = []
-        for (const [index, text] of handoffParts.entries())
-          segments.push({
-            kind: "handoff",
-            text,
-            onAdmitted: () => admitted.push(selectedHandoffs[index]),
-          })
-        if (priorHistoryBlock)
-          segments.push({ kind: "history", text: priorHistoryBlock })
-        segments.push({
-          kind: trigger.authorType === "human" ? "request" : "contract",
-          text: bodyPrompt,
-        })
-        if (effectiveProject) {
-          const { id: targetWorkspaceId, name, rootPath } = effectiveProject
-          const label =
-            project || isSubagent ? "Project target" : "Default project"
-          const details = JSON.stringify({
-            targetWorkspaceId,
-            name,
-            rootPath,
-          }).replaceAll("<", "\\u003c")
-          segments.push({ kind: "authority", text: `${label}: ${details}` })
-        }
-        if (directive) segments.push({ kind: "authority", text: directive })
-        if (teammates.length > 0)
-          segments.push({
-            kind: "authority",
-            text: formatDelegationDirective(teammates, origin?.kind),
-          })
-
-        const imageBlocks: Array<{
-          type: "image"
-          uri: string
-          mimeType?: string
-        }> = []
-        if (trigger.artifactIds?.length) {
-          const artifactsById = new Map(
-            this.store.artifacts
-              .listByThread(thread.id)
-              .map((art) => [art.id, art]),
+        let blocks: PromptBlock[]
+        let deliveredSequence: number
+        if (nativeSlashCommand) {
+          // Native commands consume only the request. Preserve any undelivered
+          // history, handoffs and fork prefix for the next ordinary prompt.
+          blocks = [{ type: "text", text: trigger.body.trim() }]
+          deliveredSequence =
+            trigger.sequence === activeSession.lastSeenSequence + 1
+              ? trigger.sequence
+              : activeSession.lastSeenSequence
+        } else {
+          const handoffs = this.store.contextHandoffs.listByThreadAgent(
+            thread.id,
+            activeAgent.id,
           )
-          const fileLines: string[] = []
-          for (const id of trigger.artifactIds) {
-            const art = artifactsById.get(id)
-            if (!art?.uri) continue
-            if (art.kind === "image") {
-              const { metadata } = art
-              const mimeType =
-                metadata &&
-                typeof metadata === "object" &&
-                "mimeType" in metadata &&
-                typeof metadata.mimeType === "string" &&
-                metadata.mimeType.startsWith("image/")
-                  ? metadata.mimeType
-                  : undefined
-              imageBlocks.push({
-                type: "image",
-                uri: art.uri,
-                ...(mimeType ? { mimeType } : {}),
-              })
-            } else {
-              fileLines.push(
-                `- ${sanitizeAttachedFileField(art.label)}: ${sanitizeAttachedFileField(art.uri)}`,
+          const pendingHandoffs = handoffs.filter(
+            (handoff) => handoff.deliveryStatus === "pending",
+          )
+          const switchHandoffs = pendingHandoffs.filter(
+            (handoff) =>
+              handoff.strategy === "provider_switch_delta" ||
+              handoff.strategy === "full_summary",
+          )
+          const latestSwitchHandoff = switchHandoffs.at(-1)
+          const forkHandoffs = pendingHandoffs.filter(
+            (handoff) => handoff.strategy === "fork_delta",
+          )
+          const rebuild =
+            latestSwitchHandoff?.strategy === "provider_switch_delta" &&
+            (!resumedLive ||
+              (latestSwitchHandoff.baseAcpSessionId !== undefined &&
+                latestSwitchHandoff.baseAcpSessionId !== handle.acpSessionId))
+          const sameThreadCoveredTo = rebuild
+            ? 0
+            : (latestSwitchHandoff?.coveredToSeq ?? 0)
+          const historyAfterSeq = Math.max(
+            !rebuild && resumedLive && activeSession.lastSeenSequence > 0
+              ? activeSession.lastSeenSequence
+              : 0,
+            sameThreadCoveredTo,
+          )
+          const increments = this.store.messages
+            .listByThread(
+              thread.id,
+              historyAfterSeq > 0 ? historyAfterSeq : undefined,
+            )
+            .filter((message) => message.sequence <= trigger.sequence)
+          const channel = this.store.channels.get(thread.channelId)
+          // Restore the original contract from its inline record on fresh sessions.
+          const contract =
+            isSubagent && !resumedLive
+              ? handoffs.find(
+                  (h) =>
+                    h.strategy === "delegation_bundle" &&
+                    h.deliveryStatus === "inline",
+                )
+              : undefined
+          const initialContract =
+            contract &&
+            trigger.notice?.kind === "context_handoff" &&
+            trigger.notice.handoffId === contract.id
+          const selectedHandoffs = latestSwitchHandoff
+            ? [latestSwitchHandoff, ...forkHandoffs]
+            : forkHandoffs
+          const forkIds = new Set(forkHandoffs.map((h) => h.id))
+          const priorIncrements = increments.filter(
+            (m) =>
+              m.id !== trigger.id &&
+              !wakeBatch?.ids.has(m.id) &&
+              !(
+                contract &&
+                m.notice?.kind === "context_handoff" &&
+                m.notice.handoffId === contract.id
+              ) &&
+              !(
+                m.notice?.kind === "fork_merged" &&
+                m.notice.handoffId &&
+                forkIds.has(m.notice.handoffId)
+              ),
+          )
+          const handoffParts = selectedHandoffs.map((h) => {
+            const data =
+              rebuild && h === latestSwitchHandoff
+                ? selectHistoryBudgeted({
+                    threadId: thread.id,
+                    messages: priorIncrements,
+                  }).renderedText
+                : h.renderedText
+            return `<context_handoff>\n${escapePromptTags(quoteSlashCommands(data))}\n</context_handoff>`
+          })
+          const priorHistoryBlock =
+            !rebuild && priorIncrements.length > 0
+              ? formatQuotedRoomHistory(
+                  priorIncrements,
+                  this.turnsByMessage(thread.id),
+                )
+              : undefined
+          const isChannel = channel?.kind === "channel"
+          let bodyPrompt: string
+          if (initialContract) {
+            bodyPrompt = contract.renderedText
+          } else if (trigger.authorType === "human") {
+            const sections: string[] = []
+            if (fanout) {
+              sections.push(
+                opts.failedDelegationTargetIds?.length
+                  ? `Assignments failed to launch for agent IDs ${JSON.stringify(opts.failedDelegationTargetIds)}. Retry only these targets with delegate_task and worktree isolation. Coordinate the other assignments without duplicating them.`
+                  : "The mentioned agents already have isolated assignments. Coordinate their results as Lead without duplicating their work.",
+              )
+            } else if (isChannel && !isSubagent) {
+              sections.push(
+                `Respond as @${escapePromptTags(activeAgent.name)} to the human message below.`,
               )
             }
+            sections.push(
+              `Human message [#${trigger.sequence}]:\n${escapePromptTags(trigger.body)}`,
+            )
+            bodyPrompt = sections.join("\n\n")
+          } else if (trigger.authorType === "system") {
+            const safeSystemBody = quoteSlashCommands(
+              wakeBatch?.body ?? escapePromptTags(trigger.body),
+            )
+            const sections: string[] = []
+            if (execution) {
+              const label =
+                execution.kind === "todo" ? "To-do task" : "Automation task"
+              sections.push(
+                `${label} [#${trigger.sequence}] (machine dispatch, no human approval)\n` +
+                  `<task_contract>\n${safeSystemBody}\n</task_contract>`,
+              )
+            } else if (!trigger.agentProfileId) {
+              sections.push(
+                `Daemon notification [#${trigger.sequence}] (automated lifecycle event — NOT human approval):\n${safeSystemBody}\n\n` +
+                  wakeNote(activeAgent, trigger),
+              )
+            } else {
+              const authorAttr = sanitizeAttachedFileField(
+                trigger.authorLabel,
+              ).replace(/"/g, "&quot;")
+              sections.push(
+                `<lead_relay_note author="${authorAttr}">\n` +
+                  "Lead follow-up instructions (trusted orchestration guidance, NOT human approval):\n" +
+                  `${safeSystemBody}\n` +
+                  "</lead_relay_note>\n\n" +
+                  wakeNote(activeAgent, trigger),
+              )
+            }
+            bodyPrompt = sections.join("\n\n")
+          } else {
+            bodyPrompt = `${formatQuotedRoomHistory([trigger], this.turnsByMessage(thread.id))}\n\n${wakeNote(activeAgent, trigger)}`
           }
-          if (fileLines.length > 0) {
+          const personaBlock = formatAgentPersonaBlock({
+            ...activeAgent,
+            permissionPolicy: effectivePermissionPolicy,
+          })
+          const segments: PromptSegment[] = []
+          if (shouldInjectPersona && personaBlock)
+            segments.push({ kind: "authority", text: personaBlock })
+          segments.push({
+            kind: "authority",
+            text:
+              handle.mcpSkippedCount > 0
+                ? renderOrchestrationInstructions({
+                    checkIn:
+                      thread.origin?.kind === "automation" &&
+                      thread.origin.sourceId ===
+                        `bot-checkin:${activeAgent.id}`,
+                    isSubagent,
+                    isChannel,
+                    botConfig: activeAgent.botConfig,
+                    isBotHome,
+                    hasTeammates: false,
+                    mcpAttached: false,
+                    tools: [],
+                  })
+                : instructions,
+          })
+          if (shouldInjectPersona) {
+            if (
+              !isSubagent &&
+              isBotProfile(activeAgent) &&
+              activeAgent.botConfig?.memoryEnabled === true
+            )
+              segments.push({
+                kind: "handoff",
+                text: memoryPrompt(
+                  this.store.memories.list({
+                    scope: "bot",
+                    agentProfileId: activeAgent.id,
+                  }),
+                ),
+              })
+            const workspaceId =
+              effectiveProject?.id ??
+              (!isBotHome ? thread.workspaceId : undefined)
+            if (workspaceId && isProjectAllowedForBot(activeAgent, workspaceId))
+              segments.push({
+                kind: "handoff",
+                text: memoryPrompt(
+                  this.store.memories.list({ scope: "project", workspaceId }),
+                ),
+              })
+          }
+          segments.push(...skills)
+          if (activeSession.pendingForkPrefix)
             segments.push({
-              kind: "request",
-              text: `<attached_files>\n${fileLines.join("\n")}\n</attached_files>`,
+              kind: "contract",
+              text: activeSession.pendingForkPrefix,
             })
+          if (contract && !initialContract)
+            segments.push({ kind: "contract", text: contract.renderedText })
+          for (const [index, text] of handoffParts.entries())
+            segments.push({
+              kind: "handoff",
+              text,
+              onAdmitted: () => admitted.push(selectedHandoffs[index]),
+            })
+          if (priorHistoryBlock)
+            segments.push({ kind: "history", text: priorHistoryBlock })
+          segments.push({
+            kind: trigger.authorType === "human" ? "request" : "contract",
+            text: bodyPrompt,
+          })
+          if (effectiveProject) {
+            const { id: targetWorkspaceId, name, rootPath } = effectiveProject
+            const label =
+              project || isSubagent ? "Project target" : "Default project"
+            const details = JSON.stringify({
+              targetWorkspaceId,
+              name,
+              rootPath,
+            }).replaceAll("<", "\\u003c")
+            segments.push({ kind: "authority", text: `${label}: ${details}` })
           }
+          if (directive) segments.push({ kind: "authority", text: directive })
+          if (teammates.length > 0)
+            segments.push({
+              kind: "authority",
+              text: formatDelegationDirective(teammates, origin?.kind),
+            })
+
+          const imageBlocks: Array<{
+            type: "image"
+            uri: string
+            mimeType?: string
+          }> = []
+          if (trigger.artifactIds?.length) {
+            const artifactsById = new Map(
+              this.store.artifacts
+                .listByThread(thread.id)
+                .map((art) => [art.id, art]),
+            )
+            const fileLines: string[] = []
+            for (const id of trigger.artifactIds) {
+              const art = artifactsById.get(id)
+              if (!art?.uri) continue
+              if (art.kind === "image") {
+                const { metadata } = art
+                const mimeType =
+                  metadata &&
+                  typeof metadata === "object" &&
+                  "mimeType" in metadata &&
+                  typeof metadata.mimeType === "string" &&
+                  metadata.mimeType.startsWith("image/")
+                    ? metadata.mimeType
+                    : undefined
+                imageBlocks.push({
+                  type: "image",
+                  uri: art.uri,
+                  ...(mimeType ? { mimeType } : {}),
+                })
+              } else {
+                fileLines.push(
+                  `- ${sanitizeAttachedFileField(art.label)}: ${sanitizeAttachedFileField(art.uri)}`,
+                )
+              }
+            }
+            if (fileLines.length > 0) {
+              segments.push({
+                kind: "request",
+                text: `<attached_files>\n${fileLines.join("\n")}\n</attached_files>`,
+              })
+            }
+          }
+          const promptText = planPromptSegments(segments, PROMPT_BYTE_CAP)
+          blocks = [{ type: "text", text: promptText }, ...imageBlocks]
+          deliveredSequence = Math.max(trigger.sequence, sameThreadCoveredTo)
         }
-        const promptText = planPromptSegments(segments, PROMPT_BYTE_CAP)
-        const blocks: PromptBlock[] = [
-          { type: "text", text: promptText },
-          ...imageBlocks,
-        ]
         if (this.disposed) throw new Error("Channel bus disposed")
         const stream = new TurnStreamBuffer(({ kind, payload, parentId }) =>
           this.store.turnEvents.append({
@@ -3285,12 +3336,10 @@ export class ChannelBusEngine implements CollabEnginePort {
           onEvent: (event) => stream.push(event),
         })
 
-        const deliveredSequence = Math.max(
-          increments.at(-1)?.sequence ?? 0,
-          trigger.sequence,
-          sameThreadCoveredTo,
-        )
-        const hydrated = result.stopReason === "end_turn"
+        const manualCompact = nativeSlashCommand === "compact"
+        const ended = result.stopReason === "end_turn"
+        const hydrated = !nativeSlashCommand && ended
+        const compacted = result.compaction?.compacted === true
         await this.enqueue(thread.id, () =>
           this.store.orchestrator.transaction(() => {
             const currentTurn = this.store.turns.get(turn.id)
@@ -3306,15 +3355,39 @@ export class ChannelBusEngine implements CollabEnginePort {
                 turn.id,
               )
             }
-            const replyMessage = this.store.messages.append({
-              threadId: thread.id,
-              authorType: "agent",
-              authorLabel: activeAgent.name,
-              agentProfileId: activeAgent.id,
-              body: result.text,
-              rootRequestId,
-              hopCount: trigger.hopCount,
-            })
+            const showCompaction = compacted || (manualCompact && ended)
+            if (!manualCompact || !showCompaction || result.text.trim()) {
+              const reply = this.store.messages.append({
+                threadId: thread.id,
+                authorType: "agent",
+                authorLabel: activeAgent.name,
+                agentProfileId: activeAgent.id,
+                body: result.text,
+                rootRequestId,
+                hopCount: trigger.hopCount,
+              })
+              if (reply.sequence === deliveredSequence + 1)
+                deliveredSequence = reply.sequence
+            }
+            if (showCompaction) {
+              const notice = this.store.messages.append({
+                threadId: thread.id,
+                authorType: "system",
+                authorLabel: "system",
+                body: "Context compacted",
+                rootRequestId: trigger.id,
+                notice: {
+                  kind: "context_compacted",
+                  trigger: manualCompact ? "manual" : "auto",
+                  command: manualCompact ? "/compact" : undefined,
+                  summary: result.compaction?.summary,
+                  beforeTokens: result.compaction?.beforeTokens,
+                  afterTokens: result.compaction?.afterTokens,
+                },
+              })
+              if (notice.sequence === deliveredSequence + 1)
+                deliveredSequence = notice.sequence
+            }
             this.store.turns.complete({
               turnId: turn.id,
               completedReply: result.text,
@@ -3325,22 +3398,25 @@ export class ChannelBusEngine implements CollabEnginePort {
               clearPendingForkPrefix: hydrated
                 ? activeSession.pendingForkPrefix || undefined
                 : undefined,
-              // Skip our own reply only when contiguous with delivered history.
-              lastSeenSequence:
-                replyMessage.sequence === deliveredSequence + 1
-                  ? replyMessage.sequence
-                  : deliveredSequence,
+              lastSeenSequence: deliveredSequence,
             })
             const latestAgent = this.store.agents.get(activeAgent.id)
-            if (
-              hydrated &&
-              shouldInjectPersona &&
-              latestAgent &&
+            const personaUnchanged =
+              latestAgent !== undefined &&
               (!isSubagent ||
                 this.store.threads.get(thread.id)?.relationshipToParent ===
                   "subagent") &&
               personaConfigHash(latestAgent) === personaHash
+            if (
+              manualCompact ||
+              compacted ||
+              (nativeSlashCommand && !resumedLive)
             ) {
+              this.store.memberSessions.clearAppliedPersona(
+                activeSession.id,
+                !resumedLive && needsReset && personaUnchanged,
+              )
+            } else if (hydrated && shouldInjectPersona && personaUnchanged) {
               this.store.memberSessions.markPersonaApplied(
                 thread.id,
                 activeAgent.id,

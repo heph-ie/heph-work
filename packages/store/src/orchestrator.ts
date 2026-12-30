@@ -563,6 +563,10 @@ const CommandSchemas = [
   cmd("agent.unarchive", { id: z.string().min(1) }),
   cmd("agent.archive", { id: z.string().min(1) }),
   cmd("agent.remove", { id: z.string().min(1) }),
+  cmd("acp.commands_changed", {
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+  }),
   cmd("acp.hold_changed", { hold: ThreadRuntimeHoldSchema }),
   cmd("conversation.organize", {
     entity: z.enum(["thread", "channel"]),
@@ -652,6 +656,10 @@ const CommandSchemas = [
   cmd("member_session.advanceStoppedThrough", {
     threadId: z.string().min(1),
     sequence: z.number().int().min(0),
+  }),
+  cmd("member_session.clearAppliedPersona", {
+    id: z.string().min(1),
+    resetFulfilled: z.boolean(),
   }),
   cmd("member_session.markPersonaApplied", {
     threadId: z.string().min(1),
@@ -1860,6 +1868,20 @@ export class Orchestrator {
           effects: this.effectsOf(command),
         }
       }
+      case "acp.commands_changed": {
+        const { threadId, agentProfileId } = command
+        const thread = this.mustThread(threadId)
+        return {
+          value: undefined,
+          events: [
+            this.event("acp.commands_changed", thread.workspaceId, {
+              threadId,
+              agentProfileId,
+            }),
+          ],
+          effects: [],
+        }
+      }
       case "acp.hold_changed": {
         const thread = this.mustThread(command.hold.threadId)
         const { handleId, threadId, backgroundTaskCount } = command.hold
@@ -2485,6 +2507,26 @@ export class Orchestrator {
         return {
           value: targets.length,
           events,
+          effects: this.effectsOf(command),
+        }
+      }
+      case "member_session.clearAppliedPersona": {
+        const current = this.mustMemberSession(command.id)
+        const thread = this.mustThread(current.threadId)
+        // Preserve any independent reset requested while the prompt was running.
+        this.sql(
+          `UPDATE member_sessions SET applied_persona_hash = NULL,
+             needs_session_reset = CASE WHEN ? THEN 0 ELSE needs_session_reset END,
+             updated_at = ? WHERE id = ?`,
+        ).run(Number(command.resetFulfilled), now(), current.id)
+        const session = this.mustMemberSession(current.id)
+        return {
+          value: session,
+          events: [
+            this.event("member_session.upserted", thread.workspaceId, {
+              memberSession: session,
+            }),
+          ],
           effects: this.effectsOf(command),
         }
       }

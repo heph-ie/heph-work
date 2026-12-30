@@ -60,7 +60,11 @@ import {
   RetryMessage,
 } from "./MessageActions.js"
 import { SlotMount } from "./SlotMount.js"
-import { noticeClass, SystemNoticeRow } from "./SystemNoticeRow.js"
+import {
+  compactTokenCount,
+  noticeClass,
+  SystemNoticeRow,
+} from "./SystemNoticeRow.js"
 import { WorkLog } from "./WorkLog.js"
 
 function statusOfTurn(turn: Turn | undefined): StatusKind | null {
@@ -141,8 +145,7 @@ function TokenUsage({ turn }: { turn?: Turn }) {
   const usage = turn?.tokenUsage
   if (!turn || !usage || !(usage.inputTokens + usage.outputTokens)) return null
   const total = usage.inputTokens + usage.outputTokens
-  const compact =
-    total >= 1000 ? `${(total / 1000).toFixed(1)}k` : String(total)
+  const compact = compactTokenCount(total)
   const count = t.tokensShort(usage.inputTokens, usage.outputTokens)
   return (
     <Tooltip content={`${t.tokenUsageLabel} · ${count}`}>
@@ -976,7 +979,8 @@ export function TurnStream({
     [commands, threadId],
   )
   const {
-    entries: timeline,
+    entries,
+    emptyCompactions,
     latestAssistantId,
     latestCompletedTurnId,
   } = useMemo(
@@ -1010,6 +1014,21 @@ export function TurnStream({
     () => Map.groupBy(gates, (g) => g.turnId),
     [gates],
   )
+  const timeline = useMemo(() => {
+    if (!emptyCompactions.size) return entries
+    return entries.filter((entry) => {
+      if (entry.kind !== "assistant" || !emptyCompactions.has(entry.id))
+        return true
+      if (entry.turn?.artifactIds?.length || gatesByTurn.has(entry.id))
+        return true
+      const events = readIndexedGroup(turnEvents, entry.id, (e) => e.turnId)
+      return (
+        events.some(
+          (event) => event.kind === "diff" || event.kind === "plan_step",
+        ) || projectTurnSegments(events, { threadId }).length > 0
+      )
+    })
+  }, [entries, emptyCompactions, gatesByTurn, turnEvents, threadId])
   const delegatedTasks = useMemo(
     () =>
       allDelegatedTasks

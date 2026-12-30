@@ -581,6 +581,8 @@ export const zhCN = {
   thinkingLevel: "思考强度",
   searchModels: "搜索模型…",
   noExtraOptions: "无更多选项",
+  contextCompacted: "已压缩上下文",
+  contextCompactedAuto: "已自动压缩上下文",
   handoffContext: "委派上下文",
   files: "文件",
   browse: "浏览",

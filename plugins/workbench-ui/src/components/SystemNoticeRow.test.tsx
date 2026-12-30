@@ -113,3 +113,49 @@ it.each(["en", "zh-CN"] as const)(
     }
   },
 )
+
+it.each(["en", "zh-CN"] as const)(
+  "shows compaction tokens and toggles only available summaries in %s",
+  (locale) => {
+    t = dictionaryFor(locale)
+    const notices: MessageNotice[] = [
+      {
+        kind: "context_compacted",
+        trigger: "manual",
+        command: "/compact",
+        beforeTokens: 42100,
+        afterTokens: 11400,
+        summary: "Keep the test fixtures",
+      },
+      { kind: "context_compacted", trigger: "auto", afterTokens: 100 },
+    ]
+    stores.message.set(() =>
+      notices.map((notice, i) => ({
+        id: String(i),
+        threadId: "parent",
+        sequence: i + 1,
+        authorType: "system",
+        authorLabel: "System",
+        body: "",
+        notice,
+        createdAt: "",
+        hopCount: 0,
+      })),
+    )
+    render(<TurnStream compact threadId="parent" />)
+    const row = screen.getByTestId("compaction-notice-0")
+    expect(row.textContent).toContain(t.contextCompacted)
+    expect(row.textContent).toContain("42.1k → 11.4k")
+    expect(screen.getByTestId("compaction-notice-1").textContent).toBe(
+      t.contextCompactedAuto,
+    )
+    const button = screen.getByRole("button")
+    expect(button.getAttribute("aria-expanded")).toBe("false")
+    expect(row.textContent).not.toContain("Keep the test fixtures")
+    fireEvent.click(button)
+    expect(button.getAttribute("aria-expanded")).toBe("true")
+    expect(row.textContent).toContain("Keep the test fixtures")
+    fireEvent.click(button)
+    expect(row.textContent).not.toContain("Keep the test fixtures")
+  },
+)

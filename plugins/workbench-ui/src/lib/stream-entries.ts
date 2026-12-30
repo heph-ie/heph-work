@@ -30,9 +30,16 @@ export function projectTimeline(
     threadMessages.filter((m) => m.authorType === "agent"),
     (m) => m.agentProfileId,
   )
+  const compactedRequests = new Set<string>()
   const previousHop = new Map<string, Message>()
   const chains = new Map<string | undefined, Map<number, Message>>()
   for (const message of threadMessages) {
+    if (
+      message.notice?.kind === "context_compacted" &&
+      message.notice.trigger === "manual" &&
+      message.rootRequestId
+    )
+      compactedRequests.add(message.rootRequestId)
     if (message.authorType !== "agent") continue
     const chain =
       chains.get(message.rootRequestId) ?? new Map<number, Message>()
@@ -43,6 +50,7 @@ export function projectTimeline(
   }
 
   // Preserve turn order and direct matches, including failed and cancelled turns.
+  const emptyCompactions = new Set<string>()
   const turnByMessageId = new Map<string, Turn>()
   for (const turn of threadTurns) {
     const direct = turn.triggerMessageId
@@ -57,6 +65,16 @@ export function projectTimeline(
       continue
     }
     if (turn.status === "cancelled" || turn.status === "failed") continue
+    // A silent /compact has no ledger reply. Never claim a later turn's text.
+    if (
+      direct?.authorType === "human" &&
+      compactedRequests.has(direct.id) &&
+      turn.status === "completed" &&
+      !turn.completedReply?.trim()
+    ) {
+      emptyCompactions.add(turn.id)
+      continue
+    }
     const candidates = replies.get(turn.agentProfileId)
     if (!candidates) continue
     // Find the first reply strictly after this trigger.
@@ -193,6 +211,7 @@ export function projectTimeline(
   for (const turn of trailingUnclaimedTurns) assistant({ turn })
   return {
     entries,
+    emptyCompactions,
     latestAssistantId,
     latestCompletedTurnId: latestCompleted?.id,
   }

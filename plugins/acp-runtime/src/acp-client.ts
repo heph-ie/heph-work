@@ -908,6 +908,98 @@ export class ConnectionLifecycle {
   }
 }
 
+function summaryText(block: unknown): string {
+  if (typeof block === "string") return block
+  return isRecord(block) && typeof block.text === "string" ? block.text : ""
+}
+
+/** ACP upserts replace the summary, chunks append to it. Never emit either
+ * as assistant text. An unfinished or failed lifecycle is not a success. */
+class TurnCompaction {
+  private summaries = new Map<string, string>()
+  private completedId?: string
+  private beforeTokens?: number
+  private afterTokens?: number
+  private usageAtCompletion?: number
+
+  constructor(
+    private readonly manual: boolean,
+    initialTokens?: number,
+  ) {
+    this.beforeTokens = initialTokens
+  }
+
+  usage(tokens: number) {
+    if (this.usageAtCompletion !== undefined) {
+      this.beforeTokens = this.usageAtCompletion
+      this.usageAtCompletion = undefined
+    } else if (!this.summaries.size && this.afterTokens !== undefined)
+      this.beforeTokens = this.afterTokens
+    this.afterTokens = tokens
+  }
+
+  update(update: Record<string, unknown>) {
+    const marker =
+      update.sessionUpdate === "session_info_update" && isRecord(update._meta)
+        ? update._meta["opencode/compaction"]
+        : undefined
+    if (marker === true) update = { status: "completed" }
+    else if (isRecord(marker)) update = marker
+    else if (
+      update.sessionUpdate !== "compaction_update" &&
+      update.sessionUpdate !== "compaction_summary_chunk"
+    )
+      return
+
+    const id = String(update.compactionId ?? update.messageId ?? "")
+    if (
+      !this.summaries.size &&
+      (update.status === "in_progress" ||
+        update.status === "started" ||
+        update.sessionUpdate === "compaction_summary_chunk") &&
+      this.afterTokens !== undefined
+    ) {
+      this.beforeTokens = this.afterTokens
+      this.afterTokens = undefined
+    }
+    // A provider can send just a completion, with usage on either side.
+    // A subsequent sample disambiguates which count preceded compaction.
+    if (!this.summaries.size && update.status === "completed")
+      this.usageAtCompletion = this.afterTokens
+    let summary = this.summaries.get(id) ?? ""
+    if (update.sessionUpdate === "compaction_summary_chunk")
+      summary += summaryText(update.content)
+    else if (update.summary !== undefined)
+      summary = Array.isArray(update.summary)
+        ? update.summary.map(summaryText).join("")
+        : summaryText(update.summary)
+    this.summaries.set(id, summary)
+    if (update.status === "completed") this.completedId = id
+  }
+
+  result(stopReason: string): PromptResult["compaction"] {
+    if (!this.manual && !this.summaries.size) return undefined
+    const summary =
+      this.completedId === undefined
+        ? undefined
+        : this.summaries.get(this.completedId)
+    return {
+      // Antigravity acknowledges /compact with usage_update and end_turn alone.
+      compacted:
+        this.completedId !== undefined ||
+        (this.manual && !this.summaries.size && stopReason === "end_turn"),
+      trigger: this.manual ? "manual" : "auto",
+      ...(summary ? { summary } : {}),
+      ...(this.beforeTokens !== undefined
+        ? { beforeTokens: this.beforeTokens }
+        : {}),
+      ...(this.afterTokens !== undefined
+        ? { afterTokens: this.afterTokens }
+        : {}),
+    }
+  }
+}
+
 /** Live connection state for one ACP session, with sweep accounting. */
 export class AcpSessionConnection extends ConnectionLifecycle {
   readonly child: ChildProcess
@@ -918,6 +1010,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
   readonly store: HephStore
   sessionMeta: AcpSessionMeta
 
+  private contextTokens?: number
   private readonly textParts: string[] = []
   private pendingUpdate?: ReturnType<ActiveSession["nextUpdate"]>
 
@@ -1146,7 +1239,10 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     else this.providerTasks.delete(id)
     return { ...update, providerSubagent: task }
   }
-  mapUpdate(update: Record<string, unknown>): TurnEventInput | undefined {
+  mapUpdate(
+    update: Record<string, unknown>,
+    compaction?: TurnCompaction,
+  ): TurnEventInput | undefined {
     const kind = update.sessionUpdate as string
     switch (kind) {
       case "agent_message_chunk": {
@@ -1195,6 +1291,21 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       }
       case "plan":
         return { kind: "plan_step", payload: update }
+      case "usage_update":
+        if (
+          typeof update.used === "number" &&
+          Number.isSafeInteger(update.used) &&
+          update.used >= 0
+        ) {
+          this.contextTokens = update.used
+          compaction?.usage(update.used)
+        }
+        return undefined
+      case "compaction_update":
+      case "compaction_summary_chunk":
+      case "session_info_update":
+        compaction?.update(update)
+        return undefined
       case "available_commands_update":
         if (Array.isArray(update.availableCommands)) {
           this.sessionMeta = {
@@ -1478,7 +1589,7 @@ export class AcpSessionConnection extends ConnectionLifecycle {
         if (
           update.sessionUpdate === "config_option_update" ||
           update.sessionUpdate === "current_mode_update" ||
-          update.sessionUpdate === "available_commands_update"
+          update.sessionUpdate === "usage_update"
         ) {
           this.mapUpdate(update)
           continue
@@ -1526,6 +1637,14 @@ export class AcpSessionConnection extends ConnectionLifecycle {
     this.touchActivity()
     let stopReason = "end_turn"
     let tokenUsage: PromptResult["tokenUsage"]
+    const [first] = hydratedBlocks
+    const compaction = new TurnCompaction(
+      hydratedBlocks.length === 1 &&
+        first?.type === "text" &&
+        typeof first.text === "string" &&
+        /^\/compact(?:\s|$)/i.test(first.text),
+      this.contextTokens,
+    )
     try {
       const promptPromise = this.session.prompt(hydratedBlocks as never)
       // Observe rejection while consuming updates, including during teardown.
@@ -1561,7 +1680,12 @@ export class AcpSessionConnection extends ConnectionLifecycle {
           stopReason = msg.stopReason
           break
         }
-        const ev = this.mapUpdate(msg.update as Record<string, unknown>)
+        // Already applied on receipt, including when the session was idle.
+        if (msg.update.sessionUpdate === "available_commands_update") continue
+        const ev = this.mapUpdate(
+          msg.update as Record<string, unknown>,
+          compaction,
+        )
         if (ev) opts.onEvent?.(ev)
       }
       const response = (await Promise.race([
@@ -1590,8 +1714,10 @@ export class AcpSessionConnection extends ConnectionLifecycle {
       )
         await this.dispose()
     }
+    const compacted = compaction.result(stopReason)
     return {
       stopReason,
+      ...(compacted ? { compaction: compacted } : {}),
       turnId: opts.turnId,
       text: this.drainText(),
       ...(tokenUsage !== undefined ? { tokenUsage } : {}),

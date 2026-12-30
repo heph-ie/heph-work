@@ -656,6 +656,14 @@ export class MemberSessionsRepo {
     }).value
   }
 
+  clearAppliedPersona(id: string, resetFulfilled = false): MemberSession {
+    return this.store.orchestrator.dispatch<MemberSession>({
+      type: "member_session.clearAppliedPersona",
+      resetFulfilled,
+      id,
+    }).value
+  }
+
   markPersonaApplied(
     threadId: string,
     agentProfileId: string,

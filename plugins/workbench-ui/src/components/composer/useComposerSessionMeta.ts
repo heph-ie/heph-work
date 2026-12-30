@@ -29,6 +29,7 @@ interface AcpModeInfo {
 }
 
 export interface AcpCommandInfo {
+  inputHint?: string
   name: string
   description?: string
 }
@@ -199,6 +200,18 @@ export function useComposerSessionMeta({
       mountedRef.current = false
     }
   }, [])
+
+  useEffect(() => {
+    if (draftMode || !targetAgentId) return
+    return client.subscribeEvents?.((event) => {
+      if (
+        event.type === "acp.commands_changed" &&
+        event.payload.threadId === threadId &&
+        event.payload.agentProfileId === targetAgentId
+      )
+        setMetaRefreshTick((tick) => tick + 1)
+    })
+  }, [client, draftMode, targetAgentId, threadId])
 
   const prevRunningRef = useRef(running)
 

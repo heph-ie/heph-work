@@ -1464,6 +1464,12 @@ describe("@heph/store", () => {
     expect(applied.appliedPersonaHash).toBe("hash-abc")
     expect(applied.acpSessionId).toBe("s1")
 
+    const compacted = store.memberSessions.clearAppliedPersona(s1.id)
+    expect(compacted.appliedPersonaHash).toBeUndefined()
+    expect(compacted.needsSessionReset).toBe(false)
+    expect(compacted.acpSessionId).toBe("s1")
+    expect(store.memberSessions.get(s1.id)).toEqual(compacted)
+
     // Changing providerId / permissionPolicy / hostToolsPolicy also flags reset.
     store.agents.update(ag.id, { providerId: "codex" })
     expect(store.memberSessions.get(s1.id)?.needsSessionReset).toBe(true)

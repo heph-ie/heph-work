@@ -271,12 +271,13 @@ export function useComposerAutocomplete({
       group: string,
       commands: AcpCommandInfo[],
     ) {
-      for (const { name, description } of commands) {
+      for (const { name: rawName, description, inputHint } of commands) {
+        const name = source === "agent" ? rawName.replace(/^\//, "") : rawName
         if (
           name.toLowerCase().includes(needle) ||
           description?.toLowerCase().includes(needle)
         ) {
-          candidates.push({ source, group, name, description })
+          candidates.push({ source, group, name, description, inputHint })
         }
       }
     }

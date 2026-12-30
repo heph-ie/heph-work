@@ -1248,6 +1248,11 @@ export function ChatComposer({
                       <span className="shrink-0 font-mono font-medium text-ink-primary">
                         /{cmd.name}
                       </span>
+                      {cmd.inputHint ? (
+                        <span className="truncate font-mono text-ink-tertiary">
+                          {cmd.inputHint}
+                        </span>
+                      ) : null}
                       {cmd.description ? (
                         <span className="truncate text-[12px] text-ink-secondary">
                           {cmd.description}

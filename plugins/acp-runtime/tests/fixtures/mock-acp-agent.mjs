@@ -1,13 +1,14 @@
 // Deterministic stdio ACP v1 agent used by @core/acp-runtime tests.
 // Scenarios are selected with CLI flags so every test drives the same
 // fixture:
-//   --scenario default|permission|slow|background|delegate-engine|check-in
+//   --scenario default|permission|slow|background|delegate-engine|check-in|native-compact
 //   --permission-intent edit|execute   (toolCall.kind for `permission`)
 //   --supports-mcp true|false          (advertise mcpCapabilities)
 //   --supports-load true|false         (advertise loadSession)
 //   --supports-fork true|false         (advertise sessionCapabilities.fork)
 //   --mcp-log <path>                   (dump session/new mcpServers JSON)
 //   --prompt-log <path>                (append one JSON line per prompt text)
+//   --wire-log <path>                  (session lifecycle and prompt blocks)
 //   --control <path>                   (drive first logged prompt via JSONL)
 //   --fork-log <path>                  (append one JSON line per session/fork)
 //   --reply-note <text>                (repeatable; each adds one
@@ -46,6 +47,7 @@ let capabilities
 let currentModeId = "write"
 const mcpLog = arg("mcp-log", "")
 const promptLog = arg("prompt-log", "")
+const wireLog = arg("wire-log", "")
 const control = arg("control", "")
 const forkLog = arg("fork-log", "")
 const replyNotes = process.argv.filter(
@@ -118,6 +120,14 @@ rl.on("line", (line) => {
     pendingResponses.get(msg.id)?.(msg.result)
     pendingResponses.delete(msg.id)
     return
+  }
+  if (
+    wireLog &&
+    ["session/new", "session/load", "session/prompt"].includes(msg.method)
+  ) {
+    const { sessionId, prompt } = msg.params
+    const entry = { pid: process.pid, method: msg.method, sessionId, prompt }
+    appendFileSync(wireLog, `${JSON.stringify(entry)}\n`)
   }
   if (sessionLog && ["session/new", "session/load"].includes(msg.method)) {
     const { _meta, mcpServers } = msg.params
@@ -390,6 +400,33 @@ async function callCollabTools(server, calls) {
 
 async function runScenario(msg, selected = scenario) {
   switch (selected) {
+    case "native-compact": {
+      const compact = msg.params.prompt[0]?.text === "/compact"
+      if (!compact)
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              {
+                name: "compact",
+                description: "Compress this session",
+                input: { hint: "Optional focus" },
+              },
+            ],
+          },
+        })
+      notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "usage_update",
+          size: 100000,
+          used: compact ? 11400 : 42100,
+        },
+      })
+      if (compact) return { stopReason: "end_turn" }
+      return runScenario(msg, "default")
+    }
     case "check-in": {
       const prompt = msg.params.prompt.map((block) => block.text).join("\n")
       if (prompt.includes("checkInRunId")) {

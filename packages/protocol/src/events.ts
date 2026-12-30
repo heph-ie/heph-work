@@ -50,6 +50,10 @@ function event<const T extends string, S extends ZodRawShape>(
  * excluded here by design.
  */
 export const StoreDomainEventSchema = z.discriminatedUnion("type", [
+  event("acp.commands_changed", {
+    threadId: z.string().min(1),
+    agentProfileId: z.string().min(1),
+  }),
   event("acp.hold_changed", { hold: ThreadRuntimeHoldSchema }),
   event("workspace.created", { workspace: WorkspaceSchema }),
   event("workspace.updated", { workspace: WorkspaceSchema }),

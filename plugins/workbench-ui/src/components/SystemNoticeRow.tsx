@@ -10,6 +10,7 @@ import {
   GitFork,
   GitMerge,
   MessagesSquare,
+  Minimize2,
   Workflow,
 } from "lucide-react"
 import { memo, type ReactNode, useState } from "react"
@@ -33,6 +34,39 @@ function NoticeDetails({ text }: { text: string }) {
 }
 
 function ContextNotice({
+  testId,
+  detail,
+  children,
+}: {
+  testId: string
+  detail?: string
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const Chevron = open ? ChevronDown : ChevronRight
+  return (
+    <div data-testid={testId}>
+      <div className={boundaryClass}>
+        {detail ? (
+          <button
+            type="button"
+            className={noticeAction}
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            <Chevron aria-hidden className="shrink-0" size={12} />
+            {children}
+          </button>
+        ) : (
+          children
+        )}
+      </div>
+      {open && detail && <NoticeDetails text={detail} />}
+    </div>
+  )
+}
+
+function HandoffNotice({
   messageId,
   threadId,
   notice,
@@ -42,15 +76,13 @@ function ContextNotice({
   notice: Extract<MessageNotice, { kind: "context_handoff" }>
 }) {
   const { stores, t } = useApp()
-  const [open, setOpen] = useState(false)
   const handoffs = useStore(stores.contextHandoff)
   const detail = handoffs.find(
     (item) => item.id === notice.handoffId && item.threadId === threadId,
   )?.renderedText
   const preview = providerText(notice.preview)
-  const Chevron = open ? ChevronDown : ChevronRight
-  const content = (
-    <>
+  return (
+    <ContextNotice testId={`handoff-bundle-${messageId}`} detail={detail}>
       <MessagesSquare aria-hidden className="shrink-0" size={14} />
       <span className="shrink-0">{t.handoffContext}</span>
       <span className={`${chip} font-mono`}>
@@ -62,28 +94,12 @@ function ContextNotice({
           {preview}
         </span>
       )}
-    </>
+    </ContextNotice>
   )
-  return (
-    <div data-testid={`handoff-bundle-${messageId}`}>
-      <div className={boundaryClass}>
-        {detail ? (
-          <button
-            type="button"
-            className={noticeAction}
-            aria-expanded={open}
-            onClick={() => setOpen(!open)}
-          >
-            <Chevron aria-hidden className="shrink-0" size={12} />
-            {content}
-          </button>
-        ) : (
-          content
-        )}
-      </div>
-      {open && detail && <NoticeDetails text={detail} />}
-    </div>
-  )
+}
+
+export function compactTokenCount(total: number) {
+  return total >= 1000 ? `${(total / 1000).toFixed(1)}k` : String(total)
 }
 
 const noticeAction =
@@ -114,9 +130,30 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
   const { t, navigate } = useApp()
   const [expanded, setExpanded] = useState(false)
   if (notice.kind === "gate_resolved") return null
-  if (notice.kind === "context_handoff") {
+  if (notice.kind === "context_compacted") {
+    const { beforeTokens, afterTokens } = notice
     return (
       <ContextNotice
+        testId={`compaction-notice-${messageId}`}
+        detail={notice.summary?.trim()}
+      >
+        <Minimize2 aria-hidden className="shrink-0" size={14} />
+        <span className="truncate">
+          {notice.trigger === "auto"
+            ? t.contextCompactedAuto
+            : t.contextCompacted}
+        </span>
+        {beforeTokens !== undefined && afterTokens !== undefined && (
+          <span className={`${chip} font-mono`}>
+            {compactTokenCount(beforeTokens)} → {compactTokenCount(afterTokens)}
+          </span>
+        )}
+      </ContextNotice>
+    )
+  }
+  if (notice.kind === "context_handoff") {
+    return (
+      <HandoffNotice
         notice={notice}
         messageId={messageId}
         threadId={parentId}

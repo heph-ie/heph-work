@@ -68,12 +68,20 @@ export interface PromptResult {
   text: string
   tokenUsage?: Turn["tokenUsage"]
   durationMs: number
+  compaction?: {
+    compacted: boolean
+    trigger?: "manual" | "auto"
+    summary?: string
+    beforeTokens?: number
+    afterTokens?: number
+  }
 }
 
 export type AcpSessionStatus =
   "connected" | "running" | "waiting_gate" | "held" | "closed"
 
 export interface AcpSessionHandle {
+  readonly availableCommands?: readonly AcpAvailableCommand[]
   handleId: string
   providerId: string
   acpSessionId: string

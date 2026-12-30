@@ -18,6 +18,8 @@ import {
   ChannelBusEngine,
   ChannelBusService,
   type ChannelWorktreeHost,
+  matchNativeSlashCommand,
+  nativeCommandForTurn,
 } from "./channel-service.js"
 import { collabPolicy, RUNNING_TASK_NEXT } from "./collab-mcp.js"
 import { DelegateLaunchLimiter } from "./delegate-limiter.js"
@@ -1354,6 +1356,260 @@ async function bareEngineRig() {
   }
   return { ...rig, acp, wt, engine, collab, input }
 }
+
+const commands = [{ name: "/COMPACT" }, { name: "review" }]
+
+async function slashRig() {
+  const rig = await bareEngineRig()
+  const open = rig.acp.openSession
+  rig.acp.openSession = async (opts) => ({
+    ...(await open(opts)),
+    availableCommands: commands,
+  })
+  return { ...rig, send: vi.spyOn(rig.acp, "sendPrompt") }
+}
+
+describe("native ACP commands", () => {
+  it("matches only complete advertised names", () => {
+    const advertised = [...commands, { name: "dev.build:run_2-fast" }]
+    expect(matchNativeSlashCommand("  /Compact\nfocus", advertised)).toBe(
+      "compact",
+    )
+    expect(
+      matchNativeSlashCommand("/dev.build:run_2-fast args", advertised),
+    ).toBe("dev.build:run_2-fast")
+    for (const body of [
+      "/compact!",
+      "/compact/path",
+      "run /review",
+      "/unknown",
+      "//review",
+    ])
+      expect(matchNativeSlashCommand(body, advertised)).toBeUndefined()
+    expect(matchNativeSlashCommand("/compact", [])).toBeUndefined()
+  })
+
+  it("excludes machine authors, delegated work and fanout", async () => {
+    const { store, thread, agents } = await slashRig()
+    const trigger = store.messages.append({
+      threadId: thread.id,
+      authorType: "human",
+      authorLabel: "human",
+      body: "/compact",
+    })
+    expect(nativeCommandForTurn(trigger, false, false, commands)).toBe(
+      "compact",
+    )
+    for (const authorType of ["agent", "system", "gate_resolution"] as const)
+      expect(
+        nativeCommandForTurn(
+          { ...trigger, authorType },
+          false,
+          false,
+          commands,
+        ),
+      ).toBeUndefined()
+    expect(nativeCommandForTurn(trigger, true, false, commands)).toBeUndefined()
+    expect(nativeCommandForTurn(trigger, false, true, commands)).toBeUndefined()
+    expect(
+      nativeCommandForTurn(
+        {
+          ...trigger,
+          delegationTargets: [
+            { kind: "agent", agentProfileId: agents.worker1.id },
+          ],
+        },
+        false,
+        false,
+        commands,
+      ),
+    ).toBeUndefined()
+  })
+
+  it("keeps attachments, mentions and unadvertised requests in the normal prompt", async () => {
+    const { store, engine, acp, thread, agents, workspaceId, send } =
+      await slashRig()
+    const image = store.artifacts.attach({
+      workspaceId,
+      threadId: thread.id,
+      kind: "image",
+      label: "shot.png",
+      uri: "file:///tmp/shot.png",
+    })
+    for (const input of [
+      { body: "/unknown" },
+      { body: "/compact", attachmentArtifactIds: [image.id] },
+      { body: "/compact @reviewer", mentionedAgentIds: [agents.reviewer.id] },
+    ]) {
+      await engine.postHumanMessage({ threadId: thread.id, ...input })
+      expect(acp.prompts.at(-1)?.text).toContain("Human message [#")
+    }
+    expect(send.mock.calls[1][1].blocks[1]).toMatchObject({
+      type: "image",
+      uri: image.uri,
+    })
+    expect(
+      store.messages
+        .listByThread(thread.id)
+        .some((m) => m.notice?.kind === "context_compacted"),
+    ).toBe(false)
+  })
+
+  it("quotes slash commands on automated dispatch", async () => {
+    const { store, engine, acp, agents } = await slashRig()
+    const home = store.agents.openHome(agents.lead.id, tmpDir("heph-bot-home-"))
+    const thread = store.threads.create({
+      channelId: home.channel.id,
+      workspaceId: home.workspace.id,
+      origin: { kind: "automation", sourceId: `bot-checkin:${agents.lead.id}` },
+    })
+    await engine.postHumanMessage({
+      threadId: thread.id,
+      body: "/compact",
+      executionAttemptId: crypto.randomUUID(),
+    })
+    expect(acp.prompts[0].text).toContain("/\u2060compact")
+  })
+
+  it("does not announce an interrupted /compact without a completion event", async () => {
+    const { engine, store, thread, send } = await slashRig()
+    send.mockResolvedValueOnce({
+      stopReason: "cancelled",
+      text: "Interrupted",
+      durationMs: 1,
+    })
+    await engine.postHumanMessage({ threadId: thread.id, body: "/compact" })
+    expect(send.mock.calls[0][1].blocks).toEqual([
+      { type: "text", text: "/compact" },
+    ])
+    expect(
+      store.messages
+        .listByThread(thread.id)
+        .some((m) => m.notice?.kind === "context_compacted"),
+    ).toBe(false)
+  })
+
+  it.each(["manual", "auto"] as const)(
+    "restores context once on the same session after %s compaction",
+    async (trigger) => {
+      const { ctx, store, engine, workspaceId, send } = await slashRig()
+      ctx.agentTools.register(
+        {
+          name: "skills_read",
+          description: "Read",
+          risk: "read",
+          inputJsonSchema: { type: "object" },
+          handler: () => ({ content: "Plan guidelines" }),
+        },
+        "skills",
+      )
+      const bot = store.agents.create({
+        name: "Planner",
+        providerId: "mock",
+        systemPrompt: "Coordinate work",
+        botConfig: {
+          ...BotConfigSchema.parse({ codeWork: "workers" }),
+          memoryEnabled: true,
+          skillNames: ["plan"],
+          projectAccess: "selected",
+          allowedWorkspaceIds: [workspaceId],
+        },
+      })
+      const { thread } = store.agents.openHome(bot.id, tmpDir("heph-bot-home-"))
+      store.memories.save({
+        scope: "bot",
+        agentProfileId: bot.id,
+        createdBy: "human",
+        title: "Preference",
+        body: "Short answers",
+      })
+      store.memories.save({
+        scope: "project",
+        workspaceId,
+        createdBy: "human",
+        title: "Convention",
+        body: "Use pnpm",
+      })
+      const post = async (body: string) => {
+        await engine.postHumanMessage({
+          threadId: thread.id,
+          body,
+          targetWorkspaceId: workspaceId,
+        })
+        return send.mock.calls.at(-1)?.[1].blocks
+      }
+      const session = () =>
+        store.memberSessions.getByThreadAgent(thread.id, bot.id)
+      await post("start")
+      const initial = session()
+      expect(initial?.acpSessionId).toBeTruthy()
+      expect(initial?.appliedPersonaHash).toBeTruthy()
+      const stats = {
+        summary: "Decisions",
+        beforeTokens: 42100,
+        afterTokens: 11400,
+      }
+      const manual = trigger === "manual"
+      send.mockResolvedValueOnce({
+        stopReason: "end_turn",
+        durationMs: 1,
+        text: manual ? "" : "done",
+        ...(manual ? {} : { compaction: { compacted: true, ...stats } }),
+      })
+      const blocks = await post(
+        manual ? "  /compact   keep decisions  " : "continue",
+      )
+      if (manual)
+        expect(blocks).toEqual([
+          { type: "text", text: "/compact   keep decisions" },
+        ])
+      const ledger = store.messages.listByThread(thread.id)
+      const turn = store.turns.listByThread(thread.id).at(-1)
+      const notices = ledger.filter(
+        (m) => m.notice?.kind === "context_compacted",
+      )
+      expect(notices).toMatchObject([
+        {
+          authorType: "system",
+          rootRequestId: turn?.triggerMessageId,
+          notice: {
+            kind: "context_compacted",
+            trigger,
+            ...(manual ? { command: "/compact" } : stats),
+          },
+        },
+      ])
+      expect(ledger.some((m) => m.authorType === "agent" && !m.body)).toBe(
+        false,
+      )
+      expect(turn?.status).toBe("completed")
+      expect(session()?.appliedPersonaHash).toBeUndefined()
+      expect(session()?.needsSessionReset).toBe(false)
+      expect(await post("/review   src\nmore")).toEqual([
+        { type: "text", text: "/review   src\nmore" },
+      ])
+      expect(session()?.appliedPersonaHash).toBeUndefined()
+      const next = await post("next")
+      for (const part of [
+        "<agent_persona",
+        "Heph Work owns persistent workspace orchestration",
+        "<bot_memory",
+        "<project_memory",
+        "<preloaded_skills>",
+        "Plan guidelines",
+      ])
+        expect(next?.[0]).toMatchObject({ text: expect.stringContaining(part) })
+      expect(session()?.appliedPersonaHash).toBe(initial?.appliedPersonaHash)
+      const later = await post("later")
+      expect(later?.[0]).toMatchObject({
+        text: expect.not.stringMatching(
+          /<(agent_persona|bot_memory|project_memory|preloaded_skills)/,
+        ),
+      })
+      expect(session()?.acpSessionId).toBe(initial?.acpSessionId)
+    },
+  )
+})
 
 describe("Bot Home delegation", () => {
   it("restricts discovery, explicit targets and inherited specialist defaults", async () => {

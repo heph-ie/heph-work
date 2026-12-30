@@ -591,6 +591,8 @@ export const en: Dictionary = {
   thinkingLevel: "Thinking",
   searchModels: "Search models…",
   noExtraOptions: "No extra options",
+  contextCompacted: "Context compacted",
+  contextCompactedAuto: "Context compacted automatically",
   handoffContext: "Handoff context",
   files: "Files",
   browse: "Browse",

@@ -813,3 +813,85 @@ it("keeps only the recent history and preserves a live reply's identity through 
   expect(count()).toBe(80)
   expect(screen.getByText(".".repeat(20))).toBeTruthy()
 })
+
+it("hides only silent manual compaction and leaves the next reply with its own turn", () => {
+  const { stores, show } = setup("dm")
+  stores.message.set(() => [
+    message(1, "human", "/compact"),
+    {
+      ...message(2, "system", ""),
+      rootRequestId: "m1",
+      notice: {
+        kind: "context_compacted",
+        trigger: "manual",
+        command: "/compact",
+      },
+    },
+    message(3, "human", "Continue"),
+    message(4, "Ada", "Continuing"),
+  ])
+  stores.turn.set(() => [
+    { ...turn, completedReply: "" },
+    {
+      ...turn,
+      id: "next",
+      triggerSequence: 3,
+      triggerMessageId: "m3",
+      completedReply: "Continuing",
+    },
+  ])
+  show()
+  expect(screen.getByTestId("human-msg-m1").textContent).toContain("/compact")
+  expect(screen.getByTestId("compaction-notice-m2").textContent).toContain(
+    "Context compacted",
+  )
+  expect(screen.queryByTestId("turn-turn")).toBeNull()
+  expect(screen.getByTestId("turn-next").textContent).toContain("Continuing")
+  act(() =>
+    stores.turnEvent.set(() => [
+      {
+        id: "tool",
+        turnId: "turn",
+        sequence: 1,
+        kind: "tool_call",
+        createdAt,
+        payload: { title: "Bash", toolCallId: "tc" },
+      },
+    ]),
+  )
+  expect(screen.getByTestId("turn-turn")).toBeTruthy()
+  expect(screen.getByTestId("turn-next").textContent).toContain("Continuing")
+})
+
+it("preserves a provider reply to /compact and an unrelated empty turn", () => {
+  const { stores, show } = setup("dm")
+  stores.message.set(() => [
+    message(1, "human", "/compact keep tests"),
+    { ...message(2, "Ada", "Retained tests"), rootRequestId: "m1" },
+    {
+      ...message(3, "system", ""),
+      rootRequestId: "m1",
+      notice: {
+        kind: "context_compacted",
+        trigger: "manual",
+        command: "/compact",
+      },
+    },
+    message(4, "human", "Continue"),
+  ])
+  stores.turn.set(() => [
+    { ...turn, completedReply: "Retained tests" },
+    {
+      ...turn,
+      id: "other",
+      triggerSequence: 4,
+      triggerMessageId: "m4",
+      completedReply: "",
+    },
+  ])
+  show()
+  expect(screen.getByTestId("turn-turn").textContent).toContain(
+    "Retained tests",
+  )
+  expect(screen.getByTestId("turn-other")).toBeTruthy()
+})

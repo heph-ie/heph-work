@@ -362,6 +362,14 @@ export const MessageNoticeSchema = z.discriminatedUnion("kind", [
     questionId: noticeId,
   }),
   z.object({
+    kind: z.literal("context_compacted"),
+    trigger: z.enum(["manual", "auto"]),
+    command: z.string().min(1).optional(),
+    summary: z.string().optional(),
+    beforeTokens: z.number().int().nonnegative().optional(),
+    afterTokens: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
     kind: z.literal("context_handoff"),
     handoffId: noticeId.optional(),
     fromVersion: z.number().int().nonnegative().optional(),
