@@ -3,17 +3,18 @@ import type {
   DelegatedQuestion,
   DelegatedTask,
 } from "@heph/protocol"
+import { Button } from "@heph/ui"
 import { ArrowUpRight } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { resolveAgentIdentity } from "../lib/agent-identity.js"
 import { useAgentLabels } from "../lib/useAgentLabels.js"
 import {
   useActivityInput,
   useThreadActivity,
 } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
 import { ApprovalCard } from "./ApprovalCard.js"
 import { QuestionReply } from "./QuestionReply.js"
 
@@ -92,13 +93,14 @@ function DecisionSource({
   )?.path
   const sourceId = agentId ?? task?.targetAgentProfileId
   const agent = sourceId ? labels.get(sourceId) : undefined
-  const name = agent?.name ?? sourceId
+  const { label: name, brandId } =
+    agent?.identity ?? resolveAgentIdentity({ id: sourceId })
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-secondary">
       {kind === "gate" && (
         <span className="font-medium text-status-warn-fg">{t.needsYou}</span>
       )}
-      {name && (
+      {sourceId && (
         <div
           className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full bg-subtle px-2 py-0.5 shadow-hairline"
           data-testid={task ? `bubbled-${kind}-pill-${id}` : undefined}
@@ -107,7 +109,7 @@ function DecisionSource({
             kind={agent?.kind}
             avatar={agent?.avatar}
             name={name}
-            providerId={agent?.providerId ?? name}
+            providerId={brandId ?? "?"}
             ringBg="var(--bg-subtle)"
             size="sm"
           />

@@ -8,6 +8,7 @@ import type {
 } from "@heph/plugin-sdk/client"
 
 import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
+import { createToastController } from "@heph/ui"
 import { resolveTerminalTheme } from "@heph/ui/theme"
 import type { Component, Context, Fiber } from "cordis"
 import { Context as CordisContext, Service } from "cordis"
@@ -22,7 +23,6 @@ import {
   resolveInspectorTab,
 } from "./lib/resource-registry.js"
 import { LayoutState, NavService } from "./nav.js"
-import { createToastController } from "./primitives/Toaster.js"
 import {
   createStore,
   createWorkbenchStores,

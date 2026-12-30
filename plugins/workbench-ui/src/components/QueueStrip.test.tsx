@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import type { MessageDelivery } from "@heph/protocol"
+import { createToastController } from "@heph/ui"
 import {
   act,
   cleanup,
@@ -12,7 +13,6 @@ import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
 import { en } from "../i18n/en.js"
 import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
-import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { ChatComposer } from "./ChatComposer.js"

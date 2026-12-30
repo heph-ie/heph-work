@@ -1,8 +1,14 @@
 import type { Workspace } from "@heph/protocol"
-import { Button, Dialog, Field, formatErrorMessage, Input } from "@heph/ui"
+import {
+  Button,
+  Dialog,
+  Field,
+  formatErrorMessage,
+  Input,
+  isImeCompositionKey,
+} from "@heph/ui"
 import { useEffect, useId, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import { upsertEntity } from "../lib/project-helpers.js"
 import { DirectoryPicker } from "./DirectoryPicker.js"
 

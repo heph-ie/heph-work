@@ -4,6 +4,7 @@ import {
   isProjectAllowedForBot,
   isProjectWorkspace,
 } from "@heph/protocol"
+import { isImeCompositionKey, Select, type SelectOption } from "@heph/ui"
 import {
   ArrowUp,
   Eye,
@@ -27,8 +28,8 @@ import {
 import { flushSync } from "react-dom"
 import { useApp } from "../app-context.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { resolveAgentIdentity } from "../lib/agent-identity.js"
 import { getDesktopBridge } from "../lib/desktop.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   ACCESS_LEVELS,
   type AccessLevel,
@@ -45,7 +46,6 @@ import { useThreadActivity } from "../lib/useThreadActivity.js"
 import { useWorktreeInspection } from "../lib/useWorktreeInspection.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import { Select, type SelectOption } from "../primitives/Select.js"
 import type { CommandResultMessage } from "../stores.js"
 import { BackgroundStrip } from "./BackgroundStrip.js"
 import { ComposerContextChip } from "./ComposerContextChip.js"
@@ -1144,6 +1144,10 @@ export function ChatComposer({
                   index ===
                   Math.min(selectedIndex, mentionCandidates.length - 1)
                 const section = mentionSection(mention)
+                const brandId =
+                  mention.kind === "file"
+                    ? undefined
+                    : resolveAgentIdentity(mention).brandId
                 const hint =
                   mention.kind === "file"
                     ? mention.label
@@ -1186,14 +1190,14 @@ export function ChatComposer({
                           kind="role"
                           avatar={mention.avatar}
                           name={mention.label}
-                          providerId={mention.providerId}
+                          providerId={brandId ?? "?"}
                           ringBg="var(--bg-surface)"
                           size="sm"
                         />
                       )}
                       {mention.kind === "engine" && (
                         <AgentIcon
-                          agentId={mention.providerId}
+                          agentId={brandId ?? "?"}
                           label={mention.label}
                           size={18}
                         />

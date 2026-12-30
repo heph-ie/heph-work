@@ -28,6 +28,8 @@ export const {
   TreeRow,
   createToastController,
   createTranslator,
+  formatByteSize,
+  formatCompactCount,
   formatErrorMessage,
   hasControlChar,
   isSafeMarkdownUrl,

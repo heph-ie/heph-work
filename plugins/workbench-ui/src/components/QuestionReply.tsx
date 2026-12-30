@@ -1,7 +1,6 @@
 import { normalizeGateOption } from "@heph/protocol"
+import { Button, isImeCompositionKey } from "@heph/ui"
 import { useApp } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
-import { Button } from "../primitives/Button.js"
 
 /** The caller owns the RPC. A peer reply must never resolve a human gate. */
 export function QuestionReply({

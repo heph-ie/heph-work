@@ -4,8 +4,10 @@ import {
   Dialog,
   EmptyState,
   Field,
+  formatCompactCount,
   formatErrorMessage,
   Input,
+  isImeCompositionKey,
   Select,
   StatusBadge,
   SurfaceCard,
@@ -15,7 +17,6 @@ import {
 import { RefreshCw, Trash2 } from "lucide-react"
 import { type KeyboardEvent, useEffect, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import type { DiscoverState } from "../plugin-restart.js"
 import type { PluginInstallTarget } from "../rpc-client.js"
 import { ColorSwatches } from "./ColorSwatches.js"
@@ -80,12 +81,6 @@ interface CatalogEntry
   installed: boolean
   assessment?: Assessment
   inspection?: Inspection
-}
-
-function formatMetric(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`
-  return String(value)
 }
 
 interface Catalog {
@@ -520,9 +515,11 @@ function PluginCard({
             <span className="text-xs text-ink-muted">
               {[
                 entry.downloads
-                  ? `↓ ${formatMetric(entry.downloads)}`
+                  ? `↓ ${formatCompactCount(entry.downloads, "fixed")}`
                   : undefined,
-                entry.stars ? `★ ${formatMetric(entry.stars)}` : undefined,
+                entry.stars
+                  ? `★ ${formatCompactCount(entry.stars, "fixed")}`
+                  : undefined,
               ]
                 .filter(Boolean)
                 .join(" · ")}

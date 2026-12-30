@@ -1,6 +1,14 @@
 import type { DecisionGate, NormalizedGateOption } from "@heph/protocol"
 import { acpPermissionOptions, normalizeGateOption } from "@heph/protocol"
-import { EmptyState, formatErrorMessage } from "@heph/ui"
+import {
+  Button,
+  EmptyState,
+  formatErrorMessage,
+  isImeCompositionKey,
+  SegmentedControl,
+  StatusBadge,
+  type StatusKind,
+} from "@heph/ui"
 import {
   Inbox,
   MessageSquare,
@@ -11,9 +19,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
+import { resolveAgentIdentity } from "../lib/agent-identity.js"
 import { isMacDesktop } from "../lib/desktop.js"
 import { formatRelativeTime } from "../lib/format.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import { permissionDetails } from "../lib/permission-details.js"
 import { asRecord, firstNonBlank, isRecord } from "../lib/record.js"
 import { submitGate } from "../lib/submit-gate.js"
@@ -21,9 +29,6 @@ import { selectThreadActivity } from "../lib/thread-activity.js"
 import { useAgentLabels } from "../lib/useAgentLabels.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
-import { SegmentedControl } from "../primitives/SegmentedControl.js"
-import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { AcpPermissionActions } from "./AcpPermissionActions.js"
 import { SheetHeader } from "./SheetHeader.js"
 
@@ -149,7 +154,6 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
   } = useApp()
   const gates = useStore(stores.gate)
   const workspaces = useStore(stores.workspace)
-  const agents = useStore(stores.agent)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
   const turns = useStore(stores.turn)
@@ -210,19 +214,19 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
       const turn = gate.turnId
         ? turns.find((tn) => tn.id === gate.turnId)
         : undefined
-      const agent =
-        (turn ? labels.get(turn.agentProfileId) : undefined) ??
-        (thread?.activeAgentProfileId
-          ? labels.get(thread.activeAgentProfileId)
-          : undefined) ??
-        (channel ? labels.get(channel.leadAgentId) : undefined) ??
-        agents.find((ag) => ag.workspaceId === gate.workspaceId)
-
-      const agentInfo = agent ?? {
-        name: channel?.name ?? "Agent",
-        providerId: "claude-code",
-        kind: "role" as const,
-        avatar: undefined,
+      const id =
+        turn?.agentProfileId ??
+        thread?.activeAgentProfileId ??
+        channel?.leadAgentId
+      const agent = id ? labels.get(id) : undefined
+      const identity =
+        agent?.identity ??
+        resolveAgentIdentity({ id, label: channel?.name ?? "Agent" })
+      const agentInfo = {
+        name: identity.label,
+        providerId: identity.brandId ?? "?",
+        kind: agent?.kind,
+        avatar: agent?.avatar,
       }
 
       const worktree = thread?.worktreeId
@@ -231,7 +235,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
 
       return { workspace, thread, channel, turn, agent: agentInfo, worktree }
     },
-    [agents, channels, threads, turns, workspaces, worktrees, labels],
+    [channels, threads, turns, workspaces, worktrees, labels],
   )
 
   const tabGates = tab === "open" ? pendingGates : resolvedGates
@@ -832,7 +836,7 @@ export function NeedsYouInbox({ onClose }: { onClose: () => void }) {
               kind={focusedMeta?.agent.kind}
               avatar={focusedMeta?.agent.avatar}
               name={focusedMeta?.agent.name ?? "Agent"}
-              providerId={focusedMeta?.agent.providerId ?? "claude-code"}
+              providerId={focusedMeta?.agent.providerId ?? "?"}
               size="sm"
             />
             <span className="truncate font-medium text-ink-primary">

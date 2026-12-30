@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { createToastController } from "@heph/ui"
 import {
   act,
   cleanup,
@@ -12,7 +13,6 @@ import {
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
 import { consumePluginRestart, savePluginRestart } from "../plugin-restart.js"
-import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { SettingsPluginsView } from "./SettingsPluginsView.js"

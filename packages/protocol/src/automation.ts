@@ -176,6 +176,33 @@ export const WorkTodoAssigneeKindSchema = z.enum([
   "agent",
 ])
 export type WorkTodoAssigneeKind = z.infer<typeof WorkTodoAssigneeKindSchema>
+
+/** Patches omit untouched fields and use null to clear a previous agent. */
+export function normalizeWorkTodoAssignee<T>(
+  {
+    assigneeKind,
+    agentProfileId,
+  }: { assigneeKind?: unknown; agentProfileId?: T },
+  mode: "create" | "patch" = "create",
+) {
+  if (
+    mode === "patch" &&
+    assigneeKind === undefined &&
+    agentProfileId === undefined
+  )
+    return {}
+  const kind = WorkTodoAssigneeKindSchema.parse(
+    assigneeKind ?? (agentProfileId ? "agent" : "unassigned"),
+  )
+  if (kind !== "agent")
+    return {
+      assigneeKind: kind,
+      agentProfileId: mode === "patch" ? null : undefined,
+    }
+  if (agentProfileId === undefined) return { assigneeKind: kind }
+  return { assigneeKind: kind, agentProfileId }
+}
+
 export const WorkTodoCreatorKindSchema = z.enum([
   "human",
   "agent",

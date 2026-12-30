@@ -1,9 +1,12 @@
-import { formatErrorMessage, useAsyncResource } from "@heph/ui"
+import {
+  Button,
+  formatErrorMessage,
+  isImeCompositionKey,
+  useAsyncResource,
+} from "@heph/ui"
 import { ArrowUp, Folder, FolderOpen } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
-import { Button } from "../primitives/Button.js"
 
 interface DirectoryEntry {
   name: string

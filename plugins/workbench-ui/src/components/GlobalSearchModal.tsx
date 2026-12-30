@@ -1,12 +1,16 @@
 import { isProjectWorkspace } from "@heph/protocol"
-import { type CommandItem, Dialog as Modal, useAsyncResource } from "@heph/ui"
+import {
+  type CommandItem,
+  isImeCompositionKey,
+  Dialog as Modal,
+  useAsyncResource,
+} from "@heph/ui"
 import { FileText, Folder } from "lucide-react"
 import { Fragment, type ReactNode, useMemo, useState } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { delay } from "../lib/delay.js"
 import { isMacDesktop } from "../lib/desktop.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   activityPriority,
   selectThreadActivity,

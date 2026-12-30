@@ -328,15 +328,10 @@ export function ThreadOverview({
   )
   const path = tree?.path ?? thread?.repoPath ?? workspace?.rootPath
   const messages = readIndexedGroup(
-    useStore(stores.messagesByThreadId ?? stores.message),
+    useStore(stores.messagesByThreadId),
     threadId,
-    (m) => m.threadId,
   )
-  const turns = readIndexedGroup(
-    useStore(stores.turnsByThreadId ?? stores.turn),
-    threadId,
-    (tr) => tr.threadId,
-  )
+  const turns = readIndexedGroup(useStore(stores.turnsByThreadId), threadId)
   const events = useStore(stores.overviewEventsByTurnId)
   const tasks = useStore(stores.delegatedTask)
   const providers = useProviderSubagents(threadId)

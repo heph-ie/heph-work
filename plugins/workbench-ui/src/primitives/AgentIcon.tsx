@@ -1,4 +1,8 @@
 import { type ComponentType, memo, useId } from "react"
+import {
+  type BRANDED_PRESET_IDS,
+  resolveAgentIdentity,
+} from "../lib/agent-identity.js"
 
 /**
  * Official agent brand SVG marks, migrated from
@@ -142,12 +146,13 @@ const PiMonoIcon = memo(function PiMonoIcon({ size = "1em" }: IconProps) {
 /** Neutral initial-letter fallback for custom agent profiles. */
 function InitialMark({
   label,
+  initial,
   size,
 }: {
   label: string
+  initial: string
   size: string | number
 }) {
-  const initial = (label.trim()[0] ?? "?").toUpperCase()
   return (
     <svg
       height={typeof size === "number" ? size : "1em"}
@@ -174,7 +179,10 @@ function InitialMark({
   )
 }
 
-const BRAND_ICONS: Record<string, ComponentType<IconProps>> = {
+const BRAND_ICONS: Record<
+  (typeof BRANDED_PRESET_IDS)[number],
+  ComponentType<IconProps>
+> = {
   "claude-code": ClaudeCodeColorIcon,
   codex: CodexColorIcon,
   opencode: OpenCodeMonoIcon,
@@ -183,7 +191,7 @@ const BRAND_ICONS: Record<string, ComponentType<IconProps>> = {
 }
 
 /** All v2 preset IDs that ship an official (or authored) brand mark. */
-export const BRANDED_PRESET_IDS = Object.keys(BRAND_ICONS)
+export { BRANDED_PRESET_IDS } from "../lib/agent-identity.js"
 
 export interface AgentIconProps {
   /** v2 ACP preset id (`claude-code` | `codex` | `opencode` | `pi` | `antigravity`) or any custom profile id. */
@@ -201,13 +209,21 @@ export function AgentIcon({
   className,
   size = "1em",
 }: AgentIconProps) {
-  const Mark = BRAND_ICONS[agentId]
+  const { brandId, fallbackInitial } = resolveAgentIdentity({
+    providerId: agentId,
+    label,
+  })
+  const Mark = brandId && BRAND_ICONS[brandId]
   return (
     <span
       className={className}
       style={{ display: "inline-flex", alignItems: "center" }}
     >
-      {Mark ? <Mark size={size} /> : <InitialMark label={label} size={size} />}
+      {Mark ? (
+        <Mark size={size} />
+      ) : (
+        <InitialMark initial={fallbackInitial} label={label} size={size} />
+      )}
     </span>
   )
 }

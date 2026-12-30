@@ -2,6 +2,7 @@ import type {
   AgentAvatar as AgentAvatarModel,
   ExplicitDelegationTarget,
 } from "@heph/protocol"
+import { isImeCompositionKey } from "@heph/ui"
 import { type Editor, Node } from "@tiptap/core"
 import type { Node as DocNode } from "@tiptap/pm/model"
 import {
@@ -20,7 +21,7 @@ import {
   useRef,
   useState,
 } from "react"
-import { isImeCompositionKey } from "../lib/ime.js"
+import { resolveAgentIdentity } from "../lib/agent-identity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
 import {
@@ -43,6 +44,7 @@ export interface ChipAttrs {
 function Chip({ node, selected }: NodeViewProps) {
   const { kind, source, label, path, providerId, avatar } =
     node.attrs as ChipAttrs
+  const { brandId } = resolveAgentIdentity({ providerId, label })
   return (
     <NodeViewWrapper
       as="span"
@@ -60,11 +62,11 @@ function Chip({ node, selected }: NodeViewProps) {
               kind="role"
               avatar={avatar}
               name={label}
-              providerId={providerId ?? label}
+              providerId={brandId ?? "?"}
               size="xs"
             />
           ) : (
-            <AgentIcon agentId={providerId ?? label} label={label} size={12} />
+            <AgentIcon agentId={brandId ?? "?"} label={label} size={12} />
           )}
           @{label}
         </span>

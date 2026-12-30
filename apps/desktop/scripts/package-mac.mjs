@@ -354,6 +354,9 @@ export function validateBundle(bundle) {
   const resources = path.join(bundle, "Contents", "Resources")
   for (const file of ["main.js", "preload.cjs", "browser-guest.cjs"])
     requireFile(path.join(resources, "app/dist", file))
+  requireFile(
+    path.join(resources, "app/node_modules/@heph/node-kit/dist/index.js"),
+  )
   const runtime = path.join(resources, "runtime")
   requireFile(path.join(runtime, "packages/daemon/dist/cli.js"))
   requireFile(path.join(runtime, "plugins/workbench-ui/dist/web/index.html"))
@@ -529,6 +532,10 @@ function buildRelease(stage, electronAppSrc, desktopDist) {
   // 5. Stage self-contained daemon + plugins + web UI runtime
   stageRuntime(path.join(resourcesDir, "runtime"), repoRoot)
 
+  createRelativeSymlink(
+    path.join(appDir, "node_modules/@heph/node-kit"),
+    path.join(resourcesDir, "runtime/packages/node-kit"),
+  )
   validateBundle(appBundlePath)
 
   // 6. Ad-hoc sign the modified bundle (required on Apple Silicon)

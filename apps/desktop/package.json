@@ -10,6 +10,9 @@
     "build": "tsc -p tsconfig.build.json",
     "package:mac": "node scripts/package-mac.mjs"
   },
+  "dependencies": {
+    "@heph/node-kit": "workspace:*"
+  },
   "devDependencies": {
     "@heph/daemon": "workspace:*",
     "@types/node": "^22.19.0",

@@ -5,6 +5,7 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
+import { Toaster } from "@heph/ui"
 import {
   act,
   cleanup,
@@ -23,7 +24,6 @@ import {
   classifyRunKind,
   resolveRunPresentation,
 } from "../lib/delegation-roster.js"
-import { Toaster } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import {

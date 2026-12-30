@@ -1,5 +1,11 @@
 import type { ProviderSubagent } from "@heph/protocol"
-import { EmptyState, InspectorTabs, Tooltip } from "@heph/ui"
+import {
+  Button,
+  EmptyState,
+  InspectorTabs,
+  StatusBadge,
+  Tooltip,
+} from "@heph/ui"
 import {
   ArrowUpRight,
   FileDiff,
@@ -38,8 +44,6 @@ import { useStopExecution } from "../lib/useStopExecution.js"
 import type { StreamCommands } from "../lib/useStreamScroll.js"
 import { useActivityInput, useMarkRead } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
 import type { SubagentInspector } from "../routes.js"
 import { ChatComposer } from "./ChatComposer.js"
 import { RosterRow, SubagentAvatar } from "./DelegationRoster.js"

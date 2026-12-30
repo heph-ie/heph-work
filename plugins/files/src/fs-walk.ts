@@ -3,6 +3,7 @@ import { lstat, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { GitError, gitDiagnostic, runGit } from "@heph/node-kit/git"
+import type { WorkspaceDirEntry } from "@heph/protocol"
 import { containedPath } from "./path-safety.js"
 
 const MAX_SEARCH_PATHS = 100_000
@@ -165,7 +166,7 @@ export async function listWorkspaceDir(rootDir: string, relPath?: string) {
   const entries = await readdir(targetDir, { withFileTypes: true })
   if (containedPath(realRoot, input, true) !== targetDir)
     throw new Error("Directory changed")
-  const result: Array<{ name: string; path: string; kind: "dir" | "file" }> = []
+  const result: WorkspaceDirEntry[] = []
   for (const entry of entries) {
     const { name } = entry
     if (name === ".git" || name === ".DS_Store" || name === "Thumbs.db")

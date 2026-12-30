@@ -2,6 +2,12 @@
 
 import type { DaemonEventEnvelope } from "@heph/protocol"
 import {
+  CommandMenu,
+  createToastController,
+  isImeCompositionKey,
+  Toaster,
+} from "@heph/ui"
+import {
   act,
   cleanup,
   fireEvent,
@@ -37,7 +43,6 @@ import { TurnStream } from "./components/TurnStream.js"
 import { hydrateStores } from "./hydration.js"
 import { en } from "./i18n/en.js"
 import { zhCN } from "./i18n/zh-CN.js"
-import { isImeCompositionKey } from "./lib/ime.js"
 import { renderMarkdown, stripMarkdown } from "./lib/markdown.js"
 import { DEFAULT_ACCESS_LEVEL_STORAGE_KEY } from "./lib/permissions.js"
 import { PREFERENCES_STORAGE_KEY, readPreferences } from "./lib/preferences.js"
@@ -47,8 +52,6 @@ import { summarizeToolTrace } from "./lib/turn-event-format.js"
 import { LayoutState, NavService } from "./nav.js"
 import { AgentAvatar, MORANDI_AVATAR_TONES } from "./primitives/AgentAvatar.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "./primitives/AgentIcon.js"
-import { CommandMenu } from "./primitives/CommandMenu.js"
-import { createToastController, Toaster } from "./primitives/Toaster.js"
 import { DaemonRpcClient } from "./rpc-client.js"
 import { createStore, createWorkbenchStores } from "./stores.js"
 import { ChannelThreadView } from "./views/ChannelThreadView.js"

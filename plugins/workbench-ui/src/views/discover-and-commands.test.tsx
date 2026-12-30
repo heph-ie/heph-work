@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { createToastController } from "@heph/ui"
 import {
   act,
   cleanup,
@@ -15,7 +16,6 @@ import { createClientKernel } from "../client-kernel.js"
 import { ChatComposer } from "../components/ChatComposer.js"
 import { TurnStream } from "../components/TurnStream.js"
 import { dispatchOpenWorkspaceFile } from "../lib/ui-events.js"
-import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createStore, createWorkbenchStores } from "../stores.js"
 import { SettingsDiscoverTab } from "./SettingsDiscoverTab.js"

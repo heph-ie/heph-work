@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
+
+import { createToastController } from "@heph/ui"
 import { act, cleanup, renderHook } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest"
 import { AppProvider } from "../app-context.js"
-import { createToastController } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { useStopExecution } from "./useStopExecution.js"

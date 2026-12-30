@@ -103,6 +103,7 @@ it("validates core hosts and rejects symlinks escaping the bundle", () => {
   const bundle = join(root, "Heph Work.app")
   const files = [
     "app/dist/main.js",
+    "app/node_modules/@heph/node-kit/dist/index.js",
     "app/dist/preload.cjs",
     "app/dist/browser-guest.cjs",
     "runtime/packages/daemon/dist/cli.js",

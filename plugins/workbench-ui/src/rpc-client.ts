@@ -5,6 +5,8 @@ import type {
   DaemonEventEnvelope,
   RpcResponse,
   StoreDomainEvent,
+  WorkspaceDirEntry,
+  WorkspaceFileContent,
 } from "@heph/protocol"
 import {
   ArtifactRefSchema,
@@ -82,36 +84,6 @@ export interface RevertCheckpointResult {
   restoredCheckpointId: string
   safetyCheckpointId: string
 }
-
-export type WorkspaceDirEntry = {
-  name: string
-  path: string
-  kind: "dir" | "file"
-}
-
-export type WorkspaceFileContent =
-  | {
-      path: string
-      size: number
-      kind: "text"
-      language: string
-      content: string
-      truncated: boolean
-    }
-  | {
-      path: string
-      size: number
-      kind: "image"
-      mimeType: string
-      previewUrl: string
-    }
-  | {
-      path: string
-      size: number
-      kind: "binary"
-      mimeType: string
-      previewUrl: string
-    }
 
 export type ExternalAppId = "finder" | "terminal" | "zed" | "vscode" | "cursor"
 

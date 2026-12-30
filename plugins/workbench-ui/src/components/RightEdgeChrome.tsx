@@ -1,3 +1,4 @@
+import { Button } from "@heph/ui"
 import { PanelRight, Settings } from "lucide-react"
 import {
   useContext,
@@ -15,7 +16,6 @@ import { channelThreadSelection } from "../lib/project-helpers.js"
 import { resolveInspectorTab } from "../lib/resource-registry.js"
 import { rememberedSubagent } from "../lib/subagent-tabs.js"
 import { useProviderSubagents } from "../lib/useProviderSubagents.js"
-import { Button } from "../primitives/Button.js"
 import { CompactChrome } from "./OverlayHost.js"
 import { SlotMount } from "./SlotMount.js"
 

@@ -7,7 +7,13 @@ import type {
   Turn,
   TurnEvent,
 } from "@heph/protocol"
-import { SurfaceCard, Tooltip } from "@heph/ui"
+import {
+  formatCompactCount,
+  StatusBadge,
+  type StatusKind,
+  SurfaceCard,
+  Tooltip,
+} from "@heph/ui"
 import { ArrowDown, Coins, GitFork, Info } from "lucide-react"
 import {
   Component,
@@ -31,6 +37,7 @@ import {
 } from "../app-context.js"
 import type { MessageRendererSpec } from "../client-kernel.js"
 import { useStore, useUiSlots } from "../hooks.js"
+import { resolveAgentIdentity } from "../lib/agent-identity.js"
 import {
   MarkdownImage,
   type MarkdownOptions,
@@ -49,7 +56,6 @@ import { type StreamCommands, useStreamScroll } from "../lib/useStreamScroll.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
 import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import type { SlashSource } from "../primitives/SlashCommandPill.js"
-import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 import { type MessageCard, readIndexedGroup } from "../stores.js"
 import { DelegationRoster, useDelegationRosters } from "./DelegationRoster.js"
 import { HandoffStrip } from "./HandoffStrip.js"
@@ -63,7 +69,6 @@ import {
 import { SlotMount } from "./SlotMount.js"
 import {
   CompactingContextRow,
-  compactTokenCount,
   noticeClass,
   SystemNoticeRow,
 } from "./SystemNoticeRow.js"
@@ -147,7 +152,7 @@ function TokenUsage({ turn }: { turn?: Turn }) {
   const usage = turn?.tokenUsage
   if (!turn || !usage || !(usage.inputTokens + usage.outputTokens)) return null
   const total = usage.inputTokens + usage.outputTokens
-  const compact = compactTokenCount(total)
+  const compact = formatCompactCount(total, "fixed")
   const count = t.tokensShort(usage.inputTokens, usage.outputTokens)
   return (
     <Tooltip content={`${t.tokenUsageLabel} · ${count}`}>
@@ -454,7 +459,12 @@ const AssistantRow = memo(function AssistantRow({
   const id = message ? message.id : turn.id
   const createdAt = message ? message.createdAt : turn.createdAt
   const agentId = message?.agentProfileId ?? turn?.agentProfileId
-  const displayName = agent?.name ?? message?.authorLabel ?? agentId ?? ""
+  const { label: displayName, brandId } = resolveAgentIdentity({
+    id: agentId,
+    name: agent?.name,
+    providerId: agent?.providerId,
+    label: message?.authorLabel,
+  })
   const roleLabel = isSubagent
     ? t.subagent
     : leadAgentId && agentId === leadAgentId
@@ -701,7 +711,7 @@ const AssistantRow = memo(function AssistantRow({
                 kind={agent?.kind}
                 avatar={agent?.avatar}
                 name={displayName}
-                providerId={agent?.providerId ?? agentId ?? "codex"}
+                providerId={brandId ?? "?"}
                 size="md"
               />
               <span className="truncate text-[14px] font-semibold text-ink-primary">
@@ -965,18 +975,9 @@ export function TurnStream({
 
   const agents = useStore(stores.agent)
   const labels = useAgentLabels()
-  const messages = useStore(
-    stores.messagesByThreadId ??
-      (stores.message as unknown as typeof stores.messagesByThreadId),
-  )
-  const turns = useStore(
-    stores.turnsByThreadId ??
-      (stores.turn as unknown as typeof stores.turnsByThreadId),
-  )
-  const turnEvents = useStore(
-    stores.turnEventsByTurnId ??
-      (stores.turnEvent as unknown as typeof stores.turnEventsByTurnId),
-  )
+  const messages = useStore(stores.messagesByThreadId)
+  const turns = useStore(stores.turnsByThreadId)
+  const turnEvents = useStore(stores.turnEventsByTurnId)
   const threads = useStore(stores.thread)
   const thread = threads.find((th) => th.id === threadId)
   channelId ??= thread?.channelId
@@ -990,14 +991,8 @@ export function TurnStream({
   const artifacts = useStore(stores.artifact)
   const allDelegatedTasks = useStore(stores.delegatedTask)
   const daemon = useStore(stores.daemon)
-  const threadMessages = useMemo(
-    () => readIndexedGroup(messages, threadId, (m) => m.threadId),
-    [messages, threadId],
-  )
-  const threadTurns = useMemo(
-    () => readIndexedGroup(turns, threadId, (tr) => tr.threadId),
-    [turns, threadId],
-  )
+  const threadMessages = readIndexedGroup(messages, threadId)
+  const threadTurns = readIndexedGroup(turns, threadId)
   const commandResults = useMemo(
     () => commands.filter((m) => m.threadId === threadId),
     [commands, threadId],
@@ -1045,7 +1040,7 @@ export function TurnStream({
         return true
       if (entry.turn?.artifactIds?.length || gatesByTurn.has(entry.id))
         return true
-      const events = readIndexedGroup(turnEvents, entry.id, (e) => e.turnId)
+      const events = readIndexedGroup(turnEvents, entry.id)
       return (
         events.some(
           (event) => event.kind === "diff" || event.kind === "plan_step",
@@ -1066,18 +1061,14 @@ export function TurnStream({
     )
     return children.map((child) => {
       const worktree = worktrees.find((wt) => wt.id === child.worktreeId)
-      const childTurn = readIndexedGroup(
-        turns,
-        child.id,
-        (tr) => tr.threadId,
-      ).at(-1)
+      const childTurn = readIndexedGroup(turns, child.id).at(-1)
       const childAgent = labels.get(
         childTurn?.agentProfileId ?? child.activeAgentProfileId ?? "",
       )
       return {
         threadId: child.id,
         title: child.title ?? childAgent?.name ?? t.subagent,
-        agentId: childAgent?.providerId ?? "?",
+        agentId: childAgent?.identity.brandId ?? "?",
         agentLabel: childAgent?.name ?? "",
         agentKind: childAgent?.kind,
         avatar: childAgent?.avatar,
@@ -1093,8 +1084,7 @@ export function TurnStream({
   const eventCount = useMemo(
     () =>
       threadTurns.reduce(
-        (count, turn) =>
-          count + readIndexedGroup(turnEvents, turn.id, (e) => e.turnId).length,
+        (count, turn) => count + readIndexedGroup(turnEvents, turn.id).length,
         0,
       ),
     [threadTurns, turnEvents],
@@ -1190,9 +1180,7 @@ export function TurnStream({
       }
       case "assistant": {
         const { turn, source, message } = entry
-        const events = turn
-          ? readIndexedGroup(turnEvents, turn.id, (e) => e.turnId)
-          : noEvents
+        const events = turn ? readIndexedGroup(turnEvents, turn.id) : noEvents
         return (
           <>
             {source && message && (
@@ -1200,9 +1188,8 @@ export function TurnStream({
                 chain={[
                   {
                     fromAgentId:
-                      labels.get(source.agentProfileId ?? "")?.providerId ??
-                      source.agentProfileId ??
-                      "?",
+                      labels.get(source.agentProfileId ?? "")?.identity
+                        .brandId ?? "?",
                     fromLabel: source.authorLabel,
                     toAgentId: message.agentProfileId ?? "?",
                     toLabel: message.authorLabel,

@@ -1,6 +1,10 @@
 import { encodeWorkspaceFileUri } from "@heph/plugin-sdk/client"
 import type { ResolvedPluginTheme } from "@heph/plugin-sdk/schema"
-import { ConfirmProvider } from "@heph/ui"
+import {
+  ConfirmProvider,
+  createToastController,
+  type ToastController,
+} from "@heph/ui"
 import {
   createContext,
   type ReactNode,
@@ -38,10 +42,6 @@ import {
 } from "./lib/preferences.js"
 import { isSettingsRoute } from "./lib/project-helpers.js"
 import type { LayoutState, NavService } from "./nav.js"
-import {
-  createToastController,
-  type ToastController,
-} from "./primitives/Toaster.js"
 import type { InspectorState, MainRoute } from "./routes.js"
 import type { DaemonRpcClient } from "./rpc-client.js"
 import { createStore, type Store, type WorkbenchStores } from "./stores.js"

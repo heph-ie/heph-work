@@ -1,4 +1,5 @@
 import type { AgentProfile, MemberSession, Turn } from "@heph/protocol"
+import { formatCompactCount } from "@heph/ui"
 import { useMemo } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
@@ -95,20 +96,13 @@ export function useContextUsage(
   )
   const agent = useStore(stores.agent).find((a) => a.id === agentProfileId)
   const turns = readIndexedGroup(
-    useStore(stores.turnsByThreadId ?? stores.turn),
+    useStore(stores.turnsByThreadId),
     threadId ?? "",
-    (t) => t.threadId,
   )
   return useMemo(
     () => resolveContextUsage(session, turns, agent),
     [session, turns, agent],
   )
-}
-
-function shortCount(value: number) {
-  if (value >= 1_000_000) return `${Number((value / 1_000_000).toFixed(2))}M`
-  if (value >= 1000) return `${Number((value / 1000).toFixed(1))}k`
-  return String(value)
 }
 
 export function formatContextUsage({
@@ -117,5 +111,5 @@ export function formatContextUsage({
   used,
   size,
 }: ContextUsageInfo) {
-  return `${estimated ? "≈" : ""}${percent}% · ${shortCount(used)} / ${shortCount(size)}`
+  return `${estimated ? "≈" : ""}${percent}% · ${formatCompactCount(used)} / ${formatCompactCount(size)}`
 }

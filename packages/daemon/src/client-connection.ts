@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises"
-import { homedir } from "node:os"
 import { join } from "node:path"
+import { resolveDaemonHomeDir } from "@heph/node-kit"
 import {
   type DaemonEventEnvelope,
   DaemonEventEnvelopeSchema,
@@ -45,7 +45,7 @@ async function readUrl(home: string) {
 export async function discoverConnection(
   options: Partial<Connection> & { home?: string } = {},
 ): Promise<Connection> {
-  const home = options.home ?? process.env.HEPH_HOME ?? join(homedir(), ".heph")
+  const home = options.home ?? resolveDaemonHomeDir()
   const url = options.url ?? process.env.HEPH_URL ?? (await readUrl(home))
   const token = (
     options.token ??

@@ -1,4 +1,10 @@
-import { type AgentProfile, isReasoningOptionId } from "@heph/protocol"
+import {
+  type AgentProfile,
+  isPermissionNativeMode,
+  isReadonlyNativeMode,
+  isReasoningOptionId,
+  mapAccessLevelToNativeMode,
+} from "@heph/protocol"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useApp } from "../../app-context.js"
 import { useStore } from "../../hooks.js"
@@ -7,16 +13,12 @@ import {
   type AccessLevel,
   accessLevelFromAgent,
   agentFieldsFromAccessLevel,
-  isPermissionNativeMode,
-  mapAccessLevelToNativeMode,
   readDefaultAccessLevel,
   updateAgentAccess,
 } from "../../lib/permissions.js"
 import { upsertEntity } from "../../lib/project-helpers.js"
 import type { EnginePreset } from "../../lib/useEngineIds.js"
 import { type AcpConfigOption, flattenConfigOptions } from "./configOptions.js"
-
-const READONLY_MODE_IDS = new Set(["read-only", "readonly", "plan", "ask-only"])
 
 interface AcpModelInfo {
   modelId: string
@@ -425,7 +427,7 @@ export function useComposerSessionMeta({
 
     if (isReadonlyTarget) {
       const readonlyOptions = nonPermOptions.filter((opt) =>
-        READONLY_MODE_IDS.has(opt.value.trim().toLowerCase()),
+        isReadonlyNativeMode(opt.value),
       )
       if (readonlyOptions.length === 0) {
         return null

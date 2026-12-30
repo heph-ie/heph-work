@@ -1,3 +1,4 @@
+import { isImeCompositionKey } from "@heph/ui"
 import {
   type RefObject,
   useLayoutEffect,
@@ -5,7 +6,6 @@ import {
   useRef,
   useState,
 } from "react"
-import { isImeCompositionKey } from "./ime.js"
 import {
   type Anchor,
   readAnchor,

@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import type { AgentProfile, DaemonEventEnvelope } from "@heph/protocol"
+import { createToastController, Toaster } from "@heph/ui"
 import {
   act,
   cleanup,
@@ -24,7 +25,6 @@ import {
   writeDefaultHostToolsPolicy,
 } from "../lib/permissions.js"
 import { readPreferences } from "../lib/preferences.js"
-import { createToastController, Toaster } from "../primitives/Toaster.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
 import { SettingsAcpAgentsView } from "./SettingsAcpAgentsView.js"

@@ -1,16 +1,22 @@
 /** @vitest-environment jsdom */
 
+import {
+  type CommandItem,
+  CommandMenu,
+  createToastController,
+  DropdownMenu,
+  type DropdownMenuItem,
+  SegmentedControl,
+  Select,
+  type SelectOption,
+  Switch,
+  Toaster,
+} from "@heph/ui"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { AppProvider, useApp } from "../app-context.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import { createWorkbenchStores } from "../stores.js"
-import { type CommandItem, CommandMenu } from "./CommandMenu.js"
-import { DropdownMenu, type DropdownMenuItem } from "./DropdownMenu.js"
-import { SegmentedControl } from "./SegmentedControl.js"
-import { Select, type SelectOption } from "./Select.js"
-import { Switch } from "./Switch.js"
-import { createToastController, Toaster } from "./Toaster.js"
 
 afterEach(() => {
   vi.useRealTimers()

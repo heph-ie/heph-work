@@ -43,6 +43,10 @@ import {
 import { type PoolTimings, SessionPool } from "./session-pool.js"
 
 export {
+  isPermissionNativeMode,
+  mapAccessLevelToNativeMode,
+} from "@heph/protocol"
+export {
   decideByPolicy,
   extractSessionMetaFromNewSession,
   forkSessionOnConnection,
@@ -63,8 +67,6 @@ export {
   type AccessLevel,
   extractToolCallPaths,
   isPathWithinWorkspace,
-  isPermissionNativeMode,
-  mapAccessLevelToNativeMode,
   type PermissionPolicy,
   type ToolCallPathInspectable,
 } from "./permission-mapping.js"
@@ -952,4 +954,4 @@ declare module "cordis" {
   }
 }
 
-export * from "./prompt-tags.js"
+export { escapePromptTags } from "@heph/protocol"

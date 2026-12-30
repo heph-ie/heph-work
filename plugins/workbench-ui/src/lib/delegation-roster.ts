@@ -8,8 +8,8 @@ import type {
   TurnEvent,
   Worktree,
 } from "@heph/protocol"
+import type { StatusKind } from "@heph/ui"
 import type { Dictionary } from "../i18n/index.js"
-import type { StatusKind } from "../primitives/StatusBadge.js"
 import { providerKey } from "./provider-subagents.js"
 import { providerText } from "./provider-text.js"
 import { asRecord, firstNonBlank } from "./record.js"

@@ -1,6 +1,6 @@
 import type { AcpPermissionOption } from "@heph/protocol"
+import { Button } from "@heph/ui"
 import { useApp } from "../app-context.js"
-import { Button } from "../primitives/Button.js"
 
 const actions = {
   allow_once: "approve",

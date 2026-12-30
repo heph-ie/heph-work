@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
@@ -11,6 +10,7 @@ import {
   loadPatchTree,
   PluginManager,
 } from "@heph/kernel"
+import { resolveDaemonHomeDir } from "@heph/node-kit"
 import { resolvePluginTree } from "./plugin-resolver.js"
 import { CORE_PLUGIN_IDS, startDaemon } from "./server.js"
 
@@ -81,16 +81,6 @@ const CORE_BASELINE_PLUGINS = Object.fromEntries(
   CORE_PLUGIN_IDS.map((id) => [id, { enabled: true }]),
 )
 
-export function defaultDaemonHomeDir(
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const override = env.HEPH_HOME?.trim()
-  if (override !== undefined && override !== "") {
-    return path.resolve(override)
-  }
-  return path.join(os.homedir(), ".heph")
-}
-
 /**
  * Pre-resolve every enabled plugin id in the patch tree to a Cordis
  * component (BF-1 / cycle-free assembly). The daemon never statically
@@ -121,7 +111,7 @@ export async function main(argv: string[]): Promise<number> {
   const homeDir =
     typeof flags.home === "string"
       ? path.resolve(flags.home)
-      : defaultDaemonHomeDir()
+      : resolveDaemonHomeDir()
   const profilesDir =
     typeof flags["profiles-dir"] === "string"
       ? flags["profiles-dir"]

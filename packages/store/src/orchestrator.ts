@@ -39,6 +39,8 @@ import {
   isProjectAllowedForBot,
   isProjectWorkspace,
   isTerminalDelegatedTaskStatus,
+  isTurnExecuting,
+  isTurnTerminal,
   type MemberSession,
   MemberSessionSchema,
   MemoryEntrySchema,
@@ -3517,7 +3519,7 @@ export class Orchestrator {
     const turn = this.mustTurn(gate.turnId)
     if (turn.threadId !== gate.threadId)
       throw new Error("gate turn belongs to a different thread")
-    if (turn.status !== "running" && turn.status !== "waiting_gate") return []
+    if (!isTurnExecuting(turn.status)) return []
     const pending = this.sql(
       "SELECT 1 FROM decision_gates WHERE turn_id = ? AND kind = 'permission' AND status = 'pending' LIMIT 1",
     ).get(turn.id)
@@ -3739,7 +3741,7 @@ export class Orchestrator {
   }
 
   private mustNotFinished(turn: Turn): void {
-    if (["completed", "failed", "cancelled"].includes(turn.status)) {
+    if (isTurnTerminal(turn.status)) {
       throw new Error(`turn already finished (${turn.status})`)
     }
   }

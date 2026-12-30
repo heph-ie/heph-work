@@ -1,4 +1,5 @@
 import type { Message } from "@heph/protocol"
+import { Button } from "@heph/ui"
 import {
   Check,
   Copy,
@@ -17,7 +18,6 @@ import {
 } from "react"
 import { useApp } from "../app-context.js"
 import { dispatchInsertComposerQuote } from "../lib/ui-events.js"
-import { Button } from "../primitives/Button.js"
 
 const actionClass =
   "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-muted transition-colors motion-reduce:transition-none hover:bg-hover hover:text-ink-primary disabled:cursor-default disabled:opacity-50"

@@ -34,6 +34,7 @@ import {
   AutomationRunSchema,
   AutomationSchema,
   assertAutomationExecution,
+  normalizeWorkTodoAssignee,
   type WorkTodo,
   type WorkTodoCreate,
   WorkTodoCreateSchema,
@@ -1833,23 +1834,16 @@ export class TodosRepo extends AutomationTable<WorkTodo> {
     return this.select(`${where} ORDER BY created_at, rowid`, ...params)
   }
   create(input: WorkTodoCreate) {
-    const assigneeKind =
-      input.assigneeKind ?? (input.agentProfileId ? "agent" : "unassigned")
     return this.save(
       WorkTodoCreateSchema.parse({
         ...input,
-        assigneeKind,
-        agentProfileId:
-          assigneeKind === "agent" ? input.agentProfileId : undefined,
+        ...normalizeWorkTodoAssignee(input),
       }),
     )
   }
   update(id: string, patch: WorkTodoPatch) {
     const data = WorkTodoPatchSchema.parse(patch)
-    if (data.agentProfileId !== undefined)
-      data.assigneeKind ??= data.agentProfileId ? "agent" : "unassigned"
-    if (data.assigneeKind && data.assigneeKind !== "agent")
-      data.agentProfileId = null
+    Object.assign(data, normalizeWorkTodoAssignee(data, "patch"))
     return this.save(data, id)
   }
   delete(id: string) {

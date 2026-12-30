@@ -25,7 +25,9 @@ import {
   AcpPermissionOptionsSchema,
   AcpPermissionResolutionSchema,
   acpPermissionOptions,
+  isReadonlyNativeMode,
   projectMemberSessionStatus,
+  READONLY_NATIVE_MODE_IDS,
   reduceAcpConnection,
 } from "@heph/protocol"
 import type { HephStore } from "@heph/store"
@@ -111,17 +113,6 @@ const WRITE_INTENTS: ReadonlySet<ToolIntent> = new Set([
 ])
 const DESTRUCTIVE_INTENTS: ReadonlySet<ToolIntent> = new Set(["execute"])
 
-export const READONLY_MODE_IDS: ReadonlySet<string> = new Set([
-  "read-only",
-  "readonly",
-  "plan",
-  "ask-only",
-])
-
-export function isReadonlyModeId(modeId: string): boolean {
-  return READONLY_MODE_IDS.has(modeId.trim().toLowerCase())
-}
-
 export function selectPolicyModePatch(
   permissionPolicy: PermissionPolicy,
   meta: AcpSessionMeta,
@@ -138,14 +129,14 @@ export function selectPolicyModePatch(
   if (
     permissionPolicy === "readonly" &&
     currentMode !== undefined &&
-    isReadonlyModeId(currentMode)
+    isReadonlyNativeMode(currentMode)
   ) {
     return null
   }
 
-  let preferences: string[]
+  let preferences: readonly string[]
   if (permissionPolicy === "readonly") {
-    preferences = ["read-only", "plan", "readonly", "ask-only"]
+    preferences = READONLY_NATIVE_MODE_IDS
   } else if (permissionPolicy === "ask") {
     preferences = ["default", "workspace-write"]
   } else if (permissionPolicy === "accept_edits") {

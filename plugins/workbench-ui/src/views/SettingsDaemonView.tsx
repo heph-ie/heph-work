@@ -3,6 +3,7 @@ import {
   Field,
   formatErrorMessage,
   Input,
+  isImeCompositionKey,
   SegmentedControl,
   SettingsCard,
   SettingsRow,
@@ -20,7 +21,6 @@ import { SettingsPage } from "../components/SettingsPage.js"
 import { useStore } from "../hooks.js"
 import { delay } from "../lib/delay.js"
 import { desktopForEndpoint } from "../lib/desktop.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import { useDangerConfirm } from "../lib/useDangerConfirm.js"
 import type { DaemonRpcClient } from "../rpc-client.js"
 import type { ConnectionState } from "../stores.js"

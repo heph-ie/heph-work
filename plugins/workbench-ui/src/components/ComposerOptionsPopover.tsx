@@ -1,4 +1,5 @@
-import { useFloatingLayer } from "@heph/ui"
+import type { SelectOption } from "@heph/ui"
+import { isImeCompositionKey, useFloatingLayer } from "@heph/ui"
 import { Check, ChevronUp, Search, SlidersHorizontal } from "lucide-react"
 import {
   type RefObject,
@@ -9,10 +10,8 @@ import {
   useState,
 } from "react"
 import { useApp } from "../app-context.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import type { AccessLevel } from "../lib/permissions.js"
 import { AgentIcon } from "../primitives/AgentIcon.js"
-import type { SelectOption } from "../primitives/Select.js"
 import { EffortGlyph, resolveEffortGlyph } from "./EffortGlyph.js"
 
 function usePickerLayer(

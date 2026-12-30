@@ -1,10 +1,9 @@
 import type { AgentProfile, Channel, Thread } from "@heph/protocol"
-import { formatErrorMessage, Select } from "@heph/ui"
+import { formatErrorMessage, isImeCompositionKey, Select } from "@heph/ui"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { useStore } from "../hooks.js"
 import { formatContextUsage, useContextUsage } from "../lib/context-usage.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   ACCESS_LEVELS,
   accessLevelLabel,

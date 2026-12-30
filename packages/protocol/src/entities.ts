@@ -632,3 +632,15 @@ export const ContextHandoffSchema = z.object({
   createdAt: z.string(),
 })
 export type ContextHandoff = z.infer<typeof ContextHandoffSchema>
+
+export function isTurnExecuting(status: Turn["status"] | undefined) {
+  return status === "running" || status === "waiting_gate"
+}
+
+export function isTurnUnsettled(status: Turn["status"]) {
+  return status === "queued" || isTurnExecuting(status)
+}
+
+export function isTurnTerminal(status: Turn["status"]) {
+  return status === "completed" || status === "failed" || status === "cancelled"
+}

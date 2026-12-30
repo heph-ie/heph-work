@@ -1,10 +1,15 @@
 import type { Workspace } from "@heph/protocol"
-import { formatErrorMessage } from "@heph/ui"
+import {
+  Button,
+  formatErrorMessage,
+  isImeCompositionKey,
+  StatusBadge,
+  type StatusKind,
+} from "@heph/ui"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { DirectoryPicker } from "../components/DirectoryPicker.js"
 import { isMacDesktop } from "../lib/desktop.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   engineLabel,
   resolveDefaultPresetId,
@@ -12,8 +17,6 @@ import {
 } from "../lib/project-helpers.js"
 import type { EnginePreset } from "../lib/useEngineIds.js"
 import { AgentIcon, BRANDED_PRESET_IDS } from "../primitives/AgentIcon.js"
-import { Button } from "../primitives/Button.js"
-import { StatusBadge, type StatusKind } from "../primitives/StatusBadge.js"
 
 interface PresetProbeResult extends EnginePreset {
   channel: "binary" | "npx" | "uvx" | "missing"

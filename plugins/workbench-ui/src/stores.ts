@@ -170,13 +170,10 @@ function createTurnEventStore() {
 }
 
 export function readIndexedGroup<T>(
-  value: ReadonlyMap<string, readonly T[]> | readonly T[],
+  index: ReadonlyMap<string, readonly T[]>,
   id: string,
-  keyOf: (item: T) => string,
 ): readonly T[] {
-  return "get" in value
-    ? (value.get(id) ?? EMPTY_ENTITIES)
-    : value.filter((item) => keyOf(item) === id)
+  return index.get(id) ?? EMPTY_ENTITIES
 }
 
 export type ConnectionState =

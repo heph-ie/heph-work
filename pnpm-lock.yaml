@@ -208,6 +208,10 @@ importers:
         version: 2.9.1
 
   apps/desktop:
+    dependencies:
+      '@heph/node-kit':
+        specifier: workspace:*
+        version: link:../../packages/node-kit
     devDependencies:
       '@heph/daemon':
         specifier: workspace:*
@@ -582,6 +586,9 @@ importers:
       '@heph/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@heph/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@heph/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -652,6 +659,9 @@ importers:
       '@heph/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@heph/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@heph/ui':
         specifier: workspace:*
         version: link:../../packages/ui

@@ -1,4 +1,6 @@
 import { isProjectWorkspace } from "@heph/protocol"
+import type { CommandItem } from "@heph/ui"
+import { isImeCompositionKey, Toaster } from "@heph/ui"
 import {
   CheckSquare,
   Clock,
@@ -47,7 +49,6 @@ import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { dictionaryFor } from "../i18n/index.js"
 import { isMacDesktop } from "../lib/desktop.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import { useNotifications } from "../lib/notifications.js"
 import {
   findWorkspaceChannels,
@@ -60,8 +61,6 @@ import {
   type OnboardingGateState,
   onboardingGateReducer,
 } from "../lib/ui-lifecycles.js"
-import type { CommandItem } from "../primitives/CommandMenu.js"
-import { Toaster } from "../primitives/Toaster.js"
 import { createStore } from "../stores.js"
 import { ChannelThreadView } from "./ChannelThreadView.js"
 import { OnboardingView } from "./OnboardingView.js"

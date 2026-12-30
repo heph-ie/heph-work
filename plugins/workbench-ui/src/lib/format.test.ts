@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { formatRelativeTime } from "./format.js"
+import { formatDurationMs, formatRelativeTime } from "./format.js"
 
 const iso = "2026-12-29T12:00:00.000Z"
 const timestamp = Date.parse(iso)
@@ -26,4 +26,16 @@ describe("formatRelativeTime", () => {
       expect(formatRelativeTime(iso, locale, Number.NaN)).toBe("")
     },
   )
+})
+
+it.each([
+  [999, "999ms"],
+  [9_950, "10s"],
+  [59_499, "59s"],
+  [59_500, "1m"],
+  [119_499, "1m 59s"],
+  [119_500, "2m"],
+  [119_600, "2m"],
+])("formats %i ms as %s", (ms, expected) => {
+  expect(formatDurationMs(ms)).toBe(expected)
 })

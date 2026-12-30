@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 // Workbench integration cases formerly colocated with the drawer tests.
+import type { Message, Turn, TurnEvent } from "@heph/protocol"
 import {
   cleanup,
   fireEvent,
@@ -31,8 +32,9 @@ const stores = {
   overviewEventsByTurnId: new Map(),
   slashCatalogs: new Map(),
   providerEventsByThreadId: createStore(new Map()),
-  message: [] as unknown[],
-  turn: [] as unknown[],
+  messagesByThreadId: new Map<string, Partial<Message>[]>(),
+  turnsByThreadId: new Map<string, Partial<Turn>[]>(),
+  turnEventsByTurnId: new Map<string, TurnEvent[]>(),
   worktree: [
     { id: "wt", path: worktreePath, status: "active", repoPath: "/repo" },
   ],
@@ -101,23 +103,27 @@ it.each(["./src/a.ts#L42", "src/a.ts:42"])(
 )
 
 it("shows a linked checkpoint only in Overview", () => {
-  stores.turn.push({
-    id: "turn",
-    status: "completed",
-    triggerMessageId: "m",
-    threadId: "th",
-    artifactIds: ["art"],
-  })
-  stores.message.push({
-    id: "m",
-    threadId: "th",
-    authorType: "agent",
-    authorLabel: "Agent",
-    body: "done",
-    artifactIds: [],
-    sequence: 1,
-    createdAt: new Date().toISOString(),
-  })
+  stores.turnsByThreadId.set("th", [
+    {
+      id: "turn",
+      status: "completed",
+      triggerMessageId: "m",
+      threadId: "th",
+      artifactIds: ["art"],
+    },
+  ])
+  stores.messagesByThreadId.set("th", [
+    {
+      id: "m",
+      threadId: "th",
+      authorType: "agent",
+      authorLabel: "Agent",
+      body: "done",
+      artifactIds: [],
+      sequence: 1,
+      createdAt: new Date().toISOString(),
+    },
+  ])
   try {
     render(<TurnStream compact threadId="th" worktreePath={worktreePath} />)
     expect(screen.getByText("done")).toBeTruthy()
@@ -125,7 +131,7 @@ it("shows a linked checkpoint only in Overview", () => {
     render(<ThreadOverview threadId="th" />)
     expect(screen.getAllByTestId("checkpoint-revert-button")).toHaveLength(1)
   } finally {
-    stores.message.pop()
-    stores.turn.pop()
+    stores.messagesByThreadId.clear()
+    stores.turnsByThreadId.clear()
   }
 })

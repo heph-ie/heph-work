@@ -5,6 +5,7 @@ import {
   Field,
   formatErrorMessage,
   Input,
+  isImeCompositionKey,
   SegmentedControl,
   StatusBadge,
   SurfaceCard,
@@ -22,7 +23,6 @@ import { SettingsPage } from "../components/SettingsPage.js"
 import { SlotMount } from "../components/SlotMount.js"
 import { useStore, useUiSlots } from "../hooks.js"
 import { themePreview } from "../lib/color-themes.js"
-import { isImeCompositionKey } from "../lib/ime.js"
 import {
   type PluginRestartContext,
   savePluginRestart,

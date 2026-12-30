@@ -4,6 +4,7 @@ import {
   type HephHostContext,
   type HttpRouteResponse,
 } from "@heph/plugin-sdk/host"
+import type { WorkspaceFileContent } from "@heph/protocol"
 import { z } from "zod"
 import { listWorkspaceDir, listWorkspaceFiles } from "./fs-walk.js"
 import { openRegularFile } from "./path-safety.js"
@@ -60,7 +61,7 @@ const searchSchema = scopeSchema.extend({
 async function readWorkspaceFile(
   root: string,
   scope: z.infer<typeof fileSchema>,
-) {
+): Promise<WorkspaceFileContent> {
   const relPath = path
     .relative(root, path.resolve(root, scope.path))
     .split(path.sep)
@@ -77,7 +78,12 @@ async function readWorkspaceFile(
     if (scope.threadId) query.set("threadId", scope.threadId)
     const previewUrl = `/api/workspace-file?${query}`
     if (images[ext]) return { ...meta, kind: "image", mimeType, previewUrl }
-    const binary = { ...meta, kind: "binary", mimeType, previewUrl }
+    const binary: WorkspaceFileContent = {
+      ...meta,
+      kind: "binary",
+      mimeType,
+      previewUrl,
+    }
     if (binaries[ext]) return binary
     const data = Buffer.alloc(Math.min(size, maxText))
     let offset = 0

@@ -1,8 +1,7 @@
 import { isReasoningOptionId } from "@heph/protocol"
-import { useAsyncResource } from "@heph/ui"
+import { Select, type SelectOption, useAsyncResource } from "@heph/ui"
 import { useLayoutEffect, useMemo, useRef } from "react"
 import { useApp, useEndpointGeneration } from "../app-context.js"
-import { Select, type SelectOption } from "../primitives/Select.js"
 
 import {
   type AcpConfigOption,

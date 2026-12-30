@@ -11,6 +11,7 @@ import {
   requireExecutionAgent,
 } from "@heph/plugin-sdk/host"
 import {
+  normalizeWorkTodoAssignee,
   type PermissionPolicy,
   PermissionPolicySchema,
   type WorkTodo,
@@ -217,12 +218,11 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
 
   async function create(input: unknown) {
     const fields = z.record(z.string(), z.unknown()).parse(input)
-    const assigneeKind =
-      fields.assigneeKind ?? (fields.agentProfileId ? "agent" : "unassigned")
+    const assignment = normalizeWorkTodoAssignee(fields)
     const status =
       fields.status === "review" ||
       fields.status === "done" ||
-      (fields.status === "running" && assigneeKind !== "agent")
+      (fields.status === "running" && assignment.assigneeKind !== "agent")
         ? fields.status
         : "backlog"
     const data = createInput.parse({
@@ -230,9 +230,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       isolation: "worktree",
       ...fields,
       title: text.parse(fields.title),
-      assigneeKind,
-      agentProfileId:
-        assigneeKind === "agent" ? fields.agentProfileId : undefined,
+      ...assignment,
       status,
       completedAt: status === "done" ? now() : undefined,
     })
@@ -255,22 +253,17 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       )
         throw new Error("Stop the running agent before changing the task")
       if (data.title !== undefined) data.title = text.parse(data.title)
-      if (
-        data.agentProfileId !== undefined ||
-        data.assigneeKind !== undefined
-      ) {
-        data.assigneeKind ??= data.agentProfileId ? "agent" : "unassigned"
-        if (data.assigneeKind === "agent") {
-          await agent(
-            task.workspaceId,
-            data.agentProfileId === undefined
-              ? task.agentProfileId
-              : (data.agentProfileId ?? undefined),
-          )
-          // Manual progress has no executing turn. Make Run available.
-          if (task.status === "running" && task.assigneeKind !== "agent")
-            data.status ??= "backlog"
-        } else data.agentProfileId = null
+      Object.assign(data, normalizeWorkTodoAssignee(data, "patch"))
+      if (data.assigneeKind === "agent") {
+        await agent(
+          task.workspaceId,
+          data.agentProfileId === undefined
+            ? task.agentProfileId
+            : (data.agentProfileId ?? undefined),
+        )
+        // Manual progress has no executing turn. Make Run available.
+        if (task.status === "running" && task.assigneeKind !== "agent")
+          data.status ??= "backlog"
       }
       if (
         data.status === "running" &&

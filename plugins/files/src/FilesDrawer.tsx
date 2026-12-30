@@ -2,7 +2,8 @@ import {
   decodeWorkspaceFileUri,
   type HephClientContext,
 } from "@heph/plugin-sdk/client"
-import { InspectorTabs, isImeCompositionKey } from "@heph/ui"
+import type { WorkspaceDirEntry, WorkspaceFileContent } from "@heph/protocol"
+import { formatByteSize, InspectorTabs, isImeCompositionKey } from "@heph/ui"
 import {
   AtSign,
   ChevronDown,
@@ -30,35 +31,6 @@ import {
 import { renderMarkdown } from "./markdown.js"
 import { FileActions, FilePreview } from "./slots.js"
 
-type WorkspaceDirEntry = {
-  name: string
-  path: string
-  kind: "dir" | "file"
-}
-
-type WorkspaceFileContent =
-  | {
-      path: string
-      size: number
-      kind: "text"
-      language: string
-      content: string
-      truncated: boolean
-    }
-  | {
-      path: string
-      size: number
-      kind: "image"
-      mimeType: string
-      previewUrl: string
-    }
-  | {
-      path: string
-      size: number
-      kind: "binary"
-      mimeType: string
-      previewUrl: string
-    }
 const messages = {
   en: {
     closeTab: "Close tab",
@@ -99,10 +71,6 @@ interface Props {
   workspaceId: string
   threadId?: string
   locale: keyof typeof messages
-}
-
-function sizeLabel(bytes: number) {
-  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`
 }
 
 function Source({ content, line }: { content: string; line?: number }) {
@@ -650,7 +618,7 @@ function Preview({
             className="rounded bg-subtle px-1 text-xs tabular-nums"
             title={labels.sizeBytes(file.size)}
           >
-            {sizeLabel(file.size)}
+            {formatByteSize(file.size)}
           </span>
         )}
         {file?.kind === "text" && /\.mdx?$/i.test(path) && (

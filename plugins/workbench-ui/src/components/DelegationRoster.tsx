@@ -1,5 +1,5 @@
 import type { DelegatedTask, ProviderSubagent, Worktree } from "@heph/protocol"
-import { Tooltip } from "@heph/ui"
+import { Button, StatusBadge, Tooltip } from "@heph/ui"
 import {
   ChevronDown,
   FileDiff,
@@ -39,8 +39,6 @@ import {
   AgentAvatar,
   type AgentAvatarProps,
 } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
-import { StatusBadge } from "../primitives/StatusBadge.js"
 
 const empty: readonly never[] = []
 

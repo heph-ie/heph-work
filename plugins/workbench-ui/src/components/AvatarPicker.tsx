@@ -2,7 +2,7 @@ import type {
   AgentAvatar as AgentAvatarModel,
   MorandiAvatarTone,
 } from "@heph/protocol"
-import { formatErrorMessage } from "@heph/ui"
+import { Button, formatErrorMessage } from "@heph/ui"
 import { Shuffle, Upload } from "lucide-react"
 import { type ChangeEvent, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
@@ -13,7 +13,6 @@ import {
   MORANDI_AVATAR_TONES,
   resolveAgentAvatar,
 } from "../primitives/AgentAvatar.js"
-import { Button } from "../primitives/Button.js"
 
 const ALLOWED_UPLOAD_MIMES = new Set([
   "image/png",

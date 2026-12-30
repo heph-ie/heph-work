@@ -1,4 +1,5 @@
 import type { ContextHandoff, Message, Thread } from "@heph/protocol"
+import { Button, DropdownMenu, type DropdownMenuItem } from "@heph/ui"
 import {
   FileDiff,
   GitMerge,
@@ -36,11 +37,6 @@ import {
 import { useStopExecution } from "../lib/useStopExecution.js"
 import type { StreamCommands } from "../lib/useStreamScroll.js"
 import { useMarkRead } from "../lib/useThreadActivity.js"
-import { Button } from "../primitives/Button.js"
-import {
-  DropdownMenu,
-  type DropdownMenuItem,
-} from "../primitives/DropdownMenu.js"
 import { readIndexedGroup } from "../stores.js"
 
 function forkDeltaMerged(
@@ -116,15 +112,9 @@ export function ChannelThreadView({
   const workspaces = useStore(stores.workspace)
   const channels = useStore(stores.channel)
   const threads = useStore(stores.thread)
-  const messages = useStore(
-    stores.messagesByThreadId ??
-      (stores.message as unknown as typeof stores.messagesByThreadId),
-  )
+  const messages = useStore(stores.messagesByThreadId)
   const handoffs = useStore(stores.contextHandoff)
-  const turnsByThread = useStore(
-    stores.turnsByThreadId ??
-      (stores.turn as unknown as typeof stores.turnsByThreadId),
-  )
+  const turnsByThread = useStore(stores.turnsByThreadId)
   const agents = useStore(stores.agent)
   const worktrees = useStore(stores.worktree)
   const gates = useStore(stores.gate)
@@ -186,13 +176,9 @@ export function ChannelThreadView({
     thread !== undefined &&
     thread.relationshipToParent === "fork" &&
     thread.parentThreadId !== undefined
-  const turns = thread
-    ? readIndexedGroup(turnsByThread, thread.id, (tr) => tr.threadId)
-    : []
+  const turns = thread ? readIndexedGroup(turnsByThread, thread.id) : []
   const latestDelta = canMergeBack
-    ? readIndexedGroup(messages, thread.id, (m) => m.threadId).reduce<
-        Message | undefined
-      >(
+    ? readIndexedGroup(messages, thread.id).reduce<Message | undefined>(
         (latest, m) =>
           m.authorType !== "system" && (!latest || latest.sequence < m.sequence)
             ? m
@@ -209,7 +195,7 @@ export function ChannelThreadView({
     forkDeltaMerged(
       latestDelta,
       thread.parentThreadId,
-      readIndexedGroup(messages, thread.parentThreadId, (m) => m.threadId),
+      readIndexedGroup(messages, thread.parentThreadId),
       handoffs,
       channelThreads,
     )

@@ -35,6 +35,8 @@ import {
   isProjectAllowedForBot,
   isProjectWorkspace,
   isTerminalDelegatedTaskStatus as isTerminalTaskStatus,
+  isTurnExecuting,
+  isTurnUnsettled,
   type Message,
   type MessageDelivery,
   type PermissionPolicy,
@@ -2099,11 +2101,7 @@ export class ChannelBusEngine implements CollabEnginePort {
 
         const cancelledTurnIds: string[] = []
         for (const turn of this.store.turns.listByThread(threadId)) {
-          if (
-            turn.status !== "running" &&
-            turn.status !== "queued" &&
-            turn.status !== "waiting_gate"
-          ) {
+          if (!isTurnUnsettled(turn.status)) {
             continue
           }
           try {
@@ -3404,11 +3402,7 @@ export class ChannelBusEngine implements CollabEnginePort {
         await this.enqueue(thread.id, () =>
           this.store.orchestrator.transaction(() => {
             const currentTurn = this.store.turns.get(turn.id)
-            if (
-              currentTurn?.status !== "running" &&
-              currentTurn?.status !== "waiting_gate"
-            )
-              return
+            if (!isTurnExecuting(currentTurn?.status)) return
             for (const handoffId of hydrated ? admittedHandoffIds : []) {
               this.store.contextHandoffs.markDelivered(
                 handoffId,
@@ -3503,10 +3497,7 @@ export class ChannelBusEngine implements CollabEnginePort {
       settledError = error
       await this.enqueue(thread.id, () => {
         const currentTurn = this.store.turns.get(turn.id)
-        if (
-          currentTurn?.status === "running" ||
-          currentTurn?.status === "waiting_gate"
-        ) {
+        if (isTurnExecuting(currentTurn?.status)) {
           this.store.turns.fail(
             turn.id,
             error instanceof Error ? error.message : String(error),
@@ -3642,7 +3633,7 @@ export class ChannelBusEngine implements CollabEnginePort {
     return (
       turn !== undefined &&
       turn.threadId === parentThreadId &&
-      (turn.status === "running" || turn.status === "waiting_gate")
+      isTurnExecuting(turn.status)
     )
   }
 

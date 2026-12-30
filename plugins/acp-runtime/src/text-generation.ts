@@ -6,11 +6,8 @@ import type {
   GeneratedText,
   TextGenerationRequest,
 } from "@heph/plugin-sdk/host"
-import {
-  isReadonlyModeId,
-  parseConfigOptions,
-  selectPolicyModePatch,
-} from "./acp-client.js"
+import { isReadonlyNativeMode } from "@heph/protocol"
+import { parseConfigOptions, selectPolicyModePatch } from "./acp-client.js"
 import type { ResolvedPreset } from "./presets.js"
 import {
   runTransientSession,
@@ -56,7 +53,7 @@ async function restrict({ connection, session, meta }: TransientSession) {
     const mode = parseConfigOptions(result.configOptions).find(
       (o) => o.id === patch.configId,
     )?.currentValue
-    if (!mode || !isReadonlyModeId(mode))
+    if (!mode || !isReadonlyNativeMode(mode))
       throw new Error("Readonly drafting mode unavailable")
   }
 }

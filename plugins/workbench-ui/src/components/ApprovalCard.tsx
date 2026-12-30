@@ -1,11 +1,11 @@
 import { acpPermissionOptions, type DecisionGate } from "@heph/protocol"
+import { Button } from "@heph/ui"
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "../app-context.js"
 import { permissionDetails } from "../lib/permission-details.js"
 import { asRecord, firstNonBlank } from "../lib/record.js"
 import { maskSensitiveConfig } from "../lib/secret-mask.js"
 import { submitGate } from "../lib/submit-gate.js"
-import { Button } from "../primitives/Button.js"
 import { AcpPermissionActions } from "./AcpPermissionActions.js"
 import { QuestionReply } from "./QuestionReply.js"
 

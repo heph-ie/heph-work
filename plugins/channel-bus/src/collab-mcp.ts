@@ -15,6 +15,7 @@ import {
   isBotProfile,
   isProjectAllowedForBot,
   isProjectWorkspace,
+  isTurnExecuting,
   type Message,
   type PermissionPolicy,
 } from "@heph/protocol"
@@ -1174,7 +1175,7 @@ export class CollabMcpRuntime {
       .findLast(
         (turn) =>
           turn.agentProfileId === session.agentProfileId &&
-          (turn.status === "running" || turn.status === "waiting_gate"),
+          isTurnExecuting(turn.status),
       )
   }
 

@@ -1,11 +1,11 @@
 import type { ResizeGripProps } from "@heph/ui"
+import { isImeCompositionKey } from "@heph/ui"
 import {
   type MouseEvent as ReactMouseEvent,
   useEffect,
   useRef,
   useState,
 } from "react"
-import { isImeCompositionKey } from "../lib/ime.js"
 
 export { ResizeGrip, type ResizeGripProps } from "@heph/ui"
 

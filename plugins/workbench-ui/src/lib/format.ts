@@ -12,13 +12,13 @@ export function formatDurationMs(ms: number | null | undefined): string | null {
   if (ms < 1000) {
     return `${Math.round(ms)}ms`
   }
-  if (ms < 60_000) {
-    const raw =
-      ms < 10_000 ? (ms / 1000).toFixed(1) : `${Math.round(ms / 1000)}`
-    return `${raw.endsWith(".0") ? raw.slice(0, -2) : raw}s`
+  if (ms < 10_000) {
+    return `${Math.round(ms / 100) / 10}s`
   }
-  const minutes = Math.floor(ms / 60_000)
-  const seconds = Math.round((ms % 60_000) / 1000)
+  const totalSeconds = Math.round(ms / 1000)
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`
 }
 

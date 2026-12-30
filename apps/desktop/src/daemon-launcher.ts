@@ -242,19 +242,7 @@ export function resolveDaemonEntry(
   return realpathSync(entry)
 }
 
-/**
- * Default daemon home directory shared by the Electron shell and `heph-workd`
- * CLI (`~/.heph`, overridable via `HEPH_HOME`).
- */
-export function defaultDaemonHomeDir(
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const override = env.HEPH_HOME?.trim()
-  if (override !== undefined && override !== "") {
-    return path.resolve(override)
-  }
-  return path.join(os.homedir(), ".heph")
-}
+export { resolveDaemonHomeDir as defaultDaemonHomeDir } from "@heph/node-kit"
 
 /**
  * On macOS/Linux GUI launches (Finder / Spotlight / Dock), `process.env.PATH`

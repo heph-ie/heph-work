@@ -4,6 +4,7 @@ import type {
   MessageNotice,
   Thread,
 } from "@heph/protocol"
+import { formatCompactCount } from "@heph/ui"
 import {
   ChevronDown,
   ChevronRight,
@@ -114,10 +115,6 @@ function HandoffNotice({
   )
 }
 
-export function compactTokenCount(total: number) {
-  return total >= 1000 ? `${(total / 1000).toFixed(1)}k` : String(total)
-}
-
 const noticeAction =
   "inline-flex min-w-0 max-w-[80%] cursor-pointer items-center gap-1.5 rounded-[6px] py-0.5 hover:bg-hover hover:text-ink-primary"
 
@@ -163,8 +160,8 @@ export const SystemNoticeRow = memo(function SystemNoticeRow({
           afterTokens !== undefined &&
           afterTokens < beforeTokens && (
             <span className={`${chip} font-mono`}>
-              {compactTokenCount(beforeTokens)} →{" "}
-              {compactTokenCount(afterTokens)}
+              {formatCompactCount(beforeTokens, "fixed")} →{" "}
+              {formatCompactCount(afterTokens, "fixed")}
             </span>
           )}
       </ContextNotice>

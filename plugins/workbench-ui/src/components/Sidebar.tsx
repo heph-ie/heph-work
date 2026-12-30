@@ -4,7 +4,12 @@ import {
   type Thread,
   type Workspace,
 } from "@heph/protocol"
-import { Button, formatErrorMessage } from "@heph/ui"
+import {
+  Button,
+  DropdownMenu,
+  type DropdownMenuItem,
+  formatErrorMessage,
+} from "@heph/ui"
 import {
   ArrowLeft,
   Blocks,
@@ -57,10 +62,6 @@ import { useDangerConfirm } from "../lib/useDangerConfirm.js"
 import { useWorktreesKept } from "../lib/useDeleteSubagentThread.js"
 import { useActivityInput } from "../lib/useThreadActivity.js"
 import { AgentAvatar } from "../primitives/AgentAvatar.js"
-import {
-  DropdownMenu,
-  type DropdownMenuItem,
-} from "../primitives/DropdownMenu.js"
 import { ResizeGrip, useWidthResize } from "../primitives/ResizeGrip.js"
 import { QuickAddAgentPopover } from "./ConversationTeamStack.js"
 import { InlineRenameInput } from "./InlineConversationTitle.js"

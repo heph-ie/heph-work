@@ -8,7 +8,6 @@ import {
   estimateTextTokens,
   HANDOFF_BYTE_CAP,
   NON_AUTHORITY_DISCLAIMER,
-  quoteSlashCommands,
   renderDelegationBundle,
   selectHistoryBudgeted,
 } from "./context-handoff.js"
@@ -45,33 +44,6 @@ function makeRig() {
   })
   return { store, workspace, lead, worker, channel, thread }
 }
-
-describe("quoteSlashCommands", () => {
-  it("neutralizes leading and mid-line slash commands without breaking paths or URLs", () => {
-    expect(quoteSlashCommands("/compact")).toBe("/\u2060compact")
-    expect(quoteSlashCommands("Please run /review next")).toBe(
-      "Please run /\u2060review next",
-    )
-    expect(quoteSlashCommands("line1\n/plan\nline3")).toBe(
-      "line1\n/\u2060plan\nline3",
-    )
-    expect(quoteSlashCommands("edit foo/bar/baz.ts")).toBe(
-      "edit foo/bar/baz.ts",
-    )
-    expect(quoteSlashCommands("see https://example.com/a/b")).toBe(
-      "see https://example.com/a/b",
-    )
-    expect(quoteSlashCommands("open /etc/hosts")).toBe("open /etc/hosts")
-  })
-
-  it("is idempotent when called multiple times", () => {
-    const once = quoteSlashCommands("/compact and /review\n/plan")
-    const twice = quoteSlashCommands(once)
-    expect(once).toBe("/\u2060compact and /\u2060review\n/\u2060plan")
-    expect(twice).toBe(once)
-    expect(twice).not.toContain("/\u2060\u2060")
-  })
-})
 
 describe("estimateTextTokens", () => {
   it("accounts for UTF-8 byte length including CJK text", () => {

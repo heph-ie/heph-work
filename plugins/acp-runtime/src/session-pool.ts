@@ -12,6 +12,7 @@ import {
   type ExecutionConfig,
   ExecutionConfigSchema,
   isAcpConnectionReapable,
+  isReadonlyNativeMode,
   isReasoningOptionId,
   type McpServerSpec,
   McpServerSpecSchema,
@@ -27,7 +28,6 @@ import {
   createAcpApp,
   forkSessionOnConnection,
   hydratePromptBlocks,
-  isReadonlyModeId,
   isRecord,
   negotiateCapabilities,
   newHandleId,
@@ -785,7 +785,7 @@ export class SessionPool {
           if (
             prefs.modeId !== undefined &&
             (opts.permissionPolicy !== "readonly" ||
-              isReadonlyModeId(prefs.modeId))
+              isReadonlyNativeMode(prefs.modeId))
           ) {
             try {
               await conn.applyConfigPatch({ modeId: prefs.modeId })
@@ -806,7 +806,7 @@ export class SessionPool {
             if (
               opts.permissionPolicy === "readonly" &&
               isMode &&
-              !isReadonlyModeId(value)
+              !isReadonlyNativeMode(value)
             ) {
               continue
             }
@@ -1306,14 +1306,14 @@ export class SessionPool {
       agent?.permissionPolicy === "readonly" ||
       live?.spec.permissionPolicy === "readonly"
     ) {
-      if (opts.modeId !== undefined && !isReadonlyModeId(opts.modeId)) {
+      if (opts.modeId !== undefined && !isReadonlyNativeMode(opts.modeId)) {
         throw new Error("readonly agents cannot switch to a writable mode")
       }
       if (
         opts.configId !== undefined &&
         opts.value !== undefined &&
         isModeConfigOption(opts.configId, knownMeta) &&
-        !isReadonlyModeId(opts.value)
+        !isReadonlyNativeMode(opts.value)
       ) {
         throw new Error("readonly agents cannot switch to a writable mode")
       }
