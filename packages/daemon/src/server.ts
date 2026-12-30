@@ -311,6 +311,20 @@ function registerPersistenceRpc(
             input.limit,
           ),
   )
+  register(
+    "automations.store.claimScheduledRun",
+    z.strictObject({
+      automationId: id,
+      scheduledFor: z.iso.datetime({ offset: true }),
+      nextRunAt: z.iso.datetime({ offset: true }),
+    }),
+    ({ automationId, scheduledFor, nextRunAt }) =>
+      store.automationRuns.claimScheduledRun(
+        automationId,
+        scheduledFor,
+        nextRunAt,
+      ),
+  )
   register("automations.store.createRun", AutomationRunCreateSchema, (input) =>
     store.automationRuns.create(input),
   )

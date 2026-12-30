@@ -213,17 +213,22 @@ export function recordCheckIn(
     updatedAt: now(),
   })
   db.sql(`INSERT INTO bot_check_ins
-    (agent_profile_id, last_checked_at, last_triggered_at, last_status,
-     last_summary, last_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+    (agent_profile_id, initial_since, last_checked_at, last_checked_id,
+     last_triggered_at, last_status,
+     last_summary, last_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(agent_profile_id) DO UPDATE SET
+      initial_since = excluded.initial_since,
       last_checked_at = excluded.last_checked_at,
+      last_checked_id = excluded.last_checked_id,
       last_triggered_at = excluded.last_triggered_at,
       last_status = excluded.last_status,
       last_summary = excluded.last_summary,
       last_error = excluded.last_error,
       updated_at = excluded.updated_at`).run(
     agentProfileId,
+    state.initialSince ?? null,
     state.lastCheckedAt ?? null,
+    state.lastCheckedId ?? null,
     state.lastTriggeredAt ?? null,
     state.lastStatus,
     state.lastSummary ?? null,

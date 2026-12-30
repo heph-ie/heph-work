@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, it } from "vitest"
+import { downgradeToV21 } from "../migration-fixtures.js"
 import { openStore } from "./index.js"
 
 it("acknowledges only complete feedback IDs for the requested turn", () => {
@@ -223,7 +224,8 @@ it("upgrades a populated v13 database copy and retains human delegation through 
     }
     const queued = store.deliveries.enqueue(threadId, request)
     store.db.exec(
-      `ALTER TABLE messages DROP COLUMN delegation_targets_json;
+      `${downgradeToV21}
+       ALTER TABLE messages DROP COLUMN delegation_targets_json;
        DROP INDEX idx_agent_profiles_active_name;
        DROP INDEX idx_global_profiles_active_name;
        ALTER TABLE agent_profiles DROP COLUMN kind;
@@ -265,6 +267,9 @@ it("upgrades a populated v13 database copy and retains human delegation through 
       name: "Pi",
     })
     expect(store.messages.listByThread(threadId)).toEqual([old])
+    expect(() => store.deliveries.enqueue(threadId, request)).toThrow(
+      /request_conflict.*unavailable/,
+    )
     expect(store.deliveries.apply(threadId, { op: "claim" })[0].id).toBe(
       queued.id,
     )

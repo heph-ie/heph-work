@@ -125,7 +125,7 @@ export const COLLAB_TOOL_DESCRIPTIONS: Record<CollabToolName, string> = {
   list_team_agents:
     "List available enabled CLI engines for targetEngine, other active Bots for targetAgentProfileId and registered projects for targetWorkspaceId.",
   delegate_task:
-    "Assign work in a tracked child thread. Specify exactly one of targetAgentProfileId (exact profile ID), targetAgent (name, ID or 'self' for a fresh clone), or targetEngine (provider ID), optionally with model and reasoning configOptions. Set targetWorkspaceId to a registered project ID from list_team_agents to work there. Use isolation 'worktree' for separate writable checkouts. Keep taskId for task_status and task_cancel.",
+    "Assign work in a tracked child thread. Specify exactly one of targetAgentProfileId (exact profile ID), targetAgent (name, ID or 'self' for a fresh clone), or targetEngine (provider ID), optionally with model and reasoning configOptions. Set targetWorkspaceId to a registered project ID from list_team_agents to work there. Use isolation 'worktree' for separate writable checkouts. Reuse clientRequestId only for identical retries. Changed fields produce request_conflict. Keep taskId for task_status and task_cancel.",
   task_status:
     "Read the status and result summary of a delegated task you started.",
   task_send:

@@ -32,14 +32,17 @@ async function setup(
   existingRuns: Row[] = [],
   existingTurns: Row[] = [],
   deliveries: Record<string, unknown>[] = [],
+  persistedItems?: Row[],
 ) {
   const createTodo = vi.fn(async () => ({ id: "task" }))
   const methods = new Map<string, RpcMethodSpec>()
   let count = 0
   const runs: Row[] = existingRuns,
-    items: Row[] = existingRuns.length
-      ? [{ id: "auto", ...automation, enabled: false }]
-      : []
+    items: Row[] =
+      persistedItems ??
+      (existingRuns.length
+        ? [{ id: "auto", ...automation, enabled: false }]
+        : [])
   const turns = new Map<string, string>()
   const agents = [
     { id: "reviewer", workspaceId: "w" },
@@ -99,6 +102,25 @@ async function setup(
               r.threadId === input.threadId &&
               (r.status === "running" || r.status === "queued"),
           )
+        case "claimScheduledRun": {
+          const item = items.find((r) => r.id === input.automationId)
+          if (!item || item.nextRunAt !== input.scheduledFor)
+            return { automation: item, run: null }
+          item.nextRunAt = input.nextRunAt
+          const run = {
+            id: String(++count),
+            automationId: item.id,
+            scheduledFor: input.scheduledFor,
+            startedAt: new Date().toISOString(),
+            executionAttemptId: crypto.randomUUID(),
+            executionAgentId: item.agentProfileId,
+            executionPhase: "provisioning",
+            status: "queued",
+            trigger: "schedule",
+          }
+          runs.push(run)
+          return { automation: item, run }
+        }
         case "create":
         case "createRun": {
           const row = {
@@ -189,6 +211,36 @@ it("validates cron and timezone, computes the next occurrence, disarms and clean
   close()
   expect(vi.getTimerCount()).toBe(0)
 })
+it("claims a persisted overdue occurrence before dispatch and never creates a second run", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-12-01T01:00:15Z"))
+  const scheduledFor = "2026-12-01T01:00:00.000Z"
+  const { dispatch, runs } = await setup(
+    true,
+    [],
+    [],
+    [],
+    [{ id: "auto", ...automation, nextRunAt: scheduledFor }],
+  )
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(dispatch).toHaveBeenCalledWith("automations.store.claimScheduledRun", {
+    automationId: "auto",
+    scheduledFor,
+    nextRunAt: "2026-12-01T01:01:00.000Z",
+  })
+  expect(dispatch).not.toHaveBeenCalledWith(
+    "automations.store.createRun",
+    expect.anything(),
+  )
+  expect(runs).toMatchObject([{ scheduledFor, status: "running" }])
+  expect(dispatch).toHaveBeenCalledWith(
+    "channels.postHumanMessage",
+    expect.objectContaining({
+      executionAttemptId: runs[0].executionAttemptId,
+    }),
+  )
+})
+
 it.each([0, 9])(
   "checks scheduled precondition exit %i outside storage",
   async (code) => {

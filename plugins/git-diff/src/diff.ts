@@ -252,5 +252,11 @@ export async function getReviewSnapshot(
   }
   if (kind !== "commit" && (await resolveTip(top, "HEAD")) !== headSha)
     throw new Error("HEAD changed during review. Refresh the diff.")
-  return { ...snapshot, headSha, ...target, discardReviews }
+  return {
+    ...snapshot,
+    headSha,
+    ...target,
+    ...(target.targetSha && { sourceSha: headSha }),
+    discardReviews,
+  }
 }

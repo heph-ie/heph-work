@@ -17,7 +17,16 @@ const priority = {
 export interface PromptSegment {
   kind: keyof typeof priority
   text: string
-  onAdmitted?: () => void
+  historyMaxSequence?: number
+  handoffId?: string
+}
+
+export interface PromptReceipt {
+  admittedSegments: PromptSegment[]
+  omittedSegments: PromptSegment[]
+  admittedHistoryMaxSequence: number
+  admittedHandoffIds: string[]
+  bytes: number
 }
 
 export const PROMPT_BYTE_CAP = 196608
@@ -28,7 +37,7 @@ export const HISTORY_BYTE_CAP = 48000
 export function planPromptSegments(
   segments: PromptSegment[],
   totalByteBudget: number,
-): string {
+): { text: string; receipt: PromptReceipt } {
   const accepted = new Set<PromptSegment>()
   let remaining = totalByteBudget
   for (const segment of segments.toSorted(
@@ -41,12 +50,23 @@ export function planPromptSegments(
         throw new RangeError("Required prompt exceeds byte budget")
       continue
     }
-    segment.onAdmitted?.()
     accepted.add(segment)
     remaining -= cost
   }
-  return segments
-    .filter((s) => accepted.has(s))
-    .map((s) => s.text)
-    .join("\n\n")
+  const admittedSegments = segments.filter((s) => accepted.has(s))
+  return {
+    text: admittedSegments.map((s) => s.text).join("\n\n"),
+    receipt: {
+      admittedSegments,
+      omittedSegments: segments.filter((s) => s.text && !accepted.has(s)),
+      admittedHistoryMaxSequence: admittedSegments.reduce(
+        (max, s) => Math.max(max, s.historyMaxSequence ?? 0),
+        0,
+      ),
+      admittedHandoffIds: admittedSegments.flatMap((s) =>
+        s.handoffId ? [s.handoffId] : [],
+      ),
+      bytes: totalByteBudget - remaining,
+    },
+  }
 }

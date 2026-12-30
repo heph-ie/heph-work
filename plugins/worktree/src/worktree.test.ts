@@ -902,6 +902,47 @@ describe("@core/worktree", () => {
     expect(existsSync(tree.path)).toBe(true)
   })
 
+  it("checks dirty files before executing a concurrent forced removal", async () => {
+    const h = await setup()
+    const manager = h.ctx.worktree.manager
+    const wt = await manager.createForThread({ ...h, repoPath: h.repo })
+    tmpFile(wt.path, "src/app.ts", "dirty")
+    const safe = manager.removeWorktree(wt.id)
+    const forced = manager.removeWorktree(wt.id, { force: true })
+    await Promise.all([
+      expect(safe).rejects.toThrow(/dirty/),
+      expect(forced).resolves.toBeUndefined(),
+    ])
+    expect(existsSync(wt.path)).toBe(false)
+    expect(h.ctx.store.threads.get(h.threadId)?.worktreeId).toBeFalsy()
+  })
+
+  it("checks each removal's original thread bindings independently", async () => {
+    const h = await setup()
+    const manager = h.ctx.worktree.manager
+    const wt = await manager.createForThread({ ...h, repoPath: h.repo })
+    const expectedThreadIds = ["stale"]
+    const stale = manager.removeWorktree(wt.id, { expectedThreadIds })
+    expectedThreadIds[0] = h.threadId
+    const current = manager.removeWorktree(wt.id, { expectedThreadIds })
+    await Promise.all([
+      expect(stale).rejects.toThrow(/bindings changed/),
+      expect(current).resolves.toBeUndefined(),
+    ])
+    expect(existsSync(wt.path)).toBe(false)
+  })
+
+  it("keeps disk-only replay separate from an explicit removal", async () => {
+    const h = await setup()
+    const manager = h.ctx.worktree.manager
+    const wt = await manager.createForThread({ ...h, repoPath: h.repo })
+    const replay = manager.cleanupWorktreeDisk({ worktreeId: wt.id })
+    const removal = manager.removeWorktree(wt.id)
+    await expect(replay).resolves.toEqual({ kind: "path_reused" })
+    await removal
+    expect(existsSync(wt.path)).toBe(false)
+  })
+
   it("registers durable removal, shares concurrent attempts and reports locked failures", async () => {
     const root = tmpDir("replay-")
     const repoPath = await initFixtureRepo(root)

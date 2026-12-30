@@ -10,12 +10,8 @@ import {
 } from "@heph/plugin-sdk/host"
 import { type WebSocket, WebSocketServer } from "ws"
 import { z } from "zod"
+import { clientFrame, dimensions } from "./frames.js"
 import { PtyHost } from "./pty-host.js"
-
-const dimensions = z.object({
-  cols: z.number().int().positive(),
-  rows: z.number().int().positive(),
-})
 
 const listInput = z.strictObject({})
 const readInput = z.strictObject({
@@ -103,8 +99,7 @@ export default defineHostPlugin((ctx: HephHostContext) => {
   })
   // Auxiliary Shell PTY channel. The daemon authenticates the upgrade
   // (Bearer token) before invoking this handler; `ptyId` selects the
-  // PTY to attach to. Inbound text frames are JSON control frames
-  // (`{"type":"resize",cols,rows}`) or raw stdin data.
+  // PTY to attach to. Every client message is a tagged JSON frame.
   ctx.http.register({
     kind: "ws",
     path: "/api/pty",
@@ -200,35 +195,21 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       ws.close(4404, error instanceof Error ? error.message : "unknown pty")
       return
     }
-    ws.on("message", (data) => {
-      const raw = String(data)
-      // JSON control frames carry terminal sizing; anything that does not
-      // parse into `{ type: "resize" }` is treated as raw stdin.
-      if (raw.charCodeAt(0) === 0x7b) {
-        try {
-          const control = JSON.parse(raw)
-          if (control?.type === "resize") {
-            const size = dimensions.safeParse(control)
-            if (!size.success) return
-            // NF-1: a resize on an exited/closed PTY must never escape
-            // as an uncaught exception — close the socket cleanly.
-            try {
-              ptys.resize(ptyId, size.data.cols, size.data.rows)
-            } catch {
-              ws.close(4404, "pty gone")
-              detach?.()
-            }
-            return
-          }
-        } catch {
-          // Fall through to stdin write.
-        }
-      }
-      // NF-1: `ws` emits 'message' synchronously and the daemon has no
-      // uncaughtException handler — a write after shell exit or
-      // `pty.close` would crash the whole daemon. Contain it.
+    ws.on("message", (data, binary) => {
+      if (binary) return
+      let value: unknown
       try {
-        ptys.write(ptyId, raw)
+        value = JSON.parse(String(data))
+      } catch {
+        return
+      }
+      const parsed = clientFrame.safeParse(value)
+      if (!parsed.success) return
+      const frame = parsed.data
+      // Both writes and resizes can race a shell exit.
+      try {
+        if (frame.type === "stdin") ptys.write(ptyId, frame.data)
+        else ptys.resize(ptyId, frame.cols, frame.rows)
       } catch {
         ws.close(4404, "pty gone")
         detach?.()

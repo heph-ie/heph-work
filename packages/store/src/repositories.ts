@@ -69,6 +69,7 @@ import {
   StatementCache,
   type StoreCommand,
 } from "./orchestrator.js"
+import { assertReplay, fingerprint } from "./request-fingerprint.js"
 import { UsageRepo } from "./usage.js"
 
 type ReadRow = Record<string, unknown>
@@ -1264,9 +1265,11 @@ export class DelegatedTasksRepo {
     input: Omit<CreateDelegatedTask, "childThreadId" | "worktreeId"> & {
       repoPath: string
     },
+    originalRequest?: Record<string, unknown>,
   ): DelegationReservation {
     return this.store.orchestrator.dispatch<DelegationReservation>({
       type: "delegated_task.reserve",
+      originalRequest,
       ...input,
     }).value
   }
@@ -1319,6 +1322,7 @@ export class DelegatedTasksRepo {
   getByClientRequestId(
     parentThreadId: string,
     clientRequestId: string,
+    originalRequest?: object,
   ): DelegatedTask | undefined {
     const row = this.store
       .sql(
@@ -1326,6 +1330,7 @@ export class DelegatedTasksRepo {
           WHERE parent_thread_id = ? AND client_request_id = ?`,
       )
       .get(parentThreadId, clientRequestId)
+    if (row && originalRequest) assertReplay(row, fingerprint(originalRequest))
     return row ? mapDelegatedTask(row as ReadRow) : undefined
   }
 
@@ -1739,6 +1744,48 @@ export class AutomationRunsRepo extends AutomationTable<AutomationRun> {
     return this.select(
       "WHERE status IN ('queued', 'running') ORDER BY started_at, rowid",
     )
+  }
+  claimScheduledRun(
+    automationId: string,
+    scheduledFor: string,
+    nextRunAt: string,
+  ) {
+    return this.store.orchestrator.transaction(() => {
+      const item = this.store.automations.get(automationId)
+      if (
+        !item?.enabled ||
+        item.scheduleKind !== "cron" ||
+        item.nextRunAt !== scheduledFor ||
+        Date.parse(scheduledFor) > Date.now()
+      )
+        return { automation: item ?? null, run: null }
+      if (!(Date.parse(nextRunAt) > Date.parse(scheduledFor)))
+        throw new Error("Next occurrence must follow scheduled occurrence")
+
+      // BEGIN IMMEDIATE fences the comparison, insert and schedule update.
+      // Even a rewound schedule must never authorize the same launch twice.
+      const existing = this.store
+        .sql(
+          "SELECT 1 FROM automation_runs WHERE automation_id = ? AND scheduled_for = ?",
+        )
+        .get(automationId, scheduledFor)
+      const run = existing
+        ? null
+        : this.save({
+            automationId,
+            scheduledFor,
+            workspaceId: item.workspaceId,
+            trigger: "schedule",
+            status: "queued",
+            executionAttemptId: randomUUID(),
+            executionPhase: "provisioning",
+            executionAgentId: item.agentProfileId,
+          })
+      const automation = this.store.automations.update(automationId, {
+        nextRunAt,
+      })
+      return { automation, run }
+    })
   }
   create(input: AutomationRunCreate) {
     return this.save(AutomationRunCreateSchema.parse(input))

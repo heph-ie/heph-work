@@ -612,7 +612,13 @@ it("routes Git, files, search and skills through the daemon RPC contract", async
     expectedSnapshot: "snapshot",
   }
   const push = { worktreePath, setUpstream: true }
-  const merge = { worktreePath, targetBranch: "main", squash: true }
+  const merge = {
+    worktreePath,
+    targetBranch: "main",
+    expectedSourceSha: "feature-sha",
+    expectedTargetSha: "main-sha",
+    squash: true,
+  }
   const revert = { worktreePath, checkpointId: "cp" }
   const workspaceId = "ws"
   const file = { workspaceId, path: "notes.md" }

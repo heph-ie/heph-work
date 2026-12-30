@@ -48,6 +48,7 @@ export function collectBotCheckInSignals(
   bot: AgentProfile,
   sinceIso: string,
   now = new Date(),
+  cursor?: Pick<BotCheckInState, "lastCheckedAt" | "lastCheckedId">,
 ) {
   const projects = store.workspaces
     .list()
@@ -57,47 +58,53 @@ export function collectBotCheckInSignals(
   const home = botHomeWorkspaceId(bot.id)
   // A running item with no live turn becomes stalled after an hour. Check
   // when it crossed that threshold, so it signals only once.
-  const stale = (ms: number) => new Date(ms - 60 * minute).toISOString()
+  // Backlog items may predate the first window but still obey the cursor.
   return store
     .sql(`
-    WITH allowed AS (SELECT value AS id FROM json_each($projects))
+    WITH allowed AS (SELECT value AS id FROM json_each($projects)), signals AS (
     SELECT 'todo' AS kind, id, workspace_id AS workspaceId,
            substr(title, 1, 120) AS title,
            CASE WHEN status = 'running' THEN 'stalled' ELSE status END AS status,
-           updated_at AS changed
+           CASE WHEN status = 'running'
+             THEN strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+1 hour')
+             ELSE updated_at END AS changed
       FROM work_todos
       WHERE (workspace_id IN allowed OR
              (workspace_id = $home AND agent_profile_id = $bot))
-        AND ((status = 'failed' AND updated_at > $since)
+        AND (status = 'failed'
           OR (status = 'backlog' AND priority = 'high'
               AND assignee_kind = 'agent' AND agent_profile_id = $bot)
-          OR (status = 'running' AND updated_at > $previousStale
-              AND updated_at <= $stale AND NOT EXISTS (
+          OR (status = 'running' AND NOT EXISTS (
                 SELECT 1 FROM turns WHERE thread_id = work_todos.thread_id
                   AND status IN ('running','waiting_gate','queued'))))
     UNION ALL
     SELECT 'automation', r.id, r.workspace_id, substr(a.name, 1, 120),
            r.status, coalesce(r.finished_at, r.started_at)
       FROM automation_runs r JOIN automations a ON a.id = r.automation_id
-      WHERE r.status = 'failed' AND coalesce(r.finished_at, r.started_at) > $since
+      WHERE r.status = 'failed'
         AND (r.workspace_id IN allowed OR
              (r.workspace_id = $home AND a.agent_profile_id = $bot))
     UNION ALL
     SELECT 'delegation', id, target_workspace_id, substr(title, 1, 120),
            status, updated_at
       FROM delegated_tasks
-      WHERE workspace_id = $home AND updated_at > $since
+      WHERE workspace_id = $home
         AND (target_workspace_id IS NULL OR target_workspace_id IN allowed)
         AND status IN ('failed','completed','cancelled')
-    ORDER BY changed DESC, id LIMIT 12
+    )
+    SELECT * FROM signals
+    WHERE (status = 'backlog' OR changed >= $since)
+      AND changed <= $now AND (changed, id) > ($checked, $id)
+    ORDER BY changed ASC, id ASC LIMIT 12
   `)
     .all({
       $projects: JSON.stringify(projects),
       $home: home,
       $bot: bot.id,
       $since: sinceIso,
-      $previousStale: stale(Date.parse(sinceIso)),
-      $stale: stale(now.getTime()),
+      $checked: cursor?.lastCheckedAt ?? "",
+      $id: cursor?.lastCheckedId ?? "",
+      $now: now.toISOString(),
     })
 }
 
@@ -192,8 +199,14 @@ export class BotCheckIns {
     const now = new Date()
     const previous = store.botCheckIns.get(bot.id)
     if (previous && this.runs.has(bot.id)) return previous
+    // Pin the initial lookback across skips, failures and daemon restarts.
+    const initialSince =
+      previous?.initialSince ??
+      previous?.lastCheckedAt ??
+      new Date(now.getTime() - 24 * 60 * minute).toISOString()
     const record = (patch: Partial<BotCheckInState>) =>
       store.botCheckIns.record(bot.id, {
+        initialSince,
         lastError: undefined,
         lastSummary: undefined,
         ...patch,
@@ -207,13 +220,24 @@ export class BotCheckIns {
         return record({ lastStatus: "skipped_quiet" })
       if (busy(store, botHomeWorkspaceId(bot.id)))
         return record({ lastStatus: "skipped_busy" })
-      const since =
-        previous?.lastCheckedAt ??
-        new Date(now.getTime() - 24 * 60 * minute).toISOString()
-      const signals = collectBotCheckInSignals(store, bot, since, now)
-      const lastCheckedAt = now.toISOString()
-      if (!manual && !signals.length)
-        return record({ lastStatus: "skipped_no_signal", lastCheckedAt })
+      const signals = collectBotCheckInSignals(
+        store,
+        bot,
+        initialSince,
+        now,
+        previous,
+      )
+      const last = signals.at(-1)
+      const cursor = last
+        ? {
+            lastCheckedAt: String(last.changed),
+            lastCheckedId: String(last.id),
+          }
+        : previous?.lastCheckedAt && previous.lastCheckedAt >= now.toISOString()
+          ? {}
+          : { lastCheckedAt: now.toISOString(), lastCheckedId: undefined }
+      if (!manual && !last)
+        return record({ lastStatus: "skipped_no_signal", ...cursor })
 
       const { workspace, channel } = this.openHome(bot.id)
       const sourceId = `bot-checkin:${bot.id}`
@@ -232,10 +256,9 @@ export class BotCheckIns {
         })
       const state = record({
         lastStatus: "running",
-        lastCheckedAt,
-        lastTriggeredAt: lastCheckedAt,
+        lastTriggeredAt: now.toISOString(),
       })
-      this.launch(bot.id, thread.id, signals)
+      this.launch(bot.id, thread.id, signals, cursor)
       return state
     } catch (error) {
       return record({
@@ -249,6 +272,7 @@ export class BotCheckIns {
     agentId: string,
     threadId: string,
     signals: ReturnType<typeof collectBotCheckInSignals>,
+    cursor: Pick<BotCheckInState, "lastCheckedAt" | "lastCheckedId">,
   ) {
     const executionAttemptId = randomUUID()
     // A queued receipt only confirms admission. Observe the actual turn,
@@ -259,7 +283,8 @@ export class BotCheckIns {
       this.runs.delete(agentId)
       try {
         this.store.botCheckIns.record(agentId, {
-          lastStatus: error ? "failed" : "completed",
+          ...(error === undefined ? cursor : {}),
+          lastStatus: error === undefined ? "completed" : "failed",
           lastSummary: summary?.slice(0, 500),
           lastError: error?.slice(0, 500),
         })
@@ -300,13 +325,19 @@ export class BotCheckIns {
       clearTimeout(deadline)
     }
     this.runs.set(agentId, cancel)
-    void this.rpc
-      .dispatch("channels.postHumanMessage", {
-        threadId,
-        expectedAgentId: agentId,
-        executionAttemptId,
-        body: prompt(executionAttemptId, signals),
-      })
-      .catch((error) => finish(String(error)))
+    try {
+      void this.rpc
+        .dispatch("channels.postHumanMessage", {
+          threadId,
+          expectedAgentId: agentId,
+          executionAttemptId,
+          body: prompt(executionAttemptId, signals),
+        })
+        .catch((error) => finish(String(error)))
+    } catch (error) {
+      cancel()
+      this.runs.delete(agentId)
+      throw error
+    }
   }
 }

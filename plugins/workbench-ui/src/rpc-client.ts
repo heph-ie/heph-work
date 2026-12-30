@@ -484,7 +484,9 @@ export class DaemonRpcClient {
 
   worktreeMerge(input: {
     worktreePath: string
-    targetBranch?: string
+    targetBranch: string
+    expectedSourceSha: string
+    expectedTargetSha: string
     squash?: boolean
   }): Promise<WorktreeMergeResult> {
     return this.call("worktree.merge", input)

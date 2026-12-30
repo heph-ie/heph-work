@@ -179,8 +179,10 @@ it("merges only the reviewed SHA and rejects dirty targets", async () => {
   await git("commit", "--allow-empty", "-m", "feature")
   const sha = await git("rev-parse", "HEAD")
   await git("checkout", "main")
+  const expectedTargetSha = await git("rev-parse", "HEAD")
   expect(
     await sync("mergeBranch", {
+      expectedTargetSha,
       expectedSourceSha: sha,
       sourceRef: "feature",
       expectedTargetBranch: "another",
@@ -190,6 +192,8 @@ it("merges only the reviewed SHA and rejects dirty targets", async () => {
   const merge = (expectedSourceSha: string) =>
     sync("mergeBranch", {
       expectedSourceSha,
+      expectedTargetBranch: "main",
+      expectedTargetSha,
       sourceRef: "feature",
       strategy: "ff-only",
     })
@@ -202,6 +206,31 @@ it("merges only the reviewed SHA and rejects dirty targets", async () => {
   await expect(merge(sha)).rejects.toThrow("clean")
   await git("restore", "tracked")
   expect(await merge(sha)).toMatchObject({ ok: true, sha })
+})
+
+it("requires the reviewed destination and refuses a new HEAD on the same branch", async () => {
+  const { git, sync } = await fixture()
+  const expectedTargetSha = await git("rev-parse", "main")
+  await git("switch", "-c", "feature")
+  await git("commit", "--allow-empty", "-m", "feature")
+  const input = {
+    sourceRef: "refs/heads/feature",
+    expectedSourceSha: await git("rev-parse", "HEAD"),
+    expectedTargetBranch: "main",
+    strategy: "merge",
+  }
+  await git("switch", "main")
+  await expect(sync("mergeBranch", input)).rejects.toThrow("expectedTargetSha")
+  await git("commit", "--allow-empty", "-m", "advance main")
+  const actualTargetSha = await git("rev-parse", "HEAD")
+  expect(
+    await sync("mergeBranch", { ...input, expectedTargetSha }),
+  ).toMatchObject({
+    ok: false,
+    code: "STALE_REVIEW",
+    actualTargetSha,
+  })
+  expect(await git("rev-parse", "HEAD")).toBe(actualTargetSha)
 })
 
 it.each(["push", "pull"] as const)(
@@ -257,6 +286,8 @@ it.each([true, false])(
     const result = sync("mergeBranch", {
       sourceRef: "feature",
       expectedSourceSha,
+      expectedTargetBranch: "main",
+      expectedTargetSha: before,
       strategy: "squash",
     })
     if (conflict) {

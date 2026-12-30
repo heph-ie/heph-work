@@ -257,6 +257,7 @@ function persistenceMethods(
     "automations.store.update",
     "automations.store.delete",
     "automations.store.listRuns",
+    "automations.store.claimScheduledRun",
     "automations.store.createRun",
     "automations.store.updateRun",
     "automations.store.findRunningByThread",

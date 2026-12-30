@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import type { StoreDomainEvent } from "@heph/protocol"
 import { describe, expect, it } from "vitest"
+import { downgradeToV21 } from "../migration-fixtures.js"
 import { EffectWorkerPool, openStore } from "./index.js"
 
 import { runMigrations } from "./migrations.js"
@@ -508,7 +509,7 @@ describe("@heph/store", () => {
       acpSessionId: "first",
     })
     store.db.exec(
-      "ALTER TABLE member_sessions DROP COLUMN context_usage; PRAGMA user_version = 20;",
+      `${downgradeToV21} ALTER TABLE member_sessions DROP COLUMN context_usage; PRAGMA user_version = 20;`,
     )
     runMigrations(store.db)
     expect(store.memberSessions.get(session.id)?.contextUsage).toBeUndefined()
@@ -1309,7 +1310,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 21,
+        user_version: 22,
       })
       expect(
         store.db.prepare("PRAGMA table_info(automations)").all(),
@@ -1989,7 +1990,7 @@ describe("@heph/store", () => {
 
       const store = openStore(dbPath)
       expect(store.db.prepare("PRAGMA user_version").get()).toEqual({
-        user_version: 21,
+        user_version: 22,
       })
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([])
       expect(store.agents.get("tpl_v2")?.permissionPolicy).toBe("readonly")
@@ -2123,6 +2124,48 @@ describe("@heph/store", () => {
     expect(reparented?.permissionPolicyCeiling).toBe("readonly")
   })
 
+  it("compares original delivery fields after edits, ignoring nested key order", () => {
+    const { store, ws, ch } = setup()
+    const thread = store.threads.create({
+      workspaceId: ws.id,
+      channelId: ch.id,
+    })
+    const request = {
+      kind: "queue" as const,
+      requestId: "submission",
+      body: "original",
+      attachments: ["a", "b"],
+      executionConfig: {
+        model: "engine",
+        configOptions: { reasoning: "high" },
+      },
+    }
+    const row = store.deliveries.enqueue(thread.id, request)
+    store.deliveries.apply(thread.id, {
+      op: "edit",
+      id: row.id,
+      revision: row.revision,
+      body: "edited",
+    })
+    expect(
+      store.deliveries.enqueue(thread.id, {
+        ...request,
+        executionConfig: {
+          configOptions: { reasoning: "high" },
+          model: "engine",
+        },
+      }),
+    ).toMatchObject({ id: row.id, body: "edited", revision: 2 })
+    expect(() =>
+      store.deliveries.enqueue(thread.id, {
+        ...request,
+        body: "edited",
+        attachments: ["b", "a"],
+      }),
+    ).toThrow(/request_conflict.*attachments, body/)
+    expect(store.deliveries.list(thread.id)).toHaveLength(1)
+  })
+
   it("reserves one child and protects a queued writer through worktree provisioning", () => {
     const { store, ws, ch, ag2 } = setup()
     const parent = store.threads.create({
@@ -2215,19 +2258,28 @@ describe("@heph/store", () => {
     expect(t1.worktreeId).toBe(wt.id)
 
     // Duplicate (parentThreadId, clientRequestId) returns existing row without extra event.
-    const dup = store.delegatedTasks.create({
+    const retry = {
       workspaceId: ws.id,
       parentThreadId: parent.id,
       childThreadId: child1.id,
       targetAgentProfileId: ag2.id,
-      title: "Audit store retry",
+      title: "Audit store",
       prompt: "Check migration v3",
       isolation: "worktree",
       mode: "async",
       completionWake: "always",
-      permissionPolicy: "ask",
+      permissionPolicy: "readonly",
+      worktreeId: wt.id,
       clientRequestId: "req-1",
-    })
+    } as const
+    expect(() =>
+      store.delegatedTasks.create({
+        ...retry,
+        title: "Audit store retry",
+        permissionPolicy: "ask",
+      }),
+    ).toThrow(/request_conflict.*permissionPolicy, title/)
+    const dup = store.delegatedTasks.create(retry)
     expect(dup.id).toBe(t1.id)
     expect(
       events.filter((ev) => ev.type === "delegated_task.created"),
@@ -3114,6 +3166,7 @@ describe("v7 automation persistence", () => {
   }
 
   const downgrade = `
+${downgradeToV21}
 CREATE TABLE agent_templates AS SELECT * FROM agent_profiles WHERE 0;
 ALTER TABLE worktrees DROP COLUMN checkout_identity;
 DROP TABLE message_deliveries;
@@ -3216,6 +3269,54 @@ ALTER TABLE threads DROP COLUMN last_read_seq;
         model: "small",
       }),
     ).toThrow(/enqueue_todo/)
+  })
+
+  it("claims only an enabled due occurrence, once, with atomic rollback", () => {
+    const {
+      store,
+      automation: { id, agentProfileId },
+    } = fixture()
+    const due = "2000-01-01T00:00:00.000Z"
+    const next = "2100-01-01T00:00:00.000Z"
+    const claim = () => store.automationRuns.claimScheduledRun(id, due, next)
+    store.automations.update(id, { nextRunAt: due, enabled: false })
+    expect(claim().run).toBeNull()
+    store.automations.update(id, { nextRunAt: next, enabled: true })
+    expect(claim().run).toBeNull()
+    expect(
+      store.automationRuns.claimScheduledRun(
+        id,
+        next,
+        "2101-01-01T00:00:00.000Z",
+      ).run,
+    ).toBeNull()
+    store.automations.update(id, { nextRunAt: due })
+    store.db.exec(`
+      CREATE TRIGGER reject_schedule BEFORE UPDATE ON automations
+      BEGIN SELECT RAISE(ABORT, 'injected schedule failure'); END;
+    `)
+    expect(claim).toThrow("injected schedule failure")
+    expect(store.automationRuns.listActive()).toEqual([])
+    expect(store.automations.get(id)?.nextRunAt).toBe(due)
+    store.db.exec("DROP TRIGGER reject_schedule")
+
+    const result = claim()
+    expect(result.automation?.nextRunAt).toBe(next)
+    expect(result.run).toMatchObject({
+      automationId: id,
+      scheduledFor: due,
+      trigger: "schedule",
+      status: "queued",
+      executionPhase: "provisioning",
+      executionAgentId: agentProfileId,
+      executionAttemptId: expect.any(String),
+    })
+    expect(claim().run).toBeNull()
+    store.automations.update(id, { nextRunAt: due })
+    expect(claim().run).toBeNull()
+    expect(store.automationRuns.listByAutomation(id)).toEqual([result.run])
+    expect(store.automations.get(id)?.nextRunAt).toBe(next)
+    store.close()
   })
 
   it("round trips schedules, clears optional fields and cascades run history", () => {

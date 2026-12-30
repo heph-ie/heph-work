@@ -710,8 +710,7 @@ function summarize(diff: string) {
 
 interface DiffSnapshot {
   diff: string
-  headSha?: string
-  sourceSha?: string
+  sourceSha?: string | null
   targetBranch?: string
   targetSha?: string
 }
@@ -735,20 +734,16 @@ function Delivery({
         activeTurns: number
       }>("worktree.status", { worktreeId })
       if (!status.isGit) return null
-      const response = await ctx.rpc.call<string | DiffSnapshot>(
-        "worktree.diff",
-        {
-          worktreePath: status.path,
-        },
-      )
-      const { diff, headSha, sourceSha, targetBranch, targetSha } =
-        typeof response === "string" ? { diff: response } : response
+      const response = await ctx.rpc.call<DiffSnapshot>("worktree.diff", {
+        worktreePath: status.path,
+      })
+      const { diff, sourceSha, targetBranch, targetSha } = response
       return {
         ...status,
         ...summarize(diff),
         mergeParams: {
           worktreePath: status.path,
-          expectedSourceSha: headSha ?? sourceSha,
+          expectedSourceSha: sourceSha,
           targetBranch,
           expectedTargetSha: targetSha,
         },
@@ -782,6 +777,9 @@ function Delivery({
   const blocked =
     pending ||
     merging ||
+    !review.mergeParams.expectedSourceSha ||
+    !review.mergeParams.expectedTargetSha ||
+    !review.mergeParams.targetBranch ||
     data.path !== worktreePath ||
     data.dirty ||
     data.activeTurns > 0 ||

@@ -44,16 +44,14 @@ export function renderOrchestrationInstructions(
         coordinator
           ? "Review each Bot's description, skills and defaultWorkspaceId in list_team_agents. Prefer a matching specialist Bot via targetAgentProfileId. Fall back to targetEngine when a bare CLI engine fits better. Use targetEngine even for your own Brain's engine so the worker runs without your Bot persona."
           : 'Specify targetEngine for a CLI engine, targetAgentProfileId for a Bot, or targetAgent: "self" for a fresh clone.',
-        'Use isolation "worktree" for concurrent writers. Completion wakes you automatically.',
+        'Use isolation: "worktree" for concurrent writers. Completion wakes you automatically.',
       )
       if (ctx.isBotHome)
         lines.push(
           "Discover registered projects with list_team_agents. Pass a project ID as targetWorkspaceId to delegate_task to execute in that project.",
         )
       if (coordinator) {
-        lines.push(
-          'Use heph-collab delegate_task with isolation: "worktree" for concurrent writers. Respect your permission ceiling.',
-        )
+        lines.push("Respect your permission ceiling.")
         const worker = ctx.botConfig?.worker
         if (worker) {
           const { providerId, ...options } = worker

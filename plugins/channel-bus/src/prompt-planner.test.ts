@@ -20,7 +20,7 @@ it("preserves complete code points and prioritizes the request over history", ()
         { kind: "request", text: "中🙂" },
       ],
       7,
-    ),
+    ).text,
   ).toBe("中🙂")
 })
 it("quotes cross-fence injection in delegation data", () => {
@@ -67,4 +67,30 @@ it("only offers readable message IDs for omitted context", () => {
   expect(result.omittedCount).toBe(4)
   expect(result.omittedMessageIds).toEqual(["m1"])
   expect(result.renderedText).not.toMatch(/artifact:a|turn:t|diff:d/)
+})
+
+it("receipts only admitted history and handoffs, including UTF-8 separator costs", () => {
+  const history = {
+    kind: "history",
+    text: "old",
+    historyMaxSequence: 13,
+  } as const
+  const large = { kind: "handoff", text: "ignored", handoffId: "a" } as const
+  const small = { kind: "handoff", text: "hello", handoffId: "b" } as const
+  const request = { kind: "request", text: "中" } as const
+  const segments = [history, large, small, request]
+  const { text, receipt } = planPromptSegments(segments, 10)
+  expect(text).toBe("hello\n\n中")
+  expect(receipt).toEqual({
+    admittedSegments: [small, request],
+    omittedSegments: [history, large],
+    admittedHistoryMaxSequence: 0,
+    admittedHandoffIds: ["b"],
+    bytes: 10,
+  })
+  expect(planPromptSegments(segments, 24).receipt).toMatchObject({
+    admittedHistoryMaxSequence: 13,
+    admittedHandoffIds: ["a", "b"],
+    bytes: 24,
+  })
 })

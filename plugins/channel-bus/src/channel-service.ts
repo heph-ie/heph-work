@@ -97,7 +97,10 @@ import {
   planPromptSegments,
   truncateUtf8,
 } from "./prompt-planner.js"
-import { formatQuotedRoomHistory } from "./quoted-history.js"
+import {
+  formatQuotedRoomHistory,
+  planQuotedRoomHistory,
+} from "./quoted-history.js"
 import { ResolutionWaiter } from "./resolution-waiter.js"
 import { registerThreadDelete } from "./thread-delete.js"
 import { TurnStreamBuffer } from "./turn-stream-buffer.js"
@@ -632,6 +635,22 @@ export class ChannelBusEngine implements CollabEnginePort {
         if (this.disposed) throw new Error("Channel bus disposed")
         const thread = this.store.threads.get(input.threadId)
         if (!thread) throw new Error(`thread ${input.threadId} not found`)
+        const requestId =
+          input.requestId ?? input.executionAttemptId ?? crypto.randomUUID()
+        const originalRequest = {
+          ...input,
+          deliveryMode: input.deliveryMode ?? "auto",
+          requireApproval: input.requireApproval ?? false,
+          attachmentArtifactIds: input.attachmentArtifactIds ?? [],
+          mentionedAgentIds: input.mentionedAgentIds ?? [],
+          delegationTargets: input.delegationTargets ?? [],
+        }
+        const prior = this.store.deliveries.find(
+          thread.id,
+          requestId,
+          originalRequest,
+        )
+        if (prior) return { receipt: prior }
         const channel = this.store.channels.get(thread.channelId)
         if (!channel) throw new Error(`channel ${thread.channelId} not found`)
         const lead = this.resolveLeadAgent(thread, channel)
@@ -643,10 +662,6 @@ export class ChannelBusEngine implements CollabEnginePort {
           (!input.expectedAgentId || channel.kind !== "dm")
         )
           throw new Error("Execution configuration requires a bound DM attempt")
-        const requestId =
-          input.requestId ?? input.executionAttemptId ?? crypto.randomUUID()
-        const prior = this.store.deliveries.find(thread.id, requestId)
-        if (prior) return { receipt: prior }
         if (input.deliveryMode === "steer")
           throw new Error(
             "Native steering unavailable. Send a pull note or queue a follow-up.",
@@ -698,22 +713,27 @@ export class ChannelBusEngine implements CollabEnginePort {
             if (target.kind === "agent")
               this.explicitAgent(target.agentProfileId, thread.workspaceId)
         }
-        const delivery = this.store.deliveries.enqueue(thread.id, {
-          requestId,
-          kind: note ? "note" : "queue",
-          messageId: input.executionAttemptId,
-          turnId: input.expectedTurnId,
-          agentProfileId: lead.id,
-          executionConfig: input.executionConfig,
-          origin,
-          authorName: origin.kind === "human" ? input.authorName : origin.kind,
-          body: input.body,
-          attachments: input.attachmentArtifactIds,
-          requireApproval: input.requireApproval,
-          pinnedAgentIds: input.mentionedAgentIds,
-          targetWorkspaceId: input.targetWorkspaceId,
-          delegationTargets: input.delegationTargets,
-        })
+        const delivery = this.store.deliveries.enqueue(
+          thread.id,
+          {
+            requestId,
+            kind: note ? "note" : "queue",
+            messageId: input.executionAttemptId,
+            turnId: input.expectedTurnId,
+            agentProfileId: lead.id,
+            executionConfig: input.executionConfig,
+            origin,
+            authorName:
+              origin.kind === "human" ? input.authorName : origin.kind,
+            body: input.body,
+            attachments: input.attachmentArtifactIds,
+            requireApproval: input.requireApproval,
+            pinnedAgentIds: input.mentionedAgentIds,
+            targetWorkspaceId: input.targetWorkspaceId,
+            delegationTargets: input.delegationTargets,
+          },
+          originalRequest,
+        )
         if (
           note ||
           this.isThreadBusy(thread.id) ||
@@ -1179,10 +1199,21 @@ export class ChannelBusEngine implements CollabEnginePort {
       throw new Error("delegation requires an active parent turn")
     }
 
+    // The active turn is supplied by MCP, not part of the caller's retry key.
+    const originalRequest = {
+      ...input,
+      parentTurnId: undefined,
+      title: input.title?.trim() || undefined,
+      mode: input.mode ?? "async",
+      permissionPolicy: input.permissionPolicy ?? "inherit",
+      includeReferenceContext: input.includeReferenceContext ?? false,
+      timeoutMs: input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+    }
     if (input.clientRequestId !== undefined) {
       const existing = this.store.delegatedTasks.getByClientRequestId(
         parentThread.id,
         input.clientRequestId,
+        originalRequest,
       )
       if (existing) {
         if ((input.mode ?? "async") === "wait") {
@@ -1325,23 +1356,26 @@ export class ChannelBusEngine implements CollabEnginePort {
         if (current.rootPath !== executionRoot)
           throw new Error("Target project changed during delegation")
       }
-      return this.store.delegatedTasks.reserve({
-        workspaceId: parentThread.workspaceId,
-        parentThreadId: parentThread.id,
-        parentTurnId: input.parentTurnId,
-        repoPath: executionRoot,
-        targetWorkspaceId: target?.id,
-        targetAgentProfileId: targetAgent.id,
-        title,
-        prompt: input.task,
-        isolation,
-        mode,
-        status: "queued",
-        completionWake: mode === "wait" ? "settled_only" : "always",
-        permissionPolicy,
-        clientRequestId: input.clientRequestId,
-        handoffVersion: 1,
-      })
+      return this.store.delegatedTasks.reserve(
+        {
+          workspaceId: parentThread.workspaceId,
+          parentThreadId: parentThread.id,
+          parentTurnId: input.parentTurnId,
+          repoPath: executionRoot,
+          targetWorkspaceId: target?.id,
+          targetAgentProfileId: targetAgent.id,
+          title,
+          prompt: input.task,
+          isolation,
+          mode,
+          status: "queued",
+          completionWake: mode === "wait" ? "settled_only" : "always",
+          permissionPolicy,
+          clientRequestId: input.clientRequestId,
+          handoffVersion: 1,
+        },
+        originalRequest,
+      )
     })
     if (!reservation) return makeCancelledView({ isolation })
     let { task } = reservation
@@ -3018,7 +3052,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           throw error
         }
 
-        const admitted: ContextHandoff[] = []
+        let admittedHandoffIds: string[] = []
         let blocks: PromptBlock[]
         let deliveredSequence: number
         if (nativeSlashCommand) {
@@ -3054,12 +3088,9 @@ export class ChannelBusEngine implements CollabEnginePort {
           const sameThreadCoveredTo = rebuild
             ? 0
             : (latestSwitchHandoff?.coveredToSeq ?? 0)
-          const historyAfterSeq = Math.max(
-            !rebuild && resumedLive && activeSession.lastSeenSequence > 0
-              ? activeSession.lastSeenSequence
-              : 0,
-            sameThreadCoveredTo,
-          )
+          const liveSequence =
+            !rebuild && resumedLive ? activeSession.lastSeenSequence : 0
+          const historyAfterSeq = Math.max(liveSequence, sameThreadCoveredTo)
           const increments = this.store.messages
             .listByThread(
               thread.id,
@@ -3111,7 +3142,7 @@ export class ChannelBusEngine implements CollabEnginePort {
           })
           const priorHistoryBlock =
             !rebuild && priorIncrements.length > 0
-              ? formatQuotedRoomHistory(
+              ? planQuotedRoomHistory(
                   priorIncrements,
                   this.turnsByMessage(thread.id),
                 )
@@ -3234,10 +3265,10 @@ export class ChannelBusEngine implements CollabEnginePort {
             segments.push({
               kind: "handoff",
               text,
-              onAdmitted: () => admitted.push(selectedHandoffs[index]),
+              handoffId: selectedHandoffs[index].id,
             })
           if (priorHistoryBlock)
-            segments.push({ kind: "history", text: priorHistoryBlock })
+            segments.push({ kind: "history", ...priorHistoryBlock })
           segments.push({
             kind: trigger.authorType === "human" ? "request" : "contract",
             text: bodyPrompt,
@@ -3303,9 +3334,39 @@ export class ChannelBusEngine implements CollabEnginePort {
               })
             }
           }
-          const promptText = planPromptSegments(segments, PROMPT_BYTE_CAP)
-          blocks = [{ type: "text", text: promptText }, ...imageBlocks]
-          deliveredSequence = Math.max(trigger.sequence, sameThreadCoveredTo)
+          const { text, receipt } = planPromptSegments(
+            segments,
+            PROMPT_BYTE_CAP,
+          )
+          blocks = [{ type: "text", text }, ...imageBlocks]
+          admittedHandoffIds = receipt.admittedHandoffIds
+
+          // A required trigger can be admitted after a gap. Never let it
+          // acknowledge an omitted switch, fork notice or history suffix.
+          deliveredSequence = liveSequence
+          if (
+            !latestSwitchHandoff ||
+            admittedHandoffIds.includes(latestSwitchHandoff.id)
+          ) {
+            deliveredSequence = historyAfterSeq
+            const firstMissing = !rebuild
+              ? priorIncrements.find(
+                  (m) => m.sequence > receipt.admittedHistoryMaxSequence,
+                )
+              : undefined
+            for (const message of increments) {
+              if (message === firstMissing) break
+              const notice = message.notice
+              if (
+                notice?.kind === "fork_merged" &&
+                notice.handoffId &&
+                forkIds.has(notice.handoffId) &&
+                !admittedHandoffIds.includes(notice.handoffId)
+              )
+                break
+              deliveredSequence = message.sequence
+            }
+          }
         }
         if (this.disposed) throw new Error("Channel bus disposed")
         const stream = new TurnStreamBuffer(({ kind, payload, parentId }) =>
@@ -3348,9 +3409,9 @@ export class ChannelBusEngine implements CollabEnginePort {
               currentTurn?.status !== "waiting_gate"
             )
               return
-            for (const handoff of hydrated ? admitted : []) {
+            for (const handoffId of hydrated ? admittedHandoffIds : []) {
               this.store.contextHandoffs.markDelivered(
-                handoff.id,
+                handoffId,
                 handle.acpSessionId,
                 turn.id,
               )

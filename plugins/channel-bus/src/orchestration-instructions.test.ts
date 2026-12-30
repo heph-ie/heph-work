@@ -97,6 +97,7 @@ it("keeps optional Work Agent guidance scoped to the coordinating Lead", () => {
   expect(policy).toContain("Use targetEngine even for your own Brain's engine")
   expect(policy).toContain("Fall back to targetEngine")
   expect(policy).toContain("targetWorkspaceId")
+  expect(policy.match(/isolation/g)).toHaveLength(1)
   expect(policy).toContain('isolation: "worktree"')
   expect(policy).not.toMatch(/Preferred Work Agent|Use native Read/)
   const detached = render({ ...home, mcpAttached: false })

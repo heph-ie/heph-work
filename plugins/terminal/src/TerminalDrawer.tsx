@@ -6,8 +6,9 @@ import { Button } from "@heph/ui"
 import type { FitAddon } from "@xterm/addon-fit"
 import type { Terminal } from "@xterm/xterm"
 import { useEffect, useRef, useState } from "react"
+import type { ClientFrame } from "./frames.js"
 
-type Phase = "opening" | "connecting" | "ready" | "disconnected" | "failed"
+type Phase = "connecting" | "connected" | "reconnecting" | "exited" | "failed"
 
 function closePty(rpc: HephClientContext["rpc"], ptyId: string) {
   if (!rpc.signal?.aborted)
@@ -16,16 +17,18 @@ function closePty(rpc: HephClientContext["rpc"], ptyId: string) {
 
 const status = {
   en: {
-    opening: "Opening terminal…",
+    restart: "New shell",
     connecting: "Connecting…",
-    disconnected: "Disconnected",
+    reconnecting: "Reconnecting…",
+    exited: "Shell exited",
     failed: "Connection failed",
     reconnect: "Reconnect",
   },
   "zh-CN": {
-    opening: "正在打开终端…",
+    restart: "新建终端",
     connecting: "正在连接…",
-    disconnected: "已断开连接",
+    reconnecting: "正在重新连接…",
+    exited: "终端已退出",
     failed: "连接失败",
     reconnect: "重新连接",
   },
@@ -63,7 +66,7 @@ export function TerminalDrawer({
     term.options.fontSize = preferences.monoFontSize
     fitAddonRef.current?.fit()
   }, [preferences.monoFontSize])
-  const [phase, setPhase] = useState<Phase>("opening")
+  const [phase, setPhase] = useState<Phase>("connecting")
   const [attempt, retry] = useState(0)
   const shellRef = useRef<{
     ptyId: string
@@ -90,8 +93,9 @@ export function TerminalDrawer({
   useEffect(() => {
     let cancelled = false
     let socket: WebSocket | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
     async function mount() {
-      setPhase(attempt && shellRef.current ? "connecting" : "opening")
+      setPhase(attempt && shellRef.current ? "reconnecting" : "connecting")
       const container = containerRef.current
       if (!container) return
       const [{ Terminal: XTerm }, { FitAddon: XTermFitAddon }] =
@@ -103,14 +107,6 @@ export function TerminalDrawer({
         closePty(rpc, shell.ptyId)
       }
       let ptyId = shellRef.current?.ptyId
-      if (ptyId) {
-        const live = await rpc.call<{ ptyId: string }[]>("pty.list", {})
-        if (cancelled || rpc.signal?.aborted) return
-        if (!live.some((handle) => handle.ptyId === ptyId)) {
-          shellRef.current = null
-          ptyId = undefined
-        }
-      }
       if (!ptyId) {
         const { terminalShell } = preferencesRef.current
         const handle = await rpc.call<{ ptyId: string }>("pty.open", {
@@ -128,7 +124,6 @@ export function TerminalDrawer({
         ptyId = handle.ptyId
         shellRef.current = { ptyId, threadId, cwd }
       }
-      setPhase("connecting")
       const terminal = new XTerm({
         disableStdin: true,
         fontSize: preferencesRef.current.monoFontSize,
@@ -143,40 +138,45 @@ export function TerminalDrawer({
       fit.fit()
       const ws = sockets.open("/api/pty", { ptyId })
       socket = ws
-      const disconnect = () => {
-        if (cancelled) return
-        terminal.options.disableStdin = true
-        setPhase("disconnected")
-      }
-      const send = (data: string) => {
-        if (cancelled) return
-        if (ws.readyState !== WebSocket.OPEN) return disconnect()
+      const send = (frame: ClientFrame) => {
+        if (cancelled || ws.readyState !== WebSocket.OPEN) return
         try {
-          ws.send(data)
+          ws.send(JSON.stringify(frame))
         } catch {
-          disconnect()
+          ws.close()
         }
       }
       const resize = () =>
-        send(
-          JSON.stringify({
-            type: "resize",
-            cols: terminal.cols,
-            rows: terminal.rows,
-          }),
-        )
+        send({
+          type: "resize",
+          cols: terminal.cols,
+          rows: terminal.rows,
+        })
       ws.onmessage = (event) => {
         if (!cancelled) terminal.write(String(event.data))
       }
-      ws.onerror = ws.onclose = disconnect
+      // A browser socket error is followed by close with the final code.
+      ws.onclose = ({ code }) => {
+        if (cancelled) return
+        terminal.options.disableStdin = true
+        if (code === 4404) {
+          shellRef.current = null
+          setPhase("exited")
+          return
+        }
+        setPhase("reconnecting")
+        timer = setTimeout(() => {
+          if (!cancelled && !rpc.signal?.aborted) retry((n) => n + 1)
+        }, 1000)
+      }
       ws.onopen = () => {
         if (cancelled) return
         terminal.options.disableStdin = false
-        setPhase("ready")
+        setPhase("connected")
         resize()
         if (activeVisibleRef.current) terminal.focus()
       }
-      terminal.onData(send)
+      terminal.onData((data) => send({ type: "stdin", data }))
       terminal.onResize(() => {
         if (!terminal.options.disableStdin) resize()
       })
@@ -186,6 +186,7 @@ export function TerminalDrawer({
     })
     return () => {
       cancelled = true
+      clearTimeout(timer)
       socket?.close()
       terminalRef.current?.dispose()
       terminalRef.current = null
@@ -255,12 +256,12 @@ export function TerminalDrawer({
       data-phase={phase}
       style={{ backgroundColor: palette.background }}
     >
-      {phase !== "ready" && (
+      {phase !== "connected" && (
         <div className="ht-status" role="status">
           {t[phase]}
-          {(phase === "disconnected" || phase === "failed") && (
+          {phase !== "connecting" && (
             <Button size="sm" onClick={() => retry((n) => n + 1)}>
-              {t.reconnect}
+              {phase === "exited" ? t.restart : t.reconnect}
             </Button>
           )}
         </div>

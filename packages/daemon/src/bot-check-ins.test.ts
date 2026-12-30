@@ -294,3 +294,160 @@ it("bounds silent check-ins and recovers interrupted attempts on restart", async
   store.agents.archive(bot.id)
   expect(() => scheduler.start()).not.toThrow()
 })
+
+it.each(["distinct", "equal"])(
+  "drains 20 signals in 12 + 8 with %s timestamps",
+  (timestamps) => {
+    const { store, project, bot, post, startTurn, state, dispatch, scheduler } =
+      fixture()
+    const todos = Array.from({ length: 20 }, (_, index) => {
+      if (timestamps === "distinct") vi.setSystemTime(Date.now() + 1)
+      return store.todos.create({
+        workspaceId: project.id,
+        title: String(index),
+        status: "backlog",
+        priority: "high",
+        agentProfileId: bot.id,
+        assigneeKind: "agent",
+        isolation: "shared",
+      })
+    }).sort(
+      (a, b) =>
+        a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id),
+    )
+    function checkBatch(batch: typeof todos) {
+      const { threadId, executionAttemptId, body } = post()
+      const digest = JSON.parse(
+        body.split("<signals>")[1].split("</signals>")[0],
+      ) as { id: string }[]
+      expect(digest.map((row) => row.id)).toEqual(batch.map((row) => row.id))
+      const turn = startTurn(threadId, executionAttemptId)
+      store.turns.complete({ turnId: turn.id })
+      expect(state()).toMatchObject({
+        lastStatus: "completed",
+        lastCheckedAt: batch.at(-1)?.updatedAt,
+        lastCheckedId: batch.at(-1)?.id,
+      })
+    }
+    vi.advanceTimersByTime(minute)
+    expect(state()?.lastCheckedAt).toBeUndefined()
+    checkBatch(todos.slice(0, 12))
+    scheduler.stop()
+    scheduler.start()
+    vi.advanceTimersByTime(15 * minute)
+    expect(state()?.lastCheckedId).toBe(todos[11].id)
+    checkBatch(todos.slice(12))
+    vi.advanceTimersByTime(15 * minute)
+    expect(dispatch).toHaveBeenCalledTimes(2)
+    expect(state()?.lastStatus).toBe("skipped_no_signal")
+    expect(state()?.lastCheckedAt).toBe(new Date().toISOString())
+    expect(state()?.lastCheckedId).toBeUndefined()
+  },
+)
+
+it("preserves the acknowledged pair through deferred checks, launch rejection and failed turns", async () => {
+  const {
+    store,
+    bot,
+    project,
+    scheduler,
+    dispatch,
+    state,
+    post,
+    startTurn,
+    openHome,
+  } = fixture()
+  const cursor = {
+    lastCheckedAt: new Date().toISOString(),
+    lastCheckedId: "previous",
+  }
+  store.botCheckIns.record(bot.id, cursor)
+  vi.setSystemTime(Date.now() + minute)
+  const todo = store.todos.create({
+    workspaceId: project.id,
+    status: "failed",
+    priority: "normal",
+    isolation: "shared",
+    title: "Retry",
+  })
+  vi.setSystemTime(new Date("2026-01-01T23:00:00Z"))
+  vi.advanceTimersByTime(minute)
+  expect(state()).toMatchObject({ ...cursor, lastStatus: "skipped_quiet" })
+  const busyTurn = startTurn(openHome(bot.id).thread.id)
+  expect(await scheduler.runNow(bot.id)).toMatchObject({
+    ...cursor,
+    lastStatus: "skipped_busy",
+  })
+  store.turns.complete({ turnId: busyTurn.id })
+  dispatch.mockRejectedValueOnce(new Error("offline"))
+  await scheduler.runNow(bot.id)
+  expect(state()).toMatchObject({
+    ...cursor,
+    lastStatus: "failed",
+    lastError: "Error: offline",
+  })
+  expect(post().body).toContain(todo.id)
+  await scheduler.runNow(bot.id)
+  expect(post().body).toContain(todo.id)
+  const failed = startTurn(post().threadId, post().executionAttemptId)
+  store.turns.fail(failed.id, "bad response")
+  expect(state()).toMatchObject({ ...cursor, lastStatus: "failed" })
+  await scheduler.runNow(bot.id)
+  expect(post().body).toContain(todo.id)
+  const success = startTurn(post().threadId, post().executionAttemptId)
+  store.turns.complete({ turnId: success.id })
+  expect(state()).toMatchObject({
+    lastCheckedAt: todo.updatedAt,
+    lastCheckedId: todo.id,
+  })
+})
+
+it("pins the first lookback through interruption beyond 24 hours", async () => {
+  const { store, bot, project, scheduler, post, state } = fixture()
+  const todo = store.todos.create({
+    workspaceId: project.id,
+    status: "failed",
+    priority: "normal",
+    isolation: "shared",
+    title: "Interrupted",
+  })
+  await scheduler.runNow(bot.id)
+  scheduler.stop()
+  vi.setSystemTime(Date.now() + 25 * 60 * minute)
+  scheduler.start()
+  expect(state()?.lastCheckedAt).toBeUndefined()
+  await scheduler.runNow(bot.id)
+  expect(post().body).toContain(todo.id)
+})
+
+it("releases the attempt on a synchronous launch failure and acknowledges stall time", async () => {
+  const { store, bot, project, scheduler, dispatch, state, post, startTurn } =
+    fixture()
+  const todo = store.todos.create({
+    workspaceId: project.id,
+    status: "running",
+    priority: "normal",
+    isolation: "shared",
+    title: "Stalled",
+  })
+  vi.advanceTimersByTime(minute)
+  const previous = state()?.lastCheckedAt
+  vi.setSystemTime(Date.now() + 59 * minute)
+  dispatch.mockImplementationOnce(() => {
+    throw new Error("offline")
+  })
+  expect(await scheduler.runNow(bot.id)).toMatchObject({
+    lastStatus: "failed",
+    lastCheckedAt: previous,
+  })
+  expect(await scheduler.runNow(bot.id)).toMatchObject({
+    lastStatus: "running",
+  })
+  expect(post().body).toContain(todo.id)
+  const turn = startTurn(post().threadId, post().executionAttemptId)
+  store.turns.complete({ turnId: turn.id })
+  expect(state()).toMatchObject({
+    lastCheckedAt: new Date().toISOString(),
+    lastCheckedId: todo.id,
+  })
+})

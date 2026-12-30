@@ -626,8 +626,12 @@ it("loads delivery stats on demand, confirms a merge and opens the bound diff", 
     branch: "feature",
     path: worktreePath,
   }
-  responses["worktree.diff"] =
-    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n-old\n+new\n+more"
+  responses["worktree.diff"] = {
+    sourceSha: "child",
+    targetBranch: "main",
+    targetSha: "base",
+    diff: "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n-old\n+new\n+more",
+  }
   responses["worktree.merge"] = { ok: true }
   expect(call).not.toHaveBeenCalledWith("worktree.status", { worktreeId })
   fireEvent.click(screen.getByText(task.title))
@@ -639,7 +643,12 @@ it("loads delivery stats on demand, confirms a merge and opens the bound diff", 
   expect(call).not.toHaveBeenCalledWith("worktree.merge", expect.anything())
   fireEvent.click(dialog.getByText("Confirm merge"))
   await dialog.findByText("Merge")
-  expect(call).toHaveBeenCalledWith("worktree.merge", { worktreePath })
+  expect(call).toHaveBeenCalledWith("worktree.merge", {
+    worktreePath,
+    expectedSourceSha: "child",
+    targetBranch: "main",
+    expectedTargetSha: "base",
+  })
   fireEvent.click(dialog.getByText("View Diff"))
   expect(openTab).toHaveBeenCalledWith("diff", {
     ...thread,
@@ -734,7 +743,7 @@ it("pins the reviewed merge through polling and refreshes a stale review", async
   }
   responses["worktree.diff"] = {
     diff: "diff --git a/f b/f",
-    headSha: "reviewed",
+    sourceSha: "reviewed",
     targetBranch: "main",
     targetSha: "base",
   }

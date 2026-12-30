@@ -83,6 +83,7 @@ import {
   recordCheckIn,
   resolveSuggestion,
 } from "./memory-commands.js"
+import { assertReplay, fingerprint } from "./request-fingerprint.js"
 
 export function now(): string {
   return new Date().toISOString()
@@ -748,6 +749,7 @@ const CommandSchemas = [
     metadata: z.unknown().optional(),
   }),
   cmd("delegated_task.reserve", {
+    originalRequest: z.record(z.string(), z.unknown()).optional(),
     ...delegationFields,
     repoPath: z.string().min(1),
   }),
@@ -3060,6 +3062,37 @@ export class Orchestrator {
       }
       case "delegated_task.reserve":
       case "delegated_task.create": {
+        const hashes =
+          command.clientRequestId === undefined
+            ? undefined
+            : fingerprint(
+                command.type === "delegated_task.reserve" &&
+                  command.originalRequest
+                  ? command.originalRequest
+                  : {
+                      ...command,
+                      status: command.status ?? "queued",
+                      handoffVersion: command.handoffVersion ?? 1,
+                    },
+              )
+        if (command.clientRequestId !== undefined && hashes) {
+          const existing = this.sql(
+            `SELECT * FROM delegated_tasks
+               WHERE parent_thread_id = ? AND client_request_id = ?`,
+          ).get(command.parentThreadId, command.clientRequestId)
+          if (existing) {
+            assertReplay(existing, hashes)
+            const task = mapDelegatedTask(existing as Row)
+            return {
+              value:
+                command.type === "delegated_task.reserve"
+                  ? { task, created: false }
+                  : task,
+              events: [],
+              effects: [],
+            }
+          }
+        }
         this.validateProject(command.targetWorkspaceId)
         this.assertThreadAcceptingWork(command.parentThreadId)
         this.mustWorkspace(command.workspaceId)
@@ -3085,23 +3118,6 @@ export class Orchestrator {
           const worktree = this.mustActiveWorktree(worktreeId)
           if (worktree.workspaceId !== command.workspaceId) {
             throw new Error("worktree does not belong to the workspace")
-          }
-        }
-        if (command.clientRequestId !== undefined) {
-          const existing = this.sql(
-            `SELECT * FROM delegated_tasks
-               WHERE parent_thread_id = ? AND client_request_id = ?`,
-          ).get(parentThread.id, command.clientRequestId)
-          if (existing) {
-            const task = mapDelegatedTask(existing as Row)
-            return {
-              value:
-                command.type === "delegated_task.reserve"
-                  ? { task, created: false }
-                  : task,
-              events: [],
-              effects: [],
-            }
           }
         }
         // BEGIN IMMEDIATE holds the key through both inserts. Losing callers
@@ -3171,6 +3187,7 @@ export class Orchestrator {
           result_summary: task.resultSummary ?? null,
           error_message: task.errorMessage ?? null,
           client_request_id: task.clientRequestId ?? null,
+          ...hashes,
           handoff_version: task.handoffVersion,
           created_at: task.createdAt,
           updated_at: task.updatedAt,

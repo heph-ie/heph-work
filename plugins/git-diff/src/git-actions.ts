@@ -186,8 +186,6 @@ async function currentBranch(dir: string) {
   return (await runGit(dir, ["symbolic-ref", "--short", "HEAD"])).stdout.trim()
 }
 
-export const head = resolveCommitSha
-
 export async function commit({
   worktreePath: dir,
   message,
@@ -222,7 +220,7 @@ export async function commit({
       stdin: message.trim(),
     },
   )
-  const sha = await head(dir)
+  const sha = await resolveCommitSha(dir)
   return {
     ok: true as const,
     branch: status.branch,
@@ -257,10 +255,10 @@ export async function merge(
     expectedSourceSha,
     expectedTargetSha,
   }: Target & {
-    targetBranch?: string
+    targetBranch: string
     squash?: boolean
-    expectedSourceSha?: string
-    expectedTargetSha?: string
+    expectedSourceSha: string
+    expectedTargetSha: string
   },
   lockedMain?: string,
 ) {
@@ -271,8 +269,8 @@ export async function merge(
   const current = await currentBranch(main)
   const result = {
     mergedBranch,
-    targetBranch: targetBranch ?? current,
-    sourceSha: await head(dir),
+    targetBranch,
+    sourceSha: await resolveCommitSha(dir),
     conflicts: [] as string[],
     checkoutRestored: true,
     restoreError: undefined as string | undefined,
@@ -303,14 +301,13 @@ export async function merge(
     if (result.targetBranch !== current) await checkout(result.targetBranch)
     try {
       // Read the selected target after checkout, while both leases are held.
-      const [sourceSha, targetSha] = await Promise.all([head(dir), head(main)])
+      const [sourceSha, targetSha] = await Promise.all([
+        resolveCommitSha(dir),
+        resolveCommitSha(main),
+      ])
       result.sourceSha = sourceSha
-      const staleSource =
-        expectedSourceSha !== undefined && sourceSha !== expectedSourceSha
-      if (
-        staleSource ||
-        (expectedTargetSha !== undefined && targetSha !== expectedTargetSha)
-      )
+      const staleSource = sourceSha !== expectedSourceSha
+      if (staleSource || targetSha !== expectedTargetSha)
         return Object.assign(result, {
           ok: false as const,
           staleReview: true as const,
@@ -336,7 +333,7 @@ export async function merge(
       ])
       if (squash && (await getGitStatus(main)).staged.length)
         await runGit(main, ["commit", "-m", `Squash merge ${mergedBranch}`])
-      const integratedSha = await head(main)
+      const integratedSha = await resolveCommitSha(main)
       return Object.assign(result, {
         ok: true as const,
         sha: integratedSha,

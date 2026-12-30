@@ -519,7 +519,12 @@ test("read tools isolate terminal output, skills and conversation history by wor
           )
           ws.onerror = () => reject(new Error("PTY connection failed"))
           ws.onopen = () => {
-            ws.send("printf '\\033[32mready-%s\\033[0m\\n' green\r")
+            ws.send(
+              JSON.stringify({
+                type: "stdin",
+                data: "printf '\\033[32mready-%s\\033[0m\\n' green\r",
+              }),
+            )
             ws.close()
           }
           ws.onclose = () => resolve()

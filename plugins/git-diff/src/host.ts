@@ -26,10 +26,10 @@ const commit = z.object({
   expectedSnapshot: text,
 })
 const merge = z.object({
-  targetBranch: text.optional(),
+  targetBranch: text,
   squash: z.boolean().optional(),
-  expectedSourceSha: text.optional(),
-  expectedTargetSha: text.optional(),
+  expectedSourceSha: text,
+  expectedTargetSha: text,
 })
 
 export default defineHostPlugin((ctx: HephHostContext) => {
@@ -120,18 +120,12 @@ export default defineHostPlugin((ctx: HephHostContext) => {
       const root = await resolveGitScope(ctx, raw)
       const child = root.rootPath
       const main = await realpath(await actions.mainWorktree(child))
-      const expectedSourceSha =
-        params.expectedSourceSha ?? (await actions.head(child))
       return mutateGit(
         ctx,
         method,
         raw,
         root,
-        () =>
-          actions.merge(
-            { ...params, worktreePath: child, expectedSourceSha },
-            main,
-          ),
+        () => actions.merge({ ...params, worktreePath: child }, main),
         main,
       )
     },

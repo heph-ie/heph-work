@@ -172,6 +172,37 @@ describe("Git delivery", () => {
       expect(await pending).toEqual({ ok: false, code: "STALE_REVIEW" })
     },
   )
+  it("revalidates the merge destination after a queued write advances HEAD", async () => {
+    const { repo, scope, call } = await delivery()
+    const base = (await git(repo, ["rev-parse", "HEAD"])).trim()
+    await git(repo, ["branch", "feature"])
+    const release = await scope.locks.acquire(repo, "writer")
+    const acquire = vi.spyOn(scope.locks, "withWriteLocks")
+    const pending = call("mergeBranch", {
+      sourceRef: "refs/heads/feature",
+      expectedSourceSha: base,
+      expectedTargetBranch: "main",
+      expectedTargetSha: base,
+      strategy: "merge",
+    })
+    try {
+      await vi.waitFor(() =>
+        expect(acquire).toHaveBeenCalledWith(
+          expect.arrayContaining([repo]),
+          "worktree.mergeBranch",
+          expect.any(Function),
+        ),
+      )
+      await git(repo, ["commit", "--allow-empty", "-m", "advance main"])
+    } finally {
+      release()
+    }
+    expect(await pending).toMatchObject({
+      ok: false,
+      code: "STALE_REVIEW",
+      actualTargetSha: (await git(repo, ["rev-parse", "HEAD"])).trim(),
+    })
+  })
   it("loads historical file counts independently from the immutable patch", async () => {
     const { repo, call } = await delivery()
     const sha = (await git(repo, ["rev-parse", "HEAD"])).trim()
@@ -484,6 +515,7 @@ describe("Git delivery", () => {
     expect(await call("diff", { worktreePath })).toMatchObject({
       diff: expect.stringContaining("b/added"),
       headSha,
+      sourceSha: headSha,
       targetBranch: "main",
       targetSha,
     })
@@ -593,7 +625,23 @@ describe("Git delivery", () => {
       tmpFile(worktreePath, "added", "child")
       await call("stage", { worktreePath, paths: ["added"] })
       await call("commit", await commitInput(worktreePath, "child"))
-      expect(await call("merge", { worktreePath, squash })).toMatchObject({
+      const apply = async () => {
+        const { sourceSha, targetBranch, targetSha } = (await call("diff", {
+          worktreePath,
+        })) as {
+          sourceSha: string
+          targetBranch: string
+          targetSha: string
+        }
+        return call("merge", {
+          worktreePath,
+          squash,
+          targetBranch,
+          expectedSourceSha: sourceSha,
+          expectedTargetSha: targetSha,
+        })
+      }
+      expect(await apply()).toMatchObject({
         ok: true,
         targetBranch: "main",
         mergedBranch: "child",
@@ -604,7 +652,7 @@ describe("Git delivery", () => {
         tmpFile(dir, "src/app.ts", dir)
         await call("commit", await commitInput(dir, "edit", "tracked"))
       }
-      expect(await call("merge", { worktreePath, squash })).toMatchObject({
+      expect(await apply()).toMatchObject({
         ok: false,
         conflicts: ["src/app.ts"],
       })
@@ -623,14 +671,18 @@ describe("Git delivery", () => {
     tmpFile(worktreePath, "new", "content")
     await call("stage", { worktreePath, paths: ["new"] })
     await call("commit", await commitInput(worktreePath, "update"))
+    const review = {
+      worktreePath,
+      targetBranch: "release",
+      expectedSourceSha: (
+        await git(worktreePath, ["rev-parse", "HEAD"])
+      ).trim(),
+      expectedTargetSha: (await git(repo, ["rev-parse", "release"])).trim(),
+    }
     tmpFile(repo, "dirty", "keep")
-    expect(
-      await call("merge", { worktreePath, targetBranch: "release" }),
-    ).toMatchObject({ ok: false })
+    expect(await call("merge", review)).toMatchObject({ ok: false })
     rmSync(path.join(repo, "dirty"))
-    expect(
-      await call("merge", { worktreePath, targetBranch: "release" }),
-    ).toMatchObject({ ok: true })
+    expect(await call("merge", review)).toMatchObject({ ok: true })
     expect(await git(repo, ["show", "release:new"])).toBe("content")
     expect(await git(repo, ["branch", "--show-current"])).toBe("main\n")
     expect(existsSync(path.join(repo, "new"))).toBe(false)

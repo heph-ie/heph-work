@@ -2709,6 +2709,8 @@ describe("agent identity and launch admission", () => {
       parentAgentProfileId: agents.lead.id,
       targetAgent: agents.reviewer.id,
       clientRequestId: "archived-follow-up",
+      mode: "wait" as const,
+      timeoutMs: 300,
       task: "review v1",
     }
     const { taskId, childThreadId } = await engine.delegateTask(assignment)
@@ -2719,11 +2721,10 @@ describe("agent identity and launch admission", () => {
       mode: "queue",
       message: "review v2",
     })
-    const waiting = engine.delegateTask({
-      ...assignment,
-      mode: "wait",
-      timeoutMs: 1000,
-    })
+    await expect(
+      engine.delegateTask({ ...assignment, mode: "async" }),
+    ).rejects.toThrow(/request_conflict.*mode/)
+    const waiting = engine.delegateTask(assignment)
     store.agents.archive(agents.reviewer.id)
     acp.release("reviewer")
     const result = await waiting
@@ -2891,6 +2892,9 @@ it("provisions one child and worktree for simultaneous identical requests", asyn
     engine.delegateTask(request),
     engine.delegateTask(request),
   ])
+  await expect(
+    engine.delegateTask({ ...request, model: "changed", task: "other" }),
+  ).rejects.toThrow(/request_conflict.*model, task/)
   expect(a.taskId).toBe(b.taskId)
   expect(a.childThreadId).toBe(b.childThreadId)
   expect(

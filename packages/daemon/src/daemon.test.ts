@@ -1905,6 +1905,42 @@ describe("bundled profile assembly", () => {
     }
   })
 
+  it("settles a scheduled claim after a crash before launch without replay", async () => {
+    const dbPath = path.join(tmpDir("scheduled-claim-"), "store.db")
+    const first = await startTestDaemon({ dbPath })
+    const { workspaceId } = createGraph(first.store)
+    const scheduledFor = "2000-01-01T00:00:00.000Z"
+    const nextRunAt = "2100-01-01T00:00:00.000Z"
+    const { id } = first.store.automations.create({
+      workspaceId,
+      agentProfileId: first.store.agents.listByWorkspace(workspaceId)[0].id,
+      isolation: "shared",
+      prompt: "inspect",
+      name: "inspect",
+      action: "enqueue_todo",
+      scheduleKind: "cron",
+      cronExpr: "0 0 * * *",
+      nextRunAt: scheduledFor,
+      enabled: true,
+    })
+    const claim = { automationId: id, scheduledFor, nextRunAt }
+    const method = "automations.store.claimScheduledRun"
+    expect(await rpc(first, method, claim)).toMatchObject({
+      automation: { nextRunAt },
+      run: { status: "queued", executionPhase: "provisioning", scheduledFor },
+    })
+    await first.stop()
+    const restarted = await startBundled("web", dbPath)
+    expect(await rpc(restarted, method, claim)).toMatchObject({
+      automation: { nextRunAt, lastStatus: "failed" },
+      run: null,
+    })
+    expect(restarted.store.automationRuns.listByAutomation(id)).toMatchObject([
+      { status: "failed", error: "Daemon stopped before launch", scheduledFor },
+    ])
+    expect(restarted.store.todos.list({ workspaceId })).toEqual([])
+  })
+
   it("keeps a claimed automation resumable across restart and honors discard without replay", async () => {
     const dbPath = path.join(tmpDir("claimed-automation-"), "store.db")
     const seed = openStore(dbPath)

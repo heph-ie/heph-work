@@ -31,12 +31,30 @@ export function formatQuotedRoomHistory(
   messages: Message[],
   turnsByMessageId: Map<string, Turn> = new Map(),
 ): string {
+  return renderHistory(messages.toReversed(), turnsByMessageId, "newest").text
+}
+
+// The acknowledgement watermark can only represent a contiguous prefix.
+// Truncate an oversized first message, but defer later messages that do not fit.
+export function planQuotedRoomHistory(
+  messages: Message[],
+  turnsByMessageId: Map<string, Turn>,
+) {
+  return renderHistory(messages, turnsByMessageId, "oldest")
+}
+
+function renderHistory(
+  messages: Message[],
+  turnsByMessageId: Map<string, Turn>,
+  first: "newest" | "oldest",
+) {
+  let historyMaxSequence = 0
   const lines: string[] = [`<${QUOTED_ROOM_HISTORY_FENCE}>`, HEADER, ""]
   const closing = `</${QUOTED_ROOM_HISTORY_FENCE}>`
   const chunks: string[] = []
   let remaining =
     HISTORY_BYTE_CAP - utf8ByteLength([...lines, closing].join("\n"))
-  for (const message of messages.toReversed()) {
+  for (const message of messages) {
     if (remaining < 5) break
     // `turnsByMessageId` models message-id -> the turn that PRODUCED that
     // message. Only agent messages consult the completedReply snapshot
@@ -52,12 +70,18 @@ export function formatQuotedRoomHistory(
     const data = escapePromptTags(
       quoteSlashCommands(truncateUtf8(body, remaining)),
     ).replaceAll("\n", "\n  ")
-    const chunk = truncateUtf8(
-      `[#${message.sequence}] ${label} (${message.authorType})\n  ${data}`,
-      remaining - 1,
+    const line = `[#${message.sequence}] ${label} (${message.authorType})\n  ${data}`
+    if (
+      first === "oldest" &&
+      chunks.length &&
+      utf8ByteLength(line) >= remaining
     )
+      break
+    const chunk = truncateUtf8(line, remaining - 1)
+    historyMaxSequence = Math.max(historyMaxSequence, message.sequence)
     chunks.push(chunk)
     remaining -= utf8ByteLength(chunk) + 1
   }
-  return [...lines, ...chunks.reverse(), closing].join("\n")
+  if (first === "newest") chunks.reverse()
+  return { text: [...lines, ...chunks, closing].join("\n"), historyMaxSequence }
 }

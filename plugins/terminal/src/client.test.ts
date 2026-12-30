@@ -24,7 +24,8 @@ vi.mock("@xterm/xterm", () => ({
     open() {}
     focus() {}
     dispose() {}
-    onData() {
+    onData(handler: (data: string) => void) {
+      input = handler
       return { dispose() {} }
     }
     onResize() {
@@ -199,6 +200,7 @@ it("uses the selected DM agent and workspace when a checkout is unavailable", ()
   expect(terminalTarget({ ...snapshot, workspaces: [] })).toBeNull()
 })
 
+let input: (data: string) => void
 const terminals: { disableStdin: boolean }[] = []
 it.each(["opening", "ready"])(
   "does not send a revoked %s terminal's close to a replacement daemon",
@@ -247,8 +249,6 @@ it("disables stdin on disconnect and reattaches a live shell, restarting after e
   const call = vi
     .fn()
     .mockResolvedValueOnce({ ptyId: "one" })
-    .mockResolvedValueOnce([{ ptyId: "one" }])
-    .mockResolvedValueOnce([])
     .mockResolvedValueOnce({ ptyId: "two" })
     .mockResolvedValue(undefined)
   const sockets: WebSocket[] = []
@@ -282,22 +282,38 @@ it("disables stdin on disconnect and reattaches a live shell, restarting after e
       sockets[0].onopen?.(new Event("open"))
     })
     expect(terminals.at(-1)?.disableStdin).toBe(false)
+    const pane = screen.getByTestId("terminal-drawer")
+    expect(pane.dataset.phase).toBe("connected")
+    const data = '{"type":"resize","cols":80,"rows":24}'
+    expect(sockets[0].send).toHaveBeenCalledWith(data)
+    input(data)
+    expect(sockets[0].send).toHaveBeenLastCalledWith(
+      JSON.stringify({ type: "stdin", data }),
+    )
+    vi.useFakeTimers()
     act(() => {
       sockets[0].onclose?.(new CloseEvent("close"))
     })
     expect(terminals.at(-1)?.disableStdin).toBe(true)
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }))
+    expect(pane.dataset.phase).toBe("reconnecting")
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+    })
+    vi.useRealTimers()
     await waitFor(() => expect(open).toHaveBeenCalledTimes(2))
     expect(open).toHaveBeenLastCalledWith("/api/pty", { ptyId: "one" })
     expect(call).not.toHaveBeenCalledWith("pty.close", expect.anything())
     act(() => {
-      sockets[1].onclose?.(new CloseEvent("close"))
+      sockets[1].onclose?.(new CloseEvent("close", { code: 4404 }))
     })
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }))
+    expect(pane.dataset.phase).toBe("exited")
+    expect(call).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole("button", { name: "New shell" }))
     await waitFor(() =>
       expect(open).toHaveBeenLastCalledWith("/api/pty", { ptyId: "two" }),
     )
   } finally {
+    vi.useRealTimers()
     view.unmount()
   }
 })

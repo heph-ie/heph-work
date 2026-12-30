@@ -922,6 +922,22 @@ const MIGRATIONS: Migration[] = [
     // v21. Latest ACP context window measurement for each member.
     sql: "ALTER TABLE member_sessions ADD COLUMN context_usage TEXT;",
   },
+  {
+    // v22. Preserve existing timestamps. Edited requests and historical
+    // launch times cannot reliably reconstruct original payloads or due dates.
+    sql: `
+      ALTER TABLE bot_check_ins ADD COLUMN last_checked_id TEXT;
+      ALTER TABLE bot_check_ins ADD COLUMN initial_since TEXT;
+      ALTER TABLE automation_runs ADD COLUMN scheduled_for TEXT;
+      CREATE UNIQUE INDEX idx_automation_runs_occurrence
+        ON automation_runs(automation_id, scheduled_for)
+        WHERE scheduled_for IS NOT NULL;
+      ALTER TABLE message_deliveries ADD COLUMN request_fingerprint TEXT;
+      ALTER TABLE message_deliveries ADD COLUMN request_field_hashes TEXT;
+      ALTER TABLE delegated_tasks ADD COLUMN request_fingerprint TEXT;
+      ALTER TABLE delegated_tasks ADD COLUMN request_field_hashes TEXT;
+    `,
+  },
 ]
 
 export function runMigrations(db: DatabaseSync): void {

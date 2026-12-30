@@ -32,6 +32,7 @@ async function fixture() {
   const sha = async (dir: string) =>
     (await runGit(dir, ["rev-parse", "HEAD"])).stdout.trim()
   const sourceSha = await sha(child)
+  const targetSha = await sha(main)
   const locks = new PathWriteLock()
   const methods = new Map<string, RpcMethodSpec>()
   register({
@@ -54,8 +55,8 @@ async function fixture() {
   } as unknown as HephHostContext)
   const merge = (
     expectedSourceSha?: string,
-    targetBranch?: string,
-    expectedTargetSha?: string,
+    targetBranch = "main",
+    expectedTargetSha = targetSha,
   ) =>
     methods.get("worktree.merge")?.handler({
       worktreePath: child,
@@ -105,29 +106,12 @@ it("integrates the pinned commit even when the source advances and checkout rest
   expect(await sha(child)).not.toBe(sourceSha)
 })
 
-it("rejects a source advanced by a queued writer even without an explicit SHA", async () => {
-  const { main, child, sha, locks, merge, runGit } = await fixture()
+it("rejects a merge without an explicit source review before taking locks", async () => {
+  const { main, sha, locks, merge } = await fixture()
   const base = await sha(main)
-  const release = await locks.acquire(child, "writer")
   const acquire = vi.spyOn(locks, "withWriteLocks")
-  const pending = merge()
-  try {
-    await vi.waitFor(() =>
-      expect(acquire).toHaveBeenCalledWith(
-        expect.arrayContaining([child]),
-        "worktree.merge",
-        expect.any(Function),
-      ),
-    )
-    await runGit(child, ["commit", "--allow-empty", "-m", "late"])
-  } finally {
-    release()
-  }
-  expect(await pending).toMatchObject({
-    ok: false,
-    phase: "stale_source",
-    sourceSha: await sha(child),
-  })
+  await expect(merge()).rejects.toThrow("expectedSourceSha")
+  expect(acquire).not.toHaveBeenCalled()
   expect(await sha(main)).toBe(base)
 })
 

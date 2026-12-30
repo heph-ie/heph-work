@@ -98,34 +98,37 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       }),
     )
   }
-  async function run(item: Automation, trigger: "schedule" | "manual") {
-    const attemptId = randomUUID()
+  async function run(item: Automation, claimed?: AutomationRun) {
+    const attemptId = claimed ? claimed.executionAttemptId : randomUUID()
+    if (!attemptId) throw new Error("Missing scheduled execution attempt")
     const attempt = new AbortController()
     const launchSignal = AbortSignal.any([signal, attempt.signal])
     launching.set(attemptId, { automationId: item.id, controller: attempt })
     try {
-      return await execute(item, trigger, attemptId, launchSignal)
+      return await execute(item, claimed, attemptId, launchSignal)
     } finally {
       launching.delete(attemptId)
     }
   }
   async function execute(
     item: Automation,
-    trigger: "schedule" | "manual",
+    claimed: AutomationRun | undefined,
     attemptId: string,
     launchSignal: AbortSignal,
   ) {
-    let row = await call<AutomationRun>("automations.store.createRun", {
-      automationId: item.id,
-      workspaceId: item.workspaceId,
-      trigger,
-      status: "queued",
-      executionAttemptId: attemptId,
-      executionPhase: "provisioning",
-      executionAgentId: item.agentProfileId,
-    })
+    let row =
+      claimed ??
+      (await call<AutomationRun>("automations.store.createRun", {
+        automationId: item.id,
+        workspaceId: item.workspaceId,
+        trigger: "manual",
+        status: "queued",
+        executionAttemptId: attemptId,
+        executionPhase: "provisioning",
+        executionAgentId: item.agentProfileId,
+      }))
     try {
-      if (trigger === "schedule" && item.precheckCmd?.trim()) {
+      if (claimed && item.precheckCmd?.trim()) {
         const cwd = await workspaceRoot(ctx, item.workspaceId)
         await requireExecutionAgent(ctx, item.workspaceId, item.agentProfileId)
         const error = await precheck(item.precheckCmd, cwd, launchSignal)
@@ -360,7 +363,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     }),
   )
   const runNow = async (id: string, workspaceId?: string) =>
-    run(await get(id, workspaceId), "manual")
+    run(await get(id, workspaceId))
   rpc("automations.runNow", (input) => runNow(byId.parse(input).id))
   registerAutomationTools(ctx, {
     list: (workspaceId) =>
@@ -371,7 +374,7 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
     async runNow(item) {
       // Admit against the reviewed revision under the edit lock. Launch outside it.
       await serial(() => verify(item))
-      return run(item, "manual")
+      return run(item)
     },
   })
   async function reconcile() {
@@ -389,11 +392,21 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
       if (!item.nextRunAt || Date.parse(item.nextRunAt) > Date.now()) continue
       await serial(async () => {
         if (signal.aborted || schedules.get(item.id) !== item) return
-        const updated = await update(item.id, {
-          nextRunAt: nextRun(item) ?? null,
+        const claim = await call<{
+          automation: Automation | null
+          run: AutomationRun | null
+        }>("automations.store.claimScheduledRun", {
+          automationId: item.id,
+          scheduledFor: item.nextRunAt,
+          nextRunAt: nextRun(item),
         })
-        arm(updated)
-        void run(item, "schedule").catch(report)
+        if (!claim.automation) {
+          schedules.delete(item.id)
+          return
+        }
+        arm(claim.automation)
+        if (claim.run && !signal.aborted)
+          void run(claim.automation, claim.run).catch(report)
       }).catch(report)
     }
   }
@@ -401,7 +414,11 @@ export default defineHostPlugin(async (ctx: HephHostContext) => {
   await Promise.resolve()
   for (const item of await call<Automation[]>("automations.store.list")) {
     try {
-      const next = nextRun(item)
+      // Preserve a persisted due occurrence until it is atomically claimed.
+      const next =
+        item.enabled && item.scheduleKind === "cron" && item.nextRunAt
+          ? item.nextRunAt
+          : nextRun(item)
       arm(
         next === item.nextRunAt
           ? item

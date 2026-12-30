@@ -69,7 +69,9 @@ export const BotCheckInStatusSchema = z.enum([
 export type BotCheckInStatus = z.infer<typeof BotCheckInStatusSchema>
 export const BotCheckInStateSchema = z.object({
   agentProfileId: required,
+  initialSince: required.optional(),
   lastCheckedAt: required.optional(),
+  lastCheckedId: required.optional(),
   lastTriggeredAt: required.optional(),
   lastStatus: BotCheckInStatusSchema,
   lastSummary: z.string().optional(),

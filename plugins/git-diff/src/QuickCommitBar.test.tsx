@@ -229,6 +229,7 @@ it("pulls ff-only and applies the newest stash by immutable oid", async () => {
 
 it("merges only after confirmation and pins the selected source and destination", async () => {
   call.mockResolvedValueOnce({
+    current: "main",
     local: [
       { name: "main", sha: "a" },
       { name: "feature", sha: "b" },
@@ -246,8 +247,45 @@ it("merges only after confirmation and pins the selected source and destination"
       sourceRef: "refs/heads/feature",
       expectedSourceSha: "b",
       expectedTargetBranch: "main",
+      expectedTargetSha: "a",
       strategy: "merge",
     }),
+  )
+})
+
+it("refreshes both merge commits on stale review and waits for renewed confirmation", async () => {
+  const branches = (sha: string) => ({
+    current: "main",
+    local: [
+      { name: "main", sha },
+      { name: "feature", sha: "source" },
+    ],
+    remote: [],
+  })
+  call
+    .mockResolvedValueOnce(branches("first"))
+    .mockResolvedValueOnce({ ok: false, code: "STALE_REVIEW" })
+    .mockResolvedValueOnce(branches("next"))
+  const view = render(<Harness {...clean} />)
+  menu("Merge")
+  await screen.findByText("source → first")
+  view.rerender(<Harness {...clean} headSha="next" />)
+  click("Confirm merge")
+  await screen.findByText("source → next")
+  expect(screen.getByRole("dialog").textContent).toContain("Changes detected")
+  expect(call).toHaveBeenCalledTimes(3)
+  expect(call).toHaveBeenNthCalledWith(
+    2,
+    "worktree.mergeBranch",
+    expect.objectContaining({ expectedTargetSha: "first" }),
+  )
+  click("Confirm merge")
+  await waitFor(() =>
+    expect(call).toHaveBeenNthCalledWith(
+      4,
+      "worktree.mergeBranch",
+      expect.objectContaining({ expectedTargetSha: "next" }),
+    ),
   )
 })
 

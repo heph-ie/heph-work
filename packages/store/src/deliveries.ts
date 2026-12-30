@@ -8,6 +8,7 @@ import {
 } from "@heph/protocol"
 import { z } from "zod"
 import type { Orchestrator } from "./orchestrator.js"
+import { assertReplay, fingerprint } from "./request-fingerprint.js"
 
 export const deliverySql = `
   CREATE TABLE message_deliveries (
@@ -37,7 +38,10 @@ const enqueue = MessageDeliverySchema.omit({
   errorMessage: true,
 })
 export const DeliveryActionSchema = z.discriminatedUnion("op", [
-  enqueue.extend({ op: z.literal("enqueue") }),
+  enqueue.extend({
+    op: z.literal("enqueue"),
+    originalRequest: z.record(z.string(), z.unknown()).optional(),
+  }),
   z.object({
     op: z.literal("edit"),
     id,
@@ -58,6 +62,15 @@ type Action = z.infer<typeof DeliveryActionSchema>
 
 function decode(row: Record<string, unknown>) {
   return MessageDeliverySchema.parse(JSON.parse(String(row.payload)))
+}
+
+function findRequest(db: DatabaseSync, threadId: string, requestId: string) {
+  return db
+    .prepare(
+      `SELECT payload, request_fingerprint, request_field_hashes
+       FROM message_deliveries WHERE thread_id=? AND request_id=?`,
+    )
+    .get(threadId, requestId)
 }
 
 function pending(db: DatabaseSync, threadId: string) {
@@ -88,12 +101,9 @@ export class DeliveriesRepo {
       .all(threadId)
       .map(decode)
   }
-  find(threadId: string, requestId: string) {
-    const row = this.db
-      .prepare(
-        "SELECT payload FROM message_deliveries WHERE thread_id=? AND request_id=?",
-      )
-      .get(threadId, requestId)
+  find(threadId: string, requestId: string, originalRequest?: object) {
+    const row = findRequest(this.db, threadId, requestId)
+    if (row && originalRequest) assertReplay(row, fingerprint(originalRequest))
     return row && decode(row)
   }
   pending(threadId: string) {
@@ -109,8 +119,12 @@ export class DeliveriesRepo {
       action,
     }).value
   }
-  enqueue(threadId: string, input: z.infer<typeof enqueue>) {
-    return this.apply(threadId, { ...input, op: "enqueue" })[0]
+  enqueue(
+    threadId: string,
+    input: z.infer<typeof enqueue>,
+    originalRequest?: Record<string, unknown>,
+  ) {
+    return this.apply(threadId, { ...input, op: "enqueue", originalRequest })[0]
   }
   recover() {
     for (const row of this.db
@@ -181,12 +195,12 @@ export function applyDelivery(
   const result = { value: changed, changed }
   switch (action.op) {
     case "enqueue": {
-      const previous = db
-        .prepare(
-          "SELECT payload FROM message_deliveries WHERE thread_id=? AND request_id=?",
-        )
-        .get(thread.id, action.requestId)
-      if (previous) return { value: [decode(previous)], changed }
+      const previous = findRequest(db, thread.id, action.requestId)
+      const hashes = fingerprint(action.originalRequest ?? action)
+      if (previous) {
+        assertReplay(previous, hashes)
+        return { value: [decode(previous)], changed }
+      }
       if (
         action.kind !== "queue" &&
         !db
@@ -228,8 +242,15 @@ export function applyDelivery(
         updatedAt: now,
       })
       db.prepare(
-        "INSERT INTO message_deliveries(id,thread_id,payload) VALUES (?,?,?)",
-      ).run(delivery.id, thread.id, JSON.stringify(delivery))
+        `INSERT INTO message_deliveries(id,thread_id,payload,request_fingerprint,request_field_hashes)
+         VALUES (?,?,?,?,?)`,
+      ).run(
+        delivery.id,
+        thread.id,
+        JSON.stringify(delivery),
+        hashes.request_fingerprint,
+        hashes.request_field_hashes,
+      )
       changed.push(delivery)
       break
     }

@@ -20,7 +20,7 @@ interface Branch {
 interface Choice {
   value: string
   label: string
-  sha: string
+  sourceSha: string
 }
 interface Props {
   ctx: HephClientContext
@@ -118,7 +118,10 @@ export function useGitActions({
     }>(`worktree.${method}`, { ...scope, ...options })
     if (!result.ok) {
       if (result.code && Object.hasOwn(syncErrors, result.code))
-        throw new Error(syncErrors[result.code as GitSyncCode][zh ? 1 : 0])
+        throw Object.assign(
+          new Error(syncErrors[result.code as GitSyncCode][zh ? 1 : 0]),
+          { code: result.code },
+        )
       throw new Error(result.error ?? result.code ?? method)
     }
     return result
@@ -204,29 +207,32 @@ export function GitActionsMenu({ actions }: { actions: GitActions }) {
   } = actions
   const [choices, setChoices] = useState<Choice[]>([])
   const [selected, setSelected] = useState("")
-  const [target, setTarget] = useState("")
+  const [target, setTarget] = useState<{ branch: string; targetSha: string }>()
   const source = choices.find((choice) => choice.value === selected)
   const noMerge =
     status.dirty || status.unborn || status.detached || !scope.workspaceId
 
-  async function prepareMerge() {
+  async function prepareMerge(preferred?: string) {
     const { workspaceId, threadId } = scope
-    const { local, remote } = await ctx.rpc.call<{
+    const { local, remote, current } = await ctx.rpc.call<{
+      current: string | null
       local: Branch[]
       remote: Branch[]
     }>("worktree.branches", { workspaceId, threadId })
+    const destination = local.find((b) => b.name === current)
+    if (!destination) throw new Error(syncErrors.STALE_REVIEW[zh ? 1 : 0])
     const choices = [
       ...local
-        .filter((b) => b.name !== status.branch)
+        .filter((b) => b.name !== destination.name)
         .map((b) => ({
           value: `refs/heads/${b.name}`,
           label: b.name,
-          sha: b.sha,
+          sourceSha: b.sha,
         })),
       ...remote.map((b) => ({
         value: `refs/remotes/${b.name}`,
         label: b.name,
-        sha: b.sha,
+        sourceSha: b.sha,
       })),
     ]
     if (!choices.length)
@@ -234,8 +240,11 @@ export function GitActionsMenu({ actions }: { actions: GitActions }) {
         zh ? "没有可合并的分支" : "No branches available to merge",
       )
     setChoices(choices)
-    setSelected(choices[0].value)
-    setTarget(status.branch)
+    setSelected(
+      choices.find((choice) => choice.value === preferred)?.value ??
+        choices[0].value,
+    )
+    setTarget({ branch: destination.name, targetSha: destination.sha })
   }
 
   async function applyStash() {
@@ -315,11 +324,11 @@ export function GitActionsMenu({ actions }: { actions: GitActions }) {
           },
         ]}
       />
-      {source && (
+      {source && target && (
         <Dialog
           open
           size="sm"
-          title={zh ? `合并到 ${target}` : `Merge into ${target}`}
+          title={zh ? `合并到 ${target.branch}` : `Merge into ${target.branch}`}
           closeLabel={zh ? "关闭" : "Close"}
           onClose={() => setChoices([])}
           footer={
@@ -329,17 +338,30 @@ export function GitActionsMenu({ actions }: { actions: GitActions }) {
               </Button>
               <Button
                 variant="ink"
-                disabled={disabled || noMerge || status.branch !== target}
+                disabled={
+                  disabled || noMerge || status.branch !== target.branch
+                }
                 onClick={() => {
                   setChoices([])
-                  void run(() =>
-                    invoke("mergeBranch", {
-                      sourceRef: source.value,
-                      expectedSourceSha: source.sha,
-                      expectedTargetBranch: target,
-                      strategy: "merge",
-                    }),
-                  )
+                  void run(async () => {
+                    try {
+                      await invoke("mergeBranch", {
+                        sourceRef: source.value,
+                        expectedSourceSha: source.sourceSha,
+                        expectedTargetBranch: target.branch,
+                        expectedTargetSha: target.targetSha,
+                        strategy: "merge",
+                      })
+                    } catch (error) {
+                      if (
+                        error instanceof Error &&
+                        "code" in error &&
+                        error.code === "STALE_REVIEW"
+                      )
+                        await prepareMerge(source.value)
+                      throw error
+                    }
+                  })
                 }}
               >
                 {zh ? "确认合并" : "Confirm merge"}
@@ -353,7 +375,14 @@ export function GitActionsMenu({ actions }: { actions: GitActions }) {
             options={choices}
             onChange={setSelected}
           />
-          <code className="hgd-muted"> {source.sha.slice(0, 8)}</code>
+          <code className="hgd-muted">
+            {source.sourceSha.slice(0, 8)} → {target.targetSha.slice(0, 8)}
+          </code>
+          {actions.error && (
+            <div role="alert" className="hgd-action-error">
+              {actions.error}
+            </div>
+          )}
         </Dialog>
       )}
     </>

@@ -140,6 +140,7 @@ export const AutomationRunCreateSchema = z.strictObject({
 })
 export type AutomationRunCreate = z.infer<typeof AutomationRunCreateSchema>
 export const AutomationRunSchema = AutomationRunCreateSchema.extend({
+  scheduledFor: timestamp.optional(),
   id: text,
   startedAt: timestamp,
 })

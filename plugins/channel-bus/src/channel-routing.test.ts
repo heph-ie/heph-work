@@ -915,6 +915,36 @@ describe("@core/channel-bus routing & quoted history", () => {
     expect(after?.lastSeenSequence).toBe(3)
   })
 
+  it("retries omitted history on live resume and progresses past an oversized message", async () => {
+    const rig = await makeRig({ members: [{ name: "claude", lead: true }] })
+    const acp = makeFakeAcpWithCwd(rig.store)
+    const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+    const threadId = rig.thread.id
+    const seen = () =>
+      rig.store.memberSessions.getByThreadAgent(threadId, rig.agents.claude.id)
+        ?.lastSeenSequence
+    await engine.postHumanMessage({ threadId, body: "start" })
+    for (const body of [`unseen ${"中".repeat(20000)}`, "later notice"]) {
+      rig.store.messages.append({
+        threadId,
+        authorType: "system",
+        authorLabel: "system",
+        body,
+      })
+    }
+    await engine.postHumanMessage({ threadId, body: "x".repeat(160000) })
+    expect(acp.prompts.at(-1)?.text).not.toContain("unseen")
+    expect(seen()).toBe(2)
+    await engine.postHumanMessage({ threadId, body: "continue" })
+    expect(acp.prompts.at(-1)?.resumed).toBe(true)
+    expect(acp.prompts.at(-1)?.text).toContain("unseen")
+    expect(acp.prompts.at(-1)?.text).not.toContain("later notice")
+    expect(seen()).toBe(3)
+    await engine.postHumanMessage({ threadId, body: "next" })
+    expect(acp.prompts.at(-1)?.text).toContain("later notice")
+    expect(seen()).toBe(4)
+  })
+
   it("injects only the increment past lastSeenSequence into resumed sessions", async () => {
     const rig = await makeRig({
       members: [{ name: "claude", lead: true }],
@@ -1843,6 +1873,60 @@ it("drops consumed and unread steering when the last turn exits", async () => {
   }
 })
 
+it("keeps a budget-omitted switch pending while acknowledging an admitted fork", async () => {
+  const rig = await makeRig({ members: [{ name: "claude", lead: true }] })
+  const acp = makeFakeAcpWithCwd(rig.store)
+  const engine = makeEngine(rig, acp, makeFakeWorktree(rig.store))
+  const threadId = rig.thread.id
+  const targetAgentProfileId = rig.agents.claude.id
+  rig.store.messages.append({
+    threadId,
+    authorType: "system",
+    authorLabel: "system",
+    body: "old notice",
+  })
+  for (const strategy of ["full_summary", "fork_delta"] as const) {
+    rig.store.contextHandoffs.record({
+      workspaceId: rig.thread.workspaceId,
+      threadId,
+      targetAgentProfileId,
+      strategy,
+      coveredFromSeq: 1,
+      coveredToSeq: 1,
+      omittedMessageIds: [],
+      renderedText:
+        strategy === "full_summary"
+          ? `switch-summary${"z".repeat(45000)}`
+          : "fork-summary",
+      deliveryStatus: "pending",
+    })
+  }
+  const statuses = () =>
+    Object.fromEntries(
+      rig.store.contextHandoffs
+        .listByThreadAgent(threadId, targetAgentProfileId)
+        .map((h) => [h.strategy, h.deliveryStatus]),
+    )
+  await engine.postHumanMessage({ threadId, body: "x".repeat(160000) })
+  expect(acp.prompts[0].text).toContain("fork-summary")
+  expect(acp.prompts[0].text).not.toContain("switch-summary")
+  expect(statuses()).toEqual({
+    full_summary: "pending",
+    fork_delta: "delivered",
+  })
+  expect(
+    rig.store.memberSessions.getByThreadAgent(threadId, targetAgentProfileId)
+      ?.lastSeenSequence,
+  ).toBe(0)
+  await engine.postHumanMessage({ threadId, body: "continue" })
+  expect(acp.prompts[1].text).toContain("switch-summary")
+  expect(acp.prompts[1].text).not.toContain("fork-summary")
+  expect(statuses()).toEqual({
+    full_summary: "delivered",
+    fork_delta: "delivered",
+  })
+})
+
 it("acknowledges only rendered context handoffs", async () => {
   const rig = await makeRig({ members: [{ name: "claude", lead: true }] })
   const acp = makeFakeAcpWithCwd(rig.store)
@@ -2620,11 +2704,16 @@ it("rejects implicit reassignment of a retained name on edit after a rename", as
 it("commits edited and reordered deliveries only when dispatched", async () => {
   const { rig, fiber, acp, rpc, threadId, send, first, firstTurn } =
     await makeQueueRig()
-  const a = await send("a", {
-    requestId: "a",
-    executionConfig: { model: "small" },
+  const request = { requestId: "a", executionConfig: { model: "small" } }
+  const a = await send("a", request)
+  const duplicate = await send("a", {
+    ...request,
+    deliveryMode: "auto",
+    requireApproval: false,
   })
-  const duplicate = await send("a", { requestId: "a" })
+  await expect(send("a", { requestId: "a" })).rejects.toThrow(
+    /request_conflict.*executionConfig/,
+  )
   const b = await send("b", { deliveryMode: "auto" })
   const c = await send("c")
   const note = await send("unread", {
@@ -2651,6 +2740,12 @@ it("commits edited and reordered deliveries only when dispatched", async () => {
     revision: 2,
   })
   await expect(rpc("delivery.edit", patch)).rejects.toThrow(/revision/)
+  await expect(send("a", request)).resolves.toMatchObject({
+    delivery: { id: a.delivery?.id, body: "edited", revision: 2 },
+  })
+  await expect(send("edited", request)).rejects.toThrow(
+    /request_conflict.*body/,
+  )
   await rpc("delivery.cancel", { id: c.delivery?.id })
   await rpc("delivery.reorder", { ids: [b.delivery?.id, a.delivery?.id] })
   expect(
@@ -2682,7 +2777,7 @@ it("commits edited and reordered deliveries only when dispatched", async () => {
         .filter((t) => t.status === "completed").length === 4,
   )
   expect(rig.store.messages.get(note.messageId)?.body).toBe("unread")
-  expect((await send("a", { requestId: "a" })).outcome).toBe("dispatched")
+  expect((await send("a", request)).outcome).toBe("dispatched")
   expect(acp.started).toHaveLength(4)
   await fiber.dispose()
 })

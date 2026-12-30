@@ -583,38 +583,46 @@ export class WorktreeManager {
     await this.ensureCleanup(
       { worktreeId, path: tree.path },
       {
-        ...options,
-        expectedThreadIds,
+        force: options.force ?? false,
+        orphanOnly: options.orphanOnly ?? false,
+        expectedThreadIds: expectedThreadIds.toSorted(),
       },
     )
   }
 
-  private readonly pending = new Map<string, Promise<WorktreeCleanupResult>>()
+  private readonly pending = new Map<
+    string,
+    { intent: string | undefined; result: Promise<WorktreeCleanupResult> }
+  >()
 
   cleanupWorktreeDisk(payload: CleanupPayload): Promise<WorktreeCleanupResult> {
     return this.scheduleCleanup(payload)
   }
 
   private scheduleCleanup(payload: CleanupPayload, request?: RemovalOptions) {
-    const row = this.store.worktrees.get(payload.worktreeId)
-    const target = payload.path ?? row?.path
+    const { worktreeId } = payload
+    const target = payload.path ?? this.store.worktrees.get(worktreeId)?.path
     if (!target)
       return Promise.resolve<WorktreeCleanupResult>({ kind: "already_absent" })
-    const key = JSON.stringify([payload.worktreeId, target])
-    const task = this.pending.get(key)
-    if (task) return task
-    const commonDir =
-      row && entry(target)
-        ? resolveGitCommonDir(row.repoPath)
-        : Promise.resolve(undefined)
-    const pending = commonDir
-      .then((common) =>
-        this.locks.withWriteLocks(
+    const key = JSON.stringify([worktreeId, target])
+    const intent = JSON.stringify(request)
+    const tail = this.pending.get(key)
+    if (tail && tail.intent === intent) return tail.result
+    // Only share the queue tail. A different intent (including disk-only
+    // replay) must inspect the state left by the preceding attempt.
+    const result = Promise.resolve(tail?.result)
+      .then(async () => {
+        const row = this.store.worktrees.get(worktreeId)
+        const common =
+          row && entry(target)
+            ? await resolveGitCommonDir(row.repoPath)
+            : undefined
+        return this.locks.withWriteLocks(
           common ? [target, common] : [target],
-          payload.worktreeId,
-          () => this.cleanupLocked(payload.worktreeId, target, common, request),
-        ),
-      )
+          worktreeId,
+          () => this.cleanupLocked(worktreeId, target, common, request),
+        )
+      })
       .catch(
         (error): WorktreeCleanupResult => ({
           kind: "failed",
@@ -622,9 +630,11 @@ export class WorktreeManager {
           retryable: true,
         }),
       )
-      .finally(() => this.pending.delete(key))
-    this.pending.set(key, pending)
-    return pending
+      .finally(() => {
+        if (this.pending.get(key)?.result === result) this.pending.delete(key)
+      })
+    this.pending.set(key, { intent, result })
+    return result
   }
 
   private async cleanupLocked(

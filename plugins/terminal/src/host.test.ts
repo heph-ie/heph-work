@@ -144,7 +144,7 @@ it("requires rpc, ws and agentTools to register the terminal plugin", async () =
     for (const cols of [0, -1, 2.5])
       ws.send(JSON.stringify({ type: "resize", cols, rows: 30 }))
     ws.send(JSON.stringify({ type: "resize", cols: 90, rows: 30 }))
-    ws.send("echo pty-replay-one\n")
+    ws.send(JSON.stringify({ type: "stdin", data: "echo pty-replay-one\n" }))
     await vi.waitFor(() => expect(output).toContain("pty-replay-one"))
     expect(resize).toHaveBeenCalledExactlyOnceWith(first.ptyId, 90, 30)
     resize.mockRestore()
@@ -159,7 +159,7 @@ it("requires rpc, ws and agentTools to register the terminal plugin", async () =
     expect(await rpc.dispatch("pty.close", { ptyId: first.ptyId })).toEqual({
       ok: true,
     })
-    reattached.send("late input")
+    reattached.send(JSON.stringify({ type: "stdin", data: "late input" }))
     expect((await once(reattached, "close"))[0]).toBe(4404)
     expect((await once(connect(first.ptyId), "close"))[0]).toBe(4404)
     const live = await open()
@@ -176,6 +176,50 @@ it("requires rpc, ws and agentTools to register the terminal plugin", async () =
     dispose()
     server.close()
   }
+})
+
+it("writes resize-shaped pastes verbatim and only resizes on tagged control frames", async ({
+  onTestFinished,
+}) => {
+  const write = vi.fn()
+  const resize = vi.fn()
+  const onExit = vi.fn()
+  const spawn = vi.spyOn(ptyModule, "spawn").mockReturnValue({
+    pid: 1,
+    kill: vi.fn(),
+    onData: vi.fn(),
+    onExit,
+    write,
+    resize,
+  } as unknown as ReturnType<typeof ptyModule.spawn>)
+  onTestFinished(() => spawn.mockRestore())
+  const { rpc, server, dispose } = mount(["rpc", "ws", "agentTools"])
+  onTestFinished(() => {
+    dispose()
+    server.close()
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("No test server")
+  const { ptyId } = (await rpc.dispatch("pty.open", {
+    cwd: os.tmpdir(),
+    cols: 80,
+    rows: 24,
+  })) as PtyHandle
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${address.port}/api/pty?ptyId=${ptyId}`,
+  )
+  await once(ws, "open")
+  const paste = '{"type":"resize","cols":80,"rows":24}'
+  ws.send("untagged input")
+  ws.send(JSON.stringify({ type: "stdin", data: 12 }))
+  ws.send(JSON.stringify({ type: "stdin", data: paste }))
+  ws.send(JSON.stringify({ type: "resize", cols: 90, rows: 30 }))
+  await vi.waitFor(() => expect(resize).toHaveBeenCalledExactlyOnceWith(90, 30))
+  expect(write).toHaveBeenCalledExactlyOnceWith(paste)
+  onExit.mock.calls[0][0]({ exitCode: 0 })
+  expect((await once(ws, "close"))[0]).toBe(4404)
 })
 
 it("isolates broken listeners and keeps a valid UTF-8 tail after oversized writes", () => {
